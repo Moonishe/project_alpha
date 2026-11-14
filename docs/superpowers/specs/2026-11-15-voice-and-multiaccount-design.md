@@ -125,11 +125,16 @@ Ghost mode, сохранение удалённых и самоуничтожа�
 
 ```
 <config_dir>/config.json          — api_id/api_hash, общие (как сейчас)
+<config_dir>/settings.json        — глобальные настройки приватности и active_slot
 <data_dir>/accounts/
   <user_id>/oxigram.db            — сессия + кэш этого аккаунта (схема v14)
   <user_id>/account.json          — {id, name, username, phone, photoId}
-  <user_id>/media/…               — кэш картинок этого аккаунта
   pending-<n>/                    — идущий вход, переименовывается в <user_id>
+<cache_dir>/media/
+  <user_id>/…                     — кэш картинок аккаунта (внутри текущего
+                                    scope asset-протокола $APPCACHE/media/**,
+                                    поэтому scope и CSP не меняются)
+  <user_id>/deleted_media/…       — копии медиа удалённых сообщений
 ```
 
 - Слот аккаунта = user id строкой. Он известен только после успешного
