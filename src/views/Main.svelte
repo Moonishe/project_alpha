@@ -264,7 +264,10 @@
     api.getSettings().then((s) => (privacy = s), () => (privacy = null));
   });
 
-  async function togglePrivacy(key: "ghostRead" | "ghostTyping", value: boolean) {
+  async function togglePrivacy(
+    key: "ghostRead" | "ghostTyping" | "saveDeleted" | "saveTtl",
+    value: boolean,
+  ) {
     try {
       privacy = await api.setSetting(key, value);
     } catch (err) {
@@ -1170,6 +1173,22 @@
           type="checkbox"
           checked={privacy?.ghostTyping ?? false}
           onchange={(event) => togglePrivacy("ghostTyping", event.currentTarget.checked)}
+        />
+      </label>
+      <label class="pref">
+        <span>Сохранять удалённые сообщения</span>
+        <input
+          type="checkbox"
+          checked={privacy?.saveDeleted ?? false}
+          onchange={(event) => togglePrivacy("saveDeleted", event.currentTarget.checked)}
+        />
+      </label>
+      <label class="pref">
+        <span>Сохранять исчезающие медиа</span>
+        <input
+          type="checkbox"
+          checked={privacy?.saveTtl ?? false}
+          onchange={(event) => togglePrivacy("saveTtl", event.currentTarget.checked)}
         />
       </label>
       <p class="dim hint">
