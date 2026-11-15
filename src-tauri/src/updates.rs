@@ -287,7 +287,7 @@ fn apply(db: &Db, update: Update) -> Option<UiEvent> {
                 .and_then(PeerId::channel)
                 .map(chats::dialog_id);
             let ids = deletion.into_messages();
-            store(db, |conn| cache::delete_messages(conn, peer_id, &ids));
+            store(db, |conn| cache::delete_messages(conn, false, peer_id, &ids));
             Some(UiEvent::Deleted { peer_id, ids })
         }
         Update::Raw(raw) => raw_event(db, raw.raw),

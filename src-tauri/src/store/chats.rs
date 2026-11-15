@@ -82,6 +82,16 @@ pub struct MessageRow {
     pub entities: Vec<Entity>,
     /// The link preview under the text.
     pub web: Option<WebPreview>,
+    /// True when Telegram deleted this message but anti-delete kept it.
+    /// Default so old IPC payloads without the field still deserialize.
+    #[serde(default)]
+    pub deleted: bool,
+    /// Unix time when the deletion was observed locally.
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+    /// Path the media file was preserved to before the message was deleted.
+    #[serde(default)]
+    pub media_path: Option<String>,
 }
 
 /// One span of formatting or a link inside a message text.
@@ -313,9 +323,39 @@ pub fn clear_unread(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
 pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     {
+        // Upsert: a fresh network row must not clobber the local anti-delete
+        // bookkeeping (deleted, deleted_at, media_path). Those three columns
+        // are kept from the existing row on conflict; everything else is
+        // taken from the incoming row.
         let mut stmt = tx.prepare(
-            "INSERT OR REPLACE INTO messages
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            "INSERT INTO messages (
+                peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited,
+                image_w, image_h, file_name, file_size, playable, grouped_id, reactions,
+                reply_to_id, entities, web, duration, deleted, deleted_at, media_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+             ON CONFLICT(peer_id, id) DO UPDATE SET
+                sender_id = excluded.sender_id,
+                sender_name = excluded.sender_name,
+                date = excluded.date,
+                text = excluded.text,
+                kind = excluded.kind,
+                outgoing = excluded.outgoing,
+                edited = excluded.edited,
+                image_w = excluded.image_w,
+                image_h = excluded.image_h,
+                file_name = excluded.file_name,
+                file_size = excluded.file_size,
+                playable = excluded.playable,
+                grouped_id = excluded.grouped_id,
+                reactions = excluded.reactions,
+                reply_to_id = excluded.reply_to_id,
+                entities = excluded.entities,
+                web = excluded.web,
+                duration = excluded.duration,
+                deleted = messages.deleted,
+                deleted_at = messages.deleted_at,
+                media_path = messages.media_path",
         )?;
         for row in rows {
             stmt.execute(params![
@@ -339,6 +379,9 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
                 to_json(&row.entities),
                 row.web.as_ref().map(|web| serde_json::to_string(web).unwrap_or_default()),
                 row.duration,
+                row.deleted,
+                row.deleted_at,
+                row.media_path,
             ])?;
         }
     }
@@ -349,9 +392,12 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
 /// fetched from Telegram (`rows`, newest first, at most `limit` of them).
 ///
 /// Cached messages inside the span the page covers that the server did not
-/// return were deleted remotely, so they are deleted here too.
+/// return were deleted remotely. With `save = false` they are dropped here
+/// too; with `save = true` (anti-delete) they are flagged instead, so the
+/// user still sees what was removed.
 pub fn sync_history_page(
     conn: &mut Connection,
+    save: bool,
     peer_id: i64,
     before_id: Option<i32>,
     limit: usize,
@@ -365,10 +411,21 @@ pub fn sync_history_page(
     } else {
         rows.iter().map(|row| row.id).min().unwrap_or(0)
     };
-    conn.execute(
-        "DELETE FROM messages WHERE peer_id = ?1 AND id >= ?2 AND id < ?3",
-        params![peer_id, lower, upper],
-    )?;
+    if save {
+        // Mark every cached row in the span that the server did not return;
+        // the upsert below preserves the flag for rows that do come back.
+        let now = unix_now();
+        conn.execute(
+            "UPDATE messages SET deleted = 1, deleted_at = ?4
+             WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND deleted = 0",
+            params![peer_id, lower, upper, now],
+        )?;
+    } else {
+        conn.execute(
+            "DELETE FROM messages WHERE peer_id = ?1 AND id >= ?2 AND id < ?3",
+            params![peer_id, lower, upper],
+        )?;
+    }
     save_messages(conn, rows)
 }
 
@@ -376,13 +433,58 @@ pub fn sync_history_page(
 /// have per-chat IDs; everywhere else IDs are unique across the account.
 const CHANNEL_ID_CEILING: i64 = -1_000_000_000_000;
 
-/// Removes messages Telegram reported as deleted. Deletions outside channels
-/// arrive without a chat, only with account-wide message IDs.
-pub fn delete_messages(
+/// Current unix time in seconds, for stamping deletions.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+/// Flags messages Telegram reported as deleted, keeping the rows so the
+/// user can still see what was removed. `deleted_at` is only stamped the
+/// first time: re-marking an already-flagged row must not lose the original
+/// deletion time.
+///
+/// Same channel/elsewhere split as `delete_messages`: deletions outside
+/// channels arrive without a chat, only with account-wide message IDs.
+pub fn mark_messages_deleted(
     conn: &mut Connection,
     channel_peer_id: Option<i64>,
     ids: &[i32],
 ) -> rusqlite::Result<()> {
+    let now = unix_now();
+    let tx = conn.transaction()?;
+    {
+        let mut in_channel = tx.prepare(
+            "UPDATE messages SET deleted = 1, deleted_at = ?3
+             WHERE peer_id = ?1 AND id = ?2 AND deleted = 0",
+        )?;
+        let mut elsewhere = tx.prepare(
+            "UPDATE messages SET deleted = 1, deleted_at = ?3
+             WHERE id = ?1 AND peer_id > ?2 AND deleted = 0",
+        )?;
+        for id in ids {
+            match channel_peer_id {
+                Some(peer_id) => in_channel.execute(params![peer_id, id, now])?,
+                None => elsewhere.execute(params![id, CHANNEL_ID_CEILING, now])?,
+            };
+        }
+    }
+    tx.commit()
+}
+
+/// Removes messages Telegram reported as deleted. Deletions outside channels
+/// arrive without a chat, only with account-wide message IDs. With
+/// `save = true` (anti-delete) the rows are flagged instead of dropped.
+pub fn delete_messages(
+    conn: &mut Connection,
+    save: bool,
+    channel_peer_id: Option<i64>,
+    ids: &[i32],
+) -> rusqlite::Result<()> {
+    if save {
+        return mark_messages_deleted(conn, channel_peer_id, ids);
+    }
     let tx = conn.transaction()?;
     {
         let mut in_channel =
@@ -430,7 +532,8 @@ pub fn load_messages(
 ) -> rusqlite::Result<Vec<MessageRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, peer_id, sender_id, sender_name, date, text, kind, outgoing, edited,
-                image_w, image_h, file_name, file_size, playable, grouped_id, reactions, reply_to_id, entities, web, duration
+                image_w, image_h, file_name, file_size, playable, grouped_id, reactions, reply_to_id, entities, web, duration,
+                deleted, deleted_at, media_path
          FROM messages WHERE peer_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
     )?;
     stmt.query_map(
@@ -459,6 +562,9 @@ pub fn load_messages(
                     .get::<_, Option<String>>(18)?
                     .and_then(|text| serde_json::from_str(&text).ok()),
                 duration: row.get(19)?,
+                deleted: row.get(20)?,
+                deleted_at: row.get(21)?,
+                media_path: row.get(22)?,
             })
         },
     )?
@@ -514,6 +620,9 @@ mod tests {
             entities: Vec::new(),
             web: None,
             duration: 0,
+            deleted: false,
+            deleted_at: None,
+            media_path: None,
         }
     }
 
@@ -572,13 +681,13 @@ mod tests {
         .unwrap();
 
         // No chat given: only non-channel messages with that ID go.
-        delete_messages(&mut conn, None, &[5]).unwrap();
+        delete_messages(&mut conn, false, None, &[5]).unwrap();
         assert!(load_messages(&conn, 7, None, 9).unwrap().is_empty());
         assert_eq!(ids(&load_messages(&conn, 8, None, 9).unwrap()), [6]);
         assert_eq!(ids(&load_messages(&conn, channel, None, 9).unwrap()), [6, 5]);
 
         // Channel given: only that channel is touched.
-        delete_messages(&mut conn, Some(channel), &[6]).unwrap();
+        delete_messages(&mut conn, false, Some(channel), &[6]).unwrap();
         assert_eq!(ids(&load_messages(&conn, channel, None, 9).unwrap()), [5]);
         assert_eq!(ids(&load_messages(&conn, 8, None, 9).unwrap()), [6]);
     }
@@ -617,14 +726,65 @@ mod tests {
 
         // Full page of 3 covering IDs 7..=10, where 9 is gone on the server.
         let fresh = [message(10), message(8), message(7)];
-        sync_history_page(&mut conn, 7, None, 3, &fresh).unwrap();
+        sync_history_page(&mut conn, false, 7, None, 3, &fresh).unwrap();
         assert_eq!(
             ids(&load_messages(&conn, 7, None, 20).unwrap()),
             [10, 8, 7, 6, 5, 4, 3, 2, 1]
         );
 
         // Short page before 7: the server has only 5 left, the rest are gone.
-        sync_history_page(&mut conn, 7, Some(7), 3, &[message(5)]).unwrap();
+        sync_history_page(&mut conn, false, 7, Some(7), 3, &[message(5)]).unwrap();
         assert_eq!(ids(&load_messages(&conn, 7, None, 20).unwrap()), [10, 8, 7, 5]);
+    }
+
+    #[test]
+    fn mark_messages_deleted_keeps_rows() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[message(1), message(2), message(3)]).unwrap();
+
+        mark_messages_deleted(&mut conn, None, &[2]).unwrap();
+
+        let rows = load_messages(&conn, 7, None, 10).unwrap();
+        assert_eq!(rows.len(), 3, "row must survive the mark");
+        let marked = rows.iter().find(|r| r.id == 2).unwrap();
+        assert!(marked.deleted, "flag must be set");
+        assert!(marked.deleted_at.is_some(), "deleted_at must be set");
+        // Others stay untouched.
+        assert!(!rows.iter().find(|r| r.id == 1).unwrap().deleted);
+        assert!(!rows.iter().find(|r| r.id == 3).unwrap().deleted);
+    }
+
+    #[test]
+    fn resync_preserves_deleted_flags() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &(1..=5).map(message).collect::<Vec<_>>()).unwrap();
+        mark_messages_deleted(&mut conn, None, &[3]).unwrap();
+
+        // Save-mode sync over the whole span: server returns nothing.
+        sync_history_page(&mut conn, true, 7, None, 5, &[]).unwrap();
+
+        let rows = load_messages(&conn, 7, None, 20).unwrap();
+        assert_eq!(rows.len(), 5, "save=true must not drop rows");
+        let marked = rows.iter().find(|r| r.id == 3).unwrap();
+        assert!(marked.deleted, "flag survives the resync");
+    }
+
+    #[test]
+    fn save_messages_keeps_deleted_row_intact() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[message(4)]).unwrap();
+        mark_messages_deleted(&mut conn, None, &[4]).unwrap();
+
+        // A fresh copy from the network has deleted=false; the upsert must
+        // not clobber the local flag.
+        save_messages(&mut conn, &[message(4)]).unwrap();
+
+        let rows = load_messages(&conn, 7, None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].deleted, "flag survives a fresh network row");
+        assert!(rows[0].deleted_at.is_some());
     }
 }

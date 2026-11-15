@@ -242,6 +242,12 @@ export type Message = {
   web: WebPreview | null;
   /** The message this one replies to. */
   replyToId: number | null;
+  /** True when Telegram deleted this message but anti-delete kept it cached. */
+  deleted: boolean;
+  /** Unix time when the deletion was observed locally. */
+  deletedAt: number | null;
+  /** Path the media file was preserved to before the message was deleted. */
+  mediaPath: string | null;
 };
 
 export type PeerSummary = { kind: Dialog["kind"]; title: string; photoId: string | null };
