@@ -19,6 +19,7 @@ use tokio::sync::{Mutex, Semaphore, mpsc};
 
 use crate::config::{self, ApiKeys};
 use crate::error::UiError;
+use crate::settings::Settings;
 use crate::store::{self, Db, session::SqliteSession};
 use crate::updates::{self, UiSink};
 
@@ -100,11 +101,15 @@ pub struct Telegram {
     pub ui: Arc<UiSink>,
     /// Files uploaded for an album and not sent yet, by their upload token.
     pub uploads: std::sync::Mutex<std::collections::HashMap<String, grammers_client::media::Uploaded>>,
+    /// Privacy switches (ghost mode, anti-delete); shared with the background
+    /// update task, hence the `Arc`.
+    pub settings: Arc<Settings>,
 }
 
 impl Telegram {
     pub fn new(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
         let keys = config::load_keys(&config_dir);
+        let settings = Arc::new(Settings::new(config_dir.clone()));
         Self {
             config_dir,
             data_dir,
@@ -118,6 +123,7 @@ impl Telegram {
             downloads: Semaphore::new(PARALLEL_DOWNLOADS),
             ui: Arc::new(UiSink::default()),
             uploads: Default::default(),
+            settings,
         }
     }
 
