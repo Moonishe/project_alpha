@@ -325,6 +325,18 @@ pub fn clear_unread(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Unread messages in unmuted dialogs: the tray and title-bar number. Muted
+/// chats stay out of it, exactly like the frontend's own badge sum.
+pub fn unread_unmuted(conn: &Connection) -> rusqlite::Result<u32> {
+    conn.query_row(
+        "SELECT COALESCE(SUM(unread), 0) FROM dialogs WHERE muted = 0",
+        [],
+        |row| {
+            Ok(u32::try_from(row.get::<_, i64>(0)?).unwrap_or(u32::MAX))
+        },
+    )
+}
+
 pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     {
@@ -699,6 +711,32 @@ mod tests {
         delete_messages(&mut conn, false, Some(channel), &[6]).unwrap();
         assert_eq!(ids(&load_messages(&conn, channel, None, 9).unwrap()), [5]);
         assert_eq!(ids(&load_messages(&conn, 8, None, 9).unwrap()), [6]);
+    }
+
+    #[test]
+    fn unread_unmuted_sums_only_the_ringing_chats() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+
+        // Empty database: no dialogs, no unread.
+        assert_eq!(unread_unmuted(&conn).unwrap(), 0);
+
+        // One ringing chat (2), one muted (5, ignored), one read (0).
+        save_dialogs(
+            &mut conn,
+            0,
+            &[
+                DialogRow { unread: 2, muted: false, ..dialog(1, "a") },
+                DialogRow { unread: 5, muted: true, ..dialog(2, "b") },
+                DialogRow { unread: 0, muted: false, ..dialog(3, "c") },
+            ],
+        )
+        .unwrap();
+        assert_eq!(unread_unmuted(&conn).unwrap(), 2);
+
+        // A muted chat going unmuted joins the sum.
+        set_muted(&conn, 2, false).unwrap();
+        assert_eq!(unread_unmuted(&conn).unwrap(), 7);
     }
 
     #[test]

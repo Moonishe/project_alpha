@@ -11,10 +11,40 @@ use crate::chats::{self, DialogPage, PeerInfo};
 use crate::error::UiError;
 use crate::settings::AppSettings;
 use crate::store::chats::{DialogRow, MessageRow, Presence};
-use crate::tg::{Telegram, UiState};
-use crate::updates::UiEvent;
+use crate::tg::{AccountInfo, Telegram, UiState};
+use crate::updates::UiEventEnvelope;
 
 type Reply = Result<UiState, UiError>;
+
+/// The accounts on disk with per-account unread; the drawer's list.
+#[tauri::command]
+pub fn accounts_list(tg: State<'_, Telegram>) -> Vec<AccountInfo> {
+    tg.accounts_list()
+}
+
+/// Makes `slot` the account every existing command addresses.
+#[tauri::command]
+pub async fn accounts_switch(tg: State<'_, Telegram>, slot: String) -> Reply {
+    tg.accounts_switch(&slot).await
+}
+
+/// Starts adding an account: a pending login slot and the login screens.
+#[tauri::command]
+pub async fn accounts_add(tg: State<'_, Telegram>) -> Reply {
+    tg.accounts_add().await
+}
+
+/// Abandons the pending login and returns to the active account.
+#[tauri::command]
+pub async fn accounts_cancel_add(tg: State<'_, Telegram>) -> Reply {
+    tg.accounts_cancel_add().await
+}
+
+/// Signs `slot` out of the server and erases its local data.
+#[tauri::command]
+pub async fn accounts_logout(tg: State<'_, Telegram>, slot: String) -> Reply {
+    tg.accounts_logout(&slot).await
+}
 
 #[tauri::command]
 pub async fn get_state(tg: State<'_, Telegram>) -> Reply {
@@ -212,17 +242,18 @@ mod tests {
     }
 }
 
-/// Unread messages in unmuted chats, for the title bar and the tray tooltip.
+/// Unread for the title bar and the tray tooltip. The frontend still calls
+/// this when its list changes, but the number is the manager's: the sum of
+/// unread in unmuted dialogs over every account.
 #[tauri::command]
-pub fn set_unread(app: tauri::AppHandle, unread: u32) {
-    crate::mem::UNREAD.store(unread, std::sync::atomic::Ordering::Relaxed);
-    crate::tray::set_unread(&app, unread);
+pub fn set_unread(tg: State<'_, Telegram>) {
+    tg.recompute_unread();
 }
 
 /// The chat open in the window (or none), so its messages do not ring.
 #[tauri::command]
 pub fn set_active_chat(tg: State<'_, Telegram>, peer_id: Option<i64>) {
-    tg.ui.set_active_chat(peer_id);
+    tg.set_active_chat(peer_id);
 }
 
 #[tauri::command]
@@ -460,9 +491,13 @@ pub async fn peer_info(tg: State<'_, Telegram>, peer_id: i64) -> Result<PeerInfo
 }
 
 /// Points the live event stream at this window. Called once per page load.
+/// Every account's sink writes its tagged batches into the one channel.
 #[tauri::command]
-pub async fn subscribe(tg: State<'_, Telegram>, on_event: Channel<Vec<UiEvent>>) -> Result<(), UiError> {
-    tg.ui.attach(on_event);
+pub async fn subscribe(
+    tg: State<'_, Telegram>,
+    on_event: Channel<Vec<UiEventEnvelope>>,
+) -> Result<(), UiError> {
+    tg.attach_ui(on_event);
     Ok(())
 }
 

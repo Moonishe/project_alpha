@@ -1,32 +1,49 @@
-//! Telegram connection lifecycle and the login state machine.
+//! Multi-account manager: every signed-in account keeps its own connection
+//! and update task, all online at once.
 //!
 //! `grammers_client::Client` is a cheap, thread-safe handle; all network I/O
-//! is driven by one background task (`SenderPoolRunner::run`). The mutex here
-//! only orders the login steps, it is not needed to use the client.
+//! for one account is driven by one background task (`SenderPoolRunner::run`).
+//! The mutex here only orders the login steps and the account set, it is not
+//! needed to use the clients.
+//!
+//! On disk (`<data_dir>/accounts/`): each account lives in `<user_id>/`
+//! with its `oxigram.db` (session + cache) and `account.json` (profile);
+//! a login in progress lives in `pending-<n>/` until it is renamed to the
+//! final slot. Windows refuses to rename a directory whose database is open,
+//! so adopting a finished login stops the pool and closes the database
+//! first, then reconnects from the renamed path.
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use grammers_client::client::{DialogIter, LoginToken, PasswordToken};
 use grammers_client::sender::{AutoSleep, ConnectionParams, SenderPool};
 use grammers_client::{Client, SignInError};
 use grammers_session::updates::UpdatesLike;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::async_runtime::{self, JoinHandle};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
 use crate::config::{self, ApiKeys};
 use crate::error::UiError;
 use crate::settings::Settings;
+use crate::store::chats as cache;
 use crate::store::{self, Db, session::SqliteSession};
-use crate::updates::{self, UiSink};
+use crate::updates::{self, UiEvent, UiSink};
 
 const DB_FILE: &str = "oxigram.db";
+const ACCOUNT_FILE: &str = "account.json";
+const ACCOUNTS_DIR: &str = "accounts";
+const PENDING_PREFIX: &str = "pending-";
 /// Thumbnails and avatars are small; a few at a time keeps scrolling smooth
 /// without tripping flood limits.
 const PARALLEL_DOWNLOADS: usize = 4;
+/// The unread total is recomputed at most this often: a burst of events
+/// costs one sweep over the accounts' databases, not one per message.
+const UNREAD_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +54,45 @@ pub struct Me {
     pub phone: Option<String>,
     /// Profile photo ID, as a string: it does not fit a JavaScript number.
     pub photo_id: Option<String>,
+}
+
+/// One row of the frontend's account list.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountInfo {
+    pub slot: String,
+    pub user_id: i64,
+    pub name: String,
+    pub username: Option<String>,
+    pub phone: Option<String>,
+    pub photo_id: Option<String>,
+    pub unread: u32,
+    /// Whether this account's update task is alive right now.
+    pub online: bool,
+}
+
+/// The `account.json` beside each database: what `accounts_list` shows
+/// without opening a session.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountFile {
+    pub id: i64,
+    pub name: String,
+    pub username: Option<String>,
+    pub phone: Option<String>,
+    pub photo_id: Option<String>,
+}
+
+impl From<&Me> for AccountFile {
+    fn from(me: &Me) -> Self {
+        Self {
+            id: me.id,
+            name: me.name.clone(),
+            username: me.username.clone(),
+            phone: me.phone.clone(),
+            photo_id: me.photo_id.clone(),
+        }
+    }
 }
 
 /// Which screen the frontend should show.
@@ -66,12 +122,29 @@ struct Connection {
     updates: Option<mpsc::Receiver<UpdatesLike>>,
     update_task: Option<JoinHandle<()>>,
     me: Option<Me>,
+    /// Last known state of the update task, written by it on every connect
+    /// or drop, read by `accounts_list`.
+    online: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// One signed-in (or signing-in) account: everything the single-account
+/// `Telegram` used to hold per connection, plus its login state and paths.
+struct Account {
+    slot: String,
+    connection: Option<Connection>,
+    login: Login,
+    ui: Arc<UiSink>,
 }
 
 struct Inner {
     keys: Option<ApiKeys>,
-    connection: Option<Connection>,
-    login: Login,
+    accounts: HashMap<String, Account>,
+    /// The slot existing commands address; empty until an account is ready.
+    active: String,
+    /// The pending login in progress, if any: `pending-<n>`.
+    adding: Option<String>,
+    /// Guards the throttled unread recompute (see `refresh_unread`).
+    unread_checked: Option<std::time::Instant>,
 }
 
 /// What the chat commands need; cheap to clone out of the lock so network
@@ -88,54 +161,167 @@ pub struct DialogCursor {
     pub loaded: usize,
 }
 
-pub struct Telegram {
+pub struct Accounts {
     config_dir: PathBuf,
     data_dir: PathBuf,
+    /// The root of the per-account media trees (`<cache_dir>` is already
+    /// `<app cache>/media`, inside the WebView's asset scope).
+    cache_dir: PathBuf,
     inner: Mutex<Inner>,
+    /// The app, for tray tooltips and per-sink notifications; set once at
+    /// start-up.
+    app: OnceLock<tauri::AppHandle>,
+    /// The window's channel, attached by `subscribe`; handed to every
+    /// account sink as it is created.
+    window_channel: std::sync::Mutex<Option<tauri::ipc::Channel<Vec<crate::updates::UiEventEnvelope>>>>,
     /// Separate from `inner` so paging dialogs does not block other commands.
     pub dialog_cursor: Mutex<Option<DialogCursor>>,
     /// Downloaded thumbnails and avatars.
-    pub cache_dir: PathBuf,
     pub downloads: Arc<Semaphore>,
-    /// Where live events for the window go.
-    pub ui: Arc<UiSink>,
     /// Files uploaded for an album and not sent yet, by their upload token.
     pub uploads: std::sync::Mutex<std::collections::HashMap<String, grammers_client::media::Uploaded>>,
     /// Privacy switches (ghost mode, anti-delete); shared with the background
-    /// update task, hence the `Arc`.
+    /// update tasks, hence the `Arc`.
     pub settings: Arc<Settings>,
 }
 
-impl Telegram {
+/// The old name of the manager, kept so the command wrappers (and their
+/// `State<'_, Telegram>` signatures) read exactly as before.
+pub type Telegram = Accounts;
+
+/// `<data_dir>/accounts/<slot>/` — every account's home on disk.
+pub fn account_dir(data_dir: &Path, slot: &str) -> PathBuf {
+    data_dir.join(ACCOUNTS_DIR).join(slot)
+}
+
+/// `<cache_dir>/media/<slot>/…` — an account's pictures, inside the asset
+/// scope the WebView already serves.
+pub fn media_dir(cache_dir: &Path, slot: &str) -> PathBuf {
+    cache_dir.join(slot)
+}
+
+/// Reads `account.json` from an account directory, if it is intact.
+fn read_account_file(home: &Path) -> Option<AccountFile> {
+    let raw = std::fs::read(home.join(ACCOUNT_FILE)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn write_account_file(home: &Path, account: &AccountFile) -> Result<(), UiError> {
+    std::fs::create_dir_all(home)?;
+    let raw = serde_json::to_vec_pretty(account).map_err(UiError::internal)?;
+    std::fs::write(home.join(ACCOUNT_FILE), raw)?;
+    Ok(())
+}
+
+/// The first free `pending-<n>`: one login at a time, but a crashed run may
+/// have left `pending-1` behind.
+fn next_pending(data_dir: &Path) -> Result<String, UiError> {
+    let accounts = data_dir.join(ACCOUNTS_DIR);
+    std::fs::create_dir_all(&accounts)?;
+    for n in 1.. {
+        let slot = format!("{PENDING_PREFIX}{n}");
+        if !account_dir(data_dir, &slot).exists() {
+            return Ok(slot);
+        }
+    }
+    Err(UiError::internal("no free pending slot"))
+}
+
+fn wrong_stage() -> UiError {
+    UiError::new("WRONG_STAGE", "this login step is no longer pending")
+}
+
+/// Stands in for the unread callback when no app handle exists (tests).
+fn noop() {}
+
+impl Accounts {
     pub fn new(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
         let keys = config::load_keys(&config_dir);
         let settings = Arc::new(Settings::new(config_dir.clone()));
         Self {
             config_dir,
             data_dir,
+            cache_dir,
             inner: Mutex::new(Inner {
                 keys,
-                connection: None,
-                login: Login::Idle,
+                accounts: HashMap::new(),
+                active: String::new(),
+                adding: None,
+                unread_checked: None,
             }),
+            app: OnceLock::new(),
+            window_channel: std::sync::Mutex::new(None),
             dialog_cursor: Mutex::new(None),
-            cache_dir,
             downloads: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
-            ui: Arc::new(UiSink::default()),
             uploads: Default::default(),
             settings,
         }
     }
 
+    /// The tray and the notification plugin need the app handle; set once
+    /// from `setup`.
+    pub fn set_app(&self, app: tauri::AppHandle) {
+        let _ = self.app.set(app);
+    }
+
+    /// Connects every account found on disk, so all of them are online (and
+    /// ringing) from the start — with the window closed to the tray too.
+    pub async fn connect_all(&self) {
+        let mut inner = self.inner.lock().await;
+        // Task 10 migrates a legacy single-account install into the layout;
+        // until then only directories under accounts/ count.
+        for slot in self.known_slots() {
+            let account = self.ensure_account(&mut inner, &slot);
+            if account.connection.is_none() {
+                // `current_for` asks Telegram whether the stored session
+                // still authorizes; a revoked one is simply asked to log in
+                // again, and never gets an update task.
+                let _ = self.current_for(&mut inner, &slot).await;
+            }
+        }
+        self.pick_active(&mut inner);
+        updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
+    }
+
+    /// The slot the existing commands talk to, or an error if nobody is
+    /// signed in.
+    fn active_slot(&self, inner: &Inner) -> Result<String, UiError> {
+        if inner.active.is_empty() {
+            return Err(UiError::new("NOT_AUTHORIZED", "not signed in"));
+        }
+        Ok(inner.active.clone())
+    }
+
     pub async fn state(&self) -> Result<UiState, UiError> {
         let mut inner = self.inner.lock().await;
-        self.current(&mut inner).await
+        self.state_locked(&mut inner).await
+    }
+
+    async fn state_locked(&self, inner: &mut Inner) -> Result<UiState, UiError> {
+        // A login in progress has the screen, whatever is behind it. With
+        // no active account, the accounts on disk come first (startup may
+        // still be connecting them); only a truly empty install falls
+        // through to the first-run login slot "0".
+        let slot = match &inner.adding {
+            Some(slot) => slot.clone(),
+            None if inner.active.is_empty() => {
+                self.pick_active(inner);
+                if inner.active.is_empty() {
+                    "0".to_owned()
+                } else {
+                    inner.active.clone()
+                }
+            }
+            None => inner.active.clone(),
+        };
+        self.current_for(inner, &slot).await
     }
 
     /// Handles for an authorized account, or an error if nobody is signed in.
     pub async fn handles(&self) -> Result<Handles, UiError> {
         let mut inner = self.inner.lock().await;
-        let connection = self.connect(&mut inner)?;
+        let slot = self.active_slot(&inner)?;
+        let connection = self.connect(&mut inner, &slot)?;
         if connection.me.is_none() {
             return Err(UiError::new("NOT_AUTHORIZED", "not signed in"));
         }
@@ -152,21 +338,22 @@ impl Telegram {
 
         let mut inner = self.inner.lock().await;
         if inner.keys.as_ref() == Some(&keys) {
-            return self.current(&mut inner).await;
+            return self.state_locked(&mut inner).await;
         }
 
-        // Authorization keys are bound to the api_id they were created with.
-        self.forget_account(&mut inner).await?;
+        // Authorization keys are bound to the api_id they were created with,
+        // so every account's session goes, not just the active one's.
+        self.forget_all_accounts(&mut inner).await?;
         // Telegram only validates the keys when a login code is requested
         // (API_ID_INVALID), so nothing more can be checked at this point.
         config::save_keys(&self.config_dir, &keys)?;
         inner.keys = Some(keys);
-        self.current(&mut inner).await
+        self.state_locked(&mut inner).await
     }
 
     pub async fn clear_keys(&self) -> Result<UiState, UiError> {
         let mut inner = self.inner.lock().await;
-        self.forget_account(&mut inner).await?;
+        self.forget_all_accounts(&mut inner).await?;
         config::clear_keys(&self.config_dir)?;
         inner.keys = None;
         Ok(UiState::NeedKeys)
@@ -186,9 +373,13 @@ impl Telegram {
             Some(keys) => keys.api_hash.clone(),
             None => return Ok(UiState::NeedKeys),
         };
-        let client = self.connect(&mut inner)?.client.clone();
+        // Login commands address the pending login when one exists; with
+        // none they drive the first account (or the first run's fresh one).
+        let slot = self.login_slot(&mut inner);
+        let client = self.connect(&mut inner, &slot)?.client.clone();
         let token = client.request_login_code(&phone, &api_hash).await?;
-        inner.login = Login::CodeSent {
+        let account = self.ensure_account(&mut inner, &slot);
+        account.login = Login::CodeSent {
             token,
             phone: phone.clone(),
         };
@@ -197,24 +388,28 @@ impl Telegram {
 
     pub async fn submit_code(&self, code: &str) -> Result<UiState, UiError> {
         let mut inner = self.inner.lock().await;
-        let Login::CodeSent { token, phone } = std::mem::replace(&mut inner.login, Login::Idle)
+        let slot = self.login_slot(&mut inner);
+        let Login::CodeSent { token, phone } = std::mem::replace(
+            &mut self.ensure_account(&mut inner, &slot).login,
+            Login::Idle,
+        )
         else {
             return Err(wrong_stage());
         };
-        let client = self.connect(&mut inner)?.client.clone();
+        let client = self.connect(&mut inner, &slot)?.client.clone();
 
         match client.sign_in(&token, code.trim()).await {
-            Ok(_) => self.current(&mut inner).await,
+            Ok(_) => self.ready(&mut inner, &slot).await,
             Err(SignInError::PasswordRequired(password_token)) => {
                 let hint = password_token.hint().map(str::to_owned);
-                inner.login = Login::PasswordNeeded(password_token);
+                self.ensure_account(&mut inner, &slot).login = Login::PasswordNeeded(password_token);
                 Ok(UiState::NeedPassword { hint })
             }
             Err(err) => {
                 let err = UiError::from(err);
                 // An expired code cannot be retried; anything else can.
                 if err.code != "PHONE_CODE_EXPIRED" {
-                    inner.login = Login::CodeSent { token, phone };
+                    self.ensure_account(&mut inner, &slot).login = Login::CodeSent { token, phone };
                 }
                 Err(err)
             }
@@ -223,15 +418,20 @@ impl Telegram {
 
     pub async fn submit_password(&self, password: &str) -> Result<UiState, UiError> {
         let mut inner = self.inner.lock().await;
-        let Login::PasswordNeeded(token) = std::mem::replace(&mut inner.login, Login::Idle) else {
+        let slot = self.login_slot(&mut inner);
+        let Login::PasswordNeeded(token) = std::mem::replace(
+            &mut self.ensure_account(&mut inner, &slot).login,
+            Login::Idle,
+        )
+        else {
             return Err(wrong_stage());
         };
-        let client = self.connect(&mut inner)?.client.clone();
+        let client = self.connect(&mut inner, &slot)?.client.clone();
 
         match client.check_password(token, password).await {
-            Ok(_) => self.current(&mut inner).await,
+            Ok(_) => self.ready(&mut inner, &slot).await,
             Err(SignInError::InvalidPassword(token)) => {
-                inner.login = Login::PasswordNeeded(token);
+                self.ensure_account(&mut inner, &slot).login = Login::PasswordNeeded(token);
                 Err(UiError::new("PASSWORD_INVALID", "invalid password"))
             }
             // The token is consumed by the attempt, so the login starts over.
@@ -241,32 +441,273 @@ impl Telegram {
 
     pub async fn back_to_phone(&self) -> Result<UiState, UiError> {
         let mut inner = self.inner.lock().await;
-        inner.login = Login::Idle;
-        self.current(&mut inner).await
+        let slot = self.login_slot(&mut inner);
+        self.ensure_account(&mut inner, &slot).login = Login::Idle;
+        self.state_locked(&mut inner).await
     }
 
+    /// The legacy single-account sign-out: the active account out of the
+    /// server, out of the disk and out of the list.
     pub async fn sign_out(&self) -> Result<UiState, UiError> {
         let mut inner = self.inner.lock().await;
-        if let Some(connection) = &inner.connection {
-            // Only forget the session locally once Telegram has revoked it,
-            // otherwise it would stay active with no way to reach it.
-            connection.client.sign_out().await?;
-        }
-        self.forget_account(&mut inner).await?;
-        self.current(&mut inner).await
+        let slot = self.active_slot(&inner)?;
+        self.logout_locked(&mut inner, &slot).await?;
+        self.state_locked(&mut inner).await
     }
 
-    /// Resolves the screen to show, connecting and asking Telegram whether
-    /// the stored session is still authorized when needed.
-    async fn current(&self, inner: &mut Inner) -> Result<UiState, UiError> {
+    /// `accounts_add`: opens a pending login slot and hands the login
+    /// screens to it. The old keys-phone-code flow is unchanged; it simply
+    /// writes into `pending-<n>` instead of the (not yet existing) account.
+    pub async fn accounts_add(&self) -> Result<UiState, UiError> {
+        let mut inner = self.inner.lock().await;
+        if inner.adding.is_some() {
+            return self.state_locked(&mut inner).await;
+        }
+        let slot = next_pending(&self.data_dir)?;
+        std::fs::create_dir_all(account_dir(&self.data_dir, &slot))?;
+        self.ensure_account(&mut inner, &slot);
+        inner.adding = Some(slot);
+        self.state_locked(&mut inner).await
+    }
+
+    /// `accounts_cancel_add`: wipes the pending login and returns to the
+    /// active account's screen.
+    pub async fn accounts_cancel_add(&self) -> Result<UiState, UiError> {
+        let mut inner = self.inner.lock().await;
+        let Some(slot) = inner.adding.take() else {
+            return self.state_locked(&mut inner).await;
+        };
+        self.forget_account(&mut inner, &slot).await?;
+        self.state_locked(&mut inner).await
+    }
+
+    /// `accounts_switch`: the chosen account becomes the one every existing
+    /// command addresses, connected if it was not yet.
+    pub async fn accounts_switch(&self, slot: &str) -> Result<UiState, UiError> {
+        let mut inner = self.inner.lock().await;
+        if !inner.accounts.contains_key(slot) && !self.known_slots().contains(&slot.to_owned()) {
+            return Err(UiError::new("ACCOUNT_UNKNOWN", "no such account"));
+        }
+        self.ensure_account(&mut inner, slot);
+        inner.active = slot.to_owned();
+        *self.dialog_cursor.lock().await = None;
+        self.state_locked(&mut inner).await
+    }
+
+    /// `accounts_list`: the accounts on disk, with per-account unread, never
+    /// connecting the offline ones just to count.
+    pub fn accounts_list(&self) -> Vec<AccountInfo> {
+        let online: HashMap<String, bool> = match self.inner.try_lock() {
+            Ok(inner) => inner
+                .accounts
+                .iter()
+                .map(|(slot, account)| {
+                    (
+                        slot.clone(),
+                        // Online means the update task is alive and the
+                        // connection last reported being up.
+                        account
+                            .connection
+                            .as_ref()
+                            .is_some_and(|conn| {
+                                conn.update_task.is_some()
+                                    && conn.online.load(std::sync::atomic::Ordering::Relaxed)
+                            }),
+                    )
+                })
+                .collect(),
+            // A busy login does not make the list wrong, only stale.
+            Err(_) => HashMap::new(),
+        };
+        let mut list: Vec<AccountInfo> = self
+            .known_slots()
+            .into_iter()
+            .filter_map(|slot| {
+                let home = account_dir(&self.data_dir, &slot);
+                let account = read_account_file(&home)?;
+                let unread = store::open(home.join(DB_FILE))
+                    .ok()
+                    .and_then(|db| {
+                        db.lock()
+                            .ok()
+                            .and_then(|conn| cache::unread_unmuted(&conn).ok())
+                    })
+                    .unwrap_or(0);
+                Some(AccountInfo {
+                    online: online.get(&slot).copied().unwrap_or(false),
+                    slot,
+                    user_id: account.id,
+                    name: account.name,
+                    username: account.username,
+                    phone: account.phone,
+                    photo_id: account.photo_id,
+                    unread,
+                })
+            })
+            .collect();
+        // Slots are user IDs, so this is a stable order for the drawer.
+        list.sort_by(|a, b| a.user_id.cmp(&b.user_id));
+        list
+    }
+
+    /// `accounts_logout`: server sign-out for the slot, then its directories
+    /// are erased. If it was the active account, another becomes active (or
+    /// the app is back at the phone screen).
+    pub async fn accounts_logout(&self, slot: &str) -> Result<UiState, UiError> {
+        let mut inner = self.inner.lock().await;
+        self.logout_locked(&mut inner, slot).await?;
+        self.state_locked(&mut inner).await
+    }
+
+    /// The tray/title-bar number: unread in unmuted dialogs, summed over
+    /// every account on disk.
+    pub fn unread_total(&self) -> u32 {
+        self.known_slots()
+            .into_iter()
+            .filter_map(|slot| {
+                let db = store::open(account_dir(&self.data_dir, &slot).join(DB_FILE)).ok()?;
+                let conn = db.lock().ok()?;
+                cache::unread_unmuted(&conn).ok()
+            })
+            .sum()
+    }
+
+    /// The active account's own `cache_dir`, as the media commands use it.
+    /// A pending login or the first-run scratch slot gets its own tree too,
+    /// so nothing ever lands in the shared root.
+    pub fn cache_dir(&self) -> PathBuf {
+        let slot = self
+            .inner
+            .try_lock()
+            .map(|inner| match &inner.adding {
+                Some(slot) => slot.clone(),
+                None if inner.active.is_empty() => "0".to_owned(),
+                None => inner.active.clone(),
+            })
+            .unwrap_or_else(|_| "0".to_owned());
+        media_dir(&self.cache_dir, &slot)
+    }
+
+    /// Points every account's sink at the window's channel (the one
+    /// `subscribe` received). Accounts created later pick it up in
+    /// `ensure_account`.
+    pub fn attach_ui(&self, channel: tauri::ipc::Channel<Vec<crate::updates::UiEventEnvelope>>) {
+        self.window_channel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(channel.clone());
+        if let Ok(inner) = self.inner.try_lock() {
+            for account in inner.accounts.values() {
+                account.ui.attach(channel.clone());
+            }
+        }
+    }
+
+    pub fn set_active_chat(&self, peer_id: Option<i64>) {
+        if let Ok(inner) = self.inner.try_lock() {
+            if let Some(slot) = inner.accounts.get(&inner.active) {
+                slot.ui.set_active_chat(peer_id);
+            }
+        }
+    }
+
+    // ---- internals ------------------------------------------------------
+
+    /// The account directories on disk, pending logins excluded.
+    fn known_slots(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(self.data_dir.join(ACCOUNTS_DIR)) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_dir())
+            .filter(|entry| {
+                !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(PENDING_PREFIX))
+            })
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect()
+    }
+
+    /// The slot the login commands drive: a pending login when one exists,
+    /// otherwise the active account, or the first-run slot "0" that the very
+    /// first login writes into (and that adopting renames away).
+    fn login_slot(&self, inner: &mut Inner) -> String {
+        if let Some(slot) = &inner.adding {
+            return slot.clone();
+        }
+        if inner.active.is_empty() {
+            // Accounts on disk win over the scratch slot: a re-login (say
+            // after a revoked session) goes to the existing account.
+            self.pick_active(inner);
+        }
+        if !inner.active.is_empty() {
+            return inner.active.clone();
+        }
+        // First run: a stable scratch slot that `adopt` renames once the
+        // user id is known.
+        "0".to_owned()
+    }
+
+    /// The account record for `slot`, created (with its sink) on first use.
+    fn ensure_account<'a>(&self, inner: &'a mut Inner, slot: &str) -> &'a mut Account {
+        inner
+            .accounts
+            .entry(slot.to_owned())
+            .or_insert_with(|| {
+                let name = read_account_file(&account_dir(&self.data_dir, slot))
+                    .map(|account| account.name)
+                    .unwrap_or_default();
+                let ui = Arc::new(UiSink::with_account(slot, &name));
+                // Notifications come straight from the update task, so the
+                // sink needs the app handle too.
+                if let Some(app) = self.app.get() {
+                    ui.set_app(app.clone());
+                }
+                // A window that subscribed before this account existed gets
+                // its events too.
+                if let Some(channel) = self
+                    .window_channel
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                {
+                    ui.attach(channel);
+                }
+                Account {
+                    slot: slot.to_owned(),
+                    connection: None,
+                    login: Login::Idle,
+                    ui,
+                }
+            })
+    }
+
+    /// The first account becomes active when none is; used at startup and
+    /// after a logout.
+    fn pick_active(&self, inner: &mut Inner) {
+        if !inner.active.is_empty() && inner.accounts.contains_key(&inner.active) {
+            return;
+        }
+        inner.active = self
+            .known_slots()
+            .into_iter()
+            .min()
+            .unwrap_or_default();
+    }
+
+    /// Resolves the screen for `slot`, connecting and asking Telegram
+    /// whether the stored session is still authorized when needed.
+    async fn current_for(&self, inner: &mut Inner, slot: &str) -> Result<UiState, UiError> {
         if inner.keys.is_none() {
             return Ok(UiState::NeedKeys);
         }
-        match &inner.login {
+        // A login mid-flow owns the screen for this slot.
+        match &self.ensure_account(inner, slot).login {
             Login::CodeSent { phone, .. } => {
-                return Ok(UiState::NeedCode {
-                    phone: phone.clone(),
-                });
+                return Ok(UiState::NeedCode { phone: phone.clone() });
             }
             Login::PasswordNeeded(token) => {
                 return Ok(UiState::NeedPassword {
@@ -276,47 +717,211 @@ impl Telegram {
             Login::Idle => {}
         }
 
-        let connection = self.connect(inner)?;
+        let connection = self.connect(inner, slot)?;
         if let Some(me) = &connection.me {
             return Ok(UiState::Ready { me: me.clone() });
         }
         if !connection.client.is_authorized().await? {
             return Ok(UiState::NeedPhone);
         }
-        let user = connection.client.get_me().await?;
-        let me = Me {
+        let me = self.fetch_me(&connection.client).await?;
+        let connection = self.connect(inner, slot)?;
+        connection.me = Some(me.clone());
+        // The freshly loaded `me` unlocks the update task.
+        self.start_updates(inner, slot);
+        write_account_file(
+            &account_dir(&self.data_dir, slot),
+            &AccountFile::from(&me),
+        )?;
+        self.refresh_unread(inner);
+        Ok(UiState::Ready { me })
+    }
+
+    async fn fetch_me(&self, client: &Client) -> Result<Me, UiError> {
+        let user = client.get_me().await?;
+        Ok(Me {
             id: user.id().bare_id().unwrap_or_default(),
             name: user.full_name(),
             username: user.username().map(str::to_owned),
             phone: user.phone().map(str::to_owned),
             photo_id: user.photo().map(|photo| photo.photo_id.to_string()),
+        })
+    }
+
+    /// The `Ready` path of a login: adopt the account's directory under its
+    /// real user id, then hand the screen over.
+    async fn ready(&self, inner: &mut Inner, slot: &str) -> Result<UiState, UiError> {
+        let me = {
+            let connection = self.connect(inner, slot)?;
+            self.fetch_me(&connection.client).await?
         };
-        connection.me = Some(me.clone());
-        if let Some(receiver) = connection.updates.take() {
-            connection.update_task = Some(async_runtime::spawn(updates::run(
-                connection.client.clone(),
-                receiver,
-                Arc::clone(&connection.db),
-                Arc::clone(&self.ui),
-                Arc::clone(&self.settings),
-                self.cache_dir.clone(),
-                Arc::clone(&self.downloads),
-            )));
+        let final_slot = me.id.to_string();
+        self.adopt(inner, slot, me).await?;
+        // The adopt dropped the old connection; resolving the state for the
+        // final slot reconnects from the renamed path (one is_authorized
+        // round-trip, which the fresh session passes) and starts its
+        // update task.
+        self.current_for(inner, &final_slot).await
+    }
+
+    /// A finished login: the account's directory moves from its scratch
+    /// slot (`pending-<n>` or the first-run "0") to the real user id, and
+    /// the connection is rebuilt from the new path. The reconnect is lazy —
+    /// the next `connect` opens it — so this part runs offline too.
+    async fn adopt(&self, inner: &mut Inner, slot: &str, me: Me) -> Result<Me, UiError> {
+        let final_slot = me.id.to_string();
+        let from = account_dir(&self.data_dir, slot);
+        let to = account_dir(&self.data_dir, &final_slot);
+        // A finished "add another account" ends with the window looking at
+        // the new account (the drawer switches back); every other adopt is
+        // the first run or a re-login, where the adopted account is the
+        // only one anyway.
+        let was_adding = inner.adding.as_deref() == Some(slot);
+        if slot != final_slot {
+            // Windows refuses to rename a directory whose database is open:
+            // stop the pool task first and drop the Db, then rename.
+            self.disconnect(inner, slot).await;
+            std::fs::create_dir_all(to.parent().expect("accounts parent"))?;
+            if from.exists() {
+                std::fs::rename(&from, &to)?;
+            } else {
+                std::fs::create_dir_all(&to)?;
+            }
+            // The media cache follows the database (the media files are not
+            // held open, so the rename always works).
+            let media_from = media_dir(&self.cache_dir, slot);
+            let media_to = media_dir(&self.cache_dir, &final_slot);
+            if media_from.is_dir() {
+                let _ = std::fs::rename(&media_from, &media_to);
+            }
+            // The scratch record continues under its final name, with a sink
+            // tagged (and titled) for the account it now is.
+            if let Some(mut account) = inner.accounts.remove(slot) {
+                account.slot = final_slot.clone();
+                let ui = Arc::new(UiSink::with_account(&final_slot, &me.name));
+                if let Some(app) = self.app.get() {
+                    ui.set_app(app.clone());
+                }
+                if let Some(channel) = self
+                    .window_channel
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                {
+                    ui.attach(channel);
+                }
+                account.ui = ui;
+                inner.accounts.insert(final_slot.clone(), account);
+            }
+            if inner.adding.as_deref() == Some(slot) {
+                inner.adding = None;
+            }
         }
+        write_account_file(&to, &AccountFile::from(&me))?;
+        if was_adding
+            || inner.active.is_empty()
+            || !inner.accounts.contains_key(&inner.active)
+        {
+            inner.active = final_slot.clone();
+        }
+        updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
+        self.refresh_unread(inner);
+        Ok(me)
+    }
+
+    /// Test seam for `adopt`: the network part (get_me) is the caller's
+    /// business, the rename is not. `adopt_pending` performs stop → rename →
+    /// reconnect bookkeeping with the id handed to it.
+    pub async fn adopt_pending(
+        &self,
+        me_id: i64,
+        name: &str,
+        username: Option<&str>,
+        phone: Option<&str>,
+        photo_id: Option<&str>,
+    ) -> Result<UiState, UiError> {
+        let mut inner = self.inner.lock().await;
+        let slot = inner
+            .adding
+            .clone()
+            .ok_or_else(|| UiError::new("WRONG_STAGE", "no login in progress"))?;
+        let me = Me {
+            id: me_id,
+            name: name.to_owned(),
+            username: username.map(str::to_owned),
+            phone: phone.map(str::to_owned),
+            photo_id: photo_id.map(str::to_owned),
+        };
+        let me = self.adopt(&mut inner, &slot, me).await?;
         Ok(UiState::Ready { me })
     }
 
-    /// Returns the live connection, creating it on first use. Sockets are
-    /// opened lazily by the pool, so this does not touch the network.
-    fn connect<'a>(&self, inner: &'a mut Inner) -> Result<&'a mut Connection, UiError> {
+    /// Starts (or restarts) the update task of a connected, authorized
+    /// account.
+    fn start_updates(&self, inner: &mut Inner, slot: &str) {
+        let Some(account) = inner.accounts.get_mut(slot) else {
+            return;
+        };
+        let Some(connection) = &mut account.connection else {
+            return;
+        };
+        if connection.update_task.is_some() || connection.me.is_none() {
+            return;
+        }
+        let Some(receiver) = connection.updates.take() else {
+            return;
+        };
+        // The update task tells the manager when the unread total may have
+        // moved; reaching back through the app keeps `run` free of the
+        // manager's type. Runs on the async runtime: no lock is held here.
+        let on_unread: Box<dyn Fn() + Send> = match self.app.get() {
+            Some(app) => {
+                let app = app.clone();
+                Box::new(move || {
+                    let app = app.clone();
+                    async_runtime::spawn(async move {
+                        use tauri::Manager;
+                        if let Some(tg) = app.try_state::<Telegram>() {
+                            tg.recompute_unread();
+                        }
+                    });
+                })
+            }
+            None => Box::new(noop),
+        };
+        connection.update_task = Some(async_runtime::spawn(updates::run(
+            connection.client.clone(),
+            receiver,
+            Arc::clone(&connection.db),
+            Arc::clone(&account.ui),
+            Arc::clone(&self.settings),
+            media_dir(&self.cache_dir, slot),
+            Arc::clone(&self.downloads),
+            Arc::clone(&connection.online),
+            on_unread,
+        )));
+    }
+
+    /// Returns the live connection of `slot`, creating it on first use.
+    /// Sockets are opened lazily by the pool, so this does not touch the
+    /// network.
+    fn connect<'a>(
+        &self,
+        inner: &'a mut Inner,
+        slot: &str,
+    ) -> Result<&'a mut Connection, UiError> {
         let keys = inner
             .keys
             .as_ref()
-            .ok_or_else(|| UiError::new("KEYS_MISSING", "API keys are not set"))?;
+            .ok_or_else(|| UiError::new("KEYS_MISSING", "API keys are not set"))?
+            .clone();
 
-        if inner.connection.is_none() {
-            let (db, session) = self.open_session()?;
-            let session = Arc::new(session);
+        let account = self.ensure_account(inner, slot);
+        if account.connection.is_none() {
+            let home = account_dir(&self.data_dir, slot);
+            std::fs::create_dir_all(&home)?;
+            let db = store::open(home.join(DB_FILE))?;
+            let session = Arc::new(SqliteSession::load(Arc::clone(&db)).map_err(UiError::internal)?);
             let params = ConnectionParams {
                 app_version: env!("CARGO_PKG_VERSION").to_owned(),
                 // The default policy sleeps through flood waits of up to a
@@ -335,7 +940,7 @@ impl Telegram {
                 updates,
             } = SenderPool::with_configuration(Arc::clone(&session), keys.api_id, params);
 
-            inner.connection = Some(Connection {
+            account.connection = Some(Connection {
                 client: Client::new(handle),
                 session,
                 db,
@@ -343,56 +948,140 @@ impl Telegram {
                 updates: Some(updates),
                 update_task: None,
                 me: None,
+                online: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
         }
-        inner
+        Ok(account
             .connection
             .as_mut()
-            .ok_or_else(|| UiError::internal("connection unavailable"))
+            .expect("connection was just created"))
     }
 
-    fn open_session(&self) -> Result<(Db, SqliteSession), UiError> {
-        std::fs::create_dir_all(&self.data_dir)?;
-        let db = store::open(self.data_dir.join(DB_FILE))?;
-        let session = SqliteSession::load(Arc::clone(&db)).map_err(UiError::internal)?;
-        Ok((db, session))
-    }
-
-    /// Stops the network task and returns the session it was using.
-    async fn disconnect(&self, inner: &mut Inner) -> Option<Arc<SqliteSession>> {
-        inner.login = Login::Idle;
+    /// Stops `slot`'s network tasks and drops its open database.
+    async fn disconnect(&self, inner: &mut Inner, slot: &str) {
         *self.dialog_cursor.lock().await = None;
-        let connection = inner.connection.take()?;
-        if let Some(task) = connection.update_task {
+        let Some(account) = inner.accounts.get_mut(slot) else {
+            return;
+        };
+        account.login = Login::Idle;
+        let Some(mut connection) = account.connection.take() else {
+            return;
+        };
+        if let Some(task) = connection.update_task.take() {
             task.abort();
             let _ = task.await;
         }
         connection.client.disconnect();
-        connection.pool_task.abort();
-        // Wait until the runner has really stopped using the session.
-        let _ = connection.pool_task.await;
-        Some(connection.session)
+        let Connection { pool_task, .. } = connection;
+        pool_task.abort();
+        // Wait until the runner has really stopped using the session, then
+        // drop the rest (the Db first of all): closing the SQLite files is
+        // what lets Windows rename (or delete) the directory afterwards.
+        let _ = pool_task.await;
     }
 
-    /// Drops the connection and erases everything tied to the account.
-    async fn forget_account(&self, inner: &mut Inner) -> Result<(), UiError> {
-        let session = match self.disconnect(inner).await {
-            Some(session) => session,
-            None => Arc::new(self.open_session()?.1),
-        };
-        session.wipe().map_err(UiError::internal)?;
-        // Cached pictures belong to the account too.
-        match std::fs::remove_dir_all(&self.cache_dir) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
-            _ => Ok(()),
+    /// Drops `slot`'s connection and erases everything tied to the account.
+    async fn forget_account(&self, inner: &mut Inner, slot: &str) -> Result<(), UiError> {
+        self.disconnect(inner, slot).await;
+        inner.accounts.remove(slot);
+        if inner.active == slot {
+            inner.active.clear();
         }
+        if inner.adding.as_deref() == Some(slot) {
+            inner.adding = None;
+        }
+        // Cached pictures belong to the account too.
+        for dir in [account_dir(&self.data_dir, slot), media_dir(&self.cache_dir, slot)] {
+            match std::fs::remove_dir_all(&dir) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+                _ => {}
+            }
+        }
+        updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
+        self.pick_active(inner);
+        self.refresh_unread(inner);
+        Ok(())
+    }
+
+    /// `save_keys`/`clear_keys`: the auth keys are bound to the api_id, so
+    /// every session on disk is wiped (accounts and pending alike).
+    async fn forget_all_accounts(&self, inner: &mut Inner) -> Result<(), UiError> {
+        let slots: Vec<String> = inner
+            .accounts
+            .keys()
+            .cloned()
+            .chain(self.known_slots())
+            .chain(inner.adding.clone())
+            .collect();
+        for slot in &slots {
+            self.forget_account(inner, slot).await?;
+        }
+        inner.accounts.clear();
+        inner.active.clear();
+        inner.adding = None;
+        updates::set_account_count(0);
+        Ok(())
+    }
+
+    /// Server sign-out and full erase of `slot` (account or pending).
+    async fn logout_locked(&self, inner: &mut Inner, slot: &str) -> Result<(), UiError> {
+        if let Some(account) = inner.accounts.get(slot) {
+            if let Some(connection) = &account.connection {
+                // Only forget the session locally once Telegram has revoked
+                // it, otherwise it would stay active with no way to reach it.
+                connection.client.sign_out().await?;
+            }
+        }
+        self.forget_account(inner, slot).await
+    }
+
+    /// Recomputes the tray unread total, at most once per second: a burst
+    /// of new messages costs one sweep, not one per event.
+    fn refresh_unread(&self, inner: &mut Inner) {
+        let now = std::time::Instant::now();
+        if inner
+            .unread_checked
+            .is_some_and(|last| now.duration_since(last) < UNREAD_EVERY)
+        {
+            return;
+        }
+        inner.unread_checked = Some(now);
+        let total = self.unread_total();
+        crate::mem::UNREAD.store(total, std::sync::atomic::Ordering::Relaxed);
+        if let Some(app) = self.app_handle() {
+            crate::tray::set_unread(&app, total);
+        }
+    }
+
+    fn app_handle(&self) -> Option<tauri::AppHandle> {
+        self.app.get().cloned()
     }
 }
 
-impl Telegram {
-    /// Bytes of downloaded pictures, avatars and media kept on disk.
+impl Accounts {
+    /// The sink of the account the window is looking at: upload progress
+    /// bars belong to the chat that started the upload.
+    pub fn active_ui(&self) -> Arc<UiSink> {
+        if let Ok(inner) = self.inner.try_lock() {
+            if let Some(account) = inner.accounts.get(&inner.active) {
+                return Arc::clone(&account.ui);
+            }
+        }
+        Arc::new(UiSink::with_account("", ""))
+    }
+
+    /// Recomputes the unread total now (the frontend calls `set_unread`
+    /// after its list changed); the one-second throttle may still apply.
+    pub fn recompute_unread(&self) {
+        if let Ok(mut inner) = self.inner.try_lock() {
+            self.refresh_unread(&mut inner);
+        }
+    }
+
+    /// Bytes of downloaded pictures, avatars and media kept on disk, for
+    /// the active account's cache tree.
     pub fn cache_size(&self) -> u64 {
-        fn walk(dir: &std::path::Path) -> u64 {
+        fn walk(dir: &Path) -> u64 {
             let Ok(entries) = std::fs::read_dir(dir) else {
                 return 0;
             };
@@ -405,13 +1094,13 @@ impl Telegram {
                 })
                 .sum()
         }
-        walk(&self.cache_dir)
+        walk(&self.cache_dir())
     }
 
-    /// Deletes downloaded media; it is fetched again when needed. Files in
-    /// use (a video playing right now) are skipped.
+    /// Deletes the active account's downloaded media; it is fetched again
+    /// when needed. Files in use (a video playing right now) are skipped.
     pub fn clear_cache(&self) {
-        fn walk(dir: &std::path::Path) {
+        fn walk(dir: &Path) {
             let Ok(entries) = std::fs::read_dir(dir) else {
                 return;
             };
@@ -425,17 +1114,64 @@ impl Telegram {
                 }
             }
         }
-        walk(&self.cache_dir);
+        walk(&self.cache_dir());
     }
-}
-
-fn wrong_stage() -> UiError {
-    UiError::new("WRONG_STAGE", "this login step is no longer pending")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::chats::DialogRow;
+    use crate::updates::UiEventEnvelope;
+
+    /// A fresh temp tree per test: parallel tests must not share one.
+    fn tree(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oxigram-tg-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dialog_row(id: i64, unread: i32, muted: bool) -> DialogRow {
+        DialogRow {
+            id,
+            kind: "user".into(),
+            title: format!("chat {id}"),
+            last_text: "hi".into(),
+            last_date: 100,
+            last_outgoing: false,
+            last_id: 1,
+            unread,
+            pinned: false,
+            archived: false,
+            photo_id: None,
+            read_outbox: 0,
+            unread_reactions: 0,
+            muted,
+            contact: false,
+            bot: false,
+            presence: None,
+        }
+    }
+
+    /// A dialog list with one unread unmuted chat, one unread muted chat and
+    /// one read chat, so the sums have something to miss.
+    fn seed_dialogs(db: &Db) {
+        let mut conn = db.lock().unwrap();
+        cache::save_dialogs(
+            &mut conn,
+            0,
+            &[
+                dialog_row(1, 2, false),
+                dialog_row(2, 5, true),
+                dialog_row(3, 0, false),
+            ],
+        )
+        .unwrap();
+    }
 
     /// Talks to Telegram's production servers, so it only runs on request:
     /// `cargo test -- --ignored`.
@@ -472,6 +1208,169 @@ mod tests {
         assert!(config::load_keys(&dir.join("config")).is_none());
 
         drop(telegram);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `accounts_add` → `pending-1` exists → an authorized session lands in
+    /// it → `adopt_pending` renames it to `accounts/<id>` and writes
+    /// `account.json`. The network part (get_me) is the caller's business;
+    /// the rename itself must work fully offline.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adding_slot_lifecycle() {
+        let dir = tree("lifecycle");
+        let accounts = Accounts::new(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache").join("media"),
+        );
+
+        // No keys, no accounts: the add flow still works (keys are asked
+        // first, exactly like the very first login).
+        assert!(matches!(
+            accounts.accounts_add().await,
+            Ok(UiState::NeedKeys)
+        ));
+        assert!(account_dir(&dir.join("data"), "pending-1").is_dir());
+
+        // A second add while one is in flight reuses the same pending slot.
+        assert!(matches!(
+            accounts.accounts_add().await,
+            Ok(UiState::NeedKeys)
+        ));
+        assert!(!account_dir(&dir.join("data"), "pending-2").exists());
+
+        // Simulate a finished login: a session with a home DC row (what
+        // `is_authorized` looks at) sits in the pending database, and its
+        // media cache has a file in it.
+        let pending = account_dir(&dir.join("data"), "pending-1");
+        let db = store::open(pending.join(DB_FILE)).unwrap();
+        db.lock()
+            .unwrap()
+            .execute("INSERT INTO dc_home VALUES (2)", [])
+            .unwrap();
+        drop(db);
+        let pending_media = media_dir(&dir.join("cache").join("media"), "pending-1");
+        std::fs::create_dir_all(pending_media.join("avatars")).unwrap();
+        std::fs::write(pending_media.join("avatars").join("1_2.jpg"), b"x").unwrap();
+
+        accounts
+            .adopt_pending(77, "Jane", Some("jane"), Some("+1555"), None)
+            .await
+            .unwrap();
+
+        let home = account_dir(&dir.join("data"), "77");
+        assert!(home.is_dir(), "pending-1 must be renamed to accounts/77");
+        assert!(!pending.exists(), "the pending directory must be gone");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(home.join(ACCOUNT_FILE)).unwrap()).unwrap();
+        assert_eq!(saved["id"], 77);
+        assert_eq!(saved["name"], "Jane");
+        assert_eq!(saved["username"], "jane");
+        assert_eq!(saved["phone"], "+1555");
+        // The media tree moves with the database.
+        assert_eq!(
+            std::fs::read(media_dir(&dir.join("cache").join("media"), "77").join("avatars").join("1_2.jpg")).unwrap(),
+            b"x"
+        );
+        assert!(!pending_media.exists());
+
+        // Cancelling an abandoned login wipes its directory.
+        assert!(matches!(
+            accounts.accounts_add().await,
+            Ok(UiState::NeedKeys)
+        ));
+        assert!(account_dir(&dir.join("data"), "pending-1").is_dir());
+        accounts.accounts_cancel_add().await.unwrap();
+        assert!(!account_dir(&dir.join("data"), "pending-1").exists());
+
+        drop(accounts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two UiSinks with different account tags attached to one channel: the
+    /// envelopes that come out must carry the account each sink was built
+    /// with, so the window can tell whose chat the event belongs to.
+    #[test]
+    fn events_are_tagged_with_their_account() {
+        // The real window end: a tauri Channel delivering serialized batches.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let channel = {
+            let seen = std::sync::Arc::clone(&seen);
+            tauri::ipc::Channel::<Vec<UiEventEnvelope>>::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                    if let Ok(batch) = serde_json::from_str::<Vec<serde_json::Value>>(&json) {
+                        for envelope in batch {
+                            let account = envelope["account"].as_str().unwrap_or("").to_owned();
+                            let event = envelope["event"].clone();
+                            seen.lock().unwrap().push((account, event));
+                        }
+                    }
+                }
+                Ok(())
+            })
+        };
+        let alice = UiSink::with_account("111", "Alice");
+        let bob = UiSink::with_account("222", "Bob");
+
+        // `subscribe` hands the one window channel to every account's sink.
+        alice.attach(channel.clone());
+        bob.attach(channel);
+        alice.send(vec![UiEvent::Connection { online: true }]);
+        bob.send(vec![UiEvent::Connection { online: false }]);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "111");
+        assert_eq!(seen[0].1["type"], "connection");
+        assert_eq!(seen[0].1["online"], true);
+        assert_eq!(seen[1].0, "222");
+        assert_eq!(seen[1].1["type"], "connection");
+        assert_eq!(seen[1].1["online"], false);
+    }
+
+    /// Unread for the tray is the sum over accounts of unread messages in
+    /// unmuted dialogs; muted unread must not leak into the total.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unread_total_sums_accounts() {
+        let dir = tree("unread");
+        let accounts = Accounts::new(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache").join("media"),
+        );
+
+        // Two account directories with seeded databases, never connected.
+        for slot in ["111", "222"] {
+            let home = account_dir(&dir.join("data"), slot);
+            std::fs::create_dir_all(&home).unwrap();
+            let db = store::open(home.join(DB_FILE)).unwrap();
+            seed_dialogs(&db);
+            write_account_file(
+                &home,
+                &AccountFile {
+                    id: slot.parse().unwrap(),
+                    name: format!("account {slot}"),
+                    username: None,
+                    phone: None,
+                    photo_id: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let list = accounts.accounts_list();
+        assert_eq!(list.len(), 2, "accounts_list must read both directories");
+        assert_eq!(
+            accounts.unread_total(),
+            4,
+            "2 unmuted per account, muted excluded"
+        );
+        for info in &list {
+            assert_eq!(info.unread, 2, "per-account unread must skip muted dialogs");
+            assert!(!info.online, "a never-connected account is offline");
+        }
+
+        drop(accounts);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
