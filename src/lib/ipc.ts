@@ -628,6 +628,13 @@ export function messageImageUrl(peerId: number, messageId: number): Promise<stri
   );
 }
 
+/** The preserved attachment of a deleted message; never downloads from Telegram. */
+export function deletedMediaUrl(peerId: number, messageId: number): Promise<string> {
+  return cachedUrl(`d:${peerId}:${messageId}`, () =>
+    invoke<string>("deleted_media_path", { peerId, messageId }),
+  );
+}
+
 /** Who wants to hear about a running full-file download, by cache key. */
 const fileProgress = new Map<string, Set<(bytes: number) => void>>();
 

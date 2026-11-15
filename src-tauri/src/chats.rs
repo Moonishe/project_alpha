@@ -13,7 +13,6 @@ use serde::Serialize;
 use crate::error::UiError;
 use crate::media;
 use crate::service;
-use crate::settings::AppSettings;
 use crate::store::Db;
 use crate::store::chats::{self as cache, DialogRow, MessageRow, Presence};
 use crate::tg::{DialogCursor, Handles, Telegram};
@@ -122,8 +121,15 @@ pub async fn history(
         rows.push(message_row(&message, peer_id));
     }
 
-    with_db(&handles.db, |conn| {
-        cache::sync_history_page(conn, false, peer_id, before_id, limit, &rows)
+    let save = tg.settings.get().save_deleted;
+    let rows = with_db(&handles.db, |conn| {
+        cache::sync_history_page(conn, save, peer_id, before_id, limit, &rows)?;
+        // Anti-delete rows exist only in the cache, not in Telegram's page.
+        if save {
+            cache::load_messages(conn, peer_id, before_id, limit)
+        } else {
+            Ok(rows)
+        }
     })?;
     Ok(rows)
 }
@@ -346,7 +352,7 @@ pub async fn message_file(
     let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
     // Download under another name so an interrupted file is never played.
     let partial = path.with_extension("part");
-    let result = download_to(&handles, &media, &partial, progress).await;
+    let result = download_to(&handles.client, &media, &partial, progress).await;
     if result.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
@@ -354,6 +360,28 @@ pub async fn message_file(
     std::fs::rename(&partial, &path)?;
     trim_cache(&dir, FILE_CACHE_LIMIT, &path);
     Ok(path_string(path))
+}
+
+/// Returns only an already-preserved copy: Telegram cannot supply the original
+/// after deletion, and this command must never trigger a network download.
+pub async fn deleted_media_path(
+    tg: &Telegram,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<String, UiError> {
+    use rusqlite::{OptionalExtension, params};
+
+    let Handles { db, .. } = tg.handles().await?;
+    with_db(&db, |conn| {
+        conn.query_row(
+            "SELECT media_path FROM messages WHERE peer_id = ?1 AND id = ?2",
+            params![peer_id, message_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+    })?
+    .flatten()
+    .ok_or_else(|| UiError::new("MEDIA_EMPTY", "not saved"))
 }
 
 /// Videos and audio kept for replay; beyond this the oldest go first.
@@ -390,8 +418,8 @@ fn trim_cache(dir: &std::path::Path, limit: u64, keep: &std::path::Path) {
 /// Downloads `media` to `path`, several 512 KB chunks at a time (as
 /// official clients do: one request after another is slow on a far data
 /// centre), reporting the bytes received so far. Memory stays at a few chunks.
-async fn download_to(
-    handles: &Handles,
+pub(crate) async fn download_to(
+    client: &grammers_client::Client,
     media: &grammers_client::media::Media,
     path: &std::path::Path,
     progress: impl Fn(u64),
@@ -407,7 +435,7 @@ async fn download_to(
     let Some(size) = media.size().map(|size| size as u64).filter(|size| *size > CHUNK) else {
         // Small or of unknown size: one request after another is fine.
         let mut file = std::io::BufWriter::new(file);
-        let mut download = handles.client.iter_download(media);
+        let mut download = client.iter_download(media);
         let mut done = 0;
         while let Some(chunk) = download.next().await? {
             file.write_all(&chunk)?;
@@ -433,8 +461,7 @@ async fn download_to(
             if index >= parts {
                 return Ok::<(), UiError>(());
             }
-            let chunk = handles
-                .client
+            let chunk = client
                 .iter_download(media)
                 .skip_chunks(index)
                 .next()
@@ -490,7 +517,7 @@ pub async fn save_file(
             .map(|ext| format!("{}.", ext.to_string_lossy()))
             .unwrap_or_default()
     ));
-    if let Err(err) = download_to(&handles, &media, &partial, |_| {}).await {
+    if let Err(err) = download_to(&handles.client, &media, &partial, |_| {}).await {
         let _ = std::fs::remove_file(&partial);
         return Err(err);
     }

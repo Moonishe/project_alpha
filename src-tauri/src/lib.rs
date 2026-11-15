@@ -5,6 +5,7 @@ mod config;
 mod error;
 mod markup;
 mod media;
+mod media_copy;
 mod mem;
 mod service;
 mod settings;
@@ -86,6 +87,7 @@ pub fn run() {
             commands::avatar,
             commands::custom_emoji,
             commands::message_file,
+            commands::deleted_media_path,
             commands::save_file,
             commands::peer_info,
             commands::peer_presence,

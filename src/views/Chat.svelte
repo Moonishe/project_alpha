@@ -6,6 +6,7 @@
     videoInfo,
     dayKey,
     describeError,
+    deletedMediaUrl,
     dialogTitle,
     formatDay,
     formatDuration,
@@ -104,6 +105,7 @@
 
   // Oldest first, the order they are drawn in.
   let messages = $state.raw<Message[]>([]);
+  let saveDeleted = $state(false);
   let loading = $state(true);
   let loadingOlder = $state(false);
   /** The server has nothing older than what is shown. */
@@ -291,9 +293,11 @@
     viewerBytes = 0;
     if (!message.playable) return;
     try {
-      const src = await messageFileUrl(message.peerId, message.id, (bytes) => {
-        if (viewer === opened) viewerBytes = bytes;
-      });
+      const src = message.deleted && message.mediaPath
+        ? await deletedMediaUrl(message.peerId, message.id)
+        : await messageFileUrl(message.peerId, message.id, (bytes) => {
+            if (viewer === opened) viewerBytes = bytes;
+          });
       // Ignore the result if the user closed the viewer or opened another file.
       if (viewer === opened) viewer = { ...opened, src, loading: false };
     } catch (err) {
@@ -305,7 +309,9 @@
     if (audio[message.id]) return;
     audio[message.id] = { src: "", loading: true, error: "" };
     try {
-      const src = await messageFileUrl(message.peerId, message.id);
+      const src = message.deleted && message.mediaPath
+        ? await deletedMediaUrl(message.peerId, message.id)
+        : await messageFileUrl(message.peerId, message.id);
       audio[message.id] = { src, loading: false, error: "" };
     } catch (err) {
       audio[message.id] = { src: "", loading: false, error: describeError(err) };
@@ -586,10 +592,12 @@
     const forEveryone = hasOwnMessageIds(peerId) || (job.checkbox !== "" && checked);
     try {
       await api.deleteMessages(peerId, job.ids, forEveryone);
-      const gone = new Set(job.ids);
-      messages = messages.filter((message) => !gone.has(message.id));
-      if (replyTo && gone.has(replyTo.id)) replyTo = null;
-      if (editing && gone.has(editing.id)) cancelCompose();
+      applyDeletion(job.ids);
+      if (!saveDeleted) {
+        const gone = new Set(job.ids);
+        if (replyTo && gone.has(replyTo.id)) replyTo = null;
+        if (editing && gone.has(editing.id)) cancelCompose();
+      }
     } catch (err) {
       error = describeError(err);
     }
@@ -738,6 +746,11 @@
       () => {},
     );
     try {
+      saveDeleted = (await api.getSettings()).saveDeleted;
+    } catch {
+      // Off is the safe fallback: a deleted row disappears as in plain Telegram.
+    }
+    try {
       messages = (await api.cachedHistory(peerId, null, PAGE)).reverse();
       await scrollToBottom();
     } catch {
@@ -812,6 +825,21 @@
     if (messages.some((existing) => existing.id === message.id)) return false;
     messages = [...messages, message];
     return true;
+  }
+
+  /** The deletion event carries no anti-delete flag, so mirror the current setting. */
+  function applyDeletion(ids: number[]) {
+    const gone = new Set(ids);
+    if (saveDeleted) {
+      const deletedAt = Math.floor(Date.now() / 1000);
+      messages = messages.map((message) =>
+        gone.has(message.id)
+          ? { ...message, deleted: true, deletedAt: message.deletedAt ?? deletedAt }
+          : message,
+      );
+    } else {
+      messages = messages.filter((message) => !gone.has(message.id));
+    }
   }
 
   /** Live events from Telegram, routed here by Main while this chat is open. */
@@ -942,8 +970,7 @@
     } else if (event.type === "deleted") {
       const here = event.peerId === peerId || (event.peerId === null && !hasOwnMessageIds(peerId));
       if (!here) return;
-      const gone = new Set(event.ids);
-      messages = messages.filter((message) => !gone.has(message.id));
+      applyDeletion(event.ids);
     }
   }
 
@@ -1136,6 +1163,7 @@
 
       {#each items as item, index (item.key)}
         {@const message = item.first}
+        {@const itemDeleted = item.parts.some((part) => part.deleted)}
         {@const previous = items[index - 1]?.first}
         {#if !previous || dayKey(previous.date) !== dayKey(message.date)}
           <p class="day"><span>{formatDay(message.date)}</span></p>
@@ -1145,19 +1173,22 @@
         {/if}
 
         {#if message.kind === "service"}
-          <p class="note service"><span>{message.text || kindLabel(message.kind)}</span></p>
+          <p class="note service" class:deleted={itemDeleted}>
+            <span>{message.text || kindLabel(message.kind)}{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}</span>
+          </p>
         {:else if message.kind === "sticker" && hasImage(message)}
           <div
             class="sticker"
             role="article"
             data-key={item.key}
             class:selected={selected.has(item.key)}
+            class:deleted={itemDeleted}
             onclickcapture={(event) => selectClick(event, item)}
             oncontextmenu={(event) => messageMenu(event, item)}
             class:out={item.out}
           >
             <MessageImage {message} />
-            <span class="meta">{formatTime(message.date)}{@render ticks(message)}</span>
+            <span class="meta">{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{formatTime(message.date)}{@render ticks(message)}</span>
           </div>
         {:else}
           {@const pictures = item.parts.filter(hasImage)}
@@ -1168,6 +1199,7 @@
             role="article"
             data-key={item.key}
             class:selected={selected.has(item.key)}
+            class:deleted={itemDeleted}
             onclickcapture={(event) => selectClick(event, item)}
             oncontextmenu={(event) => messageMenu(event, item)}
             class:out={item.out}
@@ -1300,16 +1332,16 @@
                       {/each}
                     </div>
                     <span class="meta"
-                      >{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+                      >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
                     >
                   </div>
                 {:else}<span class="meta"
-                  >{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+                  >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
                 >{/if}
               </div>
             {:else}
               <span class="meta"
-                >{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+                >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
               >
             {/if}
           </div>
@@ -1549,6 +1581,21 @@
   .sticker.selected {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
+  }
+
+  .message.deleted,
+  .sticker.deleted,
+  .service.deleted {
+    opacity: 0.5;
+  }
+
+  .deleted-chip {
+    margin-right: 5px;
+    padding: 1px 4px;
+    border: 1px solid currentColor;
+    border-radius: 4px;
+    font-size: 10px;
+    line-height: 1;
   }
 
   header {

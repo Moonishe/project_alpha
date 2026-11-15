@@ -96,7 +96,7 @@ pub struct Telegram {
     pub dialog_cursor: Mutex<Option<DialogCursor>>,
     /// Downloaded thumbnails and avatars.
     pub cache_dir: PathBuf,
-    pub downloads: Semaphore,
+    pub downloads: Arc<Semaphore>,
     /// Where live events for the window go.
     pub ui: Arc<UiSink>,
     /// Files uploaded for an album and not sent yet, by their upload token.
@@ -120,7 +120,7 @@ impl Telegram {
             }),
             dialog_cursor: Mutex::new(None),
             cache_dir,
-            downloads: Semaphore::new(PARALLEL_DOWNLOADS),
+            downloads: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
             ui: Arc::new(UiSink::default()),
             uploads: Default::default(),
             settings,
@@ -298,6 +298,9 @@ impl Telegram {
                 receiver,
                 Arc::clone(&connection.db),
                 Arc::clone(&self.ui),
+                Arc::clone(&self.settings),
+                self.cache_dir.clone(),
+                Arc::clone(&self.downloads),
             )));
         }
         Ok(UiState::Ready { me })
