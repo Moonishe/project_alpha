@@ -64,19 +64,30 @@ impl MediaInfo {
 }
 
 pub fn describe(message: &Message) -> MediaInfo {
+    describe_with(message, false)
+}
+
+/// Same as `describe`, but when `allow_ephemeral` is true the TTL gate on
+/// images and playable formats is skipped: the user opted into keeping
+/// self-destructing media, so a downloadable picture and file extension are
+/// produced for it just like for ordinary media.
+pub fn describe_with(message: &Message, allow_ephemeral: bool) -> MediaInfo {
     if message.action().is_some() {
         return MediaInfo::plain("service");
     }
     match message.media() {
         // A link preview is still an ordinary text message.
         None | Some(Media::WebPage(_)) => MediaInfo::plain("text"),
-        Some(Media::Photo(photo)) => MediaInfo {
-            file_ext: photo.raw.ttl_seconds.is_none().then_some("jpg"),
-            image: photo_image(&photo.raw),
-            ..MediaInfo::plain("photo")
-        },
-        Some(Media::Document(document)) => document_info(&document.raw),
-        Some(Media::Sticker(sticker)) => document_info(&sticker.document.raw),
+        Some(Media::Photo(photo)) => {
+            let gated = photo.raw.ttl_seconds.is_some() && !allow_ephemeral;
+            MediaInfo {
+                file_ext: (!gated).then_some("jpg"),
+                image: if gated { None } else { photo_image(&photo.raw) },
+                ..MediaInfo::plain("photo")
+            }
+        }
+        Some(Media::Document(document)) => document_info_with(&document.raw, allow_ephemeral),
+        Some(Media::Sticker(sticker)) => document_info_with(&sticker.document.raw, allow_ephemeral),
         Some(Media::Contact(_)) => MediaInfo::plain("contact"),
         Some(Media::Poll(_)) => MediaInfo::plain("poll"),
         Some(Media::Geo(_) | Media::GeoLive(_) | Media::Venue(_)) => MediaInfo::plain("location"),
@@ -188,7 +199,7 @@ fn photo_image(media: &tl::types::MessageMediaPhoto) -> Option<ImageSource> {
     })
 }
 
-fn document_info(media: &tl::types::MessageMediaDocument) -> MediaInfo {
+fn document_info_with(media: &tl::types::MessageMediaDocument, allow_ephemeral: bool) -> MediaInfo {
     let Some(tl::enums::Document::Document(document)) = &media.document else {
         return MediaInfo::plain("document");
     };
@@ -243,7 +254,8 @@ fn document_info(media: &tl::types::MessageMediaDocument) -> MediaInfo {
         }
         .into()
     };
-    let image = if media.ttl_seconds.is_some() {
+    let gated = media.ttl_seconds.is_some() && !allow_ephemeral;
+    let image = if gated {
         None
     } else if is_sticker && mime == "image/webp" {
         // A static sticker is itself a small image: show the real thing.
@@ -272,7 +284,7 @@ fn document_info(media: &tl::types::MessageMediaDocument) -> MediaInfo {
 
     // Formats the WebView can play. Anything else stays a plain file row.
     let file_ext = match (kind, mime) {
-        _ if media.ttl_seconds.is_some() => None,
+        _ if gated => None,
         ("video" | "gif" | "round", "video/mp4") => Some("mp4"),
         ("video" | "gif", "video/webm") => Some("webm"),
         // Video stickers loop like GIFs; animated (Lottie) ones stay a frame.

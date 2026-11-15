@@ -265,7 +265,10 @@ pub async fn message_image(tg: &Telegram, peer_id: i64, message_id: i32) -> Resu
         .next()
         .flatten()
         .ok_or_else(no_picture)?;
-    let source = media::describe(&message).image.ok_or_else(no_picture)?;
+    // TTL media has no `image` source by default; when the user opted into
+    // keeping it, lift the TTL gate so the picture is fetched like any other.
+    let allow_ttl = allow_ephemeral_download(&tg.settings.get());
+    let source = media::describe_with(&message, allow_ttl).image.ok_or_else(no_picture)?;
     let path = dir.join(format!("{peer_id}_{message_id}.{}", source.ext));
     media::fetch(&handles.client, &source, &path).await?;
     Ok(path_string(path))
@@ -345,7 +348,9 @@ pub async fn message_file(
         .next()
         .flatten()
         .ok_or_else(no_picture)?;
-    let ext = media::describe(&message).file_ext.ok_or_else(no_picture)?;
+    // Lift the TTL gate when the user opted into keeping self-destructing media.
+    let allow_ttl = allow_ephemeral_download(&tg.settings.get());
+    let ext = media::describe_with(&message, allow_ttl).file_ext.ok_or_else(no_picture)?;
     let media = message.media().ok_or_else(no_picture)?;
 
     std::fs::create_dir_all(&dir)?;
@@ -1135,7 +1140,17 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         deleted: false,
         deleted_at: None,
         media_path: None,
+        // Self-destructing (TTL / view-once) media: the chip in the UI tells
+        // the user why the picture behaves differently.
+        ephemeral: message.media().map(|m| media::is_ephemeral(&m)).unwrap_or(false),
     }
+}
+
+/// Whether downloading self-destructing media is permitted: only when the
+/// user opted into keeping TTL media (`save_ttl`). Plain Telegram behaviour
+/// is to refuse, so the default (off) keeps the gate closed.
+pub fn allow_ephemeral_download(settings: &crate::settings::AppSettings) -> bool {
+    settings.save_ttl
 }
 
 pub fn dialog_id(id: PeerId) -> i64 {
@@ -1225,5 +1240,19 @@ mod ghost_tests {
         assert!(!send_read(&settings(true), 1, false));
         // On, but the chat is excepted by hand: the receipt goes out again.
         assert!(send_read(&settings(true), 1, true));
+    }
+}
+
+#[cfg(test)]
+mod ttl_tests {
+    use super::allow_ephemeral_download;
+    use crate::settings::AppSettings;
+
+    #[test]
+    fn ephemeral_download_is_gated_by_save_ttl() {
+        // Off: behave like plain Telegram — self-destructing media is refused.
+        assert!(!allow_ephemeral_download(&AppSettings { save_ttl: false, ..Default::default() }));
+        // On: the user opted into keeping TTL media, so the download proceeds.
+        assert!(allow_ephemeral_download(&AppSettings { save_ttl: true, ..Default::default() }));
     }
 }
