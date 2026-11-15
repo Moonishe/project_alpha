@@ -28,6 +28,17 @@ pub struct AppSettings {
     pub save_ttl: bool,
 }
 
+/// What actually goes into `settings.json`: the switches plus the account to
+/// reopen into. `AppSettings` (what the commands return) stays four booleans.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsFile {
+    #[serde(flatten)]
+    values: AppSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_slot: Option<String>,
+}
+
 impl AppSettings {
     /// The key crosses the IPC boundary, where the same switch is spelled
     /// both ways: the file on disk (and so the frontend's `AppSettings`)
@@ -50,11 +61,9 @@ pub struct Settings {
     /// Read from disk once, then kept here; the file only changes through
     /// this app, so the copy stays valid.
     cached: Mutex<Option<AppSettings>>,
-    /// The account the app reopens into. Reserved for multi-account (Task 10),
-    /// which adds a getter/setter and persists it; no command may touch it
-    /// until then, so it is private and not written to the file yet.
-    #[allow(dead_code)]
-    active_slot: Option<String>,
+    /// The account the app reopens into (multi-account). Persisted in the
+    /// file beside the switches; commands never see it.
+    active_slot: Mutex<Option<String>>,
 }
 
 impl Settings {
@@ -62,7 +71,7 @@ impl Settings {
         Self {
             path: config_dir.join(FILE_NAME),
             cached: Mutex::new(None),
-            active_slot: None,
+            active_slot: Mutex::new(None),
         }
     }
 
@@ -71,18 +80,43 @@ impl Settings {
         if cached.is_none() {
             // A missing or corrupt file is not an error: everything is off,
             // exactly like a first run, and the next `set` rewrites the file.
-            *cached = Some(load(&self.path));
+            *cached = Some(load(&self.path).values);
         }
         cached.unwrap()
     }
 
     pub fn set(&self, key: &str, value: bool) -> Result<AppSettings, UiError> {
         let mut cached = self.lock();
-        let mut current = cached.unwrap_or_else(|| load(&self.path));
+        let mut current = cached.unwrap_or_else(|| load(&self.path).values);
         current.set_value(key, value)?;
-        save(&self.path, &current)?;
+        save(&self.path, &current, &*self.slot_lock())?;
         *cached = Some(current);
         Ok(current)
+    }
+
+    /// The account the app last showed; `None` until the first switch.
+    pub fn active_slot(&self) -> Option<String> {
+        let mut slot = self.slot_lock();
+        if slot.is_none() {
+            // Reads the whole small file; the switches ride along in memory.
+            *slot = load(&self.path).active_slot;
+        }
+        slot.clone()
+    }
+
+    /// Remembers `slot` as the account to reopen into.
+    pub fn set_active_slot(&self, slot: &str) {
+        let mut remembered = self.slot_lock();
+        let current = self.get();
+        if save(&self.path, &current, &Some(slot.to_owned())).is_ok() {
+            *remembered = Some(slot.to_owned());
+        }
+    }
+
+    fn slot_lock(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.active_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<AppSettings>> {
@@ -96,18 +130,22 @@ impl Settings {
 
 /// Tolerates unknown fields (and a corrupt file), so an older binary still
 /// opens a newer file and defaults apply where values are missing.
-fn load(path: &Path) -> AppSettings {
+fn load(path: &Path) -> SettingsFile {
     fs::read(path)
         .ok()
         .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default()
 }
 
-fn save(path: &Path, values: &AppSettings) -> Result<(), UiError> {
+fn save(path: &Path, values: &AppSettings, active_slot: &Option<String>) -> Result<(), UiError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let raw = serde_json::to_vec_pretty(values).map_err(UiError::internal)?;
+    let file = SettingsFile {
+        values: *values,
+        active_slot: active_slot.clone(),
+    };
+    let raw = serde_json::to_vec_pretty(&file).map_err(UiError::internal)?;
     fs::write(path, raw)?;
     Ok(())
 }
