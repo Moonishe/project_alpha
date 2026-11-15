@@ -1,6 +1,7 @@
 //! Live updates: one task reads Telegram's update stream, keeps the local
 //! cache in step and forwards what the window needs to redraw.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,10 +12,12 @@ use grammers_session::types::PeerId;
 use grammers_session::updates::UpdatesLike;
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{sleep, timeout};
 
 use crate::chats::{self, PeerSummary};
+use crate::media_copy;
+use crate::settings::Settings;
 use crate::store::Db;
 use crate::store::chats::{self as cache, MessageRow, Presence};
 
@@ -181,7 +184,15 @@ impl UiSink {
     }
 }
 
-pub async fn run(client: Client, receiver: mpsc::Receiver<UpdatesLike>, db: Db, ui: Arc<UiSink>) {
+pub async fn run(
+    client: Client,
+    receiver: mpsc::Receiver<UpdatesLike>,
+    db: Db,
+    ui: Arc<UiSink>,
+    settings: Arc<Settings>,
+    cache_dir: PathBuf,
+    downloads: Arc<Semaphore>,
+) {
     // Missed messages are not replayed: every chat is refetched when opened.
     let configuration = UpdatesConfiguration { catch_up: false };
     let mut stream = match client.stream_updates(receiver, configuration).await {
@@ -216,14 +227,18 @@ pub async fn run(client: Client, receiver: mpsc::Receiver<UpdatesLike>, db: Db, 
             online = true;
             events.push(UiEvent::Connection { online: true });
         }
-        events.extend(apply(&db, first));
+        events.extend(apply(
+            &db, first, &client, &settings, &cache_dir, &downloads,
+        ));
         notify_new(&ui, &db, &events);
         // Gather whatever else arrives right away into the same batch.
         while events.len() < MAX_BATCH {
             match timeout(BATCH_WINDOW, stream.next()).await {
                 Ok(Ok(update)) => {
                     let start = events.len();
-                    events.extend(apply(&db, update));
+                    events.extend(apply(
+                        &db, update, &client, &settings, &cache_dir, &downloads,
+                    ));
                     notify_new(&ui, &db, &events[start..]);
                 }
                 _ => break,
@@ -266,7 +281,14 @@ fn notification_text(message: &MessageRow) -> String {
 }
 
 /// Applies one update to the cache and returns the event for the window.
-fn apply(db: &Db, update: Update) -> Option<UiEvent> {
+fn apply(
+    db: &Db,
+    update: Update,
+    client: &Client,
+    settings: &Settings,
+    cache_dir: &Path,
+    downloads: &Arc<Semaphore>,
+) -> Option<UiEvent> {
     match update {
         Update::NewMessage(message) => {
             let peer_id = chats::dialog_id(message.peer_id());
@@ -287,7 +309,56 @@ fn apply(db: &Db, update: Update) -> Option<UiEvent> {
                 .and_then(PeerId::channel)
                 .map(chats::dialog_id);
             let ids = deletion.into_messages();
-            store(db, |conn| cache::delete_messages(conn, false, peer_id, &ids));
+            let save = settings.get().save_deleted;
+            if save {
+                store(db, |conn| cache::mark_messages_deleted(conn, peer_id, &ids));
+
+                // Outside channels the update has no chat ID; cached rows do.
+                let mut targets = Vec::new();
+                if let Some(peer_id) = peer_id {
+                    targets.push((peer_id, ids.clone()));
+                } else {
+                    use rusqlite::{OptionalExtension, params};
+                    match db.lock() {
+                        Ok(conn) => {
+                            for id in &ids {
+                                match conn
+                                    .query_row(
+                                        "SELECT peer_id FROM messages WHERE id = ?1 AND peer_id > ?2",
+                                        params![id, -1_000_000_000_000_i64],
+                                        |row| row.get::<_, i64>(0),
+                                    )
+                                    .optional()
+                                {
+                                    Ok(Some(peer_id)) => targets.push((peer_id, vec![*id])),
+                                    Ok(None) => {}
+                                    Err(err) => eprintln!("deleted media target lookup failed for {id}: {err}"),
+                                }
+                            }
+                        }
+                        Err(err) => eprintln!("deleted media target lock failed: {err}"),
+                    }
+                }
+                for (target_peer, target_ids) in targets {
+                    let client = client.clone();
+                    let db = Arc::clone(db);
+                    let cache_dir = cache_dir.to_path_buf();
+                    let downloads = Arc::clone(downloads);
+                    tauri::async_runtime::spawn(async move {
+                        media_copy::copy_deleted_media(
+                            &client,
+                            &cache_dir,
+                            &db,
+                            &downloads,
+                            target_peer,
+                            &target_ids,
+                        )
+                        .await;
+                    });
+                }
+            } else {
+                store(db, |conn| cache::delete_messages(conn, false, peer_id, &ids));
+            }
             Some(UiEvent::Deleted { peer_id, ids })
         }
         Update::Raw(raw) => raw_event(db, raw.raw),

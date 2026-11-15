@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { formatDuration, messageFileUrl, messageImageUrl, type Message } from "./ipc";
+  import { deletedMediaUrl, formatDuration, messageFileUrl, messageImageUrl, type Message } from "./ipc";
   import { settings } from "./settings.svelte";
 
   let {
@@ -38,7 +38,8 @@
       (entries) => {
         visible = entries.some((entry) => entry.isIntersecting);
         if (visible && !loopSrc) {
-          messageFileUrl(peerId, id).then(
+          const load = message.deleted && message.mediaPath ? deletedMediaUrl : messageFileUrl;
+          load(peerId, id).then(
             (url) => current && (loopSrc = url),
             () => {},
           );
@@ -72,7 +73,8 @@
       (entries) => {
         if (!entries.some((entry) => entry.isIntersecting)) return;
         observer.disconnect();
-        messageImageUrl(peerId, id).then(
+        const load = message.deleted && message.mediaPath ? deletedMediaUrl : messageImageUrl;
+        load(peerId, id).then(
           (url) => current && (src = url),
           () => current && (failed = true),
         );

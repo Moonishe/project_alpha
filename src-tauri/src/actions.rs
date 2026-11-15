@@ -226,7 +226,8 @@ pub async fn delete_messages(
         };
         handles.client.invoke(&request).await?;
     }
-    with_db(&handles.db, |conn| cache::delete_messages(conn, false, Some(peer_id), ids))?;
+    let save = tg.settings.get().save_deleted;
+    with_db(&handles.db, |conn| cache::delete_messages(conn, save, Some(peer_id), ids))?;
     Ok(())
 }
 

@@ -405,6 +405,15 @@ pub async fn message_file(
     .await
 }
 
+#[tauri::command]
+pub async fn deleted_media_path(
+    tg: State<'_, Telegram>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<String, UiError> {
+    chats::deleted_media_path(&tg, peer_id, message_id).await
+}
+
 /// Saves the attachment to the user's Downloads folder and returns its path.
 #[tauri::command]
 pub async fn save_file(
