@@ -94,6 +94,7 @@ pub fn run() {
             commands::set_active_chat,
             commands::set_unread,
             commands::send_file,
+            commands::send_voice,
             commands::upload_file,
             commands::send_album,
             commands::set_typing,

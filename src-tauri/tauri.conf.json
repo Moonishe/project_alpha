@@ -22,7 +22,7 @@
         "minHeight": 480,
         "theme": "Dark",
         "backgroundColor": "#0e1621",
-        "additionalBrowserArgs": "--in-process-gpu --disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
+        "additionalBrowserArgs": "--in-process-gpu --disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --use-fake-ui-for-media-stream"
       }
     ],
     "security": {
