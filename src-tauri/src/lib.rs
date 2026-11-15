@@ -11,6 +11,7 @@ mod store;
 mod tg;
 mod tray;
 mod updates;
+mod voice;
 mod webview;
 
 use tauri::Manager;

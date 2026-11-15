@@ -30,6 +30,13 @@ grammers-client = "~0.12.0"
 grammers-session = { version = "~0.12.0", default-features = false }
 rusqlite = { version = "0.42", features = ["bundled"] }
 tauri-plugin-notification = "2"
+# Voice notes are re-encoded to the one format Telegram plays everywhere
+# (OGG/Opus, 48 kHz mono, 32 kbit/s): symphonia demuxes whatever container a
+# recording arrives in, its 0.5 release has no Opus decoder so `opus` decodes
+# the packets and encodes the target stream, and `ogg` muxes the pages.
+symphonia = "0.5"
+opus = "0.3"
+ogg = "0.9"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
