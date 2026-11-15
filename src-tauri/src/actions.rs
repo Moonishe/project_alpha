@@ -537,6 +537,42 @@ pub async fn send_album(
     Ok(rows)
 }
 
+/// Sends a recorded voice note: converts the recording to OGG/Opus, uploads
+/// it, and marks it a voice message so every client draws the bubble with
+/// the waveform and the play button.
+pub async fn send_voice(
+    tg: &Telegram,
+    peer_id: i64,
+    reply_to: Option<i32>,
+    bytes: Vec<u8>,
+) -> Result<MessageRow, UiError> {
+    if bytes.is_empty() {
+        return Err(UiError::new("VOICE_EMPTY", "the recording is empty"));
+    }
+    let converted = crate::voice::convert(&bytes)?;
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let uploaded = upload(tg, &handles, "voice.ogg", "voice", converted.ogg).await?;
+
+    // grammers 0.12's `Attribute::Voice` carries both `duration` and
+    // `waveform` (media/attributes.rs), so the plain builder is enough — no
+    // raw `messages.sendMedia` needed for the waveform to reach Telegram.
+    // `mime_type` must be set before `document`, or the OGG guess from the
+    // name would not apply.
+    let message = grammers_client::message::InputMessage::new()
+        .reply_to(reply_to)
+        .mime_type("audio/ogg")
+        .document(uploaded)
+        .attribute(grammers_client::media::Attribute::Voice {
+            duration: std::time::Duration::from_secs(u64::from(converted.duration)),
+            waveform: Some(converted.waveform),
+        });
+    let sent = handles.client.send_message(peer, message).await?;
+    let row = chats::message_row(&sent, peer_id);
+    with_db(&handles.db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)))?;
+    Ok(row)
+}
+
 /// "seconds,width,height" of a video, as the window measured them.
 pub fn parse_video(value: &str) -> Option<(u64, i32, i32)> {
     let mut parts = value.split(',');
@@ -650,4 +686,27 @@ pub async fn search_global(
         });
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::send_voice;
+
+    /// The recording is rejected before any network is touched: a cancelled
+    /// recorder must not dial Telegram. The parse-level check is the part a
+    /// test can cover without a live connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_voice_rejects_empty_bytes() {
+        // A never-connected Telegram fails `handles()` with NOT_AUTHORIZED,
+        // so reaching VOICE_EMPTY first proves the check precedes the dial.
+        let dir = std::env::temp_dir().join(format!("oxigram-voice-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let err = send_voice(&tg, 1, None, Vec::new())
+            .await
+            .expect_err("empty bytes are rejected");
+        assert_eq!(err.code, "VOICE_EMPTY");
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

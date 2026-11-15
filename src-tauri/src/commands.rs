@@ -127,6 +127,29 @@ pub async fn send_file(
     actions::send_file(&tg, file, bytes.clone()).await
 }
 
+/// Sends a voice recording whose bytes are the raw request body; the chat and
+/// the replied-to message travel in headers, as with `send_file`.
+#[tauri::command]
+pub async fn send_voice(
+    tg: State<'_, Telegram>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<MessageRow, UiError> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(UiError::new("BAD_REQUEST", "expected recording bytes"));
+    };
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(decode_header)
+            .unwrap_or_default()
+    };
+    let peer: i64 = header("x-peer").parse().map_err(|_| UiError::new("BAD_REQUEST", "peer"))?;
+    let reply_to = header("x-reply-to").parse().ok();
+    actions::send_voice(&tg, peer, reply_to, bytes.clone()).await
+}
+
 /// Uploads one file of an album; `send_album` sends them together.
 #[tauri::command]
 pub async fn upload_file(tg: State<'_, Telegram>, request: tauri::ipc::Request<'_>) -> Done {

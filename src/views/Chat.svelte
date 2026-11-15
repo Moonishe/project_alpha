@@ -32,6 +32,7 @@
   import RichText from "../lib/RichText.svelte";
   import EmojiPicker from "../lib/EmojiPicker.svelte";
   import Confirm from "../lib/Confirm.svelte";
+  import VoiceRecorder from "../lib/VoiceRecorder.svelte";
   import { showToast } from "../lib/notify.svelte";
   import { openMenu, type MenuItem } from "../lib/menu.svelte";
 
@@ -157,6 +158,8 @@
   let replyTo = $state.raw<Message | null>(null);
   /** The message whose text is being edited in the input. */
   let editing = $state.raw<Message | null>(null);
+  /** A voice note is being recorded: the recorder replaces the footer. */
+  let recording = $state(false);
   /** What was typed before editing began; restored afterwards. */
   let savedDraft = "";
   let confirmDel = $state<{ ids: number[]; checkbox: string } | null>(null);
@@ -982,6 +985,23 @@
     }
   }
 
+  /** Sends the finished recording as a voice note. */
+  async function sendVoice(blob: Blob) {
+    recording = false;
+    error = "";
+    try {
+      const sent = await api.sendVoice(peerId, blob, replyTo?.id ?? null);
+      replyTo = null;
+      append(sent);
+      onsent(sent);
+      await scrollToBottom();
+    } catch (err) {
+      error = describeError(err);
+    } finally {
+      input?.focus();
+    }
+  }
+
   open();
 </script>
 
@@ -1342,6 +1362,9 @@
     </div>
   {/each}
 
+  {#if recording}
+    <VoiceRecorder onsend={sendVoice} oncancel={() => (recording = false)} />
+  {:else}
   <footer class:has-bar={editing || replyTo}>
     <button class="attach" onclick={() => fileInput?.click()} aria-label="Прикрепить файл" disabled={!!editing}>
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
@@ -1390,17 +1413,29 @@
       placeholder="Сообщение"
       maxlength="4096"
     ></textarea>
-    <button
-      class="send"
-      disabled={sending || draft.trim().length === 0}
-      onclick={send}
-      aria-label="Отправить"
-    >
-      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-        <path fill="currentColor" d="M3 20.5v-7l10-1.5-10-1.5v-7L22 12 3 20.5z" />
-      </svg>
-    </button>
+    {#if draft.trim() === "" && !editing}
+      <button class="send" onclick={() => (recording = true)} aria-label="Записать голосовое">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path
+            fill="currentColor"
+            d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V22h2v-3.08A7 7 0 0 0 19 12h-2z"
+          />
+        </svg>
+      </button>
+    {:else}
+      <button
+        class="send"
+        disabled={sending || draft.trim().length === 0}
+        onclick={send}
+        aria-label="Отправить"
+      >
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path fill="currentColor" d="M3 20.5v-7l10-1.5-10-1.5v-7L22 12 3 20.5z" />
+        </svg>
+      </button>
+    {/if}
   </footer>
+  {/if}
 </div>
 
 {#if picked}

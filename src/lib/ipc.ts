@@ -390,6 +390,17 @@ export const api = {
     invoke<void>("upload_file", new Uint8Array(await file.arrayBuffer()), {
       headers: { "x-name": encodeURIComponent(file.name || "file"), "x-token": token },
     }),
+  /**
+   * Sends a voice recording. The bytes go as the raw request body (no base64
+   * copy), like `sendFile`; the backend converts them to OGG/Opus.
+   */
+  sendVoice: async (peerId: number, blob: Blob, replyTo: number | null) =>
+    invoke<Message>("send_voice", new Uint8Array(await blob.arrayBuffer()), {
+      headers: {
+        "x-peer": String(peerId),
+        "x-reply-to": replyTo === null ? "" : String(replyTo),
+      },
+    }),
   sendAlbum: (
     peerId: number,
     items: { token: string; asPhoto: boolean; video: string }[],
@@ -472,6 +483,10 @@ const MESSAGES: Record<string, string> = {
   CHAT_WRITE_FORBIDDEN: "В этот чат нельзя писать.",
   USER_IS_BLOCKED: "Пользователь вас заблокировал.",
   WRONG_STAGE: "Этот шаг входа уже неактуален. Начните вход заново.",
+  NO_MIC: "Микрофон недоступен.",
+  MIC_DENIED: "Доступ к микрофону запрещён.",
+  VOICE_CONVERT_FAILED: "Не удалось обработать запись.",
+  VOICE_EMPTY: "Запись пустая.",
 };
 
 function isUiError(value: unknown): value is UiError {
