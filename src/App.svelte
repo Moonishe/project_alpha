@@ -9,11 +9,33 @@
 
   let ui = $state<UiState | null>(null);
   let startupError = $state<string | null>(null);
+  /** Whether a login screen on top of existing accounts can still be left. */
+  let hasAccounts = $state(false);
 
   async function load() {
     startupError = null;
     try {
       ui = await api.getState();
+    } catch (err) {
+      startupError = describeError(err);
+    }
+  }
+
+  // The login screens mean different things: the first-ever login, or adding
+  // another account on top of existing ones. Only in the second case does
+  // "Отменить" make sense — it drops the pending slot and returns to the
+  // account that was active before "Добавить аккаунт".
+  $effect(() => {
+    if (ui === null || ui.stage === "needKeys" || ui.stage === "ready") return;
+    api.accountsList().then(
+      (list) => (hasAccounts = list.length > 0),
+      () => {},
+    );
+  });
+
+  async function cancelAdd() {
+    try {
+      ui = await api.accountsCancelAdd();
     } catch (err) {
       startupError = describeError(err);
     }
@@ -62,6 +84,12 @@
   {:else if ui.stage === "ready"}
     <Main me={ui.me} onstate={(next) => (ui = next)} />
   {:else}
+    <section class="center add-account">
+      {#if hasAccounts}
+        <h2>Добавление аккаунта</h2>
+        <button class="link" onclick={cancelAdd}>Отменить</button>
+      {/if}
+    </section>
     <Login state={ui} onstate={(next) => (ui = next)} />
   {/if}
 </main>
@@ -83,5 +111,22 @@
     gap: 12px;
     padding: 24px;
     text-align: center;
+  }
+
+  /* Sits on top of the login card, fixed, so it does not shift the form. */
+  .add-account {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: auto;
+    justify-content: flex-start;
+    z-index: 1;
+  }
+
+  .add-account h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
   }
 </style>
