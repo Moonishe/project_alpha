@@ -27,7 +27,8 @@ toolkit, sometimes a bundled browser. Oxigram keeps only what is on screen.
 The network and the database live in a small Rust process; the interface is a
 plain Svelte page drawn by the WebView your OS already has. Close the window
 and the WebView is destroyed: Oxigram keeps receiving messages from the tray
-for about 5 MB.
+for about 5 MB. Every additional online account costs about 2–4 MB — no
+extra WebView appears.
 
 <div align="center">
   <img src="docs/memory.svg" width="680" alt="Memory use: 71 MB with the window open, 55 MB minimized, 5 MB in the tray, 4 MB when started with the system">
@@ -55,6 +56,7 @@ The executable is about 7 MB. The live figure is always in the window title.
 - Formatting: bold, italic, code, spoilers, quotes
 - Type `**bold**`, `__italic__`, `||spoiler||` to format
 - Replies, editing, forwarding, deleting, pinning
+- Record voice messages right in the composer
 - Reactions, read ticks, "typing…" status
 - Multi-select, an "unread messages" divider
 
@@ -74,6 +76,7 @@ The executable is about 7 MB. The live figure is always in the window title.
 <td valign="top">
 
 **🖥️ Desktop**
+- Several accounts, all online, unread badges
 - Notifications that respect muted chats
 - Tray mode and start with the system
 - Docked profile column on wide windows
@@ -97,8 +100,7 @@ The executable is about 7 MB. The live figure is always in the window title.
 </table>
 </div>
 
-**Not yet:** animated (Lottie) stickers, calls, stories, several accounts,
-recording voice messages, secret chats.
+**Not yet:** animated (Lottie) stickers, calls, stories, secret chats.
 
 ## Getting started
 
@@ -159,13 +161,16 @@ src-tauri/src/
 
 </details>
 
-## Playing fair
+## Fork
 
-Oxigram is an unofficial client built on the Telegram API and is not
-affiliated with Telegram. It follows the
-[API Terms of Service](https://core.telegram.org/api/terms): no "ghost mode",
-no hidden read receipts or typing status, no keeping of deleted or
-self-destructing messages.
+This repository is a fork of Oxigram that adds opt-in privacy features:
+ghost mode (read receipts and typing status are not sent), keeping messages
+deleted for everyone and keeping self-destructing media. These features
+violate the [API Terms of Service](https://core.telegram.org/api/terms) and
+can lead to an account ban; each is off by default and enabled in
+Settings → Приватность. Sponsored messages are never requested in this
+client. The project stays under the original [MIT license](LICENSE),
+crediting Timon2306.
 
 ## License
 
