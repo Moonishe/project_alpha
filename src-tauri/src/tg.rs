@@ -200,6 +200,101 @@ pub fn media_dir(cache_dir: &Path, slot: &str) -> PathBuf {
     cache_dir.join(slot)
 }
 
+/// Moves a pre-multi-account install (a flat `oxigram.db` and a flat media
+/// tree under the cache) into `accounts/<self id>/`, keeping the session, and
+/// returns the slot it landed in. `None`: nothing to move (fresh install or
+/// an already-migrated one — the legacy file no longer exists).
+///
+/// The self id comes from the session's own `peer_info` row; a database too
+/// damaged to read falls back to slot "0" rather than losing the data.
+pub fn migrate_legacy_layout(data_dir: &Path, cache_dir: &Path) -> Result<Option<String>, UiError> {
+    let legacy = data_dir.join(DB_FILE);
+    if !legacy.is_file() {
+        return Ok(None);
+    }
+
+    // Reading the id opens the database; the handle is dropped before any
+    // rename, because Windows refuses to move what somebody still holds.
+    let id = store::open(&legacy)
+        .ok()
+        .and_then(|db| {
+            let id = db
+                .lock()
+                .ok()
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT peer_id FROM peer_info WHERE subtype & 1 LIMIT 1",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok()
+                });
+            drop(db);
+            id
+        })
+        .unwrap_or(0);
+    let slot = id.to_string();
+
+    let home = account_dir(data_dir, &slot);
+    if home.exists() {
+        // Never overwrite an account: the legacy file steps aside instead.
+        std::fs::rename(&legacy, data_dir.join(format!("{DB_FILE}.legacy")))?;
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&home)?;
+    std::fs::rename(&legacy, home.join(DB_FILE))?;
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = data_dir.join(format!("{DB_FILE}{suffix}"));
+        if sidecar.exists() {
+            let _ = std::fs::rename(&sidecar, home.join(format!("{DB_FILE}{suffix}")));
+        }
+    }
+    // The name is only known after the next sign-in check; a minimal file
+    // keeps the slot listed until then.
+    if read_account_file(&home).is_none() {
+        write_account_file(
+            &home,
+            &AccountFile {
+                id,
+                name: String::new(),
+                username: None,
+                phone: None,
+                photo_id: None,
+            },
+        )?;
+    }
+
+    // The flat media tree becomes the account's subtree, same volume, so one
+    // rename is both enough and instant. Only when it has not been split
+    // already: the migrated layout has the known account dirs (777, 0, …)
+    // and pending-* under the root, while the flat one has anything else.
+    let slot_media = cache_dir.join(&slot);
+    if !slot_media.exists() && cache_dir.is_dir() {
+        let is_account_dir = |name: &str| name.parse::<i64>().is_ok() || name.starts_with(PENDING_PREFIX);
+        let flat_leftovers = std::fs::read_dir(cache_dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .any(|name| !is_account_dir(&name))
+            })
+            .unwrap_or(false);
+        if flat_leftovers {
+            let staging = cache_dir.with_extension("moving");
+            let _ = std::fs::remove_dir_all(&staging);
+            std::fs::rename(cache_dir, &staging)?;
+            std::fs::create_dir_all(&slot_media)?;
+            let moved = std::fs::rename(&staging, &slot_media);
+            if moved.is_err() {
+                // Put it back rather than leave the cache in two halves.
+                let _ = std::fs::rename(&staging, cache_dir);
+            }
+        }
+    }
+
+    Ok(Some(slot))
+}
+
 /// Reads `account.json` from an account directory, if it is intact.
 fn read_account_file(home: &Path) -> Option<AccountFile> {
     let raw = std::fs::read(home.join(ACCOUNT_FILE)).ok()?;
@@ -490,6 +585,8 @@ impl Accounts {
         }
         self.ensure_account(&mut inner, slot);
         inner.active = slot.to_owned();
+        // The choice outlives the run: the app reopens into this account.
+        self.settings.set_active_slot(slot);
         *self.dialog_cursor.lock().await = None;
         self.state_locked(&mut inner).await
     }
@@ -686,15 +783,16 @@ impl Accounts {
     }
 
     /// The first account becomes active when none is; used at startup and
-    /// after a logout.
+    /// after a logout. The remembered choice (last shown account) wins when
+    /// it still exists, so the app reopens where the user left it.
     fn pick_active(&self, inner: &mut Inner) {
         if !inner.active.is_empty() && inner.accounts.contains_key(&inner.active) {
             return;
         }
-        inner.active = self
-            .known_slots()
-            .into_iter()
-            .min()
+        let remembered = self.settings.active_slot();
+        inner.active = remembered
+            .filter(|slot| self.known_slots().contains(slot))
+            .or_else(|| self.known_slots().into_iter().min())
             .unwrap_or_default();
     }
 
@@ -1285,6 +1383,68 @@ mod tests {
 
         drop(accounts);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pre-multi-account install (a flat `oxigram.db` and a flat media
+    /// tree) moves under `accounts/<id>` on first start, keeping the session;
+    /// a second run is a no-op.
+    #[test]
+    fn old_database_moves_into_accounts_and_keeps_the_session() {
+        let dir = tree("legacy");
+        let data = dir.join("data");
+        let cache = dir.join("cache").join("media");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+
+        // The legacy database: a session with a home DC, plus the self peer
+        // row (subtype bit 1) the migration reads the account id from.
+        let db = store::open(data.join(DB_FILE)).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO dc_home VALUES (4)", []).unwrap();
+            conn.execute(
+                "INSERT INTO peer_info (peer_id, hash, subtype) VALUES (777, NULL, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        drop(db);
+        // A cached picture in the flat media tree.
+        std::fs::create_dir_all(cache.join("messages")).unwrap();
+        std::fs::write(cache.join("messages").join("1_2.jpg"), b"x").unwrap();
+
+        let moved = migrate_legacy_layout(&data, &cache).unwrap();
+        assert_eq!(moved, Some("777".to_owned()));
+
+        let home = account_dir(&data, "777");
+        assert!(home.join(DB_FILE).is_file(), "the database moved");
+        assert!(!data.join(DB_FILE).exists(), "the legacy file is gone");
+        // The session survives: the home DC the reader looks for is there.
+        let db = store::open(home.join(DB_FILE)).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            let dc: i32 = conn
+                .query_row("SELECT dc_id FROM dc_home LIMIT 1", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(dc, 4);
+            let self_row: i64 = conn
+                .query_row(
+                    "SELECT peer_id FROM peer_info WHERE subtype & 1 LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(self_row, 777);
+        }
+        drop(db);
+        // The media tree moved under the account's slot.
+        assert!(media_dir(&cache, "777").join("messages").join("1_2.jpg").is_file());
+        assert!(!cache.join("messages").exists(), "the flat tree is gone");
+
+        // A second run finds nothing to do.
+        assert_eq!(migrate_legacy_layout(&data, &cache).unwrap(), None);
+
+        drop(dir);
     }
 
     /// Two UiSinks with different account tags attached to one channel: the

@@ -36,6 +36,13 @@ pub fn run() {
         ))
         .setup(|app| {
             let paths = app.path();
+            // A pre-multi-account install moves into its account slot before
+            // the manager reads the directories; a failed move must not keep
+            // the app from starting (the login can always be redone).
+            let _ = tg::migrate_legacy_layout(
+                &paths.app_data_dir()?,
+                &paths.app_cache_dir()?.join("media"),
+            );
             let accounts = tg::Accounts::new(
                 paths.app_config_dir()?,
                 paths.app_data_dir()?,
