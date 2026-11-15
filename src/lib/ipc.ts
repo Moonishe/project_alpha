@@ -32,6 +32,14 @@ export type UiError = {
   waitSeconds: number | null;
 };
 
+/** Mirrors `AppSettings` in src-tauri/src/settings.rs; all off by default. */
+export type AppSettings = {
+  ghostRead: boolean;
+  ghostTyping: boolean;
+  saveDeleted: boolean;
+  saveTtl: boolean;
+};
+
 /** Mirrors `DialogRow` in src-tauri/src/store/chats.rs. */
 export type Dialog = {
   id: number;
@@ -417,6 +425,10 @@ export const api = {
     onEvent.onmessage = handler;
     return invoke<void>("subscribe", { onEvent });
   },
+  /** Privacy switches (ghost mode, anti-delete); returns the full settings. */
+  getSettings: () => invoke<AppSettings>("get_settings"),
+  setSetting: (key: string, value: boolean) =>
+    invoke<AppSettings>("set_setting", { key, value }),
 };
 
 /**

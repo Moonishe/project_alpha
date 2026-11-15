@@ -9,6 +9,7 @@ use tauri::ipc::Channel;
 use crate::actions;
 use crate::chats::{self, DialogPage, PeerInfo};
 use crate::error::UiError;
+use crate::settings::AppSettings;
 use crate::store::chats::{DialogRow, MessageRow, Presence};
 use crate::tg::{Telegram, UiState};
 use crate::updates::UiEvent;
@@ -447,3 +448,14 @@ pub async fn subscribe(tg: State<'_, Telegram>, on_event: Channel<Vec<UiEvent>>)
 }
 
 // `async` keeps the process snapshot off the main (UI) thread.
+
+/// Privacy switches (ghost mode, anti-delete); all off until the user opts in.
+#[tauri::command]
+pub fn get_settings(tg: State<'_, Telegram>) -> AppSettings {
+    tg.settings.get()
+}
+
+#[tauri::command]
+pub fn set_setting(tg: State<'_, Telegram>, key: String, value: bool) -> Result<AppSettings, UiError> {
+    tg.settings.set(&key, value)
+}

@@ -7,6 +7,7 @@ mod markup;
 mod media;
 mod mem;
 mod service;
+mod settings;
 mod store;
 mod tg;
 mod tray;
@@ -116,6 +117,8 @@ pub fn run() {
             commands::pin_message,
             commands::forward_messages,
             commands::subscribe,
+            commands::get_settings,
+            commands::set_setting,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
