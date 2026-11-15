@@ -4,6 +4,7 @@
     api,
     describeError,
     dialogTitle,
+    type AppSettings,
     type Dialog,
     type Me,
     type Message,
@@ -230,13 +231,23 @@
   let settings = $state(false);
   let cacheBytes = $state<number | null>(null);
   let autostart = $state(false);
+  let privacy = $state<AppSettings | null>(null);
 
   // Figures for the settings window, fetched each time it opens.
   $effect(() => {
     if (!settings) return;
     api.cacheSize().then((bytes) => (cacheBytes = bytes), () => (cacheBytes = null));
     api.autostartEnabled().then((on) => (autostart = on), () => {});
+    api.getSettings().then((s) => (privacy = s), () => (privacy = null));
   });
+
+  async function togglePrivacy(key: "ghostRead" | "ghostTyping", value: boolean) {
+    try {
+      privacy = await api.setSetting(key, value);
+    } catch (err) {
+      showToast(describeError(err));
+    }
+  }
 
   async function clearMedia() {
     try {
@@ -995,6 +1006,29 @@
         <button class="ghost" onclick={clearMedia} disabled={!cacheBytes}>Очистить</button>
       </div>
     </div>
+
+    <h3 class="section-title">Приватность</h3>
+    <div class="prefs">
+      <label class="pref">
+        <span>Не отправлять прочтения</span>
+        <input
+          type="checkbox"
+          checked={privacy?.ghostRead ?? false}
+          onchange={(event) => togglePrivacy("ghostRead", event.currentTarget.checked)}
+        />
+      </label>
+      <label class="pref">
+        <span>Не показывать „печатает…“</span>
+        <input
+          type="checkbox"
+          checked={privacy?.ghostTyping ?? false}
+          onchange={(event) => togglePrivacy("ghostTyping", event.currentTarget.checked)}
+        />
+      </label>
+      <p class="dim hint">
+        Эти режимы нарушают условия Telegram API и могут привести к бану аккаунта.
+      </p>
+    </div>
     <div class="actions">
       {#if confirmSignOut}
         <span class="dim">Сессия и кэш на этом компьютере будут удалены.</span>
@@ -1187,6 +1221,12 @@
   h2 {
     margin: 0;
     font-size: 18px;
+    font-weight: 600;
+  }
+
+  .section-title {
+    margin: 0;
+    font-size: 15px;
     font-weight: 600;
   }
 

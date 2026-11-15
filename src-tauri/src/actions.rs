@@ -95,8 +95,12 @@ pub async fn delete_chat(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
 }
 
 /// Tells the other side the user is typing, as official clients do. Telegram
-/// shows it for about six seconds; the window repeats it while typing.
+/// shows it for about six seconds; the window repeats it while typing. Ghost
+/// mode swallows the whole call: the other side must not even suspect typing.
 pub async fn set_typing(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
+    if tg.settings.get().ghost_typing {
+        return Ok(());
+    }
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let request = tl::functions::messages::SetTyping {
@@ -106,6 +110,12 @@ pub async fn set_typing(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
     };
     handles.client.invoke(&request).await?;
     Ok(())
+}
+
+/// Adds or removes the per-chat ghost-mode exception (see `chats::send_read`).
+pub async fn toggle_ghost_exception(tg: &Telegram, peer_id: i64, on: bool) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    with_db(&handles.db, |conn| cache::set_ghost_exception(conn, peer_id, on))
 }
 
 /// Sets the user's reaction to `emoji`, or removes it when `emoji` is empty.

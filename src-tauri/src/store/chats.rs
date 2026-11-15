@@ -3,7 +3,7 @@
 //! The cache exists so a chat opens instantly; Telegram stays the source of
 //! truth. Whatever the server no longer returns is removed here as well.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 /// One row of the chat list. `id` is the Bot-API style dialog ID, which is
@@ -399,6 +399,28 @@ pub fn delete_messages(
     tx.commit()
 }
 
+/// Whether `peer_id` is excepted from ghost mode: a listed chat still gets
+/// read receipts while the global switch hides them everywhere else.
+pub fn ghost_exception(conn: &Connection, peer_id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT 1 FROM ghost_exceptions WHERE peer_id = ?1",
+        [peer_id],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|found| found.is_some())
+}
+
+/// Adds or removes the ghost-mode exception for `peer_id`.
+pub fn set_ghost_exception(conn: &mut Connection, peer_id: i64, on: bool) -> rusqlite::Result<()> {
+    if on {
+        conn.execute("INSERT OR IGNORE INTO ghost_exceptions VALUES (?1)", [peer_id])?;
+    } else {
+        conn.execute("DELETE FROM ghost_exceptions WHERE peer_id = ?1", [peer_id])?;
+    }
+    Ok(())
+}
+
 /// Newest first, like the network API.
 pub fn load_messages(
     conn: &Connection,
@@ -559,6 +581,32 @@ mod tests {
         delete_messages(&mut conn, Some(channel), &[6]).unwrap();
         assert_eq!(ids(&load_messages(&conn, channel, None, 9).unwrap()), [5]);
         assert_eq!(ids(&load_messages(&conn, 8, None, 9).unwrap()), [6]);
+    }
+
+    #[test]
+    fn ghost_exception_roundtrip() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+
+        // Nothing set: no exception.
+        assert!(!ghost_exception(&conn, 42).unwrap());
+
+        // Set on: exception exists.
+        set_ghost_exception(&mut conn, 42, true).unwrap();
+        assert!(ghost_exception(&conn, 42).unwrap());
+
+        // Set on again: still there (idempotent).
+        set_ghost_exception(&mut conn, 42, true).unwrap();
+        assert!(ghost_exception(&conn, 42).unwrap());
+
+        // Set off: exception removed.
+        set_ghost_exception(&mut conn, 42, false).unwrap();
+        assert!(!ghost_exception(&conn, 42).unwrap());
+
+        // A different peer is unaffected.
+        set_ghost_exception(&mut conn, 99, true).unwrap();
+        assert!(ghost_exception(&conn, 99).unwrap());
+        assert!(!ghost_exception(&conn, 42).unwrap());
     }
 
     #[test]

@@ -364,6 +364,8 @@ export const api = {
   searchGlobal: (query: string) => invoke<FoundMessage[]>("search_global", { query }),
   resolveUsername: (username: string) => invoke<FoundChat>("resolve_username", { username }),
   setTyping: (peerId: number) => invoke<void>("set_typing", { peerId }),
+  ghostException: (peerId: number, on: boolean) =>
+    invoke<void>("ghost_exception", { peerId, on }),
   setActiveChat: (peerId: number | null) => invoke<void>("set_active_chat", { peerId }),
   setUnread: (unread: number) => invoke<void>("set_unread", { unread }),
   /**

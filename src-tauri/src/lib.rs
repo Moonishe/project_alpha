@@ -119,6 +119,7 @@ pub fn run() {
             commands::subscribe,
             commands::get_settings,
             commands::set_setting,
+            commands::ghost_exception,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
