@@ -1164,6 +1164,7 @@
       {#each items as item, index (item.key)}
         {@const message = item.first}
         {@const itemDeleted = item.parts.some((part) => part.deleted)}
+        {@const itemEphemeral = item.parts.some((part) => part.ephemeral)}
         {@const previous = items[index - 1]?.first}
         {#if !previous || dayKey(previous.date) !== dayKey(message.date)}
           <p class="day"><span>{formatDay(message.date)}</span></p>
@@ -1174,7 +1175,7 @@
 
         {#if message.kind === "service"}
           <p class="note service" class:deleted={itemDeleted}>
-            <span>{message.text || kindLabel(message.kind)}{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}</span>
+            <span>{message.text || kindLabel(message.kind)}{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}</span>
           </p>
         {:else if message.kind === "sticker" && hasImage(message)}
           <div
@@ -1188,7 +1189,7 @@
             class:out={item.out}
           >
             <MessageImage {message} />
-            <span class="meta">{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{formatTime(message.date)}{@render ticks(message)}</span>
+            <span class="meta">{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{formatTime(message.date)}{@render ticks(message)}</span>
           </div>
         {:else}
           {@const pictures = item.parts.filter(hasImage)}
@@ -1332,16 +1333,16 @@
                       {/each}
                     </div>
                     <span class="meta"
-                      >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+                      >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
                     >
                   </div>
                 {:else}<span class="meta"
-                  >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+                  >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
                 >{/if}
               </div>
             {:else}
               <span class="meta"
-                >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+                >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
               >
             {/if}
           </div>
@@ -1596,6 +1597,17 @@
     border-radius: 4px;
     font-size: 10px;
     line-height: 1;
+  }
+
+  /* TTL chip: tinted accent so it reads differently from the grey "удалено". */
+  .ephemeral-chip {
+    margin-right: 5px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    font-size: 10px;
+    line-height: 1;
+    background: var(--accent);
+    color: var(--accent-text);
   }
 
   header {

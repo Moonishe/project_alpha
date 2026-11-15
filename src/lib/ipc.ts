@@ -248,6 +248,8 @@ export type Message = {
   deletedAt: number | null;
   /** Path the media file was preserved to before the message was deleted. */
   mediaPath: string | null;
+  /** Self-destructing (TTL / view-once) media. Optional: old rows may lack it. */
+  ephemeral?: boolean;
 };
 
 export type PeerSummary = { kind: Dialog["kind"]; title: string; photoId: string | null };

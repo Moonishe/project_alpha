@@ -92,6 +92,10 @@ pub struct MessageRow {
     /// Path the media file was preserved to before the message was deleted.
     #[serde(default)]
     pub media_path: Option<String>,
+    /// Self-destructing (TTL / view-once) media. Default so older IPC payloads
+    /// without the field still deserialize.
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 /// One span of formatting or a link inside a message text.
@@ -173,6 +177,7 @@ pub const SCHEMA: &str = "
         entities TEXT NOT NULL,
         web TEXT,
         duration INTEGER NOT NULL,
+        ephemeral INTEGER NOT NULL,
         PRIMARY KEY (peer_id, id)) WITHOUT ROWID;";
 
 /// Stores one page of the dialog list. `start` is the position of the first
@@ -331,9 +336,9 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
             "INSERT INTO messages (
                 peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions,
-                reply_to_id, entities, web, duration, deleted, deleted_at, media_path)
+                reply_to_id, entities, web, duration, ephemeral, deleted, deleted_at, media_path)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
              ON CONFLICT(peer_id, id) DO UPDATE SET
                 sender_id = excluded.sender_id,
                 sender_name = excluded.sender_name,
@@ -353,6 +358,7 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
                 entities = excluded.entities,
                 web = excluded.web,
                 duration = excluded.duration,
+                ephemeral = excluded.ephemeral,
                 deleted = messages.deleted,
                 deleted_at = messages.deleted_at,
                 media_path = messages.media_path",
@@ -379,6 +385,7 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
                 to_json(&row.entities),
                 row.web.as_ref().map(|web| serde_json::to_string(web).unwrap_or_default()),
                 row.duration,
+                row.ephemeral,
                 row.deleted,
                 row.deleted_at,
                 row.media_path,
@@ -533,7 +540,7 @@ pub fn load_messages(
     let mut stmt = conn.prepare(
         "SELECT id, peer_id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions, reply_to_id, entities, web, duration,
-                deleted, deleted_at, media_path
+                ephemeral, deleted, deleted_at, media_path
          FROM messages WHERE peer_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
     )?;
     stmt.query_map(
@@ -562,9 +569,10 @@ pub fn load_messages(
                     .get::<_, Option<String>>(18)?
                     .and_then(|text| serde_json::from_str(&text).ok()),
                 duration: row.get(19)?,
-                deleted: row.get(20)?,
-                deleted_at: row.get(21)?,
-                media_path: row.get(22)?,
+                ephemeral: row.get(20)?,
+                deleted: row.get(21)?,
+                deleted_at: row.get(22)?,
+                media_path: row.get(23)?,
             })
         },
     )?
@@ -623,6 +631,7 @@ mod tests {
             deleted: false,
             deleted_at: None,
             media_path: None,
+            ephemeral: false,
         }
     }
 
@@ -769,6 +778,31 @@ mod tests {
         assert_eq!(rows.len(), 5, "save=true must not drop rows");
         let marked = rows.iter().find(|r| r.id == 3).unwrap();
         assert!(marked.deleted, "flag survives the resync");
+    }
+
+    #[test]
+    fn ephemeral_flag_roundtrips() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        // A TTL photo is flagged ephemeral; the flag must survive the disk
+        // round trip like any other ordinary message field.
+        save_messages(
+            &mut conn,
+            &[MessageRow { ephemeral: true, ..message(11) }],
+        )
+        .unwrap();
+        let rows = load_messages(&conn, 7, None, 5).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].ephemeral, "ephemeral flag must round-trip");
+
+        // Re-upserting a non-ephemeral copy (fresh from network) clears it,
+        // just like `text` or `kind` would be replaced.
+        save_messages(
+            &mut conn,
+            &[MessageRow { ephemeral: false, ..message(11) }],
+        )
+        .unwrap();
+        assert!(!load_messages(&conn, 7, None, 5).unwrap()[0].ephemeral);
     }
 
     #[test]
