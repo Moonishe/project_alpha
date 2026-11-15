@@ -123,7 +123,7 @@ pub async fn history(
     }
 
     with_db(&handles.db, |conn| {
-        cache::sync_history_page(conn, peer_id, before_id, limit, &rows)
+        cache::sync_history_page(conn, false, peer_id, before_id, limit, &rows)
     })?;
     Ok(rows)
 }
@@ -1103,6 +1103,11 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
             tl::enums::Message::Message(raw) => reactions(raw.reactions.as_ref()),
             _ => Vec::new(),
         },
+        // Fresh rows from the network are never pre-flagged; the local
+        // anti-delete bookkeeping is owned by the cache layer.
+        deleted: false,
+        deleted_at: None,
+        media_path: None,
     }
 }
 

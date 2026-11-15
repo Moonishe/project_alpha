@@ -177,12 +177,17 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     }
     if version < 15 {
         // Ghost mode's per-chat exceptions: a listed peer still gets read
-        // receipts when the global switch is on. Anti-delete (Task 5) adds
-        // its message-table columns to this same block.
+        // receipts when the global switch is on. Anti-delete keeps deleted
+        // rows in the cache (flagged instead of dropped), so the messages
+        // table gains a flag, the time of deletion, and where the media
+        // file was preserved to.
         tx.execute_batch(
             "CREATE TABLE ghost_exceptions (
                 peer_id INTEGER NOT NULL,
-                PRIMARY KEY (peer_id)) WITHOUT ROWID;",
+                PRIMARY KEY (peer_id)) WITHOUT ROWID;
+             ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE messages ADD COLUMN deleted_at INTEGER;
+             ALTER TABLE messages ADD COLUMN media_path TEXT;",
         )?;
     }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
