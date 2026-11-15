@@ -3,13 +3,45 @@ fn main() {
     // test binaries get it too; without it they fail to start
     // (STATUS_ENTRYPOINT_NOT_FOUND) once Windows notifications are linked.
     let mut windows = tauri_build::WindowsAttributes::new();
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV");
+    if target_env.as_deref() == Ok("msvc") {
         windows = tauri_build::WindowsAttributes::new_without_app_manifest();
         let dir = std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo");
         let manifest = std::path::Path::new(&dir).join("app-manifest.xml");
         println!("cargo:rerun-if-changed=app-manifest.xml");
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+    } else if target_env.as_deref() == Ok("gnu") {
+        // The gnu toolchain has no /MANIFEST linker flag: windres compiles
+        // the manifest into a .o next to the build script's output, and the
+        // linker folds it in. Without it the same ENTRYPOINT failure as
+        // above, because comctl32 loads as v5 without a manifest.
+        let dir = std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo");
+        let out_dir = std::env::var("OUT_DIR").expect("set by cargo");
+        let manifest = std::path::Path::new(&dir).join("app-manifest.xml");
+        println!("cargo:rerun-if-changed=app-manifest.xml");
+        let object = std::path::Path::new(&out_dir).join("manifest.o");
+        // windres speaks .rc, not raw XML: one `1 24 "file"` line. The type
+        // must be the NUMBER 24 (RT_MANIFEST): writing the name as a word
+        // makes windres store a string type, which the Windows loader never
+        // looks up, and comctl32 v5 gets loaded all the same. Backslashes
+        // are doubled: \t \f and friends are escapes in .rc.
+        let rc_file = std::path::Path::new(&out_dir).join("manifest.rc");
+        let quoted = manifest.display().to_string().replace('\\', "\\\\");
+        std::fs::write(&rc_file, format!("1 24 \"{quoted}\"\n"))
+            .expect("write manifest.rc");
+        let rc = std::process::Command::new("windres")
+            .arg("--input")
+            .arg(&rc_file)
+            .arg("--output")
+            .arg(&object)
+            .args(["--output-format=coff"])
+            .status()
+            .expect("windres is required on the gnu toolchain");
+        if !rc.success() {
+            panic!("windres failed to compile the app manifest");
+        }
+        println!("cargo:rustc-link-arg={}", object.display());
     }
     tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows))
         .expect("tauri build step failed");
