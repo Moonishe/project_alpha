@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::error::UiError;
 use crate::media;
 use crate::service;
+use crate::settings::AppSettings;
 use crate::store::Db;
 use crate::store::chats::{self as cache, DialogRow, MessageRow, Presence};
 use crate::tg::{DialogCursor, Handles, Telegram};
@@ -222,10 +223,15 @@ pub async fn send_message(
 }
 
 /// Tells Telegram the chat was read, as official clients do when it is opened.
+/// Ghost mode skips only the network side: the chat is still marked read
+/// locally, so the unread badge disappears exactly as if it had been sent.
 pub async fn mark_read(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
     let handles = tg.handles().await?;
-    let peer = resolve_peer(&handles, peer_id).await?;
-    handles.client.mark_as_read(peer).await?;
+    let exception = with_db(&handles.db, |conn| cache::ghost_exception(conn, peer_id))?;
+    if send_read(&tg.settings.get(), peer_id, exception) {
+        let peer = resolve_peer(&handles, peer_id).await?;
+        handles.client.mark_as_read(peer).await?;
+    }
     with_db(&handles.db, |conn| cache::clear_unread(conn, peer_id))
 }
 
@@ -1119,6 +1125,14 @@ pub fn preview(message: &Message) -> String {
     line
 }
 
+/// Whether a read receipt may be sent for `peer_id`: ghost mode keeps the
+/// chat marked read locally while the server never learns about it. The
+/// exception is the per-chat override the user set in the chat's menu.
+pub fn send_read(settings: &crate::settings::AppSettings, peer_id: i64, exception: bool) -> bool {
+    let _ = peer_id;
+    !settings.ghost_read || exception
+}
+
 #[cfg(test)]
 mod save_tests {
     use super::{file_name, unique_path};
@@ -1159,5 +1173,25 @@ mod cache_tests {
         assert!(!dir.join("b").exists());
         assert!(dir.join("c").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ghost_tests {
+    use super::send_read;
+    use crate::settings::AppSettings;
+
+    fn settings(ghost_read: bool) -> AppSettings {
+        AppSettings { ghost_read, ..Default::default() }
+    }
+
+    #[test]
+    fn ghost_read_blocks_the_read_request() {
+        // Off: receipts flow as in plain Telegram.
+        assert!(send_read(&settings(false), 1, false));
+        // On with no exception: the server must not learn about the read.
+        assert!(!send_read(&settings(true), 1, false));
+        // On, but the chat is excepted by hand: the receipt goes out again.
+        assert!(send_read(&settings(true), 1, true));
     }
 }

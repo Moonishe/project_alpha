@@ -65,6 +65,11 @@
   const ROW_HEIGHT = 66;
 
   /** The Archive folder is a separate list, as in official clients. */
+  // Local view state for ghost-mode read exceptions; the source of truth is
+  // the backend table. We track only which chats the user has toggled this
+  // session so the menu label flips correctly.
+  let ghostExcepted = $state<Set<number>>(new Set());
+
   let query = $state("");
 
   const archivedCount = $derived(dialogs.filter((dialog) => dialog.archived).length);
@@ -175,6 +180,22 @@
               action: () => onmute(dialog),
             },
           ]),
+      {
+        label: ghostExcepted.has(dialog.id)
+          ? "Отправлять прочтения снова"
+          : "Не отправлять прочтение здесь",
+        icon: "read",
+        action: () => {
+          const next = !ghostExcepted.has(dialog.id);
+          if (next) ghostExcepted.add(dialog.id);
+          else ghostExcepted.delete(dialog.id);
+          api.ghostException(dialog.id, next).catch(() => {
+            // Revert the optimistic toggle on failure.
+            if (next) ghostExcepted.delete(dialog.id);
+            else ghostExcepted.add(dialog.id);
+          });
+        },
+      },
       { label: "Информация", icon: "info", action: () => oninfo(dialog) },
       ...(dialog.kind === "channel"
         ? []

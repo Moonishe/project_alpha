@@ -276,6 +276,16 @@ pub async fn set_typing(tg: State<'_, Telegram>, peer_id: i64) -> Done {
     actions::set_typing(&tg, peer_id).await
 }
 
+/// Adds or removes this chat's ghost-mode exception for read receipts.
+#[tauri::command]
+pub async fn ghost_exception(
+    tg: State<'_, Telegram>,
+    peer_id: i64,
+    on: bool,
+) -> Result<(), UiError> {
+    actions::toggle_ghost_exception(&tg, peer_id, on).await
+}
+
 #[tauri::command]
 pub async fn pin_dialog(tg: State<'_, Telegram>, peer_id: i64, pinned: bool) -> Done {
     actions::pin_dialog(&tg, peer_id, pinned).await

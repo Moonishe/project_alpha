@@ -13,7 +13,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -174,6 +174,16 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     }
     if version < 14 {
         tx.execute_batch(chats::SCHEMA)?;
+    }
+    if version < 15 {
+        // Ghost mode's per-chat exceptions: a listed peer still gets read
+        // receipts when the global switch is on. Anti-delete (Task 5) adds
+        // its message-table columns to this same block.
+        tx.execute_batch(
+            "CREATE TABLE ghost_exceptions (
+                peer_id INTEGER NOT NULL,
+                PRIMARY KEY (peer_id)) WITHOUT ROWID;",
+        )?;
     }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
