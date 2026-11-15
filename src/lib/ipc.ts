@@ -277,6 +277,31 @@ export type PeerInfo = {
 
 export type SharedKind = "media" | "file" | "link" | "voice" | "audio";
 
+/** Mirrors `AccountInfo` in src-tauri/src/tg.rs. */
+export type AccountInfo = {
+  /** The directory (user id string) the account lives in. */
+  slot: string;
+  userId: number;
+  name: string;
+  username: string | null;
+  phone: string | null;
+  /** A string: the ID does not fit a JavaScript number. */
+  photoId: string | null;
+  unread: number;
+  /** Whether this account's update task is alive right now. */
+  online: boolean;
+};
+
+/**
+ * Mirrors `UiEventEnvelope` in src-tauri/src/updates.rs. Every event now says
+ * which account it belongs to; the window keeps only the active account's
+ * events and ignores the rest (the unread total is computed backend-side).
+ */
+export type UiEventEnvelope = {
+  account: string;
+  event: UiEvent;
+};
+
 /** Mirrors `UiEvent` in src-tauri/src/updates.rs. */
 export type UiEvent =
   | { type: "message"; message: Message; peer: PeerSummary }
@@ -376,6 +401,16 @@ export const api = {
     invoke<void>("ghost_exception", { peerId, on }),
   setActiveChat: (peerId: number | null) => invoke<void>("set_active_chat", { peerId }),
   setUnread: (unread: number) => invoke<void>("set_unread", { unread }),
+  /** The accounts on disk, with per-account unread, never opening a session. */
+  accountsList: () => invoke<AccountInfo[]>("accounts_list"),
+  /** The chosen account becomes the one every existing command talks to. */
+  accountsSwitch: (slot: string) => invoke<UiState>("accounts_switch", { slot }),
+  /** Opens a pending login slot; the UI switches to the login screens. */
+  accountsAdd: () => invoke<UiState>("accounts_add"),
+  /** Wipes the pending login and returns to the state before it. */
+  accountsCancelAdd: () => invoke<UiState>("accounts_cancel_add"),
+  /** Server sign-out for the slot, then its directories are deleted. */
+  accountsLogout: (slot: string) => invoke<UiState>("accounts_logout", { slot }),
   /**
    * Sends a file. The bytes go as the raw request body (no base64 copy);
    * progress arrives as "upload" events carrying `token`.
@@ -429,9 +464,15 @@ export const api = {
   /** Saves the attachment to Downloads; resolves to the saved file's path. */
   saveFile: (peerId: number, messageId: number) =>
     invoke<string>("save_file", { peerId, messageId }),
-  /** Starts the live event stream; events arrive in batches. */
-  subscribe: (handler: (events: UiEvent[]) => void) => {
-    const onEvent = new Channel<UiEvent[]>();
+  /**
+   * Starts the live event stream; envelopes arrive in batches, each tagged
+   * with its account. The handler gets envelopes (not bare events) because
+   * the account tag is what the caller filters on: only the active slot's
+   * events reach the chat UI, the rest are dropped (unread totals are
+   * computed backend-side, so nothing else needs foreign accounts yet).
+   */
+  subscribe: (handler: (envelopes: UiEventEnvelope[]) => void) => {
+    const onEvent = new Channel<UiEventEnvelope[]>();
     onEvent.onmessage = handler;
     return invoke<void>("subscribe", { onEvent });
   },

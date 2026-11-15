@@ -4,11 +4,13 @@
     api,
     describeError,
     dialogTitle,
+    type AccountInfo,
     type AppSettings,
     type Dialog,
     type Me,
     type Message,
     type UiEvent,
+    type UiEventEnvelope,
     type TypingAction,
     type TypingState,
     type UiState,
@@ -26,8 +28,29 @@
   import ForwardPicker from "../lib/ForwardPicker.svelte";
   import Toast from "../lib/Toast.svelte";
   import { showToast } from "../lib/notify.svelte";
+  import { openMenu } from "../lib/menu.svelte";
 
   let { me, onstate }: { me: Me; onstate: (next: UiState) => void } = $props();
+
+  /**
+   * The account whose events this window shows. The slot is the user id as a
+   * string (the directory the account lives in). Deliberately captured once:
+   * `me` is replaced wholesale on switch/logout, which this view survives
+   * only until `onstate` swaps it — and by then `activeSlot` was already set
+   * from the switch result, so re-deriving from `me` would add nothing.
+   */
+  // svelte-ignore state_referenced_locally
+  let activeSlot = $state(String(me.id));
+  /** Rows of the drawer's «Аккаунты» section, refreshed on demand. */
+  let accounts = $state.raw<AccountInfo[]>([]);
+
+  async function loadAccounts() {
+    try {
+      accounts = await api.accountsList();
+    } catch {
+      // The section simply stays as it was; switching still works.
+    }
+  }
 
   // `$state.raw`: these arrays are replaced wholesale, so Svelte does not
   // need to wrap every dialog in a deep reactive proxy.
@@ -682,26 +705,37 @@
     showLatest(message);
   }
 
-  function onevents(events: UiEvent[]) {
-    for (const event of events) {
-      if (event.type === "connection") {
-        online = event.online;
-        // Whatever happened while offline was missed: start from a fresh list.
-        if (event.online) loadPage(true);
-      } else if (event.type === "readOutbox") {
-        const dialog = dialogs.find((d) => d.id === event.peerId);
-        if (dialog && event.maxId > dialog.readOutbox) patch(event.peerId, { readOutbox: event.maxId });
-      } else if (event.type === "typing") {
-        ontyping(event.peerId, event.userId, event.action);
-      } else if (event.type === "presence") {
-        if (dialogs.some((d) => d.id === event.peerId)) patch(event.peerId, { presence: event.presence });
-      } else {
-        if (event.type === "message") {
-          showLatest(event.message, event);
-          if (!event.message.outgoing) ontyping(event.message.peerId, 0, "cancel");
-        }
-        chat?.receive(event);
+  /**
+   * Events arrive wrapped in envelopes that name their account. Only the
+   * active account's events reach the handlers below — the window shows one
+   * account at a time, and the unread total (the one cross-account figure)
+   * is computed backend-side, so foreign envelopes are simply dropped.
+   */
+  function onevents(envelopes: UiEventEnvelope[]) {
+    for (const { account, event } of envelopes) {
+      if (account !== activeSlot) continue;
+      handleEvent(event);
+    }
+  }
+
+  function handleEvent(event: UiEvent) {
+    if (event.type === "connection") {
+      online = event.online;
+      // Whatever happened while offline was missed: start from a fresh list.
+      if (event.online) loadPage(true);
+    } else if (event.type === "readOutbox") {
+      const dialog = dialogs.find((d) => d.id === event.peerId);
+      if (dialog && event.maxId > dialog.readOutbox) patch(event.peerId, { readOutbox: event.maxId });
+    } else if (event.type === "typing") {
+      ontyping(event.peerId, event.userId, event.action);
+    } else if (event.type === "presence") {
+      if (dialogs.some((d) => d.id === event.peerId)) patch(event.peerId, { presence: event.presence });
+    } else {
+      if (event.type === "message") {
+        showLatest(event.message, event);
+        if (!event.message.outgoing) ontyping(event.message.peerId, 0, "cancel");
       }
+      chat?.receive(event);
     }
   }
 
@@ -760,6 +794,71 @@
       error = describeError(err);
     }
   }
+
+  /** Switching replaces every list and the profile, so the app starts over. */
+  async function switchAccount(account: AccountInfo) {
+    try {
+      const next = await api.accountsSwitch(account.slot);
+      activeSlot = account.slot;
+      closeOverlays();
+      activeId = null;
+      dialogs = [];
+      folders = [];
+      typing = {};
+      onstate(next);
+      loadAccounts();
+      loadPage(true);
+      if (next.stage === "ready") {
+        api.folders(next.me.id).then(
+          (list) => (folders = list),
+          () => {},
+        );
+      }
+    } catch (err) {
+      showToast(describeError(err));
+    }
+  }
+
+  async function addAccount() {
+    try {
+      // The state turns "needPhone"; App swaps this view for the login flow,
+      // which offers «Отменить» because other accounts already exist.
+      onstate(await api.accountsAdd());
+    } catch (err) {
+      showToast(describeError(err));
+    }
+  }
+
+  async function logoutAccount(account: AccountInfo) {
+    try {
+      const next = await api.accountsLogout(account.slot);
+      if (account.slot === activeSlot) {
+        // The active account is gone: show whatever the backend picked next.
+        closeOverlays();
+        activeId = null;
+        dialogs = [];
+        folders = [];
+        typing = {};
+        if (next.stage === "ready") activeSlot = String(next.me.id);
+        onstate(next);
+        loadPage(true);
+        if (next.stage === "ready") {
+          api.folders(next.me.id).then(
+            (list) => (folders = list),
+            () => {},
+          );
+        }
+      }
+      loadAccounts();
+    } catch (err) {
+      showToast(describeError(err));
+    }
+  }
+
+  // The list may be stale (unread badges, online dots): refresh on open.
+  $effect(() => {
+    if (drawer) loadAccounts();
+  });
 
   start();
 </script>
@@ -885,6 +984,54 @@
       <Avatar peerId={me.id} photoId={me.photoId} title={me.name} size={52} />
       <span class="name">{me.name}</span>
       {#if me.phone}<span class="dim">+{me.phone}</span>{/if}
+    </div>
+    <div class="accounts" role="group" aria-label="Аккаунты">
+      <span class="accounts-title dim">Аккаунты</span>
+      {#each accounts as account (account.slot)}
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <div
+          class="account"
+          class:active={account.slot === activeSlot}
+          class:offline={!account.online}
+          role="button"
+          tabindex="0"
+          onclick={() => switchAccount(account)}
+          onkeydown={(event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              switchAccount(account);
+            }
+          }}
+          oncontextmenu={(event) =>
+            openMenu(event, [
+              {
+                label: "Выйти из аккаунта",
+                danger: true,
+                action: () => logoutAccount(account),
+              },
+            ])}
+        >
+          <Avatar peerId={account.userId} photoId={account.photoId} title={account.name} size={32} />
+          <span class="account-name">{account.name}</span>
+          {#if account.unread > 0}
+            <span class="account-unread">{account.unread > 999 ? "999+" : account.unread}</span>
+          {/if}
+          {#if account.slot === activeSlot}
+            <span class="account-dot" aria-label="Активный аккаунт"></span>
+          {/if}
+          <!-- The same «Выйти» as in the context menu, for discoverability. -->
+          <button
+            class="account-leave"
+            aria-label="Выйти из аккаунта"
+            title="Выйти из аккаунта"
+            onclick={(event) => {
+              event.stopPropagation();
+              logoutAccount(account);
+            }}>✕</button
+          >
+        </div>
+      {/each}
+      <button class="add-account" onclick={addAccount}>Добавить аккаунт</button>
     </div>
     <button
       onclick={() => {
@@ -1145,6 +1292,116 @@
   .name {
     margin-top: 10px;
     font-weight: 600;
+  }
+
+  .accounts {
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 6px;
+  }
+
+  .accounts-title {
+    padding: 8px 18px 4px;
+    font-size: 12px;
+  }
+
+  .account {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 18px;
+    cursor: pointer;
+  }
+
+  .account:hover {
+    background: var(--bg-hover);
+  }
+
+  .account.active {
+    background: var(--bg-active);
+    color: #fff;
+  }
+
+  /* Offline accounts stay clickable (switch reconnects them) but look asleep. */
+  .account.offline {
+    opacity: 0.55;
+  }
+
+  .account-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 14px;
+  }
+
+  .account-unread {
+    flex: none;
+    min-width: 20px;
+    padding: 1px 6px;
+    border-radius: 10px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: center;
+  }
+
+  .account.active .account-unread {
+    background: #fff;
+    color: var(--bg-active);
+  }
+
+  .account-dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .account.active .account-dot {
+    background: #fff;
+  }
+
+  /* Scoped under `.drawer` so these beat the generic `.drawer button` rule. */
+  .drawer .account-leave {
+    flex: none;
+    display: none;
+    padding: 2px 6px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .account:hover .account-leave,
+  .account:focus-visible .account-leave {
+    display: block;
+  }
+
+  .drawer .account-leave:hover {
+    background: var(--danger);
+    color: #fff;
+  }
+
+  .drawer .add-account {
+    padding: 9px 18px;
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font-weight: 400;
+    text-align: left;
+  }
+
+  .drawer .add-account:hover {
+    background: var(--bg-hover);
   }
 
   .drawer button {
