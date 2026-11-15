@@ -244,7 +244,7 @@ pub async fn mark_read(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
 /// Path of the picture for a message (photo thumbnail, sticker or preview
 /// frame), downloading it on first use.
 pub async fn message_image(tg: &Telegram, peer_id: i64, message_id: i32) -> Result<String, UiError> {
-    let dir = tg.cache_dir.join("messages");
+    let dir = tg.cache_dir().join("messages");
     // The format is only known once the message is fetched, so look for both.
     for ext in ["jpg", "webp"] {
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
@@ -279,7 +279,7 @@ pub async fn message_image(tg: &Telegram, peer_id: i64, message_id: i32) -> Resu
 pub async fn avatar(tg: &Telegram, peer_id: i64, photo_id: &str) -> Result<String, UiError> {
     let photo: i64 = photo_id.parse().map_err(|_| no_picture())?;
     let path = tg
-        .cache_dir
+        .cache_dir()
         .join("avatars")
         .join(format!("{peer_id}_{photo}.jpg"));
     if path.is_file() {
@@ -296,7 +296,7 @@ pub async fn avatar(tg: &Telegram, peer_id: i64, photo_id: &str) -> Result<Strin
 /// Path of a custom emoji's picture, downloading it on first use.
 pub async fn custom_emoji(tg: &Telegram, id: &str) -> Result<String, UiError> {
     let document_id: i64 = id.parse().map_err(|_| no_picture())?;
-    let path = tg.cache_dir.join("emoji").join(format!("{document_id}.webp"));
+    let path = tg.cache_dir().join("emoji").join(format!("{document_id}.webp"));
     if path.is_file() {
         return Ok(path_string(path));
     }
@@ -330,7 +330,7 @@ pub async fn message_file(
     message_id: i32,
     progress: impl Fn(u64),
 ) -> Result<String, UiError> {
-    let dir = tg.cache_dir.join("files");
+    let dir = tg.cache_dir().join("files");
     for ext in ["mp4", "webm", "ogg", "mp3", "m4a", "jpg"] {
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
         if path.is_file() {

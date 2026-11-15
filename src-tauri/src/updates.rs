@@ -2,6 +2,7 @@
 //! cache in step and forwards what the window needs to redraw.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +27,16 @@ use crate::store::chats::{self as cache, MessageRow, Presence};
 const BATCH_WINDOW: Duration = Duration::from_millis(30);
 const MAX_BATCH: usize = 100;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// One live event, tagged with the account (slot) it belongs to. The window
+/// shows the active account's events and uses the others' only for badges
+/// and notifications.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiEventEnvelope {
+    pub account: String,
+    pub event: UiEvent,
+}
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -81,12 +92,15 @@ pub enum UiEvent {
     },
 }
 
-/// The window's end of the event stream. It is replaced whenever the window
-/// (re)subscribes; with no window attached, events are simply not sent and the
-/// cache alone keeps up.
-#[derive(Default)]
+/// The window's end of the event stream. One channel is attached by
+/// `subscribe` and every account's sink writes its tagged batches into it;
+/// with no window attached, events are simply not sent and the cache alone
+/// keeps up.
 pub struct UiSink {
-    channel: Mutex<Option<Channel<Vec<UiEvent>>>>,
+    /// Which account this sink speaks for (slot and display name).
+    account: String,
+    name: String,
+    channel: Mutex<Option<Channel<Vec<UiEventEnvelope>>>>,
     /// The app, for system notifications; set once at start-up.
     app: std::sync::OnceLock<tauri::AppHandle>,
     /// The chat open in the window, or 0: its messages need no notification
@@ -94,7 +108,29 @@ pub struct UiSink {
     active_chat: std::sync::atomic::AtomicI64,
 }
 
+/// How many accounts are registered right now. Notification titles carry
+/// the account's name only with more than one, so a single-account install
+/// keeps the old, shorter titles.
+static ACCOUNTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Called by the manager whenever the account set changes.
+pub fn set_account_count(count: usize) {
+    ACCOUNTS.store(count, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl UiSink {
+    /// The sink of one account: `account` is the slot its envelopes carry,
+    /// `name` is what notifications prefix the chat with.
+    pub fn with_account(account: &str, name: &str) -> Self {
+        Self {
+            account: account.to_owned(),
+            name: name.to_owned(),
+            channel: Mutex::new(None),
+            app: std::sync::OnceLock::new(),
+            active_chat: std::sync::atomic::AtomicI64::new(0),
+        }
+    }
+
     pub fn set_app(&self, app: tauri::AppHandle) {
         let _ = self.app.set(app);
     }
@@ -135,7 +171,7 @@ impl UiSink {
         }
         // Updates do not always carry the chat's details; the list has its
         // name, and in a private chat the sender is the chat.
-        let title = if peer.kind == "saved" {
+        let mut title = if peer.kind == "saved" {
             "Избранное".to_owned()
         } else if !peer.title.is_empty() {
             peer.title.clone()
@@ -146,6 +182,10 @@ impl UiSink {
         } else {
             "Новое сообщение".to_owned()
         };
+        // With several accounts signed in, the name tells whose message it is.
+        if ACCOUNTS.load(std::sync::atomic::Ordering::Relaxed) > 1 {
+            title = format!("{} · {title}", self.name);
+        }
         let text = notification_text(message);
         let in_group = peer.kind == "group" || (peer.kind.is_empty() && message.peer_id < 0);
         let body = if in_group && !sender.is_empty() && sender != title {
@@ -156,7 +196,7 @@ impl UiSink {
         let _ = app.notification().builder().title(title).body(body).show();
     }
 
-    pub fn attach(&self, channel: Channel<Vec<UiEvent>>) {
+    pub fn attach(&self, channel: Channel<Vec<UiEventEnvelope>>) {
         if let Ok(mut slot) = self.channel.lock() {
             *slot = Some(channel);
         }
@@ -170,20 +210,35 @@ impl UiSink {
         }]);
     }
 
-    fn send(&self, events: Vec<UiEvent>) {
+    /// Sends one tagged batch; visible to the manager's tests.
+    pub(crate) fn send(&self, events: Vec<UiEvent>) {
         if events.is_empty() {
             return;
         }
+        // The account tag travels with every event, so the window can tell
+        // its own chats from another account's.
+        let batch: Vec<UiEventEnvelope> = events
+            .into_iter()
+            .map(|event| UiEventEnvelope {
+                account: self.account.clone(),
+                event,
+            })
+            .collect();
         let Ok(mut slot) = self.channel.lock() else {
             return;
         };
         // A failed send means the window is gone: stop trying until it returns.
-        if slot.as_ref().is_some_and(|channel| channel.send(events).is_err()) {
+        if slot.as_ref().is_some_and(|channel| channel.send(batch).is_err()) {
             *slot = None;
         }
     }
 }
 
+/// Reads one account's update stream. `ui` is that account's sink, tagged
+/// with its slot at construction, so every envelope says whose event it is;
+/// `online` mirrors the task's liveness for the account list; `on_unread`
+/// fires whenever a batch may have moved the unread count, so the manager
+/// can recompute the tray total (throttled on its side).
 pub async fn run(
     client: Client,
     receiver: mpsc::Receiver<UpdatesLike>,
@@ -192,27 +247,34 @@ pub async fn run(
     settings: Arc<Settings>,
     cache_dir: PathBuf,
     downloads: Arc<Semaphore>,
+    online: Arc<std::sync::atomic::AtomicBool>,
+    on_unread: impl Fn() + Send + 'static,
 ) {
     // Missed messages are not replayed: every chat is refetched when opened.
     let configuration = UpdatesConfiguration { catch_up: false };
     let mut stream = match client.stream_updates(receiver, configuration).await {
         Ok(stream) => stream,
         Err(_) => {
+            online.store(false, Ordering::Relaxed);
             ui.send(vec![UiEvent::Connection { online: false }]);
             return;
         }
     };
 
-    let mut online = true;
+    let mut online_state = true;
     let mut backoff = Duration::from_secs(1);
     loop {
         let first = match stream.next().await {
             Ok(update) => update,
             // The network task is gone (sign-out or shutdown): nothing to read.
-            Err(InvocationError::Dropped(_)) => return,
+            Err(InvocationError::Dropped(_)) => {
+                online.store(false, Ordering::Relaxed);
+                return;
+            }
             Err(_) => {
-                if online {
-                    online = false;
+                if online_state {
+                    online_state = false;
+                    online.store(false, Ordering::Relaxed);
                     ui.send(vec![UiEvent::Connection { online: false }]);
                 }
                 sleep(backoff).await;
@@ -223,8 +285,9 @@ pub async fn run(
         backoff = Duration::from_secs(1);
 
         let mut events = Vec::new();
-        if !online {
-            online = true;
+        if !online_state {
+            online_state = true;
+            online.store(true, Ordering::Relaxed);
             events.push(UiEvent::Connection { online: true });
         }
         events.extend(apply(
@@ -244,8 +307,21 @@ pub async fn run(
                 _ => break,
             }
         }
+        // Messages arriving, being read or deleted move the unread count.
+        let unread_moved = events.iter().any(changed_unread);
         ui.send(events);
+        if unread_moved {
+            on_unread();
+        }
     }
+}
+
+/// Whether an event can move the unread number of any account.
+fn changed_unread(event: &UiEvent) -> bool {
+    matches!(
+        event,
+        UiEvent::Message { .. } | UiEvent::Deleted { .. } | UiEvent::ReadOutbox { .. }
+    )
 }
 
 fn notify_new(ui: &UiSink, db: &Db, events: &[UiEvent]) {

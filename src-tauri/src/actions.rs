@@ -449,7 +449,7 @@ async fn upload(
         return Err(UiError::new("FILE_TOO_BIG", "the file is too big"));
     }
     let size = bytes.len();
-    let ui = std::sync::Arc::clone(&tg.ui);
+    let ui = tg.active_ui();
     let token = token.to_owned();
     let mut reader = Counting {
         inner: std::io::Cursor::new(bytes),

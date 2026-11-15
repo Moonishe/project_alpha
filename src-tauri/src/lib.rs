@@ -36,17 +36,19 @@ pub fn run() {
         ))
         .setup(|app| {
             let paths = app.path();
-            app.manage(tg::Telegram::new(
+            let accounts = tg::Accounts::new(
                 paths.app_config_dir()?,
                 paths.app_data_dir()?,
                 paths.app_cache_dir()?.join("media"),
-            ));
-            app.state::<tg::Telegram>().ui.set_app(app.handle().clone());
-            // Connect right away, not when the window first asks: started into
-            // the tray there is no window, yet new messages should still ring.
+            );
+            accounts.set_app(app.handle().clone());
+            app.manage(accounts);
+            // Connect every account right away, not when the window first
+            // asks: started into the tray there is no window, yet new
+            // messages should still ring — from all of them.
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let _ = handle.state::<tg::Telegram>().state().await;
+                handle.state::<tg::Telegram>().connect_all().await;
             });
             mem::show_in_title(app.handle().clone());
             // A missing tray is not fatal: the app then quits when closed.
@@ -77,6 +79,11 @@ pub fn run() {
             commands::submit_password,
             commands::back_to_phone,
             commands::sign_out,
+            commands::accounts_list,
+            commands::accounts_switch,
+            commands::accounts_add,
+            commands::accounts_cancel_add,
+            commands::accounts_logout,
             commands::cached_dialogs,
             commands::load_dialogs,
             commands::cached_history,
