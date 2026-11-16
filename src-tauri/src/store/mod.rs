@@ -13,7 +13,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -199,6 +199,15 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             "ALTER TABLE dialogs ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    if version < 17 {
+        // Account-wide deletion lookups (`WHERE id = ? AND peer_id > ceiling`)
+        // cannot use the (peer_id, id) primary key of the WITHOUT ROWID
+        // messages table — without this index every such lookup scans the
+        // whole cache. A full index, not partial: the ceiling arrives as a
+        // bound parameter, and the planner cannot prove a partial index's
+        // predicate from a parameter at prepare time.
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS messages_by_id ON messages(id);")?;
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -267,6 +276,40 @@ mod tests {
         drop(conn);
         drop(db);
         drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The account-wide message-id index exists on a fresh database and is
+    /// added to a v16 one on the next open (the migration path real installs
+    /// take).
+    #[test]
+    fn account_wide_id_lookups_have_an_index() {
+        let dir = std::env::temp_dir().join(format!("oxigram-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oxigram.db");
+        let has_index = |conn: &Connection| -> bool {
+            let mut stmt = conn.prepare("PRAGMA index_list(messages)").unwrap();
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            names.iter().any(|name| name == "messages_by_id")
+        };
+        {
+            let db = open(&path).unwrap();
+            let conn = db.lock().unwrap();
+            assert!(has_index(&conn), "a fresh database has the index");
+            // Rewind to a v16 database: the next open must re-add the index.
+            conn.execute_batch("DROP INDEX messages_by_id; PRAGMA user_version = 16;")
+                .unwrap();
+        }
+        let db = open(&path).unwrap();
+        let conn = db.lock().unwrap();
+        assert!(has_index(&conn), "a v16 database gains the index on open");
+        drop(conn);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
