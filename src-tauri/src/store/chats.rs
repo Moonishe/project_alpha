@@ -469,6 +469,28 @@ pub fn set_ghost_read(conn: &Connection, peer_id: i64, on: bool) -> rusqlite::Re
     Ok(())
 }
 
+/// Incoming messages move the cached unread counter — the tray reads it
+/// while the window is closed. A new message also ends any ghost-read
+/// state: the chat is genuinely unread again. No row means the chat is not
+/// cached yet; the next dialog sync brings it with the server's count.
+pub fn bump_unread(conn: &Connection, peer_id: i64, delta: i32) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE dialogs SET unread = MAX(0, unread + ?2), ghost_read = 0 WHERE peer_id = ?1",
+        params![peer_id, delta],
+    )?;
+    Ok(())
+}
+
+/// The user read the chat on another device: the server knows now, so both
+/// the counter and the ghost marker reset.
+pub fn note_read_inbox(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE dialogs SET unread = 0, ghost_read = 0 WHERE peer_id = ?1",
+        [peer_id],
+    )?;
+    Ok(())
+}
+
 /// Unread messages in unmuted dialogs: the tray and title-bar number. Muted
 /// chats stay out of it, exactly like the frontend's own badge sum.
 pub fn unread_unmuted(conn: &Connection) -> rusqlite::Result<u32> {
@@ -1009,6 +1031,39 @@ mod tests {
             load_dialogs(&conn).unwrap().iter().find(|row| row.id == 2).unwrap().unread,
             5
         );
+    }
+
+    #[test]
+    fn unread_counters_follow_messages_and_cross_device_reads() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a")], false).unwrap();
+
+        bump_unread(&conn, 1, 1).unwrap();
+        assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 4);
+        bump_unread(&conn, 1, -10).unwrap();
+        assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 0, "clamped at zero");
+
+        // A new message ends the ghost-read state: genuinely unread again.
+        set_ghost_read(&conn, 1, true).unwrap();
+        bump_unread(&conn, 1, 1).unwrap();
+        let flagged: i64 = conn
+            .query_row("SELECT ghost_read FROM dialogs WHERE peer_id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(flagged, 0);
+        assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 1);
+
+        // An uncached chat is a no-op, not an error.
+        bump_unread(&conn, 99, 1).unwrap();
+
+        // A cross-device read zeroes both the counter and the marker.
+        set_ghost_read(&conn, 1, true).unwrap();
+        note_read_inbox(&conn, 1).unwrap();
+        assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 0);
+        let flagged: i64 = conn
+            .query_row("SELECT ghost_read FROM dialogs WHERE peer_id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(flagged, 0);
     }
 
     #[test]

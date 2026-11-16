@@ -370,7 +370,17 @@ fn apply(
             let peer_id = chats::dialog_id(message.peer_id());
             let row = chats::message_row(&message, peer_id);
             let peer = chats::peer_summary(message.peer());
-            store(db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)));
+            let outgoing = message.outgoing();
+            store(db, |conn| {
+                cache::save_messages(conn, std::slice::from_ref(&row))?;
+                // The tray reads the cached counter while the window is
+                // closed; an incoming message makes the chat unread again
+                // (and ends any ghost-read state). Own sends do not count.
+                if !outgoing {
+                    cache::bump_unread(conn, peer_id, 1)?;
+                }
+                Ok(())
+            });
             Some(UiEvent::Message { message: row, peer })
         }
         Update::MessageEdited(message) => {
@@ -449,6 +459,14 @@ fn raw_event(db: &Db, update: tl::enums::Update, settings: &Settings) -> Option<
         U::ReadHistoryOutbox(read) => {
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
             read_outbox(db, peer_id, read.max_id)
+        }
+        U::ReadHistoryInbox(read) => {
+            // The user read this chat on another device: the server knows,
+            // so the cached counter and the ghost marker reset. No UI event
+            // yet — the window's badge follows on the next dialog sync.
+            let peer_id = chats::dialog_id(PeerId::from(read.peer));
+            store(db, |conn| cache::note_read_inbox(conn, peer_id));
+            None
         }
         U::ReadChannelOutbox(read) => {
             let peer_id = chats::dialog_id(PeerId::channel(read.channel_id)?);
