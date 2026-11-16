@@ -94,6 +94,15 @@ pub async fn load_dialogs(tg: &Telegram, reset: bool) -> Result<DialogPage, UiEr
         // a separate store call because a single page save never sees the
         // end of the list.)
         with_db(&db, |conn| cache::finalize_removed_positions(conn, cursor.loaded))?;
+        // The window replaces its list with the page on a full resync; the
+        // kept removed chats ride the last page so they stay visible without
+        // a restart (the archive filter is what shows them).
+        let kept = with_db(&db, |conn| cache::load_removed(conn))?;
+        for chat in kept {
+            if !rows.iter().any(|row| row.id == chat.id) {
+                rows.push(chat);
+            }
+        }
     }
     Ok(DialogPage {
         dialogs: rows,
