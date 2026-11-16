@@ -122,8 +122,28 @@ pub async fn history(
     limit: usize,
 ) -> Result<Vec<MessageRow>, UiError> {
     let handles = tg.handles().await?;
-    let peer = resolve_peer(&handles, peer_id).await?;
     let limit = limit.clamp(1, MAX_HISTORY_PAGE);
+
+    // A locally kept removed chat no longer exists server-side, so the page
+    // fetch either fails outright or comes back empty — and `sync_history_page`
+    // would then treat that as "the server deleted everything in this span"
+    // and wipe the whole cached history (or, with anti-delete on, flag every
+    // row as deleted). The `removed` flag is only ever set when
+    // `cache_removed_chats` was on, so checking the dialog flag alone is
+    // enough: serve the local copy — for this chat it is all there is. An
+    // empty page just means nothing was ever cached.
+    let cached = with_db(&handles.db, |conn| {
+        if cache::dialog_is_removed(conn, peer_id) {
+            cache::load_messages(conn, peer_id, before_id, limit).map(Some)
+        } else {
+            Ok(None)
+        }
+    })?;
+    if let Some(rows) = cached {
+        return Ok(rows);
+    }
+
+    let peer = resolve_peer(&handles, peer_id).await?;
 
     let mut iter = handles.client.iter_messages(peer).limit(limit);
     if let Some(before_id) = before_id {
