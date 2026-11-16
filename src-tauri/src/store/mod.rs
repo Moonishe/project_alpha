@@ -36,6 +36,16 @@ pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     Ok(Arc::new(Mutex::new(conn)))
 }
 
+/// Opens a database for read-only counters: the connection pragmas only,
+/// without the `quick_check` page sweep or migrations. Reopening every
+/// account's database on each unread sweep made the health check — a read
+/// of EVERY page — the heaviest recurring IO in the app. A damaged file
+/// simply fails to read here (callers fall back to 0); the full `open`
+/// repairs it on the next real use.
+pub fn open_light(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
+    Ok(Arc::new(Mutex::new(connect(path.as_ref())?)))
+}
+
 fn connect(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     // WAL keeps readers and the writer from blocking each other; NORMAL is
@@ -284,6 +294,35 @@ mod tests {
         drop(conn);
         drop(db);
         drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The light open skips migrations: no cache tables are created, the
+    /// pragmas are set, and the full open still builds everything.
+    #[test]
+    fn light_open_skips_migrations() {
+        let dir = std::env::temp_dir().join(format!("oxigram-light-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oxigram.db");
+        {
+            let db = open_light(&path).unwrap();
+            let conn = db.lock().unwrap();
+            let tables: i64 = conn
+                .query_row("SELECT count(*) FROM sqlite_master WHERE name = 'dialogs'", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(tables, 0, "the light open must not create the cache schema");
+            let wal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
+            assert_eq!(wal, "wal");
+        }
+        let db = open(&path).unwrap();
+        let conn = db.lock().unwrap();
+        let tables: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master WHERE name = 'dialogs'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tables, 1, "the full open builds the schema");
+        drop(conn);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
