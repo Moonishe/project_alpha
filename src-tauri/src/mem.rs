@@ -2,6 +2,8 @@
 //! descendant, because the WebView runs in child processes that a plain RSS
 //! reading of the main process would hide.
 
+use std::collections::HashSet;
+
 #[derive(Clone, Copy)]
 pub struct MemInfo {
     /// Windows: private working set (the Task Manager "Memory" column).
@@ -16,6 +18,13 @@ pub static UNREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// How often the title is refreshed while the window is on screen.
 const TITLE_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// How often the process tree behind the figure is rebuilt from a full
+/// system snapshot. The WebView's children are long-lived — the tree only
+/// changes when a renderer or the GPU process (re)starts — so snapshot +
+/// walk rerun on this interval, or sooner when a cached process dies, and
+/// never on every title tick.
+const TREE_REWALK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Keeps "Oxigram — 64 МБ ОЗУ" in the main window's title. A plain thread
 /// that sleeps between samples; it skips the work while the window is
 /// minimized or closed to the tray.
@@ -23,6 +32,9 @@ pub fn show_in_title<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
     use tauri::Manager;
     std::thread::spawn(move || {
         let mut shown = String::new();
+        // Cached pid list of the process tree, stamped with the moment it
+        // was last built from a full snapshot (see `usage_cached`).
+        let mut tree: Option<(std::time::Instant, Vec<u32>)> = None;
         loop {
             std::thread::sleep(TITLE_EVERY);
             let Some(window) = app.get_webview_window("main") else {
@@ -32,7 +44,7 @@ pub fn show_in_title<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
             if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
                 continue;
             }
-            let Some(info) = usage() else { continue };
+            let Some(info) = usage_cached(&mut tree) else { continue };
             let unread = UNREAD.load(std::sync::atomic::Ordering::Relaxed);
             let count = if unread > 0 { format!(" ({unread})") } else { String::new() };
             let title = format!("Oxigram{count} — {} МБ ОЗУ", info.bytes / (1024 * 1024));
@@ -48,16 +60,48 @@ pub fn usage() -> Option<MemInfo> {
     imp::usage()
 }
 
+/// Measures the process tree for the title loop, reusing the cached pid
+/// list unless it went stale. The per-pid memory counters are still read
+/// fresh every tick — only the snapshot + walk are cached.
+fn usage_cached(cached: &mut Option<(std::time::Instant, Vec<u32>)>) -> Option<MemInfo> {
+    let stale = match cached {
+        // Cheap per-pid liveness probe only: a full snapshot here is
+        // exactly the per-tick cost this cache exists to avoid.
+        Some((built, pids)) => needs_resnapshot(built.elapsed(), pids, &imp::liveness(pids)),
+        None => true,
+    };
+    if stale {
+        *cached = Some((std::time::Instant::now(), imp::build_tree()?));
+    }
+    imp::measure_tree(&cached.as_ref().expect("built or reused above").1)
+}
+
+/// Pure decision for `usage_cached`: the cached tree must be rebuilt from a
+/// fresh snapshot when it is older than `TREE_REWALK_EVERY` (new children
+/// must eventually show up) or when a known process has died (its memory
+/// must stop counting at once). Pure so tests can pin both conditions
+/// without timings.
+fn needs_resnapshot(
+    cached_age: std::time::Duration,
+    known_pids: &[u32],
+    alive: &HashSet<u32>,
+) -> bool {
+    cached_age >= TREE_REWALK_EVERY || known_pids.iter().any(|pid| !alive.contains(pid))
+}
+
 /// Collects `root` and all of its descendants from `(pid, parent_pid)` pairs.
 #[cfg(any(windows, target_os = "linux", test))]
 fn descendants(root: u32, processes: &[(u32, u32)]) -> Vec<u32> {
+    // Membership goes through a HashSet: a Vec::contains per candidate made
+    // the walk quadratic in the tree size on top of the process count.
     let mut tree = vec![root];
+    let mut seen: HashSet<u32> = tree.iter().copied().collect();
     let mut next = 0;
     while next < tree.len() {
         let parent = tree[next];
         next += 1;
         for &(pid, parent_pid) in processes {
-            if parent_pid == parent && pid != parent && !tree.contains(&pid) {
+            if parent_pid == parent && pid != parent && seen.insert(pid) {
                 tree.push(pid);
             }
         }
@@ -67,6 +111,7 @@ fn descendants(root: u32, processes: &[(u32, u32)]) -> Vec<u32> {
 
 #[cfg(windows)]
 mod imp {
+    use std::collections::HashSet;
     use std::mem::{size_of, zeroed};
 
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -82,13 +127,43 @@ mod imp {
     use super::{MemInfo, descendants};
 
     pub fn usage() -> Option<MemInfo> {
-        let tree = descendants(std::process::id(), &snapshot()?);
+        measure_tree(&build_tree()?)
+    }
+
+    /// The process tree from a full system snapshot: root + descendants.
+    pub fn build_tree() -> Option<Vec<u32>> {
+        Some(descendants(std::process::id(), &snapshot()?))
+    }
+
+    /// Cheap liveness probe for the cached tree: one OpenProcess per cached
+    /// pid instead of the full ToolHelp snapshot the cache exists to avoid.
+    pub fn liveness(pids: &[u32]) -> HashSet<u32> {
+        pids.iter()
+            .copied()
+            .filter(|&pid| {
+                // SAFETY: plain Win32 calls; the probe handle is closed
+                // before returning.
+                unsafe {
+                    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if handle.is_null() {
+                        false
+                    } else {
+                        CloseHandle(handle);
+                        true
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Sum of the per-pid memory counters over an already known tree.
+    pub fn measure_tree(pids: &[u32]) -> Option<MemInfo> {
         let mut info = MemInfo {
             bytes: 0,
             processes: 0,
         };
-        for pid in tree {
-            if let Some(bytes) = private_working_set(pid) {
+        for pid in pids {
+            if let Some(bytes) = private_working_set(*pid) {
                 info.bytes += bytes;
                 info.processes += 1;
             }
@@ -146,18 +221,37 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use std::collections::HashSet;
     use std::fs;
 
     use super::{MemInfo, descendants};
 
     pub fn usage() -> Option<MemInfo> {
-        let tree = descendants(std::process::id(), &snapshot()?);
+        measure_tree(&build_tree()?)
+    }
+
+    /// The process tree from a full system snapshot: root + descendants.
+    pub fn build_tree() -> Option<Vec<u32>> {
+        Some(descendants(std::process::id(), &snapshot()?))
+    }
+
+    /// Cheap liveness probe for the cached tree: a /proc entry disappears
+    /// the moment the process dies.
+    pub fn liveness(pids: &[u32]) -> HashSet<u32> {
+        pids.iter()
+            .copied()
+            .filter(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+            .collect()
+    }
+
+    /// Sum of the per-pid memory counters over an already known tree.
+    pub fn measure_tree(pids: &[u32]) -> Option<MemInfo> {
         let mut info = MemInfo {
             bytes: 0,
             processes: 0,
         };
-        for pid in tree {
-            if let Some(bytes) = proportional_set_size(pid) {
+        for pid in pids {
+            if let Some(bytes) = proportional_set_size(*pid) {
                 info.bytes += bytes;
                 info.processes += 1;
             }
@@ -203,7 +297,25 @@ mod imp {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
-    pub fn usage() -> Option<super::MemInfo> {
+    use std::collections::HashSet;
+
+    use super::MemInfo;
+
+    pub fn usage() -> Option<MemInfo> {
+        None
+    }
+
+    // Nothing is measurable on this platform: the stubs keep the caching
+    // title loop compiling and permanently report "nothing to show".
+    pub fn build_tree() -> Option<Vec<u32>> {
+        None
+    }
+
+    pub fn liveness(_pids: &[u32]) -> HashSet<u32> {
+        HashSet::new()
+    }
+
+    pub fn measure_tree(_pids: &[u32]) -> Option<MemInfo> {
         None
     }
 }
@@ -219,6 +331,19 @@ mod tests {
         let mut tree = descendants(1, &processes);
         tree.sort_unstable();
         assert_eq!(tree, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn tree_cache_rebuilds_on_age_expiry_or_death() {
+        let known = [1, 2, 3];
+        let alive: HashSet<u32> = known.into_iter().collect();
+        // Fresh cache, every known process alive: keep reusing the tree.
+        assert!(!needs_resnapshot(std::time::Duration::from_secs(1), &known, &alive));
+        // Older than the rewalk interval: rebuild so new children appear.
+        assert!(needs_resnapshot(TREE_REWALK_EVERY, &known, &alive));
+        // A cached process died: rebuild at once, without waiting 30 s.
+        let alive: HashSet<u32> = [1, 3].into_iter().collect();
+        assert!(needs_resnapshot(std::time::Duration::from_secs(1), &known, &alive));
     }
 
     #[cfg(any(windows, target_os = "linux"))]
