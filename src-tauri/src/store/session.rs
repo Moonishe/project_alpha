@@ -86,10 +86,16 @@ impl From<rusqlite::Error> for SessionError {
 type Result<T> = std::result::Result<T, SessionError>;
 
 /// `home_dc_id` and `dc_option` are called on every request, so they are
-/// served from memory.
+/// served from memory. Peers join them: `resolve_peer` runs for every
+/// picture, avatar and send, and a database round-trip per call is pure
+/// overhead. The peer cache is write-through and holds the MERGED entries
+/// (a partial update must not lose a known access hash); unknown peers are
+/// never cached as `None`, so a later `cache_peers` still resolves them.
 struct Cache {
     home_dc: i32,
     dc_options: HashMap<i32, DcOption>,
+    peers: HashMap<i64, PeerInfo>,
+    self_id: Option<i64>,
 }
 
 pub struct SqliteSession {
@@ -137,6 +143,8 @@ impl SqliteSession {
         let mut cache = self.cache()?;
         cache.home_dc = DEFAULT_DC;
         cache.dc_options.clear();
+        cache.peers.clear();
+        cache.self_id = None;
         Ok(())
     }
 
@@ -174,20 +182,64 @@ impl SqliteSession {
     }
 
     fn store_peers(&self, peers: &[PeerInfo]) -> Result<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
-        for peer in peers {
-            // Fields already known must survive an update that lacks them.
-            let merged = match read_peer(&tx, peer.id())? {
-                Some(mut existing) => {
-                    existing.extend_info(peer);
-                    existing
-                }
-                None => peer.clone(),
-            };
-            write_peer(&tx, &merged)?;
+        let mut merged_list = Vec::with_capacity(peers.len());
+        {
+            let mut conn = self.conn()?;
+            let tx = conn.transaction()?;
+            for peer in peers {
+                // Fields already known must survive an update that lacks them.
+                let merged = match read_peer(&tx, peer.id())? {
+                    Some(mut existing) => {
+                        existing.extend_info(peer);
+                        existing
+                    }
+                    None => peer.clone(),
+                };
+                write_peer(&tx, &merged)?;
+                merged_list.push(merged);
+            }
+            tx.commit()?;
         }
-        Ok(tx.commit()?)
+        // Write-through: the cache holds exactly what the database now does.
+        let mut cache = self.cache()?;
+        for info in merged_list {
+            if let Some(id) = info.id().bot_api_dialog_id() {
+                if matches!(info, PeerInfo::User { is_self: Some(true), .. }) {
+                    cache.self_id = Some(id);
+                }
+                cache.peers.insert(id, info);
+            }
+        }
+        Ok(())
+    }
+
+    /// The peer lookup behind `Session::peer`: memory first, database on a
+    /// miss, and a found entry goes into the cache. Locks are never held
+    /// nested (the cache guard drops before the database one is taken).
+    fn peer_cached(&self, peer: PeerId) -> Result<Option<PeerInfo>> {
+        {
+            let cache = self.cache()?;
+            let key = peer.bot_api_dialog_id().or(cache.self_id);
+            if let Some(id) = key {
+                if let Some(info) = cache.peers.get(&id) {
+                    return Ok(Some(info.clone()));
+                }
+            }
+        }
+        let found = {
+            let conn = self.conn()?;
+            read_peer(&conn, peer)?
+        };
+        if let Some(info) = &found {
+            if let Some(id) = info.id().bot_api_dialog_id() {
+                let mut cache = self.cache()?;
+                if matches!(info, PeerInfo::User { is_self: Some(true), .. }) {
+                    cache.self_id = Some(id);
+                }
+                cache.peers.insert(id, info.clone());
+            }
+        }
+        Ok(found)
     }
 
     fn load_updates_state(&self) -> Result<UpdatesState> {
@@ -306,6 +358,8 @@ fn read_cache(conn: &Connection) -> Result<Cache> {
     Ok(Cache {
         home_dc,
         dc_options,
+        peers: HashMap::new(),
+        self_id: None,
     })
 }
 
@@ -428,10 +482,7 @@ impl Session for SqliteSession {
     }
 
     fn peer(&self, peer: PeerId) -> BoxFuture<'_, Result<Option<PeerInfo>>> {
-        resolved(
-            self.conn()
-                .and_then(|conn| Ok(read_peer(&conn, peer)?)),
-        )
+        resolved(self.peer_cached(peer))
     }
 
     fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, Result<()>> {
@@ -620,6 +671,43 @@ mod tests {
                     ],
                 }
             );
+        });
+    }
+
+    /// The peer cache serves merged entries, never caches unknown peers as
+    /// None, resolves the self peer, and wipe clears it.
+    #[test]
+    fn peer_cache_is_merged_write_through_and_wipe_aware() {
+        block_on(async {
+            let session = SqliteSession::load(store::open(":memory:").unwrap()).unwrap();
+
+            // Unknown peer: a miss, not a cached None — a later write resolves.
+            assert_eq!(session.peer(user(1)).await.unwrap(), None);
+            session
+                .cache_peer(PeerInfo::User { id: 1, auth: None, bot: None, is_self: None })
+                .await
+                .unwrap();
+            let full = PeerInfo::User {
+                id: 1,
+                auth: Some(PeerAuth::from_hash(-42)),
+                bot: Some(false),
+                is_self: Some(false),
+            };
+            session.cache_peer(full.clone()).await.unwrap();
+            // The cached entry is the merged one: the access hash survived.
+            assert_eq!(session.peer(user(1)).await.unwrap(), Some(full));
+
+            // The self peer resolves through the cache's self id.
+            session
+                .cache_peer(PeerInfo::User { id: 5, auth: None, bot: Some(false), is_self: Some(true) })
+                .await
+                .unwrap();
+            assert!(session.peer(PeerId::self_user()).await.unwrap().is_some());
+
+            // wipe empties the cache along with the tables.
+            session.wipe().unwrap();
+            assert_eq!(session.peer(user(1)).await.unwrap(), None);
+            assert_eq!(session.peer(PeerId::self_user()).await.unwrap(), None);
         });
     }
 
