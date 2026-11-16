@@ -505,13 +505,14 @@ pub async fn save_file(
         .flatten()
         .ok_or_else(no_file)?;
     let media = message.media().ok_or_else(no_file)?;
-    if media::is_ephemeral(&media) {
+    // TTL media is only blocked when the user has NOT opted into keeping it.
+    if media::is_ephemeral(&media) && !allow_ephemeral_download(&tg.settings.get()) {
         return Err(UiError::new(
             "MEDIA_EPHEMERAL",
             "self-destructing media cannot be saved",
         ));
     }
-    let info = media::describe(&message);
+    let info = media::describe_with(&message, allow_ephemeral_download(&tg.settings.get()));
     let name = file_name(&info.file_name, info.kind, info.file_ext, message_id);
 
     std::fs::create_dir_all(&dir)?;
