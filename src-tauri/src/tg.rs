@@ -130,6 +130,9 @@ pub enum UiState {
 
 enum Login {
     Idle,
+    /// The user chose the phone flow from the QR screen; keep showing the
+    /// phone form even though no session exists.
+    Phone,
     CodeSent { token: LoginToken, phone: String },
     PasswordNeeded(PasswordToken),
     /// A QR code is on screen. The poll task watches for the scan; once it
@@ -633,7 +636,10 @@ impl Accounts {
     pub async fn back_to_phone(&self) -> Result<UiState, UiError> {
         let mut inner = self.inner.lock().await;
         let slot = self.login_slot(&mut inner);
-        self.ensure_account(&mut inner, &slot).login = Login::Idle;
+        // `Phone`, not `Idle`: an `Idle` account falls through `current_for`
+        // into a fresh QR export, bouncing the user straight back to the QR
+        // screen they just left.
+        self.ensure_account(&mut inner, &slot).login = Login::Phone;
         self.state_locked(&mut inner).await
     }
 
@@ -909,6 +915,10 @@ impl Accounts {
                 });
             }
             // The QR stays on screen while the poll task watches for a scan.
+            // The user picked the phone flow over the QR: an explicit arm
+            // here, or the fall-through below would export a new QR and
+            // loop the screen straight back.
+            Login::Phone => return Ok(UiState::NeedPhone),
             Login::Qr { svg, scanned } => {
                 if !scanned.load(std::sync::atomic::Ordering::Relaxed) {
                     return Ok(UiState::NeedQr {
