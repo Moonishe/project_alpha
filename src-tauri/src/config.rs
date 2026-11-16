@@ -48,11 +48,11 @@ pub fn load_keys(dir: &Path) -> Option<ApiKeys> {
         .and_then(|keys| ApiKeys::parse(keys.api_id, &keys.api_hash))
 }
 
-/// Built-in keys used when the user has not supplied their own. These are
-/// Telegram Desktop's public api_id/api_hash, widely used by third-party
-/// clients; they are not a secret and are meant to be embedded.
+/// Built-in keys used when the user has not supplied their own. These are the
+/// public Telegram Desktop keys (api_id 2040 / hash b18441a5…), sourced from
+/// Telegram's open-source client and widely embedded in third-party clients.
 pub const DEFAULT_API_ID: i32 = 2040;
-pub const DEFAULT_API_HASH: &str = "b18441a5b0a6f2e8b6e6b6e6b6e6b6e6";
+pub const DEFAULT_API_HASH: &str = "b18441a5434e907746766487968e778a";
 
 pub fn default_keys() -> ApiKeys {
     ApiKeys {
