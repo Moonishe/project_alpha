@@ -962,7 +962,21 @@
       if (!event.message.outgoing && atBottom && document.hasFocus()) markRead();
     } else if (event.type === "edited" && event.message.peerId === peerId) {
       const edited = event.message;
-      messages = messages.map((message) => (message.id === edited.id ? edited : message));
+      // The network row carries deleted=false; the local anti-delete
+      // bookkeeping must survive an edit (the DB upsert already preserves it
+      // — the UI has to match, or the "удалено" chip and the preserved media
+      // vanish on the first edit).
+      messages = messages.map((message) =>
+        message.id === edited.id
+          ? {
+              ...edited,
+              deleted: message.deleted || edited.deleted,
+              deletedAt: message.deletedAt ?? edited.deletedAt,
+              mediaPath: message.mediaPath ?? edited.mediaPath,
+              ephemeral: message.ephemeral || edited.ephemeral,
+            }
+          : message,
+      );
     } else if (event.type === "reactions" && event.peerId === peerId) {
       messages = messages.map((message) =>
         message.id === event.id ? { ...message, reactions: event.reactions } : message,
