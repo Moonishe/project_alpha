@@ -3,6 +3,7 @@
 //! The API hash never travels back to the frontend; `save_keys` is the only
 //! command that carries it, and only inbound.
 
+use tauri::Manager;
 use tauri::State;
 use tauri::ipc::Channel;
 
@@ -18,8 +19,12 @@ type Reply = Result<UiState, UiError>;
 
 /// The accounts on disk with per-account unread; the drawer's list.
 #[tauri::command]
-pub fn accounts_list(tg: State<'_, Telegram>) -> Vec<AccountInfo> {
-    tg.accounts_list()
+pub async fn accounts_list(app: tauri::AppHandle) -> Vec<AccountInfo> {
+    // Opening every account's database (pragmas, quick_check) is slow file
+    // IO; a sync command would block Tauri's main thread for all of it.
+    tauri::async_runtime::spawn_blocking(move || app.state::<Telegram>().accounts_list())
+        .await
+        .unwrap_or_default()
 }
 
 /// Makes `slot` the account every existing command addresses.
@@ -304,14 +309,24 @@ pub async fn search_global(
 }
 
 #[tauri::command]
-pub fn cache_size(tg: State<'_, Telegram>) -> u64 {
-    tg.cache_size()
+pub async fn cache_size(app: tauri::AppHandle) -> u64 {
+    // A whole-tree directory walk per call must not run on Tauri's main thread.
+    tauri::async_runtime::spawn_blocking(move || app.state::<Telegram>().cache_size())
+        .await
+        .unwrap_or(0)
 }
 
 #[tauri::command]
-pub fn clear_cache(tg: State<'_, Telegram>) -> u64 {
-    tg.clear_cache();
-    tg.cache_size()
+pub async fn clear_cache(app: tauri::AppHandle) -> u64 {
+    // Deleting thousands of cached files is slow disk IO; keep it off
+    // Tauri's main thread.
+    tauri::async_runtime::spawn_blocking(move || {
+        let tg = app.state::<Telegram>();
+        tg.clear_cache();
+        tg.cache_size()
+    })
+    .await
+    .unwrap_or(0)
 }
 
 #[tauri::command]
@@ -483,7 +498,6 @@ pub async fn save_file(
     peer_id: i64,
     message_id: i32,
 ) -> Result<String, UiError> {
-    use tauri::Manager;
     let dir = app
         .path()
         .download_dir()
