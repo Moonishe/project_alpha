@@ -176,10 +176,8 @@ pub async fn fetch(client: &Client, source: &ImageSource, path: &Path) -> Result
 }
 
 fn photo_image(media: &tl::types::MessageMediaPhoto) -> Option<ImageSource> {
-    // Self-destructing photos are not cached to disk.
-    if media.ttl_seconds.is_some() {
-        return None;
-    }
+    // describe_with owns the TTL policy; rejecting it here again would also
+    // block callers whose save_ttl opt-in explicitly lifted that gate.
     let Some(tl::enums::Photo::Photo(photo)) = &media.photo else {
         return None;
     };
@@ -362,5 +360,33 @@ mod tests {
 
         // Inline-only previews cannot be requested from the server.
         assert_eq!(pick_thumb(&[stripped]), None);
+    }
+
+    #[test]
+    fn ttl_photo_source_exists_once_caller_allows_it() {
+        let media = tl::types::MessageMediaPhoto {
+            spoiler: false,
+            live_photo: false,
+            photo: Some(
+                tl::types::Photo {
+                    has_stickers: false,
+                    id: 10,
+                    access_hash: 20,
+                    file_reference: vec![1, 2, 3],
+                    date: 30,
+                    sizes: vec![size("m", 320, 240)],
+                    video_sizes: None,
+                    dc_id: 4,
+                }
+                .into(),
+            ),
+            ttl_seconds: Some(60),
+            video: None,
+        };
+
+        // The caller has already applied save_ttl; this low-level constructor
+        // must not reject the photo a second time and lose the download.
+        let source = photo_image(&media).expect("TTL photo source after the caller allowed it");
+        assert_eq!((source.width, source.height, source.ext), (320, 240, "jpg"));
     }
 }

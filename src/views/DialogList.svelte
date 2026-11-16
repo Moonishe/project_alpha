@@ -70,6 +70,18 @@
   // session so the menu label flips correctly.
   let ghostExcepted = $state<Set<number>>(new Set());
 
+  // The backend is the source of truth: load the persisted exceptions once,
+  // so a chat the user excepted in an earlier session shows the right label
+  // right away (not only after a fresh toggle).
+  $effect(() => {
+    api.ghostExceptions().then(
+      (ids) => {
+        ghostExcepted = new Set(ids);
+      },
+      () => {},
+    );
+  });
+
   let query = $state("");
 
   const archivedCount = $derived(dialogs.filter((dialog) => dialog.archived).length);
@@ -181,9 +193,11 @@
             },
           ]),
       {
+        // ghost_exceptions = chats where read receipts are ALLOWED even when
+        // the global ghost_read switch is on. So "allow here" = add exception.
         label: ghostExcepted.has(dialog.id)
-          ? "Отправлять прочтения снова"
-          : "Не отправлять прочтение здесь",
+          ? "Не отправлять прочтение здесь"
+          : "Отправлять прочтения здесь",
         icon: "read",
         action: () => {
           const next = !ghostExcepted.has(dialog.id);

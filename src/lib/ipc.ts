@@ -399,6 +399,7 @@ export const api = {
   setTyping: (peerId: number) => invoke<void>("set_typing", { peerId }),
   ghostException: (peerId: number, on: boolean) =>
     invoke<void>("ghost_exception", { peerId, on }),
+  ghostExceptions: () => invoke<number[]>("ghost_exceptions"),
   setActiveChat: (peerId: number | null) => invoke<void>("set_active_chat", { peerId }),
   setUnread: (unread: number) => invoke<void>("set_unread", { unread }),
   /** The accounts on disk, with per-account unread, never opening a session. */

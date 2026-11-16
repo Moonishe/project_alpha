@@ -431,14 +431,24 @@ pub fn sync_history_page(
         rows.iter().map(|row| row.id).min().unwrap_or(0)
     };
     if save {
-        // Mark every cached row in the span that the server did not return;
-        // the upsert below preserves the flag for rows that do come back.
+        // Mark only the cached rows the server did NOT return: a resync must
+        // not label a live, still-cached message as deleted. The upsert below
+        // preserves the flag for rows that do come back.
         let now = unix_now();
-        conn.execute(
+        let ids: Vec<String> = rows.iter().map(|row| row.id.to_string()).collect();
+        let sql = if ids.is_empty() {
             "UPDATE messages SET deleted = 1, deleted_at = ?4
-             WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND deleted = 0",
-            params![peer_id, lower, upper, now],
-        )?;
+             WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND deleted = 0"
+                .to_owned()
+        } else {
+            format!(
+                "UPDATE messages SET deleted = 1, deleted_at = ?4
+                 WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND deleted = 0
+                 AND id NOT IN ({})",
+                ids.join(",")
+            )
+        };
+        conn.execute(&sql, params![peer_id, lower, upper, now])?;
     } else {
         conn.execute(
             "DELETE FROM messages WHERE peer_id = ?1 AND id >= ?2 AND id < ?3",
