@@ -331,6 +331,19 @@ pub fn mark_dialog_removed(conn: &Connection, peer_id: i64) -> rusqlite::Result<
     archive_chat(conn, peer_id)
 }
 
+/// Whether the chat is locally kept after being removed server-side
+/// (`removed = 1`). `false` for live chats and for peers not in the cached
+/// list at all, so callers can gate on it without an extra existence check.
+pub fn dialog_is_removed(conn: &Connection, peer_id: i64) -> bool {
+    conn.query_row(
+        "SELECT removed FROM dialogs WHERE peer_id = ?1",
+        [peer_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|removed| removed != 0)
+    .unwrap_or(false)
+}
+
 /// Replaces the reactions shown under one message.
 pub fn set_reactions(
     conn: &Connection,
