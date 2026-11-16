@@ -35,7 +35,10 @@ tauri-plugin-notification = "2"
 # (OGG/Opus, 48 kHz mono, 32 kbit/s): symphonia demuxes whatever container a
 # recording arrives in, its 0.5 release has no Opus decoder so `opus` decodes
 # the packets and encodes the target stream, and `ogg` muxes the pages.
-symphonia = "0.5"
+# Default features off: recordings are webm/opus (mkv demux + the `opus`
+# crate) or ogg/opus, so the flac/adpcm/vorbis decoders are dead weight in a
+# size-first binary. macOS adds isomp4/aac below for WKWebView recordings.
+symphonia = { version = "0.5", default-features = false, features = ["mkv", "ogg", "pcm", "wav"] }
 opus = "0.3"
 ogg = "0.9"
 # QR login: the token is shown as a QR code, no external tools needed.
@@ -60,6 +63,11 @@ windows-core = "0.62"
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
+
+# WKWebView hands macOS voice recordings over as mp4/aac; features are
+# additive to the base diet above.
+[target.'cfg(target_os = "macos")'.dependencies]
+symphonia = { version = "0.5", features = ["isomp4", "aac"] }
 
 # Size first: the whole point of the project is a small footprint.
 # See https://tauri.app/concept/size/#cargo-configuration
