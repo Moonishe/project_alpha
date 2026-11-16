@@ -1523,6 +1523,7 @@ mod tests {
                 dialog_row(2, 5, true),
                 dialog_row(3, 0, false),
             ],
+            false,
         )
         .unwrap();
     }

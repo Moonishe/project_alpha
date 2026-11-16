@@ -13,7 +13,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -188,6 +188,15 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
              ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE messages ADD COLUMN deleted_at INTEGER;
              ALTER TABLE messages ADD COLUMN media_path TEXT;",
+        )?;
+    }
+    if version < 16 {
+        // Chat caching: `removed` marks dialog rows kept locally after the
+        // user deleted the chat on the server, so a full dialog resync
+        // (`save_dialogs` with `preserve_removed`) can spare them while
+        // still replacing every normal row.
+        tx.execute_batch(
+            "ALTER TABLE dialogs ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.

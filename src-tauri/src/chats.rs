@@ -83,7 +83,10 @@ pub async fn load_dialogs(tg: &Telegram, reset: bool) -> Result<DialogPage, UiEr
 
     let start = cursor.loaded;
     cursor.loaded += rows.len();
-    with_db(&db, |conn| cache::save_dialogs(conn, start, &rows))?;
+    // A full resync (start = 0) must not purge the chats kept locally after
+    // a server-side delete, so chat caching is passed down to the store.
+    let preserve_removed = tg.settings.get().cache_removed_chats;
+    with_db(&db, |conn| cache::save_dialogs(conn, start, &rows, preserve_removed))?;
     Ok(DialogPage {
         dialogs: rows,
         done,
