@@ -181,15 +181,36 @@ pub const SCHEMA: &str = "
         PRIMARY KEY (peer_id, id)) WITHOUT ROWID;";
 
 /// Stores one page of the dialog list. `start` is the position of the first
-/// row; a page starting at 0 replaces the whole cached list.
-pub fn save_dialogs(conn: &mut Connection, start: usize, rows: &[DialogRow]) -> rusqlite::Result<()> {
+/// row; a page starting at 0 replaces the whole cached list. With
+/// `preserve_removed` (chat caching) such a full replacement spares the rows
+/// flagged `removed = 1`: the server no longer returns those chats, so a
+/// plain wipe would drop the locally kept copies on every resync.
+pub fn save_dialogs(
+    conn: &mut Connection,
+    start: usize,
+    rows: &[DialogRow],
+    preserve_removed: bool,
+) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     if start == 0 {
-        tx.execute("DELETE FROM dialogs", [])?;
+        if preserve_removed {
+            tx.execute("DELETE FROM dialogs WHERE removed = 0", [])?;
+        } else {
+            tx.execute("DELETE FROM dialogs", [])?;
+        }
     }
     {
+        // `removed` stays out of the column list on purpose: INSERT OR
+        // REPLACE drops the old row, so a chat the server returned again as
+        // a live dialog comes back with `removed = 0` (its default), which
+        // is exactly the reset the flag needs. The columns are named so the
+        // statement survives the `removed` column being added to the table.
         let mut stmt = tx.prepare(
-            "INSERT OR REPLACE INTO dialogs VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT OR REPLACE INTO dialogs
+                (position, peer_id, kind, title, last_text, last_date, last_outgoing,
+                 unread, pinned, archived, photo_id, read_outbox, unread_reactions,
+                 last_id, muted, contact, bot)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )?;
         for (offset, row) in rows.iter().enumerate() {
             // A dialog that moved between pages must not linger at its old position.
@@ -228,13 +249,22 @@ pub fn forget_chat(conn: &mut Connection, peer_id: i64) -> rusqlite::Result<()> 
 }
 
 /// Keeps a chat in the list but out of the way (chat caching): the history
-/// stays readable, the row moves to the archive and stops counting as unread.
+/// stays readable, the row moves to the archive and stops counting as
+/// unread. `removed = 1` marks the row as locally kept, so a full dialog
+/// resync (`save_dialogs` with `preserve_removed`) spares it.
 pub fn archive_chat(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE dialogs SET archived = 1, unread = 0, unread_reactions = 0, pinned = 0 WHERE peer_id = ?1",
+        "UPDATE dialogs SET removed = 1, archived = 1, unread = 0, unread_reactions = 0, pinned = 0 WHERE peer_id = ?1",
         [peer_id],
     )
     .map(|_| ())
+}
+
+/// Flags a chat as removed but cached — same UPDATE as `archive_chat`, named
+/// for the update-task path where Telegram itself reports the chat gone
+/// (e.g. the user was kicked and the chat became `ChatParticipants::Forbidden`).
+pub fn mark_dialog_removed(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
+    archive_chat(conn, peer_id)
 }
 
 /// Replaces the reactions shown under one message.
@@ -676,23 +706,56 @@ mod tests {
         let db = store::open(":memory:").unwrap();
         let mut conn = db.lock().unwrap();
 
-        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")]).unwrap();
-        save_dialogs(&mut conn, 2, &[dialog(3, "c")]).unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")], false).unwrap();
+        save_dialogs(&mut conn, 2, &[dialog(3, "c")], false).unwrap();
         let titles = |conn: &Connection| -> Vec<String> {
             load_dialogs(conn).unwrap().into_iter().map(|d| d.title).collect()
         };
         assert_eq!(titles(&conn), ["a", "b", "c"]);
 
         // A dialog seen again on a later page moves instead of duplicating.
-        save_dialogs(&mut conn, 3, &[dialog(1, "a")]).unwrap();
+        save_dialogs(&mut conn, 3, &[dialog(1, "a")], false).unwrap();
         assert_eq!(titles(&conn), ["b", "c", "a"]);
 
         clear_unread(&conn, 2).unwrap();
         assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 0);
 
         // A first page replaces everything.
-        save_dialogs(&mut conn, 0, &[dialog(9, "z")]).unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(9, "z")], false).unwrap();
         assert_eq!(titles(&conn), ["z"]);
+    }
+
+    #[test]
+    fn full_resync_keeps_removed_chats_when_caching() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")], false).unwrap();
+
+        // The user deletes chat 2 on the server; chat caching flags the row.
+        mark_dialog_removed(&conn, 2).unwrap();
+        let flagged: i64 = conn
+            .query_row("SELECT removed FROM dialogs WHERE peer_id = 2", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(flagged, 1);
+
+        // Full resync with caching on (empty page): only the removed row survives.
+        save_dialogs(&mut conn, 0, &[], true).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        assert_eq!(rows.len(), 1, "removed row must survive the resync");
+        assert_eq!(rows[0].id, 2);
+        assert!(rows[0].archived, "survivor stays archived");
+
+        // A chat the server returned again is live: the flag resets.
+        save_dialogs(&mut conn, 0, &[dialog(2, "b")], true).unwrap();
+        let flagged: i64 = conn
+            .query_row("SELECT removed FROM dialogs WHERE peer_id = 2", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(flagged, 0, "a dialog back from the server is live again");
+
+        // Caching off: the same resync purges the flagged row like any other.
+        mark_dialog_removed(&conn, 2).unwrap();
+        save_dialogs(&mut conn, 0, &[], false).unwrap();
+        assert!(load_dialogs(&conn).unwrap().is_empty());
     }
 
     #[test]
@@ -750,6 +813,7 @@ mod tests {
                 DialogRow { unread: 5, muted: true, ..dialog(2, "b") },
                 DialogRow { unread: 0, muted: false, ..dialog(3, "c") },
             ],
+            false,
         )
         .unwrap();
         assert_eq!(unread_unmuted(&conn).unwrap(), 2);
