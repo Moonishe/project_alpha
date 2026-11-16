@@ -387,6 +387,9 @@ pub async fn message_file(
     for ext in ["mp4", "webm", "ogg", "mp3", "m4a", "jpg"] {
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
         if path.is_file() {
+            // A hit is a use: `trim_cache` evicts by mtime, so reads must
+            // refresh it or the most-played files are evicted first.
+            touch(&path);
             return Ok(path_string(path));
         }
     }
@@ -416,7 +419,11 @@ pub async fn message_file(
     }
     result?;
     std::fs::rename(&partial, &path)?;
-    trim_cache(&dir, FILE_CACHE_LIMIT, &path);
+    // The eviction walk stats every file in `files/`; that must not run on
+    // the async worker right after each download, so it goes to the
+    // blocking pool (fire and forget: a missed trim is caught by the next).
+    let keep = path.clone();
+    tauri::async_runtime::spawn_blocking(move || trim_cache(&dir, FILE_CACHE_LIMIT, &keep));
     Ok(path_string(path))
 }
 
@@ -444,6 +451,16 @@ pub async fn deleted_media_path(
 
 /// Videos and audio kept for replay; beyond this the oldest go first.
 const FILE_CACHE_LIMIT: u64 = 500 * 1024 * 1024;
+
+/// Refreshes a cached file's modification time (best effort: a locked or
+/// vanished file just keeps its old mtime). Opens the file for writing
+/// without truncating — the content is untouched, only the timestamp moves.
+fn touch(path: &std::path::Path) {
+    let _ = std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+}
 
 /// Deletes the least recently written files in `dir` until it holds at most
 /// `limit` bytes. `keep` (the file just fetched) is never deleted.
@@ -1280,6 +1297,34 @@ mod cache_tests {
         assert!(!dir.join("a").exists());
         assert!(!dir.join("b").exists());
         assert!(dir.join("c").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn touch_refreshes_mtime_so_hits_stay_in_the_lru() {
+        let dir = std::env::temp_dir().join(format!("oxigram-touch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hit");
+        std::fs::write(&path, [0u8; 10]).unwrap();
+        // Age the file far into the past: by mtime the LRU would evict it
+        // first, so a hit must visibly bump the timestamp.
+        let ancient =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(ancient)
+            .unwrap();
+        assert!(
+            path.metadata().unwrap().modified().unwrap() < ancient + std::time::Duration::from_secs(2),
+            "setup: the mtime must sit in the past"
+        );
+        let before_touch = std::time::SystemTime::now();
+        super::touch(&path);
+        let refreshed = path.metadata().unwrap().modified().unwrap();
+        assert!(refreshed > ancient, "the hit must refresh the mtime");
+        assert!(refreshed >= before_touch, "the refreshed mtime is fresh");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
