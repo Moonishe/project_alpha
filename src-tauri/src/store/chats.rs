@@ -434,34 +434,49 @@ pub fn set_read_outbox(conn: &Connection, peer_id: i64, max_id: i32) -> rusqlite
     Ok(())
 }
 
+/// The shared row mapping of the dialog queries (presence is live-only, so
+/// rows loaded from disk never carry it).
+fn map_dialog_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DialogRow> {
+    Ok(DialogRow {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        title: row.get(2)?,
+        last_text: row.get(3)?,
+        last_date: row.get(4)?,
+        last_outgoing: row.get(5)?,
+        unread: row.get(6)?,
+        pinned: row.get(7)?,
+        archived: row.get(8)?,
+        photo_id: row.get(9)?,
+        read_outbox: row.get(10)?,
+        unread_reactions: row.get(11)?,
+        last_id: row.get(12)?,
+        muted: row.get(13)?,
+        contact: row.get(14)?,
+        bot: row.get(15)?,
+        presence: None,
+    })
+}
+
+const DIALOG_COLUMNS: &str =
+    "peer_id, kind, title, last_text, last_date, last_outgoing, unread, pinned, archived, photo_id,
+     read_outbox, unread_reactions, last_id, muted, contact, bot";
+
 pub fn load_dialogs(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT peer_id, kind, title, last_text, last_date, last_outgoing, unread, pinned, archived, photo_id,
-                read_outbox, unread_reactions, last_id, muted, contact, bot
-         FROM dialogs ORDER BY position",
-    )?;
-    stmt.query_map([], |row| {
-        Ok(DialogRow {
-            id: row.get(0)?,
-            kind: row.get(1)?,
-            title: row.get(2)?,
-            last_text: row.get(3)?,
-            last_date: row.get(4)?,
-            last_outgoing: row.get(5)?,
-            unread: row.get(6)?,
-            pinned: row.get(7)?,
-            archived: row.get(8)?,
-            photo_id: row.get(9)?,
-            read_outbox: row.get(10)?,
-            unread_reactions: row.get(11)?,
-            last_id: row.get(12)?,
-            muted: row.get(13)?,
-            contact: row.get(14)?,
-            bot: row.get(15)?,
-            presence: None,
-        })
-    })?
-    .collect()
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {DIALOG_COLUMNS} FROM dialogs ORDER BY position"
+    ))?;
+    stmt.query_map([], map_dialog_row)?.collect()
+}
+
+/// The locally kept removed chats, in their settled (tail) order. The last
+/// page of a full resync appends them so the window's list shows them right
+/// away — without waiting for a restart.
+pub fn load_removed(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {DIALOG_COLUMNS} FROM dialogs WHERE removed = 1 ORDER BY position"
+    ))?;
+    stmt.query_map([], map_dialog_row)?.collect()
 }
 
 pub fn clear_unread(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
@@ -1170,6 +1185,23 @@ mod tests {
             .query_row("SELECT ghost_read FROM dialogs WHERE peer_id = 1", [], |row| row.get(0))
             .unwrap();
         assert_eq!(flagged, 0);
+    }
+
+    #[test]
+    fn load_removed_returns_only_kept_chats_in_order() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b"), dialog(3, "c")], false).unwrap();
+        mark_dialog_removed(&conn, 3).unwrap();
+        mark_dialog_removed(&conn, 1).unwrap();
+        finalize_removed_positions(&mut conn, 1).unwrap();
+
+        let kept = load_removed(&conn).unwrap();
+        let titles: Vec<&str> = kept.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(titles, ["a", "c"], "kept chats in their settled tail order");
+        assert!(kept.iter().all(|row| row.presence.is_none()));
+        // The live chat is not among them.
+        assert!(!kept.iter().any(|row| row.id == 2));
     }
 
     #[test]
