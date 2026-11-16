@@ -128,14 +128,39 @@
   }
   const folder = $derived(folders.find((f) => f.id === folderId) ?? null);
   /** Unread chats per folder, for the tab badges. */
-  const folderUnread = $derived(
-    Object.fromEntries(
-      folders.map((f) => [
-        f.id,
-        dialogs.filter((d) => d.unread > 0 && !d.muted && inFolder(d, f)).length,
-      ]),
-    ),
-  );
+  const folderUnread = $derived.by(() => {
+    const badges: Record<number, number> = {};
+    for (const f of folders) {
+      // inFolder takes arrays, so the membership rules are inlined here with
+      // Sets: one O(1) lookup per dialog instead of scanning include/exclude
+      // arrays on every badge rebuild. The rule order matches inFolder
+      // exactly (exclude → include → archived/muted/read → kind) — badges
+      // must agree with what the folder tab actually shows.
+      const exclude = new Set(f.exclude);
+      const include = new Set(f.include);
+      const belongs = (d: Dialog): boolean => {
+        if (exclude.has(d.id)) return false;
+        if (include.has(d.id)) return true;
+        if (f.excludeArchived && d.archived) return false;
+        if (f.excludeMuted && d.muted) return false;
+        if (f.excludeRead && d.unread === 0) return false;
+        switch (d.kind) {
+          case "user":
+            return d.bot ? f.bots : d.contact ? f.contacts : f.nonContacts;
+          case "group":
+            return f.groups;
+          case "channel":
+            return f.channels;
+          default:
+            return false;
+        }
+      };
+      let count = 0;
+      for (const d of dialogs) if (d.unread > 0 && !d.muted && belongs(d)) count += 1;
+      badges[f.id] = count;
+    }
+    return badges;
+  });
 
   /** A vertical mouse wheel scrolls the tab strip sideways. */
   function sideways(strip: HTMLElement) {
