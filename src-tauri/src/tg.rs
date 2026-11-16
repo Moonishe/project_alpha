@@ -22,7 +22,7 @@ use std::time::Duration;
 use grammers_client::client::{DialogIter, LoginToken, PasswordToken};
 use grammers_client::sender::{AutoSleep, ConnectionParams, SenderPool};
 use grammers_client::{Client, InvocationError, SignInError};
-use grammers_session::updates::UpdatesLike;
+use grammers_session::{Session, updates::UpdatesLike};
 use grammers_client::tl;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -378,7 +378,12 @@ fn qr_svg(token: &str) -> Result<String, UiError> {
 /// loop owns no locks and cannot deadlock anything. A token Telegram refuses
 /// for good (expired or replaced by `qr_refresh`) ends the loop: nobody is
 /// waiting on the flag anymore.
-async fn qr_poll_loop(client: Client, token: Vec<u8>, scanned: Arc<std::sync::atomic::AtomicBool>) {
+async fn qr_poll_loop(
+    client: Client,
+    token: Vec<u8>,
+    session: Arc<SqliteSession>,
+    scanned: Arc<std::sync::atomic::AtomicBool>,
+) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         match client
@@ -398,6 +403,10 @@ async fn qr_poll_loop(client: Client, token: Vec<u8>, scanned: Arc<std::sync::at
                     )
                     .await
                 {
+                    // The phone flow sets the home DC inside grammers'
+                    // sign-in helpers; the raw QR path must do it by hand
+                    // or every later call hits the export DC and 401s.
+                    let _ = session.set_home_dc_id(migrate.dc_id).await;
                     break;
                 }
             }
@@ -962,8 +971,11 @@ impl Accounts {
         // scan, and `qr_refresh` replaces the token when it expires. Offline
         // (or when Telegram refuses the token), the phone flow is the
         // fallback.
+        // The handles are cloned out of `connection` before the call: it
+        // holds a borrow of `inner` that the call needs back.
         let client = connection.client.clone();
-        match self.start_qr_login(inner, slot, &client).await {
+        let session = Arc::clone(&connection.session);
+        match self.start_qr_login(inner, slot, &client, &session).await {
             Ok(state) => Ok(state),
             Err(_) => Ok(UiState::NeedPhone),
         }
@@ -978,6 +990,7 @@ impl Accounts {
         inner: &mut Inner,
         slot: &str,
         client: &Client,
+        session: &Arc<SqliteSession>,
     ) -> Result<UiState, UiError> {
         let (api_id, api_hash) = {
             let keys = inner.keys.as_ref().unwrap();
@@ -999,11 +1012,15 @@ impl Accounts {
         let svg = qr_svg(&url)?;
         // The poll task only flips a flag when the scan is confirmed; the
         // login itself is finished by `current_for` on the next window ask,
-        // so the poller needs no access to the manager.
+        // so the poller needs no access to the manager. The session goes
+        // with it: after a DC migration the poller is the one who knows
+        // which DC became home, and the session must be told before the
+        // login finishes.
         let scanned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         tauri::async_runtime::spawn(qr_poll_loop(
             client.clone(),
             login.token.clone(),
+            Arc::clone(session),
             Arc::clone(&scanned),
         ));
         self.ensure_account(inner, slot).login = Login::Qr {
@@ -1024,8 +1041,12 @@ impl Accounts {
         if !matches!(self.ensure_account(&mut inner, &slot).login, Login::Qr { .. }) {
             return Err(wrong_stage());
         }
-        let client = self.connect(&mut inner, &slot)?.client.clone();
-        self.start_qr_login(&mut inner, &slot, &client).await
+        // The handles are cloned out of the connection before the call: it
+        // holds a borrow of `inner` that the call needs back.
+        let connection = self.connect(&mut inner, &slot)?;
+        let client = connection.client.clone();
+        let session = Arc::clone(&connection.session);
+        self.start_qr_login(&mut inner, &slot, &client, &session).await
     }
 
     /// `check_qr`: the window asks whether the scan has completed yet — the
