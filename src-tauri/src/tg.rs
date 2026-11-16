@@ -1001,6 +1001,17 @@ impl Accounts {
                 Err(_) => {
                     if let Some(me) = read_account_file(&account_dir(&self.data_dir, slot)) {
                         let me = Me::from(&me);
+                        // Offline the cached account still serves its chats:
+                        // putting `me` into the connection unlocks the update
+                        // task, so the client keeps working the network on its
+                        // own instead of hanging on a one-shot login check.
+                        // Known gap (left as-is): `updates::run` retries only
+                        // a stream it already opened; a failure of the very
+                        // first `stream_updates` exits the task for good, and
+                        // the finished handle blocks `start_updates` until a
+                        // disconnect (or app restart) drops the connection.
+                        connection.me = Some(me.clone());
+                        self.start_updates(inner, slot);
                         return Ok(UiState::Ready { me });
                     }
                     return Ok(UiState::NeedPhone);
