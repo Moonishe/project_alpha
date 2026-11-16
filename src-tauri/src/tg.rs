@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use grammers_client::client::{DialogIter, LoginToken, PasswordToken};
 use grammers_client::sender::{AutoSleep, ConnectionParams, SenderPool};
@@ -143,6 +143,9 @@ enum Login {
         svg: String,
         /// The poll task's "the user scanned" signal.
         scanned: Arc<std::sync::atomic::AtomicBool>,
+        /// Unix seconds when Telegram stops accepting the token; without it
+        /// the screen would keep showing a QR nobody can scan anymore.
+        expires: i32,
     },
 }
 
@@ -919,21 +922,36 @@ impl Accounts {
             // here, or the fall-through below would export a new QR and
             // loop the screen straight back.
             Login::Phone => return Ok(UiState::NeedPhone),
-            Login::Qr { svg, scanned } => {
-                if !scanned.load(std::sync::atomic::Ordering::Relaxed) {
+            Login::Qr {
+                svg,
+                scanned,
+                expires,
+            } => {
+                if scanned.load(std::sync::atomic::Ordering::Relaxed) {
+                    // The scan is confirmed: finish the login the same way the
+                    // code flow does. `ready` adopts the account under its real
+                    // user id and starts the update task; on a network hiccup it
+                    // errs, and the next `state` retries (the flag stays set).
+                    // Box::pin: `ready` resolves back through `current_for`, and
+                    // the indirection breaks the async recursion.
+                    self.ensure_account(inner, slot).login = Login::Idle;
+                    return Box::pin(self.ready(inner, slot)).await;
+                }
+                // An expired token is rejected server-side, so returning the
+                // stale QR would dead-end the login: fall through to a fresh
+                // export instead. Idle first, so the export below actually
+                // runs. `expires == 0` (unknown) never counts as expired.
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i32)
+                    .unwrap_or(i32::MAX);
+                if *expires == 0 || *expires > now {
                     return Ok(UiState::NeedQr {
                         token: svg.clone(),
-                        expires: 0,
+                        expires: *expires,
                     });
                 }
-                // The scan is confirmed: finish the login the same way the
-                // code flow does. `ready` adopts the account under its real
-                // user id and starts the update task; on a network hiccup it
-                // errs, and the next `state` retries (the flag stays set).
-                // Box::pin: `ready` resolves back through `current_for`, and
-                // the indirection breaks the async recursion.
                 self.ensure_account(inner, slot).login = Login::Idle;
-                return Box::pin(self.ready(inner, slot)).await;
             }
             Login::Idle => {}
         };
@@ -1036,6 +1054,7 @@ impl Accounts {
         self.ensure_account(inner, slot).login = Login::Qr {
             svg: svg.clone(),
             scanned: Arc::clone(&scanned),
+            expires: login.expires,
         };
         Ok(UiState::NeedQr {
             token: svg.clone(),
