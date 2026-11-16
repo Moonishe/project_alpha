@@ -491,11 +491,34 @@ pub fn note_read_inbox(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> 
     Ok(())
 }
 
-/// Unread messages in unmuted dialogs: the tray and title-bar number. Muted
-/// chats stay out of it, exactly like the frontend's own badge sum.
+/// The manual unread mark: a marked chat counts at least one message;
+/// unmarking clears it. Persisted so the tray total knows the mark even
+/// with the window closed.
+pub fn mark_dialog_unread(conn: &Connection, peer_id: i64, on: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE dialogs SET unread = CASE WHEN ?2 THEN MAX(unread, 1) ELSE 0 END
+         WHERE peer_id = ?1",
+        params![peer_id, on],
+    )?;
+    Ok(())
+}
+
+/// The archive move, cached locally so the tray total (which skips archived
+/// chats) follows the UI action before the next dialog sync.
+pub fn set_archived(conn: &Connection, peer_id: i64, archived: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE dialogs SET archived = ?2 WHERE peer_id = ?1",
+        params![peer_id, archived],
+    )?;
+    Ok(())
+}
+
+/// Unread messages in unmuted, unarchived dialogs: the tray and title-bar
+/// number. Muted and archived chats stay out of it, exactly like the
+/// frontend's own badge sum.
 pub fn unread_unmuted(conn: &Connection) -> rusqlite::Result<u32> {
     conn.query_row(
-        "SELECT COALESCE(SUM(unread), 0) FROM dialogs WHERE muted = 0",
+        "SELECT COALESCE(SUM(unread), 0) FROM dialogs WHERE muted = 0 AND archived = 0",
         [],
         |row| {
             Ok(u32::try_from(row.get::<_, i64>(0)?).unwrap_or(u32::MAX))
@@ -976,7 +999,8 @@ mod tests {
         // Empty database: no dialogs, no unread.
         assert_eq!(unread_unmuted(&conn).unwrap(), 0);
 
-        // One ringing chat (2), one muted (5, ignored), one read (0).
+        // One ringing chat (2), one muted (5, ignored), one read (0), one
+        // archived (7, ignored — the frontend's sum skips the archive too).
         save_dialogs(
             &mut conn,
             0,
@@ -984,6 +1008,7 @@ mod tests {
                 DialogRow { unread: 2, muted: false, ..dialog(1, "a") },
                 DialogRow { unread: 5, muted: true, ..dialog(2, "b") },
                 DialogRow { unread: 0, muted: false, ..dialog(3, "c") },
+                DialogRow { unread: 7, archived: true, ..dialog(4, "d") },
             ],
             false,
         )
@@ -993,6 +1018,29 @@ mod tests {
         // A muted chat going unmuted joins the sum.
         set_muted(&conn, 2, false).unwrap();
         assert_eq!(unread_unmuted(&conn).unwrap(), 7);
+
+        // An archived chat coming back to the main list joins too.
+        set_archived(&conn, 4, false).unwrap();
+        assert_eq!(unread_unmuted(&conn).unwrap(), 14);
+    }
+
+    #[test]
+    fn manual_unread_mark_persists_both_directions() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), DialogRow { unread: 0, ..dialog(2, "b") }], false)
+            .unwrap();
+
+        // Marking an empty chat unread counts one; a busy chat keeps its count.
+        mark_dialog_unread(&conn, 2, true).unwrap();
+        mark_dialog_unread(&conn, 1, true).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        assert_eq!(rows.iter().find(|row| row.id == 2).unwrap().unread, 1);
+        assert_eq!(rows.iter().find(|row| row.id == 1).unwrap().unread, 3);
+
+        // Unmarking clears.
+        mark_dialog_unread(&conn, 1, false).unwrap();
+        assert_eq!(load_dialogs(&conn).unwrap().iter().find(|row| row.id == 1).unwrap().unread, 0);
     }
 
     #[test]
