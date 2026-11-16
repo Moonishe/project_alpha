@@ -41,7 +41,15 @@ fn main() {
         if !rc.success() {
             panic!("windres failed to compile the app manifest");
         }
+        // The manifest object is linked into every binary that needs it
+        // (lib, bin, test): each gets exactly one manifest, so no merge
+        // conflict, and the test binaries start too.
         println!("cargo:rustc-link-arg={}", object.display());
+        // MinGW's ld dies on cdylib exports above 65535 ordinals (symphonia's
+        // many formats push us past that). Exclude all symbols from automatic
+        // export only for the DLL: its public surface is the Tauri entry
+        // point, so Rust internals stay private.
+        println!("cargo:rustc-link-arg-cdylib=-Wl,--exclude-all-symbols");
     }
     tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows))
         .expect("tauri build step failed");
