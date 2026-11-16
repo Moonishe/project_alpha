@@ -290,6 +290,10 @@ pub fn save_dialogs(
         // a live dialog comes back with `removed = 0` (its default), which
         // is exactly the reset the flag needs. The columns are named so the
         // statement survives the `removed` column being added to the table.
+        // REPLACE also settles a dialog that moved between pages on its
+        // own: its old row conflicts on the `peer_id` UNIQUE (and whatever
+        // sits at the new position, on the `position` PK), so a per-row
+        // DELETE around the insert would only double the statements.
         let mut stmt = tx.prepare(
             "INSERT OR REPLACE INTO dialogs
                 (position, peer_id, kind, title, last_text, last_date, last_outgoing,
@@ -298,8 +302,6 @@ pub fn save_dialogs(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )?;
         for (offset, row) in rows.iter().enumerate() {
-            // A dialog that moved between pages must not linger at its old position.
-            tx.execute("DELETE FROM dialogs WHERE peer_id = ?1", [row.id])?;
             stmt.execute(params![
                 (start + offset) as i64,
                 row.id,
