@@ -420,6 +420,25 @@ pub fn dialog_title(conn: &Connection, peer_id: i64) -> Option<String> {
         .filter(|title: &String| !title.is_empty())
 }
 
+/// `is_muted` and `dialog_title` in one query: the notification path needs
+/// both for every incoming message, and two round-trips would double the
+/// time the shared cache connection stays locked. `None`s mean "not in the
+/// cached list"; an empty title is `None` too, like `dialog_title` filters it.
+pub fn muted_and_title(conn: &Connection, peer_id: i64) -> (Option<bool>, Option<String>) {
+    let row = conn
+        .query_row(
+            "SELECT muted, title FROM dialogs WHERE peer_id = ?1",
+            [peer_id],
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+    match row {
+        Some((muted, title)) => (Some(muted), (!title.is_empty()).then_some(title)),
+        None => (None, None),
+    }
+}
+
 pub fn set_muted(conn: &Connection, peer_id: i64, muted: bool) -> rusqlite::Result<()> {
     conn.execute("UPDATE dialogs SET muted = ?2 WHERE peer_id = ?1", params![peer_id, muted])?;
     Ok(())
@@ -1095,6 +1114,26 @@ mod tests {
         // An archived chat coming back to the main list joins too.
         set_archived(&conn, 4, false).unwrap();
         assert_eq!(unread_unmuted(&conn).unwrap(), 14);
+    }
+
+    #[test]
+    fn muted_and_title_reads_both_columns_in_one_query() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+
+        // Unknown peer: no row at all, neither flag nor title.
+        assert_eq!(muted_and_title(&conn, 42), (None, None));
+
+        save_dialogs(&mut conn, 0, &[dialog(1, "Ann")], false).unwrap();
+        assert_eq!(muted_and_title(&conn, 1), (Some(false), Some("Ann".into())));
+
+        set_muted(&conn, 1, true).unwrap();
+        assert_eq!(muted_and_title(&conn, 1), (Some(true), Some("Ann".into())));
+
+        // Saved Messages carries an empty title; that is no title, exactly
+        // like `dialog_title` filters it.
+        save_dialogs(&mut conn, 0, &[dialog(2, "")], false).unwrap();
+        assert_eq!(muted_and_title(&conn, 2), (Some(false), None));
     }
 
     #[test]
