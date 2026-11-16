@@ -28,7 +28,9 @@ pub async fn pin_dialog(tg: &Telegram, peer_id: i64, pinned: bool) -> Result<(),
     Ok(())
 }
 
-/// The "unread" mark of a chat, which official clients set by hand.
+/// The "unread" mark of a chat, which official clients set by hand. The
+/// mark is cached too, so the tray total knows it even with the window
+/// closed (the server's own mark rides the RPC above).
 pub async fn mark_unread(tg: &Telegram, peer_id: i64, unread: bool) -> Result<(), UiError> {
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
@@ -38,6 +40,8 @@ pub async fn mark_unread(tg: &Telegram, peer_id: i64, unread: bool) -> Result<()
         peer: dialog_peer(&peer),
     };
     handles.client.invoke(&request).await?;
+    with_db(&handles.db, |conn| cache::mark_dialog_unread(conn, peer_id, unread))?;
+    tg.recompute_unread();
     Ok(())
 }
 
@@ -54,6 +58,10 @@ pub async fn archive(tg: &Telegram, peer_id: i64, archived: bool) -> Result<(), 
         ],
     };
     handles.client.invoke(&request).await?;
+    // Cache the move so the tray total (which skips archived chats) follows
+    // the UI action before the next dialog sync.
+    with_db(&handles.db, |conn| cache::set_archived(conn, peer_id, archived))?;
+    tg.recompute_unread();
     Ok(())
 }
 
@@ -89,6 +97,7 @@ pub async fn clear_history(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
             cache::forget_chat(conn, peer_id)
         }
     })?;
+    tg.recompute_unread();
     Ok(())
 }
 
@@ -107,6 +116,7 @@ pub async fn delete_chat(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
             cache::forget_chat(conn, peer_id)
         }
     })?;
+    tg.recompute_unread();
     Ok(())
 }
 

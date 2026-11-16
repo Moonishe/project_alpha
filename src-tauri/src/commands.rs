@@ -254,12 +254,15 @@ mod tests {
     }
 }
 
-/// Unread for the title bar and the tray tooltip. The frontend still calls
-/// this when its list changes, but the number is the manager's: the sum of
-/// unread in unmuted dialogs over every account.
+/// Unread for the title bar and the tray tooltip. The window's list is the
+/// real-time truth — it counts every incoming message as it arrives — so the
+/// number is stored directly, with no database sweep per change. The
+/// backend's own recompute (`on_unread`) covers tray-only mode, when no
+/// window is attached to send its total.
 #[tauri::command]
-pub fn set_unread(tg: State<'_, Telegram>) {
-    tg.recompute_unread();
+pub fn set_unread(app: tauri::AppHandle, unread: u32) {
+    crate::mem::UNREAD.store(unread, std::sync::atomic::Ordering::Relaxed);
+    crate::tray::set_unread(&app, unread);
 }
 
 /// The chat open in the window (or none), so its messages do not ring.

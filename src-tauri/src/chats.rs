@@ -228,6 +228,8 @@ pub async fn set_muted(tg: &Telegram, peer_id: i64, muted: bool) -> Result<(), U
     };
     handles.client.invoke(&request).await?;
     with_db(&handles.db, |conn| cache::set_muted(conn, peer_id, muted))?;
+    // Muting changes which chats the tray total counts.
+    tg.recompute_unread();
     Ok(())
 }
 
@@ -278,7 +280,9 @@ pub async fn mark_read(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
         // so dialog resyncs keep the badge cleared. A real receipt clears
         // the marker — the server knows, its pages are authoritative again.
         cache::set_ghost_read(conn, peer_id, !send)
-    })
+    })?;
+    tg.recompute_unread();
+    Ok(())
 }
 
 /// Path of the picture for a message (photo thumbnail, sticker or preview
