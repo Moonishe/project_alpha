@@ -587,7 +587,14 @@ pub async fn send_voice(
     if bytes.is_empty() {
         return Err(UiError::new("VOICE_EMPTY", "the recording is empty"));
     }
-    let converted = crate::voice::convert(bytes)?;
+    // The transcode is CPU-bound and must not block a tokio worker. The
+    // recording is copied into the blocking task because spawn_blocking
+    // needs 'static — recordings are a few MB at most, so unlike file
+    // uploads this copy is cheap.
+    let recording = bytes.to_vec();
+    let converted = tauri::async_runtime::spawn_blocking(move || crate::voice::convert(&recording))
+        .await
+        .map_err(UiError::internal)??;
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let uploaded = upload(tg, &handles, "voice.ogg", "voice", &converted.ogg).await?;
