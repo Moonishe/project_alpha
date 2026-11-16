@@ -732,42 +732,54 @@ impl Accounts {
     /// `accounts_list`: the accounts on disk, with per-account unread, never
     /// connecting the offline ones just to count.
     pub fn accounts_list(&self) -> Vec<AccountInfo> {
-        let online: HashMap<String, bool> = match self.inner.try_lock() {
-            Ok(inner) => inner
-                .accounts
-                .iter()
-                .map(|(slot, account)| {
-                    (
-                        slot.clone(),
-                        // Online means the update task is alive and the
-                        // connection last reported being up.
-                        account
-                            .connection
-                            .as_ref()
-                            .is_some_and(|conn| {
-                                conn.update_task.is_some()
-                                    && conn.online.load(std::sync::atomic::Ordering::Relaxed)
-                            }),
-                    )
-                })
-                .collect(),
-            // A busy login does not make the list wrong, only stale.
-            Err(_) => HashMap::new(),
-        };
+        // Live handles ride along with the online flags: counting unread
+        // through them skips reopening (and quick_check-ing) every database.
+        let (online, live): (HashMap<String, bool>, HashMap<String, Db>) =
+            match self.inner.try_lock() {
+                Ok(inner) => (
+                    inner
+                        .accounts
+                        .iter()
+                        .map(|(slot, account)| {
+                            (
+                                slot.clone(),
+                                // Online means the update task is alive and the
+                                // connection last reported being up.
+                                account.connection.as_ref().is_some_and(|conn| {
+                                    conn.update_task.is_some()
+                                        && conn.online.load(std::sync::atomic::Ordering::Relaxed)
+                                }),
+                            )
+                        })
+                        .collect(),
+                    inner
+                        .accounts
+                        .iter()
+                        .filter_map(|(slot, account)| {
+                            account
+                                .connection
+                                .as_ref()
+                                .map(|conn| (slot.clone(), Arc::clone(&conn.db)))
+                        })
+                        .collect(),
+                ),
+                // A busy login does not make the list wrong, only stale.
+                Err(_) => (HashMap::new(), HashMap::new()),
+            };
         let mut list: Vec<AccountInfo> = self
             .known_slots()
             .into_iter()
             .filter_map(|slot| {
                 let home = account_dir(&self.data_dir, &slot);
                 let account = read_account_file(&home)?;
-                let unread = store::open(home.join(DB_FILE))
-                    .ok()
-                    .and_then(|db| {
-                        db.lock()
-                            .ok()
-                            .and_then(|conn| cache::unread_unmuted(&conn).ok())
-                    })
-                    .unwrap_or(0);
+                let count = |db: &Db| db.lock().ok().and_then(|conn| cache::unread_unmuted(&conn).ok());
+                let unread = match live.get(&slot) {
+                    Some(db) => count(db).unwrap_or(0),
+                    None => store::open_light(home.join(DB_FILE))
+                        .ok()
+                        .and_then(|db| count(&db))
+                        .unwrap_or(0),
+                };
                 Some(AccountInfo {
                     online: online.get(&slot).copied().unwrap_or(false),
                     slot,
@@ -797,10 +809,37 @@ impl Accounts {
     /// The tray/title-bar number: unread in unmuted dialogs, summed over
     /// every account on disk.
     pub fn unread_total(&self) -> u32 {
+        if let Ok(inner) = self.inner.try_lock() {
+            return self.unread_total_inner(&inner);
+        }
         self.known_slots()
             .into_iter()
             .filter_map(|slot| {
-                let db = store::open(account_dir(&self.data_dir, &slot).join(DB_FILE)).ok()?;
+                let db = store::open_light(account_dir(&self.data_dir, &slot).join(DB_FILE)).ok()?;
+                let conn = db.lock().ok()?;
+                cache::unread_unmuted(&conn).ok()
+            })
+            .sum()
+    }
+
+    /// The sweep itself: connected accounts reuse their live handle (no
+    /// reopen, no quick_check page sweep); offline ones get a light
+    /// read-only open. Called with the manager lock already held.
+    fn unread_total_inner(&self, inner: &Inner) -> u32 {
+        self.known_slots()
+            .into_iter()
+            .filter_map(|slot| {
+                let live = inner
+                    .accounts
+                    .get(&slot)
+                    .and_then(|account| account.connection.as_ref())
+                    .map(|connection| Arc::clone(&connection.db));
+                let db = match live {
+                    Some(db) => db,
+                    None => {
+                        store::open_light(account_dir(&self.data_dir, &slot).join(DB_FILE)).ok()?
+                    }
+                };
                 let conn = db.lock().ok()?;
                 cache::unread_unmuted(&conn).ok()
             })
@@ -1459,7 +1498,7 @@ impl Accounts {
             return;
         }
         inner.unread_checked = Some(now);
-        let total = self.unread_total();
+        let total = self.unread_total_inner(inner);
         crate::mem::UNREAD.store(total, std::sync::atomic::Ordering::Relaxed);
         if let Some(app) = self.app_handle() {
             crate::tray::set_unread(&app, total);
