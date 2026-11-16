@@ -421,7 +421,7 @@ pub struct OutgoingFile {
 pub async fn send_file(
     tg: &Telegram,
     file: OutgoingFile,
-    bytes: Vec<u8>,
+    bytes: &[u8],
 ) -> Result<MessageRow, UiError> {
     use grammers_client::message::InputMessage;
 
@@ -460,13 +460,14 @@ pub async fn send_file(
     Ok(row)
 }
 
-/// Uploads `bytes` to Telegram, reporting progress under `token`.
+/// Uploads `bytes` to Telegram, reporting progress under `token`. The bytes
+/// are only borrowed: a 512 MB upload must not be duplicated in memory.
 async fn upload(
     tg: &Telegram,
     handles: &crate::tg::Handles,
     name: &str,
     token: &str,
-    bytes: Vec<u8>,
+    bytes: &[u8],
 ) -> Result<grammers_client::media::Uploaded, UiError> {
     if bytes.is_empty() {
         return Err(UiError::new("FILE_EMPTY", "the file is empty"));
@@ -491,7 +492,7 @@ async fn upload(
 }
 
 /// Uploads one file of an album and keeps it until `send_album` asks for it.
-pub async fn upload_file(tg: &Telegram, name: &str, token: &str, bytes: Vec<u8>) -> Result<(), UiError> {
+pub async fn upload_file(tg: &Telegram, name: &str, token: &str, bytes: &[u8]) -> Result<(), UiError> {
     let handles = tg.handles().await?;
     let uploaded = upload(tg, &handles, name, token, bytes).await?;
     tg.uploads
@@ -581,15 +582,15 @@ pub async fn send_voice(
     tg: &Telegram,
     peer_id: i64,
     reply_to: Option<i32>,
-    bytes: Vec<u8>,
+    bytes: &[u8],
 ) -> Result<MessageRow, UiError> {
     if bytes.is_empty() {
         return Err(UiError::new("VOICE_EMPTY", "the recording is empty"));
     }
-    let converted = crate::voice::convert(&bytes)?;
+    let converted = crate::voice::convert(bytes)?;
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
-    let uploaded = upload(tg, &handles, "voice.ogg", "voice", converted.ogg).await?;
+    let uploaded = upload(tg, &handles, "voice.ogg", "voice", &converted.ogg).await?;
 
     // grammers 0.12's `Attribute::Voice` carries both `duration` and
     // `waveform` (media/attributes.rs), so the plain builder is enough — no
@@ -739,7 +740,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxigram-voice-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
-        let err = send_voice(&tg, 1, None, Vec::new())
+        let err = send_voice(&tg, 1, None, &[])
             .await
             .expect_err("empty bytes are rejected");
         assert_eq!(err.code, "VOICE_EMPTY");
