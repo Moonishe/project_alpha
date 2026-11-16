@@ -22,6 +22,63 @@ pub fn target_path(cache_dir: &Path, peer_id: i64, id: i32, ext: &str) -> PathBu
         .join(format!("{id}.{ext}"))
 }
 
+/// Extensions a cached full file carries, most likely media kind first.
+const FILE_EXTS: [&str; 6] = ["mp4", "webm", "ogg", "mp3", "m4a", "jpg"];
+/// Extensions a cached compressed thumbnail carries.
+const THUMB_EXTS: [&str; 2] = ["jpg", "webp"];
+
+/// Preserves a deleted message's media from the local cache alone: the
+/// server usually does not hand a deleted message back, so the cached file
+/// or thumbnail is the reliable source, and the network below stays only a
+/// best-effort fallback. `None` (nothing cached, or the copy failed) lets
+/// the caller try the network instead.
+fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Option<PathBuf> {
+    let stem = format!("{peer_id}_{id}");
+    // A full cached file beats a compressed thumbnail.
+    let mut found = None;
+    for ext in FILE_EXTS {
+        let path = cache_dir.join("files").join(format!("{stem}.{ext}"));
+        if path.is_file() {
+            found = Some((path, ext));
+            break;
+        }
+    }
+    if found.is_none() {
+        for ext in THUMB_EXTS {
+            let path = cache_dir.join("messages").join(format!("{stem}.{ext}"));
+            if path.is_file() {
+                found = Some((path, ext));
+                break;
+            }
+        }
+    }
+    let (source, ext) = found?;
+    let target = target_path(cache_dir, peer_id, id, ext);
+    if target.is_file() {
+        // Preserved on an earlier pass: no second copy of the same bytes.
+        return Some(target);
+    }
+    std::fs::create_dir_all(target.parent()?).ok()?;
+    // A partial copy must never be served as a preserved attachment.
+    let partial = target.with_extension("part");
+    if std::fs::copy(&source, &partial).is_err() || std::fs::rename(&partial, &target).is_err() {
+        let _ = std::fs::remove_file(&partial);
+        return None;
+    }
+    Some(target)
+}
+
+/// Records the preserved file's path on the cached message row.
+fn mark_preserved(db: &Db, path: &Path, peer_id: i64, id: i32) -> Result<(), UiError> {
+    let path = path.to_string_lossy().into_owned();
+    let conn = db.lock().map_err(UiError::internal)?;
+    conn.execute(
+        "UPDATE messages SET media_path = ?1 WHERE peer_id = ?2 AND id = ?3",
+        params![path, peer_id, id],
+    )?;
+    Ok(())
+}
+
 /// Copies every cached attachment that does not have a preserved file yet.
 /// A deletion must never lose the message itself just because its media failed.
 pub async fn copy_deleted_media(
@@ -115,6 +172,11 @@ async fn copy_one(
     peer_id: i64,
     id: i32,
 ) -> Result<(), UiError> {
+    // A deleted message is usually gone server-side, so the cached copy is
+    // the reliable source; the network below is only a best-effort fallback.
+    if let Some(path) = preserve_from_cache(cache_dir, peer_id, id) {
+        return mark_preserved(db, &path, peer_id, id);
+    }
     let message = client
         .get_messages_by_id(peer, &[id])
         .await?
@@ -159,19 +221,13 @@ async fn copy_one(
         std::fs::rename(&partial, &path)?;
     }
 
-    let path = path.to_string_lossy().into_owned();
-    let conn = db.lock().map_err(UiError::internal)?;
-    conn.execute(
-        "UPDATE messages SET media_path = ?1 WHERE peer_id = ?2 AND id = ?3",
-        params![path, peer_id, id],
-    )?;
-    Ok(())
+    mark_preserved(db, &path, peer_id, id)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::target_path;
-    use std::path::Path;
+    use super::{preserve_from_cache, target_path};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn target_path_layout() {
@@ -182,5 +238,55 @@ mod tests {
                 .join("-1001234567890")
                 .join("42.jpg")
         );
+    }
+
+    /// A private temp tree per test, so parallel test runs cannot collide.
+    fn temp_cache(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oxigram-media-copy-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn cached_thumbnail_is_preserved_with_its_bytes() {
+        let dir = temp_cache("thumb");
+        let source = dir.join("messages").join("7_5.jpg");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"thumbnail bytes").unwrap();
+
+        let preserved =
+            preserve_from_cache(&dir, 7, 5).expect("the cached thumbnail is preserved");
+        assert_eq!(preserved, target_path(&dir, 7, 5, "jpg"));
+        assert_eq!(std::fs::read(&preserved).unwrap(), b"thumbnail bytes");
+
+        // A second call finds the already-preserved file: same path, same
+        // bytes, no second copy.
+        let again = preserve_from_cache(&dir, 7, 5).expect("the preserved file is found again");
+        assert_eq!(again, preserved);
+        assert_eq!(std::fs::read(&again).unwrap(), b"thumbnail bytes");
+    }
+
+    #[test]
+    fn no_cached_files_fall_back_to_none() {
+        let dir = temp_cache("empty");
+        assert_eq!(preserve_from_cache(&dir, 9, 9), None);
+    }
+
+    #[test]
+    fn full_file_beats_cached_thumbnail() {
+        let dir = temp_cache("priority");
+        let full = dir.join("files").join("8_4.mp4");
+        let thumb = dir.join("messages").join("8_4.jpg");
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+        std::fs::write(&full, b"full video").unwrap();
+        std::fs::write(&thumb, b"thumbnail").unwrap();
+
+        let preserved = preserve_from_cache(&dir, 8, 4).expect("the full file is preserved");
+        assert_eq!(preserved, target_path(&dir, 8, 4, "mp4"));
+        assert_eq!(std::fs::read(&preserved).unwrap(), b"full video");
     }
 }
