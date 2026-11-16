@@ -109,6 +109,16 @@ impl SqliteSession {
         })
     }
 
+    /// Whether this session ever finished a login: an auth key was stored for
+    /// some DC. Read locally, no network involved — used to tell "an account
+    /// that is offline right now" from "nobody ever logged in here".
+    pub fn has_auth_key(&self) -> bool {
+        self.cache
+            .lock()
+            .map(|cache| cache.dc_options.values().any(|dc| dc.auth_key.is_some()))
+            .unwrap_or(false)
+    }
+
     /// Forgets the account: authorization keys, cached peers, update state
     /// and every cached dialog and message.
     /// The caller must have torn down every connection using this session.

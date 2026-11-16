@@ -2,7 +2,7 @@
   import { api, describeError, errorCode, type UiState } from "../lib/ipc";
   import Card from "./Card.svelte";
 
-  type LoginState = Extract<UiState, { stage: "needPhone" | "needCode" | "needPassword" }>;
+  type LoginState = Extract<UiState, { stage: "needPhone" | "needQr" | "needCode" | "needPassword" }>;
 
   let { state: login, onstate }: { state: LoginState; onstate: (next: UiState) => void } =
     $props();
@@ -18,9 +18,11 @@
   const title = $derived(
     login.stage === "needPhone"
       ? "Вход в Telegram"
-      : login.stage === "needCode"
-        ? "Код подтверждения"
-        : "Облачный пароль",
+      : login.stage === "needQr"
+        ? "Вход по QR-коду"
+        : login.stage === "needCode"
+          ? "Код подтверждения"
+          : "Облачный пароль",
   );
 
   async function run(action: () => Promise<UiState>) {
@@ -46,6 +48,16 @@
     }
   }
 
+  // While a QR is on screen, poll for the scan: the backend's watcher flips
+  // its flag and the next check finishes the login.
+  $effect(() => {
+    if (login.stage !== "needQr") return;
+    const timer = setInterval(() => {
+      api.checkQr().then(onstate, () => {});
+    }, 2000);
+    return () => clearInterval(timer);
+  });
+
   function submit(event: SubmitEvent) {
     event.preventDefault();
     if (login.stage === "needPhone") run(() => api.requestCode(phone));
@@ -59,6 +71,24 @@
 </script>
 
 <Card {title}>
+  {#if login.stage === "needQr"}
+    <div class="qr">
+      <!-- The backend renders the SVG; it is our own output, not user input. -->
+      {@html login.token}
+    </div>
+    <p class="dim">
+      Откройте Telegram на телефоне: Настройки → Устройства → Подключить устройство и наведите
+      камеру на код.
+    </p>
+    <div class="links">
+      <button class="link" type="button" disabled={busy} onclick={() => run(api.qrRefresh)}>
+        Обновить код
+      </button>
+      <button class="link" type="button" disabled={busy} onclick={() => run(api.backToPhone)}>
+        Войти по номеру
+      </button>
+    </div>
+  {:else}
   <form onsubmit={submit}>
     {#if login.stage === "needPhone"}
       <label class="field">
@@ -122,11 +152,23 @@
       Сменить ключи API
     </button>
   </div>
+  {/if}
 </Card>
 
 <style>
   p {
     margin: 0;
+  }
+
+  .qr {
+    display: flex;
+    justify-content: center;
+    padding: 8px;
+  }
+
+  .qr :global(svg) {
+    width: 232px;
+    height: 232px;
   }
 
   form {

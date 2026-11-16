@@ -81,6 +81,18 @@ pub async fn back_to_phone(tg: State<'_, Telegram>) -> Reply {
     tg.back_to_phone().await
 }
 
+/// Replaces the QR code on screen with a fresh token.
+#[tauri::command]
+pub async fn qr_refresh(tg: State<'_, Telegram>) -> Reply {
+    tg.qr_refresh().await
+}
+
+/// Whether the QR was scanned yet (the window polls while it shows one).
+#[tauri::command]
+pub async fn check_qr(tg: State<'_, Telegram>) -> Reply {
+    tg.check_qr().await
+}
+
 #[tauri::command]
 pub async fn sign_out(tg: State<'_, Telegram>) -> Reply {
     tg.sign_out().await
@@ -525,4 +537,11 @@ pub fn get_settings(tg: State<'_, Telegram>) -> AppSettings {
 #[tauri::command]
 pub fn set_setting(tg: State<'_, Telegram>, key: String, value: bool) -> Result<AppSettings, UiError> {
     tg.settings.set(&key, value)
+}
+
+/// Sets the Socks5 proxy (`host:port`, `socks5://host:port` or empty to
+/// clear); takes effect on the next reconnect of every account.
+#[tauri::command]
+pub fn set_proxy(tg: State<'_, Telegram>, url: String) -> Result<AppSettings, UiError> {
+    tg.settings.set_proxy_url(&url)
 }
