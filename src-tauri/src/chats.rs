@@ -724,12 +724,23 @@ pub async fn peer_info(tg: &Telegram, peer_id: i64) -> Result<PeerInfo, UiError>
 
     use tl::enums::ChatFull;
     let mut extra = Extra::default();
-    let (about, members) = match peer_ref.id.kind() {
+    // Counters are a nicety: a failure leaves the sections out. The request
+    // is issued before the match so it flies out in parallel with the
+    // full-info fetch below — one round trip saved on every profile open.
+    let counters = tl::functions::messages::GetSearchCounters {
+        peer: (&peer_ref).into(),
+        saved_peer_id: None,
+        top_msg_id: None,
+        filters: MEDIA_FILTERS.iter().map(|(_, filter)| filter.clone()).collect(),
+    };
+    let counters_fut = handles.client.invoke(&counters);
+    let (about, members, counters) = match peer_ref.id.kind() {
         PeerKind::User => {
             let request = tl::functions::users::GetFullUser {
                 id: (&peer_ref).into(),
             };
-            let tl::enums::users::UserFull::Full(full) = handles.client.invoke(&request).await?;
+            let (full, counters) = tokio::join!(handles.client.invoke(&request), counters_fut);
+            let tl::enums::users::UserFull::Full(full) = full?;
             let tl::enums::UserFull::Full(user) = full.full_user;
             extra.muted = is_muted(&user.notify_settings);
             extra.common_chats = (user.common_chats_count > 0).then_some(user.common_chats_count);
@@ -737,13 +748,14 @@ pub async fn peer_info(tg: &Telegram, peer_id: i64) -> Result<PeerInfo, UiError>
                 Some(year) => format!("{:02}.{:02}.{year}", day.day, day.month),
                 None => format!("{:02}.{:02}", day.day, day.month),
             });
-            (user.about.unwrap_or_default(), None)
+            (user.about.unwrap_or_default(), None, counters)
         }
         PeerKind::Chat => {
             let request = tl::functions::messages::GetFullChat {
                 chat_id: peer_ref.id.bare_id().unwrap_or_default(),
             };
-            let tl::enums::messages::ChatFull::Full(full) = handles.client.invoke(&request).await?;
+            let (full, counters) = tokio::join!(handles.client.invoke(&request), counters_fut);
+            let tl::enums::messages::ChatFull::Full(full) = full?;
             match full.full_chat {
                 ChatFull::Full(chat) => {
                     extra.muted = is_muted(&chat.notify_settings);
@@ -754,38 +766,34 @@ pub async fn peer_info(tg: &Telegram, peer_id: i64) -> Result<PeerInfo, UiError>
                         }
                         _ => None,
                     };
-                    (chat.about, members)
+                    (chat.about, members, counters)
                 }
-                ChatFull::ChannelFull(channel) => (channel.about, channel.participants_count),
-                _ => (String::new(), None),
+                ChatFull::ChannelFull(channel) => {
+                    (channel.about, channel.participants_count, counters)
+                }
+                _ => (String::new(), None, counters),
             }
         }
         PeerKind::Channel => {
             let request = tl::functions::channels::GetFullChannel {
                 channel: (&peer_ref).into(),
             };
-            let tl::enums::messages::ChatFull::Full(full) = handles.client.invoke(&request).await?;
+            let (full, counters) = tokio::join!(handles.client.invoke(&request), counters_fut);
+            let tl::enums::messages::ChatFull::Full(full) = full?;
             match full.full_chat {
                 ChatFull::ChannelFull(channel) => {
                     extra.muted = is_muted(&channel.notify_settings);
                     extra.online = channel.online_count.filter(|count| *count > 0);
                     extra.invite_link = invite_link(channel.exported_invite);
-                    (channel.about, channel.participants_count)
+                    (channel.about, channel.participants_count, counters)
                 }
-                ChatFull::Full(chat) => (chat.about, None),
-                _ => (String::new(), None),
+                ChatFull::Full(chat) => (chat.about, None, counters),
+                _ => (String::new(), None, counters),
             }
         }
     };
 
-    // Counters are a nicety: a failure leaves the sections out.
-    let counters = tl::functions::messages::GetSearchCounters {
-        peer: (&peer_ref).into(),
-        saved_peer_id: None,
-        top_msg_id: None,
-        filters: MEDIA_FILTERS.iter().map(|(_, filter)| filter.clone()).collect(),
-    };
-    let media = match handles.client.invoke(&counters).await {
+    let media = match counters {
         Ok(found) => MEDIA_FILTERS
             .iter()
             .zip(found)
