@@ -85,6 +85,8 @@ pub fn run() {
             commands::submit_code,
             commands::submit_password,
             commands::back_to_phone,
+            commands::qr_refresh,
+            commands::check_qr,
             commands::sign_out,
             commands::accounts_list,
             commands::accounts_switch,
@@ -135,6 +137,7 @@ pub fn run() {
             commands::subscribe,
             commands::get_settings,
             commands::set_setting,
+            commands::set_proxy,
             commands::ghost_exception,
             commands::ghost_exceptions,
         ])

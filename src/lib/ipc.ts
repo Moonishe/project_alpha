@@ -23,6 +23,8 @@ export type UiState =
   | { stage: "needPhone" }
   | { stage: "needCode"; phone: string }
   | { stage: "needPassword"; hint: string | null }
+  /** `token` is the QR as a ready SVG image; `expires` is a unix timestamp. */
+  | { stage: "needQr"; token: string; expires: number }
   | { stage: "ready"; me: Me };
 
 /** Mirrors `UiError` in src-tauri/src/error.rs. */
@@ -38,6 +40,8 @@ export type AppSettings = {
   ghostTyping: boolean;
   saveDeleted: boolean;
   saveTtl: boolean;
+  cacheRemovedChats: boolean;
+  proxyUrl: string;
 };
 
 /** Mirrors `DialogRow` in src-tauri/src/store/chats.rs. */
@@ -352,6 +356,8 @@ export const api = {
   submitPassword: (password: string) =>
     invoke<UiState>("submit_password", { password }),
   backToPhone: () => invoke<UiState>("back_to_phone"),
+  qrRefresh: () => invoke<UiState>("qr_refresh"),
+  checkQr: () => invoke<UiState>("check_qr"),
   signOut: () => invoke<UiState>("sign_out"),
   cachedDialogs: () => invoke<Dialog[]>("cached_dialogs"),
   loadDialogs: (reset: boolean) => invoke<DialogPage>("load_dialogs", { reset }),
@@ -481,6 +487,8 @@ export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   setSetting: (key: string, value: boolean) =>
     invoke<AppSettings>("set_setting", { key, value }),
+  /** Sets the Socks5 proxy (`host:port` or `socks5://host:port`; "" clears). */
+  setProxy: (url: string) => invoke<AppSettings>("set_proxy", { url }),
 };
 
 /**

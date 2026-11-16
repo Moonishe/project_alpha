@@ -21,9 +21,13 @@ use std::time::Duration;
 
 use grammers_client::client::{DialogIter, LoginToken, PasswordToken};
 use grammers_client::sender::{AutoSleep, ConnectionParams, SenderPool};
-use grammers_client::{Client, SignInError};
+use grammers_client::{Client, InvocationError, SignInError};
 use grammers_session::updates::UpdatesLike;
+use grammers_client::tl;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
+use qrcode::QrCode;
+use qrcode::render::svg as svg_render;
 use tauri::async_runtime::{self, JoinHandle};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
@@ -45,7 +49,7 @@ const PARALLEL_DOWNLOADS: usize = 4;
 /// costs one sweep over the accounts' databases, not one per message.
 const UNREAD_EVERY: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Me {
     pub id: i64,
@@ -95,6 +99,20 @@ impl From<&Me> for AccountFile {
     }
 }
 
+impl From<&AccountFile> for Me {
+    /// The last known identity of an account that cannot be asked right now
+    /// (offline): the file beside its database.
+    fn from(account: &AccountFile) -> Self {
+        Self {
+            id: account.id,
+            name: account.name.clone(),
+            username: account.username.clone(),
+            phone: account.phone.clone(),
+            photo_id: account.photo_id.clone(),
+        }
+    }
+}
+
 /// Which screen the frontend should show.
 #[derive(Clone, Serialize)]
 #[serde(tag = "stage", rename_all = "camelCase")]
@@ -103,6 +121,10 @@ pub enum UiState {
     NeedPhone,
     NeedCode { phone: String },
     NeedPassword { hint: Option<String> },
+    /// QR login: `token` is the rendered QR (an SVG image) to show; the user
+    /// scans it with the official Telegram app. `expires` is the unix time
+    /// the code stops working.
+    NeedQr { token: String, expires: i32 },
     Ready { me: Me },
 }
 
@@ -110,6 +132,15 @@ enum Login {
     Idle,
     CodeSent { token: LoginToken, phone: String },
     PasswordNeeded(PasswordToken),
+    /// A QR code is on screen. The poll task watches for the scan; once it
+    /// happens, it flips `scanned` and the next `check_qr`/`state` finishes
+    /// the login through the normal `ready` path. The string is the rendered
+    /// QR (SVG) the window shows.
+    Qr {
+        svg: String,
+        /// The poll task's "the user scanned" signal.
+        scanned: Arc<std::sync::atomic::AtomicBool>,
+    },
 }
 
 struct Connection {
@@ -326,12 +357,68 @@ fn wrong_stage() -> UiError {
     UiError::new("WRONG_STAGE", "this login step is no longer pending")
 }
 
+fn base64_url_encode(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Renders the login token as an SVG QR code the user can scan with the
+/// official Telegram app. The SVG is generated once and kept small.
+fn qr_svg(token: &str) -> Result<String, UiError> {
+    let code = QrCode::new(token.as_bytes()).map_err(|e| UiError::internal(e.to_string()))?;
+    Ok(code
+        .render::<svg_render::Color>()
+        .min_dimensions(256, 256)
+        .max_dimensions(256, 256)
+        .build())
+}
+
+/// Watches for the QR scan: polls `auth.importLoginToken` and, once Telegram
+/// confirms it (directly or after a DC migration), flips `scanned`. The login
+/// itself is finished by `current_for` when the window next asks, so this
+/// loop owns no locks and cannot deadlock anything. A token Telegram refuses
+/// for good (expired or replaced by `qr_refresh`) ends the loop: nobody is
+/// waiting on the flag anymore.
+async fn qr_poll_loop(client: Client, token: Vec<u8>, scanned: Arc<std::sync::atomic::AtomicBool>) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        match client
+            .invoke(&tl::functions::auth::ImportLoginToken { token: token.clone() })
+            .await
+        {
+            Ok(tl::enums::auth::LoginToken::Success(_)) => break,
+            Ok(tl::enums::auth::LoginToken::MigrateTo(migrate)) => {
+                // The account lives on another DC: import the token there
+                // (`invoke_in_dc` generates the new DC's auth key first).
+                if let Ok(tl::enums::auth::LoginToken::Success(_)) = client
+                    .invoke_in_dc(
+                        migrate.dc_id,
+                        &tl::functions::auth::ImportLoginToken {
+                            token: migrate.token,
+                        },
+                    )
+                    .await
+                {
+                    break;
+                }
+            }
+            // The token expired or was replaced: stop polling, the window
+            // refreshes the QR through `qr_refresh`.
+            Err(InvocationError::Rpc(err)) if err.code == 400 => return,
+            Err(InvocationError::Rpc(err)) if err.name == "AUTH_KEY_UNREGISTERED" => return,
+            _ => continue,
+        }
+    }
+    scanned.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Stands in for the unread callback when no app handle exists (tests).
 fn noop() {}
 
 impl Accounts {
     pub fn new(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
-        let keys = config::load_keys(&config_dir);
+        // The user's saved keys win; without them the built-in defaults kick
+        // in, so a fresh install shows the QR code immediately.
+        let keys = config::load_keys(&config_dir).or_else(|| Some(config::default_keys()));
         let settings = Arc::new(Settings::new(config_dir.clone()));
         Self {
             config_dir,
@@ -812,27 +899,140 @@ impl Accounts {
                     hint: token.hint().map(str::to_owned),
                 });
             }
+            // The QR stays on screen while the poll task watches for a scan.
+            Login::Qr { svg, scanned } => {
+                if !scanned.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(UiState::NeedQr {
+                        token: svg.clone(),
+                        expires: 0,
+                    });
+                }
+                // The scan is confirmed: finish the login the same way the
+                // code flow does. `ready` adopts the account under its real
+                // user id and starts the update task; on a network hiccup it
+                // errs, and the next `state` retries (the flag stays set).
+                // Box::pin: `ready` resolves back through `current_for`, and
+                // the indirection breaks the async recursion.
+                self.ensure_account(inner, slot).login = Login::Idle;
+                return Box::pin(self.ready(inner, slot)).await;
+            }
             Login::Idle => {}
-        }
+        };
 
         let connection = self.connect(inner, slot)?;
         if let Some(me) = &connection.me {
             return Ok(UiState::Ready { me: me.clone() });
         }
-        if !connection.client.is_authorized().await? {
-            return Ok(UiState::NeedPhone);
+        // A stored session belongs to an account that merely needs to
+        // reconnect. A `Ready` answer needs the server's blessing
+        // (`is_authorized`); a network error falls back to the account
+        // file's data rather than bouncing the user to a login screen.
+        // `Ok(false)` (a key exists but no login: a revoked session, or a
+        // QR export that generated a DC key without finishing) starts a
+        // login below, exactly like an empty session.
+        let authorized = if connection.session.has_auth_key() {
+            match connection.client.is_authorized().await {
+                Ok(authorized) => authorized,
+                Err(_) => {
+                    if let Some(me) = read_account_file(&account_dir(&self.data_dir, slot)) {
+                        let me = Me::from(&me);
+                        return Ok(UiState::Ready { me });
+                    }
+                    return Ok(UiState::NeedPhone);
+                }
+            }
+        } else {
+            false
+        };
+        if authorized {
+            let me = self.fetch_me(&connection.client).await?;
+            let connection = self.connect(inner, slot)?;
+            connection.me = Some(me.clone());
+            // The freshly loaded `me` unlocks the update task.
+            self.start_updates(inner, slot);
+            write_account_file(
+                &account_dir(&self.data_dir, slot),
+                &AccountFile::from(&me),
+            )?;
+            self.refresh_unread(inner);
+            return Ok(UiState::Ready { me });
         }
-        let me = self.fetch_me(&connection.client).await?;
-        let connection = self.connect(inner, slot)?;
-        connection.me = Some(me.clone());
-        // The freshly loaded `me` unlocks the update task.
-        self.start_updates(inner, slot);
-        write_account_file(
-            &account_dir(&self.data_dir, slot),
-            &AccountFile::from(&me),
-        )?;
-        self.refresh_unread(inner);
-        Ok(UiState::Ready { me })
+        // No (usable) session: show the QR code instead of asking for a
+        // phone. The token is exported once; the poll task watches for the
+        // scan, and `qr_refresh` replaces the token when it expires. Offline
+        // (or when Telegram refuses the token), the phone flow is the
+        // fallback.
+        let client = connection.client.clone();
+        match self.start_qr_login(inner, slot, &client).await {
+            Ok(state) => Ok(state),
+            Err(_) => Ok(UiState::NeedPhone),
+        }
+    }
+
+    /// Exports a fresh login token, renders it as a QR and starts the poll
+    /// task that watches for the scan. Re-exporting (after an expiry or a
+    /// cancel) replaces the QR and lets the old poller die on its own: it
+    /// flips a flag nobody reads anymore.
+    async fn start_qr_login(
+        &self,
+        inner: &mut Inner,
+        slot: &str,
+        client: &Client,
+    ) -> Result<UiState, UiError> {
+        let (api_id, api_hash) = {
+            let keys = inner.keys.as_ref().unwrap();
+            (keys.api_id, keys.api_hash.clone())
+        };
+        let token = client
+            .invoke(&tl::functions::auth::ExportLoginToken {
+                api_id,
+                api_hash,
+                except_ids: Vec::new(),
+            })
+            .await?;
+        let tl::enums::auth::LoginToken::Token(login) = token else {
+            return Ok(UiState::NeedPhone);
+        };
+        // The QR encodes the tg:// URL, not the bare token: that is what the
+        // official apps' scanner recognizes.
+        let url = format!("tg://login?token={}", base64_url_encode(&login.token));
+        let svg = qr_svg(&url)?;
+        // The poll task only flips a flag when the scan is confirmed; the
+        // login itself is finished by `current_for` on the next window ask,
+        // so the poller needs no access to the manager.
+        let scanned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tauri::async_runtime::spawn(qr_poll_loop(
+            client.clone(),
+            login.token.clone(),
+            Arc::clone(&scanned),
+        ));
+        self.ensure_account(inner, slot).login = Login::Qr {
+            svg: svg.clone(),
+            scanned: Arc::clone(&scanned),
+        };
+        Ok(UiState::NeedQr {
+            token: svg.clone(),
+            expires: login.expires,
+        })
+    }
+
+    /// `qr_refresh`: the old token is about to expire (or the user clicked
+    /// "update"); export a new one on the same connection.
+    pub async fn qr_refresh(&self) -> Result<UiState, UiError> {
+        let mut inner = self.inner.lock().await;
+        let slot = self.login_slot(&mut inner);
+        if !matches!(self.ensure_account(&mut inner, &slot).login, Login::Qr { .. }) {
+            return Err(wrong_stage());
+        }
+        let client = self.connect(&mut inner, &slot)?.client.clone();
+        self.start_qr_login(&mut inner, &slot, &client).await
+    }
+
+    /// `check_qr`: the window asks whether the scan has completed yet — the
+    /// same question `state` answers, so simply resolve the screen.
+    pub async fn check_qr(&self) -> Result<UiState, UiError> {
+        let mut inner = self.inner.lock().await;
+        self.state_locked(&mut inner).await
     }
 
     async fn fetch_me(&self, client: &Client) -> Result<Me, UiError> {
@@ -1030,6 +1230,12 @@ impl Accounts {
                     threshold: Duration::from_secs(3),
                     io_errors_as_flood_of: Some(Duration::from_secs(1)),
                 }),
+                // Empty means a direct connection (`Some("")` would break
+                // the URL parser inside the sender).
+                proxy_url: {
+                    let url = self.settings.proxy_url();
+                    (!url.is_empty()).then_some(url)
+                },
                 ..Default::default()
             };
             let SenderPool {
@@ -1322,18 +1528,21 @@ mod tests {
             dir.join("cache").join("media"),
         );
 
-        // No keys, no accounts: the add flow still works (keys are asked
-        // first, exactly like the very first login).
+        // No saved keys, no accounts: the built-in defaults kick in, so the
+        // add flow starts a QR login. Offline (this test) the token cannot be
+        // exported, and the flow falls back to the phone screen instead.
+        let first = accounts.accounts_add().await.unwrap();
         assert!(matches!(
-            accounts.accounts_add().await,
-            Ok(UiState::NeedKeys)
+            first,
+            UiState::NeedQr { .. } | UiState::NeedPhone
         ));
         assert!(account_dir(&dir.join("data"), "pending-1").is_dir());
 
         // A second add while one is in flight reuses the same pending slot.
+        let second = accounts.accounts_add().await.unwrap();
         assert!(matches!(
-            accounts.accounts_add().await,
-            Ok(UiState::NeedKeys)
+            second,
+            UiState::NeedQr { .. } | UiState::NeedPhone
         ));
         assert!(!account_dir(&dir.join("data"), "pending-2").exists());
 
@@ -1373,10 +1582,8 @@ mod tests {
         assert!(!pending_media.exists());
 
         // Cancelling an abandoned login wipes its directory.
-        assert!(matches!(
-            accounts.accounts_add().await,
-            Ok(UiState::NeedKeys)
-        ));
+        let third = accounts.accounts_add().await.unwrap();
+        assert!(matches!(third, UiState::NeedQr { .. } | UiState::NeedPhone));
         assert!(account_dir(&dir.join("data"), "pending-1").is_dir());
         accounts.accounts_cancel_add().await.unwrap();
         assert!(!account_dir(&dir.join("data"), "pending-1").exists());

@@ -104,11 +104,10 @@ The executable is about 7 MB. The live figure is always in the window title.
 
 ## Getting started
 
-Oxigram ships **without** an `api_id` / `api_hash`; you bring your own.
-
-1. Sign in at <https://my.telegram.org> → **API development tools**.
-2. Create an application (any name) and copy `api_id` and `api_hash`.
-3. Start Oxigram, paste them, sign in with your phone number.
+Sign in by scanning the QR code with your Telegram app (Settings → Devices →
+Link Desktop Device) — or fall back to the phone-number flow. No `api_id` /
+`api_hash` needed: the well-known Telegram Desktop keys are embedded. Prefer
+your own? Enter them once via "Сменить ключи API" on the login screen.
 
 The keys and the session are stored only on your computer and are sent nowhere
 except Telegram's servers.

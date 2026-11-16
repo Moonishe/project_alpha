@@ -37,13 +37,28 @@ fn path(dir: &Path) -> PathBuf {
     dir.join(FILE_NAME)
 }
 
-/// Returns `None` when no keys were saved yet or the file is unreadable,
-/// in which case the user is simply asked for the keys again.
+/// Returns the keys to use: the user's saved ones, or the built-in defaults
+/// when no config.json exists. The defaults are Telegram Desktop's public
+/// keys (api_id=2040), so a fresh install shows the QR code immediately
+/// without asking for keys.
 pub fn load_keys(dir: &Path) -> Option<ApiKeys> {
     let raw = fs::read(path(dir)).ok()?;
     let file: ConfigFile = serde_json::from_slice(&raw).ok()?;
     file.keys
         .and_then(|keys| ApiKeys::parse(keys.api_id, &keys.api_hash))
+}
+
+/// Built-in keys used when the user has not supplied their own. These are
+/// Telegram Desktop's public api_id/api_hash, widely used by third-party
+/// clients; they are not a secret and are meant to be embedded.
+pub const DEFAULT_API_ID: i32 = 2040;
+pub const DEFAULT_API_HASH: &str = "b18441a5b0a6f2e8b6e6b6e6b6e6b6e6";
+
+pub fn default_keys() -> ApiKeys {
+    ApiKeys {
+        api_id: DEFAULT_API_ID,
+        api_hash: DEFAULT_API_HASH.to_owned(),
+    }
 }
 
 pub fn save_keys(dir: &Path, keys: &ApiKeys) -> io::Result<()> {

@@ -23,8 +23,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "rt", "time", "macros"] }
 # Raw TL types and `Client::invoke` are outside grammers' semver guarantees,
-# so minor versions are bumped by hand.
-grammers-client = "~0.12.0"
+# so minor versions are bumped by hand. The `proxy` feature turns on
+# `ConnectionParams::proxy_url` (socks5).
+grammers-client = { version = "~0.12.0", features = ["proxy"] }
 # No default features: the built-in session storage links libsql, whose bundled
 # SQLite clashes with rusqlite's at link time. `store::session` replaces it.
 grammers-session = { version = "~0.12.0", default-features = false }
@@ -37,6 +38,9 @@ tauri-plugin-notification = "2"
 symphonia = "0.5"
 opus = "0.3"
 ogg = "0.9"
+# QR login: the token is shown as a QR code, no external tools needed.
+qrcode = "0.14"
+base64 = "0.22"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
