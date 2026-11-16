@@ -48,11 +48,20 @@
     }
   }
 
+  // Seconds until the on-screen QR token expires; a plain countdown, the
+  // refresh itself happens when the next check brings back a fresh QR.
+  let secondsLeft = $state(0);
+
   // While a QR is on screen, poll for the scan: the backend's watcher flips
-  // its flag and the next check finishes the login.
+  // its flag and the next check finishes the login. The same tick advances
+  // the countdown; when it hits 0 the backend re-exports the expired token,
+  // so the next check returns a fresh QR and the effect starts it over.
   $effect(() => {
     if (login.stage !== "needQr") return;
+    const left = () => Math.max(0, login.expires - Math.floor(Date.now() / 1000));
+    secondsLeft = left();
     const timer = setInterval(() => {
+      secondsLeft = left();
       api.checkQr().then(onstate, () => {});
     }, 2000);
     return () => clearInterval(timer);
@@ -80,6 +89,7 @@
       Откройте Telegram на телефоне: Настройки → Устройства → Подключить устройство и наведите
       камеру на код.
     </p>
+    <p class="dim">Код обновится через {secondsLeft} с</p>
     <div class="links">
       <button class="link" type="button" disabled={busy} onclick={() => run(api.qrRefresh)}>
         Обновить код
