@@ -15,7 +15,7 @@ use crate::error::UiError;
 
 const FILE_NAME: &str = "settings.json";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     /// Read messages without sending read receipts to Telegram.
@@ -26,6 +26,12 @@ pub struct AppSettings {
     pub save_deleted: bool,
     /// Keep media past its self-destruct timer (TTL).
     pub save_ttl: bool,
+    /// Keep chats that were deleted or that the user was kicked from:
+    /// they move to the archive instead of vanishing, history readable.
+    pub cache_removed_chats: bool,
+    /// A Socks5 proxy every connection goes through, `host:port` (empty:
+    /// direct connection).
+    pub proxy_url: String,
 }
 
 /// What actually goes into `settings.json`: the switches plus the account to
@@ -50,6 +56,7 @@ impl AppSettings {
             "ghost_typing" | "ghostTyping" => self.ghost_typing = value,
             "save_deleted" | "saveDeleted" => self.save_deleted = value,
             "save_ttl" | "saveTtl" => self.save_ttl = value,
+            "cache_removed_chats" | "cacheRemovedChats" => self.cache_removed_chats = value,
             _ => return Err(UiError::new("SETTING_UNKNOWN", "unknown setting")),
         }
         Ok(())
@@ -82,16 +89,50 @@ impl Settings {
             // exactly like a first run, and the next `set` rewrites the file.
             *cached = Some(load(&self.path).values);
         }
-        cached.unwrap()
+        cached.clone().unwrap()
     }
 
     pub fn set(&self, key: &str, value: bool) -> Result<AppSettings, UiError> {
-        let mut cached = self.lock();
-        let mut current = cached.unwrap_or_else(|| load(&self.path).values);
+        let cached = self.lock();
+        let mut current = cached.clone().unwrap_or_else(|| load(&self.path).values);
         current.set_value(key, value)?;
-        save(&self.path, &current, &*self.slot_lock())?;
-        *cached = Some(current);
+        self.persist(&current, cached)?;
         Ok(current)
+    }
+
+    /// Sets the proxy URL. An empty value clears the proxy; a malformed one
+    /// is rejected (nothing is written).
+    pub fn set_proxy_url(&self, url: &str) -> Result<AppSettings, UiError> {
+        let url = url.trim();
+        // Store the normalized form, so `proxy_url()` and the file agree.
+        let normalized = if url.is_empty() {
+            String::new()
+        } else {
+            parse_proxy_url(url).ok_or_else(|| {
+                UiError::new("PROXY_INVALID", "expected socks5://host:port or host:port")
+            })?
+        };
+        let cached = self.lock();
+        let mut current = cached.clone().unwrap_or_else(|| load(&self.path).values);
+        current.proxy_url = normalized;
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    /// The proxy Telegram connections dial through, ready for
+    /// `ConnectionParams`: `socks5://host:port` or empty.
+    pub fn proxy_url(&self) -> String {
+        parse_proxy_url(&self.get().proxy_url).unwrap_or_default()
+    }
+
+    fn persist(
+        &self,
+        current: &AppSettings,
+        mut cached: std::sync::MutexGuard<'_, Option<AppSettings>>,
+    ) -> Result<(), UiError> {
+        save(&self.path, current, &*self.slot_lock())?;
+        *cached = Some(current.clone());
+        Ok(())
     }
 
     /// The account the app last showed; `None` until the first switch.
@@ -128,6 +169,36 @@ impl Settings {
     }
 }
 
+/// Normalizes a user-typed proxy into `socks5://[user:pass@]host:port`.
+/// Accepts a bare `host:port` too (socks5 is the only scheme the client
+/// speaks); `None` when the shape is wrong.
+fn parse_proxy_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let rest = raw
+        .strip_prefix("socks5://")
+        .or_else(|| raw.strip_prefix("socks5h://"))
+        .unwrap_or(raw);
+    // Optional credentials, then host:port with no path.
+    let (credentials, rest) = match rest.rsplit_once('@') {
+        // Only when it looks like user:pass or user (no colons in the host
+        // part that could be mistaken for credentials).
+        Some((user, host)) if !user.contains(']') && host.contains(':') => {
+            (format!("{user}@"), host)
+        }
+        _ => (String::new(), rest),
+    };
+    let (host, port) = rest.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    let host = host.trim();
+    if host.is_empty() || host.contains('/') || host.contains(' ') {
+        return None;
+    }
+    Some(format!("socks5://{credentials}{host}:{port}"))
+}
+
 /// Tolerates unknown fields (and a corrupt file), so an older binary still
 /// opens a newer file and defaults apply where values are missing.
 fn load(path: &Path) -> SettingsFile {
@@ -142,7 +213,7 @@ fn save(path: &Path, values: &AppSettings, active_slot: &Option<String>) -> Resu
         fs::create_dir_all(parent)?;
     }
     let file = SettingsFile {
-        values: *values,
+        values: values.clone(),
         active_slot: active_slot.clone(),
     };
     let raw = serde_json::to_vec_pretty(&file).map_err(UiError::internal)?;
@@ -168,6 +239,8 @@ mod tests {
         assert!(!fresh.ghost_typing);
         assert!(!fresh.save_deleted);
         assert!(!fresh.save_ttl);
+        assert!(!fresh.cache_removed_chats);
+        assert_eq!(fresh.proxy_url, "");
     }
 
     #[test]
@@ -188,8 +261,52 @@ mod tests {
         let camel = settings.set("ghostTyping", true).expect("camelCase key");
         assert!(camel.ghost_typing);
 
+        // The chat-cache switch rides along in the same file.
+        let cached_chats = settings.set("cacheRemovedChats", true).expect("camelCase key");
+        assert!(cached_chats.cache_removed_chats);
+
         let err = settings.set("no_such_key", true).expect_err("unknown key");
         assert_eq!(err.code, "SETTING_UNKNOWN");
+
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_url_validation_and_persistence() {
+        let dir = dir("proxy");
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+
+        // Bare host:port is accepted and normalized to socks5://.
+        let changed = settings.set_proxy_url(" 127.0.0.1:9050 ").expect("bare host:port");
+        assert_eq!(changed.proxy_url, "socks5://127.0.0.1:9050");
+        assert_eq!(settings.proxy_url(), "socks5://127.0.0.1:9050");
+
+        // A full URL passes through unchanged (after trimming).
+        settings.set_proxy_url("socks5://proxy.local:1080").unwrap();
+        assert_eq!(settings.proxy_url(), "socks5://proxy.local:1080");
+
+        // Credentials ride along (tokio-socks speaks user:pass).
+        settings.set_proxy_url("user:secret@10.0.0.2:1080").unwrap();
+        assert_eq!(settings.proxy_url(), "socks5://user:secret@10.0.0.2:1080");
+
+        // Garbage is rejected with a stable code.
+        for bad in ["127.0.0.1", "no-port", ":9050", "host:99999", "a b:1", "socks5://h:1/x"] {
+            assert!(settings.set_proxy_url(bad).is_err(), "{bad} must be rejected");
+        }
+
+        // Empty clears the proxy, both in memory and on disk.
+        settings.set_proxy_url("").unwrap();
+        assert_eq!(settings.proxy_url(), "");
+        Settings::new(dir.clone()).proxy_url();
+
+        // The proxy survives a reload, and does not clobber the switches.
+        settings.set_proxy_url("10.0.0.1:1080").unwrap();
+        settings.set("ghost_read", true).unwrap();
+        let reloaded = Settings::new(dir.clone());
+        assert_eq!(reloaded.proxy_url(), "socks5://10.0.0.1:1080");
+        assert!(reloaded.get().ghost_read);
 
         drop(settings);
         let _ = std::fs::remove_dir_all(&dir);

@@ -437,13 +437,13 @@ fn apply(
             }
             Some(UiEvent::Deleted { peer_id, ids })
         }
-        Update::Raw(raw) => raw_event(db, raw.raw),
+        Update::Raw(raw) => raw_event(db, raw.raw, settings),
         _ => None,
     }
 }
 
 /// Updates grammers has no wrapper for yet.
-fn raw_event(db: &Db, update: tl::enums::Update) -> Option<UiEvent> {
+fn raw_event(db: &Db, update: tl::enums::Update, settings: &Settings) -> Option<UiEvent> {
     use tl::enums::Update as U;
     match update {
         U::ReadHistoryOutbox(read) => {
@@ -496,6 +496,20 @@ fn raw_event(db: &Db, update: tl::enums::Update) -> Option<UiEvent> {
             peer_id: chats::dialog_id(PeerId::user(status.user_id)?),
             presence: chats::presence(&status.status),
         }),
+        U::ChatParticipants(participants) => {
+            // `chatParticipantsForbidden` is what a kick from a basic group
+            // looks like: the server no longer shares the list with us. With
+            // chat caching on, archive the chat so its history stays readable
+            // (the next dialog sync would otherwise drop it from the list).
+            if settings.get().cache_removed_chats {
+                if let tl::enums::ChatParticipants::Forbidden(forbidden) = &participants.participants {
+                    if let Some(peer_id) = PeerId::chat(forbidden.chat_id).map(chats::dialog_id) {
+                        store(db, |conn| cache::archive_chat(conn, peer_id));
+                    }
+                }
+            }
+            None
+        }
         _ => None,
     }
 }

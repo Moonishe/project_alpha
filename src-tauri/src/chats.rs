@@ -64,8 +64,10 @@ pub async fn load_dialogs(tg: &Telegram, reset: bool) -> Result<DialogPage, UiEr
     let mut done = false;
     while rows.len() < DIALOG_PAGE {
         match cursor.iter.next().await {
-            // Official clients hide groups that no longer exist as such.
-            Ok(Some(dialog)) if is_defunct(&dialog) => {}
+            // Official clients hide groups that no longer exist as such. With
+            // chat caching on, they are kept instead — archived, readable.
+            Ok(Some(dialog))
+                if is_defunct(&dialog) && !tg.settings.get().cache_removed_chats => {}
             Ok(Some(dialog)) => rows.push(dialog_row(&dialog)),
             Ok(None) => {
                 done = true;
@@ -758,7 +760,9 @@ struct Extra {
 }
 
 /// Basic groups that were upgraded to a supergroup, deleted, or left stay in
-/// the dialog list forever with only a service message in them.
+/// the dialog list forever with only a service message in them. With chat
+/// caching on they are kept in the list (archived), so `dialog_row` marks
+/// them instead of the caller dropping them.
 fn is_defunct(dialog: &Dialog) -> bool {
     match dialog.peer() {
         Peer::Group(group) => match &group.raw {
@@ -833,7 +837,7 @@ pub fn peer_summary(peer: Option<&Peer>) -> PeerSummary {
 }
 
 fn dialog_row(dialog: &Dialog) -> DialogRow {
-    let (unread, pinned, archived, read_outbox, unread_reactions, muted) = match &dialog.raw {
+    let (unread, pinned, mut archived, read_outbox, unread_reactions, muted) = match &dialog.raw {
         tl::enums::Dialog::Dialog(raw) => (
             raw.unread_count,
             raw.pinned,
@@ -844,6 +848,11 @@ fn dialog_row(dialog: &Dialog) -> DialogRow {
         ),
         _ => (0, false, false, 0, 0, false),
     };
+    // Chat caching keeps a defunct group in the list, but out of the way:
+    // it lands in the archive folder until the user opens it again.
+    if !archived && is_defunct(dialog) {
+        archived = true;
+    }
     let (contact, bot) = match dialog.peer() {
         Peer::User(user) => match &user.raw {
             tl::enums::User::User(raw) => (raw.contact, raw.bot),

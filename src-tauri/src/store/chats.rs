@@ -227,6 +227,16 @@ pub fn forget_chat(conn: &mut Connection, peer_id: i64) -> rusqlite::Result<()> 
     tx.commit()
 }
 
+/// Keeps a chat in the list but out of the way (chat caching): the history
+/// stays readable, the row moves to the archive and stops counting as unread.
+pub fn archive_chat(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE dialogs SET archived = 1, unread = 0, unread_reactions = 0, pinned = 0 WHERE peer_id = ?1",
+        [peer_id],
+    )
+    .map(|_| ())
+}
+
 /// Replaces the reactions shown under one message.
 pub fn set_reactions(
     conn: &Connection,
