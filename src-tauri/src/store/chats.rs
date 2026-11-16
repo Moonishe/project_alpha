@@ -180,11 +180,70 @@ pub const SCHEMA: &str = "
         ephemeral INTEGER NOT NULL,
         PRIMARY KEY (peer_id, id)) WITHOUT ROWID;";
 
+/// First position of the range where removed rows are parked during a full
+/// resync. Incoming live dialogs fill positions densely from 0, and
+/// `position` is the primary key: without the reserve the first live dialog
+/// landing on a removed row's position would silently REPLACE (delete) it.
+const REMOVED_POSITION_BASE: i64 = 1_000_000_000;
+
+/// Moves every `removed = 1` row into the reserved position range, keeping
+/// their relative order (by current position).
+fn park_removed_rows(conn: &Connection) -> rusqlite::Result<()> {
+    let positions: Vec<i64> = {
+        let mut stmt =
+            conn.prepare("SELECT position FROM dialogs WHERE removed = 1 ORDER BY position DESC")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    // Highest position first: a row that still sits in the reserved range
+    // (an earlier resync never reached its last page) is moved out of the
+    // way before lower rows take the lower slots, so no UPDATE here ever
+    // hits an occupied position.
+    let count = positions.len();
+    for (index, old) in positions.iter().enumerate() {
+        let target = REMOVED_POSITION_BASE + (count - 1 - index) as i64;
+        conn.execute(
+            "UPDATE dialogs SET position = ?2 WHERE position = ?1",
+            params![*old, target],
+        )?;
+    }
+    Ok(())
+}
+
+/// Moves the parked removed rows back into the tail of the list: positions
+/// right after the `live_count` live ones, in their parked order, so the
+/// arrangement stays stable. This is a separate function rather than a
+/// `done` flag on `save_dialogs` because one call of it stores exactly one
+/// page and never sees the end of the server's list — only the caller knows
+/// `done`, and only after the last page is saved is the live count final.
+pub fn finalize_removed_positions(
+    conn: &mut Connection,
+    live_count: usize,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let parked: Vec<i64> = {
+        let mut stmt = tx.prepare(
+            "SELECT position FROM dialogs WHERE removed = 1 AND position >= ?1 ORDER BY position",
+        )?;
+        let rows = stmt.query_map([REMOVED_POSITION_BASE], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    for (offset, old) in parked.iter().enumerate() {
+        tx.execute(
+            "UPDATE dialogs SET position = ?2 WHERE position = ?1",
+            params![*old, live_count as i64 + offset as i64],
+        )?;
+    }
+    tx.commit()
+}
+
 /// Stores one page of the dialog list. `start` is the position of the first
 /// row; a page starting at 0 replaces the whole cached list. With
 /// `preserve_removed` (chat caching) such a full replacement spares the rows
 /// flagged `removed = 1`: the server no longer returns those chats, so a
-/// plain wipe would drop the locally kept copies on every resync.
+/// plain wipe would drop the locally kept copies on every resync. The
+/// survivors are parked in a reserved range and moved to the list's tail by
+/// `finalize_removed_positions` once the resync has seen its last page.
 pub fn save_dialogs(
     conn: &mut Connection,
     start: usize,
@@ -195,6 +254,11 @@ pub fn save_dialogs(
     if start == 0 {
         if preserve_removed {
             tx.execute("DELETE FROM dialogs WHERE removed = 0", [])?;
+            // Parked right away, before any live row is inserted: a
+            // multi-page resync reveals the final live positions only at
+            // its end, so during the stream the survivors must simply stay
+            // out of every position the pages can write to.
+            park_removed_rows(&tx)?;
         } else {
             tx.execute("DELETE FROM dialogs", [])?;
         }
@@ -744,6 +808,10 @@ mod tests {
         assert_eq!(rows.len(), 1, "removed row must survive the resync");
         assert_eq!(rows[0].id, 2);
         assert!(rows[0].archived, "survivor stays archived");
+        let flagged: i64 = conn
+            .query_row("SELECT removed FROM dialogs WHERE peer_id = 2", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(flagged, 1, "the flag must survive the resync too");
 
         // A chat the server returned again is live: the flag resets.
         save_dialogs(&mut conn, 0, &[dialog(2, "b")], true).unwrap();
@@ -756,6 +824,48 @@ mod tests {
         mark_dialog_removed(&conn, 2).unwrap();
         save_dialogs(&mut conn, 0, &[], false).unwrap();
         assert!(load_dialogs(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn live_pages_do_not_replace_removed_rows() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        // Seeded with the removed chat in the middle: its position is one
+        // the live page below writes to — the exact spot where an INSERT OR
+        // REPLACE collision silently deleted the cached row.
+        save_dialogs(
+            &mut conn,
+            0,
+            &[dialog(1, "a"), dialog(3, "c"), dialog(2, "b")],
+            false,
+        )
+        .unwrap();
+        mark_dialog_removed(&conn, 3).unwrap();
+
+        // Full resync, caching on: a and b are live again; b lands exactly
+        // on the position the removed chat used to occupy.
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")], true).unwrap();
+
+        let position = |conn: &Connection, peer_id: i64| -> rusqlite::Result<(i64, i64)> {
+            conn.query_row(
+                "SELECT position, removed FROM dialogs WHERE peer_id = ?1",
+                [peer_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        };
+        // The removed chat survives, parked out of the live pages' way.
+        assert_eq!(position(&conn, 3).unwrap(), (REMOVED_POSITION_BASE, 1));
+        // Both live rows sit at their dense positions.
+        assert_eq!(position(&conn, 1).unwrap(), (0, 0));
+        assert_eq!(position(&conn, 2).unwrap(), (1, 0));
+
+        // When the resync reaches its last page, the removed row takes its
+        // place behind the live ones.
+        finalize_removed_positions(&mut conn, 2).unwrap();
+        assert_eq!(position(&conn, 3).unwrap(), (2, 1));
+        let titles: Vec<String> =
+            load_dialogs(&conn).unwrap().into_iter().map(|d| d.title).collect();
+        assert_eq!(titles, ["a", "b", "c"]);
     }
 
     #[test]
