@@ -540,8 +540,17 @@
     }
   }
 
+  /** In-place patch on a working list: a batch applies many changes to one
+   * copy instead of copying the whole list per event. */
+  function patchIn(list: Dialog[], id: number, change: Partial<Dialog>) {
+    const at = list.findIndex((dialog) => dialog.id === id);
+    if (at >= 0) list[at] = { ...list[at], ...change };
+  }
+
   function patch(id: number, change: Partial<Dialog>) {
-    dialogs = dialogs.map((dialog) => (dialog.id === id ? { ...dialog, ...change } : dialog));
+    const next = [...dialogs];
+    patchIn(next, id, change);
+    dialogs = next;
   }
 
   function onread(id: number) {
@@ -668,24 +677,31 @@
     }
   }
 
-  /** Puts `updated` first among the chats of its kind (pinned ones stay put). */
-  function lift(updated: Dialog) {
-    const rest = dialogs.filter((dialog) => dialog.id !== updated.id);
+  /** Puts `updated` first among the chats of its kind (pinned ones stay put).
+   * In-place core: the batch path lifts many chats on one working copy. */
+  function liftIn(list: Dialog[], updated: Dialog) {
+    const at = list.findIndex((dialog) => dialog.id === updated.id);
+    if (at >= 0) list.splice(at, 1);
     if (updated.pinned) {
-      const known = rest.length !== dialogs.length;
-      dialogs = known
-        ? dialogs.map((dialog) => (dialog.id === updated.id ? updated : dialog))
-        : [updated, ...rest];
+      // A known pinned chat keeps its position; a new one goes first.
+      list.splice(at >= 0 ? at : 0, 0, updated);
       return;
     }
-    const firstUnpinned = rest.findIndex((dialog) => !dialog.pinned);
-    const at = firstUnpinned === -1 ? rest.length : firstUnpinned;
-    dialogs = [...rest.slice(0, at), updated, ...rest.slice(at)];
+    const firstUnpinned = list.findIndex((dialog) => !dialog.pinned);
+    const insertAt = firstUnpinned === -1 ? list.length : firstUnpinned;
+    list.splice(insertAt, 0, updated);
   }
 
-  /** Reflects a new message in the list, adding the chat if it is not there yet. */
-  function showLatest(message: Message, peer?: UiEvent & { type: "message" }) {
-    const current = dialogs.find((dialog) => dialog.id === message.peerId);
+  function lift(updated: Dialog) {
+    const next = [...dialogs];
+    liftIn(next, updated);
+    dialogs = next;
+  }
+
+  /** Reflects a new message in the list, adding the chat if it is not there
+   * yet. In-place core shared by the batch path and single sends. */
+  function showLatestIn(list: Dialog[], message: Message, peer?: UiEvent & { type: "message" }) {
+    const current = list.find((dialog) => dialog.id === message.peerId);
     if (!current && !peer) return;
     // A chat that is not in the list and arrived without its details (short
     // updates carry none, e.g. a message sent from the phone): reload the
@@ -716,7 +732,7 @@
     };
     // An older message arriving late must not replace a newer preview.
     if (current && message.date < current.lastDate) return;
-    lift({
+    liftIn(list, {
       ...base,
       lastText: message.text || `[${message.kind}]`,
       lastDate: message.date,
@@ -724,6 +740,12 @@
       lastId: message.id,
       unread: seen ? base.unread : base.unread + 1,
     });
+  }
+
+  function showLatest(message: Message, peer?: UiEvent & { type: "message" }) {
+    const next = [...dialogs];
+    showLatestIn(next, message, peer);
+    dialogs = next;
   }
 
   function onsent(message: Message) {
@@ -735,29 +757,38 @@
    * active account's events reach the handlers below — the window shows one
    * account at a time, and the unread total (the one cross-account figure)
    * is computed backend-side, so foreign envelopes are simply dropped.
+   * The whole batch mutates ONE working copy, published once: up to 100
+   * events used to mean 100 full list copies. Sequential semantics hold —
+   * each event sees the previous one's result.
    */
   function onevents(envelopes: UiEventEnvelope[]) {
-    for (const { account, event } of envelopes) {
-      if (account !== activeSlot) continue;
-      handleEvent(event);
+    const mine = envelopes.filter(({ account }) => account === activeSlot);
+    if (mine.length === 0) return;
+    const list = [...dialogs];
+    for (const { event } of mine) {
+      handleEvent(event, list);
+    }
+    // Typing/connection-only batches leave the list untouched.
+    if (mine.some(({ event }) => event.type === "message" || event.type === "readOutbox" || event.type === "presence")) {
+      dialogs = list;
     }
   }
 
-  function handleEvent(event: UiEvent) {
+  function handleEvent(event: UiEvent, list: Dialog[]) {
     if (event.type === "connection") {
       online = event.online;
       // Whatever happened while offline was missed: start from a fresh list.
       if (event.online) loadPage(true);
     } else if (event.type === "readOutbox") {
-      const dialog = dialogs.find((d) => d.id === event.peerId);
-      if (dialog && event.maxId > dialog.readOutbox) patch(event.peerId, { readOutbox: event.maxId });
+      const dialog = list.find((d) => d.id === event.peerId);
+      if (dialog && event.maxId > dialog.readOutbox) patchIn(list, event.peerId, { readOutbox: event.maxId });
     } else if (event.type === "typing") {
       ontyping(event.peerId, event.userId, event.action);
     } else if (event.type === "presence") {
-      if (dialogs.some((d) => d.id === event.peerId)) patch(event.peerId, { presence: event.presence });
+      if (list.some((d) => d.id === event.peerId)) patchIn(list, event.peerId, { presence: event.presence });
     } else {
       if (event.type === "message") {
-        showLatest(event.message, event);
+        showLatestIn(list, event.message, event);
         if (!event.message.outgoing) ontyping(event.message.peerId, 0, "cancel");
       }
       chat?.receive(event);
