@@ -220,6 +220,11 @@ pub struct Accounts {
     /// Privacy switches (ghost mode, anti-delete); shared with the background
     /// update tasks, hence the `Arc`.
     pub settings: Arc<Settings>,
+    /// Bumped every time a QR login starts or the running one is abandoned
+    /// (phone fallback, forgotten account). QR pollers capture the value at
+    /// spawn and quit once the live counter moves past it: they own no locks,
+    /// so this counter is the only handle anyone has on them.
+    qr_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The old name of the manager, kept so the command wrappers (and their
@@ -383,15 +388,27 @@ fn qr_svg(token: &str) -> Result<String, UiError> {
 /// itself is finished by `current_for` when the window next asks, so this
 /// loop owns no locks and cannot deadlock anything. A token Telegram refuses
 /// for good (expired or replaced by `qr_refresh`) ends the loop: nobody is
-/// waiting on the flag anymore.
+/// waiting on the flag anymore. So does a generation bump — the manager's
+/// only handle on this task, which owns no locks it could be cancelled
+/// through.
 async fn qr_poll_loop(
     client: Client,
     token: Vec<u8>,
     session: Arc<SqliteSession>,
     scanned: Arc<std::sync::atomic::AtomicBool>,
+    qr_generation: Arc<std::sync::atomic::AtomicU64>,
+    generation: u64,
 ) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        // A newer login replaced this one (fresh export, phone fallback,
+        // forgotten account): quit before touching the network again. The
+        // task owns no locks, so this counter is the only way anyone can
+        // stop it — the alternative was a poller flipping a flag nobody
+        // reads, or worse, authorizing a session behind the phone form.
+        if generation != qr_generation.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         match client
             .invoke(&tl::functions::auth::ImportLoginToken { token: token.clone() })
             .await
@@ -420,6 +437,11 @@ async fn qr_poll_loop(
             // refreshes the QR through `qr_refresh`.
             Err(InvocationError::Rpc(err)) if err.code == 400 => return,
             Err(InvocationError::Rpc(err)) if err.name == "AUTH_KEY_UNREGISTERED" => return,
+            // The connection was torn down (sign-out, forgotten account):
+            // the pool runner is gone, so this request never completes and
+            // every later poll would just wake up, fail and sleep again —
+            // forever.
+            Err(InvocationError::Dropped(_)) => return,
             _ => continue,
         }
     }
@@ -452,6 +474,7 @@ impl Accounts {
             downloads: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
             uploads: Default::default(),
             settings,
+            qr_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -642,6 +665,11 @@ impl Accounts {
         // `Phone`, not `Idle`: an `Idle` account falls through `current_for`
         // into a fresh QR export, bouncing the user straight back to the QR
         // screen they just left.
+        // Retire the QR poller left over from that screen: it would keep
+        // polling, and a late scan would finish the QR login behind the
+        // phone form the user just chose.
+        self.qr_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.ensure_account(&mut inner, &slot).login = Login::Phone;
         self.state_locked(&mut inner).await
     }
@@ -1011,8 +1039,9 @@ impl Accounts {
 
     /// Exports a fresh login token, renders it as a QR and starts the poll
     /// task that watches for the scan. Re-exporting (after an expiry or a
-    /// cancel) replaces the QR and lets the old poller die on its own: it
-    /// flips a flag nobody reads anymore.
+    /// cancel) replaces the QR: the generation bump below retires the old
+    /// poller at its next wake-up, instead of leaving it to flip a flag
+    /// nobody reads anymore.
     async fn start_qr_login(
         &self,
         inner: &mut Inner,
@@ -1045,11 +1074,16 @@ impl Accounts {
         // which DC became home, and the session must be told before the
         // login finishes.
         let scanned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Bump only now, after the export succeeded: a failed export keeps
+        // the previous poller (and its still-scannable QR) alive.
+        let generation = self.qr_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         tauri::async_runtime::spawn(qr_poll_loop(
             client.clone(),
             login.token.clone(),
             Arc::clone(session),
             Arc::clone(&scanned),
+            Arc::clone(&self.qr_generation),
+            generation,
         ));
         self.ensure_account(inner, slot).login = Login::Qr {
             svg: svg.clone(),
@@ -1336,6 +1370,13 @@ impl Accounts {
 
     /// Drops `slot`'s connection and erases everything tied to the account.
     async fn forget_account(&self, inner: &mut Inner, slot: &str) -> Result<(), UiError> {
+        // Retire any QR poller watching this account's login: the client it
+        // polls through is disconnected below and the account erased, so the
+        // flag it would flip is never read again. Not in `disconnect` — that
+        // also runs on the successful `adopt` path, where the poller has
+        // already finished on its own.
+        self.qr_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.disconnect(inner, slot).await;
         inner.accounts.remove(slot);
         if inner.active == slot {
