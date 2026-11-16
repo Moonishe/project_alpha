@@ -642,10 +642,27 @@ export function dayKey(unixSeconds: number): string {
   return key;
 }
 
+// The dialog list formats every row on every rebuild, and "today" only
+// changes at local midnight — so the current day's toDateString() is cached
+// with the next midnight's timestamp and recomputed once the clock passes
+// it (DST-safe: setHours rolls over in local time).
+let todayString = "";
+let todayStringUntil = 0;
+
+function currentDayString(): string {
+  const now = Date.now();
+  if (now >= todayStringUntil) {
+    const date = new Date(now);
+    todayString = date.toDateString();
+    todayStringUntil = date.setHours(24, 0, 0, 0);
+  }
+  return todayString;
+}
+
 /** Time for today, a short date otherwise: the dialog list convention. */
 export function formatListDate(unixSeconds: number): string {
   if (!unixSeconds) return "";
-  return dayKey(unixSeconds) === new Date().toDateString()
+  return dayKey(unixSeconds) === currentDayString()
     ? formatTime(unixSeconds)
     : shortDayFormat.format(unixSeconds * 1000);
 }
@@ -718,14 +735,23 @@ export async function messageFileUrl(
     fileProgress.set(key, listeners);
   }
   if (onprogress) listeners.add(onprogress);
+  const url = cachedUrl(key, () => {
+    const onProgress = new Channel<number>();
+    onProgress.onmessage = (bytes) => fileProgress.get(key)?.forEach((listener) => listener(bytes));
+    return invoke<string>("message_file", { peerId, messageId, onProgress });
+  });
   try {
-    return await cachedUrl(key, () => {
-      const onProgress = new Channel<number>();
-      onProgress.onmessage = (bytes) => fileProgress.get(key)?.forEach((listener) => listener(bytes));
-      return invoke<string>("message_file", { peerId, messageId, onProgress });
-    });
+    return await url;
   } finally {
     if (onprogress) listeners.delete(onprogress);
+    // The key must stay alive while the download is in flight, or a second
+    // viewer of the same file would lose its progress feed; drop it only
+    // once the download promise settled AND nobody listens anymore.
+    // The .catch swallows a failed download here the same way cachedUrl
+    // does — a retrying viewer re-registers the key with a fresh download.
+    url.catch(() => {}).finally(() => {
+      if (fileProgress.get(key)?.size === 0) fileProgress.delete(key);
+    });
   }
 }
 
