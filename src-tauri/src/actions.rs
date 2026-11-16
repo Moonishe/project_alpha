@@ -80,7 +80,15 @@ pub async fn clear_history(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
             break;
         }
     }
-    with_db(&handles.db, |conn| cache::forget_chat(conn, peer_id))?;
+    with_db(&handles.db, |conn| {
+        // Chat caching keeps the local copy: the server-side wipe must not
+        // take the readable history with it.
+        if tg.settings.get().cache_removed_chats {
+            cache::archive_chat(conn, peer_id)
+        } else {
+            cache::forget_chat(conn, peer_id)
+        }
+    })?;
     Ok(())
 }
 
@@ -90,7 +98,15 @@ pub async fn delete_chat(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     handles.client.delete_dialog(peer).await?;
-    with_db(&handles.db, |conn| cache::forget_chat(conn, peer_id))?;
+    with_db(&handles.db, |conn| {
+        // Chat caching keeps the chat (archived, history readable) instead
+        // of dropping it from the list entirely.
+        if tg.settings.get().cache_removed_chats {
+            cache::archive_chat(conn, peer_id)
+        } else {
+            cache::forget_chat(conn, peer_id)
+        }
+    })?;
     Ok(())
 }
 

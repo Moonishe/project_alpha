@@ -265,13 +265,35 @@
   });
 
   async function togglePrivacy(
-    key: "ghostRead" | "ghostTyping" | "saveDeleted" | "saveTtl",
+    key: "ghostRead" | "ghostTyping" | "saveDeleted" | "saveTtl" | "cacheRemovedChats",
     value: boolean,
   ) {
     try {
       privacy = await api.setSetting(key, value);
     } catch (err) {
       showToast(describeError(err));
+    }
+  }
+
+  /** The proxy field, editable apart from the switches (it is a string). */
+  let proxyDraft = $state("");
+  let proxyBusy = $state(false);
+
+  $effect(() => {
+    if (settings && privacy && !proxyBusy) proxyDraft = privacy.proxyUrl;
+  });
+
+  async function applyProxy() {
+    if (proxyBusy) return;
+    proxyBusy = true;
+    try {
+      privacy = await api.setProxy(proxyDraft);
+      proxyDraft = privacy.proxyUrl;
+      showToast("Прокси сохранён");
+    } catch (err) {
+      showToast(describeError(err));
+    } finally {
+      proxyBusy = false;
     }
   }
 
@@ -1195,6 +1217,36 @@
         Эти режимы нарушают условия Telegram API и могут привести к бану аккаунта.
       </p>
     </div>
+
+    <h3 class="section-title">Чаты и сеть</h3>
+    <div class="prefs">
+      <label class="pref">
+        <span>Кэшировать удалённые чаты (кик из группы, удаление) — история остаётся доступной в архиве</span>
+        <input
+          type="checkbox"
+          checked={privacy?.cacheRemovedChats ?? false}
+          onchange={(event) => togglePrivacy("cacheRemovedChats", event.currentTarget.checked)}
+        />
+      </label>
+      <div class="pref">
+        <span>Прокси Socks5 (например, 127.0.0.1:9050)</span>
+        <div class="proxy-row">
+          <input
+            class="proxy-input"
+            bind:value={proxyDraft}
+            placeholder="выключен"
+            spellcheck="false"
+            autocomplete="off"
+          />
+          <button class="ghost" onclick={applyProxy} disabled={proxyBusy}>
+            {proxyBusy ? "…" : "Сохранить"}
+          </button>
+        </div>
+      </div>
+      <p class="dim hint">
+        Прокси применяется при следующем подключении. Пустое поле — прямое соединение.
+      </p>
+    </div>
     <div class="actions">
       {#if confirmSignOut}
         <span class="dim">Сессия и кэш на этом компьютере будут удалены.</span>
@@ -1552,6 +1604,16 @@
     justify-content: space-between;
     gap: 12px;
     font-size: 14px;
+  }
+
+  .proxy-row {
+    display: flex;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .proxy-input {
+    width: 190px;
   }
 
   .segmented {
