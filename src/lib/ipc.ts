@@ -626,8 +626,20 @@ export function formatDay(unixSeconds: number): string {
   return dayFormat.format(unixSeconds * 1000);
 }
 
+// `new Date + toDateString` per message pair per rebuild is the hot
+// allocation in Chat's items derivation. Keyed by the timestamp itself:
+// folding to a local day number is wrong across timezones/DST, and chats
+// span few distinct days anyway, so hits dominate. Cleared once oversized.
+const dayKeys = new Map<number, string>();
+
 export function dayKey(unixSeconds: number): string {
-  return new Date(unixSeconds * 1000).toDateString();
+  let key = dayKeys.get(unixSeconds);
+  if (key === undefined) {
+    key = new Date(unixSeconds * 1000).toDateString();
+    if (dayKeys.size >= 5000) dayKeys.clear();
+    dayKeys.set(unixSeconds, key);
+  }
+  return key;
 }
 
 /** Time for today, a short date otherwise: the dialog list convention. */
