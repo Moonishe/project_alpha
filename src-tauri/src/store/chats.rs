@@ -229,8 +229,12 @@ pub fn finalize_removed_positions(
         rows.collect::<rusqlite::Result<Vec<i64>>>()?
     };
     for (offset, old) in parked.iter().enumerate() {
+        // The survivors are kept chats: archived, quiet, behind the live
+        // list. Zeroing unread here (not at the provisional mark) keeps an
+        // interrupted resync from silencing chats the server still returns.
         tx.execute(
-            "UPDATE dialogs SET position = ?2 WHERE position = ?1",
+            "UPDATE dialogs SET position = ?2, archived = 1, unread = 0,
+                unread_reactions = 0, pinned = 0 WHERE position = ?1",
             params![*old, live_count as i64 + offset as i64],
         )?;
     }
@@ -239,11 +243,13 @@ pub fn finalize_removed_positions(
 
 /// Stores one page of the dialog list. `start` is the position of the first
 /// row; a page starting at 0 replaces the whole cached list. With
-/// `preserve_removed` (chat caching) such a full replacement spares the rows
-/// flagged `removed = 1`: the server no longer returns those chats, so a
-/// plain wipe would drop the locally kept copies on every resync. The
-/// survivors are parked in a reserved range and moved to the list's tail by
-/// `finalize_removed_positions` once the resync has seen its last page.
+/// `preserve_removed` (chat caching) such a full replacement provisionally
+/// marks every row `removed = 1`: the server's complete list is the truth
+/// about what still exists, so whatever it does not return is kept locally
+/// as a removed chat, while returned rows reset to `removed = 0` through the
+/// named-column upsert. Survivors are parked in a reserved position range
+/// and moved to the list's tail by `finalize_removed_positions` once the
+/// resync has seen its last page.
 pub fn save_dialogs(
     conn: &mut Connection,
     start: usize,
@@ -264,11 +270,15 @@ pub fn save_dialogs(
     };
     if start == 0 {
         if preserve_removed {
-            tx.execute("DELETE FROM dialogs WHERE removed = 0", [])?;
-            // Parked right away, before any live row is inserted: a
-            // multi-page resync reveals the final live positions only at
-            // its end, so during the stream the survivors must simply stay
-            // out of every position the pages can write to.
+            // Provisional: whatever the server does not return in this full
+            // resync is gone server-side. Marking every row removed up front
+            // keeps exactly those — the named-column INSERT OR REPLACE below
+            // resets returned chats to removed = 0. An interrupted resync
+            // self-heals: the next complete one re-marks and resets again.
+            tx.execute("UPDATE dialogs SET removed = 1", [])?;
+            // Parked right away, before any live row is inserted: position
+            // is the primary key, and a live row landing on a survivor's
+            // position would silently REPLACE (delete) it.
             park_removed_rows(&tx)?;
         } else {
             tx.execute("DELETE FROM dialogs", [])?;
@@ -882,33 +892,78 @@ mod tests {
 
         // The user deletes chat 2 on the server; chat caching flags the row.
         mark_dialog_removed(&conn, 2).unwrap();
-        let flagged: i64 = conn
-            .query_row("SELECT removed FROM dialogs WHERE peer_id = 2", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(flagged, 1);
 
-        // Full resync with caching on (empty page): only the removed row survives.
+        // Full resync with caching on, empty page: the server says BOTH chats
+        // are gone — both stay, chat 2 already flagged, chat 1 newly removed.
         save_dialogs(&mut conn, 0, &[], true).unwrap();
         let rows = load_dialogs(&conn).unwrap();
-        assert_eq!(rows.len(), 1, "removed row must survive the resync");
-        assert_eq!(rows[0].id, 2);
-        assert!(rows[0].archived, "survivor stays archived");
-        let flagged: i64 = conn
-            .query_row("SELECT removed FROM dialogs WHERE peer_id = 2", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(flagged, 1, "the flag must survive the resync too");
+        assert_eq!(rows.len(), 2, "vanished chats must survive the resync");
+        let removed_of = |conn: &Connection, id: i64| -> i64 {
+            conn.query_row("SELECT removed FROM dialogs WHERE peer_id = ?1", [id], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(removed_of(&conn, 1), 1, "a chat the server dropped is kept");
+        assert_eq!(removed_of(&conn, 2), 1, "the previously flagged row keeps its flag");
+        assert!(rows.iter().find(|row| row.id == 2).unwrap().archived);
+
+        // Finalize settles the survivors: archived, quiet, behind the live list.
+        finalize_removed_positions(&mut conn, 0).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        assert!(rows.iter().all(|row| row.archived && row.unread == 0));
 
         // A chat the server returned again is live: the flag resets.
         save_dialogs(&mut conn, 0, &[dialog(2, "b")], true).unwrap();
-        let flagged: i64 = conn
-            .query_row("SELECT removed FROM dialogs WHERE peer_id = 2", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(flagged, 0, "a dialog back from the server is live again");
+        assert_eq!(removed_of(&conn, 2), 0, "a dialog back from the server is live again");
+        assert_eq!(removed_of(&conn, 1), 1, "the still-vanished chat stays kept");
 
-        // Caching off: the same resync purges the flagged row like any other.
-        mark_dialog_removed(&conn, 2).unwrap();
+        // Caching off: the same resync purges everything like before.
         save_dialogs(&mut conn, 0, &[], false).unwrap();
         assert!(load_dialogs(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn vanished_chat_keeps_its_data() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let chat = DialogRow { last_text: "important history".into(), unread: 4, ..dialog(7, "keep me") };
+        save_dialogs(&mut conn, 0, &[chat], false).unwrap();
+
+        // Deleted on another device: the full resync simply lacks the chat.
+        save_dialogs(&mut conn, 0, &[], true).unwrap();
+        finalize_removed_positions(&mut conn, 0).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "keep me");
+        assert_eq!(rows[0].last_text, "important history");
+        assert_eq!(rows[0].unread, 0, "a kept removed chat stops counting unread");
+        assert!(rows[0].archived);
+    }
+
+    #[test]
+    fn interrupted_resync_self_heals() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")], false).unwrap();
+
+        // A resync that stored its first page but never reached `done`:
+        // the returned chat is live again, the not-yet-returned one stays
+        // provisionally removed and parked.
+        save_dialogs(&mut conn, 0, &[dialog(1, "a")], true).unwrap();
+        let removed_of = |conn: &Connection, id: i64| -> i64 {
+            conn.query_row("SELECT removed FROM dialogs WHERE peer_id = ?1", [id], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(removed_of(&conn, 1), 0, "a returned chat is live immediately");
+        assert_eq!(removed_of(&conn, 2), 1, "provisional mark while the resync is in flight");
+
+        // The next complete resync returns both chats: both are live again.
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")], true).unwrap();
+        finalize_removed_positions(&mut conn, 2).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| !row.archived), "no chat stays provisionally removed");
+        let titles: Vec<&str> = rows.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(titles, ["a", "b"]);
     }
 
     #[test]
@@ -938,8 +993,11 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
         };
-        // The removed chat survives, parked out of the live pages' way.
-        assert_eq!(position(&conn, 3).unwrap(), (REMOVED_POSITION_BASE, 1));
+        // The removed chat survives, parked out of the live pages' way (the
+        // exact reserved slot depends on how many rows were parked together).
+        let (parked_at, still_removed) = position(&conn, 3).unwrap();
+        assert!(parked_at >= REMOVED_POSITION_BASE);
+        assert_eq!(still_removed, 1);
         // Both live rows sit at their dense positions.
         assert_eq!(position(&conn, 1).unwrap(), (0, 0));
         assert_eq!(position(&conn, 2).unwrap(), (1, 0));
