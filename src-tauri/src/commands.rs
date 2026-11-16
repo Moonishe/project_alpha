@@ -167,7 +167,9 @@ pub async fn send_file(
         token: header("x-token"),
         video: actions::parse_video(&header("x-video")),
     };
-    actions::send_file(&tg, file, bytes.clone()).await
+    // The raw body slice goes to the uploader as-is: duplicating a 512 MB
+    // upload in memory buys nothing.
+    actions::send_file(&tg, file, bytes).await
 }
 
 /// Sends a voice recording whose bytes are the raw request body; the chat and
@@ -190,7 +192,7 @@ pub async fn send_voice(
     };
     let peer: i64 = header("x-peer").parse().map_err(|_| UiError::new("BAD_REQUEST", "peer"))?;
     let reply_to = header("x-reply-to").parse().ok();
-    actions::send_voice(&tg, peer, reply_to, bytes.clone()).await
+    actions::send_voice(&tg, peer, reply_to, bytes).await
 }
 
 /// Uploads one file of an album; `send_album` sends them together.
@@ -207,7 +209,7 @@ pub async fn upload_file(tg: State<'_, Telegram>, request: tauri::ipc::Request<'
             .map(decode_header)
             .unwrap_or_default()
     };
-    actions::upload_file(&tg, &header("x-name"), &header("x-token"), bytes.clone()).await
+    actions::upload_file(&tg, &header("x-name"), &header("x-token"), bytes).await
 }
 
 #[tauri::command]
