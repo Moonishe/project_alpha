@@ -13,7 +13,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -208,6 +208,14 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         // predicate from a parameter at prepare time.
         tx.execute_batch("CREATE INDEX IF NOT EXISTS messages_by_id ON messages(id);")?;
     }
+    if version < 18 {
+        // Ghost mode: the server never learns the chat was read, so its
+        // dialog pages keep reporting unread. `ghost_read` marks the chats
+        // whose local zero is the truth, until a new message arrives.
+        tx.execute_batch(
+            "ALTER TABLE dialogs ADD COLUMN ghost_read INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -301,9 +309,14 @@ mod tests {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
             assert!(has_index(&conn), "a fresh database has the index");
-            // Rewind to a v16 database: the next open must re-add the index.
-            conn.execute_batch("DROP INDEX messages_by_id; PRAGMA user_version = 16;")
-                .unwrap();
+            // Rewind to a v16 database: the next open must re-add the index
+            // (and the v18 column, dropped here so its ALTER can re-run).
+            conn.execute_batch(
+                "DROP INDEX messages_by_id;
+                 ALTER TABLE dialogs DROP COLUMN ghost_read;
+                 PRAGMA user_version = 16;",
+            )
+            .unwrap();
         }
         let db = open(&path).unwrap();
         let conn = db.lock().unwrap();

@@ -267,11 +267,18 @@ pub async fn send_message(
 pub async fn mark_read(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
     let handles = tg.handles().await?;
     let exception = with_db(&handles.db, |conn| cache::ghost_exception(conn, peer_id))?;
-    if send_read(&tg.settings.get(), peer_id, exception) {
+    let send = send_read(&tg.settings.get(), peer_id, exception);
+    if send {
         let peer = resolve_peer(&handles, peer_id).await?;
         handles.client.mark_as_read(peer).await?;
     }
-    with_db(&handles.db, |conn| cache::clear_unread(conn, peer_id))
+    with_db(&handles.db, |conn| {
+        cache::clear_unread(conn, peer_id)?;
+        // A ghost read is a local truth the server does not share; mark it
+        // so dialog resyncs keep the badge cleared. A real receipt clears
+        // the marker — the server knows, its pages are authoritative again.
+        cache::set_ghost_read(conn, peer_id, !send)
+    })
 }
 
 /// Path of the picture for a message (photo thumbnail, sticker or preview
