@@ -251,6 +251,17 @@ pub fn save_dialogs(
     preserve_removed: bool,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    // Under ghost mode the server never learns the chat was read, so its
+    // pages keep reporting unread. Collect the locally-read chats before the
+    // wipe and re-apply their zero after the inserts — the local truth wins
+    // until a new message arrives (the update task clears the marker then).
+    let ghost_peers: Vec<i64> = if start == 0 {
+        let mut stmt = tx.prepare("SELECT peer_id FROM dialogs WHERE ghost_read = 1")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     if start == 0 {
         if preserve_removed {
             tx.execute("DELETE FROM dialogs WHERE removed = 0", [])?;
@@ -299,6 +310,12 @@ pub fn save_dialogs(
                 row.bot,
             ])?;
         }
+    }
+    for peer_id in &ghost_peers {
+        tx.execute(
+            "UPDATE dialogs SET unread = 0, ghost_read = 1 WHERE peer_id = ?1",
+            [peer_id],
+        )?;
     }
     tx.commit()
 }
@@ -439,6 +456,16 @@ pub fn load_dialogs(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
 
 pub fn clear_unread(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
     conn.execute("UPDATE dialogs SET unread = 0 WHERE peer_id = ?1", [peer_id])?;
+    Ok(())
+}
+
+/// Marks whether the chat's zero unread is a local ghost-mode truth the
+/// server does not know about (see `save_dialogs`' resync preservation).
+pub fn set_ghost_read(conn: &Connection, peer_id: i64, on: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE dialogs SET ghost_read = ?2 WHERE peer_id = ?1",
+        params![peer_id, on],
+    )?;
     Ok(())
 }
 
@@ -944,6 +971,44 @@ mod tests {
         // A muted chat going unmuted joins the sum.
         set_muted(&conn, 2, false).unwrap();
         assert_eq!(unread_unmuted(&conn).unwrap(), 7);
+    }
+
+    #[test]
+    fn ghost_read_badges_survive_a_server_resync() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")], false).unwrap();
+
+        // The user ghost-reads chat 2: locally read, the server unaware.
+        clear_unread(&conn, 2).unwrap();
+        set_ghost_read(&conn, 2, true).unwrap();
+
+        // The server still reports unread; the local zero must win — with
+        // chat caching both off and on.
+        let server_page = [dialog(1, "a"), DialogRow { unread: 5, ..dialog(2, "b") }];
+        save_dialogs(&mut conn, 0, &server_page, false).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        let two = rows.iter().find(|row| row.id == 2).unwrap();
+        assert_eq!(two.unread, 0, "the ghost-read badge stays cleared");
+        let flagged: i64 = conn
+            .query_row("SELECT ghost_read FROM dialogs WHERE peer_id = 2", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(flagged, 1, "the marker survives the resync");
+        assert_eq!(rows.iter().find(|row| row.id == 1).unwrap().unread, 3);
+        save_dialogs(&mut conn, 0, &server_page, true).unwrap();
+        assert_eq!(
+            load_dialogs(&conn).unwrap().iter().find(|row| row.id == 2).unwrap().unread,
+            0,
+            "preservation also holds with chat caching on"
+        );
+
+        // A real read receipt clears the marker: server values apply again.
+        set_ghost_read(&conn, 2, false).unwrap();
+        save_dialogs(&mut conn, 0, &server_page, false).unwrap();
+        assert_eq!(
+            load_dialogs(&conn).unwrap().iter().find(|row| row.id == 2).unwrap().unread,
+            5
+        );
     }
 
     #[test]
