@@ -225,6 +225,10 @@ pub struct Accounts {
     /// spawn and quit once the live counter moves past it: they own no locks,
     /// so this counter is the only handle anyone has on them.
     qr_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// One trailing unread sweep may be pending at a time (see
+    /// `schedule_unread_retry`): the last change of a burst must reach the
+    /// tray even when no further event arrives to trigger a sweep.
+    unread_trailing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The old name of the manager, kept so the command wrappers (and their
@@ -475,6 +479,7 @@ impl Accounts {
             uploads: Default::default(),
             settings,
             qr_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            unread_trailing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -1442,13 +1447,15 @@ impl Accounts {
     }
 
     /// Recomputes the tray unread total, at most once per second: a burst
-    /// of new messages costs one sweep, not one per event.
+    /// of new messages costs one sweep, not one per event. A throttled call
+    /// schedules a trailing sweep so the burst's LAST change is not lost.
     fn refresh_unread(&self, inner: &mut Inner) {
         let now = std::time::Instant::now();
         if inner
             .unread_checked
             .is_some_and(|last| now.duration_since(last) < UNREAD_EVERY)
         {
+            self.schedule_unread_retry();
             return;
         }
         inner.unread_checked = Some(now);
@@ -1457,6 +1464,30 @@ impl Accounts {
         if let Some(app) = self.app_handle() {
             crate::tray::set_unread(&app, total);
         }
+    }
+
+    /// One delayed sweep at a time: without it the throttle's leading edge
+    /// could swallow the final change of a burst (or a busy lock could drop
+    /// a recompute) and the tray would stay stale until the next event.
+    fn schedule_unread_retry(&self) {
+        use std::sync::atomic::Ordering;
+        if self.unread_trailing.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let Some(app) = self.app.get().cloned() else {
+            // No app handle (tests): nothing to schedule against.
+            self.unread_trailing.store(false, Ordering::Relaxed);
+            return;
+        };
+        let flag = Arc::clone(&self.unread_trailing);
+        async_runtime::spawn(async move {
+            tokio::time::sleep(UNREAD_EVERY).await;
+            flag.store(false, Ordering::Relaxed);
+            use tauri::Manager;
+            if let Some(tg) = app.try_state::<Telegram>() {
+                tg.recompute_unread();
+            }
+        });
     }
 
     fn app_handle(&self) -> Option<tauri::AppHandle> {
@@ -1476,11 +1507,14 @@ impl Accounts {
         Arc::new(UiSink::with_account("", ""))
     }
 
-    /// Recomputes the unread total now (the frontend calls `set_unread`
-    /// after its list changed); the one-second throttle may still apply.
+    /// Recomputes the unread total now (UI actions and the update task call
+    /// this); the one-second throttle may still apply, with a trailing sweep
+    /// guaranteed. A busy lock retries instead of silently dropping.
     pub fn recompute_unread(&self) {
         if let Ok(mut inner) = self.inner.try_lock() {
             self.refresh_unread(&mut inner);
+        } else {
+            self.schedule_unread_retry();
         }
     }
 
@@ -1505,22 +1539,30 @@ impl Accounts {
 
     /// Deletes the active account's downloaded media; it is fetched again
     /// when needed. Files in use (a video playing right now) are skipped.
+    /// Preserved anti-delete media is never evicted (see `clear_cache_tree`).
     pub fn clear_cache(&self) {
-        fn walk(dir: &Path) {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.filter_map(Result::ok) {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(&path);
-                    let _ = std::fs::remove_dir(&path);
-                } else {
-                    let _ = std::fs::remove_file(&path);
-                }
+        clear_cache_tree(&self.cache_dir());
+    }
+}
+
+/// Deletes a downloaded media tree, skipping `deleted_media`: the preserved
+/// attachments of deleted messages cannot be fetched from Telegram again,
+/// so evicting them would break anti-delete permanently.
+fn clear_cache_tree(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            if entry.file_name().to_str() == Some("deleted_media") {
+                continue;
             }
+            clear_cache_tree(&path);
+            let _ = std::fs::remove_dir(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
         }
-        walk(&self.cache_dir());
     }
 }
 
@@ -1539,6 +1581,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Clearing the cache evicts re-fetchable media but never the preserved
+    /// attachments of deleted messages — those cannot be downloaded again.
+    #[test]
+    fn clearing_the_cache_spares_preserved_media() {
+        let dir = tree("clear-cache");
+        let media = dir.join("media");
+        std::fs::create_dir_all(media.join("files")).unwrap();
+        std::fs::create_dir_all(media.join("deleted_media").join("7")).unwrap();
+        std::fs::write(media.join("files").join("1_2.mp4"), b"video").unwrap();
+        std::fs::create_dir_all(media.join("messages")).unwrap();
+        std::fs::write(media.join("messages").join("1_2.jpg"), b"thumb").unwrap();
+        std::fs::write(media.join("deleted_media").join("7").join("5.jpg"), b"kept").unwrap();
+
+        clear_cache_tree(&media);
+
+        assert!(!media.join("files").join("1_2.mp4").exists());
+        assert!(!media.join("messages").join("1_2.jpg").exists());
+        assert_eq!(
+            std::fs::read(media.join("deleted_media").join("7").join("5.jpg")).unwrap(),
+            b"kept",
+            "preserved anti-delete media survives the cache clear"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn dialog_row(id: i64, unread: i32, muted: bool) -> DialogRow {
