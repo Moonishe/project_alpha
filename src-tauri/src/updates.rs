@@ -158,11 +158,10 @@ impl UiSink {
         if looking && active == message.peer_id {
             return;
         }
+        // One query serves both: the cache connection is shared, so the
+        // shorter it stays locked, the less sends and loads stall behind it.
         let (muted, listed_title) = match db.lock() {
-            Ok(conn) => (
-                cache::is_muted(&conn, message.peer_id),
-                cache::dialog_title(&conn, message.peer_id),
-            ),
+            Ok(conn) => cache::muted_and_title(&conn, message.peer_id),
             Err(_) => (None, None),
         };
         // A chat missing from the list: private chats ring, others stay quiet.
