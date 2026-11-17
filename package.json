@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
+    "precheck": "node scripts/merge-bindings.mjs",
     "test": "vitest run",
     "types": "cargo test --lib --manifest-path src-tauri/Cargo.toml && node scripts/merge-bindings.mjs",
     "tauri": "tauri"

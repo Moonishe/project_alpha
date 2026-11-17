@@ -46,6 +46,9 @@ jobs:
       - name: Frontend type check
         run: npm run check
 
+      - name: Frontend tests
+        run: npm test
+
       # Also produces dist/, which the Tauri build script embeds.
       - name: Frontend build
         run: npm run build
@@ -53,6 +56,14 @@ jobs:
       - name: Rust tests
         working-directory: src-tauri
         run: cargo test --locked
+
+      # cargo test regenerates the ts-rs bindings; merging them must produce
+      # exactly the committed mirror, or the type-equivalence guard would be
+      # checking stale types. Fails when Rust changed without regenerating.
+      - name: IPC types in sync
+        run: |
+          node scripts/merge-bindings.mjs
+          git diff --exit-code -- src-tauri/bindings src/lib/generated-types.ts
 
       - name: Rust build
         working-directory: src-tauri
