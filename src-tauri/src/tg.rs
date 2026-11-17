@@ -635,18 +635,34 @@ impl Accounts {
     /// update task, supervisor included). Accounts without a connection
     /// (mid-login, pending) pick the proxy up on their next connect.
     pub async fn reconnect_all(&self) {
-        let mut inner = self.inner.lock().await;
-        let slots: Vec<String> = inner.accounts.keys().cloned().collect();
+        let slots: Vec<String> = {
+            let inner = self.inner.lock().await;
+            inner.accounts.keys().cloned().collect()
+        };
         for slot in slots {
-            let connected = inner
-                .accounts
-                .get(&slot)
-                .is_some_and(|account| account.connection.is_some());
-            if !connected {
+            // Skip accounts mid-login (QR/phone): they have a connection
+            // but no identity yet, and disconnecting would orphan the
+            // login step. Their next connect picks the new proxy up.
+            let ready = {
+                let inner = self.inner.lock().await;
+                inner.accounts.get(&slot).is_some_and(|account| {
+                    account
+                        .connection
+                        .as_ref()
+                        .is_some_and(|connection| connection.me.is_some())
+                })
+            };
+            if !ready {
                 continue;
             }
-            self.disconnect(&mut inner, &slot).await;
-            let _ = self.current_for(&mut inner, &slot).await;
+            {
+                let mut inner = self.inner.lock().await;
+                self.disconnect(&mut inner, &slot).await;
+            }
+            // The network round-trips run OUTSIDE the manager lock
+            // (connect_slot), so a dead proxy cannot freeze the whole UI
+            // for N timeouts.
+            self.connect_slot(&slot).await;
         }
     }
 
@@ -1016,6 +1032,49 @@ impl Accounts {
                 cache::unread_unmuted(&conn).ok()
             })
             .sum()
+    }
+
+    /// Unread of every account EXCEPT the active one: the window's total
+    /// covers only its own list, the tray needs the whole picture. Live
+    /// handles first, light opens for offline slots; a busy manager lock
+    /// contributes 0 (the next event recomputes).
+    pub fn other_slots_unread(&self) -> u32 {
+        let (active, live) = match self.inner.try_lock() {
+            Ok(inner) => (
+                inner.active.clone(),
+                inner
+                    .accounts
+                    .iter()
+                    .filter(|(slot, _)| **slot != inner.active)
+                    .filter_map(|(slot, account)| {
+                        account
+                            .connection
+                            .as_ref()
+                            .map(|connection| (slot.clone(), Arc::clone(&connection.db)))
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            Err(_) => return 0,
+        };
+        let mut total = 0;
+        for (_, db) in &live {
+            if let Ok(conn) = db.lock() {
+                total += cache::unread_unmuted(&conn).unwrap_or(0);
+            }
+        }
+        let live_slots: std::collections::HashSet<&str> =
+            live.iter().map(|(slot, _)| slot.as_str()).collect();
+        for slot in self.known_slots() {
+            if slot == active || live_slots.contains(slot.as_str()) {
+                continue;
+            }
+            if let Ok(db) = store::open_light(account_dir(&self.data_dir, &slot).join(DB_FILE)) {
+                if let Ok(conn) = db.lock() {
+                    total += cache::unread_unmuted(&conn).unwrap_or(0);
+                }
+            }
+        }
+        total
     }
 
     /// The active account's own `cache_dir`, as the media commands use it.
@@ -1547,31 +1606,45 @@ impl Accounts {
                         return;
                     }
                 }
-                // One rebuild attempt per supervisor: current_for starts a
-                // fresh task (and a fresh supervisor) when it can, so the
-                // retry chain continues through the new supervisor while
-                // the network is down.
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                use tauri::Manager;
-                let Some(tg) = app.try_state::<Telegram>() else { return };
-                let mut inner = tg.inner.lock().await;
-                // Gone (logout) or renamed (adopt): nothing to revive.
-                if !inner.accounts.contains_key(&slot_owned) {
-                    return;
+                // Rebuild with backoff until a fresh task takes over (its
+                // supervisor continues the chain), the account goes away,
+                // or a login flow starts (revoked session → QR/phone: the
+                // user must act, retrying would only churn the QR export).
+                let mut delay = Duration::from_secs(5);
+                loop {
+                    tokio::time::sleep(delay).await;
+                    use tauri::Manager;
+                    let Some(tg) = app.try_state::<Telegram>() else { return };
+                    let mut inner = tg.inner.lock().await;
+                    // Gone (logout) or renamed (adopt): nothing to revive.
+                    if !inner.accounts.contains_key(&slot_owned) {
+                        return;
+                    }
+                    // Someone already rebuilt a live task: stand down.
+                    let alive = inner
+                        .accounts
+                        .get(&slot_owned)
+                        .and_then(|account| account.connection.as_ref())
+                        .is_some_and(|connection| {
+                            connection.update_alive.load(std::sync::atomic::Ordering::Relaxed)
+                        });
+                    if alive {
+                        return;
+                    }
+                    tg.disconnect(&mut inner, &slot_owned).await;
+                    let _ = tg.current_for(&mut inner, &slot_owned).await;
+                    let account = inner.accounts.get(&slot_owned);
+                    let revived = account
+                        .and_then(|a| a.connection.as_ref())
+                        .is_some_and(|c| c.update_alive.load(std::sync::atomic::Ordering::Relaxed));
+                    let in_login = account.is_some_and(|a| !matches!(a.login, Login::Idle));
+                    drop(inner);
+                    if revived || in_login {
+                        return;
+                    }
+                    // Hard failure (connect error): back off and retry.
+                    delay = (delay * 2).min(Duration::from_secs(30));
                 }
-                // Someone already rebuilt a live task: stand down.
-                let alive = inner
-                    .accounts
-                    .get(&slot_owned)
-                    .and_then(|account| account.connection.as_ref())
-                    .is_some_and(|connection| {
-                        connection.update_alive.load(std::sync::atomic::Ordering::Relaxed)
-                    });
-                if alive {
-                    return;
-                }
-                tg.disconnect(&mut inner, &slot_owned).await;
-                let _ = tg.current_for(&mut inner, &slot_owned).await;
             });
         }
     }

@@ -7,9 +7,11 @@
     formatFileSize,
     messageFileUrl,
     messageImageUrl,
+    presenceText,
     type LastSeen,
     type Message,
     type PeerInfo,
+    type Presence,
     type SharedKind,
   } from "../lib/ipc";
   import Avatar from "../lib/Avatar.svelte";
@@ -377,7 +379,7 @@
           <div class="row">
             <span class="ico" style:background="hsl(200 15% 45%)">{@render icon("M12 8v4l3 3M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18")}</span>
             <div>
-              <dd>{seen.kind === "online" ? "в сети" : new Date(seen.at * 1000).toLocaleString("ru", { day: "2-digit", month: "2-digit", year: "2-digit", hour: "2-digit", minute: "2-digit" })}</dd>
+              <dd>{presenceText({ kind: seen.kind as Presence["kind"], at: seen.at }, Math.floor(Date.now() / 1000))}</dd>
               <dt>Был(а) в сети</dt>
             </div>
           </div>

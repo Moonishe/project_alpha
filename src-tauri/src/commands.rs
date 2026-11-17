@@ -262,14 +262,24 @@ mod tests {
 }
 
 /// Unread for the title bar and the tray tooltip. The window's list is the
-/// real-time truth — it counts every incoming message as it arrives — so the
-/// number is stored directly, with no database sweep per change. The
-/// backend's own recompute (`on_unread`) covers tray-only mode, when no
-/// window is attached to send its total.
+/// real-time truth for ITS (active) account; the tray shows every account,
+/// so the other slots' counters are added from the cache (live handles /
+/// light opens, no quick_check). The backend's own recompute (`on_unread`)
+/// covers tray-only mode, when no window is attached to send its total.
 #[tauri::command]
-pub fn set_unread(app: tauri::AppHandle, unread: u32) {
-    crate::mem::UNREAD.store(unread, std::sync::atomic::Ordering::Relaxed);
-    crate::tray::set_unread(&app, unread);
+pub async fn set_unread(app: tauri::AppHandle, unread: u32) {
+    let handle = app.clone();
+    let total = tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        match handle.try_state::<Telegram>() {
+            Some(tg) => unread.saturating_add(tg.other_slots_unread()),
+            None => unread,
+        }
+    })
+    .await
+    .unwrap_or(unread);
+    crate::mem::UNREAD.store(total, std::sync::atomic::Ordering::Relaxed);
+    crate::tray::set_unread(&app, total);
 }
 
 /// The chat open in the window (or none), so its messages do not ring.

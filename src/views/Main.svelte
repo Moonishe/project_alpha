@@ -540,11 +540,18 @@
     }
   }
 
+  /** Set by every in-place list mutation; onevents publishes only when a
+   * batch actually changed something (no event-type whitelist to forget). */
+  let listDirty = false;
+
   /** In-place patch on a working list: a batch applies many changes to one
    * copy instead of copying the whole list per event. */
   function patchIn(list: Dialog[], id: number, change: Partial<Dialog>) {
     const at = list.findIndex((dialog) => dialog.id === id);
-    if (at >= 0) list[at] = { ...list[at], ...change };
+    if (at >= 0) {
+      list[at] = { ...list[at], ...change };
+      listDirty = true;
+    }
   }
 
   function patch(id: number, change: Partial<Dialog>) {
@@ -680,6 +687,7 @@
   /** Puts `updated` first among the chats of its kind (pinned ones stay put).
    * In-place core: the batch path lifts many chats on one working copy. */
   function liftIn(list: Dialog[], updated: Dialog) {
+    listDirty = true;
     const at = list.findIndex((dialog) => dialog.id === updated.id);
     if (at >= 0) list.splice(at, 1);
     if (updated.pinned) {
@@ -765,13 +773,13 @@
     const mine = envelopes.filter(({ account }) => account === activeSlot);
     if (mine.length === 0) return;
     const list = [...dialogs];
+    listDirty = false;
     for (const { event } of mine) {
       handleEvent(event, list);
     }
-    // Typing/connection-only batches leave the list untouched.
-    if (mine.some(({ event }) => event.type === "message" || event.type === "readOutbox" || event.type === "presence")) {
-      dialogs = list;
-    }
+    // Publish only when a mutation actually happened (typing/connection
+    // batches leave the list untouched).
+    if (listDirty) dialogs = list;
   }
 
   function handleEvent(event: UiEvent, list: Dialog[]) {
@@ -782,6 +790,9 @@
     } else if (event.type === "readOutbox") {
       const dialog = list.find((d) => d.id === event.peerId);
       if (dialog && event.maxId > dialog.readOutbox) patchIn(list, event.peerId, { readOutbox: event.maxId });
+    } else if (event.type === "readInbox") {
+      // Read on another device: the badge clears right away.
+      patchIn(list, event.peerId, { unread: 0 });
     } else if (event.type === "typing") {
       ontyping(event.peerId, event.userId, event.action);
     } else if (event.type === "presence") {

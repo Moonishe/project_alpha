@@ -127,9 +127,13 @@ pub async fn delete_chat(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
 /// ghost-read exception), so the override is read before the gate decides.
 pub async fn set_typing(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
     let handles = tg.handles().await?;
-    let exception = with_db(&handles.db, |conn| cache::ghost_typing_exception(conn, peer_id))?;
-    if tg.settings.get().ghost_typing && !exception {
-        return Ok(());
+    // The exception lookup only matters when ghost typing is on; the
+    // default path must not pay a DB read on every typing call.
+    if tg.settings.get().ghost_typing {
+        let exception = with_db(&handles.db, |conn| cache::ghost_typing_exception(conn, peer_id))?;
+        if !exception {
+            return Ok(());
+        }
     }
     let peer = resolve_peer(&handles, peer_id).await?;
     let request = tl::functions::messages::SetTyping {
@@ -310,6 +314,10 @@ pub async fn forward(
         .map(|message| chats::message_row(&message, to_peer_id))
         .collect();
     with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
+    // Ghost online: forwarding reveals online just like sending does.
+    if tg.settings.get().ghost_online {
+        tg.schedule_offline_packet(handles.client.clone());
+    }
     Ok(rows)
 }
 
@@ -364,8 +372,17 @@ async fn forward_without_author(
         allow_paid_stars: None,
         suggested_post: None,
     };
-    let tl::enums::Updates::Updates(updates) = handles.client.invoke(&request).await? else {
-        return Err(UiError::internal("unexpected forward response"));
+    let updates = match handles.client.invoke(&request).await? {
+        tl::enums::Updates::Updates(updates) => updates.updates,
+        tl::enums::Updates::Combined(combined) => combined.updates,
+        tl::enums::Updates::TooLong => {
+            // The forward HAPPENED, but the echo is too long to carry the
+            // ids; the rows arrive through the update stream. Returning
+            // Err here would make the UI retry and double-forward.
+            tracing::warn!("forward response too long; rows arrive via the update stream");
+            return Ok(Vec::new());
+        }
+        _ => return Err(UiError::internal("unexpected forward response")),
     };
 
     // The server echoes random_id -> new message ID in UpdateMessageId;
@@ -373,7 +390,6 @@ async fn forward_without_author(
     // does. Some responses omit the echo — fall back to the IDs carried by
     // the new-message updates themselves.
     let rnd_to_id: HashMap<i64, i32> = updates
-        .updates
         .iter()
         .filter_map(|update| match update {
             tl::enums::Update::MessageId(u) => Some((u.random_id, u.id)),
@@ -386,7 +402,6 @@ async fn forward_without_author(
         .collect();
     if new_ids.is_empty() {
         new_ids = updates
-            .updates
             .iter()
             .filter_map(|update| match update {
                 tl::enums::Update::NewMessage(u) => Some(u.message.id()),
