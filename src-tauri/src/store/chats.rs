@@ -558,7 +558,7 @@ pub fn log_read_receipt(conn: &Connection, peer_id: i64, max_id: i64, at: i64) -
         .execute(params![peer_id, max_id, at])?;
     conn.prepare_cached(
         "DELETE FROM read_receipts WHERE peer_id = ?1
-         AND at < (SELECT at FROM read_receipts WHERE peer_id = ?1 ORDER BY at DESC LIMIT 1 OFFSET 500)",
+         AND at < (SELECT at FROM read_receipts WHERE peer_id = ?1 ORDER BY at DESC LIMIT 1 OFFSET 499)",
     )?
     .execute([peer_id])?;
     Ok(())
@@ -1511,7 +1511,7 @@ mod tests {
         for i in 0..600 {
             log_read_receipt(&conn, 7, i, 1000 + i).unwrap();
         }
-        assert!(read_receipts(&conn, 7, 1000).unwrap().len() <= 501);
+        assert_eq!(read_receipts(&conn, 7, 1000).unwrap().len(), 500);
 
         // Last seen upserts per peer.
         assert!(last_seen(&conn, 7).is_none());

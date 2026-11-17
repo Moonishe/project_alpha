@@ -684,7 +684,7 @@ fn replay(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<()> {
         CacheOp::ReadOutbox { peer_id, max_id } => cache::set_read_outbox(conn, peer_id, max_id),
         CacheOp::BumpUnread { peer_id, delta } => cache::bump_unread(conn, peer_id, delta),
         CacheOp::ReadInbox { peer_id } => cache::note_read_inbox(conn, peer_id),
-        CacheOp::Archive { peer_id } => cache::archive_chat(conn, peer_id),
+        CacheOp::Archive { peer_id } => cache::mark_dialog_removed(conn, peer_id),
         CacheOp::Receipt { peer_id, max_id, at } => cache::log_read_receipt(conn, peer_id, max_id, at),
         CacheOp::LastSeen { peer_id, kind, at } => cache::note_last_seen(conn, peer_id, &kind, at),
         CacheOp::CaptureRevision { peer_id, message_id, new_text, new_entities } => {

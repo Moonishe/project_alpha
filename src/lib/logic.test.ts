@@ -109,7 +109,7 @@ describe("dayKey", () => {
 
 describe("mergeEditedMessage", () => {
   it("keeps anti-delete bookkeeping, takes the fresh text", () => {
-    const old = message(1, { deleted: true, deletedAt: 50, mediaPath: "/kept.jpg", ephemeral: true, text: "old" });
+    const old = message(1, { deleted: true, deletedAt: 50, mediaPath: "/kept.jpg", ephemeral: true, stripped: "old-thumb", text: "old" });
     const fresh = message(1, { text: "new", edited: true });
     const merged = mergeEditedMessage(old, fresh);
     expect(merged.text).toBe("new");
@@ -118,6 +118,7 @@ describe("mergeEditedMessage", () => {
     expect(merged.deletedAt).toBe(50);
     expect(merged.mediaPath).toBe("/kept.jpg");
     expect(merged.ephemeral).toBe(true);
+    expect(merged.stripped).toBe("old-thumb");
   });
   it("a live message stays live", () => {
     const merged = mergeEditedMessage(message(1), message(1, { text: "new" }));
