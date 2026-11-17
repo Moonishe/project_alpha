@@ -182,9 +182,9 @@ impl SqliteSession {
     }
 
     fn store_peers(&self, peers: &[PeerInfo]) -> Result<()> {
+        let mut conn = self.conn()?;
         let mut merged_list = Vec::with_capacity(peers.len());
         {
-            let mut conn = self.conn()?;
             let tx = conn.transaction()?;
             for peer in peers {
                 // Fields already known must survive an update that lacks them.
@@ -200,7 +200,10 @@ impl SqliteSession {
             }
             tx.commit()?;
         }
-        // Write-through: the cache holds exactly what the database now does.
+        // Write-through UNDER the conn guard: a parallel store_peers must
+        // not commit a newer merge and then have this older one overwrite
+        // the cache. (No path holds cache→conn nested, so this order is
+        // deadlock-free.)
         let mut cache = self.cache()?;
         for info in merged_list {
             if let Some(id) = info.id().bot_api_dialog_id() {
