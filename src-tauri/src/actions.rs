@@ -565,6 +565,10 @@ pub async fn send_file(
     let sent = handles.client.send_message(peer, message).await?;
     let row = chats::message_row(&sent, file.peer_id);
     with_db(&handles.db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)))?;
+    // Ghost online: close the online window the send itself opened.
+    if tg.settings.get().ghost_online {
+        tg.schedule_offline_packet(handles.client.clone());
+    }
     Ok(row)
 }
 
@@ -680,6 +684,10 @@ pub async fn send_album(
         .map(|message| chats::message_row(message, peer_id))
         .collect();
     with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
+    // Ghost online: close the online window the send itself opened.
+    if tg.settings.get().ghost_online {
+        tg.schedule_offline_packet(handles.client.clone());
+    }
     Ok(rows)
 }
 
@@ -723,6 +731,10 @@ pub async fn send_voice(
     let sent = handles.client.send_message(peer, message).await?;
     let row = chats::message_row(&sent, peer_id);
     with_db(&handles.db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)))?;
+    // Ghost online: close the online window the send itself opened.
+    if tg.settings.get().ghost_online {
+        tg.schedule_offline_packet(handles.client.clone());
+    }
     Ok(row)
 }
 

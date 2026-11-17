@@ -243,6 +243,9 @@ pub struct Accounts {
     /// `schedule_unread_retry`): the last change of a burst must reach the
     /// tray even when no further event arrives to trigger a sweep.
     unread_trailing: Arc<std::sync::atomic::AtomicBool>,
+    /// One delayed offline packet may be pending at a time (ghost online):
+    /// a burst of sends costs one packet, not one per message.
+    offline_pending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The old name of the manager, kept so the command wrappers (and their
@@ -495,6 +498,7 @@ impl Accounts {
             settings,
             qr_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             unread_trailing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            offline_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -668,6 +672,28 @@ impl Accounts {
             session: Arc::clone(&connection.session),
             db: Arc::clone(&connection.db),
         })
+    }
+
+    /// Ghost online: a send reveals the account as online, so one second
+    /// later an `account.updateStatus(offline)` packet closes that window
+    /// (the Nagram mechanism). Best effort — a failed packet only means the
+    /// status expires on its own. One pending packet at a time: a burst of
+    /// sends coalesces into the single delayed packet already scheduled.
+    pub fn schedule_offline_packet(&self, client: Client) {
+        if self
+            .offline_pending
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let pending = Arc::clone(&self.offline_pending);
+        async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let request = tl::functions::account::UpdateStatus { offline: true };
+            // Swallowed on purpose: the online status expires on its own.
+            let _ = client.invoke(&request).await;
+            pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
     }
 
     pub async fn save_keys(&self, api_id: i32, api_hash: &str) -> Result<UiState, UiError> {

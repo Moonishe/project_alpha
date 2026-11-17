@@ -22,6 +22,9 @@ pub struct AppSettings {
     pub ghost_read: bool,
     /// Never tell the other side that the user is typing.
     pub ghost_typing: bool,
+    /// Hide the online status: every send is followed by an offline packet
+    /// a second later, closing the window the send itself opened.
+    pub ghost_online: bool,
     /// Keep messages the other side deleted (anti-delete).
     pub save_deleted: bool,
     /// Keep media past its self-destruct timer (TTL).
@@ -54,6 +57,7 @@ impl AppSettings {
         match key {
             "ghost_read" | "ghostRead" => self.ghost_read = value,
             "ghost_typing" | "ghostTyping" => self.ghost_typing = value,
+            "ghost_online" | "ghostOnline" => self.ghost_online = value,
             "save_deleted" | "saveDeleted" => self.save_deleted = value,
             "save_ttl" | "saveTtl" => self.save_ttl = value,
             "cache_removed_chats" | "cacheRemovedChats" => self.cache_removed_chats = value,
@@ -237,6 +241,7 @@ mod tests {
         let fresh = settings.get();
         assert!(!fresh.ghost_read);
         assert!(!fresh.ghost_typing);
+        assert!(!fresh.ghost_online);
         assert!(!fresh.save_deleted);
         assert!(!fresh.save_ttl);
         assert!(!fresh.cache_removed_chats);
@@ -260,6 +265,10 @@ mod tests {
         // The camelCase spelling names the same switch.
         let camel = settings.set("ghostTyping", true).expect("camelCase key");
         assert!(camel.ghost_typing);
+
+        // Ghost online accepts both spellings as well.
+        let online = settings.set("ghostOnline", true).expect("camelCase key");
+        assert!(online.ghost_online);
 
         // The chat-cache switch rides along in the same file.
         let cached_chats = settings.set("cacheRemovedChats", true).expect("camelCase key");
