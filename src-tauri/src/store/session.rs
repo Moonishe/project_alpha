@@ -128,6 +128,8 @@ impl SqliteSession {
     /// Forgets the account: authorization keys, cached peers, update state
     /// and every cached dialog and message.
     /// The caller must have torn down every connection using this session.
+    // Test seam: production forget/logout erases the whole account directory.
+    #[cfg(test)]
     pub fn wipe(&self) -> Result<()> {
         self.conn()?.execute_batch(
             "BEGIN;

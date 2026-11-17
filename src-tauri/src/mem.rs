@@ -56,6 +56,9 @@ pub fn show_in_title<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
 }
 
 /// `None` on platforms where the process tree cannot be measured.
+// Public measurement seam exercised by tests; the title loop uses the
+// caching variant below, so this one is dead in production builds.
+#[allow(dead_code)]
 pub fn usage() -> Option<MemInfo> {
     imp::usage()
 }

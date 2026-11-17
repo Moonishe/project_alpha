@@ -287,6 +287,7 @@ export function mergeEditedMessage(old: Message, fresh: Message): Message {
     deletedAt: old.deletedAt ?? fresh.deletedAt,
     mediaPath: old.mediaPath ?? fresh.mediaPath,
     ephemeral: old.ephemeral || fresh.ephemeral,
+    stripped: old.stripped ?? fresh.stripped,
   };
 }
 

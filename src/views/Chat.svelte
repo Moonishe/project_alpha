@@ -1020,6 +1020,11 @@
     if (event.type === "readOutbox" && event.peerId === peerId) {
       readAt = Math.floor(Date.now() / 1000);
     }
+    if (event.type === "readInbox" && event.peerId === peerId) {
+      // Read on another device: the open chat's "new messages" pill is
+      // no longer unread.
+      unseen = 0;
+    }
     if (event.type === "upload") {
       uploads = uploads.map((upload) =>
         upload.token === event.token ? { ...upload, done: event.bytes } : upload,

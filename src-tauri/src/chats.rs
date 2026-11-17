@@ -463,7 +463,13 @@ pub async fn burn_ephemeral(tg: &Telegram, peer_id: i64, message_id: i32) -> Res
     }
     if tg.settings.get().save_ttl {
         let dir = tg.cache_dir();
-        let mut preserved = media_copy::preserve_from_cache(&dir, peer_id, message_id).is_some();
+        let mut preserved = false;
+        if let Some(path) = media_copy::preserve_from_cache(&dir, peer_id, message_id) {
+            // Record the path too: without it the UI cannot open the file
+            // the Confirm dialog just promised to keep.
+            preserved =
+                media_copy::mark_preserved(&handles.db, &path, peer_id, message_id).is_ok();
+        }
         if !preserved {
             // No local copy: try the network before the message is gone.
             let info = media::describe_with(&message, true);

@@ -67,8 +67,10 @@ pub(crate) fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Op
     Some(target)
 }
 
-/// Records the preserved file's path on the cached message row.
-fn mark_preserved(db: &Db, path: &Path, peer_id: i64, id: i32) -> Result<(), UiError> {
+/// Records the preserved file's path on the cached message row. The UI
+/// opens preserved media through `media_path`, so every preservation path
+/// (anti-delete copy AND the TTL burn) must record it.
+pub(crate) fn mark_preserved(db: &Db, path: &Path, peer_id: i64, id: i32) -> Result<(), UiError> {
     let path = path.to_string_lossy().into_owned();
     let conn = db.lock().map_err(UiError::internal)?;
     conn.execute(

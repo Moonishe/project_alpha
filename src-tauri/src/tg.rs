@@ -36,7 +36,7 @@ use crate::error::UiError;
 use crate::settings::Settings;
 use crate::store::chats as cache;
 use crate::store::{self, Db, session::SqliteSession};
-use crate::updates::{self, UiEvent, UiSink};
+use crate::updates::{self, UiSink};
 
 const DB_FILE: &str = "oxigram.db";
 const ACCOUNT_FILE: &str = "account.json";
@@ -229,11 +229,12 @@ pub struct Accounts {
     pub downloads: Arc<Semaphore>,
     /// Files uploaded for an album and not sent yet, by their upload token.
     pub uploads: std::sync::Mutex<std::collections::HashMap<String, grammers_client::media::Uploaded>>,
-    /// Pending picture fetches grouped by peer: concurrent message_image
-    /// calls within a short window share ONE get_messages_by_id round-trip.
-    /// The first caller's Handles ride with the batch, so a mid-window
-    /// account switch cannot redirect the fetch to another account.
-    image_batches: Arc<std::sync::Mutex<HashMap<i64, (Handles, Vec<(i32, PictureWaiter)>)>>>,
+    /// Pending picture fetches grouped by (account, peer): concurrent
+    /// message_image calls within a short window share ONE get_messages_by_id
+    /// round-trip. The first caller's Handles ride with the batch, so a
+    /// mid-window account switch cannot redirect the fetch to another
+    /// account — and two accounts in the same chat never share a batch.
+    image_batches: Arc<std::sync::Mutex<HashMap<(String, i64), (Handles, Vec<(i32, PictureWaiter)>)>>>,
     /// Privacy switches (ghost mode, anti-delete); shared with the background
     /// update tasks, hence the `Arc`.
     pub settings: Arc<Settings>,
@@ -246,9 +247,11 @@ pub struct Accounts {
     /// `schedule_unread_retry`): the last change of a burst must reach the
     /// tray even when no further event arrives to trigger a sweep.
     unread_trailing: Arc<std::sync::atomic::AtomicBool>,
-    /// One delayed offline packet may be pending at a time (ghost online):
-    /// a burst of sends costs one packet, not one per message.
-    offline_pending: Arc<std::sync::atomic::AtomicBool>,
+    /// One delayed offline packet may be pending at a time PER ACCOUNT
+    /// (ghost online): a burst of sends costs one packet, not one per
+    /// message — but account B's send must never coalesce into account A's
+    /// packet, or B would stay online after its own send.
+    offline_pending: std::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 /// The old name of the manager, kept so the command wrappers (and their
@@ -526,7 +529,7 @@ impl Accounts {
             settings,
             qr_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             unread_trailing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            offline_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            offline_pending: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -558,7 +561,7 @@ impl Accounts {
         let mut tasks = Vec::new();
         for slot in self.known_slots() {
             let app = app.clone();
-            tasks.push(async_runtime::spawn(async move {
+            tasks.push(spawn_logged("connect-slot", async move {
                 use tauri::Manager;
                 if let Some(tg) = app.try_state::<Telegram>() {
                     tg.connect_slot(&slot).await;
@@ -721,24 +724,43 @@ impl Accounts {
     /// Ghost online: a send reveals the account as online, so one second
     /// later an `account.updateStatus(offline)` packet closes that window
     /// (the Nagram mechanism). Best effort — a failed packet only means the
-    /// status expires on its own. One pending packet at a time: a burst of
-    /// sends coalesces into the single delayed packet already scheduled.
+    /// status expires on its own. One pending packet at a time per account:
+    /// a burst of sends coalesces into the delayed packet already scheduled
+    /// for that account.
     pub fn schedule_offline_packet(&self, client: Client) {
-        if self
-            .offline_pending
-            .swap(true, std::sync::atomic::Ordering::Relaxed)
-        {
+        // Sends always go out through the active account, so the active
+        // slot names the flag's bucket. A busy lock falls back to a shared
+        // bucket: coalescing there is the old (safe-ish) behaviour, never a
+        // lost packet.
+        let slot = self
+            .inner
+            .try_lock()
+            .map(|inner| inner.active.clone())
+            .unwrap_or_default();
+        let pending = {
+            let mut map = self
+                .offline_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(
+                map.entry(slot)
+                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            )
+        };
+        if pending.swap(true, std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let pending = Arc::clone(&self.offline_pending);
-        async_runtime::spawn(async move {
+        spawn_logged("offline-packet", async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            // Clear BEFORE the invoke: a send landing inside the RPC window
+            // must schedule a fresh packet, not coalesce into this one —
+            // otherwise that send's online window never closes.
+            pending.store(false, std::sync::atomic::Ordering::Relaxed);
             let request = tl::functions::account::UpdateStatus { offline: true };
             // Best effort: the online status expires on its own.
             if let Err(err) = client.invoke(&request).await {
                 tracing::debug!("ghost online: offline packet failed: {err}");
             }
-            pending.store(false, std::sync::atomic::Ordering::Relaxed);
         });
     }
 
@@ -998,7 +1020,9 @@ impl Accounts {
     }
 
     /// The tray/title-bar number: unread in unmuted dialogs, summed over
-    /// every account on disk.
+    /// every account on disk. Test seam — production goes through
+    /// `refresh_unread`, which also pushes the tray/title updates.
+    #[cfg(test)]
     pub fn unread_total(&self) -> u32 {
         if let Ok(inner) = self.inner.try_lock() {
             return self.unread_total_inner(&inner);
@@ -1377,7 +1401,7 @@ impl Accounts {
         // Bump only now, after the export succeeded: a failed export keeps
         // the previous poller (and its still-scannable QR) alive.
         let generation = self.qr_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        tauri::async_runtime::spawn(qr_poll_loop(
+        spawn_logged("qr-poll", qr_poll_loop(
             client.clone(),
             login.token.clone(),
             Arc::clone(session),
@@ -1515,6 +1539,8 @@ impl Accounts {
     /// Test seam for `adopt`: the network part (get_me) is the caller's
     /// business, the rename is not. `adopt_pending` performs stop → rename →
     /// reconnect bookkeeping with the id handed to it.
+    // Test seam: production adopts through `adopt` inside `current_for`.
+    #[cfg(test)]
     pub async fn adopt_pending(
         &self,
         me_id: i64,
@@ -1562,7 +1588,7 @@ impl Accounts {
                 let app = app.clone();
                 Box::new(move || {
                     let app = app.clone();
-                    async_runtime::spawn(async move {
+                    spawn_logged("unread-event", async move {
                         use tauri::Manager;
                         if let Some(tg) = app.try_state::<Telegram>() {
                             tg.recompute_unread();
@@ -1635,14 +1661,26 @@ impl Accounts {
                         return;
                     }
                     tg.disconnect(&mut inner, &slot_owned).await;
-                    let _ = tg.current_for(&mut inner, &slot_owned).await;
+                    drop(inner);
+                    // The network round-trips run OUTSIDE the manager lock
+                    // (connect_slot), so a dead proxy cannot freeze every
+                    // account's UI for N timeouts.
+                    tg.connect_slot(&slot_owned).await;
+                    let inner = tg.inner.lock().await;
                     let account = inner.accounts.get(&slot_owned);
                     let revived = account
                         .and_then(|a| a.connection.as_ref())
                         .is_some_and(|c| c.update_alive.load(std::sync::atomic::Ordering::Relaxed));
                     let in_login = account.is_some_and(|a| !matches!(a.login, Login::Idle));
+                    let connected = account.is_some_and(|a| a.connection.is_some());
                     drop(inner);
                     if revived || in_login {
+                        return;
+                    }
+                    if connected {
+                        // A connection without a run task: revoked session
+                        // (the window's state() shows the login) or offline
+                        // with no cached identity. Retrying would only churn.
                         return;
                     }
                     // Hard failure (connect error): back off and retry.
@@ -1705,7 +1743,10 @@ impl Accounts {
                 update_task: None,
                 me: None,
                 online: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                update_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                // False until start_updates spawns the run task: a prepared
+                // connection that never got there must not look alive to the
+                // supervisor's stand-down check.
+                update_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
         }
         Ok(account
@@ -1833,7 +1874,7 @@ impl Accounts {
             return;
         };
         let flag = Arc::clone(&self.unread_trailing);
-        async_runtime::spawn(async move {
+        spawn_logged("unread-retry", async move {
             tokio::time::sleep(UNREAD_EVERY).await;
             flag.store(false, Ordering::Relaxed);
             use tauri::Manager;
@@ -1873,25 +1914,34 @@ impl Accounts {
                 .flatten());
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
+        // The active slot names the calling account (commands address the
+        // active one); a busy lock falls back to a shared bucket, still
+        // correct because the batch rides the first caller's Handles.
+        let slot = self
+            .inner
+            .try_lock()
+            .map(|inner| inner.active.clone())
+            .unwrap_or_default();
+        let key = (slot, peer_id);
         let first = {
             let mut batches = self
                 .image_batches
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let entry = batches
-                .entry(peer_id)
+                .entry(key.clone())
                 .or_insert_with(|| (handles.clone(), Vec::new()));
             entry.1.push((message_id, tx));
             entry.1.len() == 1
         };
         if first {
             let batches = Arc::clone(&self.image_batches);
-            async_runtime::spawn(async move {
+            spawn_logged("picture-batch", async move {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let Some((handles, batch)) = batches
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&peer_id)
+                    .remove(&key)
                 else {
                     return;
                 };
@@ -2014,7 +2064,7 @@ fn clear_cache_tree(dir: &Path) {
 mod tests {
     use super::*;
     use crate::store::chats::DialogRow;
-    use crate::updates::UiEventEnvelope;
+    use crate::updates::{UiEvent, UiEventEnvelope};
 
     /// A fresh temp tree per test: parallel tests must not share one.
     fn tree(name: &str) -> std::path::PathBuf {
