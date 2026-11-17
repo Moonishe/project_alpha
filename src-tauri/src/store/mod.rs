@@ -54,6 +54,9 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     // Negative means KiB: cap the page cache at 2 MiB.
     conn.pragma_update(None, "cache_size", -2048)?;
+    // Light readers (open_light) share the file with the writer connection;
+    // without a busy timeout a concurrent write would surface SQLITE_BUSY.
+    conn.pragma_update(None, "busy_timeout", 5000)?;
     Ok(conn)
 }
 

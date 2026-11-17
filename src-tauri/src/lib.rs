@@ -57,6 +57,23 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 handle.state::<tg::Telegram>().connect_all().await;
             });
+            // WAL hygiene: checkpoint every account's cache every 5 minutes
+            // so the -wal sidecars stay bounded on long-running sessions.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+                loop {
+                    interval.tick().await;
+                    let handle = handle.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        use tauri::Manager;
+                        if let Some(tg) = handle.try_state::<tg::Telegram>() {
+                            tg.checkpoint_caches();
+                        }
+                    })
+                    .await;
+                }
+            });
             mem::show_in_title(app.handle().clone());
             // A missing tray is not fatal: the app then quits when closed.
             let _ = tray::init(app.handle());
