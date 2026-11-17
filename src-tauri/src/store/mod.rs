@@ -57,6 +57,9 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     // Light readers (open_light) share the file with the writer connection;
     // without a busy timeout a concurrent write would surface SQLITE_BUSY.
     conn.pragma_update(None, "busy_timeout", 5000)?;
+    // The hot statement set outgrew rusqlite's default 16-entry cache;
+    // a bigger cache avoids LRU churn and re-preparation on every call.
+    conn.set_prepared_statement_cache_capacity(64);
     Ok(conn)
 }
 
