@@ -101,6 +101,8 @@ struct Cache {
 pub struct SqliteSession {
     db: Db,
     cache: Mutex<Cache>,
+    #[cfg(test)]
+    peer_cache_barrier: Option<std::sync::Arc<(std::sync::Barrier, std::sync::Barrier)>>,
 }
 
 impl SqliteSession {
@@ -112,6 +114,8 @@ impl SqliteSession {
         Ok(Self {
             db,
             cache: Mutex::new(cache),
+            #[cfg(test)]
+            peer_cache_barrier: None,
         })
     }
 
@@ -159,19 +163,22 @@ impl SqliteSession {
     }
 
     fn store_home_dc(&self, dc_id: i32) -> Result<()> {
-        self.cache()?.home_dc = dc_id;
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM dc_home", [])?;
         tx.execute("INSERT INTO dc_home VALUES (?1)", [dc_id])?;
-        Ok(tx.commit()?)
+        tx.commit()?;
+        // The connection guard stays held through the write-through cache
+        // update, matching store_peers' conn→cache lock order. On any SQL or
+        // commit error the old memory value remains authoritative too.
+        self.cache()?.home_dc = dc_id;
+        Ok(())
     }
 
     fn store_dc_option(&self, dc_option: &DcOption) -> Result<()> {
-        self.cache()?
-            .dc_options
-            .insert(dc_option.id, dc_option.clone());
-        self.conn()?.execute(
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO dc_option VALUES (?1, ?2, ?3, ?4)",
             params![
                 dc_option.id,
@@ -180,6 +187,10 @@ impl SqliteSession {
                 dc_option.auth_key.as_ref().map(|key| key.as_slice()),
             ],
         )?;
+        tx.commit()?;
+        self.cache()?
+            .dc_options
+            .insert(dc_option.id, dc_option.clone());
         Ok(())
     }
 
@@ -219,8 +230,10 @@ impl SqliteSession {
     }
 
     /// The peer lookup behind `Session::peer`: memory first, database on a
-    /// miss, and a found entry goes into the cache. Locks are never held
-    /// nested (the cache guard drops before the database one is taken).
+    /// miss. On a miss the connection guard is held from the DB read through
+    /// the cache fill (conn→cache, exactly like store_peers), so a concurrent
+    /// store_peers cannot commit newer data and then be overwritten by this
+    /// older read.
     fn peer_cached(&self, peer: PeerId) -> Result<Option<PeerInfo>> {
         {
             let cache = self.cache()?;
@@ -231,10 +244,13 @@ impl SqliteSession {
                 }
             }
         }
-        let found = {
-            let conn = self.conn()?;
-            read_peer(&conn, peer)?
-        };
+        let conn = self.conn()?;
+        let found = read_peer(&conn, peer)?;
+        #[cfg(test)]
+        if let Some(barrier) = &self.peer_cache_barrier {
+            barrier.0.wait();
+            barrier.1.wait();
+        }
         if let Some(info) = &found {
             if let Some(id) = info.id().bot_api_dialog_id() {
                 let mut cache = self.cache()?;
@@ -739,5 +755,107 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[test]
+    fn peer_read_cannot_overwrite_a_concurrent_store_with_stale_data() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let old = PeerInfo::User {
+            id: 1,
+            auth: Some(PeerAuth::from_hash(11)),
+            bot: None,
+            is_self: None,
+        };
+        let new = PeerInfo::User {
+            id: 1,
+            auth: Some(PeerAuth::from_hash(22)),
+            bot: None,
+            is_self: None,
+        };
+        let db = store::open(":memory:").unwrap();
+        write_peer(&db.lock().unwrap(), &old).unwrap();
+        let mut session = SqliteSession::load(db).unwrap();
+        let barrier = Arc::new((Barrier::new(2), Barrier::new(2)));
+        session.peer_cache_barrier = Some(Arc::clone(&barrier));
+        let session = Arc::new(session);
+
+        let reader = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.peer_cached(user(1)).unwrap())
+        };
+        barrier.0.wait();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = {
+            let session = Arc::clone(&session);
+            let new = new.clone();
+            std::thread::spawn(move || {
+                session.store_peers(&[new]).unwrap();
+                let _ = done_tx.send(());
+            })
+        };
+        // With the old lock gap the writer commits while the reader is paused.
+        // With the guard held it finishes after the release below instead.
+        let _writer_finished_before_release = done_rx.recv_timeout(Duration::from_millis(250));
+        barrier.1.wait();
+        assert_eq!(reader.join().unwrap(), Some(old));
+        writer.join().unwrap();
+        assert_eq!(
+            session.peer_cached(user(1)).unwrap(),
+            Some(new),
+            "the later committed peer must win the in-memory cache"
+        );
+    }
+
+    #[test]
+    fn dc_commit_failures_do_not_change_the_memory_cache() {
+        let session = SqliteSession::load(store::open(":memory:").unwrap()).unwrap();
+        session.conn().unwrap().execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE home_commit_guard (
+                 orphan INTEGER REFERENCES dc_home(dc_id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_home_commit AFTER INSERT ON dc_home
+             WHEN NEW.dc_id = 3 BEGIN
+                 INSERT INTO home_commit_guard VALUES (999);
+             END;",
+        )
+        .unwrap();
+        session.store_home_dc(3).unwrap_err();
+        assert_eq!(session.home_dc_id().unwrap(), DEFAULT_DC);
+        let rows: i64 = session
+            .conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM dc_home", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "the failed home-DC transaction rolls back");
+
+        let session = SqliteSession::load(store::open(":memory:").unwrap()).unwrap();
+        session.conn().unwrap().execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE option_commit_guard (
+                 orphan INTEGER REFERENCES dc_option(dc_id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_option_commit AFTER INSERT ON dc_option
+             WHEN NEW.dc_id = 6 BEGIN
+                 INSERT INTO option_commit_guard VALUES (999);
+             END;",
+        )
+        .unwrap();
+        let option = DcOption {
+            id: 6,
+            auth_key: Some([9; 256]),
+            ..known_dc_options()[0].clone()
+        };
+        session.store_dc_option(&option).unwrap_err();
+        assert_eq!(session.dc_option(6).unwrap(), None);
+        let rows: i64 = session
+            .conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM dc_option WHERE dc_id = 6", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "the failed DC-option transaction rolls back");
+        assert!(!session.has_auth_key());
     }
 }
