@@ -13,7 +13,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -229,6 +229,22 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             "ALTER TABLE dialogs ADD COLUMN ghost_read INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    if version < 19 {
+        // AyuMode spy suite: when the other side read our messages
+        // (ReadHistoryOutbox), and when contacts were last online
+        // (UserStatus). Local-only history, capped per peer.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS read_receipts (
+                peer_id INTEGER NOT NULL,
+                max_id INTEGER NOT NULL,
+                at INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS receipts_by_peer ON read_receipts(peer_id, at);
+             CREATE TABLE IF NOT EXISTS last_seen (
+                peer_id INTEGER NOT NULL PRIMARY KEY,
+                kind TEXT NOT NULL,
+                at INTEGER NOT NULL);",
+        )?;
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -352,10 +368,13 @@ mod tests {
             let conn = db.lock().unwrap();
             assert!(has_index(&conn), "a fresh database has the index");
             // Rewind to a v16 database: the next open must re-add the index
-            // (and the v18 column, dropped here so its ALTER can re-run).
+            // (and the later migrations' objects, dropped here so their
+            // CREATE/ALTER statements can re-run).
             conn.execute_batch(
                 "DROP INDEX messages_by_id;
                  ALTER TABLE dialogs DROP COLUMN ghost_read;
+                 DROP TABLE read_receipts;
+                 DROP TABLE last_seen;
                  PRAGMA user_version = 16;",
             )
             .unwrap();

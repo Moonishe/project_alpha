@@ -566,3 +566,27 @@ pub async fn set_proxy(tg: State<'_, Telegram>, url: String) -> Result<AppSettin
     tg.reconnect_all().await;
     Ok(settings)
 }
+
+/// AyuMode spy: when the other side read our messages in this chat,
+/// newest first. Local-only history, capped per peer.
+#[tauri::command]
+pub async fn chat_receipts(
+    tg: State<'_, Telegram>,
+    peer_id: i64,
+    limit: usize,
+) -> Result<Vec<crate::store::chats::ReadReceipt>, UiError> {
+    let handles = tg.handles().await?;
+    chats::with_db(&handles.db, |conn| {
+        crate::store::chats::read_receipts(conn, peer_id, limit.clamp(1, 500))
+    })
+}
+
+/// AyuMode last-seen: the last recorded online status of a peer.
+#[tauri::command]
+pub async fn contact_last_seen(
+    tg: State<'_, Telegram>,
+    peer_id: i64,
+) -> Result<Option<crate::store::chats::LastSeen>, UiError> {
+    let handles = tg.handles().await?;
+    chats::with_db(&handles.db, |conn| Ok(crate::store::chats::last_seen(conn, peer_id)))
+}
