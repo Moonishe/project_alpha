@@ -9,7 +9,7 @@
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "precheck": "node scripts/merge-bindings.mjs",
     "test": "vitest run",
-    "types": "cargo test --lib --manifest-path src-tauri/Cargo.toml && node scripts/merge-bindings.mjs",
+    "types": "node scripts/gen-types.mjs && node scripts/merge-bindings.mjs",
     "tauri": "tauri"
   },
   "license": "MIT",
