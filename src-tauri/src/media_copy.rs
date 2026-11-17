@@ -1,7 +1,6 @@
 //! Best-effort full-media copies for messages kept by anti-delete.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use grammers_client::Client;
 use grammers_session::Session;

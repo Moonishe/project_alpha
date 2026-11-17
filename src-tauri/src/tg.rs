@@ -162,6 +162,10 @@ struct Connection {
     /// Last known state of the update task, written by it on every connect
     /// or drop, read by `accounts_list`.
     online: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the update task is still running (tauri's JoinHandle exposes
+    /// no is_finished): the wrapper clears it when `run` ends, the offline
+    /// supervisor reads it to tell a dead task from a rebuilt one.
+    update_alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// One signed-in (or signing-in) account: everything the single-account
@@ -192,6 +196,10 @@ pub struct Handles {
     pub db: Db,
 }
 
+/// A picture request waiting for its peer's coalesced get_messages_by_id.
+type PictureWaiter =
+    tokio::sync::oneshot::Sender<Result<Option<grammers_client::message::Message>, UiError>>;
+
 /// Where the paged dialog list currently stands.
 pub struct DialogCursor {
     pub iter: DialogIter,
@@ -217,6 +225,9 @@ pub struct Accounts {
     pub downloads: Arc<Semaphore>,
     /// Files uploaded for an album and not sent yet, by their upload token.
     pub uploads: std::sync::Mutex<std::collections::HashMap<String, grammers_client::media::Uploaded>>,
+    /// Pending picture fetches grouped by peer: concurrent message_image
+    /// calls within a short window share ONE get_messages_by_id round-trip.
+    image_batches: Arc<std::sync::Mutex<HashMap<i64, Vec<(i32, PictureWaiter)>>>>,
     /// Privacy switches (ghost mode, anti-delete); shared with the background
     /// update tasks, hence the `Arc`.
     pub settings: Arc<Settings>,
@@ -477,6 +488,7 @@ impl Accounts {
             dialog_cursor: Mutex::new(None),
             downloads: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
             uploads: Default::default(),
+            image_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             settings,
             qr_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             unread_trailing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1346,7 +1358,17 @@ impl Accounts {
             }
             None => Box::new(noop),
         };
-        connection.update_task = Some(async_runtime::spawn(updates::run(
+        // The run task signals its end through a watch channel; an
+        // untracked supervisor then rebuilds the connection if the task
+        // died on its FIRST stream_updates (an offline start): that failure
+        // consumes the receiver, so a fresh pool/channel is the only way
+        // back. Untracked on purpose — disconnect aborts `update_task`,
+        // and the supervisor must survive intentional teardowns to notice
+        // the account is gone (adopt renames it, logout removes it).
+        let (done_tx, mut done_rx) = tokio::sync::watch::channel(false);
+        let update_alive = Arc::clone(&connection.update_alive);
+        update_alive.store(true, std::sync::atomic::Ordering::Relaxed);
+        let run_args = (
             connection.client.clone(),
             receiver,
             Arc::clone(&connection.db),
@@ -1357,8 +1379,48 @@ impl Accounts {
             media_dir(&self.cache_dir, slot),
             Arc::clone(&self.downloads),
             Arc::clone(&connection.online),
-            on_unread,
-        )));
+        );
+        connection.update_task = Some(async_runtime::spawn(async move {
+            let (client, receiver, db, session, self_id, ui, settings, cache_dir, downloads, online) = run_args;
+            updates::run(client, receiver, db, session, self_id, ui, settings, cache_dir, downloads, online, on_unread).await;
+            update_alive.store(false, std::sync::atomic::Ordering::Relaxed);
+            let _ = done_tx.send(true);
+        }));
+        if let Some(app) = self.app.get().cloned() {
+            let slot_owned = slot.to_owned();
+            async_runtime::spawn(async move {
+                // Wait for the run task to end (send(true) or drop on abort).
+                while !*done_rx.borrow_and_update() {
+                    if done_rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    use tauri::Manager;
+                    let Some(tg) = app.try_state::<Telegram>() else { return };
+                    let mut inner = tg.inner.lock().await;
+                    // Gone (logout) or renamed (adopt): nothing to revive.
+                    if !inner.accounts.contains_key(&slot_owned) {
+                        return;
+                    }
+                    // Someone already rebuilt a live task: stand down.
+                    let alive = inner
+                        .accounts
+                        .get(&slot_owned)
+                        .and_then(|account| account.connection.as_ref())
+                        .is_some_and(|connection| {
+                            connection.update_alive.load(std::sync::atomic::Ordering::Relaxed)
+                        });
+                    if alive {
+                        return;
+                    }
+                    tg.disconnect(&mut inner, &slot_owned).await;
+                    let _ = tg.current_for(&mut inner, &slot_owned).await;
+                    return;
+                }
+            });
+        }
     }
 
     /// Returns the live connection of `slot`, creating it on first use.
@@ -1414,6 +1476,7 @@ impl Accounts {
                 update_task: None,
                 me: None,
                 online: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                update_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             });
         }
         Ok(account
@@ -1557,6 +1620,85 @@ impl Accounts {
 }
 
 impl Accounts {
+    /// One get_messages_by_id per peer per short window: a chat full of
+    /// photos opens with dozens of concurrent picture requests, and each
+    /// used to cost its own round-trip. The first request for a peer starts
+    /// the collector; the rest wait for their id's result. Per-message TTL
+    /// gating and per-file download limits stay with the caller. Without an
+    /// app handle (tests) the fetch is direct, one id per call.
+    pub(crate) async fn fetch_message_coalesced(
+        &self,
+        handles: &Handles,
+        peer_id: i64,
+        message_id: i32,
+    ) -> Result<Option<grammers_client::message::Message>, UiError> {
+        let Some(app) = self.app.get().cloned() else {
+            let peer = crate::chats::resolve_peer(handles, peer_id).await?;
+            return Ok(handles
+                .client
+                .get_messages_by_id(peer, &[message_id])
+                .await?
+                .into_iter()
+                .next()
+                .flatten());
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let first = {
+            let mut batches = self
+                .image_batches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = batches.entry(peer_id).or_default();
+            entry.push((message_id, tx));
+            entry.len() == 1
+        };
+        if first {
+            let batches = Arc::clone(&self.image_batches);
+            async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let batch = batches
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&peer_id)
+                    .unwrap_or_default();
+                let result: Result<Vec<Option<grammers_client::message::Message>>, UiError> = async {
+                    use tauri::Manager;
+                    let tg = app
+                        .try_state::<Telegram>()
+                        .ok_or_else(|| UiError::internal("manager is gone"))?;
+                    let handles = tg.handles().await?;
+                    let peer = crate::chats::resolve_peer(&handles, peer_id).await?;
+                    let ids: Vec<i32> = batch.iter().map(|(id, _)| *id).collect();
+                    Ok(handles.client.get_messages_by_id(peer, &ids).await?)
+                }
+                .await;
+                match result {
+                    Ok(messages) => {
+                        // Key by id: the response order is not guaranteed.
+                        let mut by_id: HashMap<i32, grammers_client::message::Message> = messages
+                            .into_iter()
+                            .flatten()
+                            .map(|message| (message.id(), message))
+                            .collect();
+                        for (id, tx) in batch {
+                            let _ = tx.send(Ok(by_id.remove(&id)));
+                        }
+                    }
+                    Err(err) => {
+                        // Per-id failure isolation: one bad id (a deleted
+                        // message) must not fail the whole batch's fetch —
+                        // the RPC itself succeeded or failed for everyone.
+                        for (_, tx) in batch {
+                            let _ = tx.send(Err(UiError::new(&err.code, &err.message)));
+                        }
+                    }
+                }
+            });
+        }
+        rx.await
+            .map_err(|_| UiError::internal("picture batch was dropped"))?
+    }
+
     /// The sink of the account the window is looking at: upload progress
     /// bars belong to the chat that started the upload.
     pub fn active_ui(&self) -> Arc<UiSink> {
