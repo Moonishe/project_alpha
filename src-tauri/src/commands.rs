@@ -436,8 +436,9 @@ pub async fn forward_messages(
     from_peer_id: i64,
     ids: Vec<i32>,
     to_peer_id: i64,
+    drop_author: bool,
 ) -> Result<Vec<MessageRow>, UiError> {
-    actions::forward(&tg, from_peer_id, &ids, to_peer_id).await
+    actions::forward(&tg, from_peer_id, &ids, to_peer_id, drop_author).await
 }
 
 #[tauri::command]
