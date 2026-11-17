@@ -105,7 +105,7 @@ pub async fn copy_deleted_media(
                 let found = conn
                     .query_row(
                         "SELECT id FROM messages
-                         WHERE peer_id = ?1 AND id = ?2 AND media_path IS NULL
+                         WHERE peer_id = ?1 AND id = ?2 AND media_path IS NULL AND ephemeral = 0
                            AND kind IN ('photo', 'video', 'voice', 'audio', 'sticker', 'gif', 'round')",
                         params![peer_id, id],
                         |row| row.get::<_, i32>(0),

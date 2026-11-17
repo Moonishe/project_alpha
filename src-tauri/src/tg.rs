@@ -190,6 +190,7 @@ struct Inner {
 
 /// What the chat commands need; cheap to clone out of the lock so network
 /// calls never hold it.
+#[derive(Clone)]
 pub struct Handles {
     pub client: Client,
     pub session: Arc<SqliteSession>,
@@ -227,7 +228,9 @@ pub struct Accounts {
     pub uploads: std::sync::Mutex<std::collections::HashMap<String, grammers_client::media::Uploaded>>,
     /// Pending picture fetches grouped by peer: concurrent message_image
     /// calls within a short window share ONE get_messages_by_id round-trip.
-    image_batches: Arc<std::sync::Mutex<HashMap<i64, Vec<(i32, PictureWaiter)>>>>,
+    /// The first caller's Handles ride with the batch, so a mid-window
+    /// account switch cannot redirect the fetch to another account.
+    image_batches: Arc<std::sync::Mutex<HashMap<i64, (Handles, Vec<(i32, PictureWaiter)>)>>>,
     /// Privacy switches (ghost mode, anti-delete); shared with the background
     /// update tasks, hence the `Arc`.
     pub settings: Arc<Settings>,
@@ -1099,13 +1102,11 @@ impl Accounts {
                         let me = Me::from(&me);
                         // Offline the cached account still serves its chats:
                         // putting `me` into the connection unlocks the update
-                        // task, so the client keeps working the network on its
-                        // own instead of hanging on a one-shot login check.
-                        // Known gap (left as-is): `updates::run` retries only
-                        // a stream it already opened; a failure of the very
-                        // first `stream_updates` exits the task for good, and
-                        // the finished handle blocks `start_updates` until a
-                        // disconnect (or app restart) drops the connection.
+                        // task. If the very first stream_updates fails (no
+                        // network yet), the supervisor spawned by
+                        // start_updates rebuilds the connection until it
+                        // succeeds — the receiver is consumed by the failed
+                        // attempt, so only a fresh pool/channel works.
                         connection.me = Some(me.clone());
                         self.start_updates(inner, slot);
                         return Ok(UiState::Ready { me });
@@ -1416,30 +1417,31 @@ impl Accounts {
                         return;
                     }
                 }
-                loop {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    use tauri::Manager;
-                    let Some(tg) = app.try_state::<Telegram>() else { return };
-                    let mut inner = tg.inner.lock().await;
-                    // Gone (logout) or renamed (adopt): nothing to revive.
-                    if !inner.accounts.contains_key(&slot_owned) {
-                        return;
-                    }
-                    // Someone already rebuilt a live task: stand down.
-                    let alive = inner
-                        .accounts
-                        .get(&slot_owned)
-                        .and_then(|account| account.connection.as_ref())
-                        .is_some_and(|connection| {
-                            connection.update_alive.load(std::sync::atomic::Ordering::Relaxed)
-                        });
-                    if alive {
-                        return;
-                    }
-                    tg.disconnect(&mut inner, &slot_owned).await;
-                    let _ = tg.current_for(&mut inner, &slot_owned).await;
+                // One rebuild attempt per supervisor: current_for starts a
+                // fresh task (and a fresh supervisor) when it can, so the
+                // retry chain continues through the new supervisor while
+                // the network is down.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                use tauri::Manager;
+                let Some(tg) = app.try_state::<Telegram>() else { return };
+                let mut inner = tg.inner.lock().await;
+                // Gone (logout) or renamed (adopt): nothing to revive.
+                if !inner.accounts.contains_key(&slot_owned) {
                     return;
                 }
+                // Someone already rebuilt a live task: stand down.
+                let alive = inner
+                    .accounts
+                    .get(&slot_owned)
+                    .and_then(|account| account.connection.as_ref())
+                    .is_some_and(|connection| {
+                        connection.update_alive.load(std::sync::atomic::Ordering::Relaxed)
+                    });
+                if alive {
+                    return;
+                }
+                tg.disconnect(&mut inner, &slot_owned).await;
+                let _ = tg.current_for(&mut inner, &slot_owned).await;
             });
         }
     }
@@ -1653,7 +1655,8 @@ impl Accounts {
         peer_id: i64,
         message_id: i32,
     ) -> Result<Option<grammers_client::message::Message>, UiError> {
-        let Some(app) = self.app.get().cloned() else {
+        if self.app.get().is_none() {
+            // No app (tests): direct single fetch.
             let peer = crate::chats::resolve_peer(handles, peer_id).await?;
             return Ok(handles
                 .client
@@ -1662,32 +1665,31 @@ impl Accounts {
                 .into_iter()
                 .next()
                 .flatten());
-        };
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let first = {
             let mut batches = self
                 .image_batches
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let entry = batches.entry(peer_id).or_default();
-            entry.push((message_id, tx));
-            entry.len() == 1
+            let entry = batches
+                .entry(peer_id)
+                .or_insert_with(|| (handles.clone(), Vec::new()));
+            entry.1.push((message_id, tx));
+            entry.1.len() == 1
         };
         if first {
             let batches = Arc::clone(&self.image_batches);
             async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                let batch = batches
+                let Some((handles, batch)) = batches
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(&peer_id)
-                    .unwrap_or_default();
+                else {
+                    return;
+                };
                 let result: Result<Vec<Option<grammers_client::message::Message>>, UiError> = async {
-                    use tauri::Manager;
-                    let tg = app
-                        .try_state::<Telegram>()
-                        .ok_or_else(|| UiError::internal("manager is gone"))?;
-                    let handles = tg.handles().await?;
                     let peer = crate::chats::resolve_peer(&handles, peer_id).await?;
                     let ids: Vec<i32> = batch.iter().map(|(id, _)| *id).collect();
                     Ok(handles.client.get_messages_by_id(peer, &ids).await?)
@@ -1696,19 +1698,18 @@ impl Accounts {
                 match result {
                     Ok(messages) => {
                         // Key by id: the response order is not guaranteed.
-                        let mut by_id: HashMap<i32, grammers_client::message::Message> = messages
+                        let by_id: HashMap<i32, grammers_client::message::Message> = messages
                             .into_iter()
                             .flatten()
                             .map(|message| (message.id(), message))
                             .collect();
                         for (id, tx) in batch {
-                            let _ = tx.send(Ok(by_id.remove(&id)));
+                            // get, not remove: duplicate ids in one window
+                            // (a retry) each get their own clone.
+                            let _ = tx.send(Ok(by_id.get(&id).cloned()));
                         }
                     }
                     Err(err) => {
-                        // Per-id failure isolation: one bad id (a deleted
-                        // message) must not fail the whole batch's fetch —
-                        // the RPC itself succeeded or failed for everyone.
                         for (_, tx) in batch {
                             let _ = tx.send(Err(UiError::new(&err.code, &err.message)));
                         }
