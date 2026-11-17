@@ -181,12 +181,10 @@ pub async fn history(
     let save = tg.settings.get().save_deleted;
     let rows = with_db(&handles.db, |conn| {
         cache::sync_history_page(conn, save, peer_id, before_id, limit, &rows)?;
-        // Anti-delete rows exist only in the cache, not in Telegram's page.
-        if save {
-            cache::load_messages(conn, peer_id, before_id, limit)
-        } else {
-            Ok(rows)
-        }
+        // Return the cache span: the server rows plus any preserved-media
+        // chips (burn with save_ttl / anti-delete) the hard-delete spares, so
+        // a kept file stays reachable across reopens even with save_deleted off.
+        cache::load_messages(conn, peer_id, before_id, limit)
     })?;
     Ok(rows)
 }

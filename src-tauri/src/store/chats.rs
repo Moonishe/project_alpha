@@ -462,6 +462,10 @@ pub fn forget_chat(conn: &mut Connection, peer_id: i64) -> rusqlite::Result<()> 
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM messages WHERE peer_id = ?1", [peer_id])?;
     tx.execute("DELETE FROM dialogs WHERE peer_id = ?1", [peer_id])?;
+    // The durable side rows must die with the chat, or a returning chat would
+    // resurrect a stale ghost zero / local pin on the next resync.
+    tx.execute("DELETE FROM ghost_read_peers WHERE peer_id = ?1", [peer_id])?;
+    tx.execute("DELETE FROM local_pins WHERE peer_id = ?1", [peer_id])?;
     tx.commit()
 }
 
@@ -934,8 +938,11 @@ pub fn sync_history_page(
         };
         conn.execute(&sql, params![peer_id, lower, upper, now])?;
     } else {
+        // Spare preserved-media rows (burn chips with save_ttl, anti-delete
+        // media): their file exists only here, so a history resync must not
+        // wipe them even with save_deleted off — mirrors delete_messages_inner.
         conn.execute(
-            "DELETE FROM messages WHERE peer_id = ?1 AND id >= ?2 AND id < ?3",
+            "DELETE FROM messages WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND media_path IS NULL",
             params![peer_id, lower, upper],
         )?;
     }
@@ -1466,6 +1473,44 @@ mod tests {
         assert_eq!(kept.len(), 1, "the preserved-media row stays reachable");
         assert_eq!(kept[0].id, 1);
         assert_eq!(kept[0].media_path.as_deref(), Some("/kept.jpg"));
+    }
+
+    #[test]
+    fn forget_chat_clears_the_durable_side_rows() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")], false).unwrap();
+        set_ghost_read(&conn, 1, true).unwrap();
+        set_local_pin(&conn, 1, true).unwrap();
+        forget_chat(&mut conn, 1).unwrap();
+        let ghosts: i64 = conn.query_row("SELECT COUNT(*) FROM ghost_read_peers", [], |r| r.get(0)).unwrap();
+        let pins: i64 = conn.query_row("SELECT COUNT(*) FROM local_pins", [], |r| r.get(0)).unwrap();
+        assert_eq!((ghosts, pins), (0, 0), "the side rows die with the chat");
+        // A returning chat is neither silenced nor re-pinned by stale markers.
+        save_dialogs_with_pins(&mut conn, 0, &[DialogRow { unread: 4, ..dialog(1, "a") }], false, true).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        let one = rows.iter().find(|d| d.id == 1).unwrap();
+        assert_eq!(one.unread, 4);
+        assert!(!one.pinned);
+    }
+
+    #[test]
+    fn history_resync_spares_preserved_media_with_save_off() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[message(1), message(2), message(3)]).unwrap();
+        conn.execute(
+            "UPDATE messages SET media_path = '/kept.jpg', deleted = 1 WHERE peer_id = 7 AND id = 1",
+            [],
+        )
+        .unwrap();
+        // A server page that no longer contains the burned id 1, save_deleted OFF.
+        sync_history_page(&mut conn, false, 7, None, 10, &[message(2), message(3)]).unwrap();
+        let kept = load_messages(&conn, 7, None, 10).unwrap();
+        assert!(
+            kept.iter().any(|m| m.id == 1 && m.media_path.as_deref() == Some("/kept.jpg")),
+            "the burn chip survives the history resync"
+        );
     }
 
     fn message(id: i32) -> MessageRow {
