@@ -1,7 +1,7 @@
 //! Dialog list, message history, sending and pictures: network calls plus
 //! the cache.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use grammers_client::message::Message;
 use grammers_client::peer::{Dialog, Peer};
@@ -450,6 +450,13 @@ pub async fn message_file(
 /// triggered: incoming media burns through the read receipt that starts its
 /// timer, own messages are revoked outright. Irreversible — the UI confirms
 /// before calling this.
+/// Records a successfully downloaded TTL file through the same affected-rows
+/// guard as cache preservation: without the message row there is no durable
+/// chip to open it from, so the burn must not proceed.
+fn record_preserved_download(db: &Db, path: &Path, peer_id: i64, message_id: i32) -> Result<(), UiError> {
+    media_copy::mark_preserved(db, path, peer_id, message_id)
+}
+
 pub async fn burn_ephemeral(tg: &Telegram, peer_id: i64, message_id: i32) -> Result<Option<String>, UiError> {
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
@@ -499,14 +506,7 @@ pub async fn burn_ephemeral(tg: &Telegram, peer_id: i64, message_id: i32) -> Res
                     && std::fs::rename(&partial, &target).is_ok()
                 {
                     let path = target.to_string_lossy().into_owned();
-                    preserved = with_db(&handles.db, |conn| {
-                        conn.execute(
-                            "UPDATE messages SET media_path = ?1 WHERE peer_id = ?2 AND id = ?3",
-                            rusqlite::params![path, peer_id, message_id],
-                        )?;
-                        Ok(())
-                    })
-                    .is_ok();
+                    preserved = record_preserved_download(&handles.db, &target, peer_id, message_id).is_ok();
                     if preserved {
                         preserved_path = Some(path);
                     }
@@ -1586,7 +1586,7 @@ mod ghost_tests {
 
 #[cfg(test)]
 mod ttl_tests {
-    use super::allow_ephemeral_download;
+    use super::{allow_ephemeral_download, record_preserved_download};
     use crate::settings::AppSettings;
 
     #[test]
@@ -1595,5 +1595,21 @@ mod ttl_tests {
         assert!(!allow_ephemeral_download(&AppSettings { save_ttl: false, ..Default::default() }));
         // On: the user opted into keeping TTL media, so the download proceeds.
         assert!(allow_ephemeral_download(&AppSettings { save_ttl: true, ..Default::default() }));
+    }
+
+    #[test]
+    fn downloaded_ttl_requires_a_durable_message_row() {
+        let dir = std::env::temp_dir().join(format!("oxigram-burn-row-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::store::open(dir.join("oxigram.db")).unwrap();
+        // The file may have downloaded successfully, but its DB row was
+        // evicted in the meantime. Preservation must fail rather than let the
+        // burn continue with an unreachable orphan file.
+        let err = record_preserved_download(&db, std::path::Path::new("preserved.jpg"), 1, 2)
+            .expect_err("a missing message row cannot count as preserved");
+        assert_eq!(err.code, "MEDIA_ROW_MISSING");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -202,6 +202,16 @@ pub struct Handles {
     /// lock at checkout, so later per-account decisions (offline packets,
     /// picture batches, media paths) never guess from a busy try_lock.
     pub slot: String,
+    /// The same account's event sink and identity, captured in that checkout.
+    /// Long RPCs must use these rather than asking who is active afterwards.
+    pub ui: Arc<UiSink>,
+    pub self_id: i64,
+}
+
+/// Album uploads share token strings only within their account. Keeping the
+/// slot in the key prevents a switch from draining another account's files.
+pub(crate) fn upload_key(slot: &str, token: &str) -> (String, String) {
+    (slot.to_owned(), token.to_owned())
 }
 
 /// A picture request waiting for its peer's coalesced get_messages_by_id.
@@ -255,8 +265,10 @@ pub struct Accounts {
     pub dialog_cursor: Mutex<Option<DialogCursor>>,
     /// Downloaded thumbnails and avatars.
     pub downloads: Arc<Semaphore>,
-    /// Files uploaded for an album and not sent yet, by their upload token.
-    pub uploads: std::sync::Mutex<std::collections::HashMap<String, grammers_client::media::Uploaded>>,
+    /// Files uploaded for an album and not sent yet, by (account slot, token).
+    pub uploads: std::sync::Mutex<
+        std::collections::HashMap<(String, String), grammers_client::media::Uploaded>,
+    >,
     /// Pending picture fetches grouped by (account, peer): concurrent
     /// message_image calls within a short window share ONE get_messages_by_id
     /// round-trip. The first caller's Handles ride with the batch, so a
@@ -837,19 +849,40 @@ impl Accounts {
         self.current_for(inner, &slot).await
     }
 
-    /// Handles for an authorized account, or an error if nobody is signed in.
+    /// Handles for the active authorized account, or an error if nobody is
+    /// signed in. The active slot is captured before the second lock wait, so
+    /// even a concurrent switch can only keep the operation on its first
+    /// account or fail its checkout — never silently substitute another one.
     pub async fn handles(&self) -> Result<Handles, UiError> {
+        let slot = {
+            let inner = self.inner.lock().await;
+            self.active_slot(&inner)?
+        };
+        self.handles_for(&slot).await
+    }
+
+    /// Handles for one explicit account. Long-running IPC operations receive
+    /// their slot from the caller and check it out before their first await;
+    /// later account switches cannot retarget the RPC, UI events or database.
+    pub async fn handles_for(&self, slot: &str) -> Result<Handles, UiError> {
+        validate_slot(slot)?;
         let mut inner = self.inner.lock().await;
-        let slot = self.active_slot(&inner)?;
-        let connection = self.connect(&mut inner, &slot)?;
-        if connection.me.is_none() {
+        if !inner.accounts.contains_key(slot) && !self.known_slots().contains(&slot.to_owned()) {
             return Err(UiError::new("NOT_AUTHORIZED", "not signed in"));
         }
+        let ui = Arc::clone(&self.ensure_account(&mut inner, slot).ui);
+        let connection = self.connect(&mut inner, slot)?;
+        let me = connection
+            .me
+            .as_ref()
+            .ok_or_else(|| UiError::new("NOT_AUTHORIZED", "not signed in"))?;
         Ok(Handles {
             client: connection.client.clone(),
             session: Arc::clone(&connection.session),
             db: Arc::clone(&connection.db),
-            slot,
+            slot: slot.to_owned(),
+            ui,
+            self_id: me.id,
         })
     }
 
@@ -1876,6 +1909,12 @@ impl Accounts {
         inner: &'a mut Inner,
         slot: &str,
     ) -> Result<&'a mut Connection, UiError> {
+        if !self.settings.network_allowed() {
+            return Err(UiError::new(
+                "SETTINGS_INVALID",
+                "settings.json is corrupt or unreadable; repair it before connecting",
+            ));
+        }
         let keys = inner
             .keys
             .as_ref()
@@ -2140,30 +2179,6 @@ impl Accounts {
             .map_err(|_| UiError::internal("picture batch was dropped"))?
     }
 
-    /// The sink of the account the window is looking at: upload progress
-    /// bars belong to the chat that started the upload.
-    pub fn active_ui(&self) -> Arc<UiSink> {
-        if let Ok(inner) = self.inner.try_lock() {
-            if let Some(account) = inner.accounts.get(&inner.active) {
-                return Arc::clone(&account.ui);
-            }
-        }
-        Arc::new(UiSink::with_account("", ""))
-    }
-
-    /// The signed-in user ID of the active account (0 when unknown): raw
-    /// update replay needs it for the kick-detection arms.
-    pub fn active_self_id(&self) -> i64 {
-        if let Ok(inner) = self.inner.try_lock() {
-            if let Some(account) = inner.accounts.get(&inner.active) {
-                if let Some(connection) = &account.connection {
-                    return connection.me.as_ref().map(|me| me.id).unwrap_or(0);
-                }
-            }
-        }
-        0
-    }
-
     /// Recomputes the unread total now (UI actions and the update task call
     /// this); the one-second throttle may still apply, with a trailing sweep
     /// guaranteed. A busy lock retries instead of silently dropping.
@@ -2370,6 +2385,73 @@ mod tests {
         for good in ["123", "pending-1", "0", "777_abc", "a-b"] {
             assert!(validate_slot(good).is_ok(), "{good:?} must be accepted");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn corrupt_settings_block_checkout_before_any_network_work() {
+        let dir = tree("settings-block");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(dir.join("config").join("settings.json"), b"not json").unwrap();
+
+        let err = match tg.handles_for("111").await {
+            Ok(_) => panic!("corrupt settings must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "SETTINGS_INVALID");
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An operation that started under Alice must be able to check out her
+    /// connection even after Bob became active; her UI sink and self id ride
+    /// with the same checkout instead of being read back from global state.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handles_for_uses_the_requested_slot_after_a_switch() {
+        let dir = tree("handles-for");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        {
+            let mut inner = tg.inner.lock().await;
+            for (slot, id) in [("111", 111), ("222", 222)] {
+                tg.ensure_account(&mut inner, slot);
+                tg.connect(&mut inner, slot).unwrap().me = Some(Me {
+                    id,
+                    ..Default::default()
+                });
+            }
+            inner.active = "222".to_owned();
+        }
+
+        let handles = tg.handles_for("111").await.unwrap();
+        assert_eq!(handles.slot, "111");
+        assert_eq!(handles.self_id, 111);
+        let alice_ui = {
+            let inner = tg.inner.lock().await;
+            Arc::clone(&inner.accounts["111"].ui)
+        };
+        assert!(Arc::ptr_eq(&handles.ui, &alice_ui));
+        assert_eq!(tg.handles().await.unwrap().slot, "222");
+        assert_eq!(
+            tg.handles_for("missing").await.err().map(|err| err.code).as_deref(),
+            Some("NOT_AUTHORIZED")
+        );
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Album tokens are only unique inside one account. Draining Bob's token
+    /// must neither consume nor overwrite Alice's upload with the same token.
+    #[test]
+    fn upload_tokens_are_scoped_to_their_slot() {
+        let mut waiting = HashMap::new();
+        waiting.insert(upload_key("111", "shared"), "alice");
+        waiting.insert(upload_key("222", "shared"), "bob");
+
+        assert_eq!(waiting.remove(&upload_key("222", "shared")), Some("bob"));
+        assert_eq!(waiting.remove(&upload_key("222", "shared")), None);
+        assert_eq!(waiting.remove(&upload_key("111", "shared")), Some("alice"));
     }
 
     /// Re-adopting an expired session refreshes the authorization from the
