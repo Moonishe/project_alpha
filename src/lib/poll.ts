@@ -10,6 +10,14 @@ import type { PollAnswer, PollData } from "./ipc";
  * Closed or voted polls show results through the normal path instead —
  * this function covers the PRE-VOTE preview only, and previewing never
  * sends a vote.
+ *
+ * No-leak note for the normal path (Chat.svelte `showResults = voted ||
+ * closed || pollPreviewVisible(...)`): on a hide_results_until_close poll the
+ * server sends min pollResults with ONLY the voter's own chosen option
+ * (voters=0) until close, so `voted` reveals just the user's own choice — not
+ * others' counts. The preview gate below already excludes hidden non-creator
+ * polls; full counts arrive only at close or for the creator. See the
+ * Chat.svelte gate comment for the reference-client evidence.
  */
 export function pollPreviewVisible(poll: PollData, showResultsBeforeVoting: boolean): boolean {
   return (
