@@ -511,7 +511,7 @@ export function cleanUrlForOpen(url: string): string {
 
 export async function updateTrackingFilter(): Promise<{ updated: boolean; date: string | null }> {
   const current = trackingFilterDate();
-  const response = await httpFetch(FILTER_URL, { method: "GET" });
+  const response = await httpFetch(FILTER_URL, { method: "GET", maxRedirections: 0 });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const downloaded = await response.text();
   const downloadedTime = parseTimeUpdated(downloaded);

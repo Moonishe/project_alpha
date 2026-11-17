@@ -256,13 +256,31 @@ fn parse_proxy_url(raw: &str) -> Option<String> {
     Some(format!("socks5://{credentials}{host}:{port}"))
 }
 
-/// Tolerates unknown fields (and a corrupt file), so an older binary still
-/// opens a newer file and defaults apply where values are missing.
+/// Tolerates unknown fields so an older binary still opens a newer file.
+/// A MISSING file is a first run (normal defaults); a CORRUPT file fails
+/// CLOSED — the ghost/anti-delete switches turn ON so a broken settings file
+/// can never silently disable privacy and dial direct.
 fn load(path: &Path) -> SettingsFile {
-    fs::read(path)
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default()
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(_) => return SettingsFile::default(),
+    };
+    match serde_json::from_slice(&raw) {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!("settings.json is corrupt ({err}); failing closed (privacy on)");
+            SettingsFile {
+                values: AppSettings {
+                    ghost_read: true,
+                    ghost_typing: true,
+                    ghost_online: true,
+                    save_deleted: true,
+                    ..AppSettings::default()
+                },
+                active_slot: None,
+            }
+        }
+    }
 }
 
 fn save(path: &Path, values: &AppSettings, active_slot: &Option<String>) -> Result<(), UiError> {
@@ -305,6 +323,17 @@ mod tests {
         assert!(fresh.show_results_before_voting);
         assert!(fresh.show_seconds);
         assert_eq!(fresh.proxy_url, "");
+    }
+
+    #[test]
+    fn corrupt_settings_fail_closed() {
+        let dir = dir("corrupt");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE_NAME), b"{ not json").unwrap();
+        let s = Settings::new(dir.clone()).get();
+        assert!(s.ghost_read && s.ghost_typing && s.ghost_online && s.save_deleted);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

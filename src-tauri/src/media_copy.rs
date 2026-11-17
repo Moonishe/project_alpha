@@ -73,10 +73,18 @@ pub(crate) fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Op
 pub(crate) fn mark_preserved(db: &Db, path: &Path, peer_id: i64, id: i32) -> Result<(), UiError> {
     let path = path.to_string_lossy().into_owned();
     let conn = db.lock().map_err(UiError::internal)?;
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE messages SET media_path = ?1 WHERE peer_id = ?2 AND id = ?3",
         params![path, peer_id, id],
     )?;
+    // A 0-row UPDATE means the row is gone: reporting success would let a
+    // burn destroy the message with no durable chip to open the file from.
+    if changed != 1 {
+        return Err(UiError::new(
+            "MEDIA_ROW_MISSING",
+            "the message row is gone; cannot record preserved media",
+        ));
+    }
     Ok(())
 }
 
@@ -223,8 +231,16 @@ async fn copy_one(
 
 #[cfg(test)]
 mod tests {
-    use super::{preserve_from_cache, target_path};
+    use super::{mark_preserved, preserve_from_cache, target_path};
+    use crate::store;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn mark_preserved_requires_a_row() {
+        let db = store::open(":memory:").unwrap();
+        let err = mark_preserved(&db, Path::new("/x.jpg"), 7, 99).unwrap_err();
+        assert_eq!(err.code, "MEDIA_ROW_MISSING");
+    }
 
     #[test]
     fn target_path_layout() {

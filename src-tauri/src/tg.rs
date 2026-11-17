@@ -316,13 +316,17 @@ fn merge_session(scratch: &Path, existing: &Path) -> Result<(), UiError> {
         let _ = conn.execute_batch("DETACH DATABASE scratch;");
         return Err(UiError::internal("the fresh login carries no authorization"));
     }
-    let result = conn.execute_batch(
-        "DELETE FROM main.dc_home;
-         INSERT INTO main.dc_home SELECT * FROM scratch.dc_home;
-         DELETE FROM main.dc_option;
-         INSERT INTO main.dc_option SELECT * FROM scratch.dc_option;
-         INSERT OR IGNORE INTO main.peer_info SELECT * FROM scratch.peer_info;",
-    );
+    let result = (|| -> rusqlite::Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "DELETE FROM main.dc_home;
+             INSERT INTO main.dc_home SELECT * FROM scratch.dc_home;
+             DELETE FROM main.dc_option;
+             INSERT INTO main.dc_option SELECT * FROM scratch.dc_option;
+             INSERT OR IGNORE INTO main.peer_info SELECT * FROM scratch.peer_info;",
+        )?;
+        tx.commit()
+    })();
     let _ = conn.execute_batch("DETACH DATABASE scratch;");
     result.map_err(UiError::internal)?;
     Ok(())
@@ -332,6 +336,47 @@ fn merge_session(scratch: &Path, existing: &Path) -> Result<(), UiError> {
 /// scope the WebView already serves.
 pub fn media_dir(cache_dir: &Path, slot: &str) -> PathBuf {
     cache_dir.join(slot)
+}
+
+/// A slot is a single path component (an account dir name): a numeric user
+/// id, the first-run "0", or a "pending-<n>" scratch. Reject anything that
+/// could escape the accounts/media root — separators, "..", absolute paths —
+/// so a hostile slot can never turn an erase into an arbitrary delete.
+fn validate_slot(slot: &str) -> Result<(), UiError> {
+    if slot.is_empty()
+        || !slot
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(UiError::new("SLOT_INVALID", "invalid account slot"));
+    }
+    Ok(())
+}
+
+/// Erases an account tree only when it is a real direct child of `root`:
+/// a symlink/junction is unlinked (never followed to its target), and a path
+/// that canonicalizes outside the root is refused. Defense in depth behind
+/// validate_slot.
+fn erase_account_dir(dir: &Path, root: &Path) -> Result<(), UiError> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() {
+        let _ = std::fs::remove_file(dir).or_else(|_| std::fs::remove_dir(dir));
+        return Ok(());
+    }
+    let canon = dir.canonicalize().map_err(UiError::internal)?;
+    let root_canon = root.canonicalize().map_err(UiError::internal)?;
+    if canon.parent() != Some(root_canon.as_path()) {
+        return Err(UiError::new("SLOT_INVALID", "account path escapes its root"));
+    }
+    match std::fs::remove_dir_all(dir) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Moves a pre-multi-account install (a flat `oxigram.db` and a flat media
@@ -1040,6 +1085,7 @@ impl Accounts {
     /// `accounts_switch`: the chosen account becomes the one every existing
     /// command addresses, connected if it was not yet.
     pub async fn accounts_switch(&self, slot: &str) -> Result<UiState, UiError> {
+        validate_slot(slot)?;
         let mut inner = self.inner.lock().await;
         if !inner.accounts.contains_key(slot) && !self.known_slots().contains(&slot.to_owned()) {
             return Err(UiError::new("ACCOUNT_UNKNOWN", "no such account"));
@@ -1125,6 +1171,7 @@ impl Accounts {
     /// are erased. If it was the active account, another becomes active (or
     /// the app is back at the phone screen).
     pub async fn accounts_logout(&self, slot: &str) -> Result<UiState, UiError> {
+        validate_slot(slot)?;
         let mut inner = self.inner.lock().await;
         self.logout_locked(&mut inner, slot).await?;
         self.state_locked(&mut inner).await
@@ -1911,6 +1958,7 @@ impl Accounts {
 
     /// Drops `slot`'s connection and erases everything tied to the account.
     async fn forget_account(&self, inner: &mut Inner, slot: &str) -> Result<(), UiError> {
+        validate_slot(slot)?;
         // Retire any QR poller watching this account's login: the client it
         // polls through is disconnected below and the account erased, so the
         // flag it would flip is never read again. Not in `disconnect` — that
@@ -1926,12 +1974,13 @@ impl Accounts {
         if inner.adding.as_deref() == Some(slot) {
             inner.adding = None;
         }
-        // Cached pictures belong to the account too.
-        for dir in [account_dir(&self.data_dir, slot), media_dir(&self.cache_dir, slot)] {
-            match std::fs::remove_dir_all(&dir) {
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
-                _ => {}
-            }
+        // Cached pictures belong to the account too. Each erase is guarded:
+        // a direct child of its root only, never a symlink target.
+        for (dir, root) in [
+            (account_dir(&self.data_dir, slot), self.data_dir.join(ACCOUNTS_DIR)),
+            (media_dir(&self.cache_dir, slot), self.cache_dir.clone()),
+        ] {
+            erase_account_dir(&dir, &root)?;
         }
         updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
         self.pick_active(inner);
@@ -2310,6 +2359,16 @@ mod tests {
             bot: false,
             presence: None,
             local_pin_order: 0,
+        }
+    }
+
+    #[test]
+    fn slot_validation_rejects_traversal() {
+        for bad in ["../x", "a/b", "..\\x", "/abs", "C:\\x", "", "..", "a.b", "a b"] {
+            assert!(validate_slot(bad).is_err(), "{bad:?} must be rejected");
+        }
+        for good in ["123", "pending-1", "0", "777_abc", "a-b"] {
+            assert!(validate_slot(good).is_ok(), "{good:?} must be accepted");
         }
     }
 
