@@ -632,12 +632,12 @@
     }
   }
 
-  async function forwardTo(target: Dialog) {
+  async function forwardTo(target: Dialog, dropAuthor = false) {
     const job = forwarding;
     forwarding = null;
     if (!job) return;
     try {
-      const sent = await api.forwardMessages(job.from, job.ids, target.id);
+      const sent = await api.forwardMessages(job.from, job.ids, target.id, dropAuthor);
       const last = sent[sent.length - 1];
       if (last) showLatest(last);
       showToast(`Переслано в «${dialogTitle(target)}»`);
