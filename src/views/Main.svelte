@@ -35,6 +35,7 @@
     trackingFilterDate,
     updateTrackingFilter,
   } from "../lib/urlCleaner";
+  import { setShowSeconds } from "../lib/ipc";
   import { openMenu } from "../lib/menu.svelte";
 
   let { me, onstate }: { me: Me; onstate: (next: UiState) => void } = $props();
@@ -272,6 +273,7 @@
       (s) => {
         privacy = s;
         setTrackingSettings({ onOpen: s.stripTrackingOnOpen, onPaste: s.stripTrackingOnPaste });
+        setShowSeconds(s.showSeconds);
       },
       () => (privacy = null),
     );
@@ -291,6 +293,7 @@
         onOpen: privacy.stripTrackingOnOpen,
         onPaste: privacy.stripTrackingOnPaste,
       });
+      setShowSeconds(privacy.showSeconds);
     } catch (err) {
       showToast(describeError(err));
     }

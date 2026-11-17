@@ -673,9 +673,34 @@ export function previewText(text: string): string {
   return match ? (kindLabel(match[1]) ?? text) : text;
 }
 
-const timeFormat = new Intl.DateTimeFormat("ru", { hour: "2-digit", minute: "2-digit" });
+// Seconds ship on (the showSeconds default); setShowSeconds rebuilds the
+// formatter on toggle, so formatTime stays allocation-free per call.
+let timeFormat = new Intl.DateTimeFormat("ru", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
 const dayFormat = new Intl.DateTimeFormat("ru", { day: "numeric", month: "long", year: "numeric" });
 const shortDayFormat = new Intl.DateTimeFormat("ru", { day: "2-digit", month: "2-digit", year: "2-digit" });
+
+/** The showSeconds setting: seconds in message times, today's list times
+ * and read receipts. */
+export function setShowSeconds(on: boolean): void {
+  timeFormat = new Intl.DateTimeFormat("ru", {
+    hour: "2-digit",
+    minute: "2-digit",
+    ...(on ? { second: "2-digit" as const } : {}),
+  });
+}
+
+const countFormat = new Intl.NumberFormat("ru");
+
+/** Exact count with digit grouping — never compacted to «1,2 млн»
+ * (the reference clients' disableNumberRounding behavior; oxigram shows
+ * precise subscriber/member/reaction counts everywhere). */
+export function formatCount(n: number): string {
+  return countFormat.format(n);
+}
 
 export function formatTime(unixSeconds: number): string {
   return timeFormat.format(unixSeconds * 1000);

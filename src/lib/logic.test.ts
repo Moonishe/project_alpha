@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { dayKey, inFolder, mergeEditedMessage, type Dialog, type Folder, type Message } from "./ipc";
+import {
+  dayKey,
+  formatCount,
+  formatTime,
+  inFolder,
+  mergeEditedMessage,
+  setShowSeconds,
+  type Dialog,
+  type Folder,
+  type Message,
+} from "./ipc";
 import { liftIn, patchIn } from "./dialogBatch";
 import { strippedBytes, strippedToJpegUrl } from "./stripped";
 
@@ -165,6 +175,24 @@ describe("dialog batch helpers", () => {
     expect(batch).toEqual(step4);
     // Each lift lands right after the pinned block: 3 first, then 4 before it.
     expect(batch.map((d) => d.id)).toEqual([1, 4, 3, 2]);
+  });
+});
+
+describe("formatCount", () => {
+  it("exact numbers with digit grouping, never compacted to 1.2M", () => {
+    expect(formatCount(1234567)).toBe("1\u00A0234\u00A0567");
+    expect(formatCount(999)).toBe("999");
+    expect(formatCount(0)).toBe("0");
+  });
+});
+
+describe("showSeconds", () => {
+  it("formatTime gains :ss when enabled and loses it when disabled", () => {
+    setShowSeconds(true);
+    expect(formatTime(1750000000)).toMatch(/^\d{2}:\d{2}:\d{2}$/);
+    setShowSeconds(false);
+    expect(formatTime(1750000000)).toMatch(/^\d{2}:\d{2}$/);
+    setShowSeconds(true); // restore the shipping default
   });
 });
 
