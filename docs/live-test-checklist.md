@@ -58,3 +58,33 @@ cannot be exercised in CI. Run them before tagging a release.
 - [ ] **Edit history**: edit a message from another device → the revisions
       overlay shows intermediate versions even when edits land in one
       30ms batch; the anti-delete chip survives edits.
+
+## Wave D — reference features
+
+- [ ] **Tracking on paste**: paste `https://site.com/?utm_source=x&id=7`
+      into the composer → the utm param is gone, `id=7` and the surrounding
+      text (including a trailing comma) stay byte-identical; toggle off →
+      raw paste.
+- [ ] **Tracking on open**: click a link with `fbclid` → the browser opens
+      the cleaned URL; a link without tracking params opens unchanged.
+- [ ] **Filter management**: «Обновить» downloads the AdGuard list (date
+      changes or «Уже актуален»), «Сбросить» restores the bundled one;
+      the cleaned-URL behaviour follows the active source.
+- [ ] **Forward date**: forward a message → the header shows the original
+      sender and «· дата время»; the toggle hides the date part; an edit
+      of the forwarded message keeps the header.
+- [ ] **Polls**: vote single-choice (immediate) and multiple-choice
+      (selection + button); results bars/percents update live when another
+      device votes; a public poll shows results BEFORE voting with the
+      toggle on; a hide-results poll shows the hint to non-creators and NO
+      counts before close; a quiz marks the correct answer + solution
+      after voting; previewing never casts a vote.
+- [ ] **Unlimited pins**: enable the mode, pin 6+ chats → no server error;
+      restart the app and reconnect → the pinned block survives, newest
+      first; pinning works in airplane mode (no RPC); unpin clears;
+      disabling the mode restores the server pin state on the next resync.
+- [ ] **Exact numbers**: a channel with >100k subscribers shows the exact
+      grouped count (never «1,2 млн»); reaction counts and folder badges
+      stay exact.
+- [ ] **Seconds**: message times, today's list times and read receipts
+      show :ss with the toggle on, and lose it immediately when toggled off.
