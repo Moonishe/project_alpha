@@ -1,5 +1,6 @@
 <script lang="ts">
   import { openUrl } from "@tauri-apps/plugin-opener";
+  import { cleanUrlForOpen } from "../lib/urlCleaner";
   import {
     api,
     describeError,
@@ -357,7 +358,7 @@
             <span class="ico" style:background="hsl(150 45% 40%)">{@render icon("M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1")}</span>
             <div>
               <dd>
-                <button class="link" onclick={() => openUrl(`https://t.me/${info?.username}`)}>@{info.username}</button>
+                <button class="link" onclick={() => openUrl(cleanUrlForOpen(`https://t.me/${info?.username}`))}>@{info.username}</button>
               </dd>
               <dt>{isGroupLike ? "Ссылка" : "Имя пользователя"}</dt>
             </div>
@@ -398,7 +399,7 @@
             <span class="ico" style:background="hsl(190 55% 42%)">{@render icon("M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1")}</span>
             <div>
               <dd>
-                <button class="link" onclick={() => openUrl(info?.inviteLink ?? "")}>{info.inviteLink}</button>
+                <button class="link" onclick={() => openUrl(cleanUrlForOpen(info?.inviteLink ?? ""))}>{info.inviteLink}</button>
               </dd>
               <dt>Ссылка-приглашение</dt>
             </div>
@@ -446,7 +447,7 @@
                 <span class="ico small" style:background="hsl(190 55% 42%)">{@render icon("M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1")}</span>
                 <div class="grow">
                   {#if url}
-                    <button class="link url" onclick={() => openUrl(url)}>{url}</button>
+                    <button class="link url" onclick={() => openUrl(cleanUrlForOpen(url))}>{url}</button>
                   {/if}
                   <p class="snippet">{message.text}</p>
                   <p class="dim meta">{formatDay(message.date)}</p>

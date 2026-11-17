@@ -29,6 +29,12 @@
   import ForwardPicker from "../lib/ForwardPicker.svelte";
   import Toast from "../lib/Toast.svelte";
   import { showToast } from "../lib/notify.svelte";
+  import {
+    resetTrackingFilter,
+    setTrackingSettings,
+    trackingFilterDate,
+    updateTrackingFilter,
+  } from "../lib/urlCleaner";
   import { openMenu } from "../lib/menu.svelte";
 
   let { me, onstate }: { me: Me; onstate: (next: UiState) => void } = $props();
@@ -262,7 +268,14 @@
     if (!settings) return;
     api.cacheSize().then((bytes) => (cacheBytes = bytes), () => (cacheBytes = null));
     api.autostartEnabled().then((on) => (autostart = on), () => {});
-    api.getSettings().then((s) => (privacy = s), () => (privacy = null));
+    api.getSettings().then(
+      (s) => {
+        privacy = s;
+        setTrackingSettings({ onOpen: s.stripTrackingOnOpen, onPaste: s.stripTrackingOnPaste });
+      },
+      () => (privacy = null),
+    );
+    filterDate = trackingFilterDate();
   });
 
   async function toggleSetting(
@@ -274,9 +287,36 @@
   ) {
     try {
       privacy = await api.setSetting(key, value);
+      setTrackingSettings({
+        onOpen: privacy.stripTrackingOnOpen,
+        onPaste: privacy.stripTrackingOnPaste,
+      });
     } catch (err) {
       showToast(describeError(err));
     }
+  }
+
+  /** Tracking-filter management (the «Ссылки» section). */
+  let filterDate = $state<string | null>(null);
+  let filterBusy = $state(false);
+
+  async function refreshFilter() {
+    filterBusy = true;
+    try {
+      const result = await updateTrackingFilter();
+      filterDate = result.date;
+      showToast(result.updated ? "Фильтр обновлён" : "Уже актуален");
+    } catch (err) {
+      showToast(describeError(err));
+    } finally {
+      filterBusy = false;
+    }
+  }
+
+  function resetFilter() {
+    resetTrackingFilter();
+    filterDate = trackingFilterDate();
+    showToast("Фильтр сброшен на встроенный");
   }
 
   /** The proxy field, editable apart from the switches (it is a string). */
@@ -1299,6 +1339,13 @@
           onchange={(event) => toggleSetting("stripTrackingOnPaste", event.currentTarget.checked)}
         />
       </label>
+      <div class="pref">
+        <span>Фильтр трекинга{filterDate ? ` от ${filterDate}` : ""}</span>
+        <button class="ghost" onclick={refreshFilter} disabled={filterBusy}>
+          {filterBusy ? "…" : "Обновить"}
+        </button>
+        <button class="ghost" onclick={resetFilter}>Сбросить</button>
+      </div>
       <p class="dim hint">
         Фильтр AdGuard URL Tracking Protection: убирает utm-метки и прочие трекинг-параметры, адрес сайта не меняется.
       </p>

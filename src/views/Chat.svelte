@@ -39,6 +39,12 @@
   import VoiceRecorder from "../lib/VoiceRecorder.svelte";
   import { showToast } from "../lib/notify.svelte";
   import { openMenu, type MenuItem } from "../lib/menu.svelte";
+  import {
+    cleanTextUrls,
+    cleanUrlForOpen,
+    getTrackingCleaner,
+    setTrackingSettings,
+  } from "../lib/urlCleaner";
 
   let {
     dialog,
@@ -110,6 +116,7 @@
   let messages = $state.raw<Message[]>([]);
   let saveDeleted = $state(false);
   let saveTtl = $state(false);
+  let stripOnPaste = $state(true);
   /** AyuMode spy: when the other side last read our messages here. */
   let readAt = $state<number | null>(null);
   let loading = $state(true);
@@ -272,7 +279,7 @@
     if (match && !["joinchat", "addstickers", "share", "proxy", "socks"].includes(match[1].toLowerCase())) {
       onopenchat({ username: match[1] });
     } else {
-      openUrl(url).catch(() => {});
+      openUrl(cleanUrlForOpen(url)).catch(() => {});
     }
   }
 
@@ -740,7 +747,7 @@
         icon: "link",
         action: () => navigator.clipboard.writeText(link),
       });
-      items.push({ label: "Открыть ссылку", icon: "link", action: () => openUrl(link) });
+      items.push({ label: "Открыть ссылку", icon: "link", action: () => openUrl(cleanUrlForOpen(link)) });
     }
     if (first.outgoing && first.kind === "text" && item.parts.length === 1) {
       items.push({ label: "Изменить", icon: "edit", action: () => startEdit(first) });
@@ -820,6 +827,8 @@
       const prefs = await api.getSettings();
       saveDeleted = prefs.saveDeleted;
       saveTtl = prefs.saveTtl;
+      stripOnPaste = prefs.stripTrackingOnPaste;
+      setTrackingSettings({ onOpen: prefs.stripTrackingOnOpen, onPaste: prefs.stripTrackingOnPaste });
     } catch {
       // Off is the safe fallback: a deleted row disappears as in plain Telegram.
     }
@@ -995,7 +1004,25 @@
     }
   }
 
-  function onpaste(event: ClipboardEvent) {
+  async function onpaste(event: ClipboardEvent) {
+    // Tracking params are stripped from pasted URLs before they reach the
+    // draft; untouched text falls through to the native paste / file path.
+    const raw = event.clipboardData?.getData("text/plain");
+    if (stripOnPaste && raw) {
+      const cleaner = getTrackingCleaner();
+      const cleaned = cleaner ? cleanTextUrls(raw, cleaner.clean) : raw;
+      if (cleaned !== raw) {
+        event.preventDefault();
+        const field = event.currentTarget as HTMLTextAreaElement | null;
+        const start = field?.selectionStart ?? draft.length;
+        const end = field?.selectionEnd ?? draft.length;
+        draft = draft.slice(0, start) + cleaned + draft.slice(end);
+        await tick();
+        field?.focus();
+        field?.setSelectionRange(start + cleaned.length, start + cleaned.length);
+        return;
+      }
+    }
     const files = event.clipboardData?.files;
     if (files && files.length > 0) {
       event.preventDefault();
