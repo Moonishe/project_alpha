@@ -4,6 +4,7 @@
   import {
     api,
     videoInfo,
+    accountJobIsCurrent,
     dayKey,
     describeError,
     deletedMediaUrl,
@@ -20,8 +21,10 @@
     mergeEditedMessage,
     presenceText,
     setShowSeconds,
+    startAccountJob,
     kindLabel,
     messageFileUrl,
+    type AccountJob,
     type AppSettings,
     type Dialog,
     type Message,
@@ -52,6 +55,7 @@
 
   let {
     dialog,
+    slot,
     onread,
     onsent,
     oninfo,
@@ -79,6 +83,8 @@
     /** The user wants to forward these messages of this chat. */
     onforward: (ids: number[]) => void;
     dialog: Dialog;
+    /** Account captured by Main when this chat was mounted. */
+    slot: string;
     /** Unix seconds, for the "был(а) …" line. */
     now: number;
     /** Someone is typing here right now. */
@@ -89,6 +95,10 @@
   } = $props();
 
   const PAGE = 50;
+  // Props can outlive an async continuation by one microtask; this immutable
+  // copy is the account every send from this mounted chat must keep using.
+  // svelte-ignore state_referenced_locally
+  const accountSlot = slot;
 
   /** How the backend names a custom emoji reaction: this, then its document ID. */
   const CUSTOM = "custom:";
@@ -354,10 +364,10 @@
     if (!message.playable) return;
     try {
       const src = message.deleted && message.mediaPath
-        ? await deletedMediaUrl(message.peerId, message.id)
+        ? await deletedMediaUrl(message.peerId, message.id, accountSlot)
         : await messageFileUrl(message.peerId, message.id, (bytes) => {
             if (viewer === opened) viewerBytes = bytes;
-          });
+          }, accountSlot);
       // Ignore the result if the user closed the viewer or opened another file.
       if (viewer === opened) viewer = { ...opened, src, loading: false };
     } catch (err) {
@@ -370,8 +380,8 @@
     audio[message.id] = { src: "", loading: true, error: "" };
     try {
       const src = message.deleted && message.mediaPath
-        ? await deletedMediaUrl(message.peerId, message.id)
-        : await messageFileUrl(message.peerId, message.id);
+        ? await deletedMediaUrl(message.peerId, message.id, accountSlot)
+        : await messageFileUrl(message.peerId, message.id, undefined, accountSlot);
       audio[message.id] = { src, loading: false, error: "" };
     } catch (err) {
       audio[message.id] = { src: "", loading: false, error: describeError(err) };
@@ -529,14 +539,17 @@
   async function vote(message: Message, options: string[]) {
     const poll = message.poll;
     if (!poll || poll.closed || options.length === 0 || voting[message.id]) return;
+    const job = startAccountJob(accountSlot);
+    if (!jobLive(job)) return;
     voting = { ...voting, [message.id]: true };
     try {
-      await api.sendVote(message.peerId, message.id, options);
+      await api.sendVote(message.peerId, message.id, options, accountSlot);
+      if (!jobLive(job)) return;
       pollSelection = { ...pollSelection, [message.id]: [] };
     } catch (err) {
-      showToast(describeError(err));
+      if (jobLive(job)) showToast(describeError(err));
     } finally {
-      voting = { ...voting, [message.id]: false };
+      if (jobLive(job)) voting = { ...voting, [message.id]: false };
     }
   }
 
@@ -905,6 +918,11 @@
     destroyed = true;
   });
 
+  /** A switch invalidates the account epoch; unmount invalidates local work. */
+  function jobLive(job: AccountJob): boolean {
+    return !destroyed && accountJobIsCurrent(job);
+  }
+
   // Ids with a burn in flight: the server's deletion event can arrive BEFORE
   // the burn response returns the preserved path, so applyDeletion must not
   // drop the row out from under the pending chip.
@@ -1070,6 +1088,8 @@
   }
 
   async function sendFiles(files: File[], caption: string, asPhoto: boolean) {
+    const job = startAccountJob(accountSlot);
+    if (!jobLive(job)) return;
     picked = null;
     const reply = replyTo?.id ?? null;
     replyTo = null;
@@ -1087,6 +1107,9 @@
         };
       }),
     );
+    // Metadata probing can take seconds. Do not even create the first IPC
+    // upload if this chat's account ceased to be current meanwhile.
+    if (!jobLive(job)) return;
     type Entry = (typeof entries)[number];
     const visual = entries.filter((entry) => entry.asPhoto || entry.video);
     const plain = entries.filter((entry) => !entry.asPhoto && !entry.video);
@@ -1100,6 +1123,7 @@
     ];
 
     for (const [index, group] of groups.entries()) {
+      if (!jobLive(job)) return;
       // The caption goes under the first message only, as in Telegram.
       const text = index === 0 ? caption : "";
       const replyId = index === 0 ? reply : null;
@@ -1107,26 +1131,41 @@
         let sent: Message[];
         if (group.length === 1) {
           const [{ file, token, asPhoto: photo, video }] = group;
-          sent = [await api.sendFile(peerId, file, { caption: text, asPhoto: photo, video, replyTo: replyId, token })];
+          sent = [
+            await api.sendFile(
+              peerId,
+              file,
+              { caption: text, asPhoto: photo, video, replyTo: replyId, token },
+              accountSlot,
+            ),
+          ];
         } else {
-          for (const { file, token } of group) await api.uploadFile(file, token);
+          for (const { file, token } of group) {
+            if (!jobLive(job)) return;
+            await api.uploadFile(file, token, accountSlot);
+            if (!jobLive(job)) return;
+          }
           sent = await api.sendAlbum(
             peerId,
             group.map(({ token, asPhoto: photo, video }) => ({ token, asPhoto: photo, video })),
             text,
             replyId,
+            accountSlot,
           );
         }
+        if (!jobLive(job)) return;
         for (const message of sent) {
           append(message);
           onsent(message);
         }
         await scrollToBottom();
       } catch (err) {
-        error = describeError(err);
+        if (jobLive(job)) error = describeError(err);
       } finally {
-        const done = new Set(group.map((entry) => entry.token));
-        uploads = uploads.filter((upload) => !done.has(upload.token));
+        if (jobLive(job)) {
+          const done = new Set(group.map((entry) => entry.token));
+          uploads = uploads.filter((upload) => !done.has(upload.token));
+        }
       }
     }
   }
@@ -1218,6 +1257,8 @@
   async function send() {
     const text = draft.trim();
     if (!text || sending || destroyed) return;
+    const job = startAccountJob(accountSlot);
+    if (!jobLive(job)) return;
     sending = true;
     error = "";
     try {
@@ -1225,22 +1266,27 @@
         const target = editing;
         if (text !== target.text) {
           await api.editMessage(peerId, target.id, text);
+          if (!jobLive(job)) return;
           messages = messages.map((m) => (m.id === target.id ? { ...m, text, edited: true } : m));
         }
+        if (!jobLive(job)) return;
         cancelCompose();
         return;
       }
       const sent = await api.sendMessage(peerId, text, replyTo?.id ?? null);
+      if (!jobLive(job)) return;
       draft = "";
       replyTo = null;
       append(sent);
       onsent(sent);
       await scrollToBottom();
     } catch (err) {
-      error = describeError(err);
+      if (jobLive(job)) error = describeError(err);
     } finally {
-      sending = false;
-      input?.focus();
+      if (jobLive(job)) {
+        sending = false;
+        input?.focus();
+      }
     }
   }
 
@@ -1255,19 +1301,21 @@
 
   /** Sends the finished recording as a voice note. */
   async function sendVoice(blob: Blob) {
+    const job = startAccountJob(accountSlot);
+    if (!jobLive(job)) return;
     recording = false;
-    if (destroyed) return;
     error = "";
     try {
-      const sent = await api.sendVoice(peerId, blob, replyTo?.id ?? null);
+      const sent = await api.sendVoice(peerId, blob, replyTo?.id ?? null, accountSlot);
+      if (!jobLive(job)) return;
       replyTo = null;
       append(sent);
       onsent(sent);
       await scrollToBottom();
     } catch (err) {
-      error = describeError(err);
+      if (jobLive(job)) error = describeError(err);
     } finally {
-      input?.focus();
+      if (jobLive(job)) input?.focus();
     }
   }
 

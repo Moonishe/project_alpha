@@ -2,6 +2,8 @@
   import { getVersion } from "@tauri-apps/api/app";
   import {
     api,
+    accountJobIsCurrent,
+    activateAccount,
     describeError,
     dialogTitle,
     type AccountInfo,
@@ -9,6 +11,7 @@
     type Dialog,
     type Me,
     type Message,
+    startAccountJob,
     type UiEvent,
     type UiEventEnvelope,
     type TypingAction,
@@ -49,6 +52,8 @@
    */
   // svelte-ignore state_referenced_locally
   let activeSlot = $state(String(me.id));
+  // svelte-ignore state_referenced_locally
+  activateAccount(activeSlot);
   /** Rows of the drawer's «Аккаунты» section, refreshed on demand. */
   let accounts = $state.raw<AccountInfo[]>([]);
 
@@ -681,6 +686,22 @@
   let pendingDelete = $state<{ kind: "clear" | "delete"; dialog: Dialog } | null>(null);
   let forwarding = $state<{ from: number; ids: number[] } | null>(null);
 
+  /** Drops every account-owned overlay/job target along with the list. */
+  function resetForAccountChange() {
+    pageGen++;
+    loading = false;
+    done = false;
+    closeOverlays();
+    activeId = null;
+    dialogs = [];
+    folders = [];
+    typing = {};
+    pendingDelete = null;
+    forwarding = null;
+    infoId = null;
+    infoProfile = false;
+  }
+
   async function togglePin(dialog: Dialog) {
     try {
       await api.pinDialog(dialog.id, !dialog.pinned);
@@ -744,33 +765,38 @@
     const current = pendingDelete;
     pendingDelete = null;
     if (!current) return;
+    const job = startAccountJob(activeSlot);
     const { kind, dialog } = current;
     try {
       if (kind === "clear") {
         await api.clearHistory(dialog.id);
+        if (destroyed || !accountJobIsCurrent(job)) return;
         patch(dialog.id, { lastText: "", unread: 0, unreadReactions: 0 });
         if (dialog.id === activeId) chatEpoch += 1;
       } else {
         await api.deleteChat(dialog.id);
+        if (destroyed || !accountJobIsCurrent(job)) return;
         dialogs = dialogs.filter((d) => d.id !== dialog.id);
         if (activeId === dialog.id) activeId = null;
       }
     } catch (err) {
-      showToast(describeError(err));
+      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
     }
   }
 
   async function forwardTo(target: Dialog, dropAuthor = false) {
-    const job = forwarding;
+    const pending = forwarding;
     forwarding = null;
-    if (!job) return;
+    if (!pending) return;
+    const job = startAccountJob(activeSlot);
     try {
-      const sent = await api.forwardMessages(job.from, job.ids, target.id, dropAuthor);
+      const sent = await api.forwardMessages(pending.from, pending.ids, target.id, dropAuthor);
+      if (destroyed || !accountJobIsCurrent(job)) return;
       const last = sent[sent.length - 1];
       if (last) showLatest(last);
       showToast(`Переслано в «${dialogTitle(target)}»`);
     } catch (err) {
-      showToast(describeError(err));
+      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
     }
   }
 
@@ -975,19 +1001,16 @@
 
   /** Switching replaces every list and the profile, so the app starts over. */
   async function switchAccount(account: AccountInfo) {
+    const previousSlot = activeSlot;
+    // Invalidate first, while the backend switch is still awaiting its lock or
+    // network state. Old confirmations cannot start under the new active slot,
+    // and no old job may publish into the cleared list during the transition.
+    activateAccount("");
+    resetForAccountChange();
     try {
       const next = await api.accountsSwitch(account.slot);
+      activateAccount(account.slot);
       activeSlot = account.slot;
-      // Supersede any in-flight page of the previous account and unblock the
-      // fresh load (its response is discarded by the generation guard).
-      pageGen++;
-      loading = false;
-      done = false;
-      closeOverlays();
-      activeId = null;
-      dialogs = [];
-      folders = [];
-      typing = {};
       onstate(next);
       loadAccounts();
       loadPage(true);
@@ -1001,6 +1024,10 @@
         );
       }
     } catch (err) {
+      activateAccount(previousSlot);
+      activeSlot = previousSlot;
+      resetForAccountChange();
+      loadPage(true);
       showToast(describeError(err));
     }
   }
@@ -1029,20 +1056,12 @@
         // Kept for this session only.
       }
       if (account.slot === activeSlot) {
-        // The active account is gone: show whatever the backend picked next.
-        closeOverlays();
-        activeId = null;
-        dialogs = [];
-        folders = [];
-        typing = {};
+        // The active account is gone: invalidate its jobs before showing
+        // whatever the backend picked next (or leaving the ready view).
+        activateAccount(next.stage === "ready" ? String(next.me.id) : "");
         if (next.stage === "ready") activeSlot = String(next.me.id);
+        resetForAccountChange();
         onstate(next);
-        // Same supersede/unblock as a switch: an in-flight page of the logged-
-        // out account must not block the fresh load (its response is discarded
-        // by the generation/slot guard).
-        pageGen++;
-        loading = false;
-        done = false;
         loadPage(true);
         if (next.stage === "ready") {
           const logoutSlot = activeSlot;
@@ -1124,10 +1143,11 @@
   </aside>
   <section>
     {#if active}
-      {#key `${active.id}:${chatEpoch}`}
+      {#key `${activeSlot}:${active.id}:${chatEpoch}`}
         <Chat
           bind:this={chat}
           dialog={active}
+          slot={activeSlot}
           appSettings={privacy}
           {now}
           typing={typing[active.id] ?? null}

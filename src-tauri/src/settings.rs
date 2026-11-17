@@ -123,6 +123,9 @@ pub struct Settings {
     /// The account the app reopens into (multi-account). Persisted in the
     /// file beside the switches; commands never see it.
     active_slot: Mutex<Option<String>>,
+    /// `Some(true)` after a corrupt/unreadable file was loaded. A missing
+    /// file is a normal first run and leaves connections allowed.
+    unavailable: Mutex<Option<bool>>,
 }
 
 impl Settings {
@@ -131,17 +134,33 @@ impl Settings {
             path: config_dir.join(FILE_NAME),
             cached: Mutex::new(None),
             active_slot: Mutex::new(None),
+            unavailable: Mutex::new(None),
         }
     }
 
     pub fn get(&self) -> AppSettings {
         let mut cached = self.lock();
         if cached.is_none() {
-            // A missing or corrupt file is not an error: everything is off,
-            // exactly like a first run, and the next `set` rewrites the file.
-            *cached = Some(load(&self.path).values);
+            let (file, unavailable) = load_with_status(&self.path);
+            *cached = Some(file.values);
+            *self
+                .unavailable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(unavailable);
         }
         cached.clone().unwrap()
+    }
+
+    /// Whether Telegram connections may be opened. A corrupt or unreadable
+    /// settings file blocks them instead of silently dropping the user's
+    /// proxy and privacy switches and dialing direct.
+    pub fn network_allowed(&self) -> bool {
+        let _ = self.get();
+        !self
+            .unavailable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or(false)
     }
 
     pub fn set(&self, key: &str, value: bool) -> Result<AppSettings, UiError> {
@@ -184,6 +203,12 @@ impl Settings {
     ) -> Result<(), UiError> {
         save(&self.path, current, &*self.slot_lock())?;
         *cached = Some(current.clone());
+        // A valid replacement file is an explicit recovery: future connects
+        // are allowed again, now using the persisted settings.
+        *self
+            .unavailable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(false);
         Ok(())
     }
 
@@ -208,6 +233,11 @@ impl Settings {
         let mut remembered = self.slot_lock();
         if save(&self.path, &current, &Some(slot.to_owned())).is_ok() {
             *remembered = Some(slot.to_owned());
+            // This is also a valid replacement for a previously corrupt file.
+            *self
+                .unavailable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(false);
         }
     }
 
@@ -257,29 +287,45 @@ fn parse_proxy_url(raw: &str) -> Option<String> {
 }
 
 /// Tolerates unknown fields so an older binary still opens a newer file.
-/// A MISSING file is a first run (normal defaults); a CORRUPT file fails
-/// CLOSED — the ghost/anti-delete switches turn ON so a broken settings file
-/// can never silently disable privacy and dial direct.
+/// A MISSING file is a first run (normal defaults); a CORRUPT or UNREADABLE
+/// file fails CLOSED — privacy and preservation switches turn ON and
+/// `network_allowed()` becomes false, so the app cannot dial direct.
 fn load(path: &Path) -> SettingsFile {
+    load_with_status(path).0
+}
+
+fn load_with_status(path: &Path) -> (SettingsFile, bool) {
     let raw = match fs::read(path) {
         Ok(raw) => raw,
-        Err(_) => return SettingsFile::default(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (SettingsFile::default(), false);
+        }
+        Err(err) => {
+            tracing::warn!("settings.json cannot be read ({err}); failing closed");
+            return (fail_closed_file(), true);
+        }
     };
     match serde_json::from_slice(&raw) {
-        Ok(file) => file,
+        Ok(file) => (file, false),
         Err(err) => {
             tracing::warn!("settings.json is corrupt ({err}); failing closed (privacy on)");
-            SettingsFile {
-                values: AppSettings {
-                    ghost_read: true,
-                    ghost_typing: true,
-                    ghost_online: true,
-                    save_deleted: true,
-                    ..AppSettings::default()
-                },
-                active_slot: None,
-            }
+            (fail_closed_file(), true)
         }
+    }
+}
+
+fn fail_closed_file() -> SettingsFile {
+    SettingsFile {
+        values: AppSettings {
+            ghost_read: true,
+            ghost_typing: true,
+            ghost_online: true,
+            save_deleted: true,
+            save_ttl: true,
+            cache_removed_chats: true,
+            ..AppSettings::default()
+        },
+        active_slot: None,
     }
 }
 
@@ -310,6 +356,7 @@ mod tests {
     fn privacy_defaults_off_display_defaults_on() {
         let settings = Settings::new(dir("defaults"));
         let fresh = settings.get();
+        assert!(settings.network_allowed(), "a missing file is a normal first run");
         assert!(!fresh.ghost_read);
         assert!(!fresh.ghost_typing);
         assert!(!fresh.ghost_online);
@@ -333,6 +380,34 @@ mod tests {
         std::fs::write(dir.join(FILE_NAME), b"{ not json").unwrap();
         let s = Settings::new(dir.clone()).get();
         assert!(s.ghost_read && s.ghost_typing && s.ghost_online && s.save_deleted);
+        assert!(s.save_ttl, "a broken file must not disarm TTL preservation");
+        assert!(s.cache_removed_chats, "a broken file must not disarm removed-chat retention");
+        assert!(!Settings::new(dir.clone()).network_allowed(), "corrupt settings forbid direct dialing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_settings_also_fail_closed() {
+        let dir = dir("unreadable");
+        let _ = std::fs::remove_dir_all(&dir);
+        // `settings.json` is a directory, so fs::read fails on every OS.
+        std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap();
+        let s = Settings::new(dir.clone()).get();
+        assert!(s.ghost_read && s.save_deleted && s.save_ttl && s.cache_removed_chats);
+        assert!(!Settings::new(dir.clone()).network_allowed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repairing_corrupt_settings_allows_network_again() {
+        let dir = dir("repair");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE_NAME), b"truncated").unwrap();
+        let settings = Settings::new(dir.clone());
+        assert!(!settings.network_allowed());
+        settings.set("ghost_read", true).expect("write a valid replacement file");
+        assert!(settings.network_allowed(), "a successfully persisted valid file lifts the block");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

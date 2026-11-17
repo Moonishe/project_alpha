@@ -442,12 +442,15 @@ async fn forward_without_author(
 /// in the cache and the window exactly like a server push.
 pub async fn send_vote(
     tg: &Telegram,
+    slot: &str,
     peer_id: i64,
     message_id: i32,
     options: Vec<String>,
 ) -> Result<(), UiError> {
     use base64::Engine as _;
-    let handles = tg.handles().await?;
+    let handles = tg.handles_for(slot).await?;
+    let ui = handles.ui.clone();
+    let self_id = handles.self_id;
     let peer = resolve_peer(&handles, peer_id).await?;
     let options = options
         .iter()
@@ -476,9 +479,9 @@ pub async fn send_vote(
     };
     crate::updates::apply_raw_updates(
         &handles.db,
-        &tg.active_ui(),
+        &ui,
         &tg.settings,
-        tg.active_self_id(),
+        self_id,
         updates,
     );
     // The echo may carry read-inbox updates: keep the tray in step without
@@ -619,6 +622,7 @@ pub struct OutgoingFile {
 /// Uploads `bytes` and sends them as a photo or a document.
 pub async fn send_file(
     tg: &Telegram,
+    slot: &str,
     file: OutgoingFile,
     bytes: &[u8],
 ) -> Result<MessageRow, UiError> {
@@ -627,9 +631,9 @@ pub async fn send_file(
     if file.caption.encode_utf16().count() > 1024 {
         return Err(UiError::new("CAPTION_TOO_LONG", "the caption is too long"));
     }
-    let handles = tg.handles().await?;
+    let handles = tg.handles_for(slot).await?;
     let peer = resolve_peer(&handles, file.peer_id).await?;
-    let uploaded = upload(tg, &handles, &file.name, &file.token, bytes).await?;
+    let uploaded = upload(&handles, &file.name, &file.token, bytes).await?;
 
     let (caption, entities) = crate::markup::parse(file.caption.trim());
     let message = InputMessage::new()
@@ -666,7 +670,6 @@ pub async fn send_file(
 /// Uploads `bytes` to Telegram, reporting progress under `token`. The bytes
 /// are only borrowed: a 512 MB upload must not be duplicated in memory.
 async fn upload(
-    tg: &Telegram,
     handles: &crate::tg::Handles,
     name: &str,
     token: &str,
@@ -679,7 +682,7 @@ async fn upload(
         return Err(UiError::new("FILE_TOO_BIG", "the file is too big"));
     }
     let size = bytes.len();
-    let ui = tg.active_ui();
+    let ui = handles.ui.clone();
     let token = token.to_owned();
     let mut reader = Counting {
         inner: std::io::Cursor::new(bytes),
@@ -695,13 +698,19 @@ async fn upload(
 }
 
 /// Uploads one file of an album and keeps it until `send_album` asks for it.
-pub async fn upload_file(tg: &Telegram, name: &str, token: &str, bytes: &[u8]) -> Result<(), UiError> {
-    let handles = tg.handles().await?;
-    let uploaded = upload(tg, &handles, name, token, bytes).await?;
+pub async fn upload_file(
+    tg: &Telegram,
+    slot: &str,
+    name: &str,
+    token: &str,
+    bytes: &[u8],
+) -> Result<(), UiError> {
+    let handles = tg.handles_for(slot).await?;
+    let uploaded = upload(&handles, name, token, bytes).await?;
     tg.uploads
         .lock()
         .map_err(|_| UiError::internal("uploads lock is poisoned"))?
-        .insert(token.to_owned(), uploaded);
+        .insert(crate::tg::upload_key(&handles.slot, token), uploaded);
     Ok(())
 }
 
@@ -720,6 +729,7 @@ pub struct AlbumItem {
 /// videos, or 2 to 10 files). The caption goes under the first one.
 pub async fn send_album(
     tg: &Telegram,
+    slot: &str,
     peer_id: i64,
     items: Vec<AlbumItem>,
     caption: &str,
@@ -733,6 +743,9 @@ pub async fn send_album(
     if caption.encode_utf16().count() > 1024 {
         return Err(UiError::new("CAPTION_TOO_LONG", "the caption is too long"));
     }
+    // Check out before touching the waiting room: only this account's tokens
+    // may be drained, even if the active account changes during the send.
+    let handles = tg.handles_for(slot).await?;
     // Whatever happens next, the uploads leave the waiting room.
     let mut uploaded = Vec::with_capacity(items.len());
     {
@@ -741,10 +754,9 @@ pub async fn send_album(
             .lock()
             .map_err(|_| UiError::internal("uploads lock is poisoned"))?;
         for item in &items {
-            uploaded.push(waiting.remove(&item.token));
+            uploaded.push(waiting.remove(&crate::tg::upload_key(&handles.slot, &item.token)));
         }
     }
-    let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let (caption, entities) = crate::markup::parse(caption.trim());
 
@@ -790,6 +802,7 @@ pub async fn send_album(
 /// the waveform and the play button.
 pub async fn send_voice(
     tg: &Telegram,
+    slot: &str,
     peer_id: i64,
     reply_to: Option<i32>,
     bytes: &[u8],
@@ -797,6 +810,10 @@ pub async fn send_voice(
     if bytes.is_empty() {
         return Err(UiError::new("VOICE_EMPTY", "the recording is empty"));
     }
+    // Capture the recording's account before the CPU-bound conversion. The
+    // window supplies the slot it captured before Blob.arrayBuffer(), so the
+    // whole frontend/backend await chain stays on that one account.
+    let handles = tg.handles_for(slot).await?;
     // The transcode is CPU-bound and must not block a tokio worker. The
     // recording is copied into the blocking task because spawn_blocking
     // needs 'static — recordings are a few MB at most, so unlike file
@@ -805,9 +822,8 @@ pub async fn send_voice(
     let converted = tauri::async_runtime::spawn_blocking(move || crate::voice::convert(&recording))
         .await
         .map_err(UiError::internal)??;
-    let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
-    let uploaded = upload(tg, &handles, "voice.ogg", "voice", &converted.ogg).await?;
+    let uploaded = upload(&handles, "voice.ogg", "voice", &converted.ogg).await?;
 
     // grammers 0.12's `Attribute::Voice` carries both `duration` and
     // `waveform` (media/attributes.rs), so the plain builder is enough — no
@@ -965,10 +981,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxigram-voice-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
-        let err = send_voice(&tg, 1, None, &[])
+        let err = send_voice(&tg, "0", 1, None, &[])
             .await
             .expect_err("empty bytes are rejected");
         assert_eq!(err.code, "VOICE_EMPTY");
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The account checkout precedes the CPU-bound transcode. Otherwise a
+    /// switch during conversion can upload the finished recording as Bob.
+    /// Invalid input makes a post-transcode checkout return a different error,
+    /// so this seam proves the ordering without a live Telegram connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_voice_checks_out_slot_before_transcode() {
+        let dir = std::env::temp_dir().join(format!("oxigram-voice-slot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let err = send_voice(&tg, "missing", 1, None, b"not an opus recording")
+            .await
+            .expect_err("the unavailable account is rejected");
+        assert_eq!(err.code, "NOT_AUTHORIZED");
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
     }

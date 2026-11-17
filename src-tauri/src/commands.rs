@@ -172,9 +172,10 @@ pub async fn send_file(
         token: header("x-token"),
         video: actions::parse_video(&header("x-video")),
     };
+    let slot = header("x-slot");
     // The raw body slice goes to the uploader as-is: duplicating a 512 MB
     // upload in memory buys nothing.
-    actions::send_file(&tg, file, bytes).await
+    actions::send_file(&tg, &slot, file, bytes).await
 }
 
 /// Sends a voice recording whose bytes are the raw request body; the chat and
@@ -197,7 +198,8 @@ pub async fn send_voice(
     };
     let peer: i64 = header("x-peer").parse().map_err(|_| UiError::new("BAD_REQUEST", "peer"))?;
     let reply_to = header("x-reply-to").parse().ok();
-    actions::send_voice(&tg, peer, reply_to, bytes).await
+    let slot = header("x-slot");
+    actions::send_voice(&tg, &slot, peer, reply_to, bytes).await
 }
 
 /// Uploads one file of an album; `send_album` sends them together.
@@ -214,18 +216,20 @@ pub async fn upload_file(tg: State<'_, Telegram>, request: tauri::ipc::Request<'
             .map(decode_header)
             .unwrap_or_default()
     };
-    actions::upload_file(&tg, &header("x-name"), &header("x-token"), bytes).await
+    let slot = header("x-slot");
+    actions::upload_file(&tg, &slot, &header("x-name"), &header("x-token"), bytes).await
 }
 
 #[tauri::command]
 pub async fn send_album(
     tg: State<'_, Telegram>,
+    slot: String,
     peer_id: i64,
     items: Vec<actions::AlbumItem>,
     caption: String,
     reply_to: Option<i32>,
 ) -> Result<Vec<MessageRow>, UiError> {
-    actions::send_album(&tg, peer_id, items, &caption, reply_to).await
+    actions::send_album(&tg, &slot, peer_id, items, &caption, reply_to).await
 }
 
 /// Undoes JavaScript's `encodeURIComponent` (headers must stay ASCII).
@@ -642,9 +646,10 @@ pub async fn burn_ephemeral(tg: State<'_, Telegram>, peer_id: i64, message_id: i
 #[tauri::command]
 pub async fn send_vote(
     tg: State<'_, Telegram>,
+    slot: String,
     peer_id: i64,
     message_id: i32,
     options: Vec<String>,
 ) -> Done {
-    actions::send_vote(&tg, peer_id, message_id, options).await
+    actions::send_vote(&tg, &slot, peer_id, message_id, options).await
 }

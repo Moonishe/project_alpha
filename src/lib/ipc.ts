@@ -1,5 +1,30 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 
+/** Identity of one UI operation at the account/epoch where it started. */
+export type AccountJob = { slot: string; epoch: number };
+
+let currentAccountSlot = "";
+let accountEpoch = 0;
+
+/** Switches the UI operation registry. Switching back still bumps the epoch,
+ * so a job from the previous visit to the same account never becomes valid
+ * again. Backend operations carry their own explicit slot independently. */
+export function activateAccount(slot: string): void {
+  if (slot === currentAccountSlot) return;
+  currentAccountSlot = slot;
+  accountEpoch += 1;
+}
+
+/** Captures the active account and generation before the first await. */
+export function startAccountJob(slot = currentAccountSlot): AccountJob {
+  return { slot, epoch: accountEpoch };
+}
+
+/** Whether a job may still apply results to the currently visible account. */
+export function accountJobIsCurrent(job: AccountJob): boolean {
+  return job.slot === currentAccountSlot && job.epoch === accountEpoch;
+}
+
 export type Me = {
   id: number;
   name: string;
@@ -511,8 +536,8 @@ export const api = {
   burnEphemeral: (peerId: number, messageId: number) =>
     invoke<string | null>("burn_ephemeral", { peerId, messageId }),
   /** Votes in a poll; options are the payload's base64 option bytes. */
-  sendVote: (peerId: number, messageId: number, options: string[]) =>
-    invoke<void>("send_vote", { peerId, messageId, options }),
+  sendVote: (peerId: number, messageId: number, options: string[], slot: string) =>
+    invoke<void>("send_vote", { slot, peerId, messageId, options }),
   setActiveChat: (peerId: number | null) => invoke<void>("set_active_chat", { peerId }),
   setUnread: (unread: number) => invoke<void>("set_unread", { unread }),
   /** The accounts on disk, with per-account unread, never opening a session. */
@@ -540,9 +565,11 @@ export const api = {
       replyTo: number | null;
       token: string;
     },
+    slot: string,
   ) =>
     invoke<Message>("send_file", new Uint8Array(await file.arrayBuffer()), {
       headers: {
+        "x-slot": slot,
         "x-video": options.video,
         "x-peer": String(peerId),
         "x-name": encodeURIComponent(file.name || "file"),
@@ -553,17 +580,22 @@ export const api = {
       },
     }),
   /** Uploads one file of an album; `sendAlbum` then sends them together. */
-  uploadFile: async (file: File, token: string) =>
+  uploadFile: async (file: File, token: string, slot: string) =>
     invoke<void>("upload_file", new Uint8Array(await file.arrayBuffer()), {
-      headers: { "x-name": encodeURIComponent(file.name || "file"), "x-token": token },
+      headers: {
+        "x-slot": slot,
+        "x-name": encodeURIComponent(file.name || "file"),
+        "x-token": token,
+      },
     }),
   /**
    * Sends a voice recording. The bytes go as the raw request body (no base64
    * copy), like `sendFile`; the backend converts them to OGG/Opus.
    */
-  sendVoice: async (peerId: number, blob: Blob, replyTo: number | null) =>
+  sendVoice: async (peerId: number, blob: Blob, replyTo: number | null, slot: string) =>
     invoke<Message>("send_voice", new Uint8Array(await blob.arrayBuffer()), {
       headers: {
+        "x-slot": slot,
         "x-peer": String(peerId),
         "x-reply-to": replyTo === null ? "" : String(replyTo),
       },
@@ -573,7 +605,8 @@ export const api = {
     items: { token: string; asPhoto: boolean; video: string }[],
     caption: string,
     replyTo: number | null,
-  ) => invoke<Message[]>("send_album", { peerId, items, caption, replyTo }),
+    slot: string,
+  ) => invoke<Message[]>("send_album", { slot, peerId, items, caption, replyTo }),
   peerPresence: (peerId: number) => invoke<Presence | null>("peer_presence", { peerId }),
   /** Saves the attachment to Downloads; resolves to the saved file's path. */
   saveFile: (peerId: number, messageId: number) =>
@@ -828,26 +861,26 @@ function cachedUrl(key: string, load: () => Promise<string>): Promise<string> {
   return url;
 }
 
-export function avatarUrl(peerId: number, photoId: string): Promise<string> {
-  return cachedUrl(`a:${peerId}:${photoId}`, () =>
+export function avatarUrl(peerId: number, photoId: string, slot = currentAccountSlot): Promise<string> {
+  return cachedUrl(`${slot}:a:${peerId}:${photoId}`, () =>
     invoke<string>("avatar", { peerId, photoId }),
   );
 }
 
 /** The picture of a custom emoji (premium reactions), by its document ID. */
-export function customEmojiUrl(id: string): Promise<string> {
-  return cachedUrl(`e:${id}`, () => invoke<string>("custom_emoji", { id }));
+export function customEmojiUrl(id: string, slot = currentAccountSlot): Promise<string> {
+  return cachedUrl(`${slot}:e:${id}`, () => invoke<string>("custom_emoji", { id }));
 }
 
-export function messageImageUrl(peerId: number, messageId: number): Promise<string> {
-  return cachedUrl(`m:${peerId}:${messageId}`, () =>
+export function messageImageUrl(peerId: number, messageId: number, slot = currentAccountSlot): Promise<string> {
+  return cachedUrl(`${slot}:m:${peerId}:${messageId}`, () =>
     invoke<string>("message_image", { peerId, messageId }),
   );
 }
 
 /** The preserved attachment of a deleted message; never downloads from Telegram. */
-export function deletedMediaUrl(peerId: number, messageId: number): Promise<string> {
-  return cachedUrl(`d:${peerId}:${messageId}`, () =>
+export function deletedMediaUrl(peerId: number, messageId: number, slot = currentAccountSlot): Promise<string> {
+  return cachedUrl(`${slot}:d:${peerId}:${messageId}`, () =>
     invoke<string>("deleted_media_path", { peerId, messageId }),
   );
 }
@@ -863,8 +896,9 @@ export async function messageFileUrl(
   peerId: number,
   messageId: number,
   onprogress?: (bytes: number) => void,
+  slot = currentAccountSlot,
 ): Promise<string> {
-  const key = `f:${peerId}:${messageId}`;
+  const key = `${slot}:f:${peerId}:${messageId}`;
   let listeners = fileProgress.get(key);
   if (!listeners) {
     listeners = new Set();
