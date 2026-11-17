@@ -47,9 +47,19 @@
     return () => urls.forEach((url) => url && URL.revokeObjectURL(url));
   });
 
+  /** Russian plural for «файл»: 1 файл, 2–4 файла, 5+ файлов (11–14 — файлов). */
+  function fileWord(n: number): string {
+    const tens = n % 100;
+    const ones = n % 10;
+    if (tens >= 11 && tens <= 14) return "файлов";
+    if (ones === 1) return "файл";
+    if (ones >= 2 && ones <= 4) return "файла";
+    return "файлов";
+  }
+
   const title = $derived.by(() => {
     if (files.length === 1) return pictures.length === 1 && asPhoto ? "Отправить фото" : "Отправить файл";
-    return `Отправить ${files.length} ${files.length < 5 ? "файла" : "файлов"}`;
+    return `Отправить ${files.length} ${fileWord(files.length)}`;
   });
 
   function submit() {

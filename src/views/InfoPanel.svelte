@@ -390,7 +390,7 @@
           <div class="row">
             <span class="ico" style:background="hsl(340 55% 52%)">{@render icon("M16 20v-1a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v1M10 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M20 20v-1a3 3 0 0 0-2-2.8M16 4.2a3.5 3.5 0 0 1 0 6.6")}</span>
             <div>
-              <dd>{info.commonChats} {plural(info.commonChats, "общая группа", "общие группы", "общих групп")}</dd>
+              <dd>{formatCount(info.commonChats)} {plural(info.commonChats, "общая группа", "общие группы", "общих групп")}</dd>
               <dt>Общие группы</dt>
             </div>
           </div>

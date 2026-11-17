@@ -118,26 +118,59 @@
   const PREFETCH_PAGE = 50;
   let destroyed = false;
   $effect(() => () => (destroyed = true));
-  function loadDrafts(): Record<number, string> {
+  function loadDrafts(slot: string): Record<string, string> {
     try {
-      return JSON.parse(localStorage.getItem(DRAFTS_KEY) ?? "{}");
+      const stored: Record<string, string> =
+        JSON.parse(localStorage.getItem(DRAFTS_KEY) ?? "{}") ?? {};
+      const migrated: Record<string, string> = {};
+      let legacy = false;
+      for (const [key, text] of Object.entries(stored)) {
+        if (key.includes(":")) {
+          migrated[key] = text;
+        } else {
+          // Old builds keyed drafts by peer id alone, so they leaked across
+          // accounts: adopt them for the account loading them right now.
+          migrated[`${slot}:${key}`] = text;
+          legacy = true;
+        }
+      }
+      if (legacy) {
+        try {
+          localStorage.setItem(DRAFTS_KEY, JSON.stringify(migrated));
+        } catch {
+          // The rekeying still holds for this session.
+        }
+      }
+      return migrated;
     } catch {
       return {};
     }
   }
-  let drafts = $state.raw<Record<number, string>>(loadDrafts());
+  // svelte-ignore state_referenced_locally
+  let drafts = $state.raw<Record<string, string>>(loadDrafts(activeSlot));
 
   function saveDraft(peerId: number, text: string) {
+    const key = `${activeSlot}:${peerId}`;
     const trimmed = text.trim() ? text : "";
-    if ((drafts[peerId] ?? "") === trimmed) return;
-    const { [peerId]: _, ...rest } = drafts;
-    drafts = trimmed ? { ...rest, [peerId]: trimmed } : rest;
+    if ((drafts[key] ?? "") === trimmed) return;
+    const { [key]: _, ...rest } = drafts;
+    drafts = trimmed ? { ...rest, [key]: trimmed } : rest;
     try {
       localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
     } catch {
       // Not remembered after a restart; still kept for this session.
     }
   }
+
+  /** The dialog list previews drafts by peer id: this account's share only. */
+  const listDrafts = $derived.by(() => {
+    const prefix = `${activeSlot}:`;
+    const byPeer: Record<number, string> = {};
+    for (const [key, text] of Object.entries(drafts)) {
+      if (key.startsWith(prefix)) byPeer[Number(key.slice(prefix.length))] = text;
+    }
+    return byPeer;
+  });
 
   /** Who is typing where; each entry clears itself after a few seconds. */
   let typing = $state.raw<TypingState>({});
@@ -634,10 +667,14 @@
       await api.pinDialog(dialog.id, !dialog.pinned);
       const updated = { ...dialog, pinned: !dialog.pinned };
       if (updated.pinned) {
-        // Mirror set_local_pin: the newest pin takes max+1, so the next
-        // pinOrder sort keeps it on top instead of dropping it below older
-        // pins until a DB re-read.
-        updated.localPinOrder = Math.max(0, ...dialogs.map((d) => d.localPinOrder)) + 1;
+        if (unlimitedPins) {
+          // Mirror set_local_pin: the newest pin takes max+1, so the next
+          // pinOrder sort keeps it on top instead of dropping it below older
+          // pins until a DB re-read. Server mode keeps the server's order.
+          // A reduce, not a spread: huge lists would overflow Math.max's stack.
+          updated.localPinOrder =
+            dialogs.reduce((max, d) => Math.max(max, d.localPinOrder), 0) + 1;
+        }
         dialogs = [updated, ...dialogs.filter((d) => d.id !== dialog.id)];
       } else lift(updated);
     } catch (err) {
@@ -1000,7 +1037,7 @@
       {activeId}
       {now}
       {typing}
-      {drafts}
+      drafts={listDrafts}
       {folders}
       onopenmessage={openFound}
       {loading}
@@ -1043,6 +1080,7 @@
         <Chat
           bind:this={chat}
           dialog={active}
+          appSettings={privacy}
           {now}
           typing={typing[active.id] ?? null}
           {onread}
@@ -1050,7 +1088,7 @@
           oninfo={toggleInfo}
           onforward={(ids) => (forwarding = { from: active.id, ids })}
           onopenchat={openChat}
-          initialDraft={drafts[active.id] ?? ""}
+          initialDraft={drafts[`${activeSlot}:${active.id}`] ?? ""}
           {jumpTo}
           onjumped={() => (jumpTo = null)}
           ondraft={(text) => saveDraft(active.id, text)}

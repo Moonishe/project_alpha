@@ -645,6 +645,7 @@ const MESSAGES: Record<string, string> = {
     "Аккаунта с этим номером нет. Зарегистрироваться можно только в официальном приложении Telegram.",
   SESSION_PASSWORD_NEEDED: "Нужен облачный пароль.",
   NETWORK: "Нет связи с Telegram. Проверьте интернет и попробуйте ещё раз.",
+  PROXY_INVALID: "Неверный прокси: ожидается socks5://host:port или host:port",
   NOT_AUTHORIZED: "Вход в аккаунт не выполнен.",
   AUTH_KEY_UNREGISTERED: "Сессия завершена на сервере. Войдите заново.",
   PEER_UNKNOWN: "Этот чат пока недоступен. Обновите список диалогов.",
