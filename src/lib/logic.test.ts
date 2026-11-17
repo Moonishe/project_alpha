@@ -11,7 +11,9 @@ import {
   type Message,
 } from "./ipc";
 import { liftIn, patchIn } from "./dialogBatch";
+import { answerPercent, pollPreviewVisible } from "./poll";
 import { strippedBytes, strippedToJpegUrl } from "./stripped";
+import type { PollData } from "./ipc";
 
 function dialog(id: number, over: Partial<Dialog> = {}): Dialog {
   return {
@@ -209,6 +211,101 @@ describe("showSeconds", () => {
     setShowSeconds(false);
     expect(formatTime(1750000000)).toMatch(/^\d{2}:\d{2}$/);
     setShowSeconds(true); // restore the shipping default
+  });
+});
+
+describe("pollPreviewVisible (results before voting)", () => {
+  function poll(over: Partial<PollData> = {}): PollData {
+    return {
+      pollId: 42,
+      question: "Tea or coffee?",
+      answers: [
+        { text: "Tea", option: "AA==", voters: 3, chosen: false, correct: false },
+        { text: "Coffee", option: "AQ==", voters: 9, chosen: false, correct: false },
+      ],
+      totalVoters: 12,
+      closed: false,
+      publicVoters: true,
+      multipleChoice: false,
+      quiz: false,
+      hideResultsUntilClose: false,
+      creator: false,
+      hasResults: true,
+      solution: "",
+      ...over,
+    };
+  }
+
+  it("hidden-results poll shows NOTHING to a non-creator before close", () => {
+    expect(pollPreviewVisible(poll({ hideResultsUntilClose: true }), true)).toBe(false);
+  });
+  it("the creator sees the hidden-results preview", () => {
+    expect(pollPreviewVisible(poll({ hideResultsUntilClose: true, creator: true }), true)).toBe(true);
+  });
+  it("closed poll: the preview path is off (normal results path takes over)", () => {
+    expect(pollPreviewVisible(poll({ closed: true }), true)).toBe(false);
+  });
+  it("no voters yet: nothing to preview", () => {
+    expect(pollPreviewVisible(poll({ totalVoters: 0 }), true)).toBe(false);
+  });
+  it("toggle off: no preview", () => {
+    expect(pollPreviewVisible(poll(), false)).toBe(false);
+  });
+  it("public results + toggle on: preview", () => {
+    expect(pollPreviewVisible(poll(), true)).toBe(true);
+  });
+  it("no results payload or empty answers: no preview", () => {
+    expect(pollPreviewVisible(poll({ hasResults: false }), true)).toBe(false);
+    expect(pollPreviewVisible(poll({ answers: [] }), true)).toBe(false);
+  });
+});
+
+describe("answerPercent", () => {
+  const poll = {
+    pollId: 1,
+    question: "q",
+    answers: [],
+    totalVoters: 12,
+    closed: false,
+    publicVoters: true,
+    multipleChoice: false,
+    quiz: false,
+    hideResultsUntilClose: false,
+    creator: false,
+    hasResults: true,
+    solution: "",
+  } satisfies PollData;
+  it("3 of 12 is 25%", () => {
+    expect(answerPercent(poll, { text: "a", option: "AA==", voters: 3, chosen: false, correct: false })).toBe(25);
+  });
+  it("zero voters means 0, not NaN", () => {
+    expect(answerPercent({ ...poll, totalVoters: 0 }, { text: "a", option: "AA==", voters: 0, chosen: false, correct: false })).toBe(0);
+  });
+});
+
+describe("mergeEditedMessage poll preservation", () => {
+  const poll: PollData = {
+    pollId: 42,
+    question: "q",
+    answers: [{ text: "a", option: "AA==", voters: 1, chosen: false, correct: false }],
+    totalVoters: 1,
+    closed: false,
+    publicVoters: true,
+    multipleChoice: false,
+    quiz: false,
+    hideResultsUntilClose: false,
+    creator: false,
+    hasResults: true,
+    solution: "",
+  };
+  it("a plain edit must not drop the stored poll", () => {
+    const merged = mergeEditedMessage(message(1, { kind: "poll", poll }), message(1, { text: "new" }));
+    expect(merged.poll).toEqual(poll);
+  });
+  it("a poll-update refresh carries the fresh payload and wins", () => {
+    const fresh = { ...poll, totalVoters: 5 };
+    const merged = mergeEditedMessage(message(1, { kind: "poll", poll }), message(1, { kind: "poll", poll: fresh }));
+    expect(merged.poll).toEqual(fresh);
   });
 });
 

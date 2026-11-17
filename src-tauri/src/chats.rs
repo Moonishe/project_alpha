@@ -15,7 +15,7 @@ use crate::media;
 use crate::media_copy;
 use crate::service;
 use crate::store::Db;
-use crate::store::chats::{self as cache, DialogRow, MessageRow, Presence};
+use crate::store::chats::{self as cache, DialogRow, MessageRow, PollAnswer, PollData, Presence};
 use crate::tg::{DialogCursor, Handles, Telegram};
 
 const DIALOG_PAGE: usize = 50;
@@ -1369,6 +1369,62 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         },
         fwd_name,
         fwd_date,
+        poll: match message.media() {
+            Some(grammers_client::media::Media::Poll(poll)) => Some(poll_data(&poll.raw, &poll.raw_results)),
+            _ => None,
+        },
+    }
+}
+
+/// Plain text of a TextWithEntities (question, answer, solution).
+fn plain_text(text: &tl::enums::TextWithEntities) -> String {
+    let tl::enums::TextWithEntities::Entities(text) = text;
+    text.text.clone()
+}
+
+/// The poll payload for the window: question and answers as plain text,
+/// per-answer counters matched by option bytes, options base64-encoded for
+/// the TS boundary (a vote sends them back verbatim). Shared by the row
+/// extraction and the live updateMessagePoll arm.
+pub fn poll_data(poll: &tl::types::Poll, results: &tl::types::PollResults) -> PollData {
+    use base64::Engine as _;
+    let answers = poll
+        .answers
+        .iter()
+        .filter_map(|answer| match answer {
+            tl::enums::PollAnswer::Answer(answer) => Some(answer),
+            // InputPollAnswer is an open-answer draft, not a voted option.
+            tl::enums::PollAnswer::InputPollAnswer(_) => None,
+        })
+        .map(|answer| {
+            let voters = results.results.as_ref().and_then(|list| {
+                list.iter().find_map(|entry| match entry {
+                    tl::enums::PollAnswerVoters::Voters(entry) if entry.option == answer.option => Some(entry),
+                    _ => None,
+                })
+            });
+            PollAnswer {
+                text: plain_text(&answer.text),
+                option: base64::engine::general_purpose::STANDARD.encode(&answer.option),
+                voters: voters.and_then(|entry| entry.voters).unwrap_or(0),
+                chosen: voters.is_some_and(|entry| entry.chosen),
+                correct: voters.is_some_and(|entry| entry.correct),
+            }
+        })
+        .collect();
+    PollData {
+        poll_id: poll.id,
+        question: plain_text(&poll.question),
+        answers,
+        total_voters: results.total_voters.unwrap_or(0),
+        closed: poll.closed,
+        public_voters: poll.public_voters,
+        multiple_choice: poll.multiple_choice,
+        quiz: poll.quiz,
+        hide_results_until_close: poll.hide_results_until_close,
+        creator: poll.creator,
+        has_results: results.results.as_ref().is_some_and(|list| !list.is_empty()),
+        solution: results.solution.clone().unwrap_or_default(),
     }
 }
 

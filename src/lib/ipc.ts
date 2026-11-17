@@ -243,6 +243,38 @@ export function dialogTitle(dialog: Dialog): string {
   return dialog.title || "Без названия";
 }
 
+/** Mirrors `PollAnswer` in src-tauri/src/store/chats.rs. */
+export type PollAnswer = {
+  text: string;
+  /** Base64 option bytes; a vote sends them back verbatim. */
+  option: string;
+  voters: number;
+  /** The signed-in user voted for this answer. */
+  chosen: boolean;
+  /** Quiz: this is the correct answer. */
+  correct: boolean;
+};
+
+/** Mirrors `PollData` in src-tauri/src/store/chats.rs. */
+export type PollData = {
+  pollId: number;
+  question: string;
+  answers: PollAnswer[];
+  totalVoters: number;
+  closed: boolean;
+  publicVoters: boolean;
+  multipleChoice: boolean;
+  quiz: boolean;
+  /** Results stay hidden until the poll closes (creators excepted). */
+  hideResultsUntilClose: boolean;
+  /** The signed-in user created this poll. */
+  creator: boolean;
+  /** The server sent a non-empty results list. */
+  hasResults: boolean;
+  /** Quiz explanation, shown once the results are visible. */
+  solution: string;
+};
+
 /** Mirrors `MessageRow` in src-tauri/src/store/chats.rs. */
 export type Message = {
   id: number;
@@ -284,6 +316,8 @@ export type Message = {
   fwdName?: string;
   /** Original date of the forwarded message; 0/absent = unknown. */
   fwdDate?: number;
+  /** Poll/quiz payload when kind is "poll". */
+  poll?: PollData | null;
 };
 
 export type PeerSummary = { kind: Dialog["kind"]; title: string; photoId: string | null };
@@ -303,6 +337,9 @@ export function mergeEditedMessage(old: Message, fresh: Message): Message {
     // upsert preserves it the same way).
     fwdName: old.fwdName ?? fresh.fwdName,
     fwdDate: old.fwdDate || fresh.fwdDate,
+    // A poll-update refresh carries the fresh payload; a plain edit must
+    // not drop the stored one.
+    poll: fresh.poll ?? old.poll,
   };
 }
 
@@ -471,6 +508,9 @@ export const api = {
   /** Burns a self-destructing message (irreversible; confirm in the UI). */
   burnEphemeral: (peerId: number, messageId: number) =>
     invoke<void>("burn_ephemeral", { peerId, messageId }),
+  /** Votes in a poll; options are the payload's base64 option bytes. */
+  sendVote: (peerId: number, messageId: number, options: string[]) =>
+    invoke<void>("send_vote", { peerId, messageId, options }),
   setActiveChat: (peerId: number | null) => invoke<void>("set_active_chat", { peerId }),
   setUnread: (unread: number) => invoke<void>("set_unread", { unread }),
   /** The accounts on disk, with per-account unread, never opening a session. */

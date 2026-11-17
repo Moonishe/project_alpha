@@ -644,3 +644,14 @@ pub async fn message_revisions(
 pub async fn burn_ephemeral(tg: State<'_, Telegram>, peer_id: i64, message_id: i32) -> Done {
     chats::burn_ephemeral(&tg, peer_id, message_id).await
 }
+
+/// Votes in a poll; `options` are base64 option bytes from the payload.
+#[tauri::command]
+pub async fn send_vote(
+    tg: State<'_, Telegram>,
+    peer_id: i64,
+    message_id: i32,
+    options: Vec<String>,
+) -> Done {
+    actions::send_vote(&tg, peer_id, message_id, options).await
+}
