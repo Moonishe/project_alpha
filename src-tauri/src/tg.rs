@@ -1330,6 +1330,7 @@ impl Accounts {
             connection.client.clone(),
             receiver,
             Arc::clone(&connection.db),
+            Arc::clone(&connection.session),
             Arc::clone(&account.ui),
             Arc::clone(&self.settings),
             media_dir(&self.cache_dir, slot),

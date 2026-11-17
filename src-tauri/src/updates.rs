@@ -20,6 +20,7 @@ use crate::chats::{self, PeerSummary};
 use crate::media_copy;
 use crate::settings::Settings;
 use crate::store::Db;
+use crate::store::session::SqliteSession;
 use crate::store::chats::{self as cache, MessageRow, Presence};
 
 /// Updates arriving within this window travel to the window as one batch,
@@ -242,6 +243,7 @@ pub async fn run(
     client: Client,
     receiver: mpsc::Receiver<UpdatesLike>,
     db: Db,
+    session: Arc<SqliteSession>,
     ui: Arc<UiSink>,
     settings: Arc<Settings>,
     cache_dir: PathBuf,
@@ -290,7 +292,7 @@ pub async fn run(
             events.push(UiEvent::Connection { online: true });
         }
         events.extend(apply(
-            &db, first, &client, &settings, &cache_dir, &downloads,
+            &db, first, &client, &session, &settings, &cache_dir, &downloads,
         ));
         notify_new(&ui, &db, &events);
         // Gather whatever else arrives right away into the same batch.
@@ -299,7 +301,7 @@ pub async fn run(
                 Ok(Ok(update)) => {
                     let start = events.len();
                     events.extend(apply(
-                        &db, update, &client, &settings, &cache_dir, &downloads,
+                        &db, update, &client, &session, &settings, &cache_dir, &downloads,
                     ));
                     notify_new(&ui, &db, &events[start..]);
                 }
@@ -360,6 +362,7 @@ fn apply(
     db: &Db,
     update: Update,
     client: &Client,
+    session: &Arc<SqliteSession>,
     settings: &Settings,
     cache_dir: &Path,
     downloads: &Arc<Semaphore>,
@@ -427,6 +430,7 @@ fn apply(
                 for (target_peer, target_ids) in targets {
                     let client = client.clone();
                     let db = Arc::clone(db);
+                    let session = Arc::clone(session);
                     let cache_dir = cache_dir.to_path_buf();
                     let downloads = Arc::clone(downloads);
                     tauri::async_runtime::spawn(async move {
@@ -434,6 +438,7 @@ fn apply(
                             &client,
                             &cache_dir,
                             &db,
+                            &session,
                             &downloads,
                             target_peer,
                             &target_ids,
