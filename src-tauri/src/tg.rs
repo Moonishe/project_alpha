@@ -49,8 +49,9 @@ const PARALLEL_DOWNLOADS: usize = 4;
 /// costs one sweep over the accounts' databases, not one per message.
 const UNREAD_EVERY: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Serialize, Default)]
+#[derive(Clone, Serialize, Default, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct Me {
     pub id: i64,
     pub name: String,
@@ -61,8 +62,9 @@ pub struct Me {
 }
 
 /// One row of the frontend's account list.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct AccountInfo {
     pub slot: String,
     pub user_id: i64,
@@ -114,8 +116,9 @@ impl From<&AccountFile> for Me {
 }
 
 /// Which screen the frontend should show.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, ts_rs::TS)]
 #[serde(tag = "stage", rename_all = "camelCase")]
+#[ts(export)]
 pub enum UiState {
     NeedKeys,
     NeedPhone,

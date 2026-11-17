@@ -417,8 +417,9 @@ async fn forward_without_author(
 }
 
 /// One row of the contacts list.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct Contact {
     /// Also the ID of the private chat with them.
     pub id: i64,
@@ -763,10 +764,13 @@ pub fn parse_video(value: &str) -> Option<(u64, i32, i32)> {
 }
 
 /// A chat found by its public @username.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct FoundChat {
     pub id: i64,
+    // Same closed value set as DialogRow.kind.
+    #[ts(type = "\"user\" | \"saved\" | \"group\" | \"channel\"")]
     pub kind: String,
     pub title: String,
     pub photo_id: Option<String>,
@@ -834,8 +838,9 @@ pub async fn search_chat(
 }
 
 /// A message found by the global search, with the chat it is in.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct FoundMessage {
     pub message: MessageRow,
     pub peer: chats::PeerSummary,
