@@ -96,6 +96,9 @@ pub struct MessageRow {
     /// without the field still deserialize.
     #[serde(default)]
     pub ephemeral: bool,
+    /// Base64 of Telegram's stripped thumbnail (instant blurry placeholder).
+    #[serde(default)]
+    pub stripped: Option<String>,
 }
 
 /// One span of formatting or a link inside a message text.
@@ -619,9 +622,9 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
             "INSERT INTO messages (
                 peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions,
-                reply_to_id, entities, web, duration, ephemeral, deleted, deleted_at, media_path)
+                reply_to_id, entities, web, duration, ephemeral, deleted, deleted_at, media_path, stripped)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
              ON CONFLICT(peer_id, id) DO UPDATE SET
                 sender_id = excluded.sender_id,
                 sender_name = excluded.sender_name,
@@ -644,7 +647,8 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
                 ephemeral = excluded.ephemeral,
                 deleted = messages.deleted,
                 deleted_at = messages.deleted_at,
-                media_path = messages.media_path",
+                media_path = messages.media_path,
+                stripped = COALESCE(excluded.stripped, messages.stripped)",
         )?;
     for row in rows {
         stmt.execute(params![
@@ -672,6 +676,7 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
             row.deleted,
             row.deleted_at,
             row.media_path,
+            row.stripped,
         ])?;
     }
     Ok(())
@@ -880,7 +885,7 @@ pub fn load_messages(
     let mut stmt = conn.prepare_cached(
         "SELECT id, peer_id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions, reply_to_id, entities, web, duration,
-                ephemeral, deleted, deleted_at, media_path
+                ephemeral, deleted, deleted_at, media_path, stripped
          FROM messages WHERE peer_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
     )?;
     stmt.query_map(
@@ -913,6 +918,7 @@ pub fn load_messages(
                 deleted: row.get(21)?,
                 deleted_at: row.get(22)?,
                 media_path: row.get(23)?,
+                stripped: row.get(24)?,
             })
         },
     )?
@@ -972,6 +978,7 @@ mod tests {
             deleted_at: None,
             media_path: None,
             ephemeral: false,
+            stripped: None,
         }
     }
 
