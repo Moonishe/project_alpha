@@ -244,6 +244,7 @@ pub async fn run(
     receiver: mpsc::Receiver<UpdatesLike>,
     db: Db,
     session: Arc<SqliteSession>,
+    self_id: i64,
     ui: Arc<UiSink>,
     settings: Arc<Settings>,
     cache_dir: PathBuf,
@@ -293,14 +294,14 @@ pub async fn run(
             online.store(true, Ordering::Relaxed);
             events.push(UiEvent::Connection { online: true });
         }
-        events.extend(apply(&mut ops, &mut media, first, &settings));
+        events.extend(apply(&mut ops, &mut media, first, &settings, self_id));
         notify_new(&ui, &db, &events);
         // Gather whatever else arrives right away into the same batch.
         while events.len() < MAX_BATCH {
             match timeout(BATCH_WINDOW, stream.next()).await {
                 Ok(Ok(update)) => {
                     let start = events.len();
-                    events.extend(apply(&mut ops, &mut media, update, &settings));
+                    events.extend(apply(&mut ops, &mut media, update, &settings, self_id));
                     notify_new(&ui, &db, &events[start..]);
                 }
                 _ => break,
@@ -380,6 +381,7 @@ fn apply(
     media: &mut Vec<(Option<i64>, Vec<i32>)>,
     update: Update,
     settings: &Settings,
+    self_id: i64,
 ) -> Option<UiEvent> {
     match update {
         Update::NewMessage(message) => {
@@ -416,13 +418,13 @@ fn apply(
             }
             Some(UiEvent::Deleted { peer_id, ids })
         }
-        Update::Raw(raw) => raw_event(ops, raw.raw, settings),
+        Update::Raw(raw) => raw_event(ops, raw.raw, settings, self_id),
         _ => None,
     }
 }
 
 /// Updates grammers has no wrapper for yet.
-fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Settings) -> Option<UiEvent> {
+fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Settings, self_id: i64) -> Option<UiEvent> {
     use tl::enums::Update as U;
     match update {
         U::ReadHistoryOutbox(read) => {
@@ -499,10 +501,53 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
             }
             None
         }
+        U::ChannelParticipant(upd) => {
+            // Kicked from (or left) a channel/supergroup: the participant
+            // update names us and drops or bans our membership. The plain
+            // updateChannel carries only an id in this TL layer, so THIS is
+            // the kick signal — archiving on every channel event would be
+            // wrong.
+            if settings.get().cache_removed_chats
+                && upd.user_id == self_id
+                && upd.prev_participant.is_some()
+                && matches!(
+                    upd.new_participant,
+                    None
+                        | Some(tl::enums::ChannelParticipant::Banned(_))
+                        | Some(tl::enums::ChannelParticipant::Left(_))
+                )
+            {
+                if let Some(peer_id) = PeerId::channel(upd.channel_id).map(chats::dialog_id) {
+                    ops.push(CacheOp::Archive { peer_id });
+                }
+            }
+            None
+        }
+        U::ChatParticipant(upd) => {
+            // Same for basic groups: our membership vanished.
+            if settings.get().cache_removed_chats
+                && upd.user_id == self_id
+                && upd.prev_participant.is_some()
+                && upd.new_participant.is_none()
+            {
+                if let Some(peer_id) = PeerId::chat(upd.chat_id).map(chats::dialog_id) {
+                    ops.push(CacheOp::Archive { peer_id });
+                }
+            }
+            None
+        }
+        U::ChatParticipantDelete(upd) => {
+            // The legacy removal update for basic groups.
+            if settings.get().cache_removed_chats && upd.user_id == self_id {
+                if let Some(peer_id) = PeerId::chat(upd.chat_id).map(chats::dialog_id) {
+                    ops.push(CacheOp::Archive { peer_id });
+                }
+            }
+            None
+        }
         _ => None,
     }
 }
-
 /// What the other side is doing, as the window words it.
 fn typing_action(action: &tl::enums::SendMessageAction) -> &'static str {
     use tl::enums::SendMessageAction as A;
