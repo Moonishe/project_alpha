@@ -1,0 +1,43 @@
+// Compile-time guard: the hand-written mirrors in ipc.ts must stay structurally
+// identical to the types ts-rs generates from Rust (generated-types.ts). Rust is
+// the source of truth — if a field is added, removed, renamed or retyped on the
+// Rust side, regeneration changes generated-types.ts and one of the assertions
+// below stops holding, breaking `npm run check`. That is the whole point: the
+// "Rust added a field, TS never heard about it" bug class cannot pass the gate.
+//
+// Regenerate after Rust IPC changes:
+//   cargo test --lib --manifest-path src-tauri/Cargo.toml
+//   node scripts/merge-bindings.mjs
+import type * as ipc from "./ipc";
+import type * as gen from "./generated-types";
+
+// Mutual assignability, wrapped in tuples so a union is compared as a whole
+// instead of distributing over its members.
+type Eq<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+type Assert<T extends true> = T;
+
+// One assertion per IPC type. The manual name and the Rust name differ for the
+// two row types (Dialog/DialogRow, Message/MessageRow); the rest share a name.
+type _Dialog = Assert<Eq<ipc.Dialog, gen.DialogRow>>;
+type _Message = Assert<Eq<ipc.Message, gen.MessageRow>>;
+type _UiEvent = Assert<Eq<ipc.UiEvent, gen.UiEvent>>;
+type _UiState = Assert<Eq<ipc.UiState, gen.UiState>>;
+type _AppSettings = Assert<Eq<ipc.AppSettings, gen.AppSettings>>;
+type _Presence = Assert<Eq<ipc.Presence, gen.Presence>>;
+type _Reaction = Assert<Eq<ipc.Reaction, gen.Reaction>>;
+type _Entity = Assert<Eq<ipc.Entity, gen.Entity>>;
+type _WebPreview = Assert<Eq<ipc.WebPreview, gen.WebPreview>>;
+type _PeerSummary = Assert<Eq<ipc.PeerSummary, gen.PeerSummary>>;
+type _PeerInfo = Assert<Eq<ipc.PeerInfo, gen.PeerInfo>>;
+type _Folder = Assert<Eq<ipc.Folder, gen.Folder>>;
+type _AccountInfo = Assert<Eq<ipc.AccountInfo, gen.AccountInfo>>;
+type _Me = Assert<Eq<ipc.Me, gen.Me>>;
+type _Contact = Assert<Eq<ipc.Contact, gen.Contact>>;
+type _FoundChat = Assert<Eq<ipc.FoundChat, gen.FoundChat>>;
+type _FoundMessage = Assert<Eq<ipc.FoundMessage, gen.FoundMessage>>;
+type _DialogPage = Assert<Eq<ipc.DialogPage, gen.DialogPage>>;
+type _UiEventEnvelope = Assert<Eq<ipc.UiEventEnvelope, gen.UiEventEnvelope>>;
+type _ReadReceipt = Assert<Eq<ipc.ReadReceipt, gen.ReadReceipt>>;
+type _LastSeen = Assert<Eq<ipc.LastSeen, gen.LastSeen>>;
+type _Revision = Assert<Eq<ipc.Revision, gen.Revision>>;
+type _UiError = Assert<Eq<ipc.UiError, gen.UiError>>;
