@@ -507,20 +507,97 @@ impl Accounts {
     /// Connects every account found on disk, so all of them are online (and
     /// ringing) from the start — with the window closed to the tray too.
     pub async fn connect_all(&self) {
-        let mut inner = self.inner.lock().await;
-        // Task 10 migrates a legacy single-account install into the layout;
-        // until then only directories under accounts/ count.
-        for slot in self.known_slots() {
-            let account = self.ensure_account(&mut inner, &slot);
-            if account.connection.is_none() {
-                // `current_for` asks Telegram whether the stored session
-                // still authorizes; a revoked one is simply asked to log in
-                // again, and never gets an update task.
-                let _ = self.current_for(&mut inner, &slot).await;
+        let Some(app) = self.app.get().cloned() else {
+            // No app handle (tests): the sequential path, as before.
+            let mut inner = self.inner.lock().await;
+            for slot in self.known_slots() {
+                let account = self.ensure_account(&mut inner, &slot);
+                if account.connection.is_none() {
+                    let _ = self.current_for(&mut inner, &slot).await;
+                }
             }
+            self.pick_active(&mut inner);
+            updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
+            return;
+        };
+        // Parallel startup: each account's server round-trips run outside
+        // the manager lock, so N accounts cost one round-trip of latency,
+        // not N.
+        let mut tasks = Vec::new();
+        for slot in self.known_slots() {
+            let app = app.clone();
+            tasks.push(async_runtime::spawn(async move {
+                use tauri::Manager;
+                if let Some(tg) = app.try_state::<Telegram>() {
+                    tg.connect_slot(&slot).await;
+                }
+            }));
         }
+        for task in tasks {
+            let _ = task.await;
+        }
+        let mut inner = self.inner.lock().await;
         self.pick_active(&mut inner);
         updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
+    }
+
+    /// One account's startup path: prepare the connection under the lock,
+    /// ask the server OUTSIDE it, store the result under the lock again.
+    /// The interactive path (`current_for`) holds the lock across its
+    /// awaits; this one must not, or parallel startup serializes on the
+    /// mutex. Login flows are left to `state()` when the window asks.
+    async fn connect_slot(&self, slot: &str) {
+        let prepared = {
+            let mut inner = self.inner.lock().await;
+            let account = self.ensure_account(&mut inner, slot);
+            if account.connection.is_some() {
+                return;
+            }
+            match self.connect(&mut inner, slot) {
+                Ok(connection) => Some((connection.client.clone(), Arc::clone(&connection.session))),
+                Err(_) => None,
+            }
+        };
+        let Some((client, session)) = prepared else { return };
+        // Nobody ever logged in here: the window's state() shows the login.
+        if !session.has_auth_key() {
+            return;
+        }
+        let authorized = match client.is_authorized().await {
+            Ok(authorized) => authorized,
+            Err(_) => {
+                // Offline: serve the cached identity; the update task's
+                // supervisor rebuilds the connection when the network returns.
+                let Some(me) = read_account_file(&account_dir(&self.data_dir, slot)) else {
+                    return;
+                };
+                let mut inner = self.inner.lock().await;
+                if let Some(connection) = inner
+                    .accounts
+                    .get_mut(slot)
+                    .and_then(|account| account.connection.as_mut())
+                {
+                    connection.me = Some(Me::from(&me));
+                }
+                self.start_updates(&mut inner, slot);
+                return;
+            }
+        };
+        if !authorized {
+            return;
+        }
+        let Ok(me) = self.fetch_me(&client).await else { return };
+        let mut inner = self.inner.lock().await;
+        if let Some(connection) = inner
+            .accounts
+            .get_mut(slot)
+            .and_then(|account| account.connection.as_mut())
+        {
+            connection.me = Some(me.clone());
+        }
+        self.start_updates(&mut inner, slot);
+        let _ = write_account_file(&account_dir(&self.data_dir, slot), &AccountFile::from(&me));
+        self.refresh_unread(&mut inner);
     }
 
     /// Applies a proxy change immediately: a SenderPool fixes its

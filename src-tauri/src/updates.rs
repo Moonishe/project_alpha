@@ -270,8 +270,11 @@ pub async fn run(
     online: Arc<std::sync::atomic::AtomicBool>,
     on_unread: impl Fn() + Send + 'static,
 ) {
-    // Missed messages are not replayed: every chat is refetched when opened.
-    let configuration = UpdatesConfiguration { catch_up: false };
+    // Catch up on what arrived while offline: the message box loads the
+    // stored update state and replays the difference, so the cache (and the
+    // tray counters) stay honest without opening every chat. The batched
+    // writes below absorb the replay flood in one transaction per window.
+    let configuration = UpdatesConfiguration { catch_up: true };
     let mut stream = match client.stream_updates(receiver, configuration).await {
         Ok(stream) => stream,
         Err(_) => {
