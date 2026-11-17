@@ -408,24 +408,10 @@ fn decode_reactions(text: &str) -> Vec<Reaction> {
     serde_json::from_str(text).unwrap_or_default()
 }
 
-/// Whether notifications are off for a chat; `None` when the chat is not
-/// in the cached list.
-pub fn is_muted(conn: &Connection, peer_id: i64) -> Option<bool> {
-    conn.query_row("SELECT muted FROM dialogs WHERE peer_id = ?1", [peer_id], |row| row.get(0))
-        .ok()
-}
-
-/// The chat's name as the list shows it, when the chat is in the list.
-pub fn dialog_title(conn: &Connection, peer_id: i64) -> Option<String> {
-    conn.query_row("SELECT title FROM dialogs WHERE peer_id = ?1", [peer_id], |row| row.get(0))
-        .ok()
-        .filter(|title: &String| !title.is_empty())
-}
-
-/// `is_muted` and `dialog_title` in one query: the notification path needs
-/// both for every incoming message, and two round-trips would double the
-/// time the shared cache connection stays locked. `None`s mean "not in the
-/// cached list"; an empty title is `None` too, like `dialog_title` filters it.
+/// The chat's muted flag and title in one query: the notification path
+/// needs both for every incoming message, and two round-trips would double
+/// the time the shared cache connection stays locked. `None`s mean "not in
+/// the cached list"; an empty title is `None` too.
 pub fn muted_and_title(conn: &Connection, peer_id: i64) -> (Option<bool>, Option<String>) {
     let row = conn
         .query_row(
