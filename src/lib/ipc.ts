@@ -667,7 +667,8 @@ export function formatListDate(unixSeconds: number): string {
     : shortDayFormat.format(unixSeconds * 1000);
 }
 
-/** Channels and supergroups number their messages per chat; elsewhere IDs are account-wide. */
+/** Channels and supergroups number their messages per chat; elsewhere IDs are account-wide.
+ * Mirror of the Rust single source of truth: store/chats.rs CHANNEL_ID_CEILING. */
 export function hasOwnMessageIds(peerId: number): boolean {
   return peerId <= -1_000_000_000_000;
 }

@@ -373,19 +373,13 @@ fn read_peer(conn: &Connection, peer: PeerId) -> rusqlite::Result<Option<PeerInf
     };
     let row = match peer.bot_api_dialog_id() {
         Some(peer_id) => conn
-            .query_row(
-                "SELECT peer_id, hash, subtype FROM peer_info WHERE peer_id = ?1",
-                [peer_id],
-                map_row,
-            )
+            .prepare_cached("SELECT peer_id, hash, subtype FROM peer_info WHERE peer_id = ?1")?
+            .query_row([peer_id], map_row)
             .optional()?,
         // `PeerId::self_user()` has no numeric ID: find the row flagged as self.
         None => conn
-            .query_row(
-                "SELECT peer_id, hash, subtype FROM peer_info WHERE subtype & ?1 LIMIT 1",
-                [USER_SELF],
-                map_row,
-            )
+            .prepare_cached("SELECT peer_id, hash, subtype FROM peer_info WHERE subtype & ?1 LIMIT 1")?
+            .query_row([USER_SELF], map_row)
             .optional()?,
     };
 
@@ -416,10 +410,8 @@ fn write_peer(conn: &Connection, peer: &PeerInfo) -> rusqlite::Result<()> {
     let Some(peer_id) = peer.id().bot_api_dialog_id() else {
         return Ok(());
     };
-    conn.execute(
-        "INSERT OR REPLACE INTO peer_info VALUES (?1, ?2, ?3)",
-        params![peer_id, peer.auth().map(PeerAuth::hash), subtype_of(peer)],
-    )?;
+    conn.prepare_cached("INSERT OR REPLACE INTO peer_info VALUES (?1, ?2, ?3)")?
+        .execute(params![peer_id, peer.auth().map(PeerAuth::hash), subtype_of(peer)])?;
     Ok(())
 }
 

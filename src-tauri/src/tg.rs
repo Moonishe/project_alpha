@@ -1721,6 +1721,19 @@ impl Accounts {
         }
     }
 
+    /// Keeps the WAL files bounded: nothing checkpointed them before, so a
+    /// long-running session grew the -wal sidecar without limit. PASSIVE
+    /// never blocks writers; a busy database simply checkpoints next time.
+    pub fn checkpoint_caches(&self) {
+        for slot in self.known_slots() {
+            if let Ok(db) = store::open_light(account_dir(&self.data_dir, &slot).join(DB_FILE)) {
+                if let Ok(conn) = db.lock() {
+                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                }
+            }
+        }
+    }
+
     /// Bytes of downloaded pictures, avatars and media kept on disk, for
     /// the active account's cache tree.
     pub fn cache_size(&self) -> u64 {

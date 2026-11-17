@@ -639,7 +639,7 @@ fn spawn_media_copies(
                         match conn
                             .query_row(
                                 "SELECT peer_id FROM messages WHERE id = ?1 AND peer_id > ?2",
-                                params![id, -1_000_000_000_000_i64],
+                                params![id, cache::CHANNEL_ID_CEILING],
                                 |row| row.get::<_, i64>(0),
                             )
                             .optional()

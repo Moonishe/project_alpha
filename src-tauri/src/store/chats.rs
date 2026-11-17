@@ -346,10 +346,10 @@ pub fn forget_chat(conn: &mut Connection, peer_id: i64) -> rusqlite::Result<()> 
 /// unread. `removed = 1` marks the row as locally kept, so a full dialog
 /// resync (`save_dialogs` with `preserve_removed`) spares it.
 pub fn archive_chat(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE dialogs SET removed = 1, archived = 1, unread = 0, unread_reactions = 0, pinned = 0 WHERE peer_id = ?1",
-        [peer_id],
-    )
+    )?
+    .execute([peer_id])
     .map(|_| ())
 }
 
@@ -364,13 +364,11 @@ pub fn mark_dialog_removed(conn: &Connection, peer_id: i64) -> rusqlite::Result<
 /// (`removed = 1`). `false` for live chats and for peers not in the cached
 /// list at all, so callers can gate on it without an extra existence check.
 pub fn dialog_is_removed(conn: &Connection, peer_id: i64) -> bool {
-    conn.query_row(
-        "SELECT removed FROM dialogs WHERE peer_id = ?1",
-        [peer_id],
-        |row| row.get::<_, i64>(0),
-    )
-    .map(|removed| removed != 0)
-    .unwrap_or(false)
+    conn.prepare_cached("SELECT removed FROM dialogs WHERE peer_id = ?1")
+        .ok()
+        .and_then(|mut stmt| stmt.query_row([peer_id], |row| row.get::<_, i64>(0)).ok())
+        .map(|removed| removed != 0)
+        .unwrap_or(false)
 }
 
 /// Replaces the reactions shown under one message.
@@ -380,10 +378,8 @@ pub fn set_reactions(
     id: i32,
     reactions: &[Reaction],
 ) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE messages SET reactions = ?3 WHERE peer_id = ?1 AND id = ?2",
-        params![peer_id, id, encode_reactions(reactions)],
-    )?;
+    conn.prepare_cached("UPDATE messages SET reactions = ?3 WHERE peer_id = ?1 AND id = ?2")?
+        .execute(params![peer_id, id, encode_reactions(reactions)])?;
     Ok(())
 }
 
@@ -413,14 +409,15 @@ fn decode_reactions(text: &str) -> Vec<Reaction> {
 /// the time the shared cache connection stays locked. `None`s mean "not in
 /// the cached list"; an empty title is `None` too.
 pub fn muted_and_title(conn: &Connection, peer_id: i64) -> (Option<bool>, Option<String>) {
-    let row = conn
-        .query_row(
-            "SELECT muted, title FROM dialogs WHERE peer_id = ?1",
-            [peer_id],
-            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?)),
-        )
-        .optional()
-        .unwrap_or(None);
+    let row = match conn.prepare_cached("SELECT muted, title FROM dialogs WHERE peer_id = ?1") {
+        Ok(mut stmt) => stmt
+            .query_row([peer_id], |row| {
+                Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()
+            .unwrap_or(None),
+        Err(_) => None,
+    };
     match row {
         Some((muted, title)) => (Some(muted), (!title.is_empty()).then_some(title)),
         None => (None, None),
@@ -428,16 +425,15 @@ pub fn muted_and_title(conn: &Connection, peer_id: i64) -> (Option<bool>, Option
 }
 
 pub fn set_muted(conn: &Connection, peer_id: i64, muted: bool) -> rusqlite::Result<()> {
-    conn.execute("UPDATE dialogs SET muted = ?2 WHERE peer_id = ?1", params![peer_id, muted])?;
+    conn.prepare_cached("UPDATE dialogs SET muted = ?2 WHERE peer_id = ?1")?
+        .execute(params![peer_id, muted])?;
     Ok(())
 }
 
 /// Records that the other side read own messages up to `max_id`.
 pub fn set_read_outbox(conn: &Connection, peer_id: i64, max_id: i32) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE dialogs SET read_outbox = MAX(read_outbox, ?2) WHERE peer_id = ?1",
-        params![peer_id, max_id],
-    )?;
+    conn.prepare_cached("UPDATE dialogs SET read_outbox = MAX(read_outbox, ?2) WHERE peer_id = ?1")?
+        .execute(params![peer_id, max_id])?;
     Ok(())
 }
 
@@ -470,7 +466,7 @@ const DIALOG_COLUMNS: &str =
      read_outbox, unread_reactions, last_id, muted, contact, bot";
 
 pub fn load_dialogs(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT {DIALOG_COLUMNS} FROM dialogs ORDER BY position"
     ))?;
     stmt.query_map([], map_dialog_row)?.collect()
@@ -480,24 +476,23 @@ pub fn load_dialogs(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
 /// page of a full resync appends them so the window's list shows them right
 /// away — without waiting for a restart.
 pub fn load_removed(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT {DIALOG_COLUMNS} FROM dialogs WHERE removed = 1 ORDER BY position"
     ))?;
     stmt.query_map([], map_dialog_row)?.collect()
 }
 
 pub fn clear_unread(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
-    conn.execute("UPDATE dialogs SET unread = 0 WHERE peer_id = ?1", [peer_id])?;
+    conn.prepare_cached("UPDATE dialogs SET unread = 0 WHERE peer_id = ?1")?
+        .execute([peer_id])?;
     Ok(())
 }
 
 /// Marks whether the chat's zero unread is a local ghost-mode truth the
 /// server does not know about (see `save_dialogs`' resync preservation).
 pub fn set_ghost_read(conn: &Connection, peer_id: i64, on: bool) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE dialogs SET ghost_read = ?2 WHERE peer_id = ?1",
-        params![peer_id, on],
-    )?;
+    conn.prepare_cached("UPDATE dialogs SET ghost_read = ?2 WHERE peer_id = ?1")?
+        .execute(params![peer_id, on])?;
     Ok(())
 }
 
@@ -506,20 +501,16 @@ pub fn set_ghost_read(conn: &Connection, peer_id: i64, on: bool) -> rusqlite::Re
 /// state: the chat is genuinely unread again. No row means the chat is not
 /// cached yet; the next dialog sync brings it with the server's count.
 pub fn bump_unread(conn: &Connection, peer_id: i64, delta: i32) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE dialogs SET unread = MAX(0, unread + ?2), ghost_read = 0 WHERE peer_id = ?1",
-        params![peer_id, delta],
-    )?;
+    conn.prepare_cached("UPDATE dialogs SET unread = MAX(0, unread + ?2), ghost_read = 0 WHERE peer_id = ?1")?
+        .execute(params![peer_id, delta])?;
     Ok(())
 }
 
 /// The user read the chat on another device: the server knows now, so both
 /// the counter and the ghost marker reset.
 pub fn note_read_inbox(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE dialogs SET unread = 0, ghost_read = 0 WHERE peer_id = ?1",
-        [peer_id],
-    )?;
+    conn.prepare_cached("UPDATE dialogs SET unread = 0, ghost_read = 0 WHERE peer_id = ?1")?
+        .execute([peer_id])?;
     Ok(())
 }
 
@@ -527,21 +518,19 @@ pub fn note_read_inbox(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> 
 /// unmarking clears it. Persisted so the tray total knows the mark even
 /// with the window closed.
 pub fn mark_dialog_unread(conn: &Connection, peer_id: i64, on: bool) -> rusqlite::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE dialogs SET unread = CASE WHEN ?2 THEN MAX(unread, 1) ELSE 0 END
          WHERE peer_id = ?1",
-        params![peer_id, on],
-    )?;
+    )?
+    .execute(params![peer_id, on])?;
     Ok(())
 }
 
 /// The archive move, cached locally so the tray total (which skips archived
 /// chats) follows the UI action before the next dialog sync.
 pub fn set_archived(conn: &Connection, peer_id: i64, archived: bool) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE dialogs SET archived = ?2 WHERE peer_id = ?1",
-        params![peer_id, archived],
-    )?;
+    conn.prepare_cached("UPDATE dialogs SET archived = ?2 WHERE peer_id = ?1")?
+        .execute(params![peer_id, archived])?;
     Ok(())
 }
 
@@ -549,13 +538,10 @@ pub fn set_archived(conn: &Connection, peer_id: i64, archived: bool) -> rusqlite
 /// number. Muted and archived chats stay out of it, exactly like the
 /// frontend's own badge sum.
 pub fn unread_unmuted(conn: &Connection) -> rusqlite::Result<u32> {
-    conn.query_row(
-        "SELECT COALESCE(SUM(unread), 0) FROM dialogs WHERE muted = 0 AND archived = 0",
-        [],
-        |row| {
+    conn.prepare_cached("SELECT COALESCE(SUM(unread), 0) FROM dialogs WHERE muted = 0 AND archived = 0")?
+        .query_row([], |row| {
             Ok(u32::try_from(row.get::<_, i64>(0)?).unwrap_or(u32::MAX))
-        },
-    )
+        })
 }
 
 pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Result<()> {
@@ -688,7 +674,14 @@ pub fn sync_history_page(
 
 /// Smallest dialog ID that is not a channel or supergroup. Messages in those
 /// have per-chat IDs; everywhere else IDs are unique across the account.
-const CHANNEL_ID_CEILING: i64 = -1_000_000_000_000;
+/// THE single source of truth for the two ID spaces — the TS mirror is
+/// `hasOwnMessageIds` in src/lib/ipc.ts; keep them in sync.
+pub const CHANNEL_ID_CEILING: i64 = -1_000_000_000_000;
+
+/// Whether a dialog ID belongs to a channel/supergroup (per-chat message IDs).
+pub fn is_channel_peer(peer_id: i64) -> bool {
+    peer_id <= CHANNEL_ID_CEILING
+}
 
 /// Current unix time in seconds, for stamping deletions.
 fn unix_now() -> i64 {
@@ -778,21 +771,20 @@ pub fn delete_messages_inner(
 /// Whether `peer_id` is excepted from ghost mode: a listed chat still gets
 /// read receipts while the global switch hides them everywhere else.
 pub fn ghost_exception(conn: &Connection, peer_id: i64) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT 1 FROM ghost_exceptions WHERE peer_id = ?1",
-        [peer_id],
-        |_| Ok(()),
-    )
-    .optional()
-    .map(|found| found.is_some())
+    conn.prepare_cached("SELECT 1 FROM ghost_exceptions WHERE peer_id = ?1")?
+        .query_row([peer_id], |_| Ok(()))
+        .optional()
+        .map(|found| found.is_some())
 }
 
 /// Adds or removes the ghost-mode exception for `peer_id`.
 pub fn set_ghost_exception(conn: &mut Connection, peer_id: i64, on: bool) -> rusqlite::Result<()> {
     if on {
-        conn.execute("INSERT OR IGNORE INTO ghost_exceptions VALUES (?1)", [peer_id])?;
+        conn.prepare_cached("INSERT OR IGNORE INTO ghost_exceptions VALUES (?1)")?
+            .execute([peer_id])?;
     } else {
-        conn.execute("DELETE FROM ghost_exceptions WHERE peer_id = ?1", [peer_id])?;
+        conn.prepare_cached("DELETE FROM ghost_exceptions WHERE peer_id = ?1")?
+            .execute([peer_id])?;
     }
     Ok(())
 }
@@ -804,7 +796,7 @@ pub fn load_messages(
     before_id: Option<i32>,
     limit: usize,
 ) -> rusqlite::Result<Vec<MessageRow>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, peer_id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions, reply_to_id, entities, web, duration,
                 ephemeral, deleted, deleted_at, media_path
