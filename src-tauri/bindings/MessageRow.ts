@@ -58,4 +58,13 @@ ephemeral?: boolean,
 /**
  * Base64 of Telegram's stripped thumbnail (instant blurry placeholder).
  */
-stripped?: string | null, };
+stripped?: string | null, 
+/**
+ * Whose message this one forwards ("Переслано от …"); "" when not
+ * forwarded or the source hid its name (the UI shows a generic header).
+ */
+fwdName?: string, 
+/**
+ * Original date of the forwarded message; 0 when unknown.
+ */
+fwdDate?: number, };

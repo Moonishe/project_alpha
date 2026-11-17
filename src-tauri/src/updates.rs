@@ -806,6 +806,8 @@ mod tests {
             media_path: None,
             ephemeral: false,
             stripped: None,
+            fwd_name: String::new(),
+            fwd_date: 0,
         }
     }
 

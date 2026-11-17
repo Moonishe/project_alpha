@@ -135,6 +135,22 @@ describe("mergeEditedMessage", () => {
     expect(merged.deleted).toBe(false);
     expect(merged.mediaPath).toBeNull();
   });
+  it("keeps the forward header when the fresh edit lacks it", () => {
+    const old = message(1, { fwdName: "Ann", fwdDate: 1_700_000_000 });
+    const fresh = message(1, { text: "new", edited: true });
+    const merged = mergeEditedMessage(old, fresh);
+    expect(merged.fwdName).toBe("Ann");
+    expect(merged.fwdDate).toBe(1_700_000_000);
+    // Like `stripped`, the stored header wins over the fresh row's copy:
+    // the merge is conservative (the DB upsert is the replacing path).
+    const both = mergeEditedMessage(old, message(1, { fwdName: "Bob", fwdDate: 1_800_000_000 }));
+    expect(both.fwdName).toBe("Ann");
+    expect(both.fwdDate).toBe(1_700_000_000);
+    // No stored header: the fresh one shows.
+    const plain = mergeEditedMessage(message(1), message(1, { fwdName: "Bob", fwdDate: 1_800_000_000 }));
+    expect(plain.fwdName).toBe("Bob");
+    expect(plain.fwdDate).toBe(1_800_000_000);
+  });
 });
 
 describe("dialog batch helpers", () => {
