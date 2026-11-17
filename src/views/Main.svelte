@@ -1018,6 +1018,16 @@
   async function logoutAccount(account: AccountInfo) {
     try {
       const next = await api.accountsLogout(account.slot);
+      // The logged-out account's drafts must not survive logout.
+      const prefix = `${account.slot}:`;
+      drafts = Object.fromEntries(
+        Object.entries(drafts).filter(([key]) => !key.startsWith(prefix)),
+      );
+      try {
+        localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
+      } catch {
+        // Kept for this session only.
+      }
       if (account.slot === activeSlot) {
         // The active account is gone: show whatever the backend picked next.
         closeOverlays();
