@@ -307,17 +307,13 @@ pub async fn message_image(tg: &Telegram, peer_id: i64, message_id: i32) -> Resu
     }
 
     let handles = tg.handles().await?;
-    let peer = resolve_peer(&handles, peer_id).await?;
-    let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
+    // Coalesced per peer: a chat full of photos shares one round-trip.
     // Refetching the message also yields a fresh file reference.
-    let message = handles
-        .client
-        .get_messages_by_id(peer, &[message_id])
+    let message = tg
+        .fetch_message_coalesced(&handles, peer_id, message_id)
         .await?
-        .into_iter()
-        .next()
-        .flatten()
         .ok_or_else(no_picture)?;
+    let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
     // TTL media has no `image` source by default; when the user opted into
     // keeping it, lift the TTL gate so the picture is fetched like any other.
     let allow_ttl = allow_ephemeral_download(&tg.settings.get());
