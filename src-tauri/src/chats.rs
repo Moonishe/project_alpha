@@ -1292,6 +1292,21 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         .image
         .as_ref()
         .map_or((0, 0), |image| (image.width, image.height));
+    // Forward header: the display name folds from_name / post_author /
+    // saved_from_name (whichever the server sent). Only from_id present →
+    // "" stays: the UI shows the generic header; resolving the peer would
+    // need a session lookup this pure mapping must not do.
+    let (fwd_name, fwd_date) = match message.forward_header() {
+        Some(tl::enums::MessageFwdHeader::Header(header)) => (
+            header
+                .from_name
+                .or(header.post_author)
+                .or(header.saved_from_name)
+                .unwrap_or_default(),
+            i64::from(header.date),
+        ),
+        None => (String::new(), 0),
+    };
     MessageRow {
         id: message.id(),
         peer_id,
@@ -1352,6 +1367,8 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
             }),
             _ => None,
         },
+        fwd_name,
+        fwd_date,
     }
 }
 

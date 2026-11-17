@@ -111,6 +111,16 @@ pub struct MessageRow {
     // Optional on the wire: old rows predate the field; null when absent.
     #[ts(optional = nullable)]
     pub stripped: Option<String>,
+    /// Whose message this one forwards ("Переслано от …"); "" when not
+    /// forwarded or the source hid its name (the UI shows a generic header).
+    #[serde(default)]
+    // Optional on the wire: old rows predate the field.
+    #[ts(optional = nullable)]
+    pub fwd_name: String,
+    /// Original date of the forwarded message; 0 when unknown.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub fwd_date: i64,
 }
 
 /// One span of formatting or a link inside a message text.
@@ -648,9 +658,10 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
             "INSERT INTO messages (
                 peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions,
-                reply_to_id, entities, web, duration, ephemeral, deleted, deleted_at, media_path, stripped)
+                reply_to_id, entities, web, duration, ephemeral, deleted, deleted_at, media_path, stripped,
+                fwd_name, fwd_date)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
              ON CONFLICT(peer_id, id) DO UPDATE SET
                 sender_id = excluded.sender_id,
                 sender_name = excluded.sender_name,
@@ -674,7 +685,9 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
                 deleted = messages.deleted,
                 deleted_at = messages.deleted_at,
                 media_path = messages.media_path,
-                stripped = COALESCE(excluded.stripped, messages.stripped)",
+                stripped = COALESCE(excluded.stripped, messages.stripped),
+                fwd_name = COALESCE(NULLIF(excluded.fwd_name, ''), messages.fwd_name),
+                fwd_date = CASE WHEN excluded.fwd_date = 0 THEN messages.fwd_date ELSE excluded.fwd_date END",
         )?;
     for row in rows {
         stmt.execute(params![
@@ -703,6 +716,8 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
             row.deleted_at,
             row.media_path,
             row.stripped,
+            row.fwd_name,
+            row.fwd_date,
         ])?;
     }
     Ok(())
@@ -928,7 +943,7 @@ pub fn load_messages(
     let mut stmt = conn.prepare_cached(
         "SELECT id, peer_id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions, reply_to_id, entities, web, duration,
-                ephemeral, deleted, deleted_at, media_path, stripped
+                ephemeral, deleted, deleted_at, media_path, stripped, fwd_name, fwd_date
          FROM messages WHERE peer_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
     )?;
     stmt.query_map(
@@ -970,6 +985,8 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         deleted_at: row.get(22)?,
         media_path: row.get(23)?,
         stripped: row.get(24)?,
+        fwd_name: row.get(25)?,
+        fwd_date: row.get(26)?,
     })
 }
 
@@ -980,7 +997,7 @@ pub fn get_message(conn: &Connection, peer_id: i64, id: i32) -> Option<MessageRo
     conn.prepare_cached(
         "SELECT id, peer_id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions, reply_to_id, entities, web, duration,
-                ephemeral, deleted, deleted_at, media_path, stripped
+                ephemeral, deleted, deleted_at, media_path, stripped, fwd_name, fwd_date
          FROM messages WHERE peer_id = ?1 AND id = ?2",
     )
     .ok()?
@@ -1105,6 +1122,8 @@ mod tests {
             media_path: None,
             ephemeral: false,
             stripped: None,
+            fwd_name: String::new(),
+            fwd_date: 0,
         }
     }
 
@@ -1686,6 +1705,52 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].deleted, "flag survives a fresh network row");
         assert!(rows[0].deleted_at.is_some());
+    }
+
+    #[test]
+    fn forward_fields_survive_edit_and_delete() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(
+            &mut conn,
+            &[MessageRow { fwd_name: "Ann".into(), fwd_date: 1_700_000_000, ..message(1) }],
+        )
+        .unwrap();
+        // The header round-trips through the disk cache.
+        let row = get_message(&conn, 7, 1).unwrap();
+        assert_eq!(row.fwd_name, "Ann");
+        assert_eq!(row.fwd_date, 1_700_000_000);
+
+        // An edit carries no forward header (empty name, zero date): the
+        // upsert must keep the stored one, like `stripped` does.
+        save_messages(
+            &mut conn,
+            &[MessageRow { text: "edited".into(), edited: true, ..message(1) }],
+        )
+        .unwrap();
+        let row = get_message(&conn, 7, 1).unwrap();
+        assert_eq!(row.text, "edited", "the edit itself applies");
+        assert_eq!(row.fwd_name, "Ann", "fwd_name survives the edit");
+        assert_eq!(row.fwd_date, 1_700_000_000, "fwd_date survives the edit");
+
+        // Anti-delete: the row is flagged, then a live network copy arrives
+        // without the header — both the flag and the header stay.
+        mark_messages_deleted(&mut conn, None, &[1]).unwrap();
+        save_messages(&mut conn, &[message(1)]).unwrap();
+        let row = get_message(&conn, 7, 1).unwrap();
+        assert!(row.deleted, "anti-delete flag survives");
+        assert_eq!(row.fwd_name, "Ann", "fwd_name survives the deleted-row upsert");
+        assert_eq!(row.fwd_date, 1_700_000_000, "fwd_date survives the deleted-row upsert");
+
+        // A real forward header on a later row DOES replace the old one.
+        save_messages(
+            &mut conn,
+            &[MessageRow { fwd_name: "Bob".into(), fwd_date: 1_800_000_000, ..message(1) }],
+        )
+        .unwrap();
+        let row = get_message(&conn, 7, 1).unwrap();
+        assert_eq!(row.fwd_name, "Bob");
+        assert_eq!(row.fwd_date, 1_800_000_000);
     }
 
     #[test]

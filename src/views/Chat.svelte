@@ -119,6 +119,8 @@
   let saveDeleted = $state(false);
   let saveTtl = $state(false);
   let stripOnPaste = $state(true);
+  /** Show the original date in forward headers (dateOfForwardedMsg). */
+  let dateOfForwardedMsg = $state(true);
   /** AyuMode spy: when the other side last read our messages here. */
   let readAt = $state<number | null>(null);
   let loading = $state(true);
@@ -830,6 +832,7 @@
       saveDeleted = prefs.saveDeleted;
       saveTtl = prefs.saveTtl;
       stripOnPaste = prefs.stripTrackingOnPaste;
+      dateOfForwardedMsg = prefs.dateOfForwardedMsg;
       setTrackingSettings({ onOpen: prefs.stripTrackingOnOpen, onPaste: prefs.stripTrackingOnPaste });
       setShowSeconds(prefs.showSeconds);
     } catch {
@@ -1166,6 +1169,17 @@
   {/if}
 {/snippet}
 
+{#snippet fwdHeader(message: Message)}
+  {#if message.fwdName || message.fwdDate}
+    {@const fwdToday = !!message.fwdDate && dayKey(message.fwdDate) === dayKey(now)}
+    <span class="fwd"
+      >{message.fwdName ? `Переслано от ${message.fwdName}` : "Переслано"}{#if dateOfForwardedMsg && message.fwdDate} · {fwdToday
+          ? formatTime(message.fwdDate)
+          : `${formatDay(message.fwdDate)} ${formatTime(message.fwdDate)}`}{/if}</span
+    >
+  {/if}
+{/snippet}
+
 <!-- Capture phase: runs before a menu or modal closes itself and leaves the DOM. -->
 <svelte:window
   onkeydowncapture={(event) => {
@@ -1342,6 +1356,8 @@
                 <span class="q-text">{ref ? snippet(ref) : "Сообщение"}</span>
               </button>
             {/if}
+
+            {@render fwdHeader(message)}
 
             {#if pictures.length === 1}
               <div class="single">
@@ -1917,6 +1933,16 @@
     color: var(--accent);
     font-size: 13px;
     font-weight: 600;
+  }
+
+  /* Forward header: who the message came from, and (when the toggle is on)
+     the original date — today shows the time only, like the dialog list. */
+  .fwd {
+    display: block;
+    color: var(--link);
+    font-size: 13.5px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
   }
 
   /* Text and time share a line box: the time floats at the end of the last

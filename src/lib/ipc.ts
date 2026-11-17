@@ -280,6 +280,10 @@ export type Message = {
   ephemeral?: boolean;
   /** Base64 stripped thumbnail: an instant placeholder before the real one. */
   stripped?: string | null;
+  /** Forward header name («Переслано от …»); absent/"" = generic header. */
+  fwdName?: string;
+  /** Original date of the forwarded message; 0/absent = unknown. */
+  fwdDate?: number;
 };
 
 export type PeerSummary = { kind: Dialog["kind"]; title: string; photoId: string | null };
@@ -295,6 +299,10 @@ export function mergeEditedMessage(old: Message, fresh: Message): Message {
     mediaPath: old.mediaPath ?? fresh.mediaPath,
     ephemeral: old.ephemeral || fresh.ephemeral,
     stripped: old.stripped ?? fresh.stripped,
+    // Edit events carry no forward header: keep the stored one (the DB
+    // upsert preserves it the same way).
+    fwdName: old.fwdName ?? fresh.fwdName,
+    fwdDate: old.fwdDate || fresh.fwdDate,
   };
 }
 
