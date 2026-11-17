@@ -359,7 +359,11 @@ pub async fn run(
             if let Ok(mut conn) = db.lock() {
                 if let Ok(tx) = conn.transaction() {
                     for op in merged {
-                        let _ = replay(&tx, op);
+                        // Poll updates produce their refresh HERE, after the
+                        // merge is written: the event carries the re-read row.
+                        if let Ok(Some(event)) = replay(&tx, op) {
+                            events.push(event);
+                        }
                     }
                     let _ = tx.commit();
                 }
@@ -631,6 +635,38 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
             }
             None
         }
+        U::MessagePoll(update) => {
+            // Results (and sometimes the whole poll) changed. The window
+            // refresh is emitted at REPLAY time, after the merged payload
+            // is written and re-read — see the PollUpdate arm.
+            let tl::enums::PollResults::Results(results) = update.results;
+            ops.push(CacheOp::PollUpdate {
+                peer_id: update.peer.map(|peer| chats::dialog_id(PeerId::from(peer))),
+                msg_id: update.msg_id,
+                poll_id: update.poll_id,
+                poll: update.poll.map(|poll| {
+                    let tl::enums::Poll::Poll(poll) = poll;
+                    poll
+                }),
+                results: Some(*results),
+                vote: None,
+            });
+            None
+        }
+        U::MessagePollVote(update) => {
+            // The user voted (possibly on another device): flip the chosen
+            // flags of the cached payload. Real counts arrive with the
+            // companion updateMessagePoll push.
+            ops.push(CacheOp::PollUpdate {
+                peer_id: Some(chats::dialog_id(PeerId::from(update.peer))),
+                msg_id: None,
+                poll_id: update.poll_id,
+                poll: None,
+                results: None,
+                vote: Some(update.options),
+            });
+            None
+        }
         _ => None,
     }
 }
@@ -667,12 +703,165 @@ enum CacheOp {
     /// Captures the previous version of an edited message at replay time
     /// (inside the batch transaction, in arrival order — see the apply arm).
     CaptureRevision { peer_id: i64, message_id: i32, new_text: String, new_entities: Vec<cache::Entity> },
+    /// A poll's results changed (updateMessagePoll) or the user voted on
+    /// another device (updateMessagePollVote). Applied at replay time like
+    /// CaptureRevision: the row is read, merged and re-read INSIDE the
+    /// batch transaction, then refreshed through UiEvent::Edited. peer and
+    /// msg_id are optional — the poll_id index finds the row without them.
+    PollUpdate {
+        peer_id: Option<i64>,
+        msg_id: Option<i32>,
+        poll_id: i64,
+        poll: Option<tl::types::Poll>,
+        results: Option<tl::types::PollResults>,
+        vote: Option<Vec<Vec<u8>>>,
+    },
 }
 
 /// Replays one buffered operation inside the batch transaction. Best
 /// effort: a failed op only means the chat is refetched when next opened.
-fn replay(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<()> {
+/// A poll update returns its window refresh (the row re-read AFTER the
+/// merge); every other op's event was already produced at apply time.
+fn replay(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<Option<UiEvent>> {
     match op {
+        CacheOp::PollUpdate { peer_id, msg_id, poll_id, poll, results, vote } => {
+            poll_update(conn, peer_id, msg_id, poll_id, poll, results, vote)
+        }
+        op => {
+            replay_cache_op(conn, op)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Merges a live poll update into the cached row and re-reads it for the
+/// window — the SAME Edited event the edit path emits, carrying the full
+/// row. Runs inside the batch transaction, so earlier ops of the batch
+/// (a NewMessage that introduced the poll, say) are already visible.
+fn poll_update(
+    conn: &rusqlite::Connection,
+    peer_id: Option<i64>,
+    msg_id: Option<i32>,
+    poll_id: i64,
+    poll: Option<tl::types::Poll>,
+    results: Option<tl::types::PollResults>,
+    vote: Option<Vec<Vec<u8>>>,
+) -> rusqlite::Result<Option<UiEvent>> {
+    use base64::Engine as _;
+    // The update may name only the poll: the v23 partial index finds the
+    // cached row (peer narrows the lookup when the update carries one).
+    let (peer_id, id) = match (peer_id, msg_id) {
+        (Some(peer_id), Some(id)) => (peer_id, id),
+        _ => match cache::poll_message(conn, poll_id, peer_id) {
+            Some(found) => found,
+            // Not cached: the row arrives with its payload when the chat opens.
+            None => return Ok(None),
+        },
+    };
+    let Some(old) = cache::get_message(conn, peer_id, id) else {
+        return Ok(None);
+    };
+    let mut data = match (&poll, &results, old.poll) {
+        // A full poll rebuilds the payload (flags may have changed too).
+        (Some(poll), Some(results), _) => chats::poll_data(poll, results),
+        (_, _, Some(data)) => data,
+        // Nothing cached and no full poll to start from.
+        _ => return Ok(None),
+    };
+    if poll.is_none() {
+        if let Some(results) = &results {
+            if let Some(list) = &results.results {
+                for answer in &mut data.answers {
+                    let entry = list.iter().find_map(|entry| match entry {
+                        tl::enums::PollAnswerVoters::Voters(entry)
+                            if base64::engine::general_purpose::STANDARD.encode(&entry.option) == answer.option =>
+                        {
+                            Some(entry)
+                        }
+                        _ => None,
+                    });
+                    match entry {
+                        Some(entry) => {
+                            answer.voters = entry.voters.unwrap_or(0);
+                            answer.chosen = entry.chosen;
+                            answer.correct = entry.correct;
+                        }
+                        // A full results list names every option with votes;
+                        // a MIN list only the changed ones — keep the rest.
+                        None if !results.min => {
+                            answer.voters = 0;
+                            answer.chosen = false;
+                            answer.correct = false;
+                        }
+                        None => {}
+                    }
+                }
+                data.has_results = !list.is_empty();
+            }
+            if let Some(total) = results.total_voters {
+                data.total_voters = total;
+            }
+            if let Some(solution) = &results.solution {
+                data.solution = solution.clone();
+            }
+        }
+        if let Some(options) = &vote {
+            let chosen: Vec<String> = options
+                .iter()
+                .map(|option| base64::engine::general_purpose::STANDARD.encode(option))
+                .collect();
+            for answer in &mut data.answers {
+                let now_chosen = chosen.contains(&answer.option);
+                if now_chosen != answer.chosen {
+                    // Local approximation until the companion results push
+                    // lands with the real counts: one voter per flipped flag.
+                    let delta = if now_chosen { 1 } else { -1 };
+                    answer.voters = (answer.voters + delta).max(0);
+                    data.total_voters = (data.total_voters + delta).max(0);
+                    answer.chosen = now_chosen;
+                }
+            }
+        }
+    }
+    cache::set_poll(conn, peer_id, id, &data)?;
+    Ok(cache::get_message(conn, peer_id, id).map(|message| UiEvent::Edited { message }))
+}
+
+/// Replays raw TL updates an action's RPC returned (send_vote) through the
+/// SAME path the live stream uses: raw_event buffers the cache ops, they
+/// replay in one transaction, and the window gets the same events — so a
+/// vote echo lands in the DB and the UI exactly like a server push.
+pub(crate) fn apply_raw_updates(
+    db: &Db,
+    ui: &UiSink,
+    settings: &Settings,
+    self_id: i64,
+    updates: Vec<tl::enums::Update>,
+) {
+    let mut ops = Vec::new();
+    let mut events = Vec::new();
+    for update in updates {
+        events.extend(raw_event(&mut ops, update, settings, self_id));
+    }
+    if !ops.is_empty() {
+        if let Ok(mut conn) = db.lock() {
+            if let Ok(tx) = conn.transaction() {
+                for op in ops {
+                    if let Ok(Some(event)) = replay(&tx, op) {
+                        events.push(event);
+                    }
+                }
+                let _ = tx.commit();
+            }
+        }
+    }
+    ui.send(events);
+}
+
+fn replay_cache_op(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<()> {
+    match op {
+        // The replay wrapper routes poll updates to poll_update instead.
+        CacheOp::PollUpdate { .. } => unreachable!("poll updates replay through poll_update"),
         CacheOp::Save(rows) => cache::save_messages_inner(conn, &rows),
         CacheOp::MarkDeleted { peer_id, ids } => {
             cache::mark_messages_deleted_inner(conn, peer_id, &ids)
@@ -808,6 +997,7 @@ mod tests {
             stripped: None,
             fwd_name: String::new(),
             fwd_date: 0,
+            poll: None,
         }
     }
 
@@ -865,5 +1055,121 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cache::load_revisions(&conn, 7, 1).unwrap().len(), 2);
+    }
+
+    fn poll_payload() -> cache::PollData {
+        cache::PollData {
+            poll_id: 42,
+            question: "Tea or coffee?".into(),
+            answers: vec![
+                cache::PollAnswer { text: "Tea".into(), option: "AA==".into(), voters: 3, chosen: false, correct: false },
+                cache::PollAnswer { text: "Coffee".into(), option: "AQ==".into(), voters: 9, chosen: true, correct: false },
+            ],
+            total_voters: 12,
+            closed: false,
+            public_voters: true,
+            multiple_choice: false,
+            quiz: false,
+            hide_results_until_close: false,
+            creator: false,
+            has_results: true,
+            solution: String::new(),
+        }
+    }
+
+    fn voters(option: Vec<u8>, count: i32, chosen: bool) -> tl::enums::PollAnswerVoters {
+        tl::enums::PollAnswerVoters::Voters(tl::types::PollAnswerVoters {
+            chosen,
+            correct: false,
+            option,
+            voters: Some(count),
+            recent_voters: None,
+        })
+    }
+
+    fn results(list: Vec<tl::enums::PollAnswerVoters>, total: i32) -> tl::types::PollResults {
+        tl::types::PollResults {
+            min: false,
+            has_unread_votes: false,
+            can_view_stats: false,
+            results: Some(list),
+            total_voters: Some(total),
+            recent_voters: None,
+            solution: None,
+            solution_entities: None,
+            solution_media: None,
+        }
+    }
+
+    /// A results-only push (no peer/msg_id) finds the cached row through
+    /// the poll_id index, merges the counts, and refreshes the window with
+    /// the SAME Edited event the edit path emits — re-read from the DB.
+    #[test]
+    fn poll_update_merges_results_and_refreshes_the_row() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        replay(
+            &conn,
+            CacheOp::Save(vec![MessageRow { kind: "poll".into(), poll: Some(poll_payload()), ..row(1, "") }]),
+        )
+        .unwrap();
+
+        let event = replay(
+            &conn,
+            CacheOp::PollUpdate {
+                peer_id: None,
+                msg_id: None,
+                poll_id: 42,
+                poll: None,
+                results: Some(results(vec![voters(vec![0], 5, true)], 14)),
+                vote: None,
+            },
+        )
+        .unwrap();
+        let Some(UiEvent::Edited { message }) = event else {
+            panic!("a poll update must emit the Edited refresh with the full row");
+        };
+        assert_eq!(message.id, 1);
+        let poll = message.poll.expect("the refreshed row carries the poll");
+        assert_eq!(poll.total_voters, 14);
+        assert_eq!(poll.answers[0].voters, 5);
+        assert!(poll.answers[0].chosen);
+        assert_eq!(poll.answers[1].voters, 0, "an option absent from a full results list has no votes");
+        assert!(!poll.answers[1].chosen);
+        // The DB holds the same payload the event carried.
+        assert_eq!(cache::get_message(&conn, 7, 1).unwrap().poll, Some(poll));
+
+        // A vote echo from another device flips the chosen flags.
+        let event = replay(
+            &conn,
+            CacheOp::PollUpdate {
+                peer_id: Some(7),
+                msg_id: None,
+                poll_id: 42,
+                poll: None,
+                results: None,
+                vote: Some(vec![vec![1]]),
+            },
+        )
+        .unwrap();
+        let Some(UiEvent::Edited { message }) = event else { panic!("vote echo refresh") };
+        let poll = message.poll.unwrap();
+        assert!(!poll.answers[0].chosen);
+        assert!(poll.answers[1].chosen);
+
+        // An unknown poll is a quiet no-op, not an error.
+        let event = replay(
+            &conn,
+            CacheOp::PollUpdate {
+                peer_id: None,
+                msg_id: None,
+                poll_id: 99,
+                poll: None,
+                results: Some(results(vec![], 0)),
+                vote: None,
+            },
+        )
+        .unwrap();
+        assert!(event.is_none());
     }
 }

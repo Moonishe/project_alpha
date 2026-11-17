@@ -191,6 +191,7 @@ pub fn run() {
             commands::contact_last_seen,
             commands::message_revisions,
             commands::burn_ephemeral,
+            commands::send_vote,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

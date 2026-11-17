@@ -239,7 +239,11 @@ fwdName?: string,
 /**
  * Original date of the forwarded message; 0 when unknown.
  */
-fwdDate?: number, };
+fwdDate?: number, 
+/**
+ * Poll/quiz payload when `kind` is "poll"; stored as poll_json.
+ */
+poll?: PollData | null, };
 
 /**
  * What the profile panel shows about a chat.
@@ -270,6 +274,45 @@ media: Array<MediaCount>, };
  * How a chat is presented: enough to draw its row in the list.
  */
 export type PeerSummary = { kind: "user" | "saved" | "group" | "channel", title: string, photoId: string | null, };
+
+/**
+ * One answer of a poll, with its live result counters.
+ */
+export type PollAnswer = { text: string, 
+/**
+ * The option bytes, base64-encoded for the TS boundary (voting sends
+ * them back verbatim).
+ */
+option: string, voters: number, 
+/**
+ * The signed-in user voted for this answer.
+ */
+chosen: boolean, 
+/**
+ * Quiz: this is the correct answer.
+ */
+correct: boolean, };
+
+/**
+ * A poll or quiz and its current results, as the window renders it.
+ */
+export type PollData = { pollId: number, question: string, answers: Array<PollAnswer>, totalVoters: number, closed: boolean, publicVoters: boolean, multipleChoice: boolean, quiz: boolean, 
+/**
+ * Results stay hidden until the poll closes (creators excepted).
+ */
+hideResultsUntilClose: boolean, 
+/**
+ * The signed-in user created this poll.
+ */
+creator: boolean, 
+/**
+ * The server sent a non-empty results list.
+ */
+hasResults: boolean, 
+/**
+ * Quiz explanation, shown once the results are visible.
+ */
+solution: string, };
 
 /**
  * What Telegram reveals about when a user was last online.

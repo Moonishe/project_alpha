@@ -416,6 +416,58 @@ async fn forward_without_author(
         .await?)
 }
 
+/// Votes in a poll. `options` are the base64 option bytes the payload
+/// carries (one for single choice, several for multiple choice). The
+/// response updates go through the live-update path, so the results land
+/// in the cache and the window exactly like a server push.
+pub async fn send_vote(
+    tg: &Telegram,
+    peer_id: i64,
+    message_id: i32,
+    options: Vec<String>,
+) -> Result<(), UiError> {
+    use base64::Engine as _;
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let options = options
+        .iter()
+        .map(|option| base64::engine::general_purpose::STANDARD.decode(option))
+        .collect::<Result<Vec<Vec<u8>>, _>>()
+        .map_err(|_| UiError::new("VOTE_INVALID", "the poll option is not valid base64"))?;
+    if options.is_empty() {
+        return Err(UiError::new("VOTE_INVALID", "no poll option was chosen"));
+    }
+    let request = tl::functions::messages::SendVote {
+        peer: (&peer).into(),
+        msg_id: message_id,
+        options,
+    };
+    let updates = match handles.client.invoke(&request).await? {
+        tl::enums::Updates::Updates(updates) => updates.updates,
+        tl::enums::Updates::Combined(combined) => combined.updates,
+        tl::enums::Updates::TooLong => {
+            // The vote HAPPENED; the echo is too long to carry results.
+            // They arrive through the update stream — an Err here would
+            // make the UI retry and double-vote (the forward F16 pattern).
+            tracing::warn!("vote response too long; results arrive via the update stream");
+            return Ok(());
+        }
+        _ => return Err(UiError::internal("unexpected vote response")),
+    };
+    crate::updates::apply_raw_updates(
+        &handles.db,
+        &tg.active_ui(),
+        &tg.settings,
+        tg.active_self_id(),
+        updates,
+    );
+    // Ghost online: voting reveals online just like sending does.
+    if tg.settings.get().ghost_online {
+        tg.schedule_offline_packet(handles.client.clone());
+    }
+    Ok(())
+}
+
 /// One row of the contacts list.
 #[derive(serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]

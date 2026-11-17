@@ -121,6 +121,50 @@ pub struct MessageRow {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub fwd_date: i64,
+    /// Poll/quiz payload when `kind` is "poll"; stored as poll_json.
+    #[serde(default)]
+    // Optional on the wire: old rows predate the field; null when absent.
+    #[ts(optional = nullable)]
+    pub poll: Option<PollData>,
+}
+
+/// One answer of a poll, with its live result counters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PollAnswer {
+    pub text: String,
+    /// The option bytes, base64-encoded for the TS boundary (voting sends
+    /// them back verbatim).
+    pub option: String,
+    pub voters: i32,
+    /// The signed-in user voted for this answer.
+    pub chosen: bool,
+    /// Quiz: this is the correct answer.
+    pub correct: bool,
+}
+
+/// A poll or quiz and its current results, as the window renders it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PollData {
+    pub poll_id: i64,
+    pub question: String,
+    pub answers: Vec<PollAnswer>,
+    pub total_voters: i32,
+    pub closed: bool,
+    pub public_voters: bool,
+    pub multiple_choice: bool,
+    pub quiz: bool,
+    /// Results stay hidden until the poll closes (creators excepted).
+    pub hide_results_until_close: bool,
+    /// The signed-in user created this poll.
+    pub creator: bool,
+    /// The server sent a non-empty results list.
+    pub has_results: bool,
+    /// Quiz explanation, shown once the results are visible.
+    pub solution: String,
 }
 
 /// One span of formatting or a link inside a message text.
@@ -659,9 +703,9 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
                 peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions,
                 reply_to_id, entities, web, duration, ephemeral, deleted, deleted_at, media_path, stripped,
-                fwd_name, fwd_date)
+                fwd_name, fwd_date, poll_json, poll_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
              ON CONFLICT(peer_id, id) DO UPDATE SET
                 sender_id = excluded.sender_id,
                 sender_name = excluded.sender_name,
@@ -687,7 +731,9 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
                 media_path = messages.media_path,
                 stripped = COALESCE(excluded.stripped, messages.stripped),
                 fwd_name = COALESCE(NULLIF(excluded.fwd_name, ''), messages.fwd_name),
-                fwd_date = CASE WHEN excluded.fwd_date = 0 THEN messages.fwd_date ELSE excluded.fwd_date END",
+                fwd_date = CASE WHEN excluded.fwd_date = 0 THEN messages.fwd_date ELSE excluded.fwd_date END,
+                poll_json = COALESCE(excluded.poll_json, messages.poll_json),
+                poll_id = COALESCE(excluded.poll_id, messages.poll_id)",
         )?;
     for row in rows {
         stmt.execute(params![
@@ -718,6 +764,8 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
             row.stripped,
             row.fwd_name,
             row.fwd_date,
+            row.poll.as_ref().map(|poll| serde_json::to_string(poll).unwrap_or_default()),
+            row.poll.as_ref().map(|poll| poll.poll_id),
         ])?;
     }
     Ok(())
@@ -943,7 +991,7 @@ pub fn load_messages(
     let mut stmt = conn.prepare_cached(
         "SELECT id, peer_id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions, reply_to_id, entities, web, duration,
-                ephemeral, deleted, deleted_at, media_path, stripped, fwd_name, fwd_date
+                ephemeral, deleted, deleted_at, media_path, stripped, fwd_name, fwd_date, poll_json
          FROM messages WHERE peer_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
     )?;
     stmt.query_map(
@@ -987,6 +1035,9 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         stripped: row.get(24)?,
         fwd_name: row.get(25)?,
         fwd_date: row.get(26)?,
+        poll: row
+            .get::<_, Option<String>>(27)?
+            .and_then(|text| serde_json::from_str(&text).ok()),
     })
 }
 
@@ -997,7 +1048,7 @@ pub fn get_message(conn: &Connection, peer_id: i64, id: i32) -> Option<MessageRo
     conn.prepare_cached(
         "SELECT id, peer_id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions, reply_to_id, entities, web, duration,
-                ephemeral, deleted, deleted_at, media_path, stripped, fwd_name, fwd_date
+                ephemeral, deleted, deleted_at, media_path, stripped, fwd_name, fwd_date, poll_json
          FROM messages WHERE peer_id = ?1 AND id = ?2",
     )
     .ok()?
@@ -1005,6 +1056,40 @@ pub fn get_message(conn: &Connection, peer_id: i64, id: i32) -> Option<MessageRo
     .optional()
     .ok()
     .flatten()
+}
+
+/// Replaces the poll payload of one cached message (live poll updates and
+/// vote echoes). Only the two poll columns move — the anti-delete
+/// bookkeeping and everything else stay as they are.
+pub fn set_poll(conn: &Connection, peer_id: i64, id: i32, poll: &PollData) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "UPDATE messages SET poll_json = ?1, poll_id = ?2 WHERE peer_id = ?3 AND id = ?4",
+    )?
+    .execute(params![
+        serde_json::to_string(poll).unwrap_or_default(),
+        poll.poll_id,
+        peer_id,
+        id,
+    ])?;
+    Ok(())
+}
+
+/// The cached message carrying `poll_id`, for updates that name only the
+/// poll (updateMessagePoll's peer/msg_id are optional). The v23 partial
+/// index messages_by_poll serves the lookup; `peer_id` narrows it when the
+/// update does carry a peer.
+pub fn poll_message(conn: &Connection, poll_id: i64, peer_id: Option<i64>) -> Option<(i64, i32)> {
+    let sql = match peer_id {
+        Some(_) => "SELECT peer_id, id FROM messages WHERE poll_id = ?1 AND peer_id = ?2 LIMIT 1",
+        None => "SELECT peer_id, id FROM messages WHERE poll_id = ?1 LIMIT 1",
+    };
+    let mut stmt = conn.prepare_cached(sql).ok()?;
+    let mut rows = match peer_id {
+        Some(peer) => stmt.query(params![poll_id, peer]).ok()?,
+        None => stmt.query(params![poll_id]).ok()?,
+    };
+    let row = rows.next().ok()??;
+    Some((row.get(0).ok()?, row.get(1).ok()?))
 }
 
 /// One archived version of a message, as it was BEFORE an edit (AyuMode
@@ -1124,6 +1209,7 @@ mod tests {
             stripped: None,
             fwd_name: String::new(),
             fwd_date: 0,
+            poll: None,
         }
     }
 
@@ -1751,6 +1837,72 @@ mod tests {
         let row = get_message(&conn, 7, 1).unwrap();
         assert_eq!(row.fwd_name, "Bob");
         assert_eq!(row.fwd_date, 1_800_000_000);
+    }
+
+    fn poll() -> PollData {
+        PollData {
+            poll_id: 42,
+            question: "Tea or coffee?".into(),
+            answers: vec![
+                PollAnswer { text: "Tea".into(), option: "AA==".into(), voters: 3, chosen: false, correct: false },
+                PollAnswer { text: "Coffee".into(), option: "AQ==".into(), voters: 9, chosen: true, correct: false },
+            ],
+            total_voters: 12,
+            closed: false,
+            public_voters: true,
+            multiple_choice: false,
+            quiz: false,
+            hide_results_until_close: false,
+            creator: false,
+            has_results: true,
+            solution: String::new(),
+        }
+    }
+
+    #[test]
+    fn poll_payload_survives_edit_and_delete() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(
+            &mut conn,
+            &[MessageRow { kind: "poll".into(), poll: Some(poll()), ..message(1) }],
+        )
+        .unwrap();
+
+        // The payload round-trips through poll_json, and poll_id is stored
+        // in its own column so updates naming only the poll find the row.
+        let row = get_message(&conn, 7, 1).unwrap();
+        assert_eq!(row.poll, Some(poll()));
+        assert_eq!(poll_message(&conn, 42, None), Some((7, 1)));
+        assert_eq!(poll_message(&conn, 42, Some(7)), Some((7, 1)));
+        assert_eq!(poll_message(&conn, 42, Some(8)), None, "peer-scoped lookup");
+        assert_eq!(poll_message(&conn, 99, None), None, "unknown poll");
+
+        // A plain edit carries no poll: the payload must survive it.
+        save_messages(
+            &mut conn,
+            &[MessageRow { text: "edited".into(), edited: true, ..message(1) }],
+        )
+        .unwrap();
+        let row = get_message(&conn, 7, 1).unwrap();
+        assert_eq!(row.text, "edited");
+        assert_eq!(row.poll, Some(poll()), "poll survives the edit");
+
+        // Anti-delete: flagged row + a live network copy without the poll.
+        mark_messages_deleted(&mut conn, None, &[1]).unwrap();
+        save_messages(&mut conn, &[message(1)]).unwrap();
+        let row = get_message(&conn, 7, 1).unwrap();
+        assert!(row.deleted);
+        assert_eq!(row.poll, Some(poll()), "poll survives the deleted-row upsert");
+
+        // A live poll update DOES replace the payload (set_poll path).
+        let mut updated = poll();
+        updated.total_voters = 20;
+        updated.closed = true;
+        set_poll(&conn, 7, 1, &updated).unwrap();
+        let row = get_message(&conn, 7, 1).unwrap();
+        assert_eq!(row.poll, Some(updated));
+        assert!(row.deleted, "set_poll must not touch the anti-delete flag");
     }
 
     #[test]

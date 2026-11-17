@@ -47,6 +47,7 @@
     getTrackingCleaner,
     setTrackingSettings,
   } from "../lib/urlCleaner";
+  import { answerPercent, pollPreviewVisible } from "../lib/poll";
 
   let {
     dialog,
@@ -121,6 +122,8 @@
   let stripOnPaste = $state(true);
   /** Show the original date in forward headers (dateOfForwardedMsg). */
   let dateOfForwardedMsg = $state(true);
+  /** Show poll results before voting (showResultsBeforeVoting). */
+  let showResultsBeforeVoting = $state(true);
   /** AyuMode spy: when the other side last read our messages here. */
   let readAt = $state<number | null>(null);
   let loading = $state(true);
@@ -473,6 +476,38 @@
       set(old);
       error = describeError(err);
     });
+  }
+
+  /** Multiple-choice selections in progress, by message ID. */
+  let pollSelection = $state<Record<number, string[]>>({});
+  /** Votes in flight, by message ID (a double click must not double-vote). */
+  let voting = $state<Record<number, boolean>>({});
+
+  function togglePollOption(messageId: number, option: string) {
+    const current = pollSelection[messageId] ?? [];
+    pollSelection = {
+      ...pollSelection,
+      [messageId]: current.includes(option)
+        ? current.filter((value) => value !== option)
+        : [...current, option],
+    };
+  }
+
+  /** Sends a vote. The results arrive through the edited event: the
+   * backend replays the vote echo via the live-update path. Showing a
+   * preview never calls this — only an explicit answer click does. */
+  async function vote(message: Message, options: string[]) {
+    const poll = message.poll;
+    if (!poll || poll.closed || options.length === 0 || voting[message.id]) return;
+    voting = { ...voting, [message.id]: true };
+    try {
+      await api.sendVote(message.peerId, message.id, options);
+      pollSelection = { ...pollSelection, [message.id]: [] };
+    } catch (err) {
+      showToast(describeError(err));
+    } finally {
+      voting = { ...voting, [message.id]: false };
+    }
   }
 
   let emojiOpen = $state(false);
@@ -833,6 +868,7 @@
       saveTtl = prefs.saveTtl;
       stripOnPaste = prefs.stripTrackingOnPaste;
       dateOfForwardedMsg = prefs.dateOfForwardedMsg;
+      showResultsBeforeVoting = prefs.showResultsBeforeVoting;
       setTrackingSettings({ onOpen: prefs.stripTrackingOnOpen, onPaste: prefs.stripTrackingOnPaste });
       setShowSeconds(prefs.showSeconds);
     } catch {
@@ -1325,6 +1361,83 @@
           >
             <MessageImage {message} />
             <span class="meta">{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{formatTime(message.date)}{@render ticks(message)}</span>
+          </div>
+        {:else if message.kind === "poll" && message.poll}
+          {@const poll = message.poll}
+          {@const voted = poll.answers.some((answer) => answer.chosen)}
+          {@const showResults = voted || poll.closed || pollPreviewVisible(poll, showResultsBeforeVoting)}
+          {@const selection = pollSelection[message.id] ?? []}
+          <div
+            class="message poll"
+            role="article"
+            data-key={item.key}
+            class:selected={selected.has(item.key)}
+            class:deleted={itemDeleted}
+            onclickcapture={(event) => selectClick(event, item)}
+            oncontextmenu={(event) => messageMenu(event, item)}
+            class:out={item.out}
+            class:joined={item.joined}
+            class:tail={item.tail}
+          >
+            {#if showSenders && !item.out && !item.joined && message.senderName}
+              <span class="sender" style:color={nameColor(message.senderId)}>{message.senderName}</span>
+            {/if}
+            {@render fwdHeader(message)}
+            <span class="poll-question">{poll.question}</span>
+            <span class="poll-kind"
+              >{poll.quiz ? "Викторина" : "Опрос"}{poll.multipleChoice ? " · несколько вариантов" : ""}{!poll.publicVoters ? " · анонимный" : ""}{poll.closed ? " · завершён" : ""}</span
+            >
+            <div class="poll-answers">
+              {#each poll.answers as answer (answer.option)}
+                {@const percent = answerPercent(poll, answer)}
+                {@const picked = poll.multipleChoice ? selection.includes(answer.option) : false}
+                <div class="poll-row">
+                  {#if !voted && !poll.closed}
+                    <button
+                      class="poll-answer"
+                      class:picked
+                      disabled={voting[message.id]}
+                      onclick={() =>
+                        poll.multipleChoice
+                          ? togglePollOption(message.id, answer.option)
+                          : vote(message, [answer.option])}
+                    >
+                      {#if poll.multipleChoice}<span class="poll-check" class:on={picked}></span>{/if}
+                      <span>{answer.text}</span>
+                    </button>
+                  {:else}
+                    <span class="poll-answer static" class:picked={answer.chosen} class:correct={poll.quiz && showResults && answer.correct}
+                      >{answer.text}{#if answer.chosen} · ваш ответ{/if}{#if poll.quiz && showResults && answer.correct} · верно{/if}</span
+                    >
+                  {/if}
+                  {#if showResults}
+                    <span class="poll-bar"><span class="poll-fill" class:correct={poll.quiz && answer.correct} style:width="{percent}%"></span></span>
+                    <span class="poll-count">{percent}% · {formatCount(answer.voters)}</span>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+            {#if poll.multipleChoice && !voted && !poll.closed}
+              <button
+                class="poll-vote"
+                disabled={selection.length === 0 || voting[message.id]}
+                onclick={() => vote(message, selection)}
+              >
+                {voting[message.id] ? "Отправка…" : "Проголосовать"}
+              </button>
+            {/if}
+            {#if poll.hideResultsUntilClose && !poll.creator && !poll.closed}
+              <span class="poll-hint">Результаты скрыты до закрытия</span>
+            {/if}
+            {#if poll.quiz && showResults && poll.solution}
+              <span class="poll-solution">{poll.solution}</span>
+            {/if}
+            {#if showResults}
+              <span class="poll-total">Проголосовало: {formatCount(poll.totalVoters)}</span>
+            {/if}
+            <span class="meta"
+              >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+            >
           </div>
         {:else}
           {@const pictures = item.parts.filter(hasImage)}
@@ -1942,6 +2055,123 @@
     color: var(--link);
     font-size: 13.5px;
     font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  /* Polls: question, answer buttons before the vote, result bars after
+     (or as a preview when showResultsBeforeVoting allows it). */
+  .poll {
+    min-width: min(320px, 100%);
+    gap: 6px;
+  }
+
+  .poll-question {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .poll-kind {
+    color: var(--text-dim);
+    font-size: 12px;
+  }
+
+  .poll-answers {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .poll-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .poll-answer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 10px;
+    background: var(--pill-bg);
+    color: var(--text);
+    font-weight: 500;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+
+  .poll-answer.picked {
+    outline: 2px solid var(--accent);
+  }
+
+  .poll-answer.static {
+    padding: 0;
+    background: transparent;
+    font-weight: 400;
+  }
+
+  .poll-answer.static.picked {
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+
+  .poll-answer.static.correct {
+    color: #6fd388;
+  }
+
+  .poll-check {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 2px solid var(--text-dim);
+  }
+
+  .poll-check.on {
+    border-color: var(--accent);
+    background: var(--accent);
+  }
+
+  .poll-bar {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--pill-bg);
+    overflow: hidden;
+  }
+
+  .poll-fill {
+    display: block;
+    height: 100%;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+
+  .poll-fill.correct {
+    background: #6fd388;
+  }
+
+  .poll-count {
+    color: var(--text-dim);
+    font-size: 12px;
+  }
+
+  .poll-vote {
+    align-self: flex-start;
+    padding: 5px 14px;
+    border-radius: 12px;
+    background: var(--accent);
+    color: #fff;
+    font-weight: 600;
+  }
+
+  .poll-hint,
+  .poll-total {
+    color: var(--text-dim);
+    font-size: 12px;
+  }
+
+  .poll-solution {
+    font-size: 14px;
     overflow-wrap: anywhere;
   }
 

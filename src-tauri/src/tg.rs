@@ -2001,6 +2001,19 @@ impl Accounts {
         Arc::new(UiSink::with_account("", ""))
     }
 
+    /// The signed-in user ID of the active account (0 when unknown): raw
+    /// update replay needs it for the kick-detection arms.
+    pub fn active_self_id(&self) -> i64 {
+        if let Ok(inner) = self.inner.try_lock() {
+            if let Some(account) = inner.accounts.get(&inner.active) {
+                if let Some(connection) = &account.connection {
+                    return connection.me.as_ref().map(|me| me.id).unwrap_or(0);
+                }
+            }
+        }
+        0
+    }
+
     /// Recomputes the unread total now (UI actions and the update task call
     /// this); the one-second throttle may still apply, with a trailing sweep
     /// guaranteed. A busy lock retries instead of silently dropping.
