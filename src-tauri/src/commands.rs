@@ -614,3 +614,9 @@ pub async fn contact_last_seen(
     let handles = tg.handles().await?;
     chats::with_db(&handles.db, |conn| Ok(crate::store::chats::last_seen(conn, peer_id)))
 }
+
+/// Burns a self-destructing message (irreversible; the UI confirms first).
+#[tauri::command]
+pub async fn burn_ephemeral(tg: State<'_, Telegram>, peer_id: i64, message_id: i32) -> Done {
+    chats::burn_ephemeral(&tg, peer_id, message_id).await
+}

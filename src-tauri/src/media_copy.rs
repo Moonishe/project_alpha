@@ -31,7 +31,7 @@ const THUMB_EXTS: [&str; 2] = ["jpg", "webp"];
 /// or thumbnail is the reliable source, and the network below stays only a
 /// best-effort fallback. `None` (nothing cached, or the copy failed) lets
 /// the caller try the network instead.
-fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Option<PathBuf> {
+pub(crate) fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Option<PathBuf> {
     let stem = format!("{peer_id}_{id}");
     // A full cached file beats a compressed thumbnail.
     let mut found = None;

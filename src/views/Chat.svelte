@@ -167,6 +167,8 @@
   /** What was typed before editing began; restored afterwards. */
   let savedDraft = "";
   let confirmDel = $state<{ ids: number[]; checkbox: string } | null>(null);
+  /** Burn confirmation for self-destructing messages (irreversible). */
+  let confirmBurn = $state<{ ids: number[] } | null>(null);
 
   let scroller = $state<HTMLDivElement>();
   let content = $state<HTMLDivElement>();
@@ -605,6 +607,22 @@
     }
   }
 
+  /** Burns the confirmed self-destructing messages; the server then removes
+   * them (the deletion event mirrors the local state, as with any delete). */
+  async function doBurn() {
+    const job = confirmBurn;
+    confirmBurn = null;
+    if (!job) return;
+    for (const id of job.ids) {
+      try {
+        await api.burnEphemeral(peerId, id);
+      } catch (err) {
+        error = describeError(err);
+      }
+    }
+    applyDeletion(job.ids);
+  }
+
   /** The newest pinned message, shown as a bar under the header. */
   let pinned = $state<Message | null>(null);
   let pinnedHidden = $state(false);
@@ -705,6 +723,15 @@
     });
     items.push({ label: "Выделить", icon: "select", action: () => toggleSelect(item) });
     items.push({ label: "Удалить", icon: "delete", danger: true, action: () => askDelete(item) });
+    if (item.parts.some((part) => part.ephemeral)) {
+      items.push({
+        label: "Сжечь сейчас",
+        icon: "delete",
+        danger: true,
+        action: () =>
+          (confirmBurn = { ids: item.parts.filter((part) => part.ephemeral).map((part) => part.id) }),
+      });
+    }
 
     const target = item.parts.find((part) => part.reactions.length > 0) ?? first;
     const quick = quickReactions();
@@ -1520,6 +1547,16 @@
     confirmLabel="Удалить"
     onconfirm={doDelete}
     oncancel={() => (confirmDel = null)}
+  />
+{/if}
+
+{#if confirmBurn}
+  <Confirm
+    title={confirmBurn.ids.length > 1 ? `Сжечь ${confirmBurn.ids.length} сообщ.?` : "Сжечь сообщение?"}
+    checkbox=""
+    confirmLabel="Сжечь"
+    onconfirm={doBurn}
+    oncancel={() => (confirmBurn = null)}
   />
 {/if}
 
