@@ -971,6 +971,7 @@
       // fresh load (its response is discarded by the generation guard).
       pageGen++;
       loading = false;
+      done = false;
       closeOverlays();
       activeId = null;
       dialogs = [];
@@ -1012,6 +1013,12 @@
         typing = {};
         if (next.stage === "ready") activeSlot = String(next.me.id);
         onstate(next);
+        // Same supersede/unblock as a switch: an in-flight page of the logged-
+        // out account must not block the fresh load (its response is discarded
+        // by the generation/slot guard).
+        pageGen++;
+        loading = false;
+        done = false;
         loadPage(true);
         if (next.stage === "ready") {
           api.folders(next.me.id).then(

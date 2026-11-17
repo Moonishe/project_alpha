@@ -766,12 +766,6 @@ impl Accounts {
         })
     }
 
-    /// Ghost online: a send reveals the account as online, so one second
-    /// later an `account.updateStatus(offline)` packet closes that window
-    /// (the Nagram mechanism). Best effort — a failed packet only means the
-    /// status expires on its own. One pending packet at a time per account:
-    /// a burst of sends coalesces into the delayed packet already scheduled
-    /// for that account.
     /// One delayed retry per slot after a transient connect failure (a
     /// failed fetch_me on an authorized session). The pending set keeps a
     /// single chain per account; connect_slot's own connection guard makes
@@ -802,6 +796,12 @@ impl Accounts {
         });
     }
 
+    /// Ghost online: a send reveals the account as online, so one second
+    /// later an `account.updateStatus(offline)` packet closes that window
+    /// (the Nagram mechanism). Best effort — a failed packet only means the
+    /// status expires on its own. One pending packet at a time per account:
+    /// a burst of sends coalesces into the delayed packet already scheduled
+    /// for that account.
     pub fn schedule_offline_packet(&self, client: Client, slot: &str) {
         // The slot rides with the caller's Handles (captured at checkout),
         // so the flag bucket is ALWAYS the sending account's — no try_lock
