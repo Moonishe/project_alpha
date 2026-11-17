@@ -265,8 +265,11 @@
     api.getSettings().then((s) => (privacy = s), () => (privacy = null));
   });
 
-  async function togglePrivacy(
-    key: "ghostRead" | "ghostTyping" | "ghostOnline" | "saveDeleted" | "saveTtl" | "cacheRemovedChats",
+  async function toggleSetting(
+    key:
+      | "ghostRead" | "ghostTyping" | "ghostOnline" | "saveDeleted" | "saveTtl" | "cacheRemovedChats"
+      | "stripTrackingOnOpen" | "stripTrackingOnPaste" | "dateOfForwardedMsg"
+      | "showResultsBeforeVoting" | "unlimitedPins" | "showSeconds",
     value: boolean,
   ) {
     try {
@@ -1208,7 +1211,7 @@
         <input
           type="checkbox"
           checked={privacy?.ghostRead ?? false}
-          onchange={(event) => togglePrivacy("ghostRead", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("ghostRead", event.currentTarget.checked)}
         />
       </label>
       <label class="pref">
@@ -1216,7 +1219,7 @@
         <input
           type="checkbox"
           checked={privacy?.ghostTyping ?? false}
-          onchange={(event) => togglePrivacy("ghostTyping", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("ghostTyping", event.currentTarget.checked)}
         />
       </label>
       <label class="pref">
@@ -1224,7 +1227,7 @@
         <input
           type="checkbox"
           checked={privacy?.ghostOnline ?? false}
-          onchange={(event) => togglePrivacy("ghostOnline", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("ghostOnline", event.currentTarget.checked)}
         />
       </label>
       <label class="pref">
@@ -1232,7 +1235,7 @@
         <input
           type="checkbox"
           checked={privacy?.saveDeleted ?? false}
-          onchange={(event) => togglePrivacy("saveDeleted", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("saveDeleted", event.currentTarget.checked)}
         />
       </label>
       <label class="pref">
@@ -1240,7 +1243,7 @@
         <input
           type="checkbox"
           checked={privacy?.saveTtl ?? false}
-          onchange={(event) => togglePrivacy("saveTtl", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("saveTtl", event.currentTarget.checked)}
         />
       </label>
       <p class="dim hint">
@@ -1255,7 +1258,7 @@
         <input
           type="checkbox"
           checked={privacy?.cacheRemovedChats ?? false}
-          onchange={(event) => togglePrivacy("cacheRemovedChats", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("cacheRemovedChats", event.currentTarget.checked)}
         />
       </label>
       <div class="pref">
@@ -1275,6 +1278,68 @@
       </div>
       <p class="dim hint">
         Прокси применяется сразу ко всем аккаунтам. Пустое поле — прямое соединение.
+      </p>
+    </div>
+
+    <h3 class="section-title">Ссылки</h3>
+    <div class="prefs">
+      <label class="pref">
+        <span>Убирать трекинг из ссылок при открытии</span>
+        <input
+          type="checkbox"
+          checked={privacy?.stripTrackingOnOpen ?? true}
+          onchange={(event) => toggleSetting("stripTrackingOnOpen", event.currentTarget.checked)}
+        />
+      </label>
+      <label class="pref">
+        <span>Убирать трекинг из ссылок при вставке</span>
+        <input
+          type="checkbox"
+          checked={privacy?.stripTrackingOnPaste ?? true}
+          onchange={(event) => toggleSetting("stripTrackingOnPaste", event.currentTarget.checked)}
+        />
+      </label>
+      <p class="dim hint">
+        Фильтр AdGuard URL Tracking Protection: убирает utm-метки и прочие трекинг-параметры, адрес сайта не меняется.
+      </p>
+    </div>
+
+    <h3 class="section-title">Вид и чаты</h3>
+    <div class="prefs">
+      <label class="pref">
+        <span>Показывать дату пересылки сообщения</span>
+        <input
+          type="checkbox"
+          checked={privacy?.dateOfForwardedMsg ?? true}
+          onchange={(event) => toggleSetting("dateOfForwardedMsg", event.currentTarget.checked)}
+        />
+      </label>
+      <label class="pref">
+        <span>Показывать результаты опроса до голосования</span>
+        <input
+          type="checkbox"
+          checked={privacy?.showResultsBeforeVoting ?? true}
+          onchange={(event) => toggleSetting("showResultsBeforeVoting", event.currentTarget.checked)}
+        />
+      </label>
+      <label class="pref">
+        <span>Показывать секунды во времени сообщений</span>
+        <input
+          type="checkbox"
+          checked={privacy?.showSeconds ?? true}
+          onchange={(event) => toggleSetting("showSeconds", event.currentTarget.checked)}
+        />
+      </label>
+      <label class="pref">
+        <span>Бесконечное закрепление чатов</span>
+        <input
+          type="checkbox"
+          checked={privacy?.unlimitedPins ?? false}
+          onchange={(event) => toggleSetting("unlimitedPins", event.currentTarget.checked)}
+        />
+      </label>
+      <p class="dim hint">
+        Закрепления хранятся только на этом устройстве и не синхронизируются с Telegram.
       </p>
     </div>
     <div class="actions">

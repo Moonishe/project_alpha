@@ -15,8 +15,8 @@ use crate::error::UiError;
 
 const FILE_NAME: &str = "settings.json";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase", default)]
 #[ts(export)]
 pub struct AppSettings {
     /// Read messages without sending read receipts to Telegram.
@@ -33,9 +33,47 @@ pub struct AppSettings {
     /// Keep chats that were deleted or that the user was kicked from:
     /// they move to the archive instead of vanishing, history readable.
     pub cache_removed_chats: bool,
+    /// Strip tracking parameters from links before opening them (AdGuard
+    /// URL Tracking Protection filter).
+    pub strip_tracking_on_open: bool,
+    /// Strip tracking parameters from links inside pasted text.
+    pub strip_tracking_on_paste: bool,
+    /// Show the original date beside a forwarded message's header.
+    pub date_of_forwarded_msg: bool,
+    /// Show poll results before voting when the server already sent them
+    /// (UI only — never votes on the user's behalf).
+    pub show_results_before_voting: bool,
+    /// Pin unlimited chats locally: no server RPC, this device only.
+    pub unlimited_pins: bool,
+    /// Show seconds in message timestamps.
+    pub show_seconds: bool,
     /// A Socks5 proxy every connection goes through, `host:port` (empty:
     /// direct connection).
     pub proxy_url: String,
+}
+
+impl Default for AppSettings {
+    /// Privacy switches stay off until the user opts in; the display
+    /// features ship on (tracking protection only removes junk parameters,
+    /// it never changes where a link goes). Local pins stay off: they
+    /// change sync semantics, so they are opt-in.
+    fn default() -> Self {
+        Self {
+            ghost_read: false,
+            ghost_typing: false,
+            ghost_online: false,
+            save_deleted: false,
+            save_ttl: false,
+            cache_removed_chats: false,
+            strip_tracking_on_open: true,
+            strip_tracking_on_paste: true,
+            date_of_forwarded_msg: true,
+            show_results_before_voting: true,
+            unlimited_pins: false,
+            show_seconds: true,
+            proxy_url: String::new(),
+        }
+    }
 }
 
 /// What actually goes into `settings.json`: the switches plus the account to
@@ -63,6 +101,14 @@ impl AppSettings {
             "save_deleted" | "saveDeleted" => self.save_deleted = value,
             "save_ttl" | "saveTtl" => self.save_ttl = value,
             "cache_removed_chats" | "cacheRemovedChats" => self.cache_removed_chats = value,
+            "strip_tracking_on_open" | "stripTrackingOnOpen" => self.strip_tracking_on_open = value,
+            "strip_tracking_on_paste" | "stripTrackingOnPaste" => self.strip_tracking_on_paste = value,
+            "date_of_forwarded_msg" | "dateOfForwardedMsg" => self.date_of_forwarded_msg = value,
+            "show_results_before_voting" | "showResultsBeforeVoting" => {
+                self.show_results_before_voting = value
+            }
+            "unlimited_pins" | "unlimitedPins" => self.unlimited_pins = value,
+            "show_seconds" | "showSeconds" => self.show_seconds = value,
             _ => return Err(UiError::new("SETTING_UNKNOWN", "unknown setting")),
         }
         Ok(())
@@ -238,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_all_off() {
+    fn privacy_defaults_off_display_defaults_on() {
         let settings = Settings::new(dir("defaults"));
         let fresh = settings.get();
         assert!(!fresh.ghost_read);
@@ -247,7 +293,35 @@ mod tests {
         assert!(!fresh.save_deleted);
         assert!(!fresh.save_ttl);
         assert!(!fresh.cache_removed_chats);
+        assert!(!fresh.unlimited_pins);
+        assert!(fresh.strip_tracking_on_open);
+        assert!(fresh.strip_tracking_on_paste);
+        assert!(fresh.date_of_forwarded_msg);
+        assert!(fresh.show_results_before_voting);
+        assert!(fresh.show_seconds);
         assert_eq!(fresh.proxy_url, "");
+    }
+
+    #[test]
+    fn an_older_file_keeps_its_values_and_gains_the_new_defaults() {
+        let dir = dir("upgrade");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A pre-wave-D file: six privacy keys, none of the new ones.
+        std::fs::write(
+            dir.join(FILE_NAME),
+            r#"{"ghostRead":true,"saveDeleted":true,"proxyUrl":"socks5://127.0.0.1:9050"}"#,
+        )
+        .unwrap();
+        let settings = Settings::new(dir.clone());
+        let loaded = settings.get();
+        assert!(loaded.ghost_read, "the user's privacy choice survives");
+        assert!(loaded.save_deleted);
+        assert_eq!(loaded.proxy_url, "socks5://127.0.0.1:9050");
+        assert!(loaded.show_seconds, "missing new keys take their defaults");
+        assert!(loaded.strip_tracking_on_open);
+        assert!(!loaded.unlimited_pins);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -275,6 +349,14 @@ mod tests {
         // The chat-cache switch rides along in the same file.
         let cached_chats = settings.set("cacheRemovedChats", true).expect("camelCase key");
         assert!(cached_chats.cache_removed_chats);
+
+        // Wave-D display switches accept both spellings too.
+        let seconds = settings.set("showSeconds", false).expect("camelCase key");
+        assert!(!seconds.show_seconds);
+        let pins = settings.set("unlimited_pins", true).expect("snake_case key");
+        assert!(pins.unlimited_pins);
+        let tracking = settings.set("stripTrackingOnPaste", false).expect("camelCase key");
+        assert!(!tracking.strip_tracking_on_paste);
 
         let err = settings.set("no_such_key", true).expect_err("unknown key");
         assert_eq!(err.code, "SETTING_UNKNOWN");

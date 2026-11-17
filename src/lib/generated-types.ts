@@ -39,6 +39,32 @@ saveTtl: boolean,
  */
 cacheRemovedChats: boolean, 
 /**
+ * Strip tracking parameters from links before opening them (AdGuard
+ * URL Tracking Protection filter).
+ */
+stripTrackingOnOpen: boolean, 
+/**
+ * Strip tracking parameters from links inside pasted text.
+ */
+stripTrackingOnPaste: boolean, 
+/**
+ * Show the original date beside a forwarded message's header.
+ */
+dateOfForwardedMsg: boolean, 
+/**
+ * Show poll results before voting when the server already sent them
+ * (UI only — never votes on the user's behalf).
+ */
+showResultsBeforeVoting: boolean, 
+/**
+ * Pin unlimited chats locally: no server RPC, this device only.
+ */
+unlimitedPins: boolean, 
+/**
+ * Show seconds in message timestamps.
+ */
+showSeconds: boolean, 
+/**
  * A Socks5 proxy every connection goes through, `host:port` (empty:
  * direct connection).
  */

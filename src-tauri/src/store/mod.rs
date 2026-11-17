@@ -13,7 +13,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 22;
+const SCHEMA_VERSION: i64 = 23;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -279,6 +279,20 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
                 ON edited_message(peer_id, message_id, saved_at);",
         )?;
     }
+    if version < 23 {
+        // Wave D: forward header (name + original date), poll payload
+        // (JSON) with its id for update matching, and the local pin order
+        // for unlimited device-only pins.
+        tx.execute_batch(
+            "ALTER TABLE messages ADD COLUMN fwd_name TEXT NOT NULL DEFAULT '';
+             ALTER TABLE messages ADD COLUMN fwd_date INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE messages ADD COLUMN poll_json TEXT;
+             ALTER TABLE messages ADD COLUMN poll_id INTEGER;
+             ALTER TABLE dialogs ADD COLUMN local_pin_order INTEGER NOT NULL DEFAULT 0;
+             CREATE INDEX IF NOT EXISTS messages_by_poll
+                ON messages(poll_id) WHERE poll_id IS NOT NULL;",
+        )?;
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -410,6 +424,12 @@ mod tests {
                  DROP TABLE read_receipts;
                  DROP TABLE last_seen;
                  ALTER TABLE messages DROP COLUMN stripped;
+                 ALTER TABLE messages DROP COLUMN fwd_name;
+                 ALTER TABLE messages DROP COLUMN fwd_date;
+                 ALTER TABLE messages DROP COLUMN poll_json;
+                 DROP INDEX messages_by_poll;
+                 ALTER TABLE messages DROP COLUMN poll_id;
+                 ALTER TABLE dialogs DROP COLUMN local_pin_order;
                  PRAGMA user_version = 16;",
             )
             .unwrap();
