@@ -452,9 +452,15 @@ pub async fn burn_ephemeral(tg: &Telegram, peer_id: i64, message_id: i32) -> Res
     if !media::is_ephemeral(&media) {
         return Err(UiError::new("MEDIA_NOT_EPHEMERAL", "the message is not self-destructing"));
     }
+    // Incoming channel posts burn from their post date, not from a read
+    // receipt — "burning" one would only hide the row until the next sync.
+    if !message.outgoing() && peer.id.kind() == PeerKind::Channel {
+        return Err(UiError::new("MEDIA_NOT_BURNABLE", "channel posts cannot be burned manually"));
+    }
     if tg.settings.get().save_ttl {
         let dir = tg.cache_dir();
-        if media_copy::preserve_from_cache(&dir, peer_id, message_id).is_none() {
+        let mut preserved = media_copy::preserve_from_cache(&dir, peer_id, message_id).is_some();
+        if !preserved {
             // No local copy: try the network before the message is gone.
             let info = media::describe_with(&message, true);
             if let Some(ext) = info.file_ext {
@@ -463,20 +469,31 @@ pub async fn burn_ephemeral(tg: &Telegram, peer_id: i64, message_id: i32) -> Res
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let partial = target.with_extension("part");
-                if download_to(&handles.client, &media, &partial, |_| {}).await.is_ok() {
-                    let _ = std::fs::rename(&partial, &target);
+                let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
+                if download_to(&handles.client, &media, &partial, |_| {}).await.is_ok()
+                    && std::fs::rename(&partial, &target).is_ok()
+                {
                     let path = target.to_string_lossy().into_owned();
-                    let _ = with_db(&handles.db, |conn| {
+                    preserved = with_db(&handles.db, |conn| {
                         conn.execute(
                             "UPDATE messages SET media_path = ?1 WHERE peer_id = ?2 AND id = ?3",
                             rusqlite::params![path, peer_id, message_id],
                         )?;
                         Ok(())
-                    });
+                    })
+                    .is_ok();
                 } else {
                     let _ = std::fs::remove_file(&partial);
                 }
             }
+        }
+        // The user opted into keeping TTL media: destroying it without a
+        // copy would silently break that promise — abort the burn instead.
+        if !preserved {
+            return Err(UiError::new(
+                "MEDIA_PRESERVATION_FAILED",
+                "the media could not be preserved; burn aborted",
+            ));
         }
     }
     if message.outgoing() {
@@ -488,14 +505,6 @@ pub async fn burn_ephemeral(tg: &Telegram, peer_id: i64, message_id: i32) -> Res
                 .invoke(&tl::functions::messages::DeleteMessages { revoke: true, id: vec![message_id] })
                 .await?;
         }
-    } else if peer.id.kind() == PeerKind::Channel {
-        handles
-            .client
-            .invoke(&tl::functions::channels::ReadMessageContents {
-                channel: (&peer).into(),
-                id: vec![message_id],
-            })
-            .await?;
     } else {
         // The read receipt starts the server's destroy timer for the media.
         handles

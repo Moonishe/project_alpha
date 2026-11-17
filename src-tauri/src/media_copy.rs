@@ -95,7 +95,7 @@ pub async fn copy_deleted_media(
         let conn = match db.lock() {
             Ok(conn) => conn,
             Err(err) => {
-                eprintln!("deleted media lookup failed for {peer_id}: {err}");
+                tracing::warn!("deleted media lookup failed for {peer_id}: {err}");
                 return;
             }
         };
@@ -115,7 +115,7 @@ pub async fn copy_deleted_media(
                     Ok(Some(id)) => Some(id),
                     Ok(None) => None,
                     Err(err) => {
-                        eprintln!("deleted media lookup failed for {peer_id}/{id}: {err}");
+                        tracing::warn!("deleted media lookup failed for {peer_id}/{id}: {err}");
                         None
                     }
                 }
@@ -127,17 +127,17 @@ pub async fn copy_deleted_media(
     }
 
     let Some(id) = PeerId::from_bot_api_dialog_id(peer_id) else {
-        eprintln!("deleted media peer is invalid: {peer_id}");
+        tracing::warn!("deleted media peer is invalid: {peer_id}");
         return;
     };
     let peer = match session.peer_ref(id).await {
         Ok(Some(peer)) => peer,
         Ok(None) => {
-            eprintln!("deleted media peer is unknown: {peer_id}");
+            tracing::warn!("deleted media peer is unknown: {peer_id}");
             return;
         }
         Err(err) => {
-            eprintln!("deleted media peer lookup failed for {peer_id}: {err}");
+            tracing::warn!("deleted media peer lookup failed for {peer_id}: {err}");
             return;
         }
     };
@@ -146,12 +146,12 @@ pub async fn copy_deleted_media(
         let _permit = match downloads.acquire().await {
             Ok(permit) => permit,
             Err(err) => {
-                eprintln!("deleted media download lock failed for {peer_id}/{id}: {err}");
+                tracing::warn!("deleted media download lock failed for {peer_id}/{id}: {err}");
                 return;
             }
         };
         if let Err(err) = copy_one(client, cache_dir, db, peer, peer_id, id).await {
-            eprintln!(
+            tracing::warn!(
                 "deleted media copy failed for {peer_id}/{id}: {} ({})",
                 err.message, err.code
             );

@@ -12,6 +12,7 @@
     formatDuration,
     toMarkup,
     formatFileSize,
+    formatListDate,
     formatTime,
     hasOwnMessageIds,
     isOnline,
@@ -107,6 +108,7 @@
   // Oldest first, the order they are drawn in.
   let messages = $state.raw<Message[]>([]);
   let saveDeleted = $state(false);
+  let saveTtl = $state(false);
   /** AyuMode spy: when the other side last read our messages here. */
   let readAt = $state<number | null>(null);
   let loading = $state(true);
@@ -622,14 +624,18 @@
     const job = confirmBurn;
     confirmBurn = null;
     if (!job) return;
+    // Only successfully burned ids leave the UI: a failed burn stays on
+    // the server, and hiding it would be a lie until the next sync.
+    const burned: number[] = [];
     for (const id of job.ids) {
       try {
         await api.burnEphemeral(peerId, id);
+        burned.push(id);
       } catch (err) {
         error = describeError(err);
       }
     }
-    applyDeletion(job.ids);
+    if (burned.length > 0) applyDeletion(burned);
   }
 
   /** Opens the archived previous versions of an edited message. */
@@ -750,13 +756,15 @@
     });
     items.push({ label: "Выделить", icon: "select", action: () => toggleSelect(item) });
     items.push({ label: "Удалить", icon: "delete", danger: true, action: () => askDelete(item) });
-    if (item.parts.some((part) => part.ephemeral)) {
+    const burnable = item.parts.filter(
+      (part) => part.ephemeral && (part.outgoing || dialog.kind !== "channel"),
+    );
+    if (burnable.length > 0) {
       items.push({
         label: "Сжечь сейчас",
         icon: "delete",
         danger: true,
-        action: () =>
-          (confirmBurn = { ids: item.parts.filter((part) => part.ephemeral).map((part) => part.id) }),
+        action: () => (confirmBurn = { ids: burnable.map((part) => part.id) }),
       });
     }
 
@@ -808,7 +816,9 @@
       );
     }
     try {
-      saveDeleted = (await api.getSettings()).saveDeleted;
+      const prefs = await api.getSettings();
+      saveDeleted = prefs.saveDeleted;
+      saveTtl = prefs.saveTtl;
     } catch {
       // Off is the safe fallback: a deleted row disappears as in plain Telegram.
     }
@@ -1189,7 +1199,7 @@
           >
         {/if}
         {#if !typing && dialog.kind === "user" && readAt}
-          <span class="status">прочитано {formatTime(readAt)}</span>
+          <span class="status">прочитано {formatListDate(readAt)}</span>
         {/if}
       </span>
     </button>
@@ -1581,6 +1591,7 @@
 {#if confirmBurn}
   <Confirm
     title={confirmBurn.ids.length > 1 ? `Сжечь ${confirmBurn.ids.length} сообщ.?` : "Сжечь сообщение?"}
+    text={saveTtl ? "Медиа сохранится локально перед уничтожением." : "Медиа будет уничтожено безвозвратно."}
     checkbox=""
     confirmLabel="Сжечь"
     onconfirm={doBurn}

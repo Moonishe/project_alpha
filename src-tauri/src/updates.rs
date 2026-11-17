@@ -64,6 +64,10 @@ pub enum UiEvent {
         peer_id: i64,
         max_id: i32,
     },
+    /// The user read this chat on another device: the badge clears.
+    ReadInbox {
+        peer_id: i64,
+    },
     /// The reactions under a message changed.
     Reactions {
         peer_id: i64,
@@ -315,29 +319,42 @@ pub async fn run(
             online.store(true, Ordering::Relaxed);
             events.push(UiEvent::Connection { online: true });
         }
-        events.extend(apply(&mut ops, &mut media, first, &db, &settings, self_id));
+        events.extend(apply(&mut ops, &mut media, first, &settings, self_id));
         notify_new(&ui, &db, &events);
         // Gather whatever else arrives right away into the same batch.
         while events.len() < MAX_BATCH {
             match timeout(BATCH_WINDOW, stream.next()).await {
                 Ok(Ok(update)) => {
                     let start = events.len();
-                    events.extend(apply(&mut ops, &mut media, update, &db, &settings, self_id));
+                    events.extend(apply(&mut ops, &mut media, update, &settings, self_id));
                     notify_new(&ui, &db, &events[start..]);
                 }
                 _ => break,
             }
         }
+        // Coalesce ADJACENT per-peer unread bumps (a run of incoming messages
+        // costs one UPDATE). Only adjacent: a ReadInbox or mark between bumps
+        // must keep its place, or the counter would settle on a wrong value.
+        let mut merged: Vec<CacheOp> = Vec::with_capacity(ops.len());
+        for op in ops {
+            if let CacheOp::BumpUnread { peer_id, delta } = &op {
+                if let Some(CacheOp::BumpUnread { peer_id: prev, delta: sum }) = merged.last_mut() {
+                    if prev == peer_id {
+                        *sum += delta;
+                        continue;
+                    }
+                }
+            }
+            merged.push(op);
+        }
         // One transaction for the whole batch, operations in arrival order:
         // a burst costs one commit, not one per message. Best effort like
         // the old per-write path — a failed op or commit only means the
         // chat is refetched the next time it is opened.
-        // A cross-device read moves the counter without producing an event.
-        let inbox_read = ops.iter().any(|op| matches!(op, CacheOp::ReadInbox { .. }));
-        if !ops.is_empty() {
+        if !merged.is_empty() {
             if let Ok(mut conn) = db.lock() {
                 if let Ok(tx) = conn.transaction() {
-                    for op in ops {
+                    for op in merged {
                         let _ = replay(&tx, op);
                     }
                     let _ = tx.commit();
@@ -348,7 +365,7 @@ pub async fn run(
         // marked rows (media_path IS NULL), which must be visible first.
         spawn_media_copies(&db, &client, &session, &cache_dir, &downloads, media);
         // Messages arriving, being read or deleted move the unread count.
-        let unread_moved = events.iter().any(changed_unread) || inbox_read;
+        let unread_moved = events.iter().any(changed_unread);
         ui.send(events);
         if unread_moved {
             on_unread();
@@ -360,7 +377,10 @@ pub async fn run(
 fn changed_unread(event: &UiEvent) -> bool {
     matches!(
         event,
-        UiEvent::Message { .. } | UiEvent::Deleted { .. } | UiEvent::ReadOutbox { .. }
+        UiEvent::Message { .. }
+            | UiEvent::Deleted { .. }
+            | UiEvent::ReadOutbox { .. }
+            | UiEvent::ReadInbox { .. }
     )
 }
 
@@ -403,7 +423,6 @@ fn apply(
     ops: &mut Vec<CacheOp>,
     media: &mut Vec<(Option<i64>, Vec<i32>)>,
     update: Update,
-    db: &Db,
     settings: &Settings,
     self_id: i64,
 ) -> Option<UiEvent> {
@@ -425,28 +444,19 @@ fn apply(
         Update::MessageEdited(message) => {
             let peer_id = chats::dialog_id(message.peer_id());
             let row = chats::message_row(&message, peer_id);
-            // AyuMode edit history: archive the PREVIOUS version BEFORE the
-            // Save below overwrites it. Only a real text/entities change is
-            // an edit worth keeping (the server also re-sends rows for
-            // link-preview refreshes and the like).
-            let old = db.lock().ok().and_then(|conn| cache::get_message(&conn, peer_id, row.id));
-            if let Some(old) = old {
-                if old.text != row.text || old.entities != row.entities {
-                    let saved_at = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    ops.push(CacheOp::Revision {
-                        peer_id,
-                        message_id: row.id,
-                        text: old.text,
-                        entities: serde_json::to_string(&old.entities)
-                            .unwrap_or_else(|_| "[]".to_owned()),
-                        date: old.date,
-                        saved_at,
-                    });
-                }
-            }
+            // AyuMode edit history: the PREVIOUS version is captured at
+            // REPLAY time, inside the batch transaction and in arrival
+            // order. Reading it here (before the batch commits) would miss
+            // versions saved earlier in the same batch: NewMessage+Edit
+            // would lose v1, Edit+Edit would duplicate v0 and lose v1.
+            // The noise filter (real text/entities change only) lives in
+            // the replay arm too.
+            ops.push(CacheOp::CaptureRevision {
+                peer_id,
+                message_id: row.id,
+                new_text: row.text.clone(),
+                new_entities: row.entities.clone(),
+            });
             ops.push(CacheOp::Save(vec![row.clone()]));
             Some(UiEvent::Edited { message: row })
         }
@@ -477,7 +487,6 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
             ops.push(CacheOp::ReadOutbox { peer_id, max_id: read.max_id });
             // AyuMode spy: log WHEN the other side read our messages.
-            // Channel outbox is a view counter, not a read receipt — skipped.
             let at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -487,15 +496,27 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
         }
         U::ReadHistoryInbox(read) => {
             // The user read this chat on another device: the server knows,
-            // so the cached counter and the ghost marker reset. No UI event
-            // yet — the window's badge follows on the next dialog sync.
+            // so the cached counter and the ghost marker reset, and the
+            // window's badge clears right away.
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
             ops.push(CacheOp::ReadInbox { peer_id });
-            None
+            Some(UiEvent::ReadInbox { peer_id })
+        }
+        U::ReadChannelInbox(read) => {
+            // Same for channels read on another device.
+            let peer_id = chats::dialog_id(PeerId::channel(read.channel_id)?);
+            ops.push(CacheOp::ReadInbox { peer_id });
+            Some(UiEvent::ReadInbox { peer_id })
         }
         U::ReadChannelOutbox(read) => {
             let peer_id = chats::dialog_id(PeerId::channel(read.channel_id)?);
             ops.push(CacheOp::ReadOutbox { peer_id, max_id: read.max_id });
+            // AyuMode spy: reads of own-channel posts are worth logging too.
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            ops.push(CacheOp::Receipt { peer_id, max_id: i64::from(read.max_id), at });
             Some(UiEvent::ReadOutbox { peer_id, max_id: read.max_id })
         }
         U::MessageReactions(update) => {
@@ -639,8 +660,9 @@ enum CacheOp {
     Archive { peer_id: i64 },
     Receipt { peer_id: i64, max_id: i64, at: i64 },
     LastSeen { peer_id: i64, kind: String, at: i64 },
-    /// The previous version of an edited message, archived before the Save.
-    Revision { peer_id: i64, message_id: i32, text: String, entities: String, date: i64, saved_at: i64 },
+    /// Captures the previous version of an edited message at replay time
+    /// (inside the batch transaction, in arrival order — see the apply arm).
+    CaptureRevision { peer_id: i64, message_id: i32, new_text: String, new_entities: Vec<cache::Entity> },
 }
 
 /// Replays one buffered operation inside the batch transaction. Best
@@ -661,8 +683,29 @@ fn replay(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<()> {
         CacheOp::Archive { peer_id } => cache::archive_chat(conn, peer_id),
         CacheOp::Receipt { peer_id, max_id, at } => cache::log_read_receipt(conn, peer_id, max_id, at),
         CacheOp::LastSeen { peer_id, kind, at } => cache::note_last_seen(conn, peer_id, &kind, at),
-        CacheOp::Revision { peer_id, message_id, text, entities, date, saved_at } => {
-            cache::save_revision(conn, peer_id, message_id, &text, &entities, date, saved_at)
+        CacheOp::CaptureRevision { peer_id, message_id, new_text, new_entities } => {
+            // Read-modify-write INSIDE the batch transaction: the row here
+            // already reflects every earlier op of this batch. Only a real
+            // text/entities change is an edit worth keeping (the server
+            // also re-sends rows for link-preview refreshes and the like).
+            if let Some(old) = cache::get_message(conn, peer_id, message_id) {
+                if old.text != new_text || old.entities != new_entities {
+                    let saved_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    cache::save_revision(
+                        conn,
+                        peer_id,
+                        message_id,
+                        &old.text,
+                        &serde_json::to_string(&old.entities).unwrap_or_else(|_| "[]".to_owned()),
+                        old.date,
+                        saved_at,
+                    )?;
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -724,5 +767,97 @@ fn spawn_media_copies(
                 .await;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store;
+
+    fn row(id: i32, text: &str) -> MessageRow {
+        MessageRow {
+            id,
+            peer_id: 7,
+            sender_id: Some(7),
+            sender_name: "Ann".into(),
+            date: 1000 + i64::from(id),
+            text: text.into(),
+            kind: "text".into(),
+            outgoing: false,
+            edited: false,
+            image_w: 0,
+            image_h: 0,
+            file_name: String::new(),
+            file_size: 0,
+            playable: false,
+            grouped_id: None,
+            reactions: Vec::new(),
+            reply_to_id: None,
+            entities: Vec::new(),
+            web: None,
+            duration: 0,
+            deleted: false,
+            deleted_at: None,
+            media_path: None,
+            ephemeral: false,
+            stripped: None,
+        }
+    }
+
+    /// The revision capture must see the ops replayed BEFORE it in the same
+    /// batch: NewMessage(v1)+Edit(v2) keeps v1; a second Edit(v3) keeps v2
+    /// (not a duplicate of v0/v1). Reading the old row at apply time — before
+    /// the batch commits — would lose both intermediate versions.
+    #[test]
+    fn revision_capture_sees_earlier_ops_of_the_same_batch() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+
+        let ops = vec![
+            CacheOp::Save(vec![row(1, "v1")]),
+            CacheOp::CaptureRevision {
+                peer_id: 7,
+                message_id: 1,
+                new_text: "v2".into(),
+                new_entities: Vec::new(),
+            },
+            CacheOp::Save(vec![row(1, "v2")]),
+        ];
+        for op in ops {
+            replay(&conn, op).unwrap();
+        }
+        let revs = cache::load_revisions(&conn, 7, 1).unwrap();
+        assert_eq!(revs.len(), 1, "v1 must be captured even though it was saved in this batch");
+        assert_eq!(revs[0].text, "v1");
+
+        replay(
+            &conn,
+            CacheOp::CaptureRevision {
+                peer_id: 7,
+                message_id: 1,
+                new_text: "v3".into(),
+                new_entities: Vec::new(),
+            },
+        )
+        .unwrap();
+        replay(&conn, CacheOp::Save(vec![row(1, "v3")])).unwrap();
+        let revs = cache::load_revisions(&conn, 7, 1).unwrap();
+        assert_eq!(revs.len(), 2);
+        assert_eq!(revs[0].text, "v2", "the second edit captures v2, newest first");
+        assert_eq!(revs[1].text, "v1");
+
+        // A no-op re-send (link-preview refresh) archives nothing.
+        replay(
+            &conn,
+            CacheOp::CaptureRevision {
+                peer_id: 7,
+                message_id: 1,
+                new_text: "v3".into(),
+                new_entities: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(cache::load_revisions(&conn, 7, 1).unwrap().len(), 2);
     }
 }

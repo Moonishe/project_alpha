@@ -332,6 +332,7 @@ export type UiEvent =
   | { type: "deleted"; peerId: number | null; ids: number[] }
   | { type: "connection"; online: boolean }
   | { type: "readOutbox"; peerId: number; maxId: number }
+  | { type: "readInbox"; peerId: number }
   | { type: "presence"; peerId: number; presence: Presence }
   | { type: "reactions"; peerId: number; id: number; reactions: Reaction[] }
   | { type: "upload"; token: string; bytes: number }
@@ -584,6 +585,8 @@ const MESSAGES: Record<string, string> = {
   CAPTION_TOO_LONG: "Подпись длиннее 1024 символов.",
   UPLOAD_FAILED: "Не удалось загрузить файл.",
   MEDIA_EPHEMERAL: "Исчезающие фото и видео сохранить нельзя.",
+  MEDIA_NOT_BURNABLE: "Посты канала нельзя сжечь вручную — они исчезают по таймеру канала.",
+  MEDIA_PRESERVATION_FAILED: "Не удалось сохранить копию медиа — сжигание отменено.",
   NO_DOWNLOADS_DIR: "Не найдена папка «Загрузки».",
   MESSAGE_EMPTY: "Сообщение пустое.",
   MESSAGE_TOO_LONG: "Сообщение длиннее 4096 символов.",

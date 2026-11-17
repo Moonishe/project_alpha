@@ -557,9 +557,16 @@ pub fn read_receipts(conn: &Connection, peer_id: i64, limit: usize) -> rusqlite:
 }
 
 /// Records a contact's online status change (AyuMode last-seen tracker).
+/// A fuzzy status (recently/week/month/hidden, at=0) must not erase a
+/// precise timestamp already recorded — keep the stored precise `at`.
 pub fn note_last_seen(conn: &Connection, peer_id: i64, kind: &str, at: i64) -> rusqlite::Result<()> {
-    conn.prepare_cached("INSERT OR REPLACE INTO last_seen (peer_id, kind, at) VALUES (?1, ?2, ?3)")?
-        .execute(params![peer_id, kind, at])?;
+    conn.prepare_cached(
+        "INSERT INTO last_seen (peer_id, kind, at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(peer_id) DO UPDATE SET
+            kind = excluded.kind,
+            at = CASE WHEN excluded.at = 0 THEN last_seen.at ELSE excluded.at END",
+    )?
+    .execute(params![peer_id, kind, at])?;
     Ok(())
 }
 
@@ -760,11 +767,6 @@ pub fn trim_live_messages(conn: &Connection, peer_id: i64, cap: usize) -> rusqli
 /// THE single source of truth for the two ID spaces — the TS mirror is
 /// `hasOwnMessageIds` in src/lib/ipc.ts; keep them in sync.
 pub const CHANNEL_ID_CEILING: i64 = -1_000_000_000_000;
-
-/// Whether a dialog ID belongs to a channel/supergroup (per-chat message IDs).
-pub fn is_channel_peer(peer_id: i64) -> bool {
-    peer_id <= CHANNEL_ID_CEILING
-}
 
 /// Current unix time in seconds, for stamping deletions.
 fn unix_now() -> i64 {
@@ -996,6 +998,15 @@ pub fn save_revision(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?
     .execute(params![peer_id, message_id, text, entities_json, date, saved_at])?;
+    // Cap the history per message (mirror of the receipts cap): a heavily
+    // edited message must not grow the table without bound.
+    conn.prepare_cached(
+        "DELETE FROM edited_message WHERE peer_id = ?1 AND message_id = ?2
+         AND saved_at < (SELECT saved_at FROM edited_message
+                         WHERE peer_id = ?1 AND message_id = ?2
+                         ORDER BY saved_at DESC LIMIT 1 OFFSET 99)",
+    )?
+    .execute(params![peer_id, message_id])?;
     Ok(())
 }
 
@@ -1488,6 +1499,21 @@ mod tests {
         note_last_seen(&conn, 7, "online", 900).unwrap();
         let seen = last_seen(&conn, 7).unwrap();
         assert_eq!((seen.kind.as_str(), seen.at), ("online", 900));
+    }
+
+    #[test]
+    fn fuzzy_last_seen_keeps_the_precise_timestamp() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        note_last_seen(&conn, 7, "offline", 500).unwrap();
+        // A hidden/fuzzy status (at=0) must not erase the precise moment.
+        note_last_seen(&conn, 7, "recently", 0).unwrap();
+        let seen = last_seen(&conn, 7).unwrap();
+        assert_eq!(seen.kind, "recently");
+        assert_eq!(seen.at, 500);
+        // A newer precise status wins.
+        note_last_seen(&conn, 7, "offline", 900).unwrap();
+        assert_eq!(last_seen(&conn, 7).unwrap().at, 900);
     }
 
     #[test]
