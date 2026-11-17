@@ -19,6 +19,12 @@ fn dialog_peer(peer: &PeerRef) -> tl::enums::InputDialogPeer {
 
 pub async fn pin_dialog(tg: &Telegram, peer_id: i64, pinned: bool) -> Result<(), UiError> {
     let handles = tg.handles().await?;
+    if tg.settings.get().unlimited_pins {
+        // Device-only pin: no RPC, no server five-pin limit. The window
+        // lifts the row optimistically; resyncs preserve the local order.
+        with_db(&handles.db, |conn| cache::set_local_pin(conn, peer_id, pinned))?;
+        return Ok(());
+    }
     let peer = resolve_peer(&handles, peer_id).await?;
     let request = tl::functions::messages::ToggleDialogPin {
         pinned,
