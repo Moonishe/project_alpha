@@ -44,6 +44,12 @@ ogg = "0.9"
 # QR login: the token is shown as a QR code, no external tools needed.
 qrcode = "0.14"
 base64 = "0.22"
+# Structured logging: stderr plus a daily-rotated file, so a tray-only
+# install still leaves a trace when something goes wrong. The appender's
+# non-blocking writer keeps disk IO off the async workers.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

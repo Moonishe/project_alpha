@@ -698,11 +698,11 @@ fn spawn_media_copies(
                         {
                             Ok(Some(peer_id)) => targets.push((peer_id, vec![*id])),
                             Ok(None) => {}
-                            Err(err) => eprintln!("deleted media target lookup failed for {id}: {err}"),
+                            Err(err) => tracing::warn!("deleted media target lookup failed for {id}: {err}"),
                         }
                     }
                 }
-                Err(err) => eprintln!("deleted media target lock failed: {err}"),
+                Err(err) => tracing::warn!("deleted media target lock failed: {err}"),
             }
         }
         for (target_peer, target_ids) in targets {
@@ -711,7 +711,7 @@ fn spawn_media_copies(
             let session = Arc::clone(session);
             let cache_dir = cache_dir.to_path_buf();
             let downloads = Arc::clone(downloads);
-            tauri::async_runtime::spawn(async move {
+            crate::tg::spawn_logged("media-copy", async move {
                 media_copy::copy_deleted_media(
                     &client,
                     &cache_dir,

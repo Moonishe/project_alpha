@@ -35,6 +35,33 @@ pub fn run() {
             Some(vec![tray::MINIMIZED_ARG]),
         ))
         .setup(|app| {
+            // Structured logging: stderr for the dev console plus a
+            // daily-rotated file in the OS log directory, so tray-only
+            // installs leave a trace too. RUST_LOG overrides the level.
+            let log_dir = app.path().app_log_dir()?;
+            std::fs::create_dir_all(&log_dir)?;
+            let (file_writer, guard) = tracing_appender::non_blocking(
+                tracing_appender::rolling::daily(log_dir, "oxigram.log"),
+            );
+            use tracing_subscriber::layer::SubscriberExt;
+            use tracing_subscriber::util::SubscriberInitExt;
+            let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(file_writer),
+                )
+                .init();
+            // WHY: the non-blocking writer only flushes when its guard
+            // drops, and the app logs for its whole life — so the guard
+            // must never drop. Forgetting it leaks one small struct on
+            // purpose; storing it in managed state would buy nothing,
+            // process exit does not run destructors either way.
+            std::mem::forget(guard);
             let paths = app.path();
             // A pre-multi-account install moves into its account slot before
             // the manager reads the directories; a failed move must not keep
