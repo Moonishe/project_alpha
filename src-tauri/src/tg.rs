@@ -472,6 +472,31 @@ async fn qr_poll_loop(
 /// Stands in for the unread callback when no app handle exists (tests).
 fn noop() {}
 
+/// Spawns a task whose death is LOGGED instead of vanishing with a dropped
+/// JoinHandle: a panic in a bare `spawn` is silent unless someone awaits
+/// the handle, and nobody awaits fire-and-forget tasks. The wrapper awaits
+/// the real task and reports a JoinError (panic or cancellation) through
+/// tracing. The abort guard keeps teardown semantics intact: aborting the
+/// wrapper's handle aborts the inner task too, exactly like a plain spawn.
+pub(crate) fn spawn_logged<F>(name: &'static str, fut: F) -> JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    async_runtime::spawn(async move {
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let inner = async_runtime::spawn(fut);
+        let _guard = AbortOnDrop(inner.inner().abort_handle());
+        if let Err(err) = inner.await {
+            tracing::error!("spawned task \"{name}\" died: {err}");
+        }
+    })
+}
+
 impl Accounts {
     pub fn new(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
         // The user's saved keys win; without them the built-in defaults kick
@@ -690,8 +715,10 @@ impl Accounts {
         async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let request = tl::functions::account::UpdateStatus { offline: true };
-            // Swallowed on purpose: the online status expires on its own.
-            let _ = client.invoke(&request).await;
+            // Best effort: the online status expires on its own.
+            if let Err(err) = client.invoke(&request).await {
+                tracing::debug!("ghost online: offline packet failed: {err}");
+            }
             pending.store(false, std::sync::atomic::Ordering::Relaxed);
         });
     }
@@ -1513,7 +1540,7 @@ impl Accounts {
         }));
         if let Some(app) = self.app.get().cloned() {
             let slot_owned = slot.to_owned();
-            async_runtime::spawn(async move {
+            spawn_logged("update-supervisor", async move {
                 // Wait for the run task to end (send(true) or drop on abort).
                 while !*done_rx.borrow_and_update() {
                     if done_rx.changed().await.is_err() {
