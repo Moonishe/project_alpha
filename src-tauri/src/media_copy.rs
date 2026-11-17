@@ -81,10 +81,13 @@ fn mark_preserved(db: &Db, path: &Path, peer_id: i64, id: i32) -> Result<(), UiE
 
 /// Copies every cached attachment that does not have a preserved file yet.
 /// A deletion must never lose the message itself just because its media failed.
+/// The session is the connection's own instance — a second `SqliteSession`
+/// on the same database would keep a second DC/peer cache that drifts.
 pub async fn copy_deleted_media(
     client: &Client,
     cache_dir: &Path,
     db: &Db,
+    session: &SqliteSession,
     downloads: &Semaphore,
     peer_id: i64,
     message_ids: &[i32],
@@ -124,13 +127,6 @@ pub async fn copy_deleted_media(
         return;
     }
 
-    let session = match SqliteSession::load(Arc::clone(db)) {
-        Ok(session) => session,
-        Err(err) => {
-            eprintln!("deleted media session failed for {peer_id}: {err}");
-            return;
-        }
-    };
     let Some(id) = PeerId::from_bot_api_dialog_id(peer_id) else {
         eprintln!("deleted media peer is invalid: {peer_id}");
         return;
