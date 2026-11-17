@@ -13,7 +13,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 23;
+const SCHEMA_VERSION: i64 = 24;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -293,6 +293,40 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
                 ON messages(poll_id) WHERE poll_id IS NOT NULL;",
         )?;
     }
+    if version < 24 {
+        // Durable side tables: ghost-read markers and device-only pins must
+        // survive a MULTI-PAGE full resync — the dialogs rows themselves are
+        // DELETEd (default mode) or OR REPLACEd page by page, so a marker
+        // collected from a row this page does not re-insert would be lost.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ghost_read_peers (
+                peer_id INTEGER NOT NULL,
+                PRIMARY KEY (peer_id)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS local_pins (
+                peer_id INTEGER NOT NULL,
+                pin_order INTEGER NOT NULL,
+                PRIMARY KEY (peer_id)) WITHOUT ROWID;
+             INSERT OR IGNORE INTO ghost_read_peers
+                SELECT peer_id FROM dialogs WHERE ghost_read = 1;
+             INSERT OR IGNORE INTO local_pins
+                SELECT peer_id, local_pin_order FROM dialogs WHERE local_pin_order > 0;",
+        )?;
+    }
+    // The TTL column landed in the fresh-create schema mid-fork WITHOUT a
+    // migration: pre-fork (v14) and early-fork (v15) databases never gained
+    // it, and every message query fails without it. Guarded by the actual
+    // column set, not the version — later fresh schemas already carry it.
+    {
+        let mut stmt = tx.prepare("PRAGMA table_info(messages)")?;
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !columns.iter().any(|name| name == "ephemeral") {
+            tx.execute_batch(
+                "ALTER TABLE messages ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -430,6 +464,8 @@ mod tests {
                  DROP INDEX messages_by_poll;
                  ALTER TABLE messages DROP COLUMN poll_id;
                  ALTER TABLE dialogs DROP COLUMN local_pin_order;
+                 DROP TABLE ghost_read_peers;
+                 DROP TABLE local_pins;
                  PRAGMA user_version = 16;",
             )
             .unwrap();
@@ -440,5 +476,56 @@ mod tests {
         drop(conn);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A REAL pre-fork (v14) database: the TTL column landed in the fresh
+    /// schema mid-fork without a migration, so the upgrade must add it by a
+    /// column-set guard, not by version — every message query fails without it.
+    #[test]
+    fn a_pre_fork_database_gains_the_ephemeral_column() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dialogs (
+                position INTEGER PRIMARY KEY, peer_id INTEGER NOT NULL UNIQUE,
+                kind TEXT NOT NULL, title TEXT NOT NULL, last_text TEXT NOT NULL,
+                last_date INTEGER NOT NULL, last_outgoing INTEGER NOT NULL,
+                unread INTEGER NOT NULL, pinned INTEGER NOT NULL, archived INTEGER NOT NULL,
+                photo_id TEXT, read_outbox INTEGER NOT NULL, unread_reactions INTEGER NOT NULL,
+                last_id INTEGER NOT NULL, muted INTEGER NOT NULL, contact INTEGER NOT NULL,
+                bot INTEGER NOT NULL);
+             CREATE TABLE messages (
+                peer_id INTEGER NOT NULL, id INTEGER NOT NULL, sender_id INTEGER,
+                sender_name TEXT NOT NULL, date INTEGER NOT NULL, text TEXT NOT NULL,
+                kind TEXT NOT NULL, outgoing INTEGER NOT NULL, edited INTEGER NOT NULL,
+                image_w INTEGER NOT NULL, image_h INTEGER NOT NULL, file_name TEXT NOT NULL,
+                file_size INTEGER NOT NULL, playable INTEGER NOT NULL, grouped_id TEXT,
+                reactions TEXT NOT NULL, reply_to_id INTEGER, entities TEXT NOT NULL,
+                web TEXT, duration INTEGER NOT NULL,
+                PRIMARY KEY (peer_id, id)) WITHOUT ROWID;
+             PRAGMA user_version = 14;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (peer_id, id, sender_name, date, text, kind, outgoing, edited,
+                image_w, image_h, file_name, file_size, playable, reactions, entities, duration)
+             VALUES (7, 1, 'Ann', 100, 'hi', 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        // The whole message surface works again: write and read the TTL column.
+        conn.execute("UPDATE messages SET ephemeral = 1 WHERE peer_id = 7 AND id = 1", []).unwrap();
+        let ephemeral: i32 = conn
+            .query_row("SELECT ephemeral FROM messages WHERE peer_id = 7 AND id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ephemeral, 1);
+        // The v24 side tables exist and the ghost sync writes them.
+        chats::set_ghost_read(&conn, 7, true).unwrap();
+        let marked: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ghost_read_peers", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(marked, 1);
     }
 }

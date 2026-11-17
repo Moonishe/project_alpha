@@ -2,10 +2,12 @@ fn main() {
     // The manifest is embedded by the linker instead of by tauri-build, so
     // test binaries get it too; without it they fail to start
     // (STATUS_ENTRYPOINT_NOT_FOUND) once Windows notifications are linked.
-    let mut windows = tauri_build::WindowsAttributes::new();
+    // tauri-build must NOT add its own default manifest on top — two manifests
+    // make the GNU linker fail with ".rsrc merge failure: multiple non-default
+    // manifests". Both toolchains below embed exactly one via the linker.
+    let windows = tauri_build::WindowsAttributes::new_without_app_manifest();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV");
     if target_env.as_deref() == Ok("msvc") {
-        windows = tauri_build::WindowsAttributes::new_without_app_manifest();
         let dir = std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo");
         let manifest = std::path::Path::new(&dir).join("app-manifest.xml");
         println!("cargo:rerun-if-changed=app-manifest.xml");

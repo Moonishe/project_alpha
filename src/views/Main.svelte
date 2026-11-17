@@ -566,20 +566,28 @@
     if (loading || (done && !reset)) return;
     loading = true;
     error = "";
+    // Account-switch guard: a page fetched for the previous account must not
+    // land in the new account's list (the switch bumps pageGen and clears
+    // loading so this request is superseded, not blocking).
+    const gen = ++pageGen;
+    const slot = activeSlot;
     try {
       const page = await api.loadDialogs(reset);
+      if (gen !== pageGen || slot !== activeSlot) return;
       const known = new Set(reset ? [] : dialogs.map((dialog) => dialog.id));
       const fresh = page.dialogs.filter((dialog) => !known.has(dialog.id));
       dialogs = pinOrder(reset ? fresh : [...dialogs, ...fresh]);
       done = page.done;
     } catch (err) {
-      error = describeError(err);
+      if (gen === pageGen) error = describeError(err);
     } finally {
-      loading = false;
+      if (gen === pageGen) loading = false;
     }
   }
 
   let folders = $state.raw<Folder[]>([]);
+  /** Bumped on account switch to discard in-flight dialog pages. */
+  let pageGen = 0;
 
   async function start() {
     getVersion().then(
@@ -959,6 +967,10 @@
     try {
       const next = await api.accountsSwitch(account.slot);
       activeSlot = account.slot;
+      // Supersede any in-flight page of the previous account and unblock the
+      // fresh load (its response is discarded by the generation guard).
+      pageGen++;
+      loading = false;
       closeOverlays();
       activeId = null;
       dialogs = [];
@@ -1030,6 +1042,7 @@
   style:grid-template-columns="{sidebarW}px 1fr{dockId !== null ? ` ${DOCK_W}px` : ''}"
 >
   <aside>
+    {#key activeSlot}
     <DialogList
       bind:showArchive
       {compact}
@@ -1055,6 +1068,7 @@
       onclear={(dialog) => (pendingDelete = { kind: "clear", dialog })}
       ondelete={(dialog) => (pendingDelete = { kind: "delete", dialog })}
     />
+    {/key}
     <!-- A focusable separator is a WAI-ARIA "window splitter" widget. -->
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
     <div

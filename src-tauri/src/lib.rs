@@ -82,13 +82,13 @@ pub fn run() {
             // asks: started into the tray there is no window, yet new
             // messages should still ring — from all of them.
             let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
+            tg::spawn_logged("connect-all", async move {
                 handle.state::<tg::Telegram>().connect_all().await;
             });
             // WAL hygiene: checkpoint every account's cache every 5 minutes
             // so the -wal sidecars stay bounded on long-running sessions.
             let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
+            tg::spawn_logged("wal-checkpoint", async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
                 loop {
                     interval.tick().await;

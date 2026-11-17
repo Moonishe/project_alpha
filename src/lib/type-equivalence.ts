@@ -6,8 +6,9 @@
 // "Rust added a field, TS never heard about it" bug class cannot pass the gate.
 //
 // Regenerate after Rust IPC changes:
-//   cargo test --lib --manifest-path src-tauri/Cargo.toml
-//   node scripts/merge-bindings.mjs
+//   npm run types
+// (cargo must run FROM src-tauri — the TS_RS_LARGE_INT=number env lives in
+// src-tauri/.cargo/config.toml and cargo discovers config from the cwd.)
 import type * as ipc from "./ipc";
 import type * as gen from "./generated-types";
 

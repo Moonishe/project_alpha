@@ -287,7 +287,7 @@ pub async fn send_message(
     // Ghost online: the send itself revealed us as online; the delayed
     // offline packet closes that window again.
     if tg.settings.get().ghost_online {
-        tg.schedule_offline_packet(handles.client.clone());
+        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
     Ok(row)
 }
@@ -317,7 +317,8 @@ pub async fn mark_read(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
 /// Path of the picture for a message (photo thumbnail, sticker or preview
 /// frame), downloading it on first use.
 pub async fn message_image(tg: &Telegram, peer_id: i64, message_id: i32) -> Result<String, UiError> {
-    let dir = tg.cache_dir().join("messages");
+    let handles = tg.handles().await?;
+    let dir = tg.cache_dir_for(&handles.slot).join("messages");
     // The format is only known once the message is fetched, so look for both.
     for ext in ["jpg", "webp"] {
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
@@ -326,7 +327,6 @@ pub async fn message_image(tg: &Telegram, peer_id: i64, message_id: i32) -> Resu
         }
     }
 
-    let handles = tg.handles().await?;
     // Coalesced per peer: a chat full of photos shares one round-trip.
     // Refetching the message also yields a fresh file reference.
     let message = tg
@@ -347,15 +347,15 @@ pub async fn message_image(tg: &Telegram, peer_id: i64, message_id: i32) -> Resu
 /// has a new ID and therefore a new file.
 pub async fn avatar(tg: &Telegram, peer_id: i64, photo_id: &str) -> Result<String, UiError> {
     let photo: i64 = photo_id.parse().map_err(|_| no_picture())?;
+    let handles = tg.handles().await?;
     let path = tg
-        .cache_dir()
+        .cache_dir_for(&handles.slot)
         .join("avatars")
         .join(format!("{peer_id}_{photo}.jpg"));
     if path.is_file() {
         return Ok(path_string(path));
     }
 
-    let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
     media::fetch(&handles.client, &media::avatar(peer, photo), &path).await?;
@@ -365,12 +365,15 @@ pub async fn avatar(tg: &Telegram, peer_id: i64, photo_id: &str) -> Result<Strin
 /// Path of a custom emoji's picture, downloading it on first use.
 pub async fn custom_emoji(tg: &Telegram, id: &str) -> Result<String, UiError> {
     let document_id: i64 = id.parse().map_err(|_| no_picture())?;
-    let path = tg.cache_dir().join("emoji").join(format!("{document_id}.webp"));
+    let handles = tg.handles().await?;
+    let path = tg
+        .cache_dir_for(&handles.slot)
+        .join("emoji")
+        .join(format!("{document_id}.webp"));
     if path.is_file() {
         return Ok(path_string(path));
     }
 
-    let handles = tg.handles().await?;
     let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
     let documents = handles
         .client
@@ -399,7 +402,8 @@ pub async fn message_file(
     message_id: i32,
     progress: impl Fn(u64),
 ) -> Result<String, UiError> {
-    let dir = tg.cache_dir().join("files");
+    let handles = tg.handles().await?;
+    let dir = tg.cache_dir_for(&handles.slot).join("files");
     for ext in ["mp4", "webm", "ogg", "mp3", "m4a", "jpg"] {
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
         if path.is_file() {
@@ -410,7 +414,6 @@ pub async fn message_file(
         }
     }
 
-    let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let message = handles
         .client
@@ -449,7 +452,7 @@ pub async fn message_file(
 /// triggered: incoming media burns through the read receipt that starts its
 /// timer, own messages are revoked outright. Irreversible — the UI confirms
 /// before calling this.
-pub async fn burn_ephemeral(tg: &Telegram, peer_id: i64, message_id: i32) -> Result<(), UiError> {
+pub async fn burn_ephemeral(tg: &Telegram, peer_id: i64, message_id: i32) -> Result<Option<String>, UiError> {
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let message = handles
@@ -471,14 +474,18 @@ pub async fn burn_ephemeral(tg: &Telegram, peer_id: i64, message_id: i32) -> Res
     if !message.outgoing() && peer.id.kind() == PeerKind::Channel {
         return Err(UiError::new("MEDIA_NOT_BURNABLE", "channel posts cannot be burned manually"));
     }
+    let mut preserved_path: Option<String> = None;
     if tg.settings.get().save_ttl {
-        let dir = tg.cache_dir();
+        let dir = tg.cache_dir_for(&handles.slot);
         let mut preserved = false;
         if let Some(path) = media_copy::preserve_from_cache(&dir, peer_id, message_id) {
             // Record the path too: without it the UI cannot open the file
             // the Confirm dialog just promised to keep.
             preserved =
                 media_copy::mark_preserved(&handles.db, &path, peer_id, message_id).is_ok();
+            if preserved {
+                preserved_path = Some(path.to_string_lossy().into_owned());
+            }
         }
         if !preserved {
             // No local copy: try the network before the message is gone.
@@ -502,6 +509,9 @@ pub async fn burn_ephemeral(tg: &Telegram, peer_id: i64, message_id: i32) -> Res
                         Ok(())
                     })
                     .is_ok();
+                    if preserved {
+                        preserved_path = Some(path);
+                    }
                 } else {
                     let _ = std::fs::remove_file(&partial);
                 }
@@ -532,7 +542,15 @@ pub async fn burn_ephemeral(tg: &Telegram, peer_id: i64, message_id: i32) -> Res
             .invoke(&tl::functions::messages::ReadMessageContents { id: vec![message_id] })
             .await?;
     }
-    Ok(())
+    // With save_ttl the media was preserved: keep the row as a local chip so
+    // the file stays reachable from the chat even when save_deleted is off
+    // (the hard-delete path spares rows carrying a preserved media_path).
+    if tg.settings.get().save_ttl {
+        let _ = with_db(&handles.db, |conn| {
+            cache::mark_messages_deleted_inner(conn, Some(peer_id), &[message_id])
+        });
+    }
+    Ok(preserved_path)
 }
 
 /// Returns only an already-preserved copy: Telegram cannot supply the original
@@ -649,7 +667,9 @@ pub(crate) async fn download_to(
                 .skip_chunks(index)
                 .next()
                 .await?
-                .unwrap_or_default();
+                // An early end is an error, not a zero-filled hole: a silent
+                // short write would corrupt the cached (or preserved) file.
+                .ok_or_else(|| UiError::new("MEDIA_EMPTY", "the download ended early"))?;
             {
                 let mut file = file.lock().map_err(|_| UiError::new("STORAGE", "file lock"))?;
                 file.seek(SeekFrom::Start(u64::from(index as u32) * CHUNK))?;

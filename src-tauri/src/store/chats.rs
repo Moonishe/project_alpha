@@ -272,18 +272,32 @@ fn park_removed_rows(conn: &Connection) -> rusqlite::Result<()> {
         let mut stmt =
             conn.prepare("SELECT position FROM dialogs WHERE removed = 1 ORDER BY position DESC")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
-        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    // Highest position first: a row that still sits in the reserved range
-    // (an earlier resync never reached its last page) is moved out of the
-    // way before lower rows take the lower slots, so no UPDATE here ever
-    // hits an occupied position.
     let count = positions.len();
+    if count == 0 {
+        return Ok(());
+    }
+    // Two-phase: lift EVERY removed row above any occupied position first,
+    // then compact into the reserved range. A direct move assumes the range
+    // is dense — a hole (an interrupted resync plus a forgotten removed chat)
+    // would land a move on an unmoved row and fail the UNIQUE constraint,
+    // permanently breaking every later full resync.
+    let max_pos: i64 =
+        conn.query_row("SELECT COALESCE(MAX(position), 0) FROM dialogs", [], |row| row.get(0))?;
+    let staging = max_pos.max(REMOVED_POSITION_BASE) + count as i64 + 1;
     for (index, old) in positions.iter().enumerate() {
+        conn.execute(
+            "UPDATE dialogs SET position = ?2 WHERE position = ?1",
+            params![*old, staging + index as i64],
+        )?;
+    }
+    // Highest old position first → highest reserved slot: relative order kept.
+    for index in 0..count {
         let target = REMOVED_POSITION_BASE + (count - 1 - index) as i64;
         conn.execute(
             "UPDATE dialogs SET position = ?2 WHERE position = ?1",
-            params![*old, target],
+            params![staging + index as i64, target],
         )?;
     }
     Ok(())
@@ -317,6 +331,17 @@ pub fn finalize_removed_positions(
             params![*old, live_count as i64 + offset as i64],
         )?;
     }
+    // Removed chats carry no local pins or ghost markers into their kept
+    // state — clear the durable side rows too, or a later unlimited-mode
+    // resync would re-pin them.
+    tx.execute(
+        "DELETE FROM local_pins WHERE peer_id IN (SELECT peer_id FROM dialogs WHERE removed = 1)",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM ghost_read_peers WHERE peer_id IN (SELECT peer_id FROM dialogs WHERE removed = 1)",
+        [],
+    )?;
     tx.commit()
 }
 
@@ -350,26 +375,12 @@ pub fn save_dialogs_with_pins(
     unlimited_pins: bool,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    // Under ghost mode the server never learns the chat was read, so its
-    // pages keep reporting unread. Collect the locally-read chats before
-    // ANY page's upserts (OR REPLACE recreates rows with ghost_read = 0)
-    // and re-apply their zero after — the local truth wins until a new
-    // message arrives (the update task clears the marker then).
-    let ghost_peers: Vec<i64> = {
-        let mut stmt = tx.prepare_cached("SELECT peer_id FROM dialogs WHERE ghost_read = 1")?;
-        let rows = stmt.query_map([], |row| row.get(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    // Local pins ride the same collect-before / re-apply-after pattern.
-    let local_pins: Vec<(i64, i32)> = if unlimited_pins {
-        let mut stmt = tx.prepare_cached(
-            "SELECT peer_id, local_pin_order FROM dialogs WHERE local_pin_order > 0 AND removed = 0",
-        )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
+    // Ghost markers and local pins live in DURABLE side tables: a multi-page
+    // full resync DELETEs (default mode) or OR REPLACEs the dialogs rows page
+    // by page, so anything collected from the rows themselves would be lost
+    // for peers a later page re-inserts. The side tables are re-applied after
+    // EVERY page; the update task clears the ghost marker when a new message
+    // arrives (bump_unread / note_read_inbox keep both stores in sync).
     if start == 0 {
         if preserve_removed {
             // Provisional: whatever the server does not return in this full
@@ -425,22 +436,22 @@ pub fn save_dialogs_with_pins(
             ])?;
         }
     }
-    for peer_id in &ghost_peers {
-        tx.execute(
-            "UPDATE dialogs SET unread = 0, ghost_read = 1 WHERE peer_id = ?1",
-            [peer_id],
-        )?;
-    }
+    tx.execute(
+        "UPDATE dialogs SET unread = 0, ghost_read = 1
+         WHERE peer_id IN (SELECT peer_id FROM ghost_read_peers)",
+        [],
+    )?;
     if unlimited_pins {
         // The local order is the ONLY pin truth in this mode: drop every
-        // server-provided flag, then restore the collected local pins.
+        // server-provided flag, then restore the durable local pins (removed
+        // chats stay unpinned — their side rows were cleared when removed).
         tx.execute("UPDATE dialogs SET pinned = 0 WHERE pinned = 1", [])?;
-        for (peer_id, order) in &local_pins {
-            tx.execute(
-                "UPDATE dialogs SET pinned = 1, local_pin_order = ?1 WHERE peer_id = ?2",
-                params![order, peer_id],
-            )?;
-        }
+        tx.execute(
+            "UPDATE dialogs SET pinned = 1,
+                local_pin_order = (SELECT pin_order FROM local_pins WHERE local_pins.peer_id = dialogs.peer_id)
+             WHERE removed = 0 AND peer_id IN (SELECT peer_id FROM local_pins)",
+            [],
+        )?;
     }
     tx.commit()
 }
@@ -463,7 +474,12 @@ pub fn archive_chat(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
         "UPDATE dialogs SET removed = 1, archived = 1, unread = 0, unread_reactions = 0, pinned = 0, local_pin_order = 0 WHERE peer_id = ?1",
     )?
     .execute([peer_id])
-    .map(|_| ())
+    .map(|_| ())?;
+    conn.prepare_cached("DELETE FROM local_pins WHERE peer_id = ?1")?
+        .execute([peer_id])?;
+    conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
+        .execute([peer_id])?;
+    Ok(())
 }
 
 /// Flags a chat as removed but cached — same UPDATE as `archive_chat`, named
@@ -478,17 +494,26 @@ pub fn mark_dialog_removed(conn: &Connection, peer_id: i64) -> rusqlite::Result<
 /// first; unpinning clears both the flag and the order.
 pub fn set_local_pin(conn: &Connection, peer_id: i64, pinned: bool) -> rusqlite::Result<()> {
     if pinned {
+        // The order comes from the DURABLE side table, so it keeps growing
+        // across resyncs even when the dialogs rows were replaced.
+        let order: i32 = conn
+            .prepare_cached("SELECT COALESCE(MAX(pin_order), 0) + 1 FROM local_pins")?
+            .query_row([], |row| row.get(0))?;
         conn.prepare_cached(
-            "UPDATE dialogs SET pinned = 1,
-                local_pin_order = COALESCE((SELECT MAX(local_pin_order) FROM dialogs), 0) + 1
-             WHERE peer_id = ?1",
+            "UPDATE dialogs SET pinned = 1, local_pin_order = ?2 WHERE peer_id = ?1",
         )?
-        .execute([peer_id])?;
+        .execute(params![peer_id, order])?;
+        conn.prepare_cached(
+            "INSERT OR REPLACE INTO local_pins (peer_id, pin_order) VALUES (?1, ?2)",
+        )?
+        .execute(params![peer_id, order])?;
     } else {
         conn.prepare_cached(
             "UPDATE dialogs SET pinned = 0, local_pin_order = 0 WHERE peer_id = ?1",
         )?
         .execute([peer_id])?;
+        conn.prepare_cached("DELETE FROM local_pins WHERE peer_id = ?1")?
+            .execute([peer_id])?;
     }
     Ok(())
 }
@@ -648,6 +673,15 @@ pub fn clear_unread(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
 pub fn set_ghost_read(conn: &Connection, peer_id: i64, on: bool) -> rusqlite::Result<()> {
     conn.prepare_cached("UPDATE dialogs SET ghost_read = ?2 WHERE peer_id = ?1")?
         .execute(params![peer_id, on])?;
+    // The durable side table survives multi-page resyncs (the dialogs row
+    // itself may be DELETEd/OR REPLACEd by a page that does not re-insert it).
+    if on {
+        conn.prepare_cached("INSERT OR REPLACE INTO ghost_read_peers (peer_id) VALUES (?1)")?
+            .execute([peer_id])?;
+    } else {
+        conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
+            .execute([peer_id])?;
+    }
     Ok(())
 }
 
@@ -658,6 +692,8 @@ pub fn set_ghost_read(conn: &Connection, peer_id: i64, on: bool) -> rusqlite::Re
 pub fn bump_unread(conn: &Connection, peer_id: i64, delta: i32) -> rusqlite::Result<()> {
     conn.prepare_cached("UPDATE dialogs SET unread = MAX(0, unread + ?2), ghost_read = 0 WHERE peer_id = ?1")?
         .execute(params![peer_id, delta])?;
+    conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
+        .execute([peer_id])?;
     Ok(())
 }
 
@@ -665,6 +701,8 @@ pub fn bump_unread(conn: &Connection, peer_id: i64, delta: i32) -> rusqlite::Res
 /// the counter and the ghost marker reset.
 pub fn note_read_inbox(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
     conn.prepare_cached("UPDATE dialogs SET unread = 0, ghost_read = 0 WHERE peer_id = ?1")?
+        .execute([peer_id])?;
+    conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
         .execute([peer_id])?;
     Ok(())
 }
@@ -1005,9 +1043,9 @@ pub fn delete_messages_inner(
     ids: &[i32],
 ) -> rusqlite::Result<()> {
     let mut in_channel =
-        conn.prepare_cached("DELETE FROM messages WHERE peer_id = ?1 AND id = ?2")?;
+        conn.prepare_cached("DELETE FROM messages WHERE peer_id = ?1 AND id = ?2 AND media_path IS NULL")?;
     let mut elsewhere =
-        conn.prepare_cached("DELETE FROM messages WHERE id = ?1 AND peer_id > ?2")?;
+        conn.prepare_cached("DELETE FROM messages WHERE id = ?1 AND peer_id > ?2 AND media_path IS NULL")?;
     for id in ids {
         match channel_peer_id {
             Some(peer_id) => in_channel.execute(params![peer_id, id])?,
@@ -1345,6 +1383,89 @@ mod tests {
         let one = rows.iter().find(|d| d.id == 1).unwrap();
         assert!(!one.pinned, "a removed chat stays unpinned");
         assert_eq!(one.local_pin_order, 0);
+    }
+
+    #[test]
+    fn ghost_marker_survives_a_multi_page_full_resync() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")], false).unwrap();
+        set_ghost_read(&conn, 2, true).unwrap();
+        // Default mode: page 1 of the full resync DELETEs every row — peer 2
+        // is not back yet, so its dialogs row (and the old per-page marker
+        // collection) would be gone.
+        save_dialogs(&mut conn, 0, &[dialog(1, "a")], false).unwrap();
+        // Page 2 returns peer 2 with the server's stale unread.
+        save_dialogs(&mut conn, 1, &[DialogRow { unread: 5, ..dialog(2, "b") }], false).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        let two = rows.iter().find(|d| d.id == 2).unwrap();
+        assert_eq!(two.unread, 0, "the ghost zero survives the page gap");
+        // A new message clears the marker in BOTH stores.
+        bump_unread(&conn, 2, 1).unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), DialogRow { unread: 7, ..dialog(2, "b") }], false).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        assert_eq!(rows.iter().find(|d| d.id == 2).unwrap().unread, 7);
+    }
+
+    #[test]
+    fn local_pins_survive_a_multi_page_resync_in_both_modes() {
+        for preserve in [false, true] {
+            let db = store::open(":memory:").unwrap();
+            let mut conn = db.lock().unwrap();
+            save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b"), dialog(3, "c")], preserve).unwrap();
+            set_local_pin(&conn, 3, true).unwrap();
+            // Page 1 of the resync does not return the pinned chat (DELETE
+            // mode removes its row; preserve mode provisionally marks it).
+            save_dialogs_with_pins(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")], preserve, true).unwrap();
+            // Page 2 returns it with no server pin.
+            save_dialogs_with_pins(&mut conn, 2, &[dialog(3, "c")], preserve, true).unwrap();
+            let rows = load_dialogs(&conn).unwrap();
+            let three = rows.iter().find(|d| d.id == 3).unwrap();
+            assert!(three.pinned, "preserve={preserve}: the pin survives the page gap");
+            assert_eq!(three.local_pin_order, 1);
+        }
+    }
+
+    #[test]
+    fn parking_survives_a_hole_in_the_reserved_range() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b"), dialog(3, "c"), dialog(4, "d")], true).unwrap();
+        // An interrupted full resync: everything removed and parked, the
+        // finalize never ran.
+        save_dialogs(&mut conn, 0, &[], true).unwrap();
+        // The user forgets one removed chat — a hole in the reserved range.
+        forget_chat(&mut conn, 4).unwrap();
+        // The next preserve-resync must park the remaining three without a
+        // UNIQUE collision (the old single-phase move failed permanently).
+        save_dialogs(&mut conn, 0, &[dialog(5, "e")], true).unwrap();
+        let removed: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dialogs WHERE removed = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(removed, 3);
+        let live: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dialogs WHERE removed = 0 AND peer_id = 5", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(live, 1);
+    }
+
+    #[test]
+    fn preserved_media_survives_hard_delete() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[message(1), message(2)]).unwrap();
+        // A burned row with save_ttl: media preserved, row flagged deleted.
+        conn.execute(
+            "UPDATE messages SET media_path = '/kept.jpg', deleted = 1 WHERE peer_id = 7 AND id = 1",
+            [],
+        )
+        .unwrap();
+        // The server deletion arrives with save_deleted OFF (hard delete).
+        delete_messages(&mut conn, false, Some(7), &[1, 2]).unwrap();
+        let kept = load_messages(&conn, 7, None, 10).unwrap();
+        assert_eq!(kept.len(), 1, "the preserved-media row stays reachable");
+        assert_eq!(kept[0].id, 1);
+        assert_eq!(kept[0].media_path.as_deref(), Some("/kept.jpg"));
     }
 
     fn message(id: i32) -> MessageRow {

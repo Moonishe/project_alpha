@@ -320,23 +320,16 @@ pub async fn search_global(
 
 #[tauri::command]
 pub async fn cache_size(app: tauri::AppHandle) -> u64 {
-    // A whole-tree directory walk per call must not run on Tauri's main thread.
-    tauri::async_runtime::spawn_blocking(move || app.state::<Telegram>().cache_size())
-        .await
-        .unwrap_or(0)
+    // The tree is resolved under the manager lock (async), the walk itself
+    // runs on the blocking pool — never on Tauri's main thread.
+    app.state::<Telegram>().cache_size().await
 }
 
 #[tauri::command]
 pub async fn clear_cache(app: tauri::AppHandle) -> u64 {
-    // Deleting thousands of cached files is slow disk IO; keep it off
-    // Tauri's main thread.
-    tauri::async_runtime::spawn_blocking(move || {
-        let tg = app.state::<Telegram>();
-        tg.clear_cache();
-        tg.cache_size()
-    })
-    .await
-    .unwrap_or(0)
+    // Deleting thousands of cached files is slow disk IO; the method keeps
+    // it on the blocking pool and returns the fresh size.
+    app.state::<Telegram>().clear_cache().await
 }
 
 #[tauri::command]
@@ -641,7 +634,7 @@ pub async fn message_revisions(
 
 /// Burns a self-destructing message (irreversible; the UI confirms first).
 #[tauri::command]
-pub async fn burn_ephemeral(tg: State<'_, Telegram>, peer_id: i64, message_id: i32) -> Done {
+pub async fn burn_ephemeral(tg: State<'_, Telegram>, peer_id: i64, message_id: i32) -> Result<Option<String>, UiError> {
     chats::burn_ephemeral(&tg, peer_id, message_id).await
 }
 

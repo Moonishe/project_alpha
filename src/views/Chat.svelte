@@ -688,16 +688,35 @@
     if (!job) return;
     // Only successfully burned ids leave the UI: a failed burn stays on
     // the server, and hiding it would be a lie until the next sync.
-    const burned: number[] = [];
+    const burned: { id: number; path: string | null }[] = [];
     for (const id of job.ids) {
       try {
-        await api.burnEphemeral(peerId, id);
-        burned.push(id);
+        const path = await api.burnEphemeral(peerId, id);
+        burned.push({ id, path });
       } catch (err) {
         error = describeError(err);
       }
     }
-    if (burned.length > 0) applyDeletion(burned);
+    if (burned.length > 0) {
+      if (saveTtl) {
+        // The media was preserved: keep the rows as chips carrying the file
+        // path, so the kept media stays openable even with saveDeleted off.
+        const deletedAt = Math.floor(Date.now() / 1000);
+        const paths = new Map(burned.map((b) => [b.id, b.path]));
+        messages = messages.map((message) =>
+          paths.has(message.id)
+            ? {
+                ...message,
+                deleted: true,
+                deletedAt: message.deletedAt ?? deletedAt,
+                mediaPath: paths.get(message.id) ?? message.mediaPath,
+              }
+            : message,
+        );
+      } else {
+        applyDeletion(burned.map((b) => b.id));
+      }
+    }
   }
 
   /** Opens the archived previous versions of an edited message. */
@@ -977,7 +996,16 @@
           : message,
       );
     } else {
-      messages = messages.filter((message) => !gone.has(message.id));
+      // Preserved media (a burn with save_ttl) stays reachable: its row
+      // becomes a chip instead of vanishing together with the file.
+      const deletedAt = Math.floor(Date.now() / 1000);
+      messages = messages
+        .map((message) =>
+          gone.has(message.id) && message.mediaPath
+            ? { ...message, deleted: true, deletedAt: message.deletedAt ?? deletedAt }
+            : message,
+        )
+        .filter((message) => !(gone.has(message.id) && !message.mediaPath));
     }
   }
 
