@@ -574,12 +574,20 @@ pub fn unread_unmuted(conn: &Connection) -> rusqlite::Result<u32> {
 
 pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    {
-        // Upsert: a fresh network row must not clobber the local anti-delete
-        // bookkeeping (deleted, deleted_at, media_path). Those three columns
-        // are kept from the existing row on conflict; everything else is
-        // taken from the incoming row.
-        let mut stmt = tx.prepare(
+    save_messages_inner(&tx, rows)?;
+    tx.commit()
+}
+
+/// The upsert without its own transaction, so a whole update batch can
+/// replay many operations inside ONE transaction. Arrival order matters:
+/// a save replayed after its deletion mark would resurrect the row
+/// unflagged, so the batch buffer keeps the order it received them in.
+pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::Result<()> {
+    // Upsert: a fresh network row must not clobber the local anti-delete
+    // bookkeeping (deleted, deleted_at, media_path). Those three columns
+    // are kept from the existing row on conflict; everything else is
+    // taken from the incoming row.
+    let mut stmt = conn.prepare_cached(
             "INSERT INTO messages (
                 peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions,
@@ -610,36 +618,35 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
                 deleted_at = messages.deleted_at,
                 media_path = messages.media_path",
         )?;
-        for row in rows {
-            stmt.execute(params![
-                row.peer_id,
-                row.id,
-                row.sender_id,
-                row.sender_name,
-                row.date,
-                row.text,
-                row.kind,
-                row.outgoing,
-                row.edited,
-                row.image_w,
-                row.image_h,
-                row.file_name,
-                row.file_size,
-                row.playable,
-                row.grouped_id,
-                encode_reactions(&row.reactions),
-                row.reply_to_id,
-                to_json(&row.entities),
-                row.web.as_ref().map(|web| serde_json::to_string(web).unwrap_or_default()),
-                row.duration,
-                row.ephemeral,
-                row.deleted,
-                row.deleted_at,
-                row.media_path,
-            ])?;
-        }
+    for row in rows {
+        stmt.execute(params![
+            row.peer_id,
+            row.id,
+            row.sender_id,
+            row.sender_name,
+            row.date,
+            row.text,
+            row.kind,
+            row.outgoing,
+            row.edited,
+            row.image_w,
+            row.image_h,
+            row.file_name,
+            row.file_size,
+            row.playable,
+            row.grouped_id,
+            encode_reactions(&row.reactions),
+            row.reply_to_id,
+            to_json(&row.entities),
+            row.web.as_ref().map(|web| serde_json::to_string(web).unwrap_or_default()),
+            row.duration,
+            row.ephemeral,
+            row.deleted,
+            row.deleted_at,
+            row.media_path,
+        ])?;
     }
-    tx.commit()
+    Ok(())
 }
 
 /// Replaces the cached slice `(.., before_id)` of a chat with a page freshly
@@ -716,25 +723,34 @@ pub fn mark_messages_deleted(
     channel_peer_id: Option<i64>,
     ids: &[i32],
 ) -> rusqlite::Result<()> {
-    let now = unix_now();
     let tx = conn.transaction()?;
-    {
-        let mut in_channel = tx.prepare(
-            "UPDATE messages SET deleted = 1, deleted_at = ?3
-             WHERE peer_id = ?1 AND id = ?2 AND deleted = 0",
-        )?;
-        let mut elsewhere = tx.prepare(
-            "UPDATE messages SET deleted = 1, deleted_at = ?3
-             WHERE id = ?1 AND peer_id > ?2 AND deleted = 0",
-        )?;
-        for id in ids {
-            match channel_peer_id {
-                Some(peer_id) => in_channel.execute(params![peer_id, id, now])?,
-                None => elsewhere.execute(params![id, CHANNEL_ID_CEILING, now])?,
-            };
-        }
-    }
+    mark_messages_deleted_inner(&tx, channel_peer_id, ids)?;
     tx.commit()
+}
+
+/// The marking without its own transaction (batch replay; see
+/// `save_messages_inner` for why order matters).
+pub fn mark_messages_deleted_inner(
+    conn: &Connection,
+    channel_peer_id: Option<i64>,
+    ids: &[i32],
+) -> rusqlite::Result<()> {
+    let now = unix_now();
+    let mut in_channel = conn.prepare_cached(
+        "UPDATE messages SET deleted = 1, deleted_at = ?3
+         WHERE peer_id = ?1 AND id = ?2 AND deleted = 0",
+    )?;
+    let mut elsewhere = conn.prepare_cached(
+        "UPDATE messages SET deleted = 1, deleted_at = ?3
+         WHERE id = ?1 AND peer_id > ?2 AND deleted = 0",
+    )?;
+    for id in ids {
+        match channel_peer_id {
+            Some(peer_id) => in_channel.execute(params![peer_id, id, now])?,
+            None => elsewhere.execute(params![id, CHANNEL_ID_CEILING, now])?,
+        };
+    }
+    Ok(())
 }
 
 /// Removes messages Telegram reported as deleted. Deletions outside channels
@@ -750,19 +766,27 @@ pub fn delete_messages(
         return mark_messages_deleted(conn, channel_peer_id, ids);
     }
     let tx = conn.transaction()?;
-    {
-        let mut in_channel =
-            tx.prepare("DELETE FROM messages WHERE peer_id = ?1 AND id = ?2")?;
-        let mut elsewhere =
-            tx.prepare("DELETE FROM messages WHERE id = ?1 AND peer_id > ?2")?;
-        for id in ids {
-            match channel_peer_id {
-                Some(peer_id) => in_channel.execute(params![peer_id, id])?,
-                None => elsewhere.execute(params![id, CHANNEL_ID_CEILING])?,
-            };
-        }
-    }
+    delete_messages_inner(&tx, channel_peer_id, ids)?;
     tx.commit()
+}
+
+/// The removal without its own transaction (batch replay).
+pub fn delete_messages_inner(
+    conn: &Connection,
+    channel_peer_id: Option<i64>,
+    ids: &[i32],
+) -> rusqlite::Result<()> {
+    let mut in_channel =
+        conn.prepare_cached("DELETE FROM messages WHERE peer_id = ?1 AND id = ?2")?;
+    let mut elsewhere =
+        conn.prepare_cached("DELETE FROM messages WHERE id = ?1 AND peer_id > ?2")?;
+    for id in ids {
+        match channel_peer_id {
+            Some(peer_id) => in_channel.execute(params![peer_id, id])?,
+            None => elsewhere.execute(params![id, CHANNEL_ID_CEILING])?,
+        };
+    }
+    Ok(())
 }
 
 /// Whether `peer_id` is excepted from ghost mode: a listed chat still gets
@@ -1155,6 +1179,28 @@ mod tests {
         // Unmarking clears.
         mark_dialog_unread(&conn, 1, false).unwrap();
         assert_eq!(load_dialogs(&conn).unwrap().iter().find(|row| row.id == 1).unwrap().unread, 0);
+    }
+
+    /// The batch replay invariant: operations apply in arrival order. A
+    /// save BEFORE its mark ends flagged; the reverse order (mark finds no
+    /// row, save inserts unflagged) is exactly the resurrection the buffer
+    /// order prevents.
+    #[test]
+    fn batch_replay_order_preserves_anti_delete() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+
+        let tx = conn.transaction().unwrap();
+        save_messages_inner(&tx, &[message(1)]).unwrap();
+        mark_messages_deleted_inner(&tx, None, &[1]).unwrap();
+        tx.commit().unwrap();
+        assert!(load_messages(&conn, 7, None, 1).unwrap()[0].deleted);
+
+        let tx = conn.transaction().unwrap();
+        mark_messages_deleted_inner(&tx, None, &[2]).unwrap();
+        save_messages_inner(&tx, &[message(2)]).unwrap();
+        tx.commit().unwrap();
+        assert!(!load_messages(&conn, 7, None, 1).unwrap()[0].deleted);
     }
 
     #[test]

@@ -286,28 +286,43 @@ pub async fn run(
         backoff = Duration::from_secs(1);
 
         let mut events = Vec::new();
+        let mut ops = Vec::new();
+        let mut media = Vec::new();
         if !online_state {
             online_state = true;
             online.store(true, Ordering::Relaxed);
             events.push(UiEvent::Connection { online: true });
         }
-        events.extend(apply(
-            &db, first, &client, &session, &settings, &cache_dir, &downloads,
-        ));
+        events.extend(apply(&mut ops, &mut media, first, &settings));
         notify_new(&ui, &db, &events);
         // Gather whatever else arrives right away into the same batch.
         while events.len() < MAX_BATCH {
             match timeout(BATCH_WINDOW, stream.next()).await {
                 Ok(Ok(update)) => {
                     let start = events.len();
-                    events.extend(apply(
-                        &db, update, &client, &session, &settings, &cache_dir, &downloads,
-                    ));
+                    events.extend(apply(&mut ops, &mut media, update, &settings));
                     notify_new(&ui, &db, &events[start..]);
                 }
                 _ => break,
             }
         }
+        // One transaction for the whole batch, operations in arrival order:
+        // a burst costs one commit, not one per message. Best effort like
+        // the old per-write path — a failed op or commit only means the
+        // chat is refetched the next time it is opened.
+        if !ops.is_empty() {
+            if let Ok(mut conn) = db.lock() {
+                if let Ok(tx) = conn.transaction() {
+                    for op in ops {
+                        let _ = replay(&tx, op);
+                    }
+                    let _ = tx.commit();
+                }
+            }
+        }
+        // Preservation tasks start only AFTER the commit: they read the
+        // marked rows (media_path IS NULL), which must be visible first.
+        spawn_media_copies(&db, &client, &session, &cache_dir, &downloads, media);
         // Messages arriving, being read or deleted move the unread count.
         let unread_moved = events.iter().any(changed_unread);
         ui.send(events);
@@ -357,15 +372,14 @@ fn notification_text(message: &MessageRow) -> String {
     .to_owned()
 }
 
-/// Applies one update to the cache and returns the event for the window.
+/// Buffers one update's cache mutations (replayed in arrival order at the
+/// batch's end) and returns the event for the window. Media preservation is
+/// deferred to `spawn_media_copies` — it must run after the batch commit.
 fn apply(
-    db: &Db,
+    ops: &mut Vec<CacheOp>,
+    media: &mut Vec<(Option<i64>, Vec<i32>)>,
     update: Update,
-    client: &Client,
-    session: &Arc<SqliteSession>,
     settings: &Settings,
-    cache_dir: &Path,
-    downloads: &Arc<Semaphore>,
 ) -> Option<UiEvent> {
     match update {
         Update::NewMessage(message) => {
@@ -373,22 +387,19 @@ fn apply(
             let row = chats::message_row(&message, peer_id);
             let peer = chats::peer_summary(message.peer());
             let outgoing = message.outgoing();
-            store(db, |conn| {
-                cache::save_messages(conn, std::slice::from_ref(&row))?;
-                // The tray reads the cached counter while the window is
-                // closed; an incoming message makes the chat unread again
-                // (and ends any ghost-read state). Own sends do not count.
-                if !outgoing {
-                    cache::bump_unread(conn, peer_id, 1)?;
-                }
-                Ok(())
-            });
+            ops.push(CacheOp::Save(vec![row.clone()]));
+            // The tray reads the cached counter while the window is
+            // closed; an incoming message makes the chat unread again
+            // (and ends any ghost-read state). Own sends do not count.
+            if !outgoing {
+                ops.push(CacheOp::BumpUnread { peer_id, delta: 1 });
+            }
             Some(UiEvent::Message { message: row, peer })
         }
         Update::MessageEdited(message) => {
             let peer_id = chats::dialog_id(message.peer_id());
             let row = chats::message_row(&message, peer_id);
-            store(db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)));
+            ops.push(CacheOp::Save(vec![row.clone()]));
             Some(UiEvent::Edited { message: row })
         }
         Update::MessageDeleted(deletion) => {
@@ -397,84 +408,40 @@ fn apply(
                 .and_then(PeerId::channel)
                 .map(chats::dialog_id);
             let ids = deletion.into_messages();
-            let save = settings.get().save_deleted;
-            if save {
-                store(db, |conn| cache::mark_messages_deleted(conn, peer_id, &ids));
-
-                // Outside channels the update has no chat ID; cached rows do.
-                let mut targets = Vec::new();
-                if let Some(peer_id) = peer_id {
-                    targets.push((peer_id, ids.clone()));
-                } else {
-                    use rusqlite::{OptionalExtension, params};
-                    match db.lock() {
-                        Ok(conn) => {
-                            for id in &ids {
-                                match conn
-                                    .query_row(
-                                        "SELECT peer_id FROM messages WHERE id = ?1 AND peer_id > ?2",
-                                        params![id, -1_000_000_000_000_i64],
-                                        |row| row.get::<_, i64>(0),
-                                    )
-                                    .optional()
-                                {
-                                    Ok(Some(peer_id)) => targets.push((peer_id, vec![*id])),
-                                    Ok(None) => {}
-                                    Err(err) => eprintln!("deleted media target lookup failed for {id}: {err}"),
-                                }
-                            }
-                        }
-                        Err(err) => eprintln!("deleted media target lock failed: {err}"),
-                    }
-                }
-                for (target_peer, target_ids) in targets {
-                    let client = client.clone();
-                    let db = Arc::clone(db);
-                    let session = Arc::clone(session);
-                    let cache_dir = cache_dir.to_path_buf();
-                    let downloads = Arc::clone(downloads);
-                    tauri::async_runtime::spawn(async move {
-                        media_copy::copy_deleted_media(
-                            &client,
-                            &cache_dir,
-                            &db,
-                            &session,
-                            &downloads,
-                            target_peer,
-                            &target_ids,
-                        )
-                        .await;
-                    });
-                }
+            if settings.get().save_deleted {
+                ops.push(CacheOp::MarkDeleted { peer_id, ids: ids.clone() });
+                media.push((peer_id, ids.clone()));
             } else {
-                store(db, |conn| cache::delete_messages(conn, false, peer_id, &ids));
+                ops.push(CacheOp::Delete { peer_id, ids: ids.clone() });
             }
             Some(UiEvent::Deleted { peer_id, ids })
         }
-        Update::Raw(raw) => raw_event(db, raw.raw, settings),
+        Update::Raw(raw) => raw_event(ops, raw.raw, settings),
         _ => None,
     }
 }
 
 /// Updates grammers has no wrapper for yet.
-fn raw_event(db: &Db, update: tl::enums::Update, settings: &Settings) -> Option<UiEvent> {
+fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Settings) -> Option<UiEvent> {
     use tl::enums::Update as U;
     match update {
         U::ReadHistoryOutbox(read) => {
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
-            read_outbox(db, peer_id, read.max_id)
+            ops.push(CacheOp::ReadOutbox { peer_id, max_id: read.max_id });
+            Some(UiEvent::ReadOutbox { peer_id, max_id: read.max_id })
         }
         U::ReadHistoryInbox(read) => {
             // The user read this chat on another device: the server knows,
             // so the cached counter and the ghost marker reset. No UI event
             // yet — the window's badge follows on the next dialog sync.
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
-            store(db, |conn| cache::note_read_inbox(conn, peer_id));
+            ops.push(CacheOp::ReadInbox { peer_id });
             None
         }
         U::ReadChannelOutbox(read) => {
             let peer_id = chats::dialog_id(PeerId::channel(read.channel_id)?);
-            read_outbox(db, peer_id, read.max_id)
+            ops.push(CacheOp::ReadOutbox { peer_id, max_id: read.max_id });
+            Some(UiEvent::ReadOutbox { peer_id, max_id: read.max_id })
         }
         U::MessageReactions(update) => {
             // Threads of forums and Saved Messages tags are not shown.
@@ -483,7 +450,7 @@ fn raw_event(db: &Db, update: tl::enums::Update, settings: &Settings) -> Option<
             }
             let peer_id = chats::dialog_id(PeerId::from(update.peer));
             let reactions = chats::reactions(Some(&update.reactions));
-            store(db, |conn| cache::set_reactions(conn, peer_id, update.msg_id, &reactions));
+            ops.push(CacheOp::Reactions { peer_id, id: update.msg_id, reactions: reactions.clone() });
             Some(UiEvent::Reactions {
                 peer_id,
                 id: update.msg_id,
@@ -526,7 +493,7 @@ fn raw_event(db: &Db, update: tl::enums::Update, settings: &Settings) -> Option<
             if settings.get().cache_removed_chats {
                 if let tl::enums::ChatParticipants::Forbidden(forbidden) = &participants.participants {
                     if let Some(peer_id) = PeerId::chat(forbidden.chat_id).map(chats::dialog_id) {
-                        store(db, |conn| cache::archive_chat(conn, peer_id));
+                        ops.push(CacheOp::Archive { peer_id });
                     }
                 }
             }
@@ -552,15 +519,95 @@ fn typing_action(action: &tl::enums::SendMessageAction) -> &'static str {
     }
 }
 
-fn read_outbox(db: &Db, peer_id: i64, max_id: i32) -> Option<UiEvent> {
-    store(db, |conn| cache::set_read_outbox(conn, peer_id, max_id));
-    Some(UiEvent::ReadOutbox { peer_id, max_id })
+/// One cache mutation produced by an update. The batch replays these in
+/// ARRIVAL ORDER inside one transaction: a save replayed after its deletion
+/// mark would resurrect the row unflagged, so the order is the invariant.
+enum CacheOp {
+    Save(Vec<MessageRow>),
+    MarkDeleted { peer_id: Option<i64>, ids: Vec<i32> },
+    Delete { peer_id: Option<i64>, ids: Vec<i32> },
+    Reactions { peer_id: i64, id: i32, reactions: Vec<cache::Reaction> },
+    ReadOutbox { peer_id: i64, max_id: i32 },
+    BumpUnread { peer_id: i64, delta: i32 },
+    ReadInbox { peer_id: i64 },
+    Archive { peer_id: i64 },
 }
 
-/// Cache writes are best effort here: a failure only means the chat is
-/// refetched from Telegram the next time it is opened.
-fn store(db: &Db, write: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<()>) {
-    if let Ok(mut conn) = db.lock() {
-        let _ = write(&mut conn);
+/// Replays one buffered operation inside the batch transaction. Best
+/// effort: a failed op only means the chat is refetched when next opened.
+fn replay(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<()> {
+    match op {
+        CacheOp::Save(rows) => cache::save_messages_inner(conn, &rows),
+        CacheOp::MarkDeleted { peer_id, ids } => {
+            cache::mark_messages_deleted_inner(conn, peer_id, &ids)
+        }
+        CacheOp::Delete { peer_id, ids } => cache::delete_messages_inner(conn, peer_id, &ids),
+        CacheOp::Reactions { peer_id, id, reactions } => {
+            cache::set_reactions(conn, peer_id, id, &reactions)
+        }
+        CacheOp::ReadOutbox { peer_id, max_id } => cache::set_read_outbox(conn, peer_id, max_id),
+        CacheOp::BumpUnread { peer_id, delta } => cache::bump_unread(conn, peer_id, delta),
+        CacheOp::ReadInbox { peer_id } => cache::note_read_inbox(conn, peer_id),
+        CacheOp::Archive { peer_id } => cache::archive_chat(conn, peer_id),
+    }
+}
+
+/// Resolves the chats of deleted messages (outside channels the update
+/// carries only account-wide ids; the cached rows know their peer) and
+/// starts the preservation tasks. Runs AFTER the batch commit so the
+/// marked rows are visible to the copies' `media_path IS NULL` lookup.
+fn spawn_media_copies(
+    db: &Db,
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    cache_dir: &Path,
+    downloads: &Arc<Semaphore>,
+    pending: Vec<(Option<i64>, Vec<i32>)>,
+) {
+    for (peer_id, ids) in pending {
+        let mut targets = Vec::new();
+        if let Some(peer_id) = peer_id {
+            targets.push((peer_id, ids));
+        } else {
+            use rusqlite::{OptionalExtension, params};
+            match db.lock() {
+                Ok(conn) => {
+                    for id in &ids {
+                        match conn
+                            .query_row(
+                                "SELECT peer_id FROM messages WHERE id = ?1 AND peer_id > ?2",
+                                params![id, -1_000_000_000_000_i64],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .optional()
+                        {
+                            Ok(Some(peer_id)) => targets.push((peer_id, vec![*id])),
+                            Ok(None) => {}
+                            Err(err) => eprintln!("deleted media target lookup failed for {id}: {err}"),
+                        }
+                    }
+                }
+                Err(err) => eprintln!("deleted media target lock failed: {err}"),
+            }
+        }
+        for (target_peer, target_ids) in targets {
+            let client = client.clone();
+            let db = Arc::clone(db);
+            let session = Arc::clone(session);
+            let cache_dir = cache_dir.to_path_buf();
+            let downloads = Arc::clone(downloads);
+            tauri::async_runtime::spawn(async move {
+                media_copy::copy_deleted_media(
+                    &client,
+                    &cache_dir,
+                    &db,
+                    &session,
+                    &downloads,
+                    target_peer,
+                    &target_ids,
+                )
+                .await;
+            });
+        }
     }
 }
