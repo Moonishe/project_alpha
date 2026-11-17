@@ -38,6 +38,7 @@ export type UiError = {
 export type AppSettings = {
   ghostRead: boolean;
   ghostTyping: boolean;
+  ghostOnline: boolean;
   saveDeleted: boolean;
   saveTtl: boolean;
   cacheRemovedChats: boolean;

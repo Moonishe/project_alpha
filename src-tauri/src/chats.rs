@@ -270,6 +270,11 @@ pub async fn send_message(
     with_db(&handles.db, |conn| {
         cache::save_messages(conn, std::slice::from_ref(&row))
     })?;
+    // Ghost online: the send itself revealed us as online; the delayed
+    // offline packet closes that window again.
+    if tg.settings.get().ghost_online {
+        tg.schedule_offline_packet(handles.client.clone());
+    }
     Ok(row)
 }
 

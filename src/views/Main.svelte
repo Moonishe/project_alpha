@@ -265,7 +265,7 @@
   });
 
   async function togglePrivacy(
-    key: "ghostRead" | "ghostTyping" | "saveDeleted" | "saveTtl" | "cacheRemovedChats",
+    key: "ghostRead" | "ghostTyping" | "ghostOnline" | "saveDeleted" | "saveTtl" | "cacheRemovedChats",
     value: boolean,
   ) {
     try {
@@ -1226,6 +1226,14 @@
           type="checkbox"
           checked={privacy?.ghostTyping ?? false}
           onchange={(event) => togglePrivacy("ghostTyping", event.currentTarget.checked)}
+        />
+      </label>
+      <label class="pref">
+        <span>Не показывать онлайн</span>
+        <input
+          type="checkbox"
+          checked={privacy?.ghostOnline ?? false}
+          onchange={(event) => togglePrivacy("ghostOnline", event.currentTarget.checked)}
         />
       </label>
       <label class="pref">
