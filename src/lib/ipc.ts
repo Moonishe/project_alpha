@@ -424,6 +424,9 @@ export const api = {
   /** AyuMode last-seen: the last recorded online status of a peer. */
   contactLastSeen: (peerId: number) =>
     invoke<LastSeen | null>("contact_last_seen", { peerId }),
+  /** Burns a self-destructing message (irreversible; confirm in the UI). */
+  burnEphemeral: (peerId: number, messageId: number) =>
+    invoke<void>("burn_ephemeral", { peerId, messageId }),
   setActiveChat: (peerId: number | null) => invoke<void>("set_active_chat", { peerId }),
   setUnread: (unread: number) => invoke<void>("set_unread", { unread }),
   /** The accounts on disk, with per-account unread, never opening a session. */

@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::error::UiError;
 use crate::media;
+use crate::media_copy;
 use crate::service;
 use crate::store::Db;
 use crate::store::chats::{self as cache, DialogRow, MessageRow, Presence};
@@ -421,6 +422,83 @@ pub async fn message_file(
     let keep = path.clone();
     tauri::async_runtime::spawn_blocking(move || trim_cache(&dir, FILE_CACHE_LIMIT, &keep));
     Ok(path_string(path))
+}
+
+/// Manually destroys a self-destructing message ("burn"). With `save_ttl`
+/// on, the media is preserved FIRST (local cache, then a best-effort
+/// download) so the user keeps a copy; then the server-side destroy is
+/// triggered: incoming media burns through the read receipt that starts its
+/// timer, own messages are revoked outright. Irreversible — the UI confirms
+/// before calling this.
+pub async fn burn_ephemeral(tg: &Telegram, peer_id: i64, message_id: i32) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let message = handles
+        .client
+        .get_messages_by_id(peer, &[message_id])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or_else(|| UiError::new("MEDIA_EMPTY", "the message is not available"))?;
+    let media = message
+        .media()
+        .ok_or_else(|| UiError::new("MEDIA_NOT_EPHEMERAL", "the message has no media"))?;
+    if !media::is_ephemeral(&media) {
+        return Err(UiError::new("MEDIA_NOT_EPHEMERAL", "the message is not self-destructing"));
+    }
+    if tg.settings.get().save_ttl {
+        let dir = tg.cache_dir();
+        if media_copy::preserve_from_cache(&dir, peer_id, message_id).is_none() {
+            // No local copy: try the network before the message is gone.
+            let info = media::describe_with(&message, true);
+            if let Some(ext) = info.file_ext {
+                let target = media_copy::target_path(&dir, peer_id, message_id, ext);
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let partial = target.with_extension("part");
+                if download_to(&handles.client, &media, &partial, |_| {}).await.is_ok() {
+                    let _ = std::fs::rename(&partial, &target);
+                    let path = target.to_string_lossy().into_owned();
+                    let _ = with_db(&handles.db, |conn| {
+                        conn.execute(
+                            "UPDATE messages SET media_path = ?1 WHERE peer_id = ?2 AND id = ?3",
+                            rusqlite::params![path, peer_id, message_id],
+                        )?;
+                        Ok(())
+                    });
+                } else {
+                    let _ = std::fs::remove_file(&partial);
+                }
+            }
+        }
+    }
+    if message.outgoing() {
+        if peer.id.kind() == PeerKind::Channel {
+            handles.client.delete_messages(peer, &[message_id]).await?;
+        } else {
+            handles
+                .client
+                .invoke(&tl::functions::messages::DeleteMessages { revoke: true, id: vec![message_id] })
+                .await?;
+        }
+    } else if peer.id.kind() == PeerKind::Channel {
+        handles
+            .client
+            .invoke(&tl::functions::channels::ReadMessageContents {
+                channel: (&peer).into(),
+                id: vec![message_id],
+            })
+            .await?;
+    } else {
+        // The read receipt starts the server's destroy timer for the media.
+        handles
+            .client
+            .invoke(&tl::functions::messages::ReadMessageContents { id: vec![message_id] })
+            .await?;
+    }
+    Ok(())
 }
 
 /// Returns only an already-preserved copy: Telegram cannot supply the original
