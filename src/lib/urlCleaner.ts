@@ -1,0 +1,523 @@
+// Port of exteraless' AdGuard $removeparam link cleaner
+// (links/AdGuardRule.kt, links/UrlCleaner.kt, links/LinkCleaner.kt).
+// URLs are split by hand — the WHATWG URL API re-encodes and would mangle
+// raw percent-encoding, userinfo and ports.
+
+import { fetch as httpFetch } from "@tauri-apps/plugin-http";
+import bundledText from "./assets/adguard_url_tracking.txt?raw";
+
+const FILTER_URL = "https://filters.adtidy.org/extension/ublock/filters/17.txt";
+const OVERRIDE_KEY = "adguard_url_tracking_override";
+
+// ---------------------------------------------------------------------------
+// Rule model (AdGuardRule.kt)
+// ---------------------------------------------------------------------------
+
+type ParamMatcher =
+  | { kind: "all" }
+  | { kind: "literal"; name: string }
+  | { kind: "pattern"; regex: RegExp }
+  | { kind: "inverted"; inner: ParamMatcher };
+
+type UrlMatcher =
+  | { kind: "any" }
+  | { kind: "host"; host: string; hostRegex: RegExp | null; pathRegex: RegExp | null }
+  | { kind: "fullRegex"; regex: RegExp };
+
+interface AdGuardRule {
+  exception: boolean;
+  urlMatcher: UrlMatcher;
+  paramMatcher: ParamMatcher;
+  domainInclude: string[];
+  domainExclude: string[];
+}
+
+function paramMatches(m: ParamMatcher, name: string, value: string | null): boolean {
+  switch (m.kind) {
+    case "all":
+      return true;
+    case "literal":
+      return m.name === name;
+    case "pattern":
+      // Kotlin containsMatchIn: unanchored search.
+      return m.regex.test(value === null ? name : `${name}=${value}`);
+    case "inverted":
+      return !paramMatches(m.inner, name, value);
+  }
+}
+
+const NON_DOCUMENT_TYPES = new Set([
+  "xmlhttprequest", "script", "image", "stylesheet", "font", "media", "object",
+  "subdocument", "websocket", "webrtc", "ping", "other", "popup", "object-subrequest",
+  "csp", "webtransport",
+]);
+const DOCUMENT_TYPES = new Set(["document", "main_frame", "main-frame", "all"]);
+const NEUTRAL_MODIFIERS = new Set(["important", "third-party", "match-case"]);
+const DISQUALIFYING_MODIFIER_PREFIXES = [
+  "app=", "header=", "method=", "replace=", "csp=", "redirect=",
+  "redirect-rule=", "rewrite=", "jsonprune", "removeheader=", "permissions=",
+  "cookie=", "stealth=", "to=", "from=", "client=", "ctag=", "dnstype=", "dnsrewrite=",
+];
+const DISQUALIFYING_MODIFIERS = new Set(["first-party", "specifichide", "generichide", "elemhide"]);
+
+const REGEX_META = new Set("\\.+?()[]{}|^$".split(""));
+const WILDCARD_META = new Set("\\.+?()[]{}|".split(""));
+
+function parseParamSpec(spec: string | null): ParamMatcher | null {
+  if (spec === null) return { kind: "all" };
+  if (spec.startsWith("~")) {
+    const inner = parseParamSpec(spec.slice(1));
+    if (inner === null || inner.kind === "all") return null;
+    return { kind: "inverted", inner };
+  }
+  if (spec.startsWith("/")) {
+    const endSlash = spec.lastIndexOf("/");
+    if (endSlash <= 0) return null;
+    const body = spec.slice(1, endSlash);
+    const flags = spec.slice(endSlash + 1).includes("i") ? "i" : "";
+    try {
+      return { kind: "pattern", regex: new RegExp(body, flags) };
+    } catch {
+      return null;
+    }
+  }
+  return { kind: "literal", name: spec };
+}
+
+/** Index of the LAST `$` that sits outside a /regex/ modifier value. */
+function findModifierDollar(s: string): number {
+  let inRegex = false;
+  let lastDollar = -1;
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === "\\" && i + 1 < s.length) {
+      i++;
+    } else if (c === "/") {
+      const prev = i > 0 ? s[i - 1] : " ";
+      inRegex = inRegex ? false : prev === "=" || prev === "$" || i === 0;
+    } else if (c === "$" && !inRegex) {
+      lastDollar = i;
+    }
+    i++;
+  }
+  return lastDollar;
+}
+
+function splitModifiers(s: string): string[] {
+  const out: string[] = [];
+  let buf = "";
+  let inRegex = false;
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === "\\" && i + 1 < s.length) {
+      buf += c + s[i + 1];
+      i += 2;
+      continue;
+    }
+    if (c === "/") {
+      const prev = buf.length > 0 ? buf[buf.length - 1] : " ";
+      inRegex = inRegex ? false : prev === "=";
+      buf += c;
+    } else if (c === "," && !inRegex) {
+      out.push(buf);
+      buf = "";
+    } else {
+      buf += c;
+    }
+    i++;
+  }
+  if (buf.length > 0) out.push(buf);
+  return out;
+}
+
+function buildHostRegex(host: string): RegExp {
+  let out = "^(?:.+\\.)?";
+  for (const c of host) {
+    if (c === "*") out += "[^/]+";
+    else if (REGEX_META.has(c)) out += "\\" + c;
+    else out += c.toLowerCase();
+  }
+  return new RegExp(out + "$");
+}
+
+function wildcardToRegex(glob: string): RegExp {
+  let out = "";
+  for (const c of glob) {
+    if (c === "*") out += ".*";
+    else if (c === "^") out += "(?:[^A-Za-z0-9._%~-]|$)";
+    else if (WILDCARD_META.has(c)) out += "\\" + c;
+    else out += c;
+  }
+  return new RegExp(out);
+}
+
+function parseUrlPattern(pattern: string): UrlMatcher | null {
+  if (pattern === "" || pattern === "*") return { kind: "any" };
+
+  if (pattern.length >= 2 && pattern.startsWith("/") && pattern.endsWith("/")) {
+    try {
+      return { kind: "fullRegex", regex: new RegExp(pattern.slice(1, -1)) };
+    } catch {
+      return null;
+    }
+  }
+
+  if (!pattern.startsWith("||")) return null;
+  const body = pattern.slice(2);
+  let hostEnd = body.length;
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === "^" || body[i] === "/") {
+      hostEnd = i;
+      break;
+    }
+  }
+  const host = body.slice(0, hostEnd);
+  if (host === "") return null;
+  const rest = body.slice(hostEnd);
+
+  return {
+    kind: "host",
+    host: host.toLowerCase(),
+    hostRegex: host.includes("*") ? buildHostRegex(host) : null,
+    pathRegex: rest === "" ? null : wildcardToRegex(rest),
+  };
+}
+
+function parseDomains(spec: string | null): { include: string[]; exclude: string[] } {
+  const include: string[] = [];
+  const exclude: string[] = [];
+  if (!spec) return { include, exclude };
+  for (const raw of spec.split("|")) {
+    const d = raw.trim();
+    if (d === "") continue;
+    if (d.startsWith("~")) exclude.push(d.slice(1).toLowerCase());
+    else include.push(d.toLowerCase());
+  }
+  return { include, exclude };
+}
+
+function parseRule(rawLine: string): AdGuardRule | null {
+  const line = rawLine.trim();
+  if (line === "") return null;
+  if (line.startsWith("!") || line.startsWith("[")) return null;
+  if (line.includes("##") || line.includes("#@#") || line.includes("#%#") || line.includes("#$#")) {
+    return null;
+  }
+
+  const exception = line.startsWith("@@");
+  const body = exception ? line.slice(2) : line;
+
+  const dollar = findModifierDollar(body);
+  if (dollar < 0) return null;
+  const pattern = body.slice(0, dollar);
+  const mods = splitModifiers(body.slice(dollar + 1));
+
+  let paramSpec: string | null = null;
+  let hasRemoveparam = false;
+  let domainSpec: string | null = null;
+  let denyallowSpec: string | null = null;
+  let sawDocumentType = false;
+  let sawNonDocumentPositiveType = false;
+
+  for (const m of mods) {
+    if (m === "removeparam") {
+      hasRemoveparam = true;
+      paramSpec = null;
+    } else if (m.startsWith("removeparam=")) {
+      hasRemoveparam = true;
+      paramSpec = m.slice("removeparam=".length);
+    } else if (m.startsWith("domain=")) {
+      domainSpec = m.slice("domain=".length);
+    } else if (m.startsWith("denyallow=")) {
+      denyallowSpec = m.slice("denyallow=".length);
+    } else if (NEUTRAL_MODIFIERS.has(m)) {
+      // neutral: keep the rule
+    } else if (DOCUMENT_TYPES.has(m)) {
+      sawDocumentType = true;
+    } else if (NON_DOCUMENT_TYPES.has(m)) {
+      sawNonDocumentPositiveType = true;
+    } else if (m.startsWith("~")) {
+      if (DISQUALIFYING_MODIFIERS.has(m.slice(1))) return null;
+    } else if (DISQUALIFYING_MODIFIERS.has(m)) {
+      return null;
+    } else if (DISQUALIFYING_MODIFIER_PREFIXES.some((p) => m.startsWith(p))) {
+      return null;
+    } else {
+      return null;
+    }
+  }
+  if (!hasRemoveparam) return null;
+  if (sawNonDocumentPositiveType && !sawDocumentType) return null;
+
+  const paramMatcher = parseParamSpec(paramSpec);
+  if (paramMatcher === null) return null;
+  const urlMatcher = parseUrlPattern(pattern);
+  if (urlMatcher === null) return null;
+  const domains = parseDomains(domainSpec);
+  const denyallow = parseDomains(denyallowSpec).include;
+  return {
+    exception,
+    urlMatcher,
+    paramMatcher,
+    domainInclude: domains.include,
+    domainExclude: [...domains.exclude, ...denyallow],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Manual URL split (UrlCleaner.kt ParsedUrl) — no URL API, raw bytes preserved
+// ---------------------------------------------------------------------------
+
+type Param = [string, string | null];
+
+class ParsedUrl {
+  private constructor(
+    readonly host: string,
+    readonly params: Param[],
+    readonly hadQuery: boolean,
+    private readonly scheme: string,
+    private readonly authority: string,
+    private readonly path: string,
+    private readonly fragment: string | null,
+  ) {}
+
+  get pathAndQuery(): string {
+    return this.hadQuery ? `${this.path}?${rebuildQuery(this.params)}` : this.path;
+  }
+
+  rebuild(kept: Param[]): string {
+    let out = `${this.scheme}://${this.authority}${this.path}`;
+    if (kept.length > 0) out += "?" + rebuildQuery(kept);
+    if (this.fragment !== null) out += "#" + this.fragment;
+    return out;
+  }
+
+  static parse(url: string): ParsedUrl | null {
+    const schemeEnd = url.indexOf("://");
+    if (schemeEnd <= 0) return null;
+    const scheme = url.slice(0, schemeEnd);
+    const afterScheme = url.slice(schemeEnd + 3);
+
+    const fragIdx = afterScheme.indexOf("#");
+    const beforeFrag = fragIdx < 0 ? afterScheme : afterScheme.slice(0, fragIdx);
+    const fragment = fragIdx < 0 ? null : afterScheme.slice(fragIdx + 1);
+
+    const qIdx = beforeFrag.indexOf("?");
+    const authAndPath = qIdx < 0 ? beforeFrag : beforeFrag.slice(0, qIdx);
+    const query = qIdx < 0 ? "" : beforeFrag.slice(qIdx + 1);
+
+    const pathStart = authAndPath.indexOf("/");
+    const authority = pathStart < 0 ? authAndPath : authAndPath.slice(0, pathStart);
+    const path = pathStart < 0 ? "" : authAndPath.slice(pathStart);
+
+    const at = authority.lastIndexOf("@");
+    const hostPort = at < 0 ? authority : authority.slice(at + 1);
+    const colon = hostPort.indexOf(":");
+    const host = colon < 0 ? hostPort : hostPort.slice(0, colon);
+    if (host === "") return null;
+
+    return new ParsedUrl(
+      host,
+      query === "" ? [] : parseQuery(query),
+      qIdx >= 0,
+      scheme,
+      authority,
+      path,
+      fragment,
+    );
+  }
+}
+
+function parseQuery(q: string): Param[] {
+  const out: Param[] = [];
+  for (const piece of q.split("&")) {
+    if (piece === "") continue;
+    const eq = piece.indexOf("=");
+    if (eq < 0) out.push([piece, null]);
+    else out.push([piece.slice(0, eq), piece.slice(eq + 1)]);
+  }
+  return out;
+}
+
+function rebuildQuery(params: Param[]): string {
+  return params.map(([k, v]) => (v === null ? k : `${k}=${v}`)).join("&");
+}
+
+// ---------------------------------------------------------------------------
+// Cleaner (UrlCleaner.kt)
+// ---------------------------------------------------------------------------
+
+function hostMatches(host: string, rule: string): boolean {
+  return host === rule || host.endsWith("." + rule);
+}
+
+function ruleMatchesUrl(rule: AdGuardRule, host: string, pathAndQuery: string, fullUrl: string): boolean {
+  if (rule.domainInclude.length > 0 && !rule.domainInclude.some((d) => hostMatches(host, d))) {
+    return false;
+  }
+  if (rule.domainExclude.some((d) => hostMatches(host, d))) return false;
+  const m = rule.urlMatcher;
+  switch (m.kind) {
+    case "any":
+      return true;
+    case "fullRegex":
+      return m.regex.test(fullUrl);
+    case "host": {
+      // Kotlin Regex.matches is a full match; the built host regex is anchored.
+      const hostOk = m.hostRegex ? m.hostRegex.test(host) : hostMatches(host, m.host);
+      return hostOk && (m.pathRegex === null || m.pathRegex.test(pathAndQuery));
+    }
+  }
+}
+
+export interface UrlCleanerImpl {
+  clean(url: string): string;
+  readonly ruleCount: number;
+}
+
+class UrlCleaner implements UrlCleanerImpl {
+  constructor(private readonly rules: AdGuardRule[]) {}
+
+  get ruleCount(): number {
+    return this.rules.length;
+  }
+
+  // Arrow field: `.clean` is passed around as a bare callback (cleanTextUrls).
+  clean = (url: string): string => {
+    // Only http/https, as LinkCleaner.cleanUrl gates before cleaning.
+    const colon = url.indexOf(":");
+    const scheme = (colon < 0 ? "" : url.slice(0, colon)).toLowerCase();
+    if (scheme !== "http" && scheme !== "https") return url;
+
+    const parsed = ParsedUrl.parse(url);
+    if (parsed === null) return url;
+
+    const host = parsed.host.toLowerCase();
+    const pathAndQuery = parsed.pathAndQuery;
+    const applicable = this.rules.filter((r) => ruleMatchesUrl(r, host, pathAndQuery, url));
+    if (applicable.length === 0) return url;
+    if (applicable.some((r) => r.exception && r.paramMatcher.kind === "all")) return url;
+
+    const exceptions = applicable.filter((r) => r.exception);
+    const removals = applicable.filter((r) => !r.exception);
+    if (removals.length === 0) return url;
+
+    const dropped: Param[] = [];
+    const kept: Param[] = [];
+    for (const [k, v] of parsed.params) {
+      if (
+        removals.some((r) => paramMatches(r.paramMatcher, k, v)) &&
+        !exceptions.some((r) => paramMatches(r.paramMatcher, k, v))
+      ) {
+        dropped.push([k, v]);
+      } else {
+        kept.push([k, v]);
+      }
+    }
+
+    const stripDelim =
+      parsed.hadQuery && kept.length === 0 && removals.some((r) => r.paramMatcher.kind === "all");
+
+    if (dropped.length === 0 && !stripDelim) return url;
+    return parsed.rebuild(kept);
+  };
+}
+
+export function parseFilter(text: string): UrlCleanerImpl {
+  const rules: AdGuardRule[] = [];
+  for (const line of text.split(/\r\n|\n|\r/)) {
+    const rule = parseRule(line);
+    if (rule !== null) rules.push(rule);
+  }
+  return new UrlCleaner(rules);
+}
+
+/** `! TimeUpdated: <iso>` header, date part only (LinkCleaner.parseTimeUpdated). */
+export function parseTimeUpdated(text: string): string | null {
+  const match = /^!\s*TimeUpdated:\s*(\S+)/m.exec(text);
+  if (match === null) return null;
+  return match[1].split("T")[0];
+}
+
+/** Replace every URL substring, keep all other bytes identical. */
+export function cleanTextUrls(text: string, clean: (url: string) => string): string {
+  return text.replace(/https?:\/\/[^\s<>"']+/g, (url) => clean(url));
+}
+
+// ---------------------------------------------------------------------------
+// Filter source + gates (LinkCleaner.kt)
+// ---------------------------------------------------------------------------
+
+let settings = { onOpen: true, onPaste: true };
+
+export function setTrackingSettings(prefs: { onOpen: boolean; onPaste: boolean }): void {
+  settings = { onOpen: prefs.onOpen, onPaste: prefs.onPaste };
+}
+
+let cleaner: UrlCleanerImpl | null = null;
+let loaded = false;
+let activeDate: string | null = null;
+
+function readOverride(): string | null {
+  try {
+    return localStorage.getItem(OVERRIDE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function invalidate(): void {
+  cleaner = null;
+  loaded = false;
+  activeDate = null;
+}
+
+export function getTrackingCleaner(): UrlCleanerImpl | null {
+  if (loaded) return cleaner;
+  loaded = true;
+  try {
+    const text = readOverride() ?? bundledText;
+    activeDate = parseTimeUpdated(text);
+    cleaner = parseFilter(text);
+  } catch {
+    cleaner = null;
+  }
+  return cleaner;
+}
+
+/** Date of the active filter source (override wins), for the settings UI. */
+export function trackingFilterDate(): string | null {
+  getTrackingCleaner();
+  return activeDate;
+}
+
+export function cleanUrlForOpen(url: string): string {
+  if (!settings.onOpen) return url;
+  return getTrackingCleaner()?.clean(url) ?? url;
+}
+
+export async function updateTrackingFilter(): Promise<{ updated: boolean; date: string | null }> {
+  const current = trackingFilterDate();
+  const response = await httpFetch(FILTER_URL, { method: "GET" });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const downloaded = await response.text();
+  const downloadedTime = parseTimeUpdated(downloaded);
+  if (downloadedTime === null) throw new Error("not a filter list");
+  if (downloadedTime === current) return { updated: false, date: downloadedTime };
+  localStorage.setItem(OVERRIDE_KEY, downloaded);
+  invalidate();
+  getTrackingCleaner();
+  return { updated: true, date: trackingFilterDate() };
+}
+
+export function resetTrackingFilter(): void {
+  try {
+    localStorage.removeItem(OVERRIDE_KEY);
+  } catch {
+    // No storage (tests): nothing to reset.
+  }
+  invalidate();
+  getTrackingCleaner();
+}

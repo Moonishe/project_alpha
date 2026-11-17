@@ -27,6 +27,7 @@ pub fn run() {
             tray::show_main(app);
         }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_notification::init())
         // Started with Windows, the app opens straight to the tray with no
         // window (and no WebView): about 5 MB until the user opens it.
