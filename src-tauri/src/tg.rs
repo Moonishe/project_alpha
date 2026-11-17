@@ -592,6 +592,11 @@ impl Accounts {
         if phone.trim_start_matches('+').len() < 5 {
             return Err(UiError::new("PHONE_NUMBER_INVALID", "phone number too short"));
         }
+        // Defensive: entering the phone flow retires any live QR poller, so
+        // a late scan cannot authorize a session behind the phone form even
+        // if a future caller skips back_to_phone.
+        self.qr_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let mut inner = self.inner.lock().await;
         let api_hash = match &inner.keys {
@@ -723,6 +728,7 @@ impl Accounts {
         }
         self.ensure_account(&mut inner, slot);
         inner.active = slot.to_owned();
+        self.sync_window_active(&inner);
         // The choice outlives the run: the app reopens into this account.
         self.settings.set_active_slot(slot);
         *self.dialog_cursor.lock().await = None;
@@ -874,6 +880,7 @@ impl Accounts {
             for account in inner.accounts.values() {
                 account.ui.attach(channel.clone());
             }
+            self.sync_window_active(&inner);
         }
     }
 
@@ -971,6 +978,16 @@ impl Accounts {
             .filter(|slot| self.known_slots().contains(slot))
             .or_else(|| self.known_slots().into_iter().min())
             .unwrap_or_default();
+        self.sync_window_active(inner);
+    }
+
+    /// Marks exactly the active account's sink as the window's; the others
+    /// stop serializing events the window would only discard. The cache and
+    /// the backend notifications are unaffected — they run before send.
+    fn sync_window_active(&self, inner: &Inner) {
+        for (slot, account) in &inner.accounts {
+            account.ui.set_window_active(slot == &inner.active);
+        }
     }
 
     /// Resolves the screen for `slot`, connecting and asking Telegram
@@ -1013,11 +1030,13 @@ impl Accounts {
                 // stale QR would dead-end the login: fall through to a fresh
                 // export instead. Idle first, so the export below actually
                 // runs. `expires == 0` (unknown) never counts as expired.
+                // Compared in i64: the `now` cast must not overflow in 2038
+                // (the TL field itself stays i32 by protocol).
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i32)
-                    .unwrap_or(i32::MAX);
-                if *expires == 0 || *expires > now {
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(i64::MAX);
+                if *expires == 0 || i64::from(*expires) > now {
                     return Ok(UiState::NeedQr {
                         token: svg.clone(),
                         expires: *expires,
@@ -1261,6 +1280,7 @@ impl Accounts {
         {
             inner.active = final_slot.clone();
         }
+        self.sync_window_active(inner);
         updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
         self.refresh_unread(inner);
         Ok(me)
@@ -1904,6 +1924,38 @@ mod tests {
         assert_eq!(seen[1].0, "222");
         assert_eq!(seen[1].1["type"], "connection");
         assert_eq!(seen[1].1["online"], false);
+    }
+
+    /// A sink the window is not showing serializes nothing — the cache and
+    /// notifications still ran (they happen before send).
+    #[test]
+    fn inactive_sinks_do_not_serialize_events() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let channel = {
+            let seen = std::sync::Arc::clone(&seen);
+            tauri::ipc::Channel::<Vec<UiEventEnvelope>>::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                    if let Ok(batch) = serde_json::from_str::<Vec<serde_json::Value>>(&json) {
+                        for envelope in batch {
+                            let account = envelope["account"].as_str().unwrap_or("").to_owned();
+                            let event = envelope["event"].clone();
+                            seen.lock().unwrap().push((account, event));
+                        }
+                    }
+                }
+                Ok(())
+            })
+        };
+        let alice = UiSink::with_account("111", "Alice");
+        let bob = UiSink::with_account("222", "Bob");
+        alice.attach(channel.clone());
+        bob.attach(channel);
+        bob.set_window_active(false);
+        alice.send(vec![UiEvent::Connection { online: true }]);
+        bob.send(vec![UiEvent::Connection { online: false }]);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "the inactive sink must not send");
+        assert_eq!(seen[0].0, "111");
     }
 
     /// Unread for the tray is the sum over accounts of unread messages in

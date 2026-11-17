@@ -107,6 +107,11 @@ pub struct UiSink {
     /// The chat open in the window, or 0: its messages need no notification
     /// while the window has focus.
     active_chat: std::sync::atomic::AtomicI64,
+    /// Whether the window currently shows this account. Foreign accounts'
+    /// events are dropped at SEND time (the window discards them anyway);
+    /// the cache and the backend notifications still process everything.
+    /// Defaults to true: a sink without a manager (tests) behaves as active.
+    window_active: std::sync::atomic::AtomicBool,
 }
 
 /// How many accounts are registered right now. Notification titles carry
@@ -129,7 +134,15 @@ impl UiSink {
             channel: Mutex::new(None),
             app: std::sync::OnceLock::new(),
             active_chat: std::sync::atomic::AtomicI64::new(0),
+            window_active: std::sync::atomic::AtomicBool::new(true),
         }
+    }
+
+    /// The manager marks exactly the shown account's sink active; the rest
+    /// stop serializing events the window would only discard.
+    pub fn set_window_active(&self, on: bool) {
+        self.window_active
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn set_app(&self, app: tauri::AppHandle) {
@@ -213,6 +226,11 @@ impl UiSink {
     /// Sends one tagged batch; visible to the manager's tests.
     pub(crate) fn send(&self, events: Vec<UiEvent>) {
         if events.is_empty() {
+            return;
+        }
+        // Filtering happens HERE, after apply() and notify(): every
+        // account's cache and notifications must still see every event.
+        if !self.window_active.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         // The account tag travels with every event, so the window can tell
