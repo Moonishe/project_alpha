@@ -91,7 +91,10 @@ pub async fn load_dialogs(tg: &Telegram, reset: bool) -> Result<DialogPage, UiEr
     // A full resync (start = 0) must not purge the chats kept locally after
     // a server-side delete, so chat caching is passed down to the store.
     let preserve_removed = tg.settings.get().cache_removed_chats;
-    with_db(&db, |conn| cache::save_dialogs(conn, start, &rows, preserve_removed))?;
+    let unlimited_pins = tg.settings.get().unlimited_pins;
+    with_db(&db, |conn| {
+        cache::save_dialogs_with_pins(conn, start, &rows, preserve_removed, unlimited_pins)
+    })?;
     if done {
         // The server list is exhausted: only now is the number of live
         // dialogs final, so the removed chats parked out of the pages' way
@@ -1064,6 +1067,9 @@ fn dialog_row(dialog: &Dialog) -> DialogRow {
         contact,
         bot,
         presence,
+        // Server rows never carry a local pin order; the store preserves
+        // the device-only orders across resyncs itself.
+        local_pin_order: 0,
     }
 }
 

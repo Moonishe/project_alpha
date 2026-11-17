@@ -11,6 +11,12 @@ export type DialogRow = { id: number, kind: "user" | "saved" | "group" | "channe
  */
 lastId: number, unread: number, pinned: boolean, 
 /**
+ * Device-only pin order (unlimitedPins mode): 0 = not locally pinned.
+ * The newest pin carries the highest number; the pinned block sorts
+ * by it descending. Server resyncs never produce it.
+ */
+localPinOrder: number, 
+/**
  * Lives in the Archive folder rather than the main list.
  */
 archived: boolean, 

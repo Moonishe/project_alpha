@@ -2180,6 +2180,7 @@ mod tests {
             contact: false,
             bot: false,
             presence: None,
+            local_pin_order: 0,
         }
     }
 

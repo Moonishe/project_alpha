@@ -64,6 +64,8 @@ export type Dialog = {
   lastId: number;
   unread: number;
   pinned: boolean;
+  /** Device-only pin order (unlimitedPins mode); 0 on server rows. */
+  localPinOrder: number;
   archived: boolean;
   /** A string: the ID does not fit a JavaScript number. */
   photoId: string | null;

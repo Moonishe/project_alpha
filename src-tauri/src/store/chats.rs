@@ -25,6 +25,11 @@ pub struct DialogRow {
     pub last_id: i32,
     pub unread: i32,
     pub pinned: bool,
+    /// Device-only pin order (unlimitedPins mode): 0 = not locally pinned.
+    /// The newest pin carries the highest number; the pinned block sorts
+    /// by it descending. Server resyncs never produce it.
+    #[serde(default)]
+    pub local_pin_order: i32,
     /// Lives in the Archive folder rather than the main list.
     pub archived: bool,
     /// Profile photo ID, as a string: it does not fit a JavaScript number.
@@ -330,6 +335,20 @@ pub fn save_dialogs(
     rows: &[DialogRow],
     preserve_removed: bool,
 ) -> rusqlite::Result<()> {
+    save_dialogs_with_pins(conn, start, rows, preserve_removed, false)
+}
+
+/// `unlimited_pins` mirrors the setting of the same name: while it is on,
+/// pins are device-only, so the server's pin flags are ignored and the
+/// locally collected orders are re-applied after EVERY page (the ghost_read
+/// preservation pattern — OR REPLACE recreates rows with the default 0).
+pub fn save_dialogs_with_pins(
+    conn: &mut Connection,
+    start: usize,
+    rows: &[DialogRow],
+    preserve_removed: bool,
+    unlimited_pins: bool,
+) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     // Under ghost mode the server never learns the chat was read, so its
     // pages keep reporting unread. Collect the locally-read chats before
@@ -340,6 +359,16 @@ pub fn save_dialogs(
         let mut stmt = tx.prepare_cached("SELECT peer_id FROM dialogs WHERE ghost_read = 1")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    // Local pins ride the same collect-before / re-apply-after pattern.
+    let local_pins: Vec<(i64, i32)> = if unlimited_pins {
+        let mut stmt = tx.prepare_cached(
+            "SELECT peer_id, local_pin_order FROM dialogs WHERE local_pin_order > 0",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
     };
     if start == 0 {
         if preserve_removed {
@@ -402,6 +431,17 @@ pub fn save_dialogs(
             [peer_id],
         )?;
     }
+    if unlimited_pins {
+        // The local order is the ONLY pin truth in this mode: drop every
+        // server-provided flag, then restore the collected local pins.
+        tx.execute("UPDATE dialogs SET pinned = 0 WHERE pinned = 1", [])?;
+        for (peer_id, order) in &local_pins {
+            tx.execute(
+                "UPDATE dialogs SET pinned = 1, local_pin_order = ?1 WHERE peer_id = ?2",
+                params![order, peer_id],
+            )?;
+        }
+    }
     tx.commit()
 }
 
@@ -431,6 +471,26 @@ pub fn archive_chat(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
 /// (e.g. the user was kicked and the chat became `ChatParticipants::Forbidden`).
 pub fn mark_dialog_removed(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
     archive_chat(conn, peer_id)
+}
+
+/// Device-only pin (unlimitedPins mode): no server RPC, no five-pin limit.
+/// The newest pin gets max(order)+1 so the pinned block can sort newest
+/// first; unpinning clears both the flag and the order.
+pub fn set_local_pin(conn: &Connection, peer_id: i64, pinned: bool) -> rusqlite::Result<()> {
+    if pinned {
+        conn.prepare_cached(
+            "UPDATE dialogs SET pinned = 1,
+                local_pin_order = COALESCE((SELECT MAX(local_pin_order) FROM dialogs), 0) + 1
+             WHERE peer_id = ?1",
+        )?
+        .execute([peer_id])?;
+    } else {
+        conn.prepare_cached(
+            "UPDATE dialogs SET pinned = 0, local_pin_order = 0 WHERE peer_id = ?1",
+        )?
+        .execute([peer_id])?;
+    }
+    Ok(())
 }
 
 /// Whether the chat is locally kept after being removed server-side
@@ -530,13 +590,14 @@ fn map_dialog_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DialogRow> {
         muted: row.get(13)?,
         contact: row.get(14)?,
         bot: row.get(15)?,
+        local_pin_order: row.get(16)?,
         presence: None,
     })
 }
 
 const DIALOG_COLUMNS: &str =
     "peer_id, kind, title, last_text, last_date, last_outgoing, unread, pinned, archived, photo_id,
-     read_outbox, unread_reactions, last_id, muted, contact, bot";
+     read_outbox, unread_reactions, last_id, muted, contact, bot, local_pin_order";
 
 pub fn load_dialogs(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
     let mut stmt = conn.prepare_cached(&format!(
@@ -1177,7 +1238,61 @@ mod tests {
             contact: false,
             bot: false,
             presence: None,
+            local_pin_order: 0,
         }
+    }
+
+    #[test]
+    fn local_pins_survive_resync_and_ignore_server_pins() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b"), dialog(3, "c")], false).unwrap();
+        set_local_pin(&conn, 1, true).unwrap();
+        set_local_pin(&conn, 2, true).unwrap();
+
+        // A server page where 3 is pinned server-side and 1/2 are not.
+        let page = vec![
+            DialogRow { pinned: false, ..dialog(1, "a") },
+            DialogRow { pinned: false, ..dialog(2, "b") },
+            DialogRow { pinned: true, ..dialog(3, "c") },
+        ];
+        save_dialogs_with_pins(&mut conn, 0, &page, false, true).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        let find = |id: i64| rows.iter().find(|d| d.id == id).unwrap().clone();
+        assert!(find(1).pinned && find(2).pinned, "local pins survive the full resync");
+        assert_eq!(find(1).local_pin_order, 1);
+        assert_eq!(find(2).local_pin_order, 2);
+        assert!(!find(3).pinned, "server pins are ignored in local mode");
+
+        // An incremental page preserves them just the same.
+        save_dialogs_with_pins(&mut conn, 3, &[DialogRow { pinned: false, ..dialog(1, "a") }], false, true).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        assert!(rows.iter().find(|d| d.id == 1).unwrap().pinned);
+
+        // Mode off: the server state wins again on the next resync.
+        save_dialogs_with_pins(&mut conn, 0, &page, false, false).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        let find2 = |id: i64| rows.iter().find(|d| d.id == id).unwrap().clone();
+        assert!(!find2(1).pinned && !find2(2).pinned && find2(3).pinned);
+    }
+
+    #[test]
+    fn local_pin_order_increments_and_unpin_clears() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b"), dialog(3, "c"), dialog(4, "d")], false).unwrap();
+        set_local_pin(&conn, 1, true).unwrap();
+        set_local_pin(&conn, 2, true).unwrap();
+        set_local_pin(&conn, 3, true).unwrap();
+        let order = |id: i64| load_dialogs(&conn).unwrap().iter().find(|d| d.id == id).unwrap().local_pin_order;
+        assert_eq!((order(1), order(2), order(3)), (1, 2, 3));
+        set_local_pin(&conn, 2, false).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        let two = rows.iter().find(|d| d.id == 2).unwrap();
+        assert!(!two.pinned && two.local_pin_order == 0);
+        // The next pin takes max+1, not the freed slot.
+        set_local_pin(&conn, 4, true).unwrap();
+        assert_eq!(order(4), 4);
     }
 
     fn message(id: i32) -> MessageRow {

@@ -26,6 +26,7 @@ function dialog(id: number, over: Partial<Dialog> = {}): Dialog {
     lastId: 0,
     unread: 0,
     pinned: false,
+    localPinOrder: 0,
     archived: false,
     photoId: null,
     readOutbox: 0,

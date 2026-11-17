@@ -63,6 +63,16 @@
   // `$state.raw`: these arrays are replaced wholesale, so Svelte does not
   // need to wrap every dialog in a deep reactive proxy.
   let dialogs = $state.raw<Dialog[]>([]);
+  /** unlimitedPins mode: the pinned block sorts by the device-only order. */
+  let unlimitedPins = $state(false);
+
+  function pinOrder(list: Dialog[]): Dialog[] {
+    if (!unlimitedPins) return list;
+    const pinned = list
+      .filter((d) => d.pinned)
+      .sort((a, b) => (b.localPinOrder ?? 0) - (a.localPinOrder ?? 0));
+    return [...pinned, ...list.filter((d) => !d.pinned)];
+  }
   let done = $state(false);
   let loading = $state(false);
   let error = $state("");
@@ -181,6 +191,7 @@
       lastId: 0,
       unread: 0,
       pinned: false,
+      localPinOrder: 0,
       archived: false,
       readOutbox: 0,
       unreadReactions: 0,
@@ -208,6 +219,7 @@
       lastId: 0,
       unread: 0,
       pinned: false,
+      localPinOrder: 0,
       archived: false,
       readOutbox: 0,
       unreadReactions: 0,
@@ -244,6 +256,7 @@
         lastId: 0,
         unread: 0,
         pinned: false,
+        localPinOrder: 0,
         archived: false,
         readOutbox: 0,
         unreadReactions: 0,
@@ -294,6 +307,8 @@
         onPaste: privacy.stripTrackingOnPaste,
       });
       setShowSeconds(privacy.showSeconds);
+      unlimitedPins = privacy.unlimitedPins;
+      dialogs = pinOrder(dialogs);
     } catch (err) {
       showToast(describeError(err));
     }
@@ -522,7 +537,7 @@
       const page = await api.loadDialogs(reset);
       const known = new Set(reset ? [] : dialogs.map((dialog) => dialog.id));
       const fresh = page.dialogs.filter((dialog) => !known.has(dialog.id));
-      dialogs = reset ? fresh : [...dialogs, ...fresh];
+      dialogs = pinOrder(reset ? fresh : [...dialogs, ...fresh]);
       done = page.done;
     } catch (err) {
       error = describeError(err);
@@ -539,7 +554,15 @@
       () => {},
     );
     try {
-      dialogs = await api.cachedDialogs();
+      const s = await api.getSettings();
+      unlimitedPins = s.unlimitedPins;
+      setShowSeconds(s.showSeconds);
+      setTrackingSettings({ onOpen: s.stripTrackingOnOpen, onPaste: s.stripTrackingOnPaste });
+    } catch {
+      // The module defaults already match the shipping settings.
+    }
+    try {
+      dialogs = pinOrder(await api.cachedDialogs());
     } catch {
       // The cache is only a head start; the network load below reports errors.
     }
@@ -751,6 +774,7 @@
       lastId: 0,
       unread: 0,
       pinned: false,
+      localPinOrder: 0,
       archived: false,
       readOutbox: 0,
       unreadReactions: 0,
