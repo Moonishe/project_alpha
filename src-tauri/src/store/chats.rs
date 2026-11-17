@@ -730,7 +730,29 @@ pub fn sync_history_page(
             params![peer_id, lower, upper],
         )?;
     }
-    save_messages(conn, rows)
+    save_messages(conn, rows)?;
+    // The per-chat budget: history paging must not grow the table forever.
+    trim_live_messages(conn, peer_id, LIVE_MESSAGE_CAP)
+}
+
+/// How many LIVE messages one chat keeps in the cache. Older ones are
+/// refetched from Telegram when the user scrolls back; anti-delete rows
+/// (deleted = 1) are exempt — they can never be fetched again.
+const LIVE_MESSAGE_CAP: usize = 5000;
+
+/// Drops the oldest live rows above the per-chat budget. The threshold is
+/// the cap-th newest live id (OFFSET cap-1), so exactly `cap` live rows
+/// remain; with fewer rows the subquery is NULL and nothing is deleted.
+/// Anti-delete rows are NEVER touched: their text and preserved media exist
+/// only here.
+pub fn trim_live_messages(conn: &Connection, peer_id: i64, cap: usize) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "DELETE FROM messages WHERE peer_id = ?1 AND deleted = 0
+         AND id < (SELECT id FROM messages WHERE peer_id = ?1 AND deleted = 0
+                   ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+    )?
+    .execute(params![peer_id, cap.saturating_sub(1) as i64])?;
+    Ok(())
 }
 
 /// Smallest dialog ID that is not a channel or supergroup. Messages in those
@@ -1656,5 +1678,63 @@ mod tests {
         assert_eq!(get_message(&conn, 7, 4), Some(message(4)));
         assert_eq!(get_message(&conn, 7, 99), None);
         assert_eq!(get_message(&conn, 8, 3), None);
+    }
+
+    #[test]
+    fn live_cache_budget_spares_anti_delete_rows() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        // 5005 live rows plus 3 the server deleted (the OLDEST ones — they
+        // sit far below the trim threshold and must still survive).
+        save_messages(&mut conn, &(1..=5008).map(message).collect::<Vec<_>>()).unwrap();
+        mark_messages_deleted(&mut conn, None, &[1, 2, 3]).unwrap();
+
+        trim_live_messages(&conn, 7, 5000).unwrap();
+
+        fn count(conn: &Connection, deleted: i64) -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM messages WHERE peer_id = 7 AND deleted = ?1",
+                [deleted],
+                |row| row.get(0),
+            )
+            .unwrap()
+        }
+        assert_eq!(count(&conn, 0), 5000, "the newest 5000 live rows stay");
+        assert_eq!(count(&conn, 1), 3, "anti-delete rows are never trimmed");
+        let oldest_live: i32 = conn
+            .query_row("SELECT min(id) FROM messages WHERE peer_id = 7 AND deleted = 0", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(oldest_live, 9);
+        for id in [1, 2, 3] {
+            assert!(get_message(&conn, 7, id).unwrap().deleted, "row {id} survives");
+        }
+
+        // Under the cap nothing goes, and a second trim is a no-op.
+        trim_live_messages(&conn, 7, 5000).unwrap();
+        assert_eq!(count(&conn, 0), 5000);
+        trim_live_messages(&conn, 7, 6000).unwrap();
+        assert_eq!(count(&conn, 0), 5000);
+        // Another chat's rows are untouched by this chat's trim.
+        save_messages(&mut conn, &[MessageRow { peer_id: 8, ..message(1) }]).unwrap();
+        trim_live_messages(&conn, 7, 5000).unwrap();
+        assert_eq!(count(&conn, 0), 5000);
+        assert_eq!(count(&conn, 1), 3);
+        assert!(get_message(&conn, 8, 1).is_some());
+    }
+
+    #[test]
+    fn sync_history_page_applies_the_budget() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let in_chat = |id: i32| MessageRow { peer_id: 8, ..message(id) };
+        save_messages(&mut conn, &(1..=5005).map(in_chat).collect::<Vec<_>>()).unwrap();
+
+        // A short page at the very start of the chat: the sync itself keeps
+        // every row, but the budget at its end trims down to the cap.
+        sync_history_page(&mut conn, false, 8, Some(2), 5, &[in_chat(1)]).unwrap();
+        let live: i64 = conn
+            .query_row("SELECT count(*) FROM messages WHERE peer_id = 8 AND deleted = 0", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(live, 5000);
     }
 }
