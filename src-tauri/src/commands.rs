@@ -362,6 +362,29 @@ pub async fn ghost_exceptions(tg: State<'_, Telegram>) -> Result<Vec<i64>, UiErr
     })
 }
 
+/// Adds or removes this chat's ghost-mode exception for typing notices.
+#[tauri::command]
+pub async fn ghost_typing_exception(
+    tg: State<'_, Telegram>,
+    peer_id: i64,
+    on: bool,
+) -> Result<(), UiError> {
+    actions::toggle_ghost_typing_exception(&tg, peer_id, on).await
+}
+
+/// Lists all chats with a ghost-typing exception (typing notices allowed).
+#[tauri::command]
+pub async fn ghost_typing_exceptions(tg: State<'_, Telegram>) -> Result<Vec<i64>, UiError> {
+    let handles = tg.handles().await?;
+    chats::with_db(&handles.db, |conn| {
+        let mut stmt = conn.prepare("SELECT peer_id FROM ghost_typing_exceptions")?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(ids)
+    })
+}
+
 #[tauri::command]
 pub async fn pin_dialog(tg: State<'_, Telegram>, peer_id: i64, pinned: bool) -> Done {
     actions::pin_dialog(&tg, peer_id, pinned).await

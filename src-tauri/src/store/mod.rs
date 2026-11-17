@@ -13,7 +13,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_VERSION: i64 = 20;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -243,6 +243,16 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
                 peer_id INTEGER NOT NULL PRIMARY KEY,
                 kind TEXT NOT NULL,
                 at INTEGER NOT NULL);",
+        )?;
+    }
+    if version < 20 {
+        // Ghost typing's per-chat exceptions: a listed peer still sees the
+        // typing notice while the global switch hides it everywhere else.
+        // A table separate from ghost_exceptions so the read and typing
+        // overrides stay independent of each other.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ghost_typing_exceptions (
+                peer_id INTEGER NOT NULL PRIMARY KEY) WITHOUT ROWID;",
         )?;
     }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.

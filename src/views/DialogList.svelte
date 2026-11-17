@@ -69,6 +69,8 @@
   // the backend table. We track only which chats the user has toggled this
   // session so the menu label flips correctly.
   let ghostExcepted = $state<Set<number>>(new Set());
+  // Same pattern for the ghost-typing exceptions (independent backend table).
+  let ghostTypingExcepted = $state<Set<number>>(new Set());
 
   // The backend is the source of truth: load the persisted exceptions once,
   // so a chat the user excepted in an earlier session shows the right label
@@ -77,6 +79,12 @@
     api.ghostExceptions().then(
       (ids) => {
         ghostExcepted = new Set(ids);
+      },
+      () => {},
+    );
+    api.ghostTypingExceptions().then(
+      (ids) => {
+        ghostTypingExcepted = new Set(ids);
       },
       () => {},
     );
@@ -232,6 +240,25 @@
             // Revert the optimistic toggle on failure.
             if (next) ghostExcepted.delete(dialog.id);
             else ghostExcepted.add(dialog.id);
+          });
+        },
+      },
+      {
+        // ghost_typing_exceptions = chats where the typing notice is still
+        // SENT even when the global ghost_typing switch is on. So "show
+        // here" = add exception, mirroring the read-receipt toggle above.
+        label: ghostTypingExcepted.has(dialog.id)
+          ? "Не показывать печатание здесь"
+          : "Показывать печатание здесь",
+        icon: "edit",
+        action: () => {
+          const next = !ghostTypingExcepted.has(dialog.id);
+          if (next) ghostTypingExcepted.add(dialog.id);
+          else ghostTypingExcepted.delete(dialog.id);
+          api.ghostTypingException(dialog.id, next).catch(() => {
+            // Revert the optimistic toggle on failure.
+            if (next) ghostTypingExcepted.delete(dialog.id);
+            else ghostTypingExcepted.add(dialog.id);
           });
         },
       },

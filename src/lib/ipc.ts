@@ -413,6 +413,9 @@ export const api = {
   ghostException: (peerId: number, on: boolean) =>
     invoke<void>("ghost_exception", { peerId, on }),
   ghostExceptions: () => invoke<number[]>("ghost_exceptions"),
+  ghostTypingException: (peerId: number, on: boolean) =>
+    invoke<void>("ghost_typing_exception", { peerId, on }),
+  ghostTypingExceptions: () => invoke<number[]>("ghost_typing_exceptions"),
   /** AyuMode spy: when the other side read our messages in this chat. */
   chatReceipts: (peerId: number, limit = 50) =>
     invoke<ReadReceipt[]>("chat_receipts", { peerId, limit }),

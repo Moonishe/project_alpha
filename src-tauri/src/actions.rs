@@ -123,11 +123,14 @@ pub async fn delete_chat(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
 /// Tells the other side the user is typing, as official clients do. Telegram
 /// shows it for about six seconds; the window repeats it while typing. Ghost
 /// mode swallows the whole call: the other side must not even suspect typing.
+/// A per-chat exception lifts the ban for that one chat (mirror of the
+/// ghost-read exception), so the override is read before the gate decides.
 pub async fn set_typing(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
-    if tg.settings.get().ghost_typing {
+    let handles = tg.handles().await?;
+    let exception = with_db(&handles.db, |conn| cache::ghost_typing_exception(conn, peer_id))?;
+    if tg.settings.get().ghost_typing && !exception {
         return Ok(());
     }
-    let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let request = tl::functions::messages::SetTyping {
         peer: (&peer).into(),
@@ -142,6 +145,16 @@ pub async fn set_typing(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
 pub async fn toggle_ghost_exception(tg: &Telegram, peer_id: i64, on: bool) -> Result<(), UiError> {
     let handles = tg.handles().await?;
     with_db(&handles.db, |conn| cache::set_ghost_exception(conn, peer_id, on))
+}
+
+/// Adds or removes the per-chat ghost-typing exception (see `set_typing`).
+pub async fn toggle_ghost_typing_exception(
+    tg: &Telegram,
+    peer_id: i64,
+    on: bool,
+) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    with_db(&handles.db, |conn| cache::set_ghost_typing_exception(conn, peer_id, on))
 }
 
 /// Sets the user's reaction to `emoji`, or removes it when `emoji` is empty.

@@ -845,6 +845,31 @@ pub fn set_ghost_exception(conn: &mut Connection, peer_id: i64, on: bool) -> rus
     Ok(())
 }
 
+/// Whether `peer_id` is excepted from ghost typing: a listed chat still sees
+/// the typing notice while the global switch hides it everywhere else.
+pub fn ghost_typing_exception(conn: &Connection, peer_id: i64) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT 1 FROM ghost_typing_exceptions WHERE peer_id = ?1")?
+        .query_row([peer_id], |_| Ok(()))
+        .optional()
+        .map(|found| found.is_some())
+}
+
+/// Adds or removes the ghost-typing exception for `peer_id`.
+pub fn set_ghost_typing_exception(
+    conn: &mut Connection,
+    peer_id: i64,
+    on: bool,
+) -> rusqlite::Result<()> {
+    if on {
+        conn.prepare_cached("INSERT OR IGNORE INTO ghost_typing_exceptions VALUES (?1)")?
+            .execute([peer_id])?;
+    } else {
+        conn.prepare_cached("DELETE FROM ghost_typing_exceptions WHERE peer_id = ?1")?
+            .execute([peer_id])?;
+    }
+    Ok(())
+}
+
 /// Newest first, like the network API.
 pub fn load_messages(
     conn: &Connection,
@@ -1387,6 +1412,37 @@ mod tests {
         set_ghost_exception(&mut conn, 99, true).unwrap();
         assert!(ghost_exception(&conn, 99).unwrap());
         assert!(!ghost_exception(&conn, 42).unwrap());
+    }
+
+    #[test]
+    fn ghost_typing_exception_roundtrip() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+
+        // Nothing set: no exception.
+        assert!(!ghost_typing_exception(&conn, 42).unwrap());
+
+        // Set on: exception exists.
+        set_ghost_typing_exception(&mut conn, 42, true).unwrap();
+        assert!(ghost_typing_exception(&conn, 42).unwrap());
+
+        // Set on again: still there (idempotent).
+        set_ghost_typing_exception(&mut conn, 42, true).unwrap();
+        assert!(ghost_typing_exception(&conn, 42).unwrap());
+
+        // Set off: exception removed.
+        set_ghost_typing_exception(&mut conn, 42, false).unwrap();
+        assert!(!ghost_typing_exception(&conn, 42).unwrap());
+
+        // A different peer is unaffected.
+        set_ghost_typing_exception(&mut conn, 99, true).unwrap();
+        assert!(ghost_typing_exception(&conn, 99).unwrap());
+        assert!(!ghost_typing_exception(&conn, 42).unwrap());
+
+        // The typing table is independent of the read-receipt exceptions.
+        set_ghost_exception(&mut conn, 42, true).unwrap();
+        assert!(ghost_exception(&conn, 42).unwrap());
+        assert!(!ghost_typing_exception(&conn, 42).unwrap());
     }
 
     #[test]

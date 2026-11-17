@@ -157,6 +157,8 @@ pub fn run() {
             commands::set_proxy,
             commands::ghost_exception,
             commands::ghost_exceptions,
+            commands::ghost_typing_exception,
+            commands::ghost_typing_exceptions,
             commands::chat_receipts,
             commands::contact_last_seen,
         ])
