@@ -509,7 +509,7 @@ export const api = {
     invoke<Revision[]>("message_revisions", { peerId, messageId }),
   /** Burns a self-destructing message (irreversible; confirm in the UI). */
   burnEphemeral: (peerId: number, messageId: number) =>
-    invoke<void>("burn_ephemeral", { peerId, messageId }),
+    invoke<string | null>("burn_ephemeral", { peerId, messageId }),
   /** Votes in a poll; options are the payload's base64 option bytes. */
   sendVote: (peerId: number, messageId: number, options: string[]) =>
     invoke<void>("send_vote", { peerId, messageId, options }),

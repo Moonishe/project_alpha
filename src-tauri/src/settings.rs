@@ -199,8 +199,11 @@ impl Settings {
 
     /// Remembers `slot` as the account to reopen into.
     pub fn set_active_slot(&self, slot: &str) {
-        let mut remembered = self.slot_lock();
+        // Lock order: cached BEFORE active_slot everywhere — persist takes
+        // the slot lock while holding cached, so reading the settings first
+        // keeps this path from inverting it (ABBA deadlock with set).
         let current = self.get();
+        let mut remembered = self.slot_lock();
         if save(&self.path, &current, &Some(slot.to_owned())).is_ok() {
             *remembered = Some(slot.to_owned());
         }

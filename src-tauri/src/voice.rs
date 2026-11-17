@@ -297,7 +297,7 @@ fn convert_inner(input: &[u8]) -> Result<ConvertedVoice, String> {
             .map_err(|e| e.to_string())?;
     }
 
-    let mut samples_total = 0u64;
+    let mut output_samples = 0u64;
     let mut decode = if track.codec_params.codec == CODEC_TYPE_OPUS {
         // Symphonia 0.5 ships no Opus decoder, so its packets are handed to
         // libopus directly. A mono decoder downmixes stereo streams by
@@ -360,7 +360,6 @@ fn convert_inner(input: &[u8]) -> Result<ConvertedVoice, String> {
 
         let len = decode(&packet.data, &mut decoded)?;
         let mono = &decoded[..len];
-        samples_total += mono.len() as u64;
 
         if src_rate == RATE {
             let mut energy = 0.0f64;
@@ -368,11 +367,13 @@ fn convert_inner(input: &[u8]) -> Result<ConvertedVoice, String> {
                 energy += f64::from(sample) * f64::from(sample);
                 encoder.push(sample, &mut ogg)?;
             }
+            output_samples += mono.len() as u64;
             packet_energies.push(energy);
         } else {
             let mut energy = 0.0f64;
             let mut sink = |sample: f32| {
                 energy += f64::from(sample) * f64::from(sample);
+                output_samples += 1;
                 encoder.push(sample, &mut ogg)
             };
             resampler.run(mono, &mut resampled, &mut sink)?;
@@ -384,7 +385,9 @@ fn convert_inner(input: &[u8]) -> Result<ConvertedVoice, String> {
     // The waveform is drawn over the note as heard: equal-time buckets of
     // packets spread the energies across all 100 bars, whatever the length.
     let waveform = peaks(&windows_from_packets(&packet_energies));
-    let duration = (samples_total.max(1) / RATE as u64) as u32;
+    // Duration counts the samples that reached the encoder (at RATE), not the
+    // decoded input samples — a 44.1 kHz source resamples to a different count.
+    let duration = (output_samples.max(1) / RATE as u64) as u32;
 
     Ok(ConvertedVoice { ogg, duration, waveform })
 }

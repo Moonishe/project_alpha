@@ -186,6 +186,11 @@ pub async fn react(tg: &Telegram, peer_id: i64, message_id: i32, emoji: &str) ->
         None => InputReactions::emoticon(emoji),
     };
     handles.client.send_reactions(peer, message_id, reactions).await?;
+    // A reaction may reveal online too; the packet is best-effort and
+    // coalesced per account, so covering it costs at most one extra RPC.
+    if tg.settings.get().ghost_online {
+        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
+    }
     Ok(())
 }
 
@@ -253,6 +258,11 @@ pub async fn edit_message(
         .text(plain)
         .fmt_entities(entities);
     handles.client.edit_message(peer, message_id, message).await?;
+    // Editing reveals online just like sending (the reference classifies
+    // messages.editMessage as an online request) — close the window.
+    if tg.settings.get().ghost_online {
+        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
+    }
     Ok(())
 }
 
@@ -293,6 +303,10 @@ pub async fn pin_message(
     } else {
         handles.client.unpin_message(peer, message_id).await?;
     }
+    // Same online-window closure as reactions (best effort, coalesced).
+    if tg.settings.get().ghost_online {
+        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
+    }
     Ok(())
 }
 
@@ -322,7 +336,7 @@ pub async fn forward(
     with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
     // Ghost online: forwarding reveals online just like sending does.
     if tg.settings.get().ghost_online {
-        tg.schedule_offline_packet(handles.client.clone());
+        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
     Ok(rows)
 }
@@ -467,9 +481,12 @@ pub async fn send_vote(
         tg.active_self_id(),
         updates,
     );
+    // The echo may carry read-inbox updates: keep the tray in step without
+    // waiting for the next stream event.
+    tg.recompute_unread();
     // Ghost online: voting reveals online just like sending does.
     if tg.settings.get().ghost_online {
-        tg.schedule_offline_packet(handles.client.clone());
+        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
     Ok(())
 }
@@ -641,7 +658,7 @@ pub async fn send_file(
     with_db(&handles.db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)))?;
     // Ghost online: close the online window the send itself opened.
     if tg.settings.get().ghost_online {
-        tg.schedule_offline_packet(handles.client.clone());
+        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
     Ok(row)
 }
@@ -710,6 +727,12 @@ pub async fn send_album(
 ) -> Result<Vec<MessageRow>, UiError> {
     use grammers_client::media::{Attribute, InputMedia};
 
+    // Validate BEFORE draining the waiting room: a too-long caption must
+    // leave the uploads in place so the user can retry with the same tokens
+    // instead of orphaning already-uploaded files.
+    if caption.encode_utf16().count() > 1024 {
+        return Err(UiError::new("CAPTION_TOO_LONG", "the caption is too long"));
+    }
     // Whatever happens next, the uploads leave the waiting room.
     let mut uploaded = Vec::with_capacity(items.len());
     {
@@ -720,9 +743,6 @@ pub async fn send_album(
         for item in &items {
             uploaded.push(waiting.remove(&item.token));
         }
-    }
-    if caption.encode_utf16().count() > 1024 {
-        return Err(UiError::new("CAPTION_TOO_LONG", "the caption is too long"));
     }
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
@@ -760,7 +780,7 @@ pub async fn send_album(
     with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
     // Ghost online: close the online window the send itself opened.
     if tg.settings.get().ghost_online {
-        tg.schedule_offline_packet(handles.client.clone());
+        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
     Ok(rows)
 }
@@ -807,7 +827,7 @@ pub async fn send_voice(
     with_db(&handles.db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)))?;
     // Ghost online: close the online window the send itself opened.
     if tg.settings.get().ghost_online {
-        tg.schedule_offline_packet(handles.client.clone());
+        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
     Ok(row)
 }

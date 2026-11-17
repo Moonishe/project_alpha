@@ -198,6 +198,10 @@ pub struct Handles {
     pub client: Client,
     pub session: Arc<SqliteSession>,
     pub db: Db,
+    /// The account these handles belong to — captured under the manager
+    /// lock at checkout, so later per-account decisions (offline packets,
+    /// picture batches, media paths) never guess from a busy try_lock.
+    pub slot: String,
 }
 
 /// A picture request waiting for its peer's coalesced get_messages_by_id.
@@ -276,6 +280,9 @@ pub struct Accounts {
     /// message — but account B's send must never coalesce into account A's
     /// packet, or B would stay online after its own send.
     offline_pending: std::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    /// Slots with a pending connect-retry task (transient fetch_me failure):
+    /// one retry chain per account, not one per failed attempt.
+    connect_retrying: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// The old name of the manager, kept so the command wrappers (and their
@@ -554,6 +561,7 @@ impl Accounts {
             qr_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             unread_trailing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             offline_pending: std::sync::Mutex::new(HashMap::new()),
+            connect_retrying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -645,7 +653,19 @@ impl Accounts {
         if !authorized {
             return;
         }
-        let Ok(me) = self.fetch_me(&client).await else { return };
+        let me = match self.fetch_me(&client).await {
+            Ok(me) => me,
+            Err(_) => {
+                // Transient failure on an authorized session: drop the half-
+                // built connection (a connected-but-identity-less account makes
+                // the supervisor stand down forever) and retry shortly.
+                let mut inner = self.inner.lock().await;
+                self.disconnect(&mut inner, slot).await;
+                drop(inner);
+                self.schedule_connect_retry(slot);
+                return;
+            }
+        };
         let mut inner = self.inner.lock().await;
         if let Some(connection) = inner
             .accounts
@@ -742,6 +762,7 @@ impl Accounts {
             client: connection.client.clone(),
             session: Arc::clone(&connection.session),
             db: Arc::clone(&connection.db),
+            slot,
         })
     }
 
@@ -751,23 +772,47 @@ impl Accounts {
     /// status expires on its own. One pending packet at a time per account:
     /// a burst of sends coalesces into the delayed packet already scheduled
     /// for that account.
-    pub fn schedule_offline_packet(&self, client: Client) {
-        // Sends always go out through the active account, so the active
-        // slot names the flag's bucket. A busy lock falls back to a shared
-        // bucket: coalescing there is the old (safe-ish) behaviour, never a
-        // lost packet.
-        let slot = self
-            .inner
-            .try_lock()
-            .map(|inner| inner.active.clone())
-            .unwrap_or_default();
+    /// One delayed retry per slot after a transient connect failure (a
+    /// failed fetch_me on an authorized session). The pending set keeps a
+    /// single chain per account; connect_slot's own connection guard makes
+    /// any overlap with the supervisor's rebuild harmless.
+    fn schedule_connect_retry(&self, slot: &str) {
+        let Some(app) = self.app.get().cloned() else { return };
+        {
+            let mut set = self
+                .connect_retrying
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !set.insert(slot.to_owned()) {
+                return;
+            }
+        }
+        let retrying = Arc::clone(&self.connect_retrying);
+        let slot_owned = slot.to_owned();
+        spawn_logged("connect-retry", async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            retrying
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&slot_owned);
+            use tauri::Manager;
+            if let Some(tg) = app.try_state::<Telegram>() {
+                tg.connect_slot(&slot_owned).await;
+            }
+        });
+    }
+
+    pub fn schedule_offline_packet(&self, client: Client, slot: &str) {
+        // The slot rides with the caller's Handles (captured at checkout),
+        // so the flag bucket is ALWAYS the sending account's — no try_lock
+        // guess, no shared fallback bucket that could coalesce two accounts.
         let pending = {
             let mut map = self
                 .offline_pending
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             Arc::clone(
-                map.entry(slot)
+                map.entry(slot.to_owned())
                     .or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false))),
             )
         };
@@ -1128,22 +1173,6 @@ impl Accounts {
         total
     }
 
-    /// The active account's own `cache_dir`, as the media commands use it.
-    /// A pending login or the first-run scratch slot gets its own tree too,
-    /// so nothing ever lands in the shared root.
-    pub fn cache_dir(&self) -> PathBuf {
-        let slot = self
-            .inner
-            .try_lock()
-            .map(|inner| match &inner.adding {
-                Some(slot) => slot.clone(),
-                None if inner.active.is_empty() => "0".to_owned(),
-                None => inner.active.clone(),
-            })
-            .unwrap_or_else(|_| "0".to_owned());
-        media_dir(&self.cache_dir, &slot)
-    }
-
     /// Points every account's sink at the window's channel (the one
     /// `subscribe` received). Accounts created later pick it up in
     /// `ensure_account`.
@@ -1262,7 +1291,14 @@ impl Accounts {
     /// the backend notifications are unaffected — they run before send.
     fn sync_window_active(&self, inner: &Inner) {
         for (slot, account) in &inner.accounts {
-            account.ui.set_window_active(slot == &inner.active);
+            let active = slot == &inner.active;
+            account.ui.set_window_active(active);
+            if !active {
+                // A private-chat peer id exists in every account: a stale
+                // active_chat on a foreign sink would suppress that account's
+                // notifications while the user reads the same peer id here.
+                account.ui.set_active_chat(None);
+            }
         }
     }
 
@@ -1513,6 +1549,15 @@ impl Accounts {
             self.disconnect(inner, slot).await;
             std::fs::create_dir_all(to.parent().expect("accounts parent"))?;
             if from.exists() {
+                // Re-adding an account whose directory already exists (an
+                // expired session): replace the stale tree deliberately —
+                // a bare rename onto an existing dir fails on Windows and
+                // dead-ends the login on every retry.
+                if to.exists() {
+                    self.disconnect(inner, &final_slot).await;
+                    inner.accounts.remove(&final_slot);
+                    std::fs::remove_dir_all(&to)?;
+                }
                 std::fs::rename(&from, &to)?;
             } else {
                 std::fs::create_dir_all(&to)?;
@@ -1522,6 +1567,9 @@ impl Accounts {
             let media_from = media_dir(&self.cache_dir, slot);
             let media_to = media_dir(&self.cache_dir, &final_slot);
             if media_from.is_dir() {
+                if media_to.is_dir() {
+                    let _ = std::fs::remove_dir_all(&media_to);
+                }
                 let _ = std::fs::rename(&media_from, &media_to);
             }
             // The scratch record continues under its final name, with a sink
@@ -1555,6 +1603,10 @@ impl Accounts {
             inner.active = final_slot.clone();
         }
         self.sync_window_active(inner);
+        // Remember the adopted account as the one to reopen into (a fresh
+        // login becomes active; without persisting it a restart would return
+        // to the previous account).
+        self.settings.set_active_slot(&inner.active);
         updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
         self.refresh_unread(inner);
         Ok(me)
@@ -1644,11 +1696,24 @@ impl Accounts {
             Arc::clone(&self.downloads),
             Arc::clone(&connection.online),
         );
-        connection.update_task = Some(async_runtime::spawn(async move {
+        connection.update_task = Some(spawn_logged("update-run", async move {
             let (client, receiver, db, session, self_id, ui, settings, cache_dir, downloads, online) = run_args;
+            // Signal on ANY exit, panic included: a dropped sender would make
+            // the supervisor stand down and leave update_alive stuck true,
+            // silently killing the account's updates forever. spawn_logged
+            // reports the panic; the guard feeds the watch channel.
+            struct EndSignal {
+                alive: Arc<std::sync::atomic::AtomicBool>,
+                tx: tokio::sync::watch::Sender<bool>,
+            }
+            impl Drop for EndSignal {
+                fn drop(&mut self) {
+                    self.alive.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let _ = self.tx.send(true);
+                }
+            }
+            let _end = EndSignal { alive: update_alive, tx: done_tx };
             updates::run(client, receiver, db, session, self_id, ui, settings, cache_dir, downloads, online, on_unread).await;
-            update_alive.store(false, std::sync::atomic::Ordering::Relaxed);
-            let _ = done_tx.send(true);
         }));
         if let Some(app) = self.app.get().cloned() {
             let slot_owned = slot.to_owned();
@@ -1938,15 +2003,9 @@ impl Accounts {
                 .flatten());
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
-        // The active slot names the calling account (commands address the
-        // active one); a busy lock falls back to a shared bucket, still
-        // correct because the batch rides the first caller's Handles.
-        let slot = self
-            .inner
-            .try_lock()
-            .map(|inner| inner.active.clone())
-            .unwrap_or_default();
-        let key = (slot, peer_id);
+        // The slot rides with the Handles: two accounts in the same chat
+        // never share a batch, even while the manager lock is busy.
+        let key = (handles.slot.clone(), peer_id);
         let first = {
             let mut batches = self
                 .image_batches
@@ -2038,31 +2097,59 @@ impl Accounts {
         }
     }
 
+    /// One account's media tree by its slot — the media commands use the
+    /// slot captured in their Handles, never a busy-lock guess.
+    pub fn cache_dir_for(&self, slot: &str) -> PathBuf {
+        media_dir(&self.cache_dir, slot)
+    }
+
+    /// The active account's media tree, resolved UNDER the lock: a pending
+    /// login or the first-run scratch slot gets its own tree too, and a busy
+    /// moment never redirects the walk/clear into another account's files.
+    pub async fn active_cache_dir(&self) -> PathBuf {
+        let slot = {
+            let inner = self.inner.lock().await;
+            match &inner.adding {
+                Some(slot) => slot.clone(),
+                None if inner.active.is_empty() => "0".to_owned(),
+                None => inner.active.clone(),
+            }
+        };
+        media_dir(&self.cache_dir, &slot)
+    }
+
     /// Bytes of downloaded pictures, avatars and media kept on disk, for
     /// the active account's cache tree.
-    pub fn cache_size(&self) -> u64 {
-        fn walk(dir: &Path) -> u64 {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return 0;
-            };
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| match entry.metadata() {
-                    Ok(meta) if meta.is_dir() => walk(&entry.path()),
-                    Ok(meta) => meta.len(),
-                    Err(_) => 0,
-                })
-                .sum()
-        }
-        walk(&self.cache_dir())
+    pub async fn cache_size(&self) -> u64 {
+        let dir = self.active_cache_dir().await;
+        tauri::async_runtime::spawn_blocking(move || dir_size(&dir))
+            .await
+            .unwrap_or(0)
     }
 
     /// Deletes the active account's downloaded media; it is fetched again
     /// when needed. Files in use (a video playing right now) are skipped.
     /// Preserved anti-delete media is never evicted (see `clear_cache_tree`).
-    pub fn clear_cache(&self) {
-        clear_cache_tree(&self.cache_dir());
+    pub async fn clear_cache(&self) -> u64 {
+        let dir = self.active_cache_dir().await;
+        let _ = tauri::async_runtime::spawn_blocking(move || clear_cache_tree(&dir)).await;
+        self.cache_size().await
     }
+}
+
+/// Total bytes of a directory tree; unreadable entries count as zero.
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => dir_size(&entry.path()),
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 /// Deletes a downloaded media tree, skipping `deleted_media`: the preserved
