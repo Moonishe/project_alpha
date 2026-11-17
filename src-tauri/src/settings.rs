@@ -77,8 +77,8 @@ impl Default for AppSettings {
 }
 
 /// What actually goes into `settings.json`: the switches plus the account to
-/// reopen into. `AppSettings` (what the commands return) carries the six
-/// privacy switches plus the proxy URL.
+/// reopen into. `AppSettings` (what the commands return) carries the privacy
+/// and display switches plus the proxy URL.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsFile {

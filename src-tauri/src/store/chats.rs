@@ -313,7 +313,7 @@ pub fn finalize_removed_positions(
         // interrupted resync from silencing chats the server still returns.
         tx.execute(
             "UPDATE dialogs SET position = ?2, archived = 1, unread = 0,
-                unread_reactions = 0, pinned = 0 WHERE position = ?1",
+                unread_reactions = 0, pinned = 0, local_pin_order = 0 WHERE position = ?1",
             params![*old, live_count as i64 + offset as i64],
         )?;
     }
@@ -363,7 +363,7 @@ pub fn save_dialogs_with_pins(
     // Local pins ride the same collect-before / re-apply-after pattern.
     let local_pins: Vec<(i64, i32)> = if unlimited_pins {
         let mut stmt = tx.prepare_cached(
-            "SELECT peer_id, local_pin_order FROM dialogs WHERE local_pin_order > 0",
+            "SELECT peer_id, local_pin_order FROM dialogs WHERE local_pin_order > 0 AND removed = 0",
         )?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -460,7 +460,7 @@ pub fn forget_chat(conn: &mut Connection, peer_id: i64) -> rusqlite::Result<()> 
 /// resync (`save_dialogs` with `preserve_removed`) spares it.
 pub fn archive_chat(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
     conn.prepare_cached(
-        "UPDATE dialogs SET removed = 1, archived = 1, unread = 0, unread_reactions = 0, pinned = 0 WHERE peer_id = ?1",
+        "UPDATE dialogs SET removed = 1, archived = 1, unread = 0, unread_reactions = 0, pinned = 0, local_pin_order = 0 WHERE peer_id = ?1",
     )?
     .execute([peer_id])
     .map(|_| ())
@@ -489,6 +489,27 @@ pub fn set_local_pin(conn: &Connection, peer_id: i64, pinned: bool) -> rusqlite:
             "UPDATE dialogs SET pinned = 0, local_pin_order = 0 WHERE peer_id = ?1",
         )?
         .execute([peer_id])?;
+    }
+    Ok(())
+}
+
+/// The stored pin state of one dialog, if the row exists.
+pub fn dialog_pin_state(conn: &Connection, peer_id: i64) -> Option<(bool, i32)> {
+    conn.prepare_cached("SELECT pinned, local_pin_order FROM dialogs WHERE peer_id = ?1")
+        .ok()?
+        .query_row([peer_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .ok()
+}
+
+/// Reflects the stored pin state onto a freshly loaded server page — the
+/// unlimited-mode overlay the window's list replacement needs (the store
+/// preserves pins in the DB, but the returned page must carry them too).
+pub fn overlay_local_pins(conn: &Connection, rows: &mut [DialogRow]) -> rusqlite::Result<()> {
+    for row in rows {
+        if let Some((pinned, order)) = dialog_pin_state(conn, row.id) {
+            row.pinned = pinned;
+            row.local_pin_order = order;
+        }
     }
     Ok(())
 }
@@ -1293,6 +1314,37 @@ mod tests {
         // The next pin takes max+1, not the freed slot.
         set_local_pin(&conn, 4, true).unwrap();
         assert_eq!(order(4), 4);
+    }
+
+    #[test]
+    fn returned_page_carries_local_pins_after_overlay() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")], false).unwrap();
+        set_local_pin(&conn, 2, true).unwrap();
+        // A fresh server page knows nothing about the local pin; the store
+        // preserves it, and the overlay must put it back onto the page the
+        // window replaces its list with.
+        let mut page = vec![dialog(1, "a"), dialog(2, "b")];
+        save_dialogs_with_pins(&mut conn, 0, &page, false, true).unwrap();
+        overlay_local_pins(&conn, &mut page).unwrap();
+        assert!(!page[0].pinned);
+        assert!(page[1].pinned);
+        assert_eq!(page[1].local_pin_order, 1);
+    }
+
+    #[test]
+    fn removed_chats_are_not_re_pinned_by_resync() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")], false).unwrap();
+        set_local_pin(&conn, 1, true).unwrap();
+        archive_chat(&conn, 1).unwrap();
+        save_dialogs_with_pins(&mut conn, 0, &[dialog(2, "b")], true, true).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        let one = rows.iter().find(|d| d.id == 1).unwrap();
+        assert!(!one.pinned, "a removed chat stays unpinned");
+        assert_eq!(one.local_pin_order, 0);
     }
 
     fn message(id: i32) -> MessageRow {

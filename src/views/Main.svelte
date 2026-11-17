@@ -633,8 +633,13 @@
     try {
       await api.pinDialog(dialog.id, !dialog.pinned);
       const updated = { ...dialog, pinned: !dialog.pinned };
-      if (updated.pinned) dialogs = [updated, ...dialogs.filter((d) => d.id !== dialog.id)];
-      else lift(updated);
+      if (updated.pinned) {
+        // Mirror set_local_pin: the newest pin takes max+1, so the next
+        // pinOrder sort keeps it on top instead of dropping it below older
+        // pins until a DB re-read.
+        updated.localPinOrder = Math.max(0, ...dialogs.map((d) => d.localPinOrder)) + 1;
+        dialogs = [updated, ...dialogs.filter((d) => d.id !== dialog.id)];
+      } else lift(updated);
     } catch (err) {
       showToast(describeError(err));
     }
