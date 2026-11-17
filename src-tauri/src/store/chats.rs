@@ -8,10 +8,14 @@ use serde::{Deserialize, Serialize};
 
 /// One row of the chat list. `id` is the Bot-API style dialog ID, which is
 /// unique across users, groups and channels.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct DialogRow {
     pub id: i64,
+    // Closed value set (see `peer_summary` in chats.rs); the union keeps the
+    // frontend's exhaustive switches typed instead of a bare string.
+    #[ts(type = "\"user\" | \"saved\" | \"group\" | \"channel\"")]
     pub kind: String,
     pub title: String,
     pub last_text: String,
@@ -41,17 +45,21 @@ pub struct DialogRow {
 }
 
 /// What Telegram reveals about when a user was last online.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct Presence {
     /// "online", "offline", "recently", "week", "month" or "hidden".
+    // Closed value set (see `presence_of` in chats.rs).
+    #[ts(type = "\"online\" | \"offline\" | \"recently\" | \"week\" | \"month\" | \"hidden\"")]
     pub kind: &'static str,
     /// Unix time: until when "online" holds, or when "offline" began.
     pub at: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct MessageRow {
     pub id: i32,
     pub peer_id: i64,
@@ -95,15 +103,20 @@ pub struct MessageRow {
     /// Self-destructing (TTL / view-once) media. Default so older IPC payloads
     /// without the field still deserialize.
     #[serde(default)]
+    // Optional on the wire: old rows predate the field (serde default fills it).
+    #[ts(optional = nullable)]
     pub ephemeral: bool,
     /// Base64 of Telegram's stripped thumbnail (instant blurry placeholder).
     #[serde(default)]
+    // Optional on the wire: old rows predate the field; null when absent.
+    #[ts(optional = nullable)]
     pub stripped: Option<String>,
 }
 
 /// One span of formatting or a link inside a message text.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct Entity {
     /// "bold", "italic", "underline", "strike", "code", "pre", "spoiler",
     /// "quote", "url", "textUrl", "mention", "mentionName", "hashtag",
@@ -113,11 +126,14 @@ pub struct Entity {
     pub length: i32,
     /// Target of a "textUrl", or the user ID of a "mentionName".
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Skipped (not null) when absent, so the wire type is `string`, optional.
+    #[ts(optional)]
     pub target: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct WebPreview {
     pub url: String,
     pub site: String,
@@ -126,8 +142,9 @@ pub struct WebPreview {
 }
 
 /// One reaction under a message, as Telegram counts it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct Reaction {
     /// The emoji, or "" for a custom (premium) emoji the client cannot draw.
     pub emoji: String,
@@ -517,16 +534,18 @@ pub fn note_read_inbox(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> 
 }
 
 /// One logged read receipt: the other side read our messages up to `max_id`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct ReadReceipt {
     pub max_id: i64,
     pub at: i64,
 }
 
 /// A contact's last recorded online status (AyuMode last-seen tracker).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct LastSeen {
     pub kind: String,
     pub at: i64,
@@ -974,8 +993,9 @@ pub fn get_message(conn: &Connection, peer_id: i64, id: i32) -> Option<MessageRo
 /// One archived version of a message, as it was BEFORE an edit (AyuMode
 /// edit history). `date` is the message's own date at that version;
 /// `savedAt` is when the edit was observed locally.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct Revision {
     pub text: String,
     pub entities: Vec<Entity>,

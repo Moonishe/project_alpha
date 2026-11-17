@@ -1,0 +1,6 @@
+# ts-rs maps i64/u64 to `bigint` by default, but the IPC contract (and the
+# whole frontend) uses JavaScript `number` for IDs, dates and sizes. Pin the
+# large-int binding to `number` so `cargo test --lib` regenerates bindings that
+# match src/lib/ipc.ts. Read by ts-rs' Config::from_env() in the export tests.
+[env]
+TS_RS_LARGE_INT = "number"

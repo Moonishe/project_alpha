@@ -15,8 +15,9 @@ use crate::error::UiError;
 
 const FILE_NAME: &str = "settings.json";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct AppSettings {
     /// Read messages without sending read receipts to Telegram.
     pub ghost_read: bool,

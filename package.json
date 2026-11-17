@@ -8,6 +8,7 @@
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run",
+    "types": "cargo test --lib --manifest-path src-tauri/Cargo.toml && node scripts/merge-bindings.mjs",
     "tauri": "tauri"
   },
   "license": "MIT",

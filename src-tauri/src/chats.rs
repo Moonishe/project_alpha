@@ -25,7 +25,8 @@ const MAX_MESSAGE_LEN: usize = 4096;
 /// Telegram's fixed ID of the Archive folder.
 const ARCHIVE_FOLDER: i32 = 1;
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
 pub struct DialogPage {
     pub dialogs: Vec<DialogRow>,
     /// No more dialogs on the server after this page.
@@ -33,9 +34,12 @@ pub struct DialogPage {
 }
 
 /// How a chat is presented: enough to draw its row in the list.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct PeerSummary {
+    // Same closed value set as DialogRow.kind (this fn produces it).
+    #[ts(type = "\"user\" | \"saved\" | \"group\" | \"channel\"")]
     pub kind: String,
     pub title: String,
     pub photo_id: Option<String>,
@@ -735,10 +739,13 @@ fn no_file() -> UiError {
 }
 
 /// What the profile panel shows about a chat.
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct PeerInfo {
     pub id: i64,
+    // Same closed value set as DialogRow.kind.
+    #[ts(type = "\"user\" | \"saved\" | \"group\" | \"channel\"")]
     pub kind: String,
     pub title: String,
     pub photo_id: Option<String>,
@@ -759,8 +766,11 @@ pub struct PeerInfo {
     pub media: Vec<MediaCount>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
 pub struct MediaCount {
+    // Closed value set: the MEDIA_FILTERS keys below.
+    #[ts(type = "\"photo\" | \"video\" | \"file\" | \"audio\" | \"link\" | \"voice\" | \"gif\"")]
     pub kind: &'static str,
     pub count: i32,
 }
@@ -1052,8 +1062,9 @@ fn dialog_row(dialog: &Dialog) -> DialogRow {
 }
 
 /// A chat folder, with the rules official clients use to fill it.
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct Folder {
     pub id: i32,
     pub title: String,

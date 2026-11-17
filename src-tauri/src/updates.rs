@@ -32,15 +32,17 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// One live event, tagged with the account (slot) it belongs to. The window
 /// shows the active account's events and uses the others' only for badges
 /// and notifications.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct UiEventEnvelope {
     pub account: String,
     pub event: UiEvent,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, ts_rs::TS)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[ts(export)]
 pub enum UiEvent {
     /// A message was sent or received in `message.peer_id`.
     Message {
@@ -79,6 +81,8 @@ pub enum UiEvent {
     Typing {
         peer_id: i64,
         user_id: i64,
+        // Closed value set: see `typing_action` below.
+        #[ts(type = "\"typing\" | \"cancel\" | \"voice\" | \"round\" | \"video\" | \"photo\" | \"file\" | \"sticker\"")]
         action: &'static str,
     },
     /// The pinned messages of `peer_id` changed.

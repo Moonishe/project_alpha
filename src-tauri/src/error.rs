@@ -7,8 +7,9 @@ use serde::Serialize;
 ///
 /// `code` is stable and machine-readable (Telegram's RPC error name where there
 /// is one); the frontend maps it to a localized text and falls back to `message`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct UiError {
     pub code: String,
     pub message: String,
