@@ -204,6 +204,30 @@ pub struct Handles {
 type PictureWaiter =
     tokio::sync::oneshot::Sender<Result<Option<grammers_client::message::Message>, UiError>>;
 
+/// Hands a finished picture batch to its waiters. Generic over the payload
+/// so the distribution rules are unit-testable without a network or a real
+/// `Message`: duplicate ids in one window (a retry) each get their own
+/// clone, a missing id is `Ok(None)`, and a failed fetch errors EVERY
+/// waiter with the same code/message instead of leaving some hanging.
+fn deliver_picture_batch<T: Clone>(
+    batch: Vec<(i32, tokio::sync::oneshot::Sender<Result<Option<T>, UiError>>)>,
+    result: Result<HashMap<i32, T>, UiError>,
+) {
+    match result {
+        Ok(by_id) => {
+            for (id, tx) in batch {
+                // get, not remove: duplicates each get their own clone.
+                let _ = tx.send(Ok(by_id.get(&id).cloned()));
+            }
+        }
+        Err(err) => {
+            for (_, tx) in batch {
+                let _ = tx.send(Err(UiError::new(&err.code, &err.message)));
+            }
+        }
+    }
+}
+
 /// Where the paged dialog list currently stands.
 pub struct DialogCursor {
     pub iter: DialogIter,
@@ -1951,26 +1975,15 @@ impl Accounts {
                     Ok(handles.client.get_messages_by_id(peer, &ids).await?)
                 }
                 .await;
-                match result {
-                    Ok(messages) => {
-                        // Key by id: the response order is not guaranteed.
-                        let by_id: HashMap<i32, grammers_client::message::Message> = messages
-                            .into_iter()
-                            .flatten()
-                            .map(|message| (message.id(), message))
-                            .collect();
-                        for (id, tx) in batch {
-                            // get, not remove: duplicate ids in one window
-                            // (a retry) each get their own clone.
-                            let _ = tx.send(Ok(by_id.get(&id).cloned()));
-                        }
-                    }
-                    Err(err) => {
-                        for (_, tx) in batch {
-                            let _ = tx.send(Err(UiError::new(&err.code, &err.message)));
-                        }
-                    }
-                }
+                // Key by id: the response order is not guaranteed.
+                let by_id = result.map(|messages| {
+                    messages
+                        .into_iter()
+                        .flatten()
+                        .map(|message| (message.id(), message))
+                        .collect::<HashMap<i32, _>>()
+                });
+                deliver_picture_batch(batch, by_id);
             });
         }
         rx.await
@@ -2075,6 +2088,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Duplicate ids in one coalesced window are retries, not consumers:
+    /// each waiter gets its own clone (the old `remove` handed the second
+    /// one a spurious None), and an id the server did not return is None.
+    #[tokio::test]
+    async fn picture_batch_duplicates_each_get_their_own_clone() {
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        let (tx3, rx3) = tokio::sync::oneshot::channel();
+        let mut by_id = HashMap::new();
+        by_id.insert(5, "picture");
+        deliver_picture_batch(vec![(5, tx1), (5, tx2), (7, tx3)], Ok(by_id));
+        assert_eq!(rx1.await.unwrap().unwrap(), Some("picture"));
+        assert_eq!(rx2.await.unwrap().unwrap(), Some("picture"));
+        assert_eq!(rx3.await.unwrap().unwrap(), None);
+    }
+
+    /// A failed fetch errors EVERY waiter with the same code — nobody is
+    /// left hanging on a dropped sender.
+    #[tokio::test]
+    async fn picture_batch_failure_errors_every_waiter() {
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        deliver_picture_batch::<&str>(
+            vec![(1, tx1), (2, tx2)],
+            Err(UiError::new("PEER_INVALID", "no such peer")),
+        );
+        for rx in [rx1, rx2] {
+            let err = rx.await.unwrap().unwrap_err();
+            assert_eq!(err.code, "PEER_INVALID");
+            assert_eq!(err.message, "no such peer");
+        }
     }
 
     /// Clearing the cache evicts re-fetchable media but never the preserved
