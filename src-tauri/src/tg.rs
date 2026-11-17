@@ -1331,6 +1331,7 @@ impl Accounts {
             receiver,
             Arc::clone(&connection.db),
             Arc::clone(&connection.session),
+            connection.me.as_ref().expect("me is checked above").id,
             Arc::clone(&account.ui),
             Arc::clone(&self.settings),
             media_dir(&self.cache_dir, slot),
