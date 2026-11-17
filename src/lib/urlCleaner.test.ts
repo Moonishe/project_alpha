@@ -116,6 +116,19 @@ describe("cleanTextUrls", () => {
     const text = "просто текст, 12345 и символы: <>\"'";
     expect(cleanTextUrls(text, clean)).toBe(text);
   });
+
+  it("trailing sentence punctuation survives the clean", () => {
+    const fb = parseFilter("||site.com^$removeparam=fbclid").clean;
+    expect(cleanTextUrls("see https://site.com/?fbclid=x, ok", fb)).toBe("see https://site.com/, ok");
+    expect(cleanTextUrls("link https://site.com/?fbclid=x.", fb)).toBe("link https://site.com/.");
+  });
+
+  it("a wiki-style closing paren stays part of the URL", () => {
+    const wiki = parseFilter("||wiki.org^$removeparam=utm_source").clean;
+    expect(cleanTextUrls("https://wiki.org/A_(b)?utm_source=x", wiki)).toBe("https://wiki.org/A_(b)");
+    // A lone trailing paren IS punctuation.
+    expect(cleanTextUrls("(https://site.com/p)", parseFilter("*$removeparam").clean)).toBe("(https://site.com/p)");
+  });
 });
 
 describe("bundled filter", () => {

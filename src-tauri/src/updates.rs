@@ -761,10 +761,35 @@ fn poll_update(
     let Some(old) = cache::get_message(conn, peer_id, id) else {
         return Ok(None);
     };
-    let mut data = match (&poll, &results, old.poll) {
+    let mut data = match (&poll, &results, &old.poll) {
         // A full poll rebuilds the payload (flags may have changed too).
-        (Some(poll), Some(results), _) => chats::poll_data(poll, results),
-        (_, _, Some(data)) => data,
+        (Some(poll), Some(results), _) => {
+            let mut rebuilt = chats::poll_data(poll, results);
+            if results.min {
+                // A MIN list names only the changed options: keep the cached
+                // counts of the rest instead of zeroing them.
+                if let Some(old_data) = &old.poll {
+                    for answer in &mut rebuilt.answers {
+                        let listed = results.results.as_ref().is_some_and(|list| {
+                            list.iter().any(|entry| match entry {
+                                tl::enums::PollAnswerVoters::Voters(v) => {
+                                    base64::engine::general_purpose::STANDARD.encode(&v.option) == answer.option
+                                }
+                            })
+                        });
+                        if !listed {
+                            if let Some(old_answer) = old_data.answers.iter().find(|a| a.option == answer.option) {
+                                answer.voters = old_answer.voters;
+                                answer.chosen = old_answer.chosen;
+                                answer.correct = old_answer.correct;
+                            }
+                        }
+                    }
+                }
+            }
+            rebuilt
+        }
+        (_, _, Some(data)) => data.clone(),
         // Nothing cached and no full poll to start from.
         _ => return Ok(None),
     };
@@ -1171,5 +1196,74 @@ mod tests {
         )
         .unwrap();
         assert!(event.is_none());
+    }
+
+    fn tl_poll() -> tl::types::Poll {
+        let text = |s: &str| {
+            tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
+                text: s.into(),
+                entities: vec![],
+            })
+        };
+        let answer = |s: &str, option: Vec<u8>| {
+            tl::enums::PollAnswer::Answer(tl::types::PollAnswer {
+                text: text(s),
+                option,
+                media: None,
+                added_by: None,
+                date: None,
+            })
+        };
+        tl::types::Poll {
+            id: 42,
+            closed: false,
+            public_voters: true,
+            multiple_choice: false,
+            quiz: false,
+            open_answers: false,
+            revoting_disabled: false,
+            shuffle_answers: false,
+            hide_results_until_close: false,
+            creator: false,
+            subscribers_only: false,
+            question: text("Tea or coffee?"),
+            answers: vec![answer("Tea", vec![0]), answer("Coffee", vec![1])],
+            close_period: None,
+            close_date: None,
+            countries_iso2: None,
+            hash: 0,
+        }
+    }
+
+    /// A push carrying BOTH a full poll and MIN results must not zero the
+    /// options the min list omits — their cached counts survive.
+    #[test]
+    fn min_results_with_a_full_poll_keep_unlisted_counts() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        replay(
+            &conn,
+            CacheOp::Save(vec![MessageRow { kind: "poll".into(), poll: Some(poll_payload()), ..row(1, "") }]),
+        )
+        .unwrap();
+        let mut min_results = results(vec![voters(vec![0], 5, true)], 14);
+        min_results.min = true;
+        let event = replay(
+            &conn,
+            CacheOp::PollUpdate {
+                peer_id: Some(7),
+                msg_id: Some(1),
+                poll_id: 42,
+                poll: Some(tl_poll()),
+                results: Some(min_results),
+                vote: None,
+            },
+        )
+        .unwrap();
+        let Some(UiEvent::Edited { message }) = event else { panic!("refresh") };
+        let poll = message.poll.unwrap();
+        assert_eq!(poll.answers[0].voters, 5);
+        assert_eq!(poll.answers[1].voters, 9, "a MIN push must not zero the unlisted option");
+        assert_eq!(poll.total_voters, 14);
     }
 }

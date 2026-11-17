@@ -441,9 +441,20 @@ export function parseTimeUpdated(text: string): string | null {
   return match[1].split("T")[0];
 }
 
-/** Replace every URL substring, keep all other bytes identical. */
+/** Replace every URL substring, keep all other bytes identical. Trailing
+ * sentence punctuation is not part of the URL: a comma glued to the link
+ * by the regex must survive the clean (and a closing paren only counts as
+ * punctuation when the URL has no opening one — wiki-style links). */
 export function cleanTextUrls(text: string, clean: (url: string) => string): string {
-  return text.replace(/https?:\/\/[^\s<>"']+/g, (url) => clean(url));
+  return text.replace(/https?:\/\/[^\s<>"']+/g, (match) => {
+    let end = match.length;
+    while (end > 0 && ".,;:!?)".includes(match[end - 1])) {
+      if (match[end - 1] === ")" && match.slice(0, end).includes("(")) break;
+      end--;
+    }
+    const url = match.slice(0, end);
+    return clean(url) + match.slice(end);
+  });
 }
 
 // ---------------------------------------------------------------------------

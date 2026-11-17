@@ -93,7 +93,14 @@ pub async fn load_dialogs(tg: &Telegram, reset: bool) -> Result<DialogPage, UiEr
     let preserve_removed = tg.settings.get().cache_removed_chats;
     let unlimited_pins = tg.settings.get().unlimited_pins;
     with_db(&db, |conn| {
-        cache::save_dialogs_with_pins(conn, start, &rows, preserve_removed, unlimited_pins)
+        cache::save_dialogs_with_pins(conn, start, &rows, preserve_removed, unlimited_pins)?;
+        if unlimited_pins {
+            // The window replaces its list with this page: reflect the
+            // preserved DB pin state, or local pins vanish from the UI on
+            // every full resync even though the store kept them.
+            cache::overlay_local_pins(conn, &mut rows)?;
+        }
+        Ok(())
     })?;
     if done {
         // The server list is exhausted: only now is the number of live
