@@ -260,6 +260,8 @@ export type Message = {
   mediaPath: string | null;
   /** Self-destructing (TTL / view-once) media. Optional: old rows may lack it. */
   ephemeral?: boolean;
+  /** Base64 stripped thumbnail: an instant placeholder before the real one. */
+  stripped?: string | null;
 };
 
 export type PeerSummary = { kind: Dialog["kind"]; title: string; photoId: string | null };

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { deletedMediaUrl, formatDuration, messageFileUrl, messageImageUrl, type Message } from "./ipc";
   import { settings } from "./settings.svelte";
+  import { strippedBytes, strippedToJpegUrl } from "./stripped";
 
   let {
     message,
@@ -16,6 +17,21 @@
   let box = $state<HTMLElement>();
   let src = $state<string | null>(null);
   let failed = $state(false);
+
+  // The stripped thumbnail is already in the message row: assemble its JPEG
+  // and show it instantly while the real picture downloads (zero network).
+  let placeholder = $state<string | null>(null);
+  $effect(() => {
+    placeholder = null;
+    if (!message.stripped) return;
+    const bytes = strippedBytes(message.stripped);
+    if (!bytes) return;
+    const url = strippedToJpegUrl(bytes);
+    placeholder = url;
+    return () => {
+      if (url) URL.revokeObjectURL(url);
+    };
+  });
 
   /**
    * GIFs and video stickers loop silently in place, but only while on
@@ -127,6 +143,8 @@
     <video bind:this={video} src={loopSrc} muted loop playsinline preload="auto" poster={src ?? undefined}></video>
   {:else if src}
     <img {src} alt="" draggable="false" />
+  {:else if placeholder}
+    <img src={placeholder} alt="" draggable="false" />
   {:else if failed}
     <span class="state">Не удалось загрузить</span>
   {:else if !wanted}

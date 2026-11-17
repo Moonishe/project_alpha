@@ -13,7 +13,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 20;
+const SCHEMA_VERSION: i64 = 21;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -255,6 +255,11 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
                 peer_id INTEGER NOT NULL PRIMARY KEY) WITHOUT ROWID;",
         )?;
     }
+    if version < 21 {
+        // Stripped thumbnails ride with the cached rows so history loads
+        // show the instant placeholder without a network round-trip.
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN stripped TEXT;")?;
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -385,6 +390,7 @@ mod tests {
                  ALTER TABLE dialogs DROP COLUMN ghost_read;
                  DROP TABLE read_receipts;
                  DROP TABLE last_seen;
+                 ALTER TABLE messages DROP COLUMN stripped;
                  PRAGMA user_version = 16;",
             )
             .unwrap();

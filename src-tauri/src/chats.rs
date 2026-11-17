@@ -1225,6 +1225,24 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         // Self-destructing (TTL / view-once) media: the chip in the UI tells
         // the user why the picture behaves differently.
         ephemeral: message.media().map(|m| media::is_ephemeral(&m)).unwrap_or(false),
+        // The stripped thumbnail rides along so the window can draw an
+        // instant placeholder before the real picture downloads.
+        stripped: match &message.raw {
+            tl::enums::Message::Message(raw) => raw.media.as_ref().and_then(|media| match media {
+                tl::enums::MessageMedia::Photo(photo) => photo.photo.as_ref().and_then(|photo| match photo {
+                    tl::enums::Photo::Photo(photo) => photo.sizes.iter().find_map(|size| match size {
+                        tl::enums::PhotoSize::PhotoStrippedSize(stripped) => {
+                            use base64::Engine as _;
+                            Some(base64::engine::general_purpose::STANDARD.encode(&stripped.bytes))
+                        }
+                        _ => None,
+                    }),
+                    _ => None,
+                }),
+                _ => None,
+            }),
+            _ => None,
+        },
     }
 }
 
