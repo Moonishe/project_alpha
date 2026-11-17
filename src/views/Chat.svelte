@@ -22,6 +22,7 @@
     setShowSeconds,
     kindLabel,
     messageFileUrl,
+    type AppSettings,
     type Dialog,
     type Message,
     type Revision,
@@ -62,7 +63,10 @@
     ondraft,
     jumpTo = null,
     onjumped,
+    appSettings = null,
   }: {
+    /** Live app settings from Main; null keeps the open() snapshot. */
+    appSettings?: AppSettings | null;
     /** Scroll to this message once the history is loaded. */
     jumpTo?: number | null;
     onjumped: () => void;
@@ -124,6 +128,17 @@
   let dateOfForwardedMsg = $state(true);
   /** Show poll results before voting (showResultsBeforeVoting). */
   let showResultsBeforeVoting = $state(true);
+  // The settings overlay does not unmount this chat, so open()'s snapshot
+  // goes stale: follow the live settings whenever Main hands them over.
+  // Seconds and tracking-on-open live in module globals — not duplicated here.
+  $effect(() => {
+    if (!appSettings) return;
+    saveDeleted = appSettings.saveDeleted;
+    saveTtl = appSettings.saveTtl;
+    stripOnPaste = appSettings.stripTrackingOnPaste;
+    dateOfForwardedMsg = appSettings.dateOfForwardedMsg;
+    showResultsBeforeVoting = appSettings.showResultsBeforeVoting;
+  });
   /** AyuMode spy: when the other side last read our messages here. */
   let readAt = $state<number | null>(null);
   let loading = $state(true);

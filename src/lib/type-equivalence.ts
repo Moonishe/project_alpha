@@ -20,6 +20,9 @@ type Assert<T extends true> = T;
 // two row types (Dialog/DialogRow, Message/MessageRow); the rest share a name.
 type _Dialog = Assert<Eq<ipc.Dialog, gen.DialogRow>>;
 type _Message = Assert<Eq<ipc.Message, gen.MessageRow>>;
+// Mutual assignability alone lets an optional property appear or disappear
+// unnoticed: pin the key sets as well, so any added/removed field breaks.
+type _MessageKeys = Assert<Eq<keyof ipc.Message, keyof gen.MessageRow>>;
 type _UiEvent = Assert<Eq<ipc.UiEvent, gen.UiEvent>>;
 type _UiState = Assert<Eq<ipc.UiState, gen.UiState>>;
 type _AppSettings = Assert<Eq<ipc.AppSettings, gen.AppSettings>>;
@@ -28,6 +31,7 @@ type _Reaction = Assert<Eq<ipc.Reaction, gen.Reaction>>;
 type _PollData = Assert<Eq<ipc.PollData, gen.PollData>>;
 type _PollAnswer = Assert<Eq<ipc.PollAnswer, gen.PollAnswer>>;
 type _Entity = Assert<Eq<ipc.Entity, gen.Entity>>;
+type _EntityKeys = Assert<Eq<keyof ipc.Entity, keyof gen.Entity>>;
 type _WebPreview = Assert<Eq<ipc.WebPreview, gen.WebPreview>>;
 type _PeerSummary = Assert<Eq<ipc.PeerSummary, gen.PeerSummary>>;
 type _PeerInfo = Assert<Eq<ipc.PeerInfo, gen.PeerInfo>>;
