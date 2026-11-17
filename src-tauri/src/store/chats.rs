@@ -261,9 +261,22 @@ pub const SCHEMA: &str = "
 
 /// First position of the range where removed rows are parked during a full
 /// resync. Incoming live dialogs fill positions densely from 0, and
-/// `position` is the primary key: without the reserve the first live dialog
-/// landing on a removed row's position would silently REPLACE (delete) it.
+/// `position` is the primary key: without the reserve a live dialog landing
+/// on a removed row's position would displace the locally kept row.
 const REMOVED_POSITION_BASE: i64 = 1_000_000_000;
+
+/// Runs a dialog row and its durable side tables atomically both for a
+/// standalone command and inside the update engine's outer batch transaction.
+/// `Connection::transaction` needs `&mut`, which batch replay deliberately
+/// does not have; the autocommit check provides the same boundary dynamically.
+fn atomic_write(conn: &Connection, write: impl FnOnce(&Connection) -> rusqlite::Result<()>) -> rusqlite::Result<()> {
+    if !conn.is_autocommit() {
+        return write(conn);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    write(&tx)?;
+    tx.commit()
+}
 
 /// Moves every `removed = 1` row into the reserved position range, keeping
 /// their relative order (by current position).
@@ -363,10 +376,107 @@ pub fn save_dialogs(
     save_dialogs_with_pins(conn, start, rows, preserve_removed, false)
 }
 
+fn dialog_position(conn: &Connection, peer_id: i64) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached("SELECT position FROM dialogs WHERE peer_id = ?1")?
+        .query_row([peer_id], |row| row.get(0))
+        .optional()
+}
+
+fn dialog_at_position(conn: &Connection, position: i64) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached("SELECT peer_id FROM dialogs WHERE position = ?1")?
+        .query_row([position], |row| row.get(0))
+        .optional()
+}
+
+fn first_free_dialog_position(conn: &Connection) -> rusqlite::Result<i64> {
+    for position in 0.. {
+        if dialog_at_position(conn, position)?.is_none() {
+            return Ok(position);
+        }
+    }
+    unreachable!("SQLite cannot fill every non-negative i64 position")
+}
+
+/// Writes one server row without REPLACE's double-UNIQUE delete semantics.
+/// Existing peers and position owners are moved in two phases, so moving p1
+/// onto p3's occupied position cannot silently delete p3.
+fn save_dialog_row(conn: &Connection, position: i64, row: &DialogRow) -> rusqlite::Result<()> {
+    let old_position = dialog_position(conn, row.id)?;
+    let occupant = dialog_at_position(conn, position)?;
+    if old_position != Some(position) {
+        if old_position.is_some() {
+            let temporary: i64 = conn.query_row(
+                "SELECT COALESCE(MIN(position), 0) - 1 FROM dialogs",
+                [],
+                |row| row.get(0),
+            )?;
+            conn.prepare_cached("UPDATE dialogs SET position = ?2 WHERE peer_id = ?1")?
+                .execute(params![row.id, temporary])?;
+        }
+        if let Some(occupant) = occupant.filter(|occupant| *occupant != row.id) {
+            // Swap into the peer's genuinely free old live slot when possible;
+            // a parked removed position is never assigned to a live peer.
+            let destination = match old_position {
+                Some(old) if old >= 0 && old < REMOVED_POSITION_BASE => old,
+                _ => first_free_dialog_position(conn)?,
+            };
+            conn.prepare_cached("UPDATE dialogs SET position = ?2 WHERE peer_id = ?1")?
+                .execute(params![occupant, destination])?;
+        }
+    }
+    conn.prepare_cached(
+        "INSERT INTO dialogs
+            (position, peer_id, kind, title, last_text, last_date, last_outgoing,
+             unread, pinned, archived, photo_id, read_outbox, unread_reactions,
+             last_id, muted, contact, bot)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         ON CONFLICT(peer_id) DO UPDATE SET
+             position = excluded.position,
+             kind = excluded.kind,
+             title = excluded.title,
+             last_text = excluded.last_text,
+             last_date = excluded.last_date,
+             last_outgoing = excluded.last_outgoing,
+             unread = excluded.unread,
+             pinned = excluded.pinned,
+             archived = excluded.archived,
+             photo_id = excluded.photo_id,
+             read_outbox = excluded.read_outbox,
+             unread_reactions = excluded.unread_reactions,
+             last_id = excluded.last_id,
+             muted = excluded.muted,
+             contact = excluded.contact,
+             bot = excluded.bot,
+             removed = 0,
+             ghost_read = 0,
+             local_pin_order = 0",
+    )?
+    .execute(params![
+        position,
+        row.id,
+        row.kind,
+        row.title,
+        row.last_text,
+        row.last_date,
+        row.last_outgoing,
+        row.unread,
+        row.pinned,
+        row.archived,
+        row.photo_id,
+        row.read_outbox,
+        row.unread_reactions,
+        row.last_id,
+        row.muted,
+        row.contact,
+        row.bot,
+    ])?;
+    Ok(())
+}
+
 /// `unlimited_pins` mirrors the setting of the same name: while it is on,
 /// pins are device-only, so the server's pin flags are ignored and the
 /// locally collected orders are re-applied after EVERY page (the ghost_read
-/// preservation pattern — OR REPLACE recreates rows with the default 0).
+/// preservation pattern — the peer-keyed upsert resets rows to the default 0).
 pub fn save_dialogs_with_pins(
     conn: &mut Connection,
     start: usize,
@@ -376,8 +486,8 @@ pub fn save_dialogs_with_pins(
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     // Ghost markers and local pins live in DURABLE side tables: a multi-page
-    // full resync DELETEs (default mode) or OR REPLACEs the dialogs rows page
-    // by page, so anything collected from the rows themselves would be lost
+    // full resync DELETEs (default mode) or upserts the dialogs rows page by
+    // page, so anything collected from the rows themselves would be lost
     // for peers a later page re-inserts. The side tables are re-applied after
     // EVERY page; the update task clears the ghost marker when a new message
     // arrives (bump_unread / note_read_inbox keep both stores in sync).
@@ -385,56 +495,20 @@ pub fn save_dialogs_with_pins(
         if preserve_removed {
             // Provisional: whatever the server does not return in this full
             // resync is gone server-side. Marking every row removed up front
-            // keeps exactly those — the named-column INSERT OR REPLACE below
-            // resets returned chats to removed = 0. An interrupted resync
-            // self-heals: the next complete one re-marks and resets again.
+            // keeps exactly those — the peer-keyed upsert below resets
+            // returned chats to removed = 0. An interrupted resync self-heals:
+            // the next complete one re-marks and resets again.
             tx.execute("UPDATE dialogs SET removed = 1", [])?;
             // Parked right away, before any live row is inserted: position
             // is the primary key, and a live row landing on a survivor's
-            // position would silently REPLACE (delete) it.
+            // position must not displace the locally kept row.
             park_removed_rows(&tx)?;
         } else {
             tx.execute("DELETE FROM dialogs", [])?;
         }
     }
-    {
-        // `removed` stays out of the column list on purpose: INSERT OR
-        // REPLACE drops the old row, so a chat the server returned again as
-        // a live dialog comes back with `removed = 0` (its default), which
-        // is exactly the reset the flag needs. The columns are named so the
-        // statement survives the `removed` column being added to the table.
-        // REPLACE also settles a dialog that moved between pages on its
-        // own: its old row conflicts on the `peer_id` UNIQUE (and whatever
-        // sits at the new position, on the `position` PK), so a per-row
-        // DELETE around the insert would only double the statements.
-        let mut stmt = tx.prepare(
-            "INSERT OR REPLACE INTO dialogs
-                (position, peer_id, kind, title, last_text, last_date, last_outgoing,
-                 unread, pinned, archived, photo_id, read_outbox, unread_reactions,
-                 last_id, muted, contact, bot)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-        )?;
-        for (offset, row) in rows.iter().enumerate() {
-            stmt.execute(params![
-                (start + offset) as i64,
-                row.id,
-                row.kind,
-                row.title,
-                row.last_text,
-                row.last_date,
-                row.last_outgoing,
-                row.unread,
-                row.pinned,
-                row.archived,
-                row.photo_id,
-                row.read_outbox,
-                row.unread_reactions,
-                row.last_id,
-                row.muted,
-                row.contact,
-                row.bot,
-            ])?;
-        }
+    for (offset, row) in rows.iter().enumerate() {
+        save_dialog_row(&tx, (start + offset) as i64, row)?;
     }
     tx.execute(
         "UPDATE dialogs SET unread = 0, ghost_read = 1
@@ -456,16 +530,24 @@ pub fn save_dialogs_with_pins(
     tx.commit()
 }
 
-/// Drops a chat's cached messages and its row in the list (after it was
-/// cleared or deleted).
+/// Drops every local row belonging to a chat (after it was cleared or
+/// deleted). Preserved-media files on disk are governed separately, but no
+/// database capability may survive and reappear if the peer returns later.
 pub fn forget_chat(conn: &mut Connection, peer_id: i64) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM messages WHERE peer_id = ?1", [peer_id])?;
-    tx.execute("DELETE FROM dialogs WHERE peer_id = ?1", [peer_id])?;
-    // The durable side rows must die with the chat, or a returning chat would
-    // resurrect a stale ghost zero / local pin on the next resync.
-    tx.execute("DELETE FROM ghost_read_peers WHERE peer_id = ?1", [peer_id])?;
-    tx.execute("DELETE FROM local_pins WHERE peer_id = ?1", [peer_id])?;
+    for table in [
+        "messages",
+        "dialogs",
+        "edited_message",
+        "read_receipts",
+        "last_seen",
+        "ghost_exceptions",
+        "ghost_typing_exceptions",
+        "ghost_read_peers",
+        "local_pins",
+    ] {
+        tx.execute(&format!("DELETE FROM {table} WHERE peer_id = ?1"), [peer_id])?;
+    }
     tx.commit()
 }
 
@@ -474,16 +556,17 @@ pub fn forget_chat(conn: &mut Connection, peer_id: i64) -> rusqlite::Result<()> 
 /// unread. `removed = 1` marks the row as locally kept, so a full dialog
 /// resync (`save_dialogs` with `preserve_removed`) spares it.
 pub fn archive_chat(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
-    conn.prepare_cached(
-        "UPDATE dialogs SET removed = 1, archived = 1, unread = 0, unread_reactions = 0, pinned = 0, local_pin_order = 0 WHERE peer_id = ?1",
-    )?
-    .execute([peer_id])
-    .map(|_| ())?;
-    conn.prepare_cached("DELETE FROM local_pins WHERE peer_id = ?1")?
+    atomic_write(conn, |conn| {
+        conn.prepare_cached(
+            "UPDATE dialogs SET removed = 1, archived = 1, unread = 0, unread_reactions = 0, pinned = 0, local_pin_order = 0 WHERE peer_id = ?1",
+        )?
         .execute([peer_id])?;
-    conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
-        .execute([peer_id])?;
-    Ok(())
+        conn.prepare_cached("DELETE FROM local_pins WHERE peer_id = ?1")?
+            .execute([peer_id])?;
+        conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
+            .execute([peer_id])?;
+        Ok(())
+    })
 }
 
 /// Flags a chat as removed but cached — same UPDATE as `archive_chat`, named
@@ -497,37 +580,43 @@ pub fn mark_dialog_removed(conn: &Connection, peer_id: i64) -> rusqlite::Result<
 /// The newest pin gets max(order)+1 so the pinned block can sort newest
 /// first; unpinning clears both the flag and the order.
 pub fn set_local_pin(conn: &Connection, peer_id: i64, pinned: bool) -> rusqlite::Result<()> {
-    if pinned {
-        // The order comes from the DURABLE side table, so it keeps growing
-        // across resyncs even when the dialogs rows were replaced.
-        let order: i32 = conn
-            .prepare_cached("SELECT COALESCE(MAX(pin_order), 0) + 1 FROM local_pins")?
-            .query_row([], |row| row.get(0))?;
-        conn.prepare_cached(
-            "UPDATE dialogs SET pinned = 1, local_pin_order = ?2 WHERE peer_id = ?1",
-        )?
-        .execute(params![peer_id, order])?;
-        conn.prepare_cached(
-            "INSERT OR REPLACE INTO local_pins (peer_id, pin_order) VALUES (?1, ?2)",
-        )?
-        .execute(params![peer_id, order])?;
-    } else {
-        conn.prepare_cached(
-            "UPDATE dialogs SET pinned = 0, local_pin_order = 0 WHERE peer_id = ?1",
-        )?
-        .execute([peer_id])?;
-        conn.prepare_cached("DELETE FROM local_pins WHERE peer_id = ?1")?
+    atomic_write(conn, |conn| {
+        if pinned {
+            // The order comes from the DURABLE side table, so it keeps growing
+            // across resyncs even when the dialogs rows were replaced.
+            let order: i32 = conn
+                .prepare_cached("SELECT COALESCE(MAX(pin_order), 0) + 1 FROM local_pins")?
+                .query_row([], |row| row.get(0))?;
+            let changed = conn.prepare_cached(
+                "UPDATE dialogs SET pinned = 1, local_pin_order = ?2 WHERE peer_id = ?1",
+            )?
+            .execute(params![peer_id, order])?;
+            if changed == 0 {
+                // A durable pin without a dialog row would re-pin a peer that
+                // happens to appear later, which was never the user's action.
+                return Ok(());
+            }
+            conn.prepare_cached(
+                "INSERT OR REPLACE INTO local_pins (peer_id, pin_order) VALUES (?1, ?2)",
+            )?
+            .execute(params![peer_id, order])?;
+        } else {
+            conn.prepare_cached(
+                "UPDATE dialogs SET pinned = 0, local_pin_order = 0 WHERE peer_id = ?1",
+            )?
             .execute([peer_id])?;
-    }
-    Ok(())
+            conn.prepare_cached("DELETE FROM local_pins WHERE peer_id = ?1")?
+                .execute([peer_id])?;
+        }
+        Ok(())
+    })
 }
 
 /// The stored pin state of one dialog, if the row exists.
-pub fn dialog_pin_state(conn: &Connection, peer_id: i64) -> Option<(bool, i32)> {
-    conn.prepare_cached("SELECT pinned, local_pin_order FROM dialogs WHERE peer_id = ?1")
-        .ok()?
+pub fn dialog_pin_state(conn: &Connection, peer_id: i64) -> rusqlite::Result<Option<(bool, i32)>> {
+    conn.prepare_cached("SELECT pinned, local_pin_order FROM dialogs WHERE peer_id = ?1")?
         .query_row([peer_id], |row| Ok((row.get(0)?, row.get(1)?)))
-        .ok()
+        .optional()
 }
 
 /// Reflects the stored pin state onto a freshly loaded server page — the
@@ -535,7 +624,7 @@ pub fn dialog_pin_state(conn: &Connection, peer_id: i64) -> Option<(bool, i32)> 
 /// preserves pins in the DB, but the returned page must carry them too).
 pub fn overlay_local_pins(conn: &Connection, rows: &mut [DialogRow]) -> rusqlite::Result<()> {
     for row in rows {
-        if let Some((pinned, order)) = dialog_pin_state(conn, row.id) {
+        if let Some((pinned, order)) = dialog_pin_state(conn, row.id)? {
             row.pinned = pinned;
             row.local_pin_order = order;
         }
@@ -543,15 +632,20 @@ pub fn overlay_local_pins(conn: &Connection, rows: &mut [DialogRow]) -> rusqlite
     Ok(())
 }
 
-/// Whether the chat is locally kept after being removed server-side
-/// (`removed = 1`). `false` for live chats and for peers not in the cached
-/// list at all, so callers can gate on it without an extra existence check.
+/// Checked form for callers that must distinguish an uncached peer (`false`)
+/// from a storage failure (`Err`).
+pub fn dialog_is_removed_checked(conn: &Connection, peer_id: i64) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT removed FROM dialogs WHERE peer_id = ?1")?
+        .query_row([peer_id], |row| row.get::<_, i64>(0))
+        .optional()
+        .map(|removed| removed.is_some_and(|removed| removed != 0))
+}
+
+/// Compatibility wrapper for the existing command boundary. A storage error
+/// is deliberately fail-closed: treating it as "not removed" would fetch an
+/// empty server page and destructively reconcile the only local history.
 pub fn dialog_is_removed(conn: &Connection, peer_id: i64) -> bool {
-    conn.prepare_cached("SELECT removed FROM dialogs WHERE peer_id = ?1")
-        .ok()
-        .and_then(|mut stmt| stmt.query_row([peer_id], |row| row.get::<_, i64>(0)).ok())
-        .map(|removed| removed != 0)
-        .unwrap_or(false)
+    dialog_is_removed_checked(conn, peer_id).unwrap_or(true)
 }
 
 /// Replaces the reactions shown under one message.
@@ -591,20 +685,25 @@ fn decode_reactions(text: &str) -> Vec<Reaction> {
 /// needs both for every incoming message, and two round-trips would double
 /// the time the shared cache connection stays locked. `None`s mean "not in
 /// the cached list"; an empty title is `None` too.
-pub fn muted_and_title(conn: &Connection, peer_id: i64) -> (Option<bool>, Option<String>) {
-    let row = match conn.prepare_cached("SELECT muted, title FROM dialogs WHERE peer_id = ?1") {
-        Ok(mut stmt) => stmt
-            .query_row([peer_id], |row| {
-                Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?))
-            })
-            .optional()
-            .unwrap_or(None),
-        Err(_) => None,
-    };
-    match row {
+pub fn muted_and_title_checked(
+    conn: &Connection,
+    peer_id: i64,
+) -> rusqlite::Result<(Option<bool>, Option<String>)> {
+    let row = conn.prepare_cached("SELECT muted, title FROM dialogs WHERE peer_id = ?1")?
+        .query_row([peer_id], |row| {
+            Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?))
+        })
+        .optional()?;
+    Ok(match row {
         Some((muted, title)) => (Some(muted), (!title.is_empty()).then_some(title)),
         None => (None, None),
-    }
+    })
+}
+
+/// Compatibility form for the notification task. On a real read error it
+/// suppresses the notification rather than treating the peer as unmuted.
+pub fn muted_and_title(conn: &Connection, peer_id: i64) -> (Option<bool>, Option<String>) {
+    muted_and_title_checked(conn, peer_id).unwrap_or((Some(true), None))
 }
 
 pub fn set_muted(conn: &Connection, peer_id: i64, muted: bool) -> rusqlite::Result<()> {
@@ -675,18 +774,20 @@ pub fn clear_unread(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
 /// Marks whether the chat's zero unread is a local ghost-mode truth the
 /// server does not know about (see `save_dialogs`' resync preservation).
 pub fn set_ghost_read(conn: &Connection, peer_id: i64, on: bool) -> rusqlite::Result<()> {
-    conn.prepare_cached("UPDATE dialogs SET ghost_read = ?2 WHERE peer_id = ?1")?
-        .execute(params![peer_id, on])?;
-    // The durable side table survives multi-page resyncs (the dialogs row
-    // itself may be DELETEd/OR REPLACEd by a page that does not re-insert it).
-    if on {
-        conn.prepare_cached("INSERT OR REPLACE INTO ghost_read_peers (peer_id) VALUES (?1)")?
-            .execute([peer_id])?;
-    } else {
-        conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
-            .execute([peer_id])?;
-    }
-    Ok(())
+    atomic_write(conn, |conn| {
+        conn.prepare_cached("UPDATE dialogs SET ghost_read = ?2 WHERE peer_id = ?1")?
+            .execute(params![peer_id, on])?;
+        // The durable side table survives multi-page resyncs (the dialogs row
+        // itself may be DELETEd/upserted by a page that does not re-insert it).
+        if on {
+            conn.prepare_cached("INSERT OR REPLACE INTO ghost_read_peers (peer_id) VALUES (?1)")?
+                .execute([peer_id])?;
+        } else {
+            conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
+                .execute([peer_id])?;
+        }
+        Ok(())
+    })
 }
 
 /// Incoming messages move the cached unread counter — the tray reads it
@@ -694,21 +795,25 @@ pub fn set_ghost_read(conn: &Connection, peer_id: i64, on: bool) -> rusqlite::Re
 /// state: the chat is genuinely unread again. No row means the chat is not
 /// cached yet; the next dialog sync brings it with the server's count.
 pub fn bump_unread(conn: &Connection, peer_id: i64, delta: i32) -> rusqlite::Result<()> {
-    conn.prepare_cached("UPDATE dialogs SET unread = MAX(0, unread + ?2), ghost_read = 0 WHERE peer_id = ?1")?
-        .execute(params![peer_id, delta])?;
-    conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
-        .execute([peer_id])?;
-    Ok(())
+    atomic_write(conn, |conn| {
+        conn.prepare_cached("UPDATE dialogs SET unread = MAX(0, unread + ?2), ghost_read = 0 WHERE peer_id = ?1")?
+            .execute(params![peer_id, delta])?;
+        conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
+            .execute([peer_id])?;
+        Ok(())
+    })
 }
 
 /// The user read the chat on another device: the server knows now, so both
 /// the counter and the ghost marker reset.
 pub fn note_read_inbox(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
-    conn.prepare_cached("UPDATE dialogs SET unread = 0, ghost_read = 0 WHERE peer_id = ?1")?
-        .execute([peer_id])?;
-    conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
-        .execute([peer_id])?;
-    Ok(())
+    atomic_write(conn, |conn| {
+        conn.prepare_cached("UPDATE dialogs SET unread = 0, ghost_read = 0 WHERE peer_id = ?1")?
+            .execute([peer_id])?;
+        conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
+            .execute([peer_id])?;
+        Ok(())
+    })
 }
 
 /// One logged read receipt: the other side read our messages up to `max_id`.
@@ -732,20 +837,24 @@ pub struct LastSeen {
 /// Logs that the other side read our messages (AyuMode spy). Capped at 500
 /// rows per peer so the history cannot grow without bound.
 pub fn log_read_receipt(conn: &Connection, peer_id: i64, max_id: i64, at: i64) -> rusqlite::Result<()> {
-    conn.prepare_cached("INSERT INTO read_receipts (peer_id, max_id, at) VALUES (?1, ?2, ?3)")?
-        .execute(params![peer_id, max_id, at])?;
-    conn.prepare_cached(
-        "DELETE FROM read_receipts WHERE peer_id = ?1
-         AND at < (SELECT at FROM read_receipts WHERE peer_id = ?1 ORDER BY at DESC LIMIT 1 OFFSET 499)",
-    )?
-    .execute([peer_id])?;
-    Ok(())
+    atomic_write(conn, |conn| {
+        conn.prepare_cached("INSERT INTO read_receipts (peer_id, max_id, at) VALUES (?1, ?2, ?3)")?
+            .execute(params![peer_id, max_id, at])?;
+        conn.prepare_cached(
+            "DELETE FROM read_receipts WHERE peer_id = ?1 AND rowid NOT IN (
+                 SELECT rowid FROM read_receipts WHERE peer_id = ?1
+                 ORDER BY at DESC, rowid DESC LIMIT 500)",
+        )?
+        .execute([peer_id])?;
+        Ok(())
+    })
 }
 
-/// The logged receipts of a chat, newest first.
+/// The logged receipts of a chat, newest first. Rowid breaks timestamp ties
+/// in exactly the same order as the retention cap.
 pub fn read_receipts(conn: &Connection, peer_id: i64, limit: usize) -> rusqlite::Result<Vec<ReadReceipt>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT max_id, at FROM read_receipts WHERE peer_id = ?1 ORDER BY at DESC LIMIT ?2",
+        "SELECT max_id, at FROM read_receipts WHERE peer_id = ?1 ORDER BY at DESC, rowid DESC LIMIT ?2",
     )?;
     stmt.query_map(params![peer_id, limit as i64], |row| {
         Ok(ReadReceipt { max_id: row.get(0)?, at: row.get(1)? })
@@ -767,14 +876,18 @@ pub fn note_last_seen(conn: &Connection, peer_id: i64, kind: &str, at: i64) -> r
     Ok(())
 }
 
-/// The last recorded online status of a peer, if any.
-pub fn last_seen(conn: &Connection, peer_id: i64) -> Option<LastSeen> {
-    conn.prepare_cached("SELECT kind, at FROM last_seen WHERE peer_id = ?1")
-        .ok()?
+/// The last recorded online status of a peer, if any. This checked form is
+/// the storage API new callers should use: `Ok(None)` is the only miss.
+pub fn last_seen_checked(conn: &Connection, peer_id: i64) -> rusqlite::Result<Option<LastSeen>> {
+    conn.prepare_cached("SELECT kind, at FROM last_seen WHERE peer_id = ?1")?
         .query_row([peer_id], |row| Ok(LastSeen { kind: row.get(0)?, at: row.get(1)? }))
         .optional()
-        .ok()
-        .flatten()
+}
+
+/// Legacy IPC wrapper; migrate its caller to `last_seen_checked` so storage
+/// failures are not serialized as an empty history.
+pub fn last_seen(conn: &Connection, peer_id: i64) -> Option<LastSeen> {
+    last_seen_checked(conn, peer_id).ok().flatten()
 }
 
 /// The manual unread mark: a marked chat counts at least one message;
@@ -909,7 +1022,7 @@ pub fn sync_history_page(
     before_id: Option<i32>,
     limit: usize,
     rows: &[MessageRow],
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Vec<MessageRow>> {
     let upper = before_id.unwrap_or(i32::MAX);
     // A short page means the server has nothing older: the span reaches the
     // start of the chat. A full page only vouches for IDs down to its oldest.
@@ -918,37 +1031,71 @@ pub fn sync_history_page(
     } else {
         rows.iter().map(|row| row.id).min().unwrap_or(0)
     };
-    if save {
-        // Mark only the cached rows the server did NOT return: a resync must
-        // not label a live, still-cached message as deleted. The upsert below
-        // preserves the flag for rows that do come back.
-        let now = unix_now();
-        let ids: Vec<String> = rows.iter().map(|row| row.id.to_string()).collect();
-        let sql = if ids.is_empty() {
-            "UPDATE messages SET deleted = 1, deleted_at = ?4
-             WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND deleted = 0"
-                .to_owned()
-        } else {
-            format!(
-                "UPDATE messages SET deleted = 1, deleted_at = ?4
-                 WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND deleted = 0
-                 AND id NOT IN ({})",
-                ids.join(",")
-            )
-        };
-        conn.execute(&sql, params![peer_id, lower, upper, now])?;
+    let tx = conn.transaction()?;
+
+    // History is another way an offline edit reaches the cache. Archive the
+    // previous version BEFORE reconcile/upsert, with the same noise filter as
+    // the live CaptureRevision path. Everything runs in this outer tx.
+    let saved_at = unix_now();
+    for row in rows {
+        if let Some(old) = get_message_checked(&tx, row.peer_id, row.id)? {
+            if old.text != row.text || old.entities != row.entities {
+                save_revision(
+                    &tx,
+                    row.peer_id,
+                    row.id,
+                    &old.text,
+                    &to_json(&old.entities),
+                    old.date,
+                    saved_at,
+                )?;
+            }
+        }
+    }
+
+    // Only rows the server did NOT return are deletion candidates. Keeping
+    // returned rows in place also lets the upsert preserve anti-delete data.
+    let ids: Vec<String> = rows.iter().map(|row| row.id.to_string()).collect();
+    let absent = if ids.is_empty() {
+        String::new()
     } else {
-        // Spare preserved-media rows (burn chips with save_ttl, anti-delete
-        // media): their file exists only here, so a history resync must not
-        // wipe them even with save_deleted off — mirrors delete_messages_inner.
-        conn.execute(
-            "DELETE FROM messages WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND media_path IS NULL",
+        format!(" AND id NOT IN ({})", ids.join(","))
+    };
+    if save {
+        tx.execute(
+            &format!(
+                "UPDATE messages SET deleted = 1, deleted_at = COALESCE(deleted_at, ?4)
+                 WHERE peer_id = ?1 AND id >= ?2 AND id < ?3{absent}"
+            ),
+            params![peer_id, lower, upper, saved_at],
+        )?;
+    } else {
+        tx.execute(
+            &format!(
+                "DELETE FROM messages
+                 WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND media_path IS NULL{absent}"
+            ),
             params![peer_id, lower, upper],
         )?;
+        // A preserved file is a local-only capability. Even with anti-delete
+        // off, its chip must leave the LIVE set instead of reappearing later.
+        tx.execute(
+            &format!(
+                "UPDATE messages SET deleted = 1, deleted_at = COALESCE(deleted_at, ?4)
+                 WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND media_path IS NOT NULL{absent}"
+            ),
+            params![peer_id, lower, upper, saved_at],
+        )?;
     }
-    save_messages(conn, rows)?;
-    // The per-chat budget: history paging must not grow the table forever.
-    trim_live_messages(conn, peer_id, LIVE_MESSAGE_CAP)
+    save_messages_inner(&tx, rows)?;
+
+    // Make room OUTSIDE the requested IDs. This keeps the cache bounded while
+    // guaranteeing that the just-fetched oldest/middle page survives its own
+    // trim and can be read back atomically by the caller.
+    trim_live_messages_except(&tx, peer_id, LIVE_MESSAGE_CAP, rows)?;
+    let page = load_messages(&tx, peer_id, before_id, limit)?;
+    tx.commit()?;
+    Ok(page)
 }
 
 /// How many LIVE messages one chat keeps in the cache. Older ones are
@@ -956,18 +1103,62 @@ pub fn sync_history_page(
 /// (deleted = 1) are exempt — they can never be fetched again.
 const LIVE_MESSAGE_CAP: usize = 5000;
 
+fn trim_live_messages_except(
+    conn: &Connection,
+    peer_id: i64,
+    cap: usize,
+    requested: &[MessageRow],
+) -> rusqlite::Result<()> {
+    if requested.is_empty() {
+        return trim_live_messages(conn, peer_id, cap);
+    }
+    let ids: Vec<String> = requested.iter().map(|row| row.id.to_string()).collect();
+    let marks = ids.join(",");
+    let exempt_live: i64 = conn.query_row(
+        &format!(
+            "SELECT count(*) FROM messages
+             WHERE peer_id = ?1 AND deleted = 0 AND id IN ({marks})"
+        ),
+        [peer_id],
+        |row| row.get(0),
+    )?;
+    let other_cap = cap.saturating_sub(usize::try_from(exempt_live).unwrap_or(usize::MAX));
+    trim_live_messages_impl(conn, peer_id, other_cap, &marks)
+}
+
 /// Drops the oldest live rows above the per-chat budget. The threshold is
 /// the cap-th newest live id (OFFSET cap-1), so exactly `cap` live rows
 /// remain; with fewer rows the subquery is NULL and nothing is deleted.
 /// Anti-delete rows are NEVER touched: their text and preserved media exist
 /// only here.
 pub fn trim_live_messages(conn: &Connection, peer_id: i64, cap: usize) -> rusqlite::Result<()> {
-    conn.prepare_cached(
-        "DELETE FROM messages WHERE peer_id = ?1 AND deleted = 0
-         AND id < (SELECT id FROM messages WHERE peer_id = ?1 AND deleted = 0
-                   ORDER BY id DESC LIMIT 1 OFFSET ?2)",
-    )?
-    .execute(params![peer_id, cap.saturating_sub(1) as i64])?;
+    trim_live_messages_impl(conn, peer_id, cap, "")
+}
+
+fn trim_live_messages_impl(
+    conn: &Connection,
+    peer_id: i64,
+    cap: usize,
+    excluded_marks: &str,
+) -> rusqlite::Result<()> {
+    let excluded = if excluded_marks.is_empty() {
+        String::new()
+    } else {
+        format!(" AND id NOT IN ({excluded_marks})")
+    };
+    if cap == 0 {
+        conn.prepare_cached(&format!(
+            "DELETE FROM messages WHERE peer_id = ?1 AND deleted = 0{excluded}"
+        ))?
+        .execute([peer_id])?;
+        return Ok(());
+    }
+    conn.prepare_cached(&format!(
+        "DELETE FROM messages WHERE peer_id = ?1 AND deleted = 0{excluded}
+         AND id < (SELECT id FROM messages WHERE peer_id = ?1 AND deleted = 0{excluded}
+                   ORDER BY id DESC LIMIT 1 OFFSET ?2)"
+    ))?
+    .execute(params![peer_id, (cap - 1) as i64])?;
     Ok(())
 }
 
@@ -1049,14 +1240,29 @@ pub fn delete_messages_inner(
     channel_peer_id: Option<i64>,
     ids: &[i32],
 ) -> rusqlite::Result<()> {
+    let now = unix_now();
     let mut in_channel =
         conn.prepare_cached("DELETE FROM messages WHERE peer_id = ?1 AND id = ?2 AND media_path IS NULL")?;
     let mut elsewhere =
         conn.prepare_cached("DELETE FROM messages WHERE id = ?1 AND peer_id > ?2 AND media_path IS NULL")?;
+    let mut keep_in_channel = conn.prepare_cached(
+        "UPDATE messages SET deleted = 1, deleted_at = COALESCE(deleted_at, ?3)
+         WHERE peer_id = ?1 AND id = ?2 AND media_path IS NOT NULL",
+    )?;
+    let mut keep_elsewhere = conn.prepare_cached(
+        "UPDATE messages SET deleted = 1, deleted_at = COALESCE(deleted_at, ?3)
+         WHERE id = ?1 AND peer_id > ?2 AND media_path IS NOT NULL",
+    )?;
     for id in ids {
         match channel_peer_id {
-            Some(peer_id) => in_channel.execute(params![peer_id, id])?,
-            None => elsewhere.execute(params![id, CHANNEL_ID_CEILING])?,
+            Some(peer_id) => {
+                in_channel.execute(params![peer_id, id])?;
+                keep_in_channel.execute(params![peer_id, id, now])?;
+            }
+            None => {
+                elsewhere.execute(params![id, CHANNEL_ID_CEILING])?;
+                keep_elsewhere.execute(params![id, CHANNEL_ID_CEILING, now])?;
+            }
         };
     }
     Ok(())
@@ -1168,21 +1374,24 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
     })
 }
 
-/// One cached message by its primary key, or `None` when it is not cached.
-/// The edit-history path reads the OLD row through this before the upsert
-/// overwrites it.
-pub fn get_message(conn: &Connection, peer_id: i64, id: i32) -> Option<MessageRow> {
+/// One cached message by its primary key. `Ok(None)` is a genuine cache miss;
+/// SQL and decode failures remain errors instead of impersonating one.
+pub fn get_message_checked(conn: &Connection, peer_id: i64, id: i32) -> rusqlite::Result<Option<MessageRow>> {
     conn.prepare_cached(
         "SELECT id, peer_id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions, reply_to_id, entities, web, duration,
                 ephemeral, deleted, deleted_at, media_path, stripped, fwd_name, fwd_date, poll_json
          FROM messages WHERE peer_id = ?1 AND id = ?2",
-    )
-    .ok()?
+    )?
     .query_row(params![peer_id, id], map_message_row)
     .optional()
-    .ok()
-    .flatten()
+}
+
+/// Legacy update-engine wrapper. New storage callers should use the checked
+/// form; history reconciliation already does so it cannot reconcile on an
+/// indistinguishable SQL failure.
+pub fn get_message(conn: &Connection, peer_id: i64, id: i32) -> Option<MessageRow> {
+    get_message_checked(conn, peer_id, id).ok().flatten()
 }
 
 /// Replaces the poll payload of one cached message (live poll updates and
@@ -1205,18 +1414,30 @@ pub fn set_poll(conn: &Connection, peer_id: i64, id: i32, poll: &PollData) -> ru
 /// poll (updateMessagePoll's peer/msg_id are optional). The v23 partial
 /// index messages_by_poll serves the lookup; `peer_id` narrows it when the
 /// update does carry a peer.
-pub fn poll_message(conn: &Connection, poll_id: i64, peer_id: Option<i64>) -> Option<(i64, i32)> {
+pub fn poll_message_checked(
+    conn: &Connection,
+    poll_id: i64,
+    peer_id: Option<i64>,
+) -> rusqlite::Result<Option<(i64, i32)>> {
     let sql = match peer_id {
         Some(_) => "SELECT peer_id, id FROM messages WHERE poll_id = ?1 AND peer_id = ?2 LIMIT 1",
         None => "SELECT peer_id, id FROM messages WHERE poll_id = ?1 LIMIT 1",
     };
-    let mut stmt = conn.prepare_cached(sql).ok()?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let mut rows = match peer_id {
-        Some(peer) => stmt.query(params![poll_id, peer]).ok()?,
-        None => stmt.query(params![poll_id]).ok()?,
+        Some(peer) => stmt.query(params![poll_id, peer])?,
+        None => stmt.query(params![poll_id])?,
     };
-    let row = rows.next().ok()??;
-    Some((row.get(0).ok()?, row.get(1).ok()?))
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    Ok(Some((row.get(0)?, row.get(1)?)))
+}
+
+/// Legacy lookup for source compatibility; use `poll_message_checked` where
+/// a malformed cache must not look like an unknown poll.
+pub fn poll_message(conn: &Connection, poll_id: i64, peer_id: Option<i64>) -> Option<(i64, i32)> {
+    poll_message_checked(conn, poll_id, peer_id).ok().flatten()
 }
 
 /// One archived version of a message, as it was BEFORE an edit (AyuMode
@@ -1242,24 +1463,25 @@ pub fn save_revision(
     date: i64,
     saved_at: i64,
 ) -> rusqlite::Result<()> {
-    conn.prepare_cached(
-        "INSERT INTO edited_message (peer_id, message_id, text, entities, date, saved_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )?
-    .execute(params![peer_id, message_id, text, entities_json, date, saved_at])?;
-    // Cap the history per message (mirror of the receipts cap): a heavily
-    // edited message must not grow the table without bound.
-    conn.prepare_cached(
-        "DELETE FROM edited_message WHERE peer_id = ?1 AND message_id = ?2
-         AND saved_at < (SELECT saved_at FROM edited_message
-                         WHERE peer_id = ?1 AND message_id = ?2
-                         ORDER BY saved_at DESC LIMIT 1 OFFSET 99)",
-    )?
-    .execute(params![peer_id, message_id])?;
-    Ok(())
+    atomic_write(conn, |conn| {
+        conn.prepare_cached(
+            "INSERT INTO edited_message (peer_id, message_id, text, entities, date, saved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?
+        .execute(params![peer_id, message_id, text, entities_json, date, saved_at])?;
+        // Cap exactly 100 versions. Rowid is the deterministic tie-breaker
+        // when an update burst observes several edits in the same second.
+        conn.prepare_cached(
+            "DELETE FROM edited_message WHERE peer_id = ?1 AND message_id = ?2 AND rowid NOT IN (
+                 SELECT rowid FROM edited_message WHERE peer_id = ?1 AND message_id = ?2
+                 ORDER BY saved_at DESC, rowid DESC LIMIT 100)",
+        )?
+        .execute(params![peer_id, message_id])?;
+        Ok(())
+    })
 }
 
-/// The archived versions of one message, newest first.
+/// The archived versions of one message, newest first, in cap order.
 pub fn load_revisions(
     conn: &Connection,
     peer_id: i64,
@@ -1267,7 +1489,7 @@ pub fn load_revisions(
 ) -> rusqlite::Result<Vec<Revision>> {
     let mut stmt = conn.prepare_cached(
         "SELECT text, entities, date, saved_at FROM edited_message
-         WHERE peer_id = ?1 AND message_id = ?2 ORDER BY saved_at DESC",
+         WHERE peer_id = ?1 AND message_id = ?2 ORDER BY saved_at DESC, rowid DESC",
     )?;
     stmt.query_map(params![peer_id, message_id], |row| {
         Ok(Revision {
@@ -2332,5 +2554,304 @@ mod tests {
             .query_row("SELECT count(*) FROM messages WHERE peer_id = 8 AND deleted = 0", [], |row| row.get(0))
             .unwrap();
         assert_eq!(live, 5000);
+    }
+
+    #[test]
+    fn history_trim_never_evicts_the_requested_span() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &(1..=5005).map(message).collect::<Vec<_>>()).unwrap();
+        conn.execute("UPDATE messages SET media_path = '/kept.jpg' WHERE peer_id = 7 AND id = 1", [])
+            .unwrap();
+
+        let page = sync_history_page(&mut conn, false, 7, Some(4), 3, &[message(3), message(2)]).unwrap();
+
+        assert_eq!(ids(&page), [3, 2, 1], "the fetched rows and preserved chip stay returnable");
+        assert!(page[2].deleted, "the spared chip is no longer live");
+        assert!(page[2].deleted_at.is_some());
+        let live: i64 = conn
+            .query_row("SELECT count(*) FROM messages WHERE peer_id = 7 AND deleted = 0", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(live, LIVE_MESSAGE_CAP as i64, "the exemption does not inflate the budget");
+    }
+
+    #[test]
+    fn history_trim_preserves_a_full_middle_page() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &(1..=5005).map(message).collect::<Vec<_>>()).unwrap();
+
+        let page = sync_history_page(&mut conn, false, 7, Some(6), 2, &[message(5), message(4)]).unwrap();
+
+        assert_eq!(ids(&page), [5, 4], "the requested middle span is read inside the history transaction");
+        let live: i64 = conn
+            .query_row("SELECT count(*) FROM messages WHERE peer_id = 7 AND deleted = 0", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(live, LIVE_MESSAGE_CAP as i64);
+    }
+
+    #[test]
+    fn history_upsert_captures_real_edits_but_not_noise() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let entities = vec![Entity { kind: "bold".into(), offset: 0, length: 2, target: None }];
+        save_messages(
+            &mut conn,
+            &[MessageRow { text: "v1".into(), entities: entities.clone(), ..message(1) }],
+        )
+        .unwrap();
+        let incoming = MessageRow { text: "v2".into(), edited: true, ..message(1) };
+
+        sync_history_page(&mut conn, false, 7, None, 1, std::slice::from_ref(&incoming)).unwrap();
+        sync_history_page(&mut conn, false, 7, None, 1, &[incoming]).unwrap();
+
+        let revisions = load_revisions(&conn, 7, 1).unwrap();
+        assert_eq!(revisions.len(), 1, "only the v1 -> v2 transition is archived");
+        assert_eq!(revisions[0].text, "v1");
+        assert_eq!(revisions[0].entities, entities);
+    }
+
+    #[test]
+    fn history_failure_rolls_back_reconcile_revision_and_upsert() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[message(1), MessageRow { text: "v1".into(), ..message(2) }]).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_history_upsert BEFORE UPDATE OF text ON messages
+             WHEN NEW.id = 2 AND NEW.text = 'v2'
+             BEGIN SELECT RAISE(ABORT, 'history failpoint'); END;",
+        )
+        .unwrap();
+
+        let result = sync_history_page(
+            &mut conn,
+            false,
+            7,
+            None,
+            2,
+            &[MessageRow { text: "v2".into(), edited: true, ..message(2) }],
+        );
+        assert!(result.is_err(), "the injected upsert failure must escape");
+        assert!(result.map(|_| ()).is_err());
+        assert_eq!(ids(&load_messages(&conn, 7, None, 10).unwrap()), [2, 1]);
+        assert_eq!(get_message(&conn, 7, 2).unwrap().text, "v1");
+        assert!(load_revisions(&conn, 7, 2).unwrap().is_empty(), "the archived row rolls back too");
+    }
+
+    #[test]
+    fn forget_chat_purges_every_per_peer_table() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")], false).unwrap();
+        save_messages(&mut conn, &[message(1), MessageRow { peer_id: 2, ..message(1) }]).unwrap();
+        for peer in [1, 2] {
+            set_ghost_read(&conn, peer, true).unwrap();
+            set_local_pin(&conn, peer, true).unwrap();
+            set_ghost_exception(&mut conn, peer, true).unwrap();
+            set_ghost_typing_exception(&mut conn, peer, true).unwrap();
+            log_read_receipt(&conn, peer, 10, 100).unwrap();
+            note_last_seen(&conn, peer, "offline", 100).unwrap();
+            save_revision(&conn, peer, 1, "old", "[]", 100, 200).unwrap();
+        }
+
+        forget_chat(&mut conn, 1).unwrap();
+
+        for table in [
+            "messages",
+            "dialogs",
+            "edited_message",
+            "read_receipts",
+            "last_seen",
+            "ghost_exceptions",
+            "ghost_typing_exceptions",
+            "ghost_read_peers",
+            "local_pins",
+        ] {
+            let gone: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table} WHERE peer_id = 1"), [], |row| row.get(0))
+                .unwrap();
+            let other: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table} WHERE peer_id = 2"), [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(gone, 0, "{table} must be purged");
+            assert!(other > 0, "{table} must not purge another peer");
+        }
+    }
+
+    #[test]
+    fn hard_delete_marks_live_preserved_media_deleted() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[message(1), message(2)]).unwrap();
+        conn.execute("UPDATE messages SET media_path = '/kept.jpg', deleted_at = 123 WHERE id = 1", [])
+            .unwrap();
+
+        delete_messages(&mut conn, false, Some(7), &[1, 2]).unwrap();
+
+        let kept = get_message(&conn, 7, 1).unwrap();
+        assert!(kept.deleted);
+        assert_eq!(kept.deleted_at, Some(123), "the first deletion timestamp wins");
+        assert_eq!(kept.media_path.as_deref(), Some("/kept.jpg"));
+        assert!(get_message(&conn, 7, 2).is_none());
+    }
+
+    #[test]
+    fn same_second_receipt_cap_keeps_exactly_the_newest_500_rowids() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        for max_id in 0..600 {
+            log_read_receipt(&conn, 7, max_id, 1000).unwrap();
+        }
+
+        let receipts = read_receipts(&conn, 7, 1000).unwrap();
+        assert_eq!(receipts.len(), 500);
+        assert_eq!(receipts.first().unwrap().max_id, 599);
+        assert_eq!(receipts.last().unwrap().max_id, 100);
+        assert!(receipts.windows(2).all(|pair| pair[0].max_id > pair[1].max_id));
+    }
+
+    #[test]
+    fn same_second_revision_cap_keeps_exactly_the_newest_100_rowids() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        for version in 0..105 {
+            save_revision(&conn, 7, 1, &format!("v{version}"), "[]", 100, 1000).unwrap();
+        }
+
+        let revisions = load_revisions(&conn, 7, 1).unwrap();
+        assert_eq!(revisions.len(), 100);
+        assert_eq!(revisions.first().unwrap().text, "v104");
+        assert_eq!(revisions.last().unwrap().text, "v5");
+    }
+
+    #[test]
+    fn zero_live_cap_deletes_every_live_row_but_spares_deleted_media() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[message(1), message(2)]).unwrap();
+        mark_messages_deleted(&mut conn, None, &[1]).unwrap();
+
+        trim_live_messages(&conn, 7, 0).unwrap();
+
+        assert_eq!(ids(&load_messages(&conn, 7, None, 10).unwrap()), [1]);
+        assert!(get_message(&conn, 7, 1).unwrap().deleted);
+    }
+
+    #[test]
+    fn local_pin_of_an_absent_dialog_has_no_durable_side_row() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+
+        set_local_pin(&conn, 99, true).unwrap();
+
+        let side_rows: i64 = conn
+            .query_row("SELECT count(*) FROM local_pins WHERE peer_id = 99", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(side_rows, 0);
+    }
+
+    #[test]
+    fn local_pin_side_table_failure_rolls_back_the_dialog_row() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a")], false).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_local_pin BEFORE INSERT ON local_pins
+             BEGIN SELECT RAISE(ABORT, 'pin failpoint'); END;",
+        )
+        .unwrap();
+
+        assert!(set_local_pin(&conn, 1, true).is_err());
+        assert!(!load_dialogs(&conn).unwrap()[0].pinned);
+        assert_eq!(load_dialogs(&conn).unwrap()[0].local_pin_order, 0);
+    }
+
+    #[test]
+    fn dialog_read_errors_fail_closed_instead_of_masking_storage_failure() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        conn.execute_batch("DROP TABLE dialogs").unwrap();
+
+        assert!(dialog_is_removed(&conn, 7), "an unknown storage state must not trigger network reconcile");
+        assert_eq!(muted_and_title(&conn, 7), (Some(true), None), "a read error must not ring");
+    }
+
+    #[test]
+    fn moving_a_dialog_to_an_occupied_position_keeps_both_peers() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b"), dialog(3, "c")], false).unwrap();
+
+        save_dialogs(&mut conn, 2, &[dialog(1, "a moved")], false).unwrap();
+
+        let one: i64 = conn.query_row("SELECT position FROM dialogs WHERE peer_id = 1", [], |row| row.get(0)).unwrap();
+        assert_eq!(one, 2);
+        assert!(load_dialogs(&conn).unwrap().iter().any(|row| row.id == 3), "the position owner must survive");
+        assert_eq!(load_dialogs(&conn).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn checked_read_helpers_distinguish_missing_tables_from_missing_rows() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        assert_eq!(dialog_is_removed_checked(&conn, 7).unwrap(), false);
+        assert_eq!(dialog_pin_state(&conn, 7).unwrap(), None);
+        assert!(last_seen_checked(&conn, 7).unwrap().is_none());
+        assert_eq!(get_message_checked(&conn, 7, 1).unwrap(), None);
+        assert_eq!(poll_message_checked(&conn, 42, None).unwrap(), None);
+        conn.execute_batch("DROP TABLE dialogs; DROP TABLE last_seen; DROP TABLE messages").unwrap();
+
+        assert!(dialog_is_removed_checked(&conn, 7).is_err());
+        assert!(dialog_pin_state(&conn, 7).is_err());
+        assert!(muted_and_title_checked(&conn, 7).is_err());
+        assert!(last_seen_checked(&conn, 7).is_err());
+        assert!(get_message_checked(&conn, 7, 1).is_err());
+        assert!(poll_message_checked(&conn, 42, None).is_err());
+    }
+
+    #[test]
+    fn archive_side_table_failure_rolls_back_the_dialog_row() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a")], false).unwrap();
+        set_ghost_read(&conn, 1, true).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_archive_side_row BEFORE DELETE ON ghost_read_peers
+             BEGIN SELECT RAISE(ABORT, 'archive failpoint'); END;",
+        )
+        .unwrap();
+
+        assert!(archive_chat(&conn, 1).is_err());
+        let removed: i64 = conn
+            .query_row("SELECT removed FROM dialogs WHERE peer_id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(removed, 0);
+    }
+
+    #[test]
+    fn exact_cap_ordering_uses_indexes_without_a_sort_step() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        for (table, sql) in [
+            (
+                "read_receipts",
+                "EXPLAIN QUERY PLAN SELECT max_id, at FROM read_receipts
+                 WHERE peer_id = 7 ORDER BY at DESC, rowid DESC LIMIT 500",
+            ),
+            (
+                "edited_message",
+                "EXPLAIN QUERY PLAN SELECT text, entities, date, saved_at FROM edited_message
+                 WHERE peer_id = 7 AND message_id = 1 ORDER BY saved_at DESC, rowid DESC LIMIT 100",
+            ),
+        ] {
+            let mut statement = conn.prepare(sql).unwrap();
+            let plan = statement
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n");
+            assert!(!plan.to_uppercase().contains("TEMP B-TREE"), "{table} sorts in memory: {plan}");
+        }
     }
 }
