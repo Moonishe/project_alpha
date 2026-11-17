@@ -106,6 +106,8 @@
   // Oldest first, the order they are drawn in.
   let messages = $state.raw<Message[]>([]);
   let saveDeleted = $state(false);
+  /** AyuMode spy: when the other side last read our messages here. */
+  let readAt = $state<number | null>(null);
   let loading = $state(true);
   let loadingOlder = $state(false);
   /** The server has nothing older than what is shown. */
@@ -745,6 +747,12 @@
       (list) => (allowed = list),
       () => {},
     );
+    if (dialog.kind === "user") {
+      api.chatReceipts(peerId, 1).then(
+        (list) => (readAt = list[0]?.at ?? null),
+        () => {},
+      );
+    }
     try {
       saveDeleted = (await api.getSettings()).saveDeleted;
     } catch {
@@ -944,6 +952,9 @@
   }
 
   export function receive(event: UiEvent) {
+    if (event.type === "readOutbox" && event.peerId === peerId) {
+      readAt = Math.floor(Date.now() / 1000);
+    }
     if (event.type === "upload") {
       uploads = uploads.map((upload) =>
         upload.token === event.token ? { ...upload, done: event.bytes } : upload,
@@ -1121,6 +1132,9 @@
           <span class="status" class:online={isOnline(dialog.presence, now)}
             >{presenceText(dialog.presence, now)}</span
           >
+        {/if}
+        {#if !typing && dialog.kind === "user" && readAt}
+          <span class="status">прочитано {formatTime(readAt)}</span>
         {/if}
       </span>
     </button>

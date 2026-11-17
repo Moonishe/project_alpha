@@ -7,6 +7,7 @@
     formatFileSize,
     messageFileUrl,
     messageImageUrl,
+    type LastSeen,
     type Message,
     type PeerInfo,
     type SharedKind,
@@ -48,6 +49,8 @@
   ];
 
   let info = $state<PeerInfo | null>(null);
+  /** AyuMode last-seen: the last recorded online status of this peer. */
+  let seen = $state<LastSeen | null>(null);
   let error = $state("");
   let active = $state<SharedKind | null>(null);
   let pages = $state.raw<Partial<Record<SharedKind, Page>>>({});
@@ -64,6 +67,7 @@
     let current = true;
     generation++;
     info = null;
+    seen = null;
     error = "";
     active = null;
     pages = {};
@@ -76,6 +80,10 @@
         info = result;
       },
       (err) => current && (error = describeError(err)),
+    );
+    api.contactLastSeen(id).then(
+      (result) => current && (seen = result),
+      () => {},
     );
     return () => (current = false);
   });
@@ -334,7 +342,7 @@
       {#if muteError}<p class="error small" role="alert">{muteError}</p>{/if}
     {/if}
 
-    {#if info.phone || info.username || info.birthday || info.about || info.commonChats || info.inviteLink}
+    {#if info.phone || info.username || info.birthday || info.about || info.commonChats || info.inviteLink || seen}
       <dl class="card">
         {#if info.phone}
           <div class="row">
@@ -363,6 +371,15 @@
           <div class="row">
             <span class="ico" style:background="hsl(265 45% 55%)">{@render icon("M12 8h.01M11 12h1v5h1M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18")}</span>
             <div><dd class="about">{info.about}</dd><dt>{isGroupLike ? "Описание" : "О себе"}</dt></div>
+          </div>
+        {/if}
+        {#if seen && !isGroupLike}
+          <div class="row">
+            <span class="ico" style:background="hsl(200 15% 45%)">{@render icon("M12 8v4l3 3M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18")}</span>
+            <div>
+              <dd>{seen.kind === "online" ? "в сети" : new Date(seen.at * 1000).toLocaleString("ru", { day: "2-digit", month: "2-digit", year: "2-digit", hour: "2-digit", minute: "2-digit" })}</dd>
+              <dt>Был(а) в сети</dt>
+            </div>
           </div>
         {/if}
         {#if info.commonChats}

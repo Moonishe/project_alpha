@@ -258,15 +258,14 @@ pub fn save_dialogs(
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     // Under ghost mode the server never learns the chat was read, so its
-    // pages keep reporting unread. Collect the locally-read chats before the
-    // wipe and re-apply their zero after the inserts — the local truth wins
-    // until a new message arrives (the update task clears the marker then).
-    let ghost_peers: Vec<i64> = if start == 0 {
-        let mut stmt = tx.prepare("SELECT peer_id FROM dialogs WHERE ghost_read = 1")?;
+    // pages keep reporting unread. Collect the locally-read chats before
+    // ANY page's upserts (OR REPLACE recreates rows with ghost_read = 0)
+    // and re-apply their zero after — the local truth wins until a new
+    // message arrives (the update task clears the marker then).
+    let ghost_peers: Vec<i64> = {
+        let mut stmt = tx.prepare_cached("SELECT peer_id FROM dialogs WHERE ghost_read = 1")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        Vec::new()
     };
     if start == 0 {
         if preserve_removed {
@@ -512,6 +511,63 @@ pub fn note_read_inbox(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> 
     conn.prepare_cached("UPDATE dialogs SET unread = 0, ghost_read = 0 WHERE peer_id = ?1")?
         .execute([peer_id])?;
     Ok(())
+}
+
+/// One logged read receipt: the other side read our messages up to `max_id`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadReceipt {
+    pub max_id: i64,
+    pub at: i64,
+}
+
+/// A contact's last recorded online status (AyuMode last-seen tracker).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastSeen {
+    pub kind: String,
+    pub at: i64,
+}
+
+/// Logs that the other side read our messages (AyuMode spy). Capped at 500
+/// rows per peer so the history cannot grow without bound.
+pub fn log_read_receipt(conn: &Connection, peer_id: i64, max_id: i64, at: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached("INSERT INTO read_receipts (peer_id, max_id, at) VALUES (?1, ?2, ?3)")?
+        .execute(params![peer_id, max_id, at])?;
+    conn.prepare_cached(
+        "DELETE FROM read_receipts WHERE peer_id = ?1
+         AND at < (SELECT at FROM read_receipts WHERE peer_id = ?1 ORDER BY at DESC LIMIT 1 OFFSET 500)",
+    )?
+    .execute([peer_id])?;
+    Ok(())
+}
+
+/// The logged receipts of a chat, newest first.
+pub fn read_receipts(conn: &Connection, peer_id: i64, limit: usize) -> rusqlite::Result<Vec<ReadReceipt>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT max_id, at FROM read_receipts WHERE peer_id = ?1 ORDER BY at DESC LIMIT ?2",
+    )?;
+    stmt.query_map(params![peer_id, limit as i64], |row| {
+        Ok(ReadReceipt { max_id: row.get(0)?, at: row.get(1)? })
+    })?
+    .collect()
+}
+
+/// Records a contact's online status change (AyuMode last-seen tracker).
+pub fn note_last_seen(conn: &Connection, peer_id: i64, kind: &str, at: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached("INSERT OR REPLACE INTO last_seen (peer_id, kind, at) VALUES (?1, ?2, ?3)")?
+        .execute(params![peer_id, kind, at])?;
+    Ok(())
+}
+
+/// The last recorded online status of a peer, if any.
+pub fn last_seen(conn: &Connection, peer_id: i64) -> Option<LastSeen> {
+    conn.prepare_cached("SELECT kind, at FROM last_seen WHERE peer_id = ?1")
+        .ok()?
+        .query_row([peer_id], |row| Ok(LastSeen { kind: row.get(0)?, at: row.get(1)? }))
+        .optional()
+        .ok()
+        .flatten()
 }
 
 /// The manual unread mark: a marked chat counts at least one message;
@@ -1210,6 +1266,15 @@ mod tests {
             "preservation also holds with chat caching on"
         );
 
+        // An incremental page (start > 0) recreates the row via OR REPLACE
+        // too — the marker must survive it, not only full resyncs.
+        save_dialogs(&mut conn, 5, &[DialogRow { unread: 9, ..dialog(2, "b") }], false).unwrap();
+        assert_eq!(
+            load_dialogs(&conn).unwrap().iter().find(|row| row.id == 2).unwrap().unread,
+            0,
+            "incremental pages keep the ghost-read zero"
+        );
+
         // A real read receipt clears the marker: server values apply again.
         set_ghost_read(&conn, 2, false).unwrap();
         save_dialogs(&mut conn, 0, &server_page, false).unwrap();
@@ -1267,6 +1332,35 @@ mod tests {
         assert!(kept.iter().all(|row| row.presence.is_none()));
         // The live chat is not among them.
         assert!(!kept.iter().any(|row| row.id == 2));
+    }
+
+    #[test]
+    fn spy_receipts_and_last_seen_roundtrip() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+
+        // Receipts log newest-first and stay per-peer.
+        log_read_receipt(&conn, 7, 10, 100).unwrap();
+        log_read_receipt(&conn, 7, 20, 200).unwrap();
+        log_read_receipt(&conn, 8, 5, 150).unwrap();
+        let mine = read_receipts(&conn, 7, 10).unwrap();
+        assert_eq!(mine.len(), 2);
+        assert_eq!((mine[0].max_id, mine[0].at), (20, 200));
+        assert_eq!(read_receipts(&conn, 8, 10).unwrap().len(), 1);
+        assert!(read_receipts(&conn, 9, 10).unwrap().is_empty());
+
+        // The per-peer cap keeps the history bounded.
+        for i in 0..600 {
+            log_read_receipt(&conn, 7, i, 1000 + i).unwrap();
+        }
+        assert!(read_receipts(&conn, 7, 1000).unwrap().len() <= 501);
+
+        // Last seen upserts per peer.
+        assert!(last_seen(&conn, 7).is_none());
+        note_last_seen(&conn, 7, "offline", 500).unwrap();
+        note_last_seen(&conn, 7, "online", 900).unwrap();
+        let seen = last_seen(&conn, 7).unwrap();
+        assert_eq!((seen.kind.as_str(), seen.at), ("online", 900));
     }
 
     #[test]

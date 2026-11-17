@@ -169,6 +169,12 @@ export type Presence = {
   at: number;
 };
 
+/** AyuMode spy: one logged read receipt (the other side read up to maxId). */
+export type ReadReceipt = { maxId: number; at: number };
+
+/** AyuMode last-seen: a peer's last recorded online status. */
+export type LastSeen = { kind: string; at: number };
+
 /** Online right now (an "online" status expires on its own). */
 export function isOnline(presence: Presence | null | undefined, now: number): boolean {
   return presence?.kind === "online" && presence.at > now;
@@ -406,6 +412,12 @@ export const api = {
   ghostException: (peerId: number, on: boolean) =>
     invoke<void>("ghost_exception", { peerId, on }),
   ghostExceptions: () => invoke<number[]>("ghost_exceptions"),
+  /** AyuMode spy: when the other side read our messages in this chat. */
+  chatReceipts: (peerId: number, limit = 50) =>
+    invoke<ReadReceipt[]>("chat_receipts", { peerId, limit }),
+  /** AyuMode last-seen: the last recorded online status of a peer. */
+  contactLastSeen: (peerId: number) =>
+    invoke<LastSeen | null>("contact_last_seen", { peerId }),
   setActiveChat: (peerId: number | null) => invoke<void>("set_active_chat", { peerId }),
   setUnread: (unread: number) => invoke<void>("set_unread", { unread }),
   /** The accounts on disk, with per-account unread, never opening a session. */

@@ -329,6 +329,8 @@ pub async fn run(
         // a burst costs one commit, not one per message. Best effort like
         // the old per-write path — a failed op or commit only means the
         // chat is refetched the next time it is opened.
+        // A cross-device read moves the counter without producing an event.
+        let inbox_read = ops.iter().any(|op| matches!(op, CacheOp::ReadInbox { .. }));
         if !ops.is_empty() {
             if let Ok(mut conn) = db.lock() {
                 if let Ok(tx) = conn.transaction() {
@@ -343,7 +345,7 @@ pub async fn run(
         // marked rows (media_path IS NULL), which must be visible first.
         spawn_media_copies(&db, &client, &session, &cache_dir, &downloads, media);
         // Messages arriving, being read or deleted move the unread count.
-        let unread_moved = events.iter().any(changed_unread);
+        let unread_moved = events.iter().any(changed_unread) || inbox_read;
         ui.send(events);
         if unread_moved {
             on_unread();
@@ -448,6 +450,13 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
         U::ReadHistoryOutbox(read) => {
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
             ops.push(CacheOp::ReadOutbox { peer_id, max_id: read.max_id });
+            // AyuMode spy: log WHEN the other side read our messages.
+            // Channel outbox is a view counter, not a read receipt — skipped.
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            ops.push(CacheOp::Receipt { peer_id, max_id: i64::from(read.max_id), at });
             Some(UiEvent::ReadOutbox { peer_id, max_id: read.max_id })
         }
         U::ReadHistoryInbox(read) => {
@@ -501,10 +510,18 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
         U::PinnedChannelMessages(pinned) => Some(UiEvent::Pinned {
             peer_id: chats::dialog_id(PeerId::channel(pinned.channel_id)?),
         }),
-        U::UserStatus(status) => Some(UiEvent::Presence {
-            peer_id: chats::dialog_id(PeerId::user(status.user_id)?),
-            presence: chats::presence(&status.status),
-        }),
+        U::UserStatus(status) => {
+            let peer_id = chats::dialog_id(PeerId::user(status.user_id)?);
+            let presence = chats::presence(&status.status);
+            // AyuMode last-seen tracker: keep the history even when the
+            // live presence expires or the user hides it later.
+            ops.push(CacheOp::LastSeen {
+                peer_id,
+                kind: presence.kind.to_owned(),
+                at: presence.at,
+            });
+            Some(UiEvent::Presence { peer_id, presence })
+        }
         U::ChatParticipants(participants) => {
             // `chatParticipantsForbidden` is what a kick from a basic group
             // looks like: the server no longer shares the list with us. With
@@ -594,6 +611,8 @@ enum CacheOp {
     BumpUnread { peer_id: i64, delta: i32 },
     ReadInbox { peer_id: i64 },
     Archive { peer_id: i64 },
+    Receipt { peer_id: i64, max_id: i64, at: i64 },
+    LastSeen { peer_id: i64, kind: String, at: i64 },
 }
 
 /// Replays one buffered operation inside the batch transaction. Best
@@ -612,6 +631,8 @@ fn replay(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<()> {
         CacheOp::BumpUnread { peer_id, delta } => cache::bump_unread(conn, peer_id, delta),
         CacheOp::ReadInbox { peer_id } => cache::note_read_inbox(conn, peer_id),
         CacheOp::Archive { peer_id } => cache::archive_chat(conn, peer_id),
+        CacheOp::Receipt { peer_id, max_id, at } => cache::log_read_receipt(conn, peer_id, max_id, at),
+        CacheOp::LastSeen { peer_id, kind, at } => cache::note_last_seen(conn, peer_id, &kind, at),
     }
 }
 
