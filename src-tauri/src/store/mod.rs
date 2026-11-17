@@ -4,10 +4,11 @@
 pub mod chats;
 pub mod session;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 /// One connection shared by everything that touches the database. SQLite
 /// serializes writers anyway, and one connection keeps one page cache.
@@ -18,32 +19,38 @@ const SCHEMA_VERSION: i64 = 24;
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
     let mut conn = match connect(path) {
-        Ok(conn) if is_healthy(&conn) => conn,
-        // A damaged file (a crash or a disk hiccup mid-write) would break
-        // every cached list and history for good. The cache can always be
-        // fetched again; the sign-in is kept whenever its rows still read.
-        broken => {
-            let saved = broken.map(|conn| salvage(&conn)).unwrap_or_default();
-            set_aside(path);
-            let mut conn = connect(path)?;
-            migrate(&mut conn)?;
-            restore(&mut conn, &saved);
-            log(path, &format!("rebuilt; healthy now: {}", is_healthy(&conn)));
-            conn
+        Ok(conn) => match health(&conn) {
+            Ok(Health::Healthy) => conn,
+            Ok(Health::Corrupt) => return recover_with_fs(path, Some(conn), &NativeFs).map(wrap_db),
+            Err(err) if confirmed_corruption(&err) => {
+                return recover_with_fs(path, Some(conn), &NativeFs).map(wrap_db);
+            }
+            Err(err) => return Err(err),
+        },
+        Err(err) if confirmed_corruption(&err) => {
+            return recover_with_fs(path, None, &NativeFs).map(wrap_db);
         }
+        // Busy/locked/I/O errors are not evidence of corruption. In
+        // particular, never turn a transient failure into destructive repair.
+        Err(err) => return Err(err),
     };
     migrate(&mut conn)?;
-    Ok(Arc::new(Mutex::new(conn)))
+    Ok(wrap_db(conn))
 }
 
-/// Opens a database for read-only counters: the connection pragmas only,
-/// without the `quick_check` page sweep or migrations. Reopening every
-/// account's database on each unread sweep made the health check — a read
-/// of EVERY page — the heaviest recurring IO in the app. A damaged file
-/// simply fails to read here (callers fall back to 0); the full `open`
-/// repairs it on the next real use.
+fn wrap_db(conn: Connection) -> Db {
+    Arc::new(Mutex::new(conn))
+}
+
+/// Opens a database for read-only counters. No CREATE flag, no WAL/journal
+/// change and no migrations: a missing/corrupt file is an ordinary read error,
+/// never a new empty database.
 pub fn open_light(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
-    Ok(Arc::new(Mutex::new(connect(path.as_ref())?)))
+    let conn = Connection::open_with_flags(path.as_ref(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.pragma_update(None, "cache_size", -2048)?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.set_prepared_statement_cache_capacity(64);
+    Ok(wrap_db(conn))
 }
 
 fn connect(path: &Path) -> rusqlite::Result<Connection> {
@@ -54,8 +61,6 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     // Negative means KiB: cap the page cache at 2 MiB.
     conn.pragma_update(None, "cache_size", -2048)?;
-    // Light readers (open_light) share the file with the writer connection;
-    // without a busy timeout a concurrent write would surface SQLITE_BUSY.
     conn.pragma_update(None, "busy_timeout", 5000)?;
     // The hot statement set outgrew rusqlite's default 16-entry cache;
     // a bigger cache avoids LRU churn and re-preparation on every call.
@@ -63,28 +68,219 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-/// `quick_check` reads every page once: a few milliseconds for this database.
-fn is_healthy(conn: &Connection) -> bool {
-    conn.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
-        .is_ok_and(|result| result == "ok")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Health {
+    Healthy,
+    Corrupt,
 }
 
-/// The session's tables, in the order they are restored.
-const SESSION_TABLES: [&str; 5] = ["dc_home", "dc_option", "peer_info", "update_state", "channel_state"];
+/// `quick_check` distinguishes a confirmed bad page from an inability to run
+/// the check at all. Only the former may enter recovery.
+fn health(conn: &Connection) -> rusqlite::Result<Health> {
+    let mut statement = conn.prepare("PRAGMA quick_check")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let results = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    if !results.is_empty() && results.iter().all(|result| result == "ok") {
+        Ok(Health::Healthy)
+    } else {
+        Ok(Health::Corrupt)
+    }
+}
 
-type Rows = Vec<(&'static str, Vec<Vec<rusqlite::types::Value>>)>;
+/// Kept for the existing lightweight assertions; `open` itself uses `health`
+/// so a transient error cannot be collapsed into `false` and trigger repair.
+fn is_healthy(conn: &Connection) -> bool {
+    health(conn).is_ok_and(|result| result == Health::Healthy)
+}
 
-/// Reads whatever session rows still read from a damaged database.
+fn confirmed_corruption(error: &rusqlite::Error) -> bool {
+    match error {
+        rusqlite::Error::SqliteFailure(error, _) => {
+            matches!(error.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        }
+        rusqlite::Error::SqlInputError { error, .. } => {
+            matches!(error.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        }
+        _ => false,
+    }
+}
+
+fn sqlite_error(code: i32, message: impl Into<String>) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some(message.into()))
+}
+
+fn io_error(context: &str, error: std::io::Error) -> rusqlite::Error {
+    sqlite_error(rusqlite::ffi::SQLITE_IOERR, format!("{context}: {error}"))
+}
+
+trait RecoveryFs {
+    fn copy_durable(&self, source: &Path, destination: &Path) -> std::io::Result<()>;
+    fn rename(&self, source: &Path, destination: &Path) -> std::io::Result<()>;
+    fn replace(&self, staged: &Path, target: &Path) -> std::io::Result<()>;
+    fn remove_file(&self, path: &Path) -> std::io::Result<()>;
+}
+
+struct NativeFs;
+
+impl RecoveryFs for NativeFs {
+    fn copy_durable(&self, source: &Path, destination: &Path) -> std::io::Result<()> {
+        let mut input = std::fs::File::open(source)?;
+        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(destination)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_all()
+    }
+
+    fn rename(&self, source: &Path, destination: &Path) -> std::io::Result<()> {
+        std::fs::rename(source, destination)
+    }
+
+    #[cfg(not(windows))]
+    fn replace(&self, staged: &Path, target: &Path) -> std::io::Result<()> {
+        std::fs::rename(staged, target)
+    }
+
+    #[cfg(windows)]
+    fn replace(&self, staged: &Path, target: &Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        let staged: Vec<u16> = staged.as_os_str().encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: both UTF-16 buffers are NUL-terminated and live for the call;
+        // no pointer is retained by Win32.
+        let result = unsafe {
+            MoveFileExW(
+                staged.as_ptr(),
+                target.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(path)
+    }
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+static RECOVERY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn unique_sidecar(path: &Path, label: &str) -> PathBuf {
+    let sequence = RECOVERY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    sidecar(path, &format!(".{label}-{}-{nanos}-{sequence}", std::process::id()))
+}
+
+struct DurableBackup {
+    main: PathBuf,
+}
+
+/// Copies the main DB and every present WAL sidecar BEFORE any source change.
+/// `create_new` plus sync_all makes overwrites and silent best-effort backups
+/// impossible. A failed copy is fatal and the caller still owns an untouched
+/// original database.
+fn durable_backup(path: &Path, fs: &dyn RecoveryFs) -> rusqlite::Result<DurableBackup> {
+    let mut main = sidecar(path, ".damaged");
+    for index in 0.. {
+        if main.is_dir() {
+            return Err(io_error(
+                "database backup destination is a directory",
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, main.display().to_string()),
+            ));
+        }
+        if !main.exists() {
+            break;
+        }
+        main = sidecar(path, &format!(".damaged-{}", index + 1));
+    }
+    fs.copy_durable(path, &main)
+        .map_err(|error| io_error("could not back up the database", error))?;
+    for suffix in ["-wal", "-shm"] {
+        let source = sidecar(path, suffix);
+        if source.exists() {
+            fs.copy_durable(&source, &sidecar(&main, suffix))
+                .map_err(|error| io_error("could not back up a database sidecar", error))?;
+        }
+    }
+    sync_parent(path)?;
+    Ok(DurableBackup { main })
+}
+
+#[cfg(not(windows))]
+fn sync_parent(path: &Path) -> rusqlite::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| io_error("could not sync the database directory", error))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn sync_parent(_path: &Path) -> rusqlite::Result<()> {
+    Ok(())
+}
+
+struct SavedRows {
+    columns: Vec<String>,
+    rows: Vec<Vec<rusqlite::types::Value>>,
+}
+
+type Rows = Vec<(&'static str, SavedRows)>;
+
+/// Session/auth state plus every durable local-only capability. Live messages
+/// are refetchable, but deleted/preserved rows are not; dialogs are retained
+/// because older schemas carry removed/ghost/local-pin state only in that row.
+const SALVAGE_QUERIES: [(&str, &str); 14] = [
+    ("dc_home", "SELECT * FROM dc_home"),
+    ("dc_option", "SELECT * FROM dc_option"),
+    ("peer_info", "SELECT * FROM peer_info"),
+    ("update_state", "SELECT * FROM update_state"),
+    ("channel_state", "SELECT * FROM channel_state"),
+    ("dialogs", "SELECT * FROM dialogs"),
+    (
+        "messages",
+        "SELECT * FROM messages WHERE deleted = 1 OR media_path IS NOT NULL",
+    ),
+    ("edited_message", "SELECT * FROM edited_message"),
+    ("read_receipts", "SELECT * FROM read_receipts"),
+    ("last_seen", "SELECT * FROM last_seen"),
+    ("ghost_exceptions", "SELECT * FROM ghost_exceptions"),
+    ("ghost_typing_exceptions", "SELECT * FROM ghost_typing_exceptions"),
+    ("ghost_read_peers", "SELECT * FROM ghost_read_peers"),
+    ("local_pins", "SELECT * FROM local_pins"),
+];
+
+/// Reads whatever local rows still read from a damaged database. Missing
+/// tables/columns are normal for v14/v16/v23 fixtures; unreadable corrupt pages
+/// remain in the durable backup rather than blocking recovery of other tables.
 fn salvage(conn: &Connection) -> Rows {
     let mut saved = Vec::new();
-    for table in SESSION_TABLES {
-        let rows = (|| -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
-            let mut statement = conn.prepare(&format!("SELECT * FROM {table}"))?;
-            let columns = statement.column_count();
+    for (table, query) in SALVAGE_QUERIES {
+        let rows = (|| -> rusqlite::Result<SavedRows> {
+            let mut statement = conn.prepare(query)?;
+            let columns = statement.column_names().into_iter().map(str::to_owned).collect();
+            let column_count = statement.column_count();
             let rows = statement.query_map([], |row| {
-                (0..columns).map(|index| row.get(index)).collect()
+                (0..column_count).map(|index| row.get(index)).collect()
             })?;
-            rows.collect()
+            Ok(SavedRows {
+                columns,
+                rows: rows.collect::<rusqlite::Result<Vec<_>>>()?,
+            })
         })();
         if let Ok(rows) = rows {
             saved.push((table, rows));
@@ -93,37 +289,31 @@ fn salvage(conn: &Connection) -> Rows {
     saved
 }
 
-/// Gets the damaged file out of the way: moved aside when possible (kept
-/// once, for a look if it recurs), emptied in place otherwise. Windows will
-/// not rename a file that anything still holds open, but it can be emptied,
-/// and an empty file is a valid new database.
-fn set_aside(path: &Path) {
-    let name = |suffix: &str| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        std::path::PathBuf::from(name)
-    };
-    let mut moved = Ok(());
-    for _ in 0..10 {
-        moved = std::fs::rename(path, name(".damaged"));
-        if moved.is_ok() || !path.exists() {
-            break;
+fn quoted_columns(columns: &[String]) -> String {
+    columns
+        .iter()
+        .map(|column| format!("\"{}\"", column.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Restores one complete staged generation. Any prepare/row/commit failure is
+/// fatal; dropping the transaction leaves no partial generation to install.
+fn restore(conn: &mut Connection, saved: &Rows) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for (table, saved) in saved {
+        if saved.rows.is_empty() {
+            continue;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let empty = |file: &Path| std::fs::OpenOptions::new().write(true).truncate(true).open(file).map(drop);
-    let mut emptied = Ok(());
-    if moved.is_err() && path.exists() {
-        let _ = std::fs::copy(path, name(".damaged"));
-        emptied = empty(path);
-    }
-    // A leftover journal would be replayed into the new database.
-    for journal in [name("-wal"), name("-shm")] {
-        if std::fs::remove_file(&journal).is_err() && journal.exists() {
-            let _ = empty(&journal);
+        let columns = quoted_columns(&saved.columns);
+        let marks = vec!["?"; saved.columns.len()].join(", ");
+        let sql = format!("INSERT OR REPLACE INTO {table} ({columns}) VALUES ({marks})");
+        let mut statement = tx.prepare(&sql)?;
+        for row in &saved.rows {
+            statement.execute(rusqlite::params_from_iter(row))?;
         }
     }
-    log(path, &format!("database was damaged; moved aside: {moved:?}, emptied in place: {emptied:?}"));
+    tx.commit()
 }
 
 /// Appends a line to `oxigram.log` next to the database. Rare events only.
@@ -141,16 +331,69 @@ fn log(db_path: &Path, line: &str) {
     }
 }
 
-fn restore(conn: &mut Connection, saved: &Rows) {
-    let Ok(tx) = conn.transaction() else { return };
-    for (table, rows) in saved {
-        for row in rows {
-            let marks = vec!["?"; row.len()].join(", ");
-            let sql = format!("INSERT OR REPLACE INTO {table} VALUES ({marks})");
-            let _ = tx.execute(&sql, rusqlite::params_from_iter(row));
+fn install_staged(path: &Path, staged_path: &Path, fs: &dyn RecoveryFs) -> rusqlite::Result<()> {
+    let mut moved_sidecars = Vec::new();
+    for suffix in ["-wal", "-shm"] {
+        let source = sidecar(path, suffix);
+        if !source.exists() {
+            continue;
+        }
+        let aside = unique_sidecar(&source, "recovery-old");
+        match fs.rename(&source, &aside) {
+            Ok(()) => moved_sidecars.push((source, aside)),
+            Err(error) => {
+                for (source, aside) in moved_sidecars.iter().rev() {
+                    let _ = fs.rename(aside, source);
+                }
+                return Err(io_error("could not set aside the old WAL", error));
+            }
         }
     }
-    let _ = tx.commit();
+    if let Err(error) = fs.replace(staged_path, path) {
+        for (source, aside) in moved_sidecars.iter().rev() {
+            let _ = fs.rename(aside, source);
+        }
+        return Err(io_error("could not atomically replace the database", error));
+    }
+    for (_, aside) in moved_sidecars {
+        let _ = fs.remove_file(&aside);
+    }
+    sync_parent(path)?;
+    Ok(())
+}
+
+fn recover_with_fs(
+    path: &Path,
+    broken: Option<Connection>,
+    fs: &dyn RecoveryFs,
+) -> rusqlite::Result<Connection> {
+    let backup = durable_backup(path, fs)?;
+    // Backup deliberately precedes salvage: even a panic/error while reading
+    // corrupt pages cannot leave the only copy without a recovery point.
+    let saved = broken.as_ref().map(salvage).unwrap_or_default();
+    drop(broken);
+    let staged_path = unique_sidecar(path, "recovery-staged");
+    let mut staged = connect(&staged_path)?;
+    migrate(&mut staged)?;
+    restore(&mut staged, &saved)?;
+    staged.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?;
+    if health(&staged)? != Health::Healthy {
+        return Err(sqlite_error(
+            rusqlite::ffi::SQLITE_CORRUPT,
+            "staged recovery database failed its health check",
+        ));
+    }
+    drop(staged);
+    install_staged(path, &staged_path, fs)?;
+    let conn = connect(path)?;
+    if health(&conn)? != Health::Healthy {
+        return Err(sqlite_error(
+            rusqlite::ffi::SQLITE_CORRUPT,
+            "replacement database failed its health check",
+        ));
+    }
+    log(path, &format!("rebuilt from staged recovery; backup: {}", backup.main.display()));
+    Ok(conn)
 }
 
 fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -366,10 +609,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Windows refuses to rename a file that is open elsewhere; the repair
-    /// must still leave a working database.
+    /// Windows refuses to replace a file that is open elsewhere. The original
+    /// must remain byte-for-byte intact: truncating it would destroy the only
+    /// readable copy when the staged replacement cannot be installed.
     #[test]
-    fn a_damaged_file_held_open_is_emptied_in_place() {
+    fn a_damaged_file_held_open_is_never_truncated() {
         let dir = std::env::temp_dir().join(format!("oxigram-held-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -377,7 +621,7 @@ mod tests {
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
-            conn.execute("INSERT INTO update_state (pts, qts, date, seq) VALUES (1, 2, 3, 4)", []).ok();
+            conn.execute("INSERT INTO update_state (pts, qts, date, seq) VALUES (1, 2, 3, 4)", []).unwrap();
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         }
         let mut bytes = std::fs::read(&path).unwrap();
@@ -385,46 +629,422 @@ mod tests {
             *byte = 0xA5;
         }
         std::fs::write(&path, &bytes).unwrap();
+        let damaged = std::fs::read(&path).unwrap();
         let holder = Connection::open(&path).unwrap();
 
-        let db = open(&path).unwrap();
-        let conn = db.lock().unwrap();
-        assert!(is_healthy(&conn));
-        let count: i64 = conn.query_row("SELECT count(*) FROM messages", [], |row| row.get(0)).unwrap();
-        assert_eq!(count, 0);
-        drop(conn);
-        drop(db);
+        let result = open(&path);
+        assert!(result.is_err(), "an occupied source cannot be atomically replaced");
+        assert_eq!(std::fs::read(&path).unwrap(), damaged, "failed recovery leaves the source untouched");
         drop(holder);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The light open skips migrations: no cache tables are created, the
-    /// pragmas are set, and the full open still builds everything.
     #[test]
-    fn light_open_skips_migrations() {
-        let dir = std::env::temp_dir().join(format!("oxigram-light-{}", std::process::id()));
+    fn transient_lock_is_not_classified_as_corruption() {
+        let dir = std::env::temp_dir().join(format!("oxigram-health-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("oxigram.db");
         {
+            let db = open(&path).unwrap();
+            let conn = db.lock().unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        }
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute_batch("PRAGMA journal_mode = DELETE; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.pragma_update(None, "busy_timeout", 0).unwrap();
+
+        let error = health(&reader).expect_err("the exclusive holder blocks quick_check");
+        assert!(!confirmed_corruption(&error), "SQLITE_BUSY/LOCKED must not enter recovery");
+        drop(reader);
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_failure_aborts_before_touching_the_original() {
+        let dir = std::env::temp_dir().join(format!("oxigram-backup-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oxigram.db");
+        let original = b"not a sqlite database";
+        std::fs::write(&path, original).unwrap();
+        let mut backup_name = path.as_os_str().to_owned();
+        backup_name.push(".damaged");
+        std::fs::create_dir(std::path::PathBuf::from(backup_name)).unwrap();
+
+        let result = open(&path);
+
+        assert!(result.is_err(), "recovery without a durable backup is forbidden");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A read-only counter open must neither create a missing database nor
+    /// change its journal mode, and SQLite itself must reject writes.
+    #[test]
+    fn light_open_is_read_only_and_never_creates_or_migrates() {
+        let dir = std::env::temp_dir().join(format!("oxigram-light-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oxigram.db");
+        assert!(open_light(&path).is_err());
+        assert!(!path.exists(), "a light open must not create the file");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE counter (value INTEGER);").unwrap();
+        }
+        {
             let db = open_light(&path).unwrap();
             let conn = db.lock().unwrap();
+            let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
+            assert_eq!(journal, "delete", "the light open must not switch the file to WAL");
+            assert!(conn.execute("INSERT INTO counter VALUES (1)", []).is_err());
             let tables: i64 = conn
                 .query_row("SELECT count(*) FROM sqlite_master WHERE name = 'dialogs'", [], |row| row.get(0))
                 .unwrap();
-            assert_eq!(tables, 0, "the light open must not create the cache schema");
-            let wal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
-            assert_eq!(wal, "wal");
+            assert_eq!(tables, 0, "the light open still skips migrations");
         }
-        let db = open(&path).unwrap();
-        let conn = db.lock().unwrap();
-        let tables: i64 = conn
-            .query_row("SELECT count(*) FROM sqlite_master WHERE name = 'dialogs'", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(tables, 1, "the full open builds the schema");
-        drop(conn);
-        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salvage_covers_session_and_every_local_only_table() {
+        let db = open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        conn.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
+        conn.execute(
+            "INSERT INTO messages (peer_id, id, sender_name, date, text, kind, outgoing, edited,
+                image_w, image_h, file_name, file_size, playable, reactions, entities, duration,
+                ephemeral, deleted, media_path)
+             VALUES (7, 1, '', 0, 'kept', 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0, 0, 1, '/kept')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing,
+                unread, pinned, archived, read_outbox, unread_reactions, last_id, muted, contact, bot, removed)
+             VALUES (0, 7, 'user', '', '', 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO edited_message VALUES (7, 1, 'old', '[]', 1, 2)", []).unwrap();
+        conn.execute("INSERT INTO read_receipts VALUES (7, 1, 2)", []).unwrap();
+        conn.execute("INSERT INTO last_seen VALUES (7, 'offline', 2)", []).unwrap();
+        conn.execute("INSERT INTO ghost_exceptions VALUES (7)", []).unwrap();
+        conn.execute("INSERT INTO ghost_typing_exceptions VALUES (7)", []).unwrap();
+        conn.execute("INSERT INTO ghost_read_peers VALUES (7)", []).unwrap();
+        conn.execute("INSERT INTO local_pins VALUES (7, 1)", []).unwrap();
+
+        let saved = salvage(&conn);
+        let names: Vec<&str> = saved.iter().map(|(table, _)| *table).collect();
+        for table in [
+            "dc_home",
+            "dc_option",
+            "peer_info",
+            "update_state",
+            "channel_state",
+            "dialogs",
+            "messages",
+            "edited_message",
+            "read_receipts",
+            "last_seen",
+            "ghost_exceptions",
+            "ghost_typing_exceptions",
+            "ghost_read_peers",
+            "local_pins",
+        ] {
+            assert!(names.contains(&table), "{table} was not salvaged");
+        }
+    }
+
+    trait RestoreOutcome {
+        fn must_be_fatal(self);
+    }
+
+    impl RestoreOutcome for () {
+        fn must_be_fatal(self) {
+            panic!("restore returned success after a database error");
+        }
+    }
+
+    impl RestoreOutcome for rusqlite::Result<()> {
+        fn must_be_fatal(self) {
+            assert!(self.is_err(), "restore/commit errors are fatal to recovery");
+        }
+    }
+
+    #[test]
+    fn restore_row_and_commit_errors_are_fatal_and_atomic() {
+        for commit_failure in [false, true] {
+            let source = open(":memory:").unwrap();
+            source.lock().unwrap().execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
+            let saved = salvage(&source.lock().unwrap());
+            let mut target = Connection::open_in_memory().unwrap();
+            migrate(&mut target).unwrap();
+            if commit_failure {
+                target.execute_batch(
+                    "PRAGMA foreign_keys = ON;
+                     CREATE TABLE recovery_parent (id INTEGER PRIMARY KEY);
+                     CREATE TABLE recovery_child (
+                        id INTEGER REFERENCES recovery_parent(id) DEFERRABLE INITIALLY DEFERRED);
+                     CREATE TRIGGER fail_recovery_commit AFTER INSERT ON dc_home
+                     BEGIN INSERT INTO recovery_child VALUES (1); END;",
+                )
+                .unwrap();
+            } else {
+                target.execute_batch(
+                    "CREATE TRIGGER fail_recovery_row BEFORE INSERT ON dc_home
+                     BEGIN SELECT RAISE(ABORT, 'restore failpoint'); END;",
+                )
+                .unwrap();
+            }
+
+            restore(&mut target, &saved).must_be_fatal();
+            let restored: i64 = target.query_row("SELECT count(*) FROM dc_home", [], |row| row.get(0)).unwrap();
+            assert_eq!(restored, 0, "a failed restore cannot expose a partial generation");
+        }
+    }
+
+    struct FailFs {
+        backup: bool,
+        replace: bool,
+    }
+
+    impl RecoveryFs for FailFs {
+        fn copy_durable(&self, source: &Path, destination: &Path) -> std::io::Result<()> {
+            if self.backup {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "backup failpoint"));
+            }
+            NativeFs.copy_durable(source, destination)
+        }
+
+        fn rename(&self, source: &Path, destination: &Path) -> std::io::Result<()> {
+            NativeFs.rename(source, destination)
+        }
+
+        fn replace(&self, staged: &Path, target: &Path) -> std::io::Result<()> {
+            if self.replace {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "replace failpoint"));
+            }
+            NativeFs.replace(staged, target)
+        }
+
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            NativeFs.remove_file(path)
+        }
+    }
+
+    #[test]
+    fn recovery_fs_failpoints_never_damage_the_source() {
+        for (backup, replace) in [(true, false), (false, true)] {
+            let dir = std::env::temp_dir().join(format!(
+                "oxigram-recovery-fail-{backup}-{replace}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("oxigram.db");
+            let mut source = connect(&path).unwrap();
+            migrate(&mut source).unwrap();
+            source.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
+            source.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            let original = std::fs::read(&path).unwrap();
+
+            let result = recover_with_fs(&path, Some(source), &FailFs { backup, replace });
+
+            assert!(result.is_err(), "backup={backup} replace={replace} must abort recovery");
+            assert_eq!(std::fs::read(&path).unwrap(), original, "source bytes are unchanged");
+            let check = Connection::open(&path).unwrap();
+            assert_eq!(check.query_row("SELECT dc_id FROM dc_home", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+            drop(check);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn versioned_binary_fixture(path: &Path, version: i64) {
+        let conn = connect(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dc_home (dc_id INTEGER NOT NULL PRIMARY KEY);
+             CREATE TABLE dc_option (
+                dc_id INTEGER NOT NULL PRIMARY KEY, ipv4 TEXT NOT NULL,
+                ipv6 TEXT NOT NULL, auth_key BLOB);
+             CREATE TABLE peer_info (peer_id INTEGER NOT NULL PRIMARY KEY, hash INTEGER, subtype INTEGER);
+             CREATE TABLE update_state (pts INTEGER NOT NULL, qts INTEGER NOT NULL, date INTEGER NOT NULL, seq INTEGER NOT NULL);
+             CREATE TABLE channel_state (peer_id INTEGER NOT NULL PRIMARY KEY, pts INTEGER NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(chats::SCHEMA).unwrap();
+        if version == 14 {
+            conn.execute_batch("ALTER TABLE messages DROP COLUMN ephemeral").unwrap();
+        }
+        if version >= 15 {
+            conn.execute_batch(
+                "CREATE TABLE ghost_exceptions (peer_id INTEGER NOT NULL PRIMARY KEY) WITHOUT ROWID;
+                 ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE messages ADD COLUMN deleted_at INTEGER;
+                 ALTER TABLE messages ADD COLUMN media_path TEXT;",
+            )
+            .unwrap();
+        }
+        if version >= 16 {
+            conn.execute_batch("ALTER TABLE dialogs ADD COLUMN removed INTEGER NOT NULL DEFAULT 0").unwrap();
+        }
+        if version >= 17 {
+            conn.execute_batch("CREATE INDEX messages_by_id ON messages(id)").unwrap();
+        }
+        if version >= 18 {
+            conn.execute_batch("ALTER TABLE dialogs ADD COLUMN ghost_read INTEGER NOT NULL DEFAULT 0").unwrap();
+        }
+        if version >= 19 {
+            conn.execute_batch(
+                "CREATE TABLE read_receipts (peer_id INTEGER NOT NULL, max_id INTEGER NOT NULL, at INTEGER NOT NULL);
+                 CREATE INDEX receipts_by_peer ON read_receipts(peer_id, at);
+                 CREATE TABLE last_seen (peer_id INTEGER NOT NULL PRIMARY KEY, kind TEXT NOT NULL, at INTEGER NOT NULL);",
+            )
+            .unwrap();
+        }
+        if version >= 20 {
+            conn.execute_batch(
+                "CREATE TABLE ghost_typing_exceptions (peer_id INTEGER NOT NULL PRIMARY KEY) WITHOUT ROWID",
+            )
+            .unwrap();
+        }
+        if version >= 21 {
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN stripped TEXT").unwrap();
+        }
+        if version >= 22 {
+            conn.execute_batch(
+                "CREATE TABLE edited_message (
+                    peer_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL,
+                    entities TEXT NOT NULL, date INTEGER NOT NULL, saved_at INTEGER NOT NULL);
+                 CREATE INDEX revisions_by_message ON edited_message(peer_id, message_id, saved_at);",
+            )
+            .unwrap();
+        }
+        if version >= 23 {
+            conn.execute_batch(
+                "ALTER TABLE messages ADD COLUMN fwd_name TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE messages ADD COLUMN fwd_date INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE messages ADD COLUMN poll_json TEXT;
+                 ALTER TABLE messages ADD COLUMN poll_id INTEGER;
+                 ALTER TABLE dialogs ADD COLUMN local_pin_order INTEGER NOT NULL DEFAULT 0;
+                 CREATE INDEX messages_by_poll ON messages(poll_id) WHERE poll_id IS NOT NULL;",
+            )
+            .unwrap();
+        }
+        if version >= 24 {
+            conn.execute_batch(
+                "CREATE TABLE ghost_read_peers (peer_id INTEGER NOT NULL PRIMARY KEY) WITHOUT ROWID;
+                 CREATE TABLE local_pins (peer_id INTEGER NOT NULL PRIMARY KEY, pin_order INTEGER NOT NULL) WITHOUT ROWID;",
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO dc_home VALUES (4)", []).unwrap();
+        conn.execute("INSERT INTO dc_option VALUES (4, '127.0.0.1', '', X'0102')", []).unwrap();
+        conn.execute(
+            "INSERT INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing,
+                unread, pinned, archived, read_outbox, unread_reactions, last_id, muted, contact, bot)
+             VALUES (0, 7, 'user', 'Ann', 'kept', 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        if version == 14 {
+            conn.execute(
+                "INSERT INTO messages (peer_id, id, sender_name, date, text, kind, outgoing, edited,
+                    image_w, image_h, file_name, file_size, playable, reactions, entities, duration)
+                 VALUES (7, 1, '', 1, 'old live', 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0)",
+                [],
+            )
+            .unwrap();
+        } else {
+            conn.execute(
+                "INSERT INTO messages (peer_id, id, sender_name, date, text, kind, outgoing, edited,
+                    image_w, image_h, file_name, file_size, playable, reactions, entities, duration,
+                    ephemeral, deleted, deleted_at, media_path)
+                 VALUES (7, 1, '', 1, 'deleted', 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0, 0, 1, 2, '/kept')",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO ghost_exceptions VALUES (7)", []).unwrap();
+        }
+        if version >= 16 {
+            conn.execute("UPDATE dialogs SET removed = 1 WHERE peer_id = 7", []).unwrap();
+        }
+        if version >= 18 {
+            conn.execute("UPDATE dialogs SET ghost_read = 1 WHERE peer_id = 7", []).unwrap();
+        }
+        if version >= 19 {
+            conn.execute("INSERT INTO read_receipts VALUES (7, 1, 3)", []).unwrap();
+            conn.execute("INSERT INTO last_seen VALUES (7, 'offline', 3)", []).unwrap();
+        }
+        if version >= 20 {
+            conn.execute("INSERT INTO ghost_typing_exceptions VALUES (7)", []).unwrap();
+        }
+        if version >= 22 {
+            conn.execute("INSERT INTO edited_message VALUES (7, 1, 'v1', '[]', 1, 3)", []).unwrap();
+        }
+        if version >= 23 {
+            conn.execute("UPDATE dialogs SET local_pin_order = 7 WHERE peer_id = 7", []).unwrap();
+        }
+        if version >= 24 {
+            conn.execute("INSERT INTO ghost_read_peers VALUES (7)", []).unwrap();
+            conn.execute("INSERT INTO local_pins VALUES (7, 7)", []).unwrap();
+        }
+        conn.execute_batch(&format!("PRAGMA user_version = {version}")).unwrap();
+    }
+
+    #[test]
+    fn real_versioned_binary_fixtures_survive_staged_recovery() {
+        for version in [14, 16, 23, 24] {
+            let dir = std::env::temp_dir().join(format!("oxigram-recovery-v{version}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("oxigram.db");
+            versioned_binary_fixture(&path, version);
+            let source = connect(&path).unwrap();
+
+            let conn = recover_with_fs(&path, Some(source), &NativeFs).unwrap();
+
+            assert!(is_healthy(&conn));
+            assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+            assert_eq!(conn.query_row("SELECT dc_id FROM dc_home", [], |row| row.get::<_, i64>(0)).unwrap(), 4);
+            let auth: Vec<u8> = conn.query_row("SELECT auth_key FROM dc_option", [], |row| row.get(0)).unwrap();
+            assert_eq!(auth, [1, 2]);
+            assert_eq!(conn.query_row("SELECT count(*) FROM dialogs", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+            if version >= 16 {
+                assert_eq!(conn.query_row("SELECT removed FROM dialogs", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+                let kept: (i64, String) = conn
+                    .query_row("SELECT deleted, media_path FROM messages", [], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .unwrap();
+                assert_eq!(kept, (1, "/kept".into()));
+            }
+            if version >= 18 {
+                assert_eq!(conn.query_row("SELECT ghost_read FROM dialogs", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+            }
+            if version >= 19 {
+                assert_eq!(conn.query_row("SELECT count(*) FROM read_receipts", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+                assert_eq!(conn.query_row("SELECT count(*) FROM last_seen", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+            }
+            if version >= 20 {
+                assert_eq!(conn.query_row("SELECT count(*) FROM ghost_typing_exceptions", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+            }
+            if version >= 22 {
+                assert_eq!(conn.query_row("SELECT count(*) FROM edited_message", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+            }
+            if version >= 23 {
+                assert_eq!(conn.query_row("SELECT local_pin_order FROM dialogs", [], |row| row.get::<_, i64>(0)).unwrap(), 7);
+            }
+            if version >= 24 {
+                assert_eq!(conn.query_row("SELECT count(*) FROM ghost_read_peers", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+                assert_eq!(conn.query_row("SELECT count(*) FROM local_pins", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+            }
+            drop(conn);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// The account-wide message-id index exists on a fresh database and is
