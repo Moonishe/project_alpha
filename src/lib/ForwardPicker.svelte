@@ -8,13 +8,17 @@
     onclose,
   }: {
     dialogs: Dialog[];
-    onpick: (dialog: Dialog) => void;
+    // dropAuthor rides along so the picker owns the "without author" choice;
+    // the caller forwards it to api.forwardMessages.
+    onpick: (dialog: Dialog, dropAuthor: boolean) => void;
     onclose: () => void;
   } = $props();
 
   const LIMIT = 100;
   let query = $state("");
   let input = $state<HTMLInputElement>();
+  // Telegram's drop_author flag: the forwarded copy hides the original sender.
+  let dropAuthor = $state(false);
 
   const shown = $derived.by(() => {
     const needle = query.trim().toLocaleLowerCase();
@@ -34,9 +38,13 @@
   <div class="box" role="dialog" aria-label="Переслать">
     <h2>Переслать</h2>
     <input bind:this={input} bind:value={query} type="search" placeholder="Поиск" spellcheck="false" />
+    <label class="drop-author">
+      <input type="checkbox" bind:checked={dropAuthor} />
+      Без автора
+    </label>
     <div class="list">
       {#each shown as dialog (dialog.id)}
-        <button class="row" onclick={() => onpick(dialog)}>
+        <button class="row" onclick={() => onpick(dialog, dropAuthor)}>
           <Avatar
             peerId={dialog.id}
             photoId={dialog.photoId}
@@ -95,6 +103,20 @@
     width: auto;
     min-width: 0;
     margin: 0 10px;
+  }
+
+  .drop-author {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 10px;
+    color: var(--text-dim);
+    font-size: 13px;
+    user-select: none;
+  }
+
+  .drop-author input {
+    margin: 0;
   }
 
   .list {

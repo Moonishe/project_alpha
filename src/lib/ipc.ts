@@ -391,8 +391,9 @@ export const api = {
     invoke<void>("delete_messages", { peerId, ids, forEveryone }),
   pinMessage: (peerId: number, messageId: number, pinned: boolean) =>
     invoke<void>("pin_message", { peerId, messageId, pinned }),
-  forwardMessages: (fromPeerId: number, ids: number[], toPeerId: number) =>
-    invoke<Message[]>("forward_messages", { fromPeerId, ids, toPeerId }),
+  /** `dropAuthor` forwards without the original sender ("без автора"). */
+  forwardMessages: (fromPeerId: number, ids: number[], toPeerId: number, dropAuthor = false) =>
+    invoke<Message[]>("forward_messages", { fromPeerId, ids, toPeerId, dropAuthor }),
   markRead: (peerId: number) => invoke<void>("mark_read", { peerId }),
   peerInfo: (peerId: number) => invoke<PeerInfo>("peer_info", { peerId }),
   /** Shared media of one kind, newest first; pages older than `beforeId`. */

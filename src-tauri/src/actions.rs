@@ -1,7 +1,7 @@
 //! What the context menus do to chats and messages: pin, archive, mute,
 //! mark unread, clear, delete; react, reply, edit, forward, pin, delete.
 
-use grammers_client::message::InputReactions;
+use grammers_client::message::{InputReactions, Message};
 use grammers_client::tl;
 use grammers_session::types::{PeerKind, PeerRef};
 
@@ -274,16 +274,23 @@ pub async fn pin_message(
 }
 
 /// Forwards messages into another chat and returns them as they appear there.
+/// `drop_author` hides the original sender ("forward without author"); the
+/// default keeps the usual grammers path.
 pub async fn forward(
     tg: &Telegram,
     from_peer_id: i64,
     ids: &[i32],
     to_peer_id: i64,
+    drop_author: bool,
 ) -> Result<Vec<MessageRow>, UiError> {
     let handles = tg.handles().await?;
     let source = resolve_peer(&handles, from_peer_id).await?;
     let destination = resolve_peer(&handles, to_peer_id).await?;
-    let sent = handles.client.forward_messages(destination, ids, source).await?;
+    let sent = if drop_author {
+        forward_without_author(&handles, source, destination, ids).await?
+    } else {
+        handles.client.forward_messages(destination, ids, source).await?
+    };
     let rows: Vec<MessageRow> = sent
         .into_iter()
         .flatten()
@@ -291,6 +298,94 @@ pub async fn forward(
         .collect();
     with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
     Ok(rows)
+}
+
+/// grammers 0.12 hardcodes `drop_author: false` inside `forward_messages`,
+/// so the "without author" variant builds the raw TL request itself. The
+/// response only carries raw updates, and grammers keeps its peer-map
+/// machinery private — instead of duplicating the whole `Message`/row
+/// mapping, the forwarded messages are fetched back by ID (one extra RPC
+/// on this path only) so the normal row pipeline applies unchanged.
+async fn forward_without_author(
+    handles: &crate::tg::Handles,
+    source: PeerRef,
+    destination: PeerRef,
+    ids: &[i32],
+) -> Result<Vec<Option<Message>>, UiError> {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    // Same scheme as grammers' private generate_random_ids: a nanosecond
+    // stamp bumped per ID, unique enough for the server's random_id echo.
+    static LAST_RANDOM: AtomicI64 = AtomicI64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(1);
+    let _ = LAST_RANDOM.compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst);
+    let random_id: Vec<i64> = (0..ids.len())
+        .map(|_| LAST_RANDOM.fetch_add(1, Ordering::SeqCst))
+        .collect();
+
+    let request = tl::functions::messages::ForwardMessages {
+        silent: false,
+        background: false,
+        with_my_score: false,
+        drop_author: true,
+        drop_media_captions: false,
+        noforwards: false,
+        allow_paid_floodskip: false,
+        from_ephemeral: false,
+        from_peer: (&source).into(),
+        id: ids.to_vec(),
+        random_id: random_id.clone(),
+        to_peer: (&destination).into(),
+        top_msg_id: None,
+        reply_to: None,
+        schedule_date: None,
+        schedule_repeat_period: None,
+        send_as: None,
+        quick_reply_shortcut: None,
+        effect: None,
+        video_timestamp: None,
+        allow_paid_stars: None,
+        suggested_post: None,
+    };
+    let tl::enums::Updates::Updates(updates) = handles.client.invoke(&request).await? else {
+        return Err(UiError::internal("unexpected forward response"));
+    };
+
+    // The server echoes random_id -> new message ID in UpdateMessageId;
+    // keep the caller's order so failed forwards stay missing, as grammers
+    // does. Some responses omit the echo — fall back to the IDs carried by
+    // the new-message updates themselves.
+    let rnd_to_id: HashMap<i64, i32> = updates
+        .updates
+        .iter()
+        .filter_map(|update| match update {
+            tl::enums::Update::MessageId(u) => Some((u.random_id, u.id)),
+            _ => None,
+        })
+        .collect();
+    let mut new_ids: Vec<i32> = random_id
+        .iter()
+        .filter_map(|rnd| rnd_to_id.get(rnd).copied())
+        .collect();
+    if new_ids.is_empty() {
+        new_ids = updates
+            .updates
+            .iter()
+            .filter_map(|update| match update {
+                tl::enums::Update::NewMessage(u) => Some(u.message.id()),
+                tl::enums::Update::NewChannelMessage(u) => Some(u.message.id()),
+                _ => None,
+            })
+            .collect();
+    }
+    Ok(handles
+        .client
+        .get_messages_by_id(destination, &new_ids)
+        .await?)
 }
 
 /// One row of the contacts list.
