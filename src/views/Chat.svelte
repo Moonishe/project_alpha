@@ -123,6 +123,10 @@
   let messages = $state.raw<Message[]>([]);
   let saveDeleted = $state(false);
   let saveTtl = $state(false);
+  /** Ghost read: burning an INCOMING ephemeral still sends a read receipt
+   * (the deliberate exception that starts the server's destroy timer), so
+   * the burn Confirm must warn about it when this is on. */
+  let ghostRead = $state(false);
   let stripOnPaste = $state(true);
   /** Show the original date in forward headers (dateOfForwardedMsg). */
   let dateOfForwardedMsg = $state(true);
@@ -135,6 +139,7 @@
     if (!appSettings) return;
     saveDeleted = appSettings.saveDeleted;
     saveTtl = appSettings.saveTtl;
+    ghostRead = appSettings.ghostRead;
     stripOnPaste = appSettings.stripTrackingOnPaste;
     dateOfForwardedMsg = appSettings.dateOfForwardedMsg;
     showResultsBeforeVoting = appSettings.showResultsBeforeVoting;
@@ -202,6 +207,16 @@
   let confirmDel = $state<{ ids: number[]; checkbox: string } | null>(null);
   /** Burn confirmation for self-destructing messages (irreversible). */
   let confirmBurn = $state<{ ids: number[] } | null>(null);
+  /** Burning an INCOMING ephemeral calls messages.ReadMessageContents, which
+   * sends a read receipt and starts the server's destroy timer EVEN under
+   * ghost_read (a deliberate exception — see chats.rs burn_ephemeral). The
+   * burn is an explicit user action, so we do not block it; we only inform.
+   * True when ghost_read is on and any message being burned is incoming. */
+  const burnSendsReceipt = $derived.by(() => {
+    const job = confirmBurn;
+    if (!ghostRead || !job) return false;
+    return messages.some((message) => !message.outgoing && job.ids.includes(message.id));
+  });
   /** AyuMode edit history overlay. Raw so a late fetch result can be dropped
    * by identity when the user closed the overlay meanwhile (as the viewer). */
   let revisionsOverlay = $state.raw<{
@@ -921,6 +936,7 @@
       const prefs = await api.getSettings();
       saveDeleted = prefs.saveDeleted;
       saveTtl = prefs.saveTtl;
+      ghostRead = prefs.ghostRead;
       stripOnPaste = prefs.stripTrackingOnPaste;
       dateOfForwardedMsg = prefs.dateOfForwardedMsg;
       showResultsBeforeVoting = prefs.showResultsBeforeVoting;
@@ -1435,6 +1451,21 @@
         {:else if message.kind === "poll" && message.poll}
           {@const poll = message.poll}
           {@const voted = poll.answers.some((answer) => answer.chosen)}
+          <!-- Hidden-results (hide_results_until_close) polls: NO leak via `voted`.
+               For such polls the server sends pollResults with min=true carrying
+               ONLY the voter's own chosen option (chosen flag, voters=0) until the
+               poll closes — others' counts are NOT sent to a non-creator. So once
+               the user votes, `voted` reveals only their own choice marker and 0%
+               bars; no other voter's count is present to draw. Verified against
+               exteraless ChatMessagePoll.java (draw gate `pollVoted && (hasResults
+               || !hideResults)`, the isVotedButResultsHiddenUntilClose state) and
+               MessageObject.isVoteResultsIsNotEmpty (voters>0), plus ChatActivity's
+               "PollResultsWillLater" hint shown exactly when voted-but-empty on a
+               hidden poll. The pre-vote preview is already gated by
+               pollPreviewVisible (!hideResultsUntilClose || creator). Full counts
+               arrive only at close (poll.closed) or for the creator — both intended.
+               Hence the gate below is correct as-is; do NOT add a creator check to
+               the `voted` branch (it would hide the user's own choice for nothing). -->
           {@const showResults = voted || poll.closed || pollPreviewVisible(poll, showResultsBeforeVoting)}
           {@const selection = pollSelection[message.id] ?? []}
           <div
@@ -1818,7 +1849,8 @@
 {#if confirmBurn}
   <Confirm
     title={confirmBurn.ids.length > 1 ? `Сжечь ${confirmBurn.ids.length} сообщ.?` : "Сжечь сообщение?"}
-    text={saveTtl ? "Медиа сохранится локально перед уничтожением." : "Медиа будет уничтожено безвозвратно."}
+    text={(saveTtl ? "Медиа сохранится локально перед уничтожением." : "Медиа будет уничтожено безвозвратно.") +
+      (burnSendsReceipt ? " Будет отправлено прочтение — оно запускает таймер уничтожения." : "")}
     checkbox=""
     confirmLabel="Сжечь"
     onconfirm={doBurn}
