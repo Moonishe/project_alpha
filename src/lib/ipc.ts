@@ -277,6 +277,19 @@ export type Message = {
 
 export type PeerSummary = { kind: Dialog["kind"]; title: string; photoId: string | null };
 
+/** An edited event must not clobber the local anti-delete bookkeeping:
+ * the network row carries deleted=false, but the DB upsert preserves the
+ * flags — the UI has to match, or the chip and preserved media vanish. */
+export function mergeEditedMessage(old: Message, fresh: Message): Message {
+  return {
+    ...fresh,
+    deleted: old.deleted || fresh.deleted,
+    deletedAt: old.deletedAt ?? fresh.deletedAt,
+    mediaPath: old.mediaPath ?? fresh.mediaPath,
+    ephemeral: old.ephemeral || fresh.ephemeral,
+  };
+}
+
 /** Mirrors `PeerInfo` in src-tauri/src/chats.rs. */
 export type PeerInfo = {
   id: number;

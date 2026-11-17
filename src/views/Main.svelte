@@ -21,6 +21,7 @@
   import InfoPanel from "./InfoPanel.svelte";
   import Contacts from "./Contacts.svelte";
   import { saveSettings, settings as prefs } from "../lib/settings.svelte";
+  import { patchIn, liftIn } from "../lib/dialogBatch";
   import { forgetMediaUrls, formatFileSize } from "../lib/ipc";
   import { applyTheme, savedTheme, type Theme } from "../lib/theme";
   import type { Contact, Folder, FoundChat, FoundMessage } from "../lib/ipc";
@@ -544,16 +545,6 @@
    * batch actually changed something (no event-type whitelist to forget). */
   let listDirty = false;
 
-  /** In-place patch on a working list: a batch applies many changes to one
-   * copy instead of copying the whole list per event. */
-  function patchIn(list: Dialog[], id: number, change: Partial<Dialog>) {
-    const at = list.findIndex((dialog) => dialog.id === id);
-    if (at >= 0) {
-      list[at] = { ...list[at], ...change };
-      listDirty = true;
-    }
-  }
-
   function patch(id: number, change: Partial<Dialog>) {
     const next = [...dialogs];
     patchIn(next, id, change);
@@ -684,22 +675,6 @@
     }
   }
 
-  /** Puts `updated` first among the chats of its kind (pinned ones stay put).
-   * In-place core: the batch path lifts many chats on one working copy. */
-  function liftIn(list: Dialog[], updated: Dialog) {
-    listDirty = true;
-    const at = list.findIndex((dialog) => dialog.id === updated.id);
-    if (at >= 0) list.splice(at, 1);
-    if (updated.pinned) {
-      // A known pinned chat keeps its position; a new one goes first.
-      list.splice(at >= 0 ? at : 0, 0, updated);
-      return;
-    }
-    const firstUnpinned = list.findIndex((dialog) => !dialog.pinned);
-    const insertAt = firstUnpinned === -1 ? list.length : firstUnpinned;
-    list.splice(insertAt, 0, updated);
-  }
-
   function lift(updated: Dialog) {
     const next = [...dialogs];
     liftIn(next, updated);
@@ -748,6 +723,7 @@
       lastId: message.id,
       unread: seen ? base.unread : base.unread + 1,
     });
+    listDirty = true;
   }
 
   function showLatest(message: Message, peer?: UiEvent & { type: "message" }) {
@@ -789,14 +765,18 @@
       if (event.online) loadPage(true);
     } else if (event.type === "readOutbox") {
       const dialog = list.find((d) => d.id === event.peerId);
-      if (dialog && event.maxId > dialog.readOutbox) patchIn(list, event.peerId, { readOutbox: event.maxId });
+      if (dialog && event.maxId > dialog.readOutbox) {
+        listDirty = patchIn(list, event.peerId, { readOutbox: event.maxId }) || listDirty;
+      }
     } else if (event.type === "readInbox") {
       // Read on another device: the badge clears right away.
-      patchIn(list, event.peerId, { unread: 0 });
+      listDirty = patchIn(list, event.peerId, { unread: 0 }) || listDirty;
     } else if (event.type === "typing") {
       ontyping(event.peerId, event.userId, event.action);
     } else if (event.type === "presence") {
-      if (list.some((d) => d.id === event.peerId)) patchIn(list, event.peerId, { presence: event.presence });
+      if (list.some((d) => d.id === event.peerId)) {
+        listDirty = patchIn(list, event.peerId, { presence: event.presence }) || listDirty;
+      }
     } else {
       if (event.type === "message") {
         showLatestIn(list, event.message, event);

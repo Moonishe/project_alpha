@@ -1,0 +1,193 @@
+import { describe, expect, it } from "vitest";
+import { dayKey, inFolder, mergeEditedMessage, type Dialog, type Folder, type Message } from "./ipc";
+import { liftIn, patchIn } from "./dialogBatch";
+import { strippedBytes, strippedToJpegUrl } from "./stripped";
+
+function dialog(id: number, over: Partial<Dialog> = {}): Dialog {
+  return {
+    id,
+    kind: "user",
+    title: `chat ${id}`,
+    lastText: "",
+    lastDate: 0,
+    lastOutgoing: false,
+    lastId: 0,
+    unread: 0,
+    pinned: false,
+    archived: false,
+    photoId: null,
+    readOutbox: 0,
+    unreadReactions: 0,
+    muted: false,
+    contact: false,
+    bot: false,
+    presence: null,
+    ...over,
+  };
+}
+
+function folder(over: Partial<Folder> = {}): Folder {
+  return {
+    id: 1,
+    title: "f",
+    emoticon: null,
+    contacts: false,
+    nonContacts: false,
+    groups: false,
+    channels: false,
+    bots: false,
+    excludeMuted: false,
+    excludeRead: false,
+    excludeArchived: false,
+    include: [],
+    exclude: [],
+    ...over,
+  };
+}
+
+function message(id: number, over: Partial<Message> = {}): Message {
+  return {
+    id,
+    peerId: 7,
+    senderId: 7,
+    senderName: "Ann",
+    date: 1000,
+    text: "hi",
+    kind: "text",
+    outgoing: false,
+    edited: false,
+    imageW: 0,
+    imageH: 0,
+    fileName: "",
+    fileSize: 0,
+    playable: false,
+    groupedId: null,
+    reactions: [],
+    duration: 0,
+    entities: [],
+    web: null,
+    replyToId: null,
+    deleted: false,
+    deletedAt: null,
+    mediaPath: null,
+    ...over,
+  };
+}
+
+describe("inFolder rule order", () => {
+  it("exclude beats include", () => {
+    expect(inFolder(dialog(1), folder({ include: [1], exclude: [1] }))).toBe(false);
+  });
+  it("include beats the kind rules", () => {
+    expect(inFolder(dialog(1, { kind: "channel" }), folder({ include: [1] }))).toBe(true);
+  });
+  it("archived/muted/read filters apply before kind", () => {
+    expect(inFolder(dialog(1, { archived: true }), folder({ excludeArchived: true, nonContacts: true }))).toBe(false);
+    expect(inFolder(dialog(1, { muted: true }), folder({ excludeMuted: true, nonContacts: true }))).toBe(false);
+    expect(inFolder(dialog(1, { unread: 0 }), folder({ excludeRead: true, nonContacts: true }))).toBe(false);
+  });
+  it("kind mapping: contacts/non-contacts/bots/groups/channels, saved never", () => {
+    expect(inFolder(dialog(1, { contact: true }), folder({ contacts: true }))).toBe(true);
+    expect(inFolder(dialog(1, { contact: true }), folder({ nonContacts: true }))).toBe(false);
+    expect(inFolder(dialog(1), folder({ nonContacts: true }))).toBe(true);
+    expect(inFolder(dialog(1, { bot: true }), folder({ bots: true, nonContacts: true }))).toBe(true);
+    expect(inFolder(dialog(1, { kind: "group" }), folder({ groups: true }))).toBe(true);
+    expect(inFolder(dialog(1, { kind: "channel" }), folder({ channels: true }))).toBe(true);
+    expect(inFolder(dialog(1, { kind: "saved" }), folder({ contacts: true, nonContacts: true, groups: true, channels: true, bots: true }))).toBe(false);
+  });
+});
+
+describe("dayKey", () => {
+  it("same local day maps to one key, different days differ", () => {
+    const noon = Math.floor(new Date(2026, 5, 15, 12, 0, 0).getTime() / 1000);
+    const evening = Math.floor(new Date(2026, 5, 15, 23, 59, 0).getTime() / 1000);
+    const nextDay = Math.floor(new Date(2026, 5, 16, 0, 1, 0).getTime() / 1000);
+    expect(dayKey(noon)).toBe(dayKey(evening));
+    expect(dayKey(noon)).not.toBe(dayKey(nextDay));
+  });
+});
+
+describe("mergeEditedMessage", () => {
+  it("keeps anti-delete bookkeeping, takes the fresh text", () => {
+    const old = message(1, { deleted: true, deletedAt: 50, mediaPath: "/kept.jpg", ephemeral: true, text: "old" });
+    const fresh = message(1, { text: "new", edited: true });
+    const merged = mergeEditedMessage(old, fresh);
+    expect(merged.text).toBe("new");
+    expect(merged.edited).toBe(true);
+    expect(merged.deleted).toBe(true);
+    expect(merged.deletedAt).toBe(50);
+    expect(merged.mediaPath).toBe("/kept.jpg");
+    expect(merged.ephemeral).toBe(true);
+  });
+  it("a live message stays live", () => {
+    const merged = mergeEditedMessage(message(1), message(1, { text: "new" }));
+    expect(merged.deleted).toBe(false);
+    expect(merged.mediaPath).toBeNull();
+  });
+});
+
+describe("dialog batch helpers", () => {
+  it("patchIn reports whether it changed anything", () => {
+    const list = [dialog(1), dialog(2)];
+    expect(patchIn(list, 9, { unread: 3 })).toBe(false);
+    expect(patchIn(list, 2, { unread: 3 })).toBe(true);
+    expect(list[1].unread).toBe(3);
+    expect(list[0].unread).toBe(0);
+  });
+  it("liftIn: known pinned keeps position, new pinned goes first, unpinned after the pinned block", () => {
+    const list = [dialog(1, { pinned: true }), dialog(2, { pinned: true }), dialog(3), dialog(4)];
+    liftIn(list, dialog(2, { pinned: true, lastText: "x" }));
+    expect(list.map((d) => d.id)).toEqual([1, 2, 3, 4]);
+    liftIn(list, dialog(5, { pinned: true }));
+    expect(list.map((d) => d.id)).toEqual([5, 1, 2, 3, 4]);
+    liftIn(list, dialog(4, { lastText: "y" }));
+    expect(list.map((d) => d.id)).toEqual([5, 1, 2, 4, 3]);
+  });
+  it("a batch of lifts+patches equals sequential application (one working copy)", () => {
+    const base = [dialog(1, { pinned: true }), dialog(2), dialog(3), dialog(4)];
+    const batch = [...base];
+    liftIn(batch, dialog(3, { lastText: "a" }));
+    patchIn(batch, 2, { unread: 5 });
+    liftIn(batch, dialog(4, { lastText: "b" }));
+    patchIn(batch, 1, { unread: 2 });
+
+    const sequential = [...base];
+    const step1 = [...sequential];
+    liftIn(step1, dialog(3, { lastText: "a" }));
+    const step2 = [...step1];
+    patchIn(step2, 2, { unread: 5 });
+    const step3 = [...step2];
+    liftIn(step3, dialog(4, { lastText: "b" }));
+    const step4 = [...step3];
+    patchIn(step4, 1, { unread: 2 });
+
+    expect(batch).toEqual(step4);
+    // Each lift lands right after the pinned block: 3 first, then 4 before it.
+    expect(batch.map((d) => d.id)).toEqual([1, 4, 3, 2]);
+  });
+});
+
+describe("stripped thumbnail splice", () => {
+  it("rejects non-v1 and short payloads", () => {
+    expect(strippedBytes("")).toBeNull();
+    expect(strippedBytes(btoa(String.fromCharCode(2, 10, 10)))).toBeNull();
+    expect(strippedToJpegUrl(new Uint8Array([1, 10]))).toBeNull();
+  });
+  it("assembles a JPEG with patched dimensions and EOI", async () => {
+    const packed = new Uint8Array([1, 24, 32, 0x00, 0x01, 0x02, 0x03]);
+    const url = strippedToJpegUrl(packed);
+    expect(url).toBeTruthy();
+    const buf = new Uint8Array(await (await fetch(url!)).arrayBuffer());
+    URL.revokeObjectURL(url!);
+    expect(buf[0]).toBe(0xff);
+    expect(buf[1]).toBe(0xd8);
+    expect(buf[buf.length - 2]).toBe(0xff);
+    expect(buf[buf.length - 1]).toBe(0xd9);
+    expect(buf[158]).toBe(0xff);
+    expect(buf[159]).toBe(0xc0);
+    expect((buf[163] << 8) | buf[164]).toBe(24);
+    expect((buf[165] << 8) | buf[166]).toBe(32);
+    expect(buf[167]).toBe(3);
+    expect(buf.length).toBe(623 + 4 + 2);
+  });
+});

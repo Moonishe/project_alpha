@@ -16,6 +16,7 @@
     formatTime,
     hasOwnMessageIds,
     isOnline,
+    mergeEditedMessage,
     presenceText,
     kindLabel,
     messageFileUrl,
@@ -1042,15 +1043,7 @@
       // — the UI has to match, or the "удалено" chip and the preserved media
       // vanish on the first edit).
       messages = messages.map((message) =>
-        message.id === edited.id
-          ? {
-              ...edited,
-              deleted: message.deleted || edited.deleted,
-              deletedAt: message.deletedAt ?? edited.deletedAt,
-              mediaPath: message.mediaPath ?? edited.mediaPath,
-              ephemeral: message.ephemeral || edited.ephemeral,
-            }
-          : message,
+        message.id === edited.id ? mergeEditedMessage(message, edited) : message,
       );
     } else if (event.type === "reactions" && event.peerId === peerId) {
       messages = messages.map((message) =>
