@@ -315,14 +315,14 @@ pub async fn run(
             online.store(true, Ordering::Relaxed);
             events.push(UiEvent::Connection { online: true });
         }
-        events.extend(apply(&mut ops, &mut media, first, &settings, self_id));
+        events.extend(apply(&mut ops, &mut media, first, &db, &settings, self_id));
         notify_new(&ui, &db, &events);
         // Gather whatever else arrives right away into the same batch.
         while events.len() < MAX_BATCH {
             match timeout(BATCH_WINDOW, stream.next()).await {
                 Ok(Ok(update)) => {
                     let start = events.len();
-                    events.extend(apply(&mut ops, &mut media, update, &settings, self_id));
+                    events.extend(apply(&mut ops, &mut media, update, &db, &settings, self_id));
                     notify_new(&ui, &db, &events[start..]);
                 }
                 _ => break,
@@ -403,6 +403,7 @@ fn apply(
     ops: &mut Vec<CacheOp>,
     media: &mut Vec<(Option<i64>, Vec<i32>)>,
     update: Update,
+    db: &Db,
     settings: &Settings,
     self_id: i64,
 ) -> Option<UiEvent> {
@@ -424,6 +425,28 @@ fn apply(
         Update::MessageEdited(message) => {
             let peer_id = chats::dialog_id(message.peer_id());
             let row = chats::message_row(&message, peer_id);
+            // AyuMode edit history: archive the PREVIOUS version BEFORE the
+            // Save below overwrites it. Only a real text/entities change is
+            // an edit worth keeping (the server also re-sends rows for
+            // link-preview refreshes and the like).
+            let old = db.lock().ok().and_then(|conn| cache::get_message(&conn, peer_id, row.id));
+            if let Some(old) = old {
+                if old.text != row.text || old.entities != row.entities {
+                    let saved_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    ops.push(CacheOp::Revision {
+                        peer_id,
+                        message_id: row.id,
+                        text: old.text,
+                        entities: serde_json::to_string(&old.entities)
+                            .unwrap_or_else(|_| "[]".to_owned()),
+                        date: old.date,
+                        saved_at,
+                    });
+                }
+            }
             ops.push(CacheOp::Save(vec![row.clone()]));
             Some(UiEvent::Edited { message: row })
         }
@@ -616,6 +639,8 @@ enum CacheOp {
     Archive { peer_id: i64 },
     Receipt { peer_id: i64, max_id: i64, at: i64 },
     LastSeen { peer_id: i64, kind: String, at: i64 },
+    /// The previous version of an edited message, archived before the Save.
+    Revision { peer_id: i64, message_id: i32, text: String, entities: String, date: i64, saved_at: i64 },
 }
 
 /// Replays one buffered operation inside the batch transaction. Best
@@ -636,6 +661,9 @@ fn replay(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<()> {
         CacheOp::Archive { peer_id } => cache::archive_chat(conn, peer_id),
         CacheOp::Receipt { peer_id, max_id, at } => cache::log_read_receipt(conn, peer_id, max_id, at),
         CacheOp::LastSeen { peer_id, kind, at } => cache::note_last_seen(conn, peer_id, &kind, at),
+        CacheOp::Revision { peer_id, message_id, text, entities, date, saved_at } => {
+            cache::save_revision(conn, peer_id, message_id, &text, &entities, date, saved_at)
+        }
     }
 }
 
