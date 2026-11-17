@@ -148,9 +148,13 @@
   }
   // svelte-ignore state_referenced_locally
   let drafts = $state.raw<Record<string, string>>(loadDrafts(activeSlot));
+  /** The account/peer of the currently open chat, captured at open() so the
+   * unmount draft save uses the chat's own slot, not the active one. */
+  let chatSlot = "";
+  let chatPeer = 0;
 
-  function saveDraft(peerId: number, text: string) {
-    const key = `${activeSlot}:${peerId}`;
+  function saveDraft(slot: string, peerId: number, text: string) {
+    const key = `${slot}:${peerId}`;
     const trimmed = text.trim() ? text : "";
     if ((drafts[key] ?? "") === trimmed) return;
     const { [key]: _, ...rest } = drafts;
@@ -608,8 +612,11 @@
       // The cache is only a head start; the network load below reports errors.
     }
     await loadPage(true);
+    const startSlot = activeSlot;
     api.folders(me.id).then(
-      (list) => (folders = list),
+      (list) => {
+        if (activeSlot === startSlot) folders = list;
+      },
       () => {},
     );
     try {
@@ -640,6 +647,10 @@
 
   function open(dialog: Dialog) {
     activeId = dialog.id;
+    // Capture the account this chat belongs to: its unmount draft save must
+    // land under THIS slot, not whatever account is active by then.
+    chatSlot = activeSlot;
+    chatPeer = dialog.id;
     infoId = null;
     infoProfile = false;
     // The list's status may be minutes old; ask for the current one.
@@ -981,8 +992,11 @@
       loadAccounts();
       loadPage(true);
       if (next.stage === "ready") {
+        const switchSlot = activeSlot;
         api.folders(next.me.id).then(
-          (list) => (folders = list),
+          (list) => {
+            if (activeSlot === switchSlot) folders = list;
+          },
           () => {},
         );
       }
@@ -1021,8 +1035,11 @@
         done = false;
         loadPage(true);
         if (next.stage === "ready") {
+          const logoutSlot = activeSlot;
           api.folders(next.me.id).then(
-            (list) => (folders = list),
+            (list) => {
+              if (activeSlot === logoutSlot) folders = list;
+            },
             () => {},
           );
         }
@@ -1112,7 +1129,7 @@
           initialDraft={drafts[`${activeSlot}:${active.id}`] ?? ""}
           {jumpTo}
           onjumped={() => (jumpTo = null)}
-          ondraft={(text) => saveDraft(active.id, text)}
+          ondraft={(text) => saveDraft(chatSlot, chatPeer, text)}
         />
       {/key}
     {:else}

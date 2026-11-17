@@ -294,6 +294,40 @@ pub fn account_dir(data_dir: &Path, slot: &str) -> PathBuf {
     data_dir.join(ACCOUNTS_DIR).join(slot)
 }
 
+/// Refreshes an existing account tree's authorization from a fresh scratch
+/// login WITHOUT touching its cached messages, dialogs, pins, receipts or
+/// preserved media: re-adopting an expired session must not lose that data.
+/// Only the session's DC/auth tables move; the existing sync state stays.
+fn merge_session(scratch: &Path, existing: &Path) -> Result<(), UiError> {
+    let conn = rusqlite::Connection::open(existing.join(DB_FILE)).map_err(UiError::internal)?;
+    let scratch_db = scratch.join(DB_FILE).display().to_string().replace('\'', "''");
+    conn.execute_batch(&format!("ATTACH DATABASE '{scratch_db}' AS scratch;"))
+        .map_err(UiError::internal)?;
+    // The scratch login must actually carry an authorization, or merging
+    // would wipe the existing one for nothing.
+    let has_auth: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM scratch.dc_option WHERE auth_key IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(UiError::internal)?;
+    if has_auth == 0 {
+        let _ = conn.execute_batch("DETACH DATABASE scratch;");
+        return Err(UiError::internal("the fresh login carries no authorization"));
+    }
+    let result = conn.execute_batch(
+        "DELETE FROM main.dc_home;
+         INSERT INTO main.dc_home SELECT * FROM scratch.dc_home;
+         DELETE FROM main.dc_option;
+         INSERT INTO main.dc_option SELECT * FROM scratch.dc_option;
+         INSERT OR IGNORE INTO main.peer_info SELECT * FROM scratch.peer_info;",
+    );
+    let _ = conn.execute_batch("DETACH DATABASE scratch;");
+    result.map_err(UiError::internal)?;
+    Ok(())
+}
+
 /// `<cache_dir>/media/<slot>/…` — an account's pictures, inside the asset
 /// scope the WebView already serves.
 pub fn media_dir(cache_dir: &Path, slot: &str) -> PathBuf {
@@ -614,6 +648,14 @@ impl Accounts {
     /// awaits; this one must not, or parallel startup serializes on the
     /// mutex. Login flows are left to `state()` when the window asks.
     async fn connect_slot(&self, slot: &str) {
+        {
+            // A departed account (logged out / forgotten while a retry or
+            // supervisor waited) must never have its directory recreated.
+            let inner = self.inner.lock().await;
+            if !inner.accounts.contains_key(slot) && !self.known_slots().contains(&slot.to_owned()) {
+                return;
+            }
+        }
         let prepared = {
             let mut inner = self.inner.lock().await;
             let account = self.ensure_account(&mut inner, slot);
@@ -1549,27 +1591,27 @@ impl Accounts {
             self.disconnect(inner, slot).await;
             std::fs::create_dir_all(to.parent().expect("accounts parent"))?;
             if from.exists() {
-                // Re-adding an account whose directory already exists (an
-                // expired session): replace the stale tree deliberately —
-                // a bare rename onto an existing dir fails on Windows and
-                // dead-ends the login on every retry.
                 if to.exists() {
+                    // Re-login of an account whose tree already exists (an
+                    // expired session): PRESERVE its cached history, anti-delete
+                    // / TTL media, pins and receipts — refresh only the
+                    // authorization from the fresh scratch session. Deleting
+                    // the old tree here would lose all of that irrecoverably.
                     self.disconnect(inner, &final_slot).await;
                     inner.accounts.remove(&final_slot);
-                    std::fs::remove_dir_all(&to)?;
+                    merge_session(&from, &to)?;
+                    let _ = std::fs::remove_dir_all(&from);
+                } else {
+                    std::fs::rename(&from, &to)?;
                 }
-                std::fs::rename(&from, &to)?;
             } else {
                 std::fs::create_dir_all(&to)?;
             }
-            // The media cache follows the database (the media files are not
-            // held open, so the rename always works).
+            // The media cache follows the database. An existing tree keeps its
+            // media (the fresh scratch has none yet); never delete it.
             let media_from = media_dir(&self.cache_dir, slot);
             let media_to = media_dir(&self.cache_dir, &final_slot);
-            if media_from.is_dir() {
-                if media_to.is_dir() {
-                    let _ = std::fs::remove_dir_all(&media_to);
-                }
+            if media_from.is_dir() && !media_to.is_dir() {
                 let _ = std::fs::rename(&media_from, &media_to);
             }
             // The scratch record continues under its final name, with a sink
@@ -2269,6 +2311,41 @@ mod tests {
             presence: None,
             local_pin_order: 0,
         }
+    }
+
+    /// Re-adopting an expired session refreshes the authorization from the
+    /// scratch login but must NOT lose the existing tree's cached data.
+    #[test]
+    fn readopt_merge_refreshes_auth_and_keeps_data() {
+        let root = tree("readopt");
+        let existing = root.join("existing");
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        {
+            let db = store::open(existing.join(DB_FILE)).unwrap();
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO dc_option (dc_id, ipv4, ipv6, auth_key) VALUES (1, 'old', '', X'01')", []).unwrap();
+            conn.execute("INSERT INTO peer_info (peer_id, hash, subtype) VALUES (1, 100, 0)", []).unwrap();
+        }
+        {
+            let db = store::open(scratch.join(DB_FILE)).unwrap();
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO dc_option (dc_id, ipv4, ipv6, auth_key) VALUES (2, 'new', '', X'02')", []).unwrap();
+            conn.execute("INSERT INTO peer_info (peer_id, hash, subtype) VALUES (2, 200, 0)", []).unwrap();
+        }
+        merge_session(&scratch, &existing).unwrap();
+        let db = store::open(existing.join(DB_FILE)).unwrap();
+        let conn = db.lock().unwrap();
+        let ipv4: String = conn.query_row("SELECT ipv4 FROM dc_option WHERE dc_id = 2", [], |r| r.get(0)).unwrap();
+        assert_eq!(ipv4, "new", "the authorization is refreshed from the scratch login");
+        let stale: i64 = conn.query_row("SELECT COUNT(*) FROM dc_option WHERE dc_id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(stale, 0, "the expired authorization is replaced");
+        let kept: i64 = conn.query_row("SELECT hash FROM peer_info WHERE peer_id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 100, "the existing peer cache survives");
+        let added: i64 = conn.query_row("SELECT COUNT(*) FROM peer_info WHERE peer_id = 2", [], |r| r.get(0)).unwrap();
+        assert_eq!(added, 1, "new peers are merged in");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A dialog list with one unread unmuted chat, one unread muted chat and

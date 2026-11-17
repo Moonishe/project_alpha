@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, onDestroy } from "svelte";
   import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
     api,
@@ -688,6 +688,7 @@
     if (!job) return;
     // Only successfully burned ids leave the UI: a failed burn stays on
     // the server, and hiding it would be a lie until the next sync.
+    job.ids.forEach((id) => burning.add(id));
     const burned: { id: number; path: string | null }[] = [];
     for (const id of job.ids) {
       try {
@@ -697,6 +698,11 @@
         error = describeError(err);
       }
     }
+    // Failed burns stay live: release their guard so later events apply.
+    const burnedIds = new Set(burned.map((b) => b.id));
+    job.ids.forEach((id) => {
+      if (!burnedIds.has(id)) burning.delete(id);
+    });
     if (burned.length > 0) {
       if (saveTtl) {
         // The media was preserved: keep the rows as chips carrying the file
@@ -713,7 +719,9 @@
               }
             : message,
         );
+        burned.forEach((b) => burning.delete(b.id));
       } else {
+        burned.forEach((b) => burning.delete(b.id));
         applyDeletion(burned.map((b) => b.id));
       }
     }
@@ -875,7 +883,20 @@
     unseen = 0;
   }
 
+  // An account switch unmounts this chat; in-flight async work must not keep
+  // calling the API under the NEW active account (a cross-account read/send).
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+  });
+
+  // Ids with a burn in flight: the server's deletion event can arrive BEFORE
+  // the burn response returns the preserved path, so applyDeletion must not
+  // drop the row out from under the pending chip.
+  let burning = new Set<number>();
+
   async function markRead() {
+    if (destroyed) return;
     try {
       await api.markRead(peerId);
       onread(peerId);
@@ -910,12 +931,14 @@
     }
     try {
       messages = (await api.cachedHistory(peerId, null, PAGE)).reverse();
+      if (destroyed) return;
       await scrollToBottom();
     } catch {
       // The cache is only a head start; the network load below reports errors.
     }
     try {
       const fresh = (await api.history(peerId, null, PAGE)).reverse();
+      if (destroyed) return;
       messages = fresh;
       reachedStart = fresh.length < PAGE;
       // With unread messages, start at the first of them, as Telegram does.
@@ -1001,11 +1024,14 @@
       const deletedAt = Math.floor(Date.now() / 1000);
       messages = messages
         .map((message) =>
-          gone.has(message.id) && message.mediaPath
+          gone.has(message.id) && (message.mediaPath || burning.has(message.id))
             ? { ...message, deleted: true, deletedAt: message.deletedAt ?? deletedAt }
             : message,
         )
-        .filter((message) => !(gone.has(message.id) && !message.mediaPath));
+        .filter(
+          (message) =>
+            !(gone.has(message.id) && !message.mediaPath && !burning.has(message.id)),
+        );
     }
   }
 
@@ -1175,7 +1201,7 @@
 
   async function send() {
     const text = draft.trim();
-    if (!text || sending) return;
+    if (!text || sending || destroyed) return;
     sending = true;
     error = "";
     try {
@@ -1214,6 +1240,7 @@
   /** Sends the finished recording as a voice note. */
   async function sendVoice(blob: Blob) {
     recording = false;
+    if (destroyed) return;
     error = "";
     try {
       const sent = await api.sendVoice(peerId, blob, replyTo?.id ?? null);
