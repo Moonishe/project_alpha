@@ -55,53 +55,23 @@ pub struct ConvertedVoice {
 /// opus and symphonia decode paths are interchangeable.
 type DecodeFn = Box<dyn FnMut(&[u8], &mut [f32]) -> Result<usize, String>>;
 
-/// Accumulates the energy (sum of squares) of streaming samples into exactly
-/// `WINDOWS` equal windows, so the waveform needs neither a second pass over
-/// the PCM nor the PCM itself kept around.
-///
-/// Sample counts never divide into 100 evenly; window `i` takes the samples
-/// `[i*total/100, (i+1)*total/100)` — equal to within one sample.
-struct WaveformWindows {
-    total: u64,
-    seen: u64,
-    /// Energy of the samples landed in the current window so far.
-    energy: f64,
-    window: u64,
-    energies: [f64; WINDOWS],
-}
-
-impl WaveformWindows {
-    fn new(total: u64) -> Self {
-        Self { total: total.max(1), seen: 0, energy: 0.0, window: 0, energies: [0.0; WINDOWS] }
+/// Distributes per-packet energies (sum of squares of the mono samples that
+/// reached the encoder, one entry per decoded packet) into exactly `WINDOWS`
+/// bars by packet index: window `i` takes the packets
+/// `[i*len/100, (i+1)*len/100)` — equal-time buckets, since packets are
+/// ~20 ms each. Empty input gives zeros; fewer packets than windows leaves
+/// some windows empty, and every packet lands in exactly one window.
+fn windows_from_packets(energies: &[f64]) -> [f64; WINDOWS] {
+    let mut windows = [0.0; WINDOWS];
+    let len = energies.len();
+    if len == 0 {
+        return windows;
     }
-
-    /// The window that owns sample number `n`.
-    fn window_of(&self, n: u64) -> u64 {
-        (n * WINDOWS as u64 / self.total).min(WINDOWS as u64 - 1)
+    for (index, &energy) in energies.iter().enumerate() {
+        let w = (index * WINDOWS / len).min(WINDOWS - 1);
+        windows[w] += energy;
     }
-
-    fn push(&mut self, sample: f32) {
-        let w = self.window_of(self.seen);
-        while self.window < w {
-            // Boundaries land on pushed samples (a window is at least one
-            // sample wide because `total >= WINDOWS` in practice), so the
-            // boundary sample simply stays in the window it closed.
-            self.energies[self.window as usize] += self.energy;
-            self.energy = 0.0;
-            self.window += 1;
-        }
-        self.energy += f64::from(sample) * f64::from(sample);
-        self.seen += 1;
-    }
-
-    fn finish(mut self) -> [f64; WINDOWS] {
-        while self.window < WINDOWS as u64 {
-            self.energies[self.window as usize] += self.energy;
-            self.energy = 0.0;
-            self.window += 1;
-        }
-        self.energies
-    }
+    windows
 }
 
 /// Normalizes window energies into the 0..=31 bars the bubble draws, the
@@ -371,7 +341,10 @@ fn convert_inner(input: &[u8]) -> Result<ConvertedVoice, String> {
         }) as DecodeFn
     };
 
-    let mut windows: Option<WaveformWindows> = None;
+    // One energy entry per decoded packet (~20 ms each): the waveform is
+    // distributed over the whole note by packet index at finalize, so its
+    // shape never depends on when the first packet happened to arrive.
+    let mut packet_energies: Vec<f64> = Vec::new();
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -390,30 +363,28 @@ fn convert_inner(input: &[u8]) -> Result<ConvertedVoice, String> {
         samples_total += mono.len() as u64;
 
         if src_rate == RATE {
+            let mut energy = 0.0f64;
             for &sample in mono {
-                windows
-                    .get_or_insert_with(|| WaveformWindows::new(samples_total.max(1)))
-                    .push(sample);
+                energy += f64::from(sample) * f64::from(sample);
                 encoder.push(sample, &mut ogg)?;
             }
+            packet_energies.push(energy);
         } else {
+            let mut energy = 0.0f64;
             let mut sink = |sample: f32| {
-                windows
-                    .get_or_insert_with(|| WaveformWindows::new(samples_total.max(1)))
-                    .push(sample);
+                energy += f64::from(sample) * f64::from(sample);
                 encoder.push(sample, &mut ogg)
             };
             resampler.run(mono, &mut resampled, &mut sink)?;
+            packet_energies.push(energy);
         }
     }
     encoder.finish(&mut ogg)?;
 
-    // The waveform is drawn over the note as heard, so its window count is
-    // fixed while the note length is not: total came from the packets.
-    let total = samples_total.max(1);
-    let windows = windows.unwrap_or_else(|| WaveformWindows::new(total));
-    let waveform = peaks(&windows.finish());
-    let duration = (total / RATE as u64) as u32;
+    // The waveform is drawn over the note as heard: equal-time buckets of
+    // packets spread the energies across all 100 bars, whatever the length.
+    let waveform = peaks(&windows_from_packets(&packet_energies));
+    let duration = (samples_total.max(1) / RATE as u64) as u32;
 
     Ok(ConvertedVoice { ogg, duration, waveform })
 }
@@ -422,12 +393,11 @@ fn convert_inner(input: &[u8]) -> Result<ConvertedVoice, String> {
 mod tests {
     use super::*;
 
-    /// 2 s of a 440 Hz sine packed as OGG/Opus with the same `opus` + `ogg`
-    /// crates the converter writes with: the probe must open a stream of
-    /// exactly the shape a recording arrives in.
-    fn generated_voice() -> Vec<u8> {
-        const RATE: u32 = 48_000;
-        const FRAME: usize = (RATE / 50) as usize; // 20 ms
+    /// 2 s of audio packed as OGG/Opus with the same `opus` + `ogg` crates
+    /// the converter writes with: the probe must open a stream of exactly
+    /// the shape a recording arrives in. `sample(n, i)` yields sample `i`
+    /// of frame `n` (100 frames of 20 ms).
+    fn generated_voice_with(sample: impl Fn(usize, usize) -> f32) -> Vec<u8> {
         const FRAMES: usize = 100; // 100 * 20 ms = 2 s
 
         let mut encoder =
@@ -443,9 +413,8 @@ mod tests {
         let mut frame = [0.0f32; FRAME];
         let mut packet = [0u8; MAX_PACKET_BYTES];
         for n in 0..FRAMES {
-            for (i, sample) in frame.iter_mut().enumerate() {
-                let t = (n * FRAME + i) as f32 / RATE as f32;
-                *sample = 0.5 * (std::f32::consts::TAU * 440.0 * t).sin();
+            for (i, slot) in frame.iter_mut().enumerate() {
+                *slot = sample(n, i);
             }
             let size = encoder.encode_float(&frame, &mut packet).expect("frame encodes");
             let granule = ((n + 1) * FRAME) as u64 + pre_skip as u64;
@@ -461,23 +430,106 @@ mod tests {
         stream
     }
 
+    /// 2 s of a 440 Hz sine at constant amplitude.
+    fn generated_voice() -> Vec<u8> {
+        generated_voice_with(|n, i| {
+            let t = (n * FRAME + i) as f32 / RATE as f32;
+            0.5 * (std::f32::consts::TAU * 440.0 * t).sin()
+        })
+    }
+
+    #[test]
+    fn convert_waveform_spreads_over_the_whole_note() {
+        // 1 s of silence then 1 s of tone: the loud half must fill the
+        // second half of the bars. The first-packet-total bug piled every
+        // sample after the first 20 ms into bar 99, leaving 99 zero bars.
+        let stream = generated_voice_with(|n, i| {
+            if n < 50 {
+                0.0
+            } else {
+                let t = (n * FRAME + i) as f32 / RATE as f32;
+                0.5 * (std::f32::consts::TAU * 440.0 * t).sin()
+            }
+        });
+        let out = convert(&stream).expect("converts the generated stream");
+        assert_eq!(out.waveform.len(), 100);
+        // The silent head stays silent (margin around the mid boundary for
+        // codec delay/ringing).
+        assert!(
+            out.waveform[..40].iter().all(|&b| b == 0),
+            "silent head leaked into the first bars: {:?}",
+            out.waveform
+        );
+        // The loud tail fills the whole second half, not just bar 99.
+        assert!(
+            out.waveform[60..].iter().all(|&b| b > 0),
+            "loud tail must fill bars 60..99, got {:?}",
+            out.waveform
+        );
+        assert_eq!(out.waveform.iter().max(), Some(&31));
+    }
+
     #[test]
     fn waveform_peaks_fit_100_bytes_0_to_31() {
-        // 2 1/3 s of a sine: 100 equal windows cannot divide it evenly, so
-        // the remainder handling is exercised too.
-        const RATE: u32 = 48_000;
-        let total = (RATE * 7 / 3) as u64;
-        let mut windows = WaveformWindows::new(total);
-        for i in 0..total {
-            let t = i as f32 / RATE as f32;
-            windows.push(0.5 * (std::f32::consts::TAU * 440.0 * t).sin());
+        // 2 1/3 s of a sine in 20 ms packets: 112000 samples do not divide
+        // into 100 windows evenly, so the remainder handling is exercised
+        // too (the last packet is a partial one).
+        let total = (RATE as usize) * 7 / 3;
+        let mut energies = Vec::new();
+        let mut start = 0;
+        while start < total {
+            let end = (start + FRAME).min(total);
+            let mut energy = 0.0f64;
+            for i in start..end {
+                let t = i as f32 / RATE as f32;
+                let s = 0.5 * (std::f32::consts::TAU * 440.0 * t).sin();
+                energy += f64::from(s) * f64::from(s);
+            }
+            energies.push(energy);
+            start = end;
         }
-        let peaks = peaks(&windows.finish());
+        let peaks = peaks(&windows_from_packets(&energies));
         assert_eq!(peaks.len(), 100);
         assert!(peaks.iter().all(|&b| b <= 31));
         // The loudest window is scaled to the top of the range: zeros would
         // mean the normalization broke and the bubble would render empty.
         assert_eq!(peaks.iter().max(), Some(&31));
+    }
+
+    #[test]
+    fn windows_from_packets_silent_head_loud_tail() {
+        // 100 packets: first half silent, second half loud. The energy must
+        // land in the LAST windows, with the boundary mid-array — not in
+        // bar 99 alone (the first-packet-total bug).
+        let mut energies = vec![0.0; 50];
+        energies.extend(vec![10.0; 50]);
+        let windows = windows_from_packets(&energies);
+        assert_eq!(windows[0], 0.0);
+        assert_eq!(windows[49], 0.0);
+        assert!(windows[50] > 0.0);
+        assert!(windows[99] > 0.0);
+        // No energy is lost or duplicated by the distribution.
+        let sum: f64 = windows.iter().sum();
+        assert!((sum - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn windows_from_packets_uniform_energy_spreads_evenly() {
+        // 300 equal packets → exactly 3 per window, all windows equal.
+        let windows = windows_from_packets(&[4.0; 300]);
+        assert!(windows.iter().all(|&e| (e - 12.0).abs() < 1e-9));
+    }
+
+    #[test]
+    fn windows_from_packets_single_packet_lands_in_first_window() {
+        let windows = windows_from_packets(&[7.0]);
+        assert_eq!(windows[0], 7.0);
+        assert!(windows[1..].iter().all(|&e| e == 0.0));
+    }
+
+    #[test]
+    fn windows_from_packets_empty_is_silent() {
+        assert_eq!(windows_from_packets(&[]), [0.0; WINDOWS]);
     }
 
     #[test]
