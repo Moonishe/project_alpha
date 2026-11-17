@@ -520,6 +520,27 @@ impl Accounts {
         updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
     }
 
+    /// Applies a proxy change immediately: a SenderPool fixes its
+    /// ConnectionParams at creation, so every connected account is rebuilt
+    /// through the normal disconnect + current_for path (new pool, new
+    /// update task, supervisor included). Accounts without a connection
+    /// (mid-login, pending) pick the proxy up on their next connect.
+    pub async fn reconnect_all(&self) {
+        let mut inner = self.inner.lock().await;
+        let slots: Vec<String> = inner.accounts.keys().cloned().collect();
+        for slot in slots {
+            let connected = inner
+                .accounts
+                .get(&slot)
+                .is_some_and(|account| account.connection.is_some());
+            if !connected {
+                continue;
+            }
+            self.disconnect(&mut inner, &slot).await;
+            let _ = self.current_for(&mut inner, &slot).await;
+        }
+    }
+
     /// The slot the existing commands talk to, or an error if nobody is
     /// signed in.
     fn active_slot(&self, inner: &Inner) -> Result<String, UiError> {

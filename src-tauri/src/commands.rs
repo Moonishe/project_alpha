@@ -559,8 +559,10 @@ pub fn set_setting(tg: State<'_, Telegram>, key: String, value: bool) -> Result<
 }
 
 /// Sets the Socks5 proxy (`host:port`, `socks5://host:port` or empty to
-/// clear); takes effect on the next reconnect of every account.
+/// clear) and reconnects every account through it right away.
 #[tauri::command]
-pub fn set_proxy(tg: State<'_, Telegram>, url: String) -> Result<AppSettings, UiError> {
-    tg.settings.set_proxy_url(&url)
+pub async fn set_proxy(tg: State<'_, Telegram>, url: String) -> Result<AppSettings, UiError> {
+    let settings = tg.settings.set_proxy_url(&url)?;
+    tg.reconnect_all().await;
+    Ok(settings)
 }
