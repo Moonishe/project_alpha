@@ -13,7 +13,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 21;
+const SCHEMA_VERSION: i64 = 22;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -259,6 +259,22 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         // Stripped thumbnails ride with the cached rows so history loads
         // show the instant placeholder without a network round-trip.
         tx.execute_batch("ALTER TABLE messages ADD COLUMN stripped TEXT;")?;
+    }
+    if version < 22 {
+        // AyuMode edit history: every edit archives the PREVIOUS text and
+        // entities before the upsert overwrites them, so the user can see
+        // what a message said before it was changed.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS edited_message (
+                peer_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                entities TEXT NOT NULL,
+                date INTEGER NOT NULL,
+                saved_at INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS revisions_by_message
+                ON edited_message(peer_id, message_id, saved_at);",
+        )?;
     }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;

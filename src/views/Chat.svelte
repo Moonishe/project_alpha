@@ -20,6 +20,7 @@
     messageFileUrl,
     type Dialog,
     type Message,
+    type Revision,
     type TypingAction,
     typingText,
     type UiEvent,
@@ -169,6 +170,14 @@
   let confirmDel = $state<{ ids: number[]; checkbox: string } | null>(null);
   /** Burn confirmation for self-destructing messages (irreversible). */
   let confirmBurn = $state<{ ids: number[] } | null>(null);
+  /** AyuMode edit history overlay. Raw so a late fetch result can be dropped
+   * by identity when the user closed the overlay meanwhile (as the viewer). */
+  let revisionsOverlay = $state.raw<{
+    messageId: number;
+    items: Revision[];
+    loading: boolean;
+    error: string;
+  } | null>(null);
 
   let scroller = $state<HTMLDivElement>();
   let content = $state<HTMLDivElement>();
@@ -623,6 +632,20 @@
     applyDeletion(job.ids);
   }
 
+  /** Opens the archived previous versions of an edited message. */
+  async function openRevisions(message: Message) {
+    const job = { messageId: message.id, items: [] as Revision[], loading: true, error: "" };
+    revisionsOverlay = job;
+    try {
+      const items = await api.messageRevisions(peerId, message.id);
+      if (revisionsOverlay === job) revisionsOverlay = { ...job, items, loading: false };
+    } catch (err) {
+      if (revisionsOverlay === job) {
+        revisionsOverlay = { ...job, loading: false, error: describeError(err) };
+      }
+    }
+  }
+
   /** The newest pinned message, shown as a bar under the header. */
   let pinned = $state<Message | null>(null);
   let pinnedHidden = $state(false);
@@ -714,6 +737,10 @@
     }
     if (first.outgoing && first.kind === "text" && item.parts.length === 1) {
       items.push({ label: "Изменить", icon: "edit", action: () => startEdit(first) });
+    }
+    if (first.edited || item.parts.some((part) => part.edited)) {
+      const editedPart = item.parts.find((part) => part.edited) ?? first;
+      items.push({ label: "История правок", icon: "edit", action: () => openRevisions(editedPart) });
     }
     items.push({ label: "Закрепить", icon: "pin", action: () => pinMessage(first) });
     items.push({
@@ -1112,6 +1139,7 @@
     }
     if (event.key !== "Escape") return;
     if (viewer) viewer = null;
+    else if (revisionsOverlay) revisionsOverlay = null;
     else if (document.querySelector(".menu[role=menu], .confirm, .picker")) return;
     else if (selecting) clearSelection();
     else if (searchOpen) closeSearch();
@@ -1558,6 +1586,42 @@
     onconfirm={doBurn}
     oncancel={() => (confirmBurn = null)}
   />
+{/if}
+
+{#if revisionsOverlay}
+  <div class="revisions" role="dialog" aria-label="История правок">
+    <button class="revisions-backdrop" aria-label="Закрыть" onclick={() => (revisionsOverlay = null)}></button>
+    <div class="revisions-box">
+      <div class="revisions-head">
+        <h2>История правок</h2>
+        <button class="ghost" onclick={() => (revisionsOverlay = null)}>Закрыть</button>
+      </div>
+      {#if revisionsOverlay.loading}
+        <p class="revisions-note">Загрузка…</p>
+      {:else if revisionsOverlay.error}
+        <p class="revisions-note error">{revisionsOverlay.error}</p>
+      {:else if revisionsOverlay.items.length === 0}
+        <p class="revisions-note">Сохранённых версий пока нет — история пополняется при новых правках.</p>
+      {:else}
+        <div class="revisions-list">
+          {#each revisionsOverlay.items as revision, index (index)}
+            <div class="revision">
+              <span class="revision-date">{formatDay(revision.savedAt)} · {formatTime(revision.savedAt)}</span>
+              <span class="revision-text"
+                ><RichText
+                  text={revision.text}
+                  entities={revision.entities}
+                  onlink={openLink}
+                  onmention={(username) => onopenchat({ username })}
+                  onmentionid={(id) => onopenchat({ id })}
+                /></span
+              >
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  </div>
 {/if}
 
 {#if viewer}
@@ -2654,5 +2718,80 @@
     background: rgb(255 255 255 / 12%);
     color: #fff;
     font-weight: 400;
+  }
+
+  /* Edit-history overlay: the Confirm modal pattern (backdrop + raised box). */
+  .revisions {
+    position: fixed;
+    inset: 0;
+    z-index: 35;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .revisions-backdrop {
+    position: absolute;
+    inset: 0;
+    border: none;
+    border-radius: 0;
+    background: rgb(0 0 0 / 45%);
+  }
+
+  .revisions-box {
+    position: relative;
+    width: min(480px, calc(100% - 32px));
+    max-height: min(560px, calc(100% - 64px));
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 20px 22px;
+    border-radius: 12px;
+    background: var(--bg-raised);
+    box-shadow: 0 10px 40px rgb(0 0 0 / 50%);
+  }
+
+  .revisions-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .revisions-head h2 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 600;
+  }
+
+  .revisions-note {
+    margin: 0;
+    color: var(--text-dim);
+  }
+
+  .revisions-list {
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .revision {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg);
+  }
+
+  .revision-date {
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+
+  .revision-text {
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
   }
 </style>

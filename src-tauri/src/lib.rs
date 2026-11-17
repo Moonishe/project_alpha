@@ -161,6 +161,7 @@ pub fn run() {
             commands::ghost_typing_exceptions,
             commands::chat_receipts,
             commands::contact_last_seen,
+            commands::message_revisions,
             commands::burn_ephemeral,
         ])
         .build(tauri::generate_context!())

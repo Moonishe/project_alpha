@@ -890,38 +890,111 @@ pub fn load_messages(
     )?;
     stmt.query_map(
         params![peer_id, before_id.unwrap_or(i32::MAX), limit as i64],
-        |row| {
-            Ok(MessageRow {
-                id: row.get(0)?,
-                peer_id: row.get(1)?,
-                sender_id: row.get(2)?,
-                sender_name: row.get(3)?,
-                date: row.get(4)?,
-                text: row.get(5)?,
-                kind: row.get(6)?,
-                outgoing: row.get(7)?,
-                edited: row.get(8)?,
-                image_w: row.get(9)?,
-                image_h: row.get(10)?,
-                file_name: row.get(11)?,
-                file_size: row.get(12)?,
-                playable: row.get(13)?,
-                grouped_id: row.get(14)?,
-                reactions: decode_reactions(&row.get::<_, String>(15)?),
-                reply_to_id: row.get(16)?,
-                entities: serde_json::from_str(&row.get::<_, String>(17)?).unwrap_or_default(),
-                web: row
-                    .get::<_, Option<String>>(18)?
-                    .and_then(|text| serde_json::from_str(&text).ok()),
-                duration: row.get(19)?,
-                ephemeral: row.get(20)?,
-                deleted: row.get(21)?,
-                deleted_at: row.get(22)?,
-                media_path: row.get(23)?,
-                stripped: row.get(24)?,
-            })
-        },
+        map_message_row,
     )?
+    .collect()
+}
+
+/// The shared column mapping of the message queries (load and single-row
+/// lookup must decode identically — the edit-history path compares an old
+/// row against the incoming one field by field).
+fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
+    Ok(MessageRow {
+        id: row.get(0)?,
+        peer_id: row.get(1)?,
+        sender_id: row.get(2)?,
+        sender_name: row.get(3)?,
+        date: row.get(4)?,
+        text: row.get(5)?,
+        kind: row.get(6)?,
+        outgoing: row.get(7)?,
+        edited: row.get(8)?,
+        image_w: row.get(9)?,
+        image_h: row.get(10)?,
+        file_name: row.get(11)?,
+        file_size: row.get(12)?,
+        playable: row.get(13)?,
+        grouped_id: row.get(14)?,
+        reactions: decode_reactions(&row.get::<_, String>(15)?),
+        reply_to_id: row.get(16)?,
+        entities: serde_json::from_str(&row.get::<_, String>(17)?).unwrap_or_default(),
+        web: row
+            .get::<_, Option<String>>(18)?
+            .and_then(|text| serde_json::from_str(&text).ok()),
+        duration: row.get(19)?,
+        ephemeral: row.get(20)?,
+        deleted: row.get(21)?,
+        deleted_at: row.get(22)?,
+        media_path: row.get(23)?,
+        stripped: row.get(24)?,
+    })
+}
+
+/// One cached message by its primary key, or `None` when it is not cached.
+/// The edit-history path reads the OLD row through this before the upsert
+/// overwrites it.
+pub fn get_message(conn: &Connection, peer_id: i64, id: i32) -> Option<MessageRow> {
+    conn.prepare_cached(
+        "SELECT id, peer_id, sender_id, sender_name, date, text, kind, outgoing, edited,
+                image_w, image_h, file_name, file_size, playable, grouped_id, reactions, reply_to_id, entities, web, duration,
+                ephemeral, deleted, deleted_at, media_path, stripped
+         FROM messages WHERE peer_id = ?1 AND id = ?2",
+    )
+    .ok()?
+    .query_row(params![peer_id, id], map_message_row)
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// One archived version of a message, as it was BEFORE an edit (AyuMode
+/// edit history). `date` is the message's own date at that version;
+/// `savedAt` is when the edit was observed locally.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Revision {
+    pub text: String,
+    pub entities: Vec<Entity>,
+    pub date: i64,
+    pub saved_at: i64,
+}
+
+/// Archives the previous version of a message before an edit overwrites it.
+pub fn save_revision(
+    conn: &Connection,
+    peer_id: i64,
+    message_id: i32,
+    text: &str,
+    entities_json: &str,
+    date: i64,
+    saved_at: i64,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO edited_message (peer_id, message_id, text, entities, date, saved_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![peer_id, message_id, text, entities_json, date, saved_at])?;
+    Ok(())
+}
+
+/// The archived versions of one message, newest first.
+pub fn load_revisions(
+    conn: &Connection,
+    peer_id: i64,
+    message_id: i32,
+) -> rusqlite::Result<Vec<Revision>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT text, entities, date, saved_at FROM edited_message
+         WHERE peer_id = ?1 AND message_id = ?2 ORDER BY saved_at DESC",
+    )?;
+    stmt.query_map(params![peer_id, message_id], |row| {
+        Ok(Revision {
+            text: row.get(0)?,
+            entities: serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or_default(),
+            date: row.get(2)?,
+            saved_at: row.get(3)?,
+        })
+    })?
     .collect()
 }
 
@@ -1545,5 +1618,43 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].deleted, "flag survives a fresh network row");
         assert!(rows[0].deleted_at.is_some());
+    }
+
+    #[test]
+    fn revisions_roundtrip_newest_first() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+
+        // Nothing archived yet, and an unknown message has no history.
+        assert!(load_revisions(&conn, 7, 1).unwrap().is_empty());
+
+        let entities = vec![Entity { kind: "bold".into(), offset: 0, length: 2, target: None }];
+        let json = serde_json::to_string(&entities).unwrap();
+        save_revision(&conn, 7, 1, "first", &json, 100, 500).unwrap();
+        save_revision(&conn, 7, 1, "second", "[]", 100, 900).unwrap();
+        // Another message's revision must not leak into this one's history.
+        save_revision(&conn, 7, 2, "other", "[]", 100, 700).unwrap();
+
+        let revisions = load_revisions(&conn, 7, 1).unwrap();
+        assert_eq!(revisions.len(), 2);
+        assert_eq!(revisions[0].text, "second", "newest first");
+        assert_eq!(revisions[0].saved_at, 900);
+        assert_eq!(revisions[1].text, "first");
+        assert_eq!(revisions[1].entities, entities, "entities decode from JSON");
+        assert_eq!(revisions[1].date, 100);
+        assert!(load_revisions(&conn, 8, 1).unwrap().is_empty(), "per-peer");
+    }
+
+    #[test]
+    fn get_message_reads_one_row_by_primary_key() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[message(3), message(4)]).unwrap();
+
+        // The single-row lookup decodes exactly like the page load.
+        assert_eq!(get_message(&conn, 7, 3), Some(message(3)));
+        assert_eq!(get_message(&conn, 7, 4), Some(message(4)));
+        assert_eq!(get_message(&conn, 7, 99), None);
+        assert_eq!(get_message(&conn, 8, 3), None);
     }
 }

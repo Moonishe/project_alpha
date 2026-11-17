@@ -175,6 +175,16 @@ export type ReadReceipt = { maxId: number; at: number };
 /** AyuMode last-seen: a peer's last recorded online status. */
 export type LastSeen = { kind: string; at: number };
 
+/** AyuMode edit history: one archived previous version of a message. */
+export type Revision = {
+  text: string;
+  entities: Entity[];
+  /** The message's own date at that version (unix seconds). */
+  date: number;
+  /** When the edit was observed locally (unix seconds). */
+  savedAt: number;
+};
+
 /** Online right now (an "online" status expires on its own). */
 export function isOnline(presence: Presence | null | undefined, now: number): boolean {
   return presence?.kind === "online" && presence.at > now;
@@ -424,6 +434,9 @@ export const api = {
   /** AyuMode last-seen: the last recorded online status of a peer. */
   contactLastSeen: (peerId: number) =>
     invoke<LastSeen | null>("contact_last_seen", { peerId }),
+  /** AyuMode edit history: archived previous versions, newest first. */
+  messageRevisions: (peerId: number, messageId: number) =>
+    invoke<Revision[]>("message_revisions", { peerId, messageId }),
   /** Burns a self-destructing message (irreversible; confirm in the UI). */
   burnEphemeral: (peerId: number, messageId: number) =>
     invoke<void>("burn_ephemeral", { peerId, messageId }),
