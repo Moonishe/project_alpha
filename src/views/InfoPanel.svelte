@@ -5,6 +5,7 @@
     api,
     describeError,
     formatDay,
+    formatCount,
     formatFileSize,
     messageFileUrl,
     messageImageUrl,
@@ -115,10 +116,10 @@
     if (info.kind === "saved") return "Избранное";
     if (info.members == null) return info.kind === "channel" ? "Канал" : "Группа";
     const n = info.members;
-    const fmt = n.toLocaleString("ru");
+    const fmt = formatCount(n);
     if (info.kind === "channel") return `${fmt} ${plural(n, "подписчик", "подписчика", "подписчиков")}`;
     const text = `${fmt} ${plural(n, "участник", "участника", "участников")}`;
-    return info.online ? `${text}, ${info.online.toLocaleString("ru")} в сети` : text;
+    return info.online ? `${text}, ${formatCount(info.online)} в сети` : text;
   });
 
   const isGroupLike = $derived(info?.kind === "group" || info?.kind === "channel");
@@ -425,7 +426,7 @@
               event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
             }}
           >
-            {tab.label} <span class="count">{tab.count}</span>
+            {tab.label} <span class="count">{formatCount(tab.count)}</span>
           </button>
         {/each}
       </div>

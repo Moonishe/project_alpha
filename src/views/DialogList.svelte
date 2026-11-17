@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { dialogTitle, formatListDate, isOnline, previewText, type Dialog, typingText, type TypingState, api, kindLabel, type FoundMessage, inFolder, type Folder } from "../lib/ipc";
+  import { dialogTitle, formatCount, formatListDate, isOnline, previewText, type Dialog, typingText, type TypingState, api, kindLabel, type FoundMessage, inFolder, type Folder } from "../lib/ipc";
   import { openMenu } from "../lib/menu.svelte";
   import VirtualList from "../lib/VirtualList.svelte";
   import Avatar from "../lib/Avatar.svelte";
@@ -421,7 +421,7 @@
       <button class="tab" class:on={folderId === 0} onclick={() => chooseFolder(0)}>Все чаты</button>
       {#each folders as f (f.id)}
         <button class="tab" class:on={folderId === f.id} onclick={() => chooseFolder(f.id)}>
-          {f.title}{#if folderUnread[f.id] > 0}<span class="tab-badge">{folderUnread[f.id]}</span>{/if}
+          {f.title}{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatCount(folderUnread[f.id])}</span>{/if}
         </button>
       {/each}
     </div>
@@ -447,7 +447,7 @@
       {#if !compact}
         <span class="body">
           <span class="title">Архив</span>
-          <span class="preview">{archivedCount} {chatsWord(archivedCount)}</span>
+          <span class="preview">{formatCount(archivedCount)} {chatsWord(archivedCount)}</span>
         </span>
       {/if}
     </button>

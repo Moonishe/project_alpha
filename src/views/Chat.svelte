@@ -9,6 +9,7 @@
     deletedMediaUrl,
     dialogTitle,
     formatDay,
+    formatCount,
     formatDuration,
     toMarkup,
     formatFileSize,
@@ -18,6 +19,7 @@
     isOnline,
     mergeEditedMessage,
     presenceText,
+    setShowSeconds,
     kindLabel,
     messageFileUrl,
     type Dialog,
@@ -829,6 +831,7 @@
       saveTtl = prefs.saveTtl;
       stripOnPaste = prefs.stripTrackingOnPaste;
       setTrackingSettings({ onOpen: prefs.stripTrackingOnOpen, onPaste: prefs.stripTrackingOnPaste });
+      setShowSeconds(prefs.showSeconds);
     } catch {
       // Off is the safe fallback: a deleted row disappears as in plain Telegram.
     }
@@ -1446,7 +1449,7 @@
                           }}
                           >{#if reaction.emoji.startsWith(CUSTOM)}<CustomEmoji
                               id={reaction.emoji.slice(CUSTOM.length)}
-                            />{:else if reaction.emoji === PAID}⭐{:else}{reaction.emoji || "✨"}{/if}{#if reaction.count > 1}<b>{reaction.count}</b>{/if}</button
+                            />{:else if reaction.emoji === PAID}⭐{:else}{reaction.emoji || "✨"}{/if}{#if reaction.count > 1}<b>{formatCount(reaction.count)}</b>{/if}</button
                         >
                       {/each}
                     </div>
