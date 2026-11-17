@@ -34,7 +34,8 @@ export type UiError = {
   waitSeconds: number | null;
 };
 
-/** Mirrors `AppSettings` in src-tauri/src/settings.rs; all off by default. */
+/** Mirrors `AppSettings` in src-tauri/src/settings.rs; privacy off by
+ * default, the display features on (local pins opt-in). */
 export type AppSettings = {
   ghostRead: boolean;
   ghostTyping: boolean;
@@ -42,6 +43,12 @@ export type AppSettings = {
   saveDeleted: boolean;
   saveTtl: boolean;
   cacheRemovedChats: boolean;
+  stripTrackingOnOpen: boolean;
+  stripTrackingOnPaste: boolean;
+  dateOfForwardedMsg: boolean;
+  showResultsBeforeVoting: boolean;
+  unlimitedPins: boolean;
+  showSeconds: boolean;
   proxyUrl: string;
 };
 
