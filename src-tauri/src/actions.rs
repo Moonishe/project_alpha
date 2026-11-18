@@ -71,6 +71,37 @@ pub async fn archive(tg: &Telegram, peer_id: i64, archived: bool) -> Result<(), 
     Ok(())
 }
 
+const CLEAR_HISTORY_MAX_STEPS: usize = 256;
+
+/// Drives Telegram's paginated clear operation to a confirmed terminal
+/// offset. The bound protects against pathological servers; reaching it (or
+/// seeing the same positive offset twice) is explicitly incomplete so the
+/// caller cannot purge the local copy and report a false success.
+async fn clear_history_until_done<F, Fut>(mut invoke: F) -> Result<(), UiError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<i32, UiError>>,
+{
+    let mut previous_offset = None;
+    for _ in 0..CLEAR_HISTORY_MAX_STEPS {
+        let offset = invoke().await?;
+        if offset <= 0 {
+            return Ok(());
+        }
+        if previous_offset == Some(offset) {
+            return Err(UiError::new(
+                "CLEAR_HISTORY_INCOMPLETE",
+                "the server made no progress while clearing history",
+            ));
+        }
+        previous_offset = Some(offset);
+    }
+    Err(UiError::new(
+        "CLEAR_HISTORY_INCOMPLETE",
+        "clearing history did not finish within the safety limit",
+    ))
+}
+
 /// Empties the chat for the user only. Not available for channels.
 pub async fn clear_history(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
     let handles = tg.handles().await?;
@@ -86,14 +117,14 @@ pub async fn clear_history(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
         min_date: None,
         max_date: None,
     };
-    // Large chats are cleared in steps; repeat until nothing is left.
-    for _ in 0..50 {
+    // Large chats are cleared in steps; only a terminal offset confirms that
+    // the server-side wipe is complete.
+    clear_history_until_done(|| async {
         let tl::enums::messages::AffectedHistory::History(done) =
             handles.client.invoke(&request).await?;
-        if done.offset <= 0 {
-            break;
-        }
-    }
+        Ok(done.offset)
+    })
+    .await?;
     with_db(&handles.db, |conn| {
         // Chat caching keeps the local copy: the server-side wipe must not
         // take the readable history with it.
@@ -247,13 +278,17 @@ pub async fn edit_message(
     message_id: i32,
     text: &str,
 ) -> Result<(), UiError> {
-    let text = text.trim();
-    if text.is_empty() {
+    // Validate what Telegram will actually receive: markup delimiters do not
+    // count toward the text limit, and delimiters alone are an empty message.
+    let (plain, entities) = crate::markup::parse(text.trim());
+    if plain.trim().is_empty() {
         return Err(UiError::new("MESSAGE_EMPTY", "message is empty"));
+    }
+    if plain.encode_utf16().count() > 4096 {
+        return Err(UiError::new("MESSAGE_TOO_LONG", "message is too long"));
     }
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
-    let (plain, entities) = crate::markup::parse(text);
     let message = grammers_client::message::InputMessage::new()
         .text(plain)
         .fmt_entities(entities);
@@ -969,7 +1004,76 @@ pub async fn search_global(
 
 #[cfg(test)]
 mod tests {
-    use super::send_voice;
+    use super::{clear_history_until_done, edit_message, send_voice};
+
+    #[tokio::test]
+    async fn clear_history_continues_beyond_fifty_steps() {
+        let mut offsets: std::collections::VecDeque<i32> = (0..=51).rev().collect();
+        let mut calls = 0;
+        clear_history_until_done(|| {
+            calls += 1;
+            let offset = offsets.pop_front().expect("a response for every call");
+            async move { Ok(offset) }
+        })
+        .await
+        .expect("the final zero offset completes the clear");
+        assert_eq!(calls, 52);
+    }
+
+    #[tokio::test]
+    async fn clear_history_rejects_a_stagnant_offset() {
+        let mut offsets = std::collections::VecDeque::from([7, 7]);
+        let mut calls = 0;
+        let err = clear_history_until_done(|| {
+            calls += 1;
+            let offset = offsets.pop_front().expect("a response for every call");
+            async move { Ok(offset) }
+        })
+        .await
+        .expect_err("an unchanged offset must not spin forever");
+        assert_eq!(err.code, "CLEAR_HISTORY_INCOMPLETE");
+        assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn clear_history_cap_is_an_explicit_incomplete_error() {
+        let mut next = 1000;
+        let err = clear_history_until_done(|| {
+            next -= 1;
+            let offset = next;
+            async move { Ok(offset) }
+        })
+        .await
+        .expect_err("the safety cap must not look like success");
+        assert_eq!(err.code, "CLEAR_HISTORY_INCOMPLETE");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn edit_rejects_markup_whose_plain_text_is_empty() {
+        let dir = std::env::temp_dir().join(format!("oxigram-edit-empty-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let err = edit_message(&tg, 1, 1, "****")
+            .await
+            .expect_err("markup-only input has no message text");
+        assert_eq!(err.code, "MESSAGE_EMPTY");
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn edit_checks_the_utf16_length_of_plain_text() {
+        let dir = std::env::temp_dir().join(format!("oxigram-edit-length-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let too_long = "😀".repeat(2049);
+        let err = edit_message(&tg, 1, 1, &too_long)
+            .await
+            .expect_err("4098 UTF-16 units exceed Telegram's limit");
+        assert_eq!(err.code, "MESSAGE_TOO_LONG");
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The recording is rejected before any network is touched: a cancelled
     /// recorder must not dial Telegram. The parse-level check is the part a
