@@ -38,13 +38,47 @@
   let asPhoto = $state(true);
   let caption = $state("");
 
-  // Previews only for pictures; revoked when the dialog closes.
-  const previews = $derived(
-    files.map((file) => (PHOTO_TYPES.has(file.type) ? URL.createObjectURL(file) : null)),
-  );
+  // Previews only for pictures; revoked when the dialog closes. Decoded at a
+  // thumbnail size, not the full resolution (a 4000x3000 photo would otherwise
+  // decode a ~48MB bitmap per preview).
+  let previews = $state<(string | null)[]>([]);
   $effect(() => {
-    const urls = previews;
-    return () => urls.forEach((url) => url && URL.revokeObjectURL(url));
+    let current = true;
+    const urls: (string | null)[] = [];
+    const make = async (file: File, index: number) => {
+      if (!PHOTO_TYPES.has(file.type)) return;
+      if (typeof createImageBitmap !== "function") {
+        const url = URL.createObjectURL(file);
+        urls[index] = url;
+        if (current) previews = [...urls];
+        return;
+      }
+      try {
+        const bitmap = await createImageBitmap(file, { resizeWidth: 128, resizeQuality: "high" });
+        const canvas = document.createElement("canvas");
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        canvas.toBlob((out) => {
+          if (out) {
+            const url = URL.createObjectURL(out);
+            urls[index] = url;
+            if (current) previews = [...urls];
+          }
+        }, "image/jpeg", 0.8);
+      } catch {
+        const url = URL.createObjectURL(file);
+        urls[index] = url;
+        if (current) previews = [...urls];
+      }
+    };
+    previews = [];
+    files.forEach((file, index) => void make(file, index));
+    return () => {
+      current = false;
+      urls.forEach((url) => url && URL.revokeObjectURL(url));
+    };
   });
 
   /** Russian plural for «файл»: 1 файл, 2–4 файла, 5+ файлов (11–14 — файлов). */
