@@ -19,6 +19,8 @@
     hasOwnMessageIds,
     isOnline,
     mergeEditedMessage,
+    mergeHistoryPage,
+    invalidateMessageMedia,
     presenceText,
     setShowSeconds,
     startAccountJob,
@@ -27,6 +29,7 @@
     type AccountJob,
     type AppSettings,
     type Dialog,
+    type DraftUpdate,
     type Message,
     type Revision,
     type TypingAction,
@@ -76,8 +79,8 @@
     onjumped: () => void;
     /** Unsent text left in this chat earlier. */
     initialDraft?: string;
-    /** Called with the unsent text when the chat is closed. */
-    ondraft: (text: string) => void;
+    /** Legacy text first while Main migrates; the second argument is the immutable captured draft payload. */
+    ondraft: (text: string, update?: DraftUpdate) => void;
     /** Open another chat: by @username (mentions, t.me links) or by ID. */
     onopenchat: (target: { username?: string; id?: number }) => void;
     /** The user wants to forward these messages of this chat. */
@@ -163,8 +166,6 @@
   let error = $state("");
   // svelte-ignore state_referenced_locally
   let draft = $state(initialDraft);
-  // Whatever is left unsent stays with this chat, as in Telegram.
-  $effect(() => () => ondraft(draft));
   /** First unread message when the chat was opened, marked with a divider. */
   let unreadFrom = $state<number | null>(null);
   let sending = $state(false);
@@ -711,24 +712,32 @@
   /** Burns the confirmed self-destructing messages; the server then removes
    * them (the deletion event mirrors the local state, as with any delete). */
   async function doBurn() {
-    const job = confirmBurn;
+    const job = startAccountJob(accountSlot);
+    const confirmation = confirmBurn;
+    if (!confirmation || !jobLive(job)) return;
     confirmBurn = null;
-    if (!job) return;
     // Only successfully burned ids leave the UI: a failed burn stays on
     // the server, and hiding it would be a lie until the next sync.
-    job.ids.forEach((id) => burning.add(id));
+    confirmation.ids.forEach((id) => burning.add(id));
     const burned: { id: number; path: string | null }[] = [];
-    for (const id of job.ids) {
+    for (const id of confirmation.ids) {
+      // Burning is irreversible. Revalidate the captured account/epoch before
+      // EVERY RPC: a switch between two ids must stop the remaining burns.
+      if (!jobLive(job)) return;
       try {
-        const path = await api.burnEphemeral(peerId, id);
+        const path = await api.burnEphemeral(peerId, id, accountSlot);
+        if (!jobLive(job)) return;
         burned.push({ id, path });
       } catch (err) {
+        if (!jobLive(job)) return;
         error = describeError(err);
       }
     }
-    // Failed burns stay live: release their guard so later events apply.
+    // One synchronous publish block: account epoch cannot change between the
+    // guard and these mutations, so no result can leak into a new chat.
+    if (!jobLive(job)) return;
     const burnedIds = new Set(burned.map((b) => b.id));
-    job.ids.forEach((id) => {
+    confirmation.ids.forEach((id) => {
       if (!burnedIds.has(id)) burning.delete(id);
     });
     if (burned.length > 0) {
@@ -773,9 +782,11 @@
   let pinned = $state<Message | null>(null);
   let pinnedHidden = $state(false);
 
-  async function loadPinned() {
+  async function loadPinned(job = startAccountJob(accountSlot)) {
+    if (!jobLive(job)) return;
     try {
       const [latest] = await api.sharedMedia(peerId, "pinned", null, 1);
+      if (!jobLive(job)) return;
       pinned = latest ?? null;
       pinnedHidden = false;
     } catch {
@@ -904,8 +915,9 @@
     return count === 2 || count === 4 ? 2 : 3;
   }
 
-  async function scrollToBottom() {
+  async function scrollToBottom(job?: AccountJob) {
     await tick();
+    if (destroyed || (job && !jobLive(job))) return;
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
     atBottom = true;
     unseen = 0;
@@ -915,7 +927,12 @@
   // calling the API under the NEW active account (a cross-account read/send).
   let destroyed = false;
   onDestroy(() => {
+    // A same-account chat close flushes synchronously. Logout/account switch
+    // invalidates draftJob first, so an unmount cannot resurrect a purged draft.
+    flushDraft();
     destroyed = true;
+    if (draftTimer !== null) clearTimeout(draftTimer);
+    draftTimer = null;
   });
 
   /** A switch invalidates the account epoch; unmount invalidates local work. */
@@ -923,15 +940,49 @@
     return !destroyed && accountJobIsCurrent(job);
   }
 
+  const draftJob = startAccountJob(accountSlot);
+  let draftRevision = 0;
+  let draftTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function publishDraft(text: string, revision: number) {
+    if (destroyed || !accountJobIsCurrent(draftJob)) return;
+    const update: DraftUpdate = { slot: accountSlot, peerId, text, revision };
+    // Transitional ABI: current Main consumes the first argument; its scoped
+    // follow-up switches to `update` and drops mutable chatSlot/chatPeer.
+    ondraft(text, update);
+  }
+
+  function flushDraft() {
+    if (draftTimer !== null) clearTimeout(draftTimer);
+    draftTimer = null;
+    publishDraft(draft, draftRevision);
+  }
+
+  $effect(() => {
+    const text = draft;
+    const revision = ++draftRevision;
+    if (draftTimer !== null) clearTimeout(draftTimer);
+    draftTimer = null;
+    if (destroyed || !accountJobIsCurrent(draftJob)) return;
+    draftTimer = setTimeout(() => {
+      draftTimer = null;
+      publishDraft(text, revision);
+    }, 400);
+  });
+
   // Ids with a burn in flight: the server's deletion event can arrive BEFORE
   // the burn response returns the preserved path, so applyDeletion must not
   // drop the row out from under the pending chip.
   let burning = new Set<number>();
 
   async function markRead() {
-    if (destroyed) return;
+    const job = startAccountJob(accountSlot);
+    // Check immediately before the RPC: an await earlier in open() must not
+    // send a receipt after the window was hidden or the account switched.
+    if (!jobLive(job) || document.visibilityState !== "visible" || !document.hasFocus()) return;
     try {
       await api.markRead(peerId);
+      if (!jobLive(job)) return;
       onread(peerId);
     } catch {
       // Not worth interrupting the user: the next open tries again.
@@ -939,19 +990,27 @@
   }
 
   async function open() {
-    loadPinned();
+    const job = startAccountJob(accountSlot);
+    if (!jobLive(job)) return;
+    loadPinned(job);
+    if (!jobLive(job)) return;
     api.allowedReactions(peerId).then(
-      (list) => (allowed = list),
+      (list) => {
+        if (jobLive(job)) allowed = list;
+      },
       () => {},
     );
-    if (dialog.kind === "user") {
+    if (dialog.kind === "user" && jobLive(job)) {
       api.chatReceipts(peerId, 1).then(
-        (list) => (readAt = list[0]?.at ?? null),
+        (list) => {
+          if (jobLive(job)) readAt = list[0]?.at ?? null;
+        },
         () => {},
       );
     }
     try {
       const prefs = await api.getSettings();
+      if (!jobLive(job)) return;
       saveDeleted = prefs.saveDeleted;
       saveTtl = prefs.saveTtl;
       ghostRead = prefs.ghostRead;
@@ -963,17 +1022,21 @@
     } catch {
       // Off is the safe fallback: a deleted row disappears as in plain Telegram.
     }
+    if (!jobLive(job)) return;
     try {
-      messages = (await api.cachedHistory(peerId, null, PAGE)).reverse();
-      if (destroyed) return;
-      await scrollToBottom();
+      const cached = await api.cachedHistory(peerId, null, PAGE);
+      if (!jobLive(job)) return;
+      messages = cached.reverse();
+      await scrollToBottom(job);
+      if (!jobLive(job)) return;
     } catch {
       // The cache is only a head start; the network load below reports errors.
     }
+    if (!jobLive(job)) return;
     try {
       const fresh = (await api.history(peerId, null, PAGE)).reverse();
-      if (destroyed) return;
-      messages = fresh;
+      if (!jobLive(job)) return;
+      messages = mergeHistoryPage(messages, fresh);
       reachedStart = fresh.length < PAGE;
       // With unread messages, start at the first of them, as Telegram does.
       const incoming = fresh.filter((message) => !message.outgoing);
@@ -982,21 +1045,22 @@
       }
       if (unreadFrom !== null && dialog.unread < incoming.length + 1) {
         await tick();
+        if (!jobLive(job)) return;
         const divider = content?.querySelector<HTMLElement>(".unread-divider");
         if (divider && scroller) {
           scroller.scrollTop = divider.offsetTop - 12;
           atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < BOTTOM_MARGIN;
         } else {
-          await scrollToBottom();
+          await scrollToBottom(job);
         }
       } else {
-        await scrollToBottom();
+        await scrollToBottom(job);
       }
-      if (dialog.unread > 0) markRead();
+      if (jobLive(job) && dialog.unread > 0) markRead();
     } catch (err) {
-      error = describeError(err);
+      if (jobLive(job)) error = describeError(err);
     } finally {
-      loading = false;
+      if (jobLive(job)) loading = false;
     }
   }
 
@@ -1352,6 +1416,7 @@
 
 <!-- Capture phase: runs before a menu or modal closes itself and leaves the DOM. -->
 <svelte:window
+  onpagehide={flushDraft}
   onkeydowncapture={(event) => {
     // Ctrl+F searches this chat, as in Telegram Desktop.
     if ((event.ctrlKey || event.metaKey) && event.code === "KeyF" && !event.shiftKey) {
@@ -1755,7 +1820,7 @@
     </div>
 
     {#if !atBottom}
-      <button class="to-bottom" onclick={scrollToBottom} aria-label="К последним сообщениям">
+      <button class="to-bottom" onclick={() => scrollToBottom()} aria-label="К последним сообщениям">
         {#if unseen > 0}<span class="badge">{unseen}</span>{/if}
         <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
           <path

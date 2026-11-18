@@ -638,7 +638,14 @@ pub async fn message_revisions(
 
 /// Burns a self-destructing message (irreversible; the UI confirms first).
 #[tauri::command]
-pub async fn burn_ephemeral(tg: State<'_, Telegram>, peer_id: i64, message_id: i32) -> Result<Option<String>, UiError> {
+pub async fn burn_ephemeral(
+    tg: State<'_, Telegram>,
+    _slot: String,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<Option<String>, UiError> {
+    // TODO(wave-2f backend): chats::burn_ephemeral must accept this slot and
+    // use tg.handles_for(&_slot) instead of resolving the active account.
     chats::burn_ephemeral(&tg, peer_id, message_id).await
 }
 
