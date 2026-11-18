@@ -1072,6 +1072,109 @@ async fn upload(
         .map_err(|err| UiError::new("UPLOAD_FAILED", err.to_string()))
 }
 
+const WAITING_UPLOAD_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const WAITING_UPLOAD_MAX_FILES: usize = 64;
+// Ten maximum-size album files fit; the bound stops unrelated abandoned
+// batches from accumulating without rejecting a valid largest album.
+const WAITING_UPLOAD_MAX_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct WaitingUploadMeta {
+    inserted: std::time::Instant,
+    bytes: u64,
+}
+
+fn upload_metadata(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), WaitingUploadMeta>> {
+    static METADATA: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), WaitingUploadMeta>>,
+    > = std::sync::OnceLock::new();
+    METADATA.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Chooses expired entries first, then the oldest live entries until both
+/// bounds hold. Policy is separate from the Uploaded map so adversarial ages
+/// and sizes are unit-testable without network uploads.
+fn select_upload_evictions(
+    metadata: &std::collections::HashMap<(String, String), WaitingUploadMeta>,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+    max_files: usize,
+    max_bytes: u64,
+) -> Vec<(String, String)> {
+    let mut evicted = std::collections::HashSet::new();
+    for (key, meta) in metadata {
+        if now
+            .checked_duration_since(meta.inserted)
+            .is_some_and(|age| age >= ttl)
+        {
+            evicted.insert(key.clone());
+        }
+    }
+    let mut live: Vec<_> = metadata
+        .iter()
+        .filter(|(key, _)| !evicted.contains(*key))
+        .collect();
+    live.sort_by(|(key_a, meta_a), (key_b, meta_b)| {
+        meta_a.inserted.cmp(&meta_b.inserted).then_with(|| key_a.cmp(key_b))
+    });
+    let mut bytes = live
+        .iter()
+        .fold(0_u64, |total, (_, meta)| total.saturating_add(meta.bytes));
+    let mut files = live.len();
+    let mut overflow = Vec::new();
+    for (key, meta) in live {
+        if files <= max_files && bytes <= max_bytes {
+            break;
+        }
+        files -= 1;
+        bytes = bytes.saturating_sub(meta.bytes);
+        overflow.push(key.clone());
+    }
+    evicted.extend(overflow.iter().cloned());
+    let mut ordered: Vec<_> = evicted.into_iter().collect();
+    ordered.sort_by(|a, b| {
+        metadata
+            .get(a)
+            .map(|meta| meta.inserted)
+            .cmp(&metadata.get(b).map(|meta| meta.inserted))
+            .then_with(|| a.cmp(b))
+    });
+    ordered
+}
+
+fn prune_uploads(tg: &Telegram) -> Result<(), UiError> {
+    let mut waiting = tg
+        .uploads
+        .lock()
+        .map_err(|_| UiError::internal("uploads lock is poisoned"))?;
+    let mut metadata = upload_metadata()
+        .lock()
+        .map_err(|_| UiError::internal("upload metadata lock is poisoned"))?;
+    // Entries inserted outside upload_file have no honest age/size. Discard
+    // them rather than letting untracked uploads bypass every bound.
+    let untracked: Vec<_> = waiting
+        .keys()
+        .filter(|key| !metadata.contains_key(*key))
+        .cloned()
+        .collect();
+    for key in untracked {
+        waiting.remove(&key);
+    }
+    metadata.retain(|key, _| waiting.contains_key(key));
+    for key in select_upload_evictions(
+        &metadata,
+        std::time::Instant::now(),
+        WAITING_UPLOAD_TTL,
+        WAITING_UPLOAD_MAX_FILES,
+        WAITING_UPLOAD_MAX_BYTES,
+    ) {
+        waiting.remove(&key);
+        metadata.remove(&key);
+    }
+    Ok(())
+}
+
 /// Uploads one file of an album and keeps it until `send_album` asks for it.
 pub async fn upload_file(
     tg: &Telegram,
@@ -1081,11 +1184,27 @@ pub async fn upload_file(
     bytes: &[u8],
 ) -> Result<(), UiError> {
     let handles = tg.handles_for(slot).await?;
+    prune_uploads(tg)?;
     let uploaded = upload(&handles, name, token, bytes).await?;
-    tg.uploads
-        .lock()
-        .map_err(|_| UiError::internal("uploads lock is poisoned"))?
-        .insert(crate::tg::upload_key(&handles.slot, token), uploaded);
+    let key = crate::tg::upload_key(&handles.slot, token);
+    {
+        let mut waiting = tg
+            .uploads
+            .lock()
+            .map_err(|_| UiError::internal("uploads lock is poisoned"))?;
+        let mut metadata = upload_metadata()
+            .lock()
+            .map_err(|_| UiError::internal("upload metadata lock is poisoned"))?;
+        waiting.insert(key.clone(), uploaded);
+        metadata.insert(
+            key,
+            WaitingUploadMeta {
+                inserted: std::time::Instant::now(),
+                bytes: bytes.len() as u64,
+            },
+        );
+    }
+    prune_uploads(tg)?;
     Ok(())
 }
 
@@ -1153,8 +1272,13 @@ pub fn discard_uploads(tg: &Telegram, slot: &str, tokens: &[String]) -> Result<(
         .uploads
         .lock()
         .map_err(|_| UiError::internal("uploads lock is poisoned"))?;
+    let mut metadata = upload_metadata()
+        .lock()
+        .map_err(|_| UiError::internal("upload metadata lock is poisoned"))?;
     for token in tokens {
-        waiting.remove(&crate::tg::upload_key(slot, token));
+        let key = crate::tg::upload_key(slot, token);
+        waiting.remove(&key);
+        metadata.remove(&key);
     }
     Ok(())
 }
@@ -1228,6 +1352,7 @@ pub async fn send_album(
     // available for a corrected retry.
     let handles = tg.handles_for(slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
+    prune_uploads(tg)?;
     let mut job = AlbumJobGuard::ready(
         tg,
         &handles.slot,
@@ -1238,7 +1363,14 @@ pub async fn send_album(
             .uploads
             .lock()
             .map_err(|_| UiError::internal("uploads lock is poisoned"))?;
-        drain_ready_uploads(&mut waiting, &handles.slot, &items)?
+        let mut metadata = upload_metadata()
+            .lock()
+            .map_err(|_| UiError::internal("upload metadata lock is poisoned"))?;
+        let uploaded = drain_ready_uploads(&mut waiting, &handles.slot, &items)?;
+        for item in &items {
+            metadata.remove(&crate::tg::upload_key(&handles.slot, &item.token));
+        }
+        uploaded
     };
     job.start_sending();
 
@@ -1539,10 +1671,11 @@ pub async fn search_global(
 #[cfg(test)]
 mod tests {
     use super::{
-        AlbumItem, AlbumJobGuard, AlbumJobState, SendEcho, accepted_pending_row,
+        AlbumItem, AlbumJobGuard, AlbumJobState, SendEcho, WaitingUploadMeta, accepted_pending_row,
         cache_sent_rows_with, classify_send_response, clear_history_until_done, discard_uploads,
-        drain_ready_uploads, edit_message, invoke_accepted, raw_uploaded_document, send_file,
-        send_voice, validate_album_items, OutgoingFile,
+        drain_ready_uploads, edit_message, invoke_accepted, raw_uploaded_document,
+        select_upload_evictions, send_file, send_voice, upload_metadata, validate_album_items,
+        OutgoingFile,
     };
 
     fn updates_response(updates: Vec<grammers_client::tl::enums::Update>) -> grammers_client::tl::enums::Updates {
@@ -1604,6 +1737,81 @@ mod tests {
         assert_eq!(err.code, "UPLOAD_FAILED");
         assert_eq!(waiting.len(), 1);
         assert!(waiting.contains_key(&crate::tg::upload_key("0", "present")));
+    }
+
+    #[test]
+    fn waiting_room_policy_evicts_ttl_then_oldest_size_overflow() {
+        let now = std::time::Instant::now();
+        let mut metadata = std::collections::HashMap::new();
+        for (token, age, bytes) in [("expired", 120, 1), ("old", 30, 60), ("middle", 20, 50), ("new", 10, 10)] {
+            metadata.insert(
+                crate::tg::upload_key("0", token),
+                WaitingUploadMeta {
+                    inserted: now - std::time::Duration::from_secs(age),
+                    bytes,
+                },
+            );
+        }
+        let evicted = select_upload_evictions(
+            &metadata,
+            now,
+            std::time::Duration::from_secs(60),
+            3,
+            100,
+        );
+        let evicted: std::collections::HashSet<_> = evicted.into_iter().collect();
+        assert_eq!(evicted.len(), 2);
+        assert!(evicted.contains(&crate::tg::upload_key("0", "expired")));
+        assert!(evicted.contains(&crate::tg::upload_key("0", "old")));
+    }
+
+    #[test]
+    fn waiting_room_policy_enforces_the_count_bound() {
+        let now = std::time::Instant::now();
+        let mut metadata = std::collections::HashMap::new();
+        for (token, age) in [("old", 30), ("middle", 20), ("new", 10)] {
+            metadata.insert(
+                crate::tg::upload_key("0", token),
+                WaitingUploadMeta {
+                    inserted: now - std::time::Duration::from_secs(age),
+                    bytes: 1,
+                },
+            );
+        }
+        let evicted = select_upload_evictions(
+            &metadata,
+            now,
+            std::time::Duration::from_secs(60),
+            2,
+            100,
+        );
+        assert_eq!(evicted, vec![crate::tg::upload_key("0", "old")]);
+    }
+
+    #[test]
+    fn discard_uploads_removes_metadata_only_for_the_requested_slot() {
+        let dir = std::env::temp_dir().join(format!("oxigram-upload-discard-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let now = std::time::Instant::now();
+        for slot in ["0", "1"] {
+            let key = crate::tg::upload_key(slot, "shared");
+            tg.uploads.lock().unwrap().insert(key.clone(), uploaded_file("x.jpg"));
+            upload_metadata()
+                .lock()
+                .unwrap()
+                .insert(key, WaitingUploadMeta { inserted: now, bytes: 1 });
+        }
+        discard_uploads(&tg, "0", &["shared".to_owned()]).unwrap();
+        assert!(!tg.uploads.lock().unwrap().contains_key(&crate::tg::upload_key("0", "shared")));
+        assert!(tg.uploads.lock().unwrap().contains_key(&crate::tg::upload_key("1", "shared")));
+        let metadata = upload_metadata().lock().unwrap();
+        assert!(!metadata.contains_key(&crate::tg::upload_key("0", "shared")));
+        assert!(metadata.contains_key(&crate::tg::upload_key("1", "shared")));
+        drop(metadata);
+        discard_uploads(&tg, "1", &["shared".to_owned()]).unwrap();
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
