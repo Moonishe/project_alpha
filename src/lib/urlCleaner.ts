@@ -10,6 +10,9 @@ const FILTER_URL = "https://filters.adtidy.org/extension/ublock/filters/17.txt";
 const OVERRIDE_KEY = "adguard_url_tracking_override";
 const MAX_FILTER_LENGTH = 2_000_000;
 const MAX_FILTER_RULES = 20_000;
+// JavaScript RegExp cannot be interrupted once test() starts. Keep every
+// synchronous match bounded; longer links are left byte-for-byte unchanged.
+const MAX_CLEAN_URL_LENGTH = 4096;
 
 // ---------------------------------------------------------------------------
 // Rule model (AdGuardRule.kt)
@@ -32,6 +35,80 @@ interface AdGuardRule {
   paramMatcher: ParamMatcher;
   domainInclude: string[];
   domainExclude: string[];
+}
+
+type RegexGroup = { hasQuantifier: boolean; hasAlternation: boolean };
+
+function quantifierLength(source: string, at: number): number {
+  const char = source[at];
+  if (char === "*" || char === "+" || char === "?") return 1;
+  if (char !== "{") return 0;
+  return /^\{\d+(?:,\d*)?\}/.exec(source.slice(at))?.[0].length ?? 0;
+}
+
+/**
+ * Reject the common exponential-backtracking shapes before constructing a
+ * RegExp from a remote filter. A repeated group containing either its own
+ * quantifier or alternation is not needed by the bundled list and is unsafe
+ * to run on an arbitrary URL on the UI thread.
+ */
+function hasUnsafeRegexStructure(source: string): boolean {
+  const groups: RegexGroup[] = [];
+  let inClass = false;
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i];
+    if (char === "\\") {
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (char === "]") inClass = false;
+      continue;
+    }
+    if (char === "[") {
+      inClass = true;
+      continue;
+    }
+    if (char === "(") {
+      groups.push({ hasQuantifier: false, hasAlternation: false });
+      continue;
+    }
+    if (char === ")" && groups.length > 0) {
+      const group = groups.pop()!;
+      const repeated = quantifierLength(source, i + 1) > 0;
+      if (repeated && (group.hasQuantifier || group.hasAlternation)) return true;
+      const parent = groups[groups.length - 1];
+      if (parent) {
+        parent.hasQuantifier ||= group.hasQuantifier;
+        parent.hasAlternation ||= group.hasAlternation;
+      }
+      continue;
+    }
+    const group = groups[groups.length - 1];
+    if (!group) continue;
+    if (char === "|") {
+      group.hasAlternation = true;
+      continue;
+    }
+    // The question mark in (?:...), (?=...), (?<name>...) and the other
+    // group prefixes is syntax, not a quantifier inside the group.
+    if (char === "?" && source[i - 1] === "(") continue;
+    const length = quantifierLength(source, i);
+    if (length > 0) {
+      group.hasQuantifier = true;
+      i += length - 1;
+    }
+  }
+  return false;
+}
+
+function safeRegExp(source: string, flags = ""): RegExp | null {
+  if (hasUnsafeRegexStructure(source)) return null;
+  try {
+    return new RegExp(source, flags);
+  } catch {
+    return null;
+  }
 }
 
 function paramMatches(m: ParamMatcher, name: string, value: string | null): boolean {
@@ -77,11 +154,8 @@ function parseParamSpec(spec: string | null): ParamMatcher | null {
     if (endSlash <= 0) return null;
     const body = spec.slice(1, endSlash);
     const flags = spec.slice(endSlash + 1).includes("i") ? "i" : "";
-    try {
-      return { kind: "pattern", regex: new RegExp(body, flags) };
-    } catch {
-      return null;
-    }
+    const regex = safeRegExp(body, flags);
+    return regex === null ? null : { kind: "pattern", regex };
   }
   return { kind: "literal", name: spec };
 }
@@ -159,11 +233,8 @@ function parseUrlPattern(pattern: string): UrlMatcher | null {
   if (pattern === "" || pattern === "*") return { kind: "any" };
 
   if (pattern.length >= 2 && pattern.startsWith("/") && pattern.endsWith("/")) {
-    try {
-      return { kind: "fullRegex", regex: new RegExp(pattern.slice(1, -1)) };
-    } catch {
-      return null;
-    }
+    const regex = safeRegExp(pattern.slice(1, -1));
+    return regex === null ? null : { kind: "fullRegex", regex };
   }
 
   if (!pattern.startsWith("||")) return null;
@@ -388,7 +459,9 @@ class UrlCleaner implements UrlCleanerImpl {
 
   // Arrow field: `.clean` is passed around as a bare callback (cleanTextUrls).
   clean = (url: string): string => {
-    // Only http/https, as LinkCleaner.cleanUrl gates before cleaning.
+    // Only http/https, as LinkCleaner.cleanUrl gates before cleaning. The
+    // length gate also bounds every param/host/full-URL RegExp.test below.
+    if (url.length > MAX_CLEAN_URL_LENGTH) return url;
     const colon = url.indexOf(":");
     const scheme = (colon < 0 ? "" : url.slice(0, colon)).toLowerCase();
     if (scheme !== "http" && scheme !== "https") return url;

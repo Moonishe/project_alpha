@@ -29,6 +29,18 @@ describe("AdGuard rule parser", () => {
     expect(parseFilter("||x.com^$removeparam,redirect=").ruleCount).toBe(0);
   });
 
+  it("skips a full-URL regex with a nested quantifier", () => {
+    expect(parseFilter("/(a+)+/$removeparam").ruleCount).toBe(0);
+  });
+
+  it("skips a parameter regex with a nested quantifier", () => {
+    expect(parseFilter("*$removeparam=/(?:utm_\\w+)+/").ruleCount).toBe(0);
+  });
+
+  it("skips a repeated group with ambiguous alternation", () => {
+    expect(parseFilter("/(a|aa)+/$removeparam").ruleCount).toBe(0);
+  });
+
   it("drops cosmetic rules", () => {
     expect(parseFilter("example.com##.banner").ruleCount).toBe(0);
   });
@@ -82,6 +94,13 @@ describe("UrlCleaner", () => {
   it("identity for non-http schemes", () => {
     expect(cleaner.clean("ftp://example.com/?utm_source=a")).toBe(
       "ftp://example.com/?utm_source=a",
+    );
+  });
+
+  it("leaves an oversized URL unchanged instead of running synchronous regex rules", () => {
+    const oversized = `https://example.com/${"a".repeat(10_000)}?utm_source=a`;
+    expect(parseFilter("/a+$/$removeparam\n||example.com^$removeparam=utm_source").clean(oversized)).toBe(
+      oversized,
     );
   });
 
