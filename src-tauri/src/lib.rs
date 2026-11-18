@@ -89,6 +89,8 @@ pub fn run() {
             tg::spawn_logged("connect-all", async move {
                 handle.state::<tg::Telegram>().connect_all().await;
             });
+            // Reclaim upload staging temp files abandoned by a previous session.
+            tauri::async_runtime::spawn_blocking(actions::prune_staging);
             // WAL hygiene: checkpoint every account's cache every 5 minutes
             // so the -wal sidecars stay bounded on long-running sessions.
             let handle = app.handle().clone();

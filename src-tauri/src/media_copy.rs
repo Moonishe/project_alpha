@@ -110,27 +110,33 @@ fn preservable_ids(conn: &rusqlite::Connection, peer_id: i64, ids: &[i32]) -> Ve
     if ids.is_empty() {
         return Vec::new();
     }
-    let placeholders = vec!["?"; ids.len()].join(",");
-    let sql = format!(
-        "SELECT id FROM messages
-         WHERE peer_id = ? AND id IN ({placeholders}) AND media_path IS NULL AND ephemeral = 0
-           AND kind IN ('photo', 'video', 'voice', 'audio', 'sticker', 'gif', 'round')"
-    );
-    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 1);
-    params.push(&peer_id);
-    for id in ids {
-        params.push(id);
-    }
-    let found: std::collections::HashSet<i32> = match conn.prepare(&sql) {
-        Ok(mut stmt) => stmt
-            .query_map(params.as_slice(), |row| row.get::<_, i32>(0))
-            .map(|rows| rows.filter_map(|row| row.ok()).collect())
-            .unwrap_or_default(),
-        Err(err) => {
-            tracing::warn!("deleted media batch lookup failed for {peer_id}: {err}");
-            return Vec::new();
+    let mut found: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    // Chunk the IN list well under SQLite's variable limit; a failed chunk is
+    // logged and skipped rather than dropping the whole batch silently.
+    for chunk in ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT id FROM messages
+             WHERE peer_id = ? AND id IN ({placeholders}) AND media_path IS NULL AND ephemeral = 0
+               AND kind IN ('photo', 'video', 'voice', 'audio', 'sticker', 'gif', 'round')"
+        );
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        params.push(&peer_id);
+        for id in chunk {
+            params.push(id);
         }
-    };
+        match conn.prepare(&sql) {
+            Ok(mut stmt) => match stmt.query_map(params.as_slice(), |row| row.get::<_, i32>(0)) {
+                Ok(rows) => {
+                    for row in rows.flatten() {
+                        found.insert(row);
+                    }
+                }
+                Err(err) => tracing::warn!("deleted media batch lookup failed for {peer_id}: {err}"),
+            },
+            Err(err) => tracing::warn!("deleted media batch lookup failed for {peer_id}: {err}"),
+        }
+    }
     ids.iter().copied().filter(|id| found.contains(id)).collect()
 }
 
@@ -209,15 +215,21 @@ pub async fn copy_deleted_media(
         }
     };
 
-    // One batched fetch for the whole miss list instead of one RPC per id
-    // (deleted messages are usually gone server-side, so this is mostly Nones).
-    let fetched = match client.get_messages_by_id(peer, &misses).await {
-        Ok(messages) => messages,
-        Err(err) => {
-            tracing::warn!("deleted media batch fetch failed for {peer_id}: {err}");
-            return preserved;
+    // Batched fetch in chunks of 100 (grammers get_messages_by_id caps at 100
+    // ids per request); a failed chunk degrades to no network fallback for just
+    // those ids rather than losing the whole batch. Deleted messages are usually
+    // gone server-side, so this is mostly Nones.
+    let mut fetched: Vec<Option<grammers_client::message::Message>> =
+        Vec::with_capacity(misses.len());
+    for chunk in misses.chunks(100) {
+        match client.get_messages_by_id(peer, chunk).await {
+            Ok(messages) => fetched.extend(messages),
+            Err(err) => {
+                tracing::warn!("deleted media batch fetch failed for {peer_id}: {err}");
+                fetched.resize(fetched.len() + chunk.len(), None);
+            }
         }
-    };
+    }
 
     // Bounded workers: download + mark concurrently, capped by the semaphore.
     let mut tasks = tokio::task::JoinSet::new();
@@ -235,15 +247,17 @@ pub async fn copy_deleted_media(
         let cache_dir = cache_dir.to_path_buf();
         tasks.spawn(async move {
             let _permit = permit;
-            preserve_message(&client, &cache_dir, &db, peer, peer_id, id, message).await
+            let result =
+                preserve_message(&client, &cache_dir, &db, peer, peer_id, id, message).await;
+            (id, result)
         });
     }
     while let Some(joined) = tasks.join_next().await {
         match joined {
-            Ok(Ok(Some(path))) => preserved.push(path),
-            Ok(Ok(None)) => {}
-            Ok(Err(err)) => tracing::warn!(
-                "deleted media copy failed for {peer_id}: {} ({})",
+            Ok((_id, Ok(Some(path)))) => preserved.push(path),
+            Ok((_id, Ok(None))) => {}
+            Ok((id, Err(err))) => tracing::warn!(
+                "deleted media copy failed for {peer_id}/{id}: {} ({})",
                 err.message, err.code
             ),
             Err(err) => tracing::warn!("deleted media task failed for {peer_id}: {err}"),

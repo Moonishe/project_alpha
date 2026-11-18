@@ -253,10 +253,15 @@ pub async fn stage_file(request: tauri::ipc::Request<'_>) -> Result<u64, UiError
     };
     let slot = header("x-slot");
     let token = header("x-token");
+    let offset: u64 = header("x-offset").parse().map_err(|_| UiError::new("BAD_REQUEST", "offset"))?;
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err(UiError::new("BAD_REQUEST", "expected chunk bytes"));
     };
-    actions::stage_chunk(&slot, &token, bytes)
+    // The append is blocking disk I/O; keep it off the async workers.
+    let bytes = bytes.to_vec();
+    tauri::async_runtime::spawn_blocking(move || actions::stage_chunk(&slot, &token, &bytes, offset))
+        .await
+        .map_err(UiError::internal)?
 }
 
 #[tauri::command]

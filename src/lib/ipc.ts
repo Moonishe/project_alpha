@@ -611,7 +611,7 @@ async function stageFile(file: File, token: string, slot: string): Promise<void>
   do {
     const chunk = file.slice(offset, offset + UPLOAD_CHUNK_BYTES);
     await invoke<void>("stage_file", new Uint8Array(await chunk.arrayBuffer()), {
-      headers: { "x-slot": slot, "x-token": token },
+      headers: { "x-slot": slot, "x-token": token, "x-offset": String(offset) },
     });
     offset += UPLOAD_CHUNK_BYTES;
   } while (offset < file.size);

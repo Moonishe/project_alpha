@@ -1156,31 +1156,38 @@ fn deletion_targets(conn: &rusqlite::Connection, ids: &[i32]) -> Vec<(i64, Vec<i
     if ids.is_empty() {
         return Vec::new();
     }
-    let placeholders = vec!["?"; ids.len()].join(",");
-    let sql = format!("SELECT id, peer_id FROM messages WHERE id IN ({placeholders}) AND peer_id > ?");
     let ceiling = cache::CHANNEL_ID_CEILING;
-    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 1);
-    for id in ids {
-        params.push(id);
-    }
-    params.push(&ceiling);
     let mut order: Vec<i64> = Vec::new();
     let mut groups: std::collections::HashMap<i64, Vec<i32>> = std::collections::HashMap::new();
-    match conn.prepare(&sql) {
-        Ok(mut stmt) => {
-            let rows = stmt.query_map(params.as_slice(), |row| {
-                Ok((row.get::<_, i32>(0)?, row.get::<_, i64>(1)?))
-            });
-            if let Ok(rows) = rows {
-                for (id, peer) in rows.flatten() {
-                    if !groups.contains_key(&peer) {
-                        order.push(peer);
+    // Chunk the IN list well under SQLite's variable limit; a failed chunk is
+    // logged and skipped rather than dropping the whole update's targets.
+    for chunk in ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!("SELECT id, peer_id FROM messages WHERE id IN ({placeholders}) AND peer_id > ?");
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        for id in chunk {
+            params.push(id);
+        }
+        params.push(&ceiling);
+        match conn.prepare(&sql) {
+            Ok(mut stmt) => {
+                let rows = stmt.query_map(params.as_slice(), |row| {
+                    Ok((row.get::<_, i32>(0)?, row.get::<_, i64>(1)?))
+                });
+                match rows {
+                    Ok(rows) => {
+                        for (id, peer) in rows.flatten() {
+                            if !groups.contains_key(&peer) {
+                                order.push(peer);
+                            }
+                            groups.entry(peer).or_default().push(id);
+                        }
                     }
-                    groups.entry(peer).or_default().push(id);
+                    Err(err) => tracing::warn!("deleted media target batch lookup failed: {err}"),
                 }
             }
+            Err(err) => tracing::warn!("deleted media target batch lookup failed: {err}"),
         }
-        Err(err) => tracing::warn!("deleted media target batch lookup failed: {err}"),
     }
     order
         .into_iter()

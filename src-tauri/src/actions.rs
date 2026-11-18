@@ -982,6 +982,7 @@ async fn send_file_inner(
     if caption.encode_utf16().count() > 1024 {
         return Err(UiError::new("CAPTION_TOO_LONG", "the caption is too long"));
     }
+    tauri::async_runtime::spawn_blocking(prune_staging);
     let handles = tg.handles_for(slot).await?;
     let peer = resolve_peer(&handles, file.peer_id).await?;
     let size = source.size();
@@ -1190,10 +1191,23 @@ pub fn staging_path(slot: &str, token: &str) -> Result<std::path::PathBuf, UiErr
 
 /// Appends one chunk to a staged upload, returning the accumulated size. The
 /// window sends chunks sequentially, so a plain append is race-free per token.
-pub fn stage_chunk(slot: &str, token: &str, bytes: &[u8]) -> Result<u64, UiError> {
+pub fn stage_chunk(slot: &str, token: &str, bytes: &[u8], offset: u64) -> Result<u64, UiError> {
     use std::io::Write;
     let path = staging_path(slot, token)?;
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    if offset + bytes.len() as u64 > MAX_SEND_BYTES as u64 {
+        return Err(UiError::new("FILE_TOO_BIG", "the file is too big"));
+    }
+    let mut file = if offset == 0 {
+        // The first chunk (re)creates the file, so a retry that reuses the token
+        // truncates any earlier partial instead of appending to it (corruption).
+        std::fs::File::create(&path)?
+    } else {
+        let file = std::fs::OpenOptions::new().append(true).open(&path)?;
+        if file.metadata()?.len() != offset {
+            return Err(UiError::new("STAGING_OFFSET", "upload chunks arrived out of order"));
+        }
+        file
+    };
     file.write_all(bytes)?;
     Ok(file.metadata()?.len())
 }
@@ -1206,7 +1220,7 @@ pub fn discard_staged(slot: &str, token: &str) {
 }
 
 /// Reclaims staging temp files abandoned by a window that died mid-upload.
-fn prune_staging() {
+pub fn prune_staging() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
     };
@@ -1342,7 +1356,7 @@ async fn upload_file_inner(
 ) -> Result<(), UiError> {
     let handles = tg.handles_for(slot).await?;
     prune_uploads(tg)?;
-    prune_staging();
+    tauri::async_runtime::spawn_blocking(prune_staging);
     let size = source.size();
     let uploaded = upload_source(&handles, name, token, source).await?;
     let key = crate::tg::upload_key(&handles.slot, token);
@@ -2493,11 +2507,24 @@ mod tests {
     #[test]
     fn stage_chunk_appends_sequential_chunks_then_discards() {
         let token = format!("stage-test-{}", std::process::id());
-        assert_eq!(stage_chunk("slot", &token, b"abc").unwrap(), 3);
-        assert_eq!(stage_chunk("slot", &token, b"defg").unwrap(), 7);
+        assert_eq!(stage_chunk("slot", &token, b"abc", 0).unwrap(), 3);
+        assert_eq!(stage_chunk("slot", &token, b"defg", 3).unwrap(), 7);
         let path = staging_path("slot", &token).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"abcdefg");
         discard_staged("slot", &token);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn stage_chunk_offset_zero_resets_a_partial_and_rejects_gaps() {
+        let token = format!("stage-reset-{}", std::process::id());
+        stage_chunk("slot", &token, b"partial", 0).unwrap();
+        // A gap (offset != accumulated size) is rejected, not blindly appended.
+        assert!(stage_chunk("slot", &token, b"xx", 99).is_err());
+        // A retry starts at offset 0 and TRUNCATES the partial — no corruption.
+        assert_eq!(stage_chunk("slot", &token, b"fresh", 0).unwrap(), 5);
+        let path = staging_path("slot", &token).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
+        discard_staged("slot", &token);
     }
 }
