@@ -326,13 +326,46 @@ async fn download_image(client: &Client, source: &ImageSource) -> Result<Vec<u8>
     Ok(bytes)
 }
 
+/// Fetch policy with injectable I/O. The download result carries the source
+/// used for that attempt, so validation never falls back to the stale size.
+async fn fetch_with<S, D, R, DFut, RFut>(
+    source: S,
+    path: &Path,
+    expected_size: impl Fn(&S) -> Option<usize>,
+    download: D,
+    refresh: R,
+) -> Result<(), UiError>
+where
+    S: Clone,
+    D: Fn(S) -> DFut,
+    R: FnOnce(S) -> RFut,
+    DFut: std::future::Future<Output = Result<Vec<u8>, UiError>>,
+    RFut: std::future::Future<Output = Result<Option<S>, UiError>>,
+{
+    let (bytes, used_source) = with_fresh_reference(
+        source,
+        move |source| {
+            let download = download(source.clone());
+            async move {
+                let bytes = download.await?;
+                Ok((bytes, source))
+            }
+        },
+        refresh,
+    )
+    .await?;
+    commit_image(path, &bytes, expected_size(&used_source))
+}
+
 /// Downloads `source` to `path`. The file appears under its final name only
 /// once complete, so a half-written picture is never served.
 pub async fn fetch(client: &Client, source: &ImageSource, path: &Path) -> Result<(), UiError> {
     let download_client = client.clone();
     let refresh_client = client.clone();
-    let bytes = with_fresh_reference(
+    fetch_with(
         source.clone(),
+        path,
+        |source| source.expected_size,
         move |source| {
             let client = download_client.clone();
             async move { download_image(&client, &source).await }
@@ -342,8 +375,7 @@ pub async fn fetch(client: &Client, source: &ImageSource, path: &Path) -> Result
             async move { refresh_image_source(&client, &source).await }
         },
     )
-    .await?;
-    commit_image(path, &bytes, source.expected_size)
+    .await
 }
 
 /// Validates and atomically installs a downloaded image. Every failure removes
@@ -702,6 +734,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn refreshed_source_size_validates_the_retry() {
+        #[derive(Clone)]
+        struct SizedSource {
+            expected_size: Option<usize>,
+            fresh: bool,
+        }
+
+        let dir = temp_image_dir("fresh-size");
+        let path = dir.join("photo.jpg");
+        fetch_with(
+            SizedSource {
+                expected_size: Some(4),
+                fresh: false,
+            },
+            &path,
+            |source| source.expected_size,
+            |source| {
+                std::future::ready(if source.fresh {
+                    Ok(b"fresh bytes".to_vec())
+                } else {
+                    Err(expired_reference())
+                })
+            },
+            |_| {
+                std::future::ready(Ok::<Option<SizedSource>, UiError>(Some(SizedSource {
+                    expected_size: Some(11),
+                    fresh: true,
+                })))
+            },
+        )
+        .await
+        .expect("the retry is validated against its own fresh source");
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"fresh bytes");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
