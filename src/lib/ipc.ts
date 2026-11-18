@@ -599,6 +599,24 @@ export type DialogPage = {
   resync_id: number;
 };
 
+/** Upload chunk size: bounds WebView memory to one piece instead of the whole
+ * file. The backend appends each chunk to a temp file and streams it back to
+ * Telegram in chunks, so neither side holds a large file whole in memory. */
+const UPLOAD_CHUNK_BYTES = 1024 * 1024;
+
+async function stageFile(file: File, token: string, slot: string): Promise<void> {
+  let offset = 0;
+  // do/while so an empty file still stages one (empty) chunk: the backend then
+  // rejects it as FILE_EMPTY, exactly as the old whole-body path did.
+  do {
+    const chunk = file.slice(offset, offset + UPLOAD_CHUNK_BYTES);
+    await invoke<void>("stage_file", new Uint8Array(await chunk.arrayBuffer()), {
+      headers: { "x-slot": slot, "x-token": token },
+    });
+    offset += UPLOAD_CHUNK_BYTES;
+  } while (offset < file.size);
+}
+
 export const api = {
   getState: () => invoke<UiState>("get_state"),
   saveKeys: (apiId: number, apiHash: string) =>
@@ -691,8 +709,8 @@ export const api = {
   /** Server sign-out for the slot, then its directories are deleted. */
   accountsLogout: (slot: string) => invoke<UiState>("accounts_logout", { slot }),
   /**
-   * Sends a file. The bytes go as the raw request body (no base64 copy);
-   * progress arrives as "upload" events carrying `token`.
+   * Sends a file. The bytes are staged to the backend in bounded chunks (never
+   * whole in memory); progress arrives as "upload" events carrying `token`.
    */
   sendFile: async (
     peerId: number,
@@ -706,8 +724,9 @@ export const api = {
       token: string;
     },
     slot: string,
-  ) =>
-    invoke<Message>("send_file", new Uint8Array(await file.arrayBuffer()), {
+  ) => {
+    await stageFile(file, options.token, slot);
+    return invoke<Message>("send_file", new Uint8Array(0), {
       headers: {
         "x-slot": slot,
         "x-video": options.video,
@@ -717,17 +736,22 @@ export const api = {
         "x-as-photo": options.asPhoto ? "1" : "0",
         "x-reply-to": options.replyTo === null ? "" : String(options.replyTo),
         "x-token": options.token,
+        "x-staged": "1",
       },
-    }),
+    });
+  },
   /** Uploads one file of an album; `sendAlbum` then sends them together. */
-  uploadFile: async (file: File, token: string, slot: string) =>
-    invoke<void>("upload_file", new Uint8Array(await file.arrayBuffer()), {
+  uploadFile: async (file: File, token: string, slot: string) => {
+    await stageFile(file, token, slot);
+    return invoke<void>("upload_file", new Uint8Array(0), {
       headers: {
         "x-slot": slot,
         "x-name": encodeURIComponent(file.name || "file"),
         "x-token": token,
+        "x-staged": "1",
       },
-    }),
+    });
+  },
   /**
    * Sends a voice recording. The bytes go as the raw request body (no base64
    * copy), like `sendFile`; the backend converts them to OGG/Opus.

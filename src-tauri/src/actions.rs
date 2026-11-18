@@ -970,11 +970,11 @@ pub struct OutgoingFile {
 }
 
 /// Uploads `bytes` and sends them as a photo or a document.
-pub async fn send_file(
+async fn send_file_inner(
     tg: &Telegram,
     slot: &str,
     file: OutgoingFile,
-    bytes: &[u8],
+    source: UploadSource<'_>,
 ) -> Result<MessageRow, UiError> {
     use grammers_client::message::InputMessage;
 
@@ -984,7 +984,8 @@ pub async fn send_file(
     }
     let handles = tg.handles_for(slot).await?;
     let peer = resolve_peer(&handles, file.peer_id).await?;
-    let uploaded = upload(&handles, &file.name, &file.token, bytes).await?;
+    let size = source.size();
+    let uploaded = upload_source(&handles, &file.name, &file.token, source).await?;
 
     let raw_attributes = file
         .video
@@ -1067,7 +1068,7 @@ pub async fn send_file(
     }
     .to_owned();
     pending.file_name = file.name;
-    pending.file_size = bytes.len() as i64;
+    pending.file_size = size as i64;
     pending.playable = file.video.is_some();
     if let Some((seconds, w, h)) = file.video {
         pending.duration = seconds.try_into().unwrap_or(i32::MAX);
@@ -1088,25 +1089,47 @@ pub async fn send_file(
     Ok(row)
 }
 
+/// Sends a file from the raw IPC body (the bytes are already in memory).
+pub async fn send_file(
+    tg: &Telegram,
+    slot: &str,
+    file: OutgoingFile,
+    bytes: &[u8],
+) -> Result<MessageRow, UiError> {
+    send_file_inner(tg, slot, file, UploadSource::Bytes(bytes)).await
+}
+
+/// Sends a file staged chunk-by-chunk to a temp file: `upload_stream` reads it
+/// back in chunks, so a large file never sits whole in Rust memory.
+pub async fn send_file_staged(
+    tg: &Telegram,
+    slot: &str,
+    file: OutgoingFile,
+    path: &std::path::Path,
+    size: u64,
+) -> Result<MessageRow, UiError> {
+    send_file_inner(tg, slot, file, UploadSource::Staged { path, size }).await
+}
+
 /// Uploads `bytes` to Telegram, reporting progress under `token`. The bytes
 /// are only borrowed: a 512 MB upload must not be duplicated in memory.
-async fn upload(
+async fn upload<S: tokio::io::AsyncRead + Unpin>(
     handles: &crate::tg::Handles,
     name: &str,
     token: &str,
-    bytes: &[u8],
+    inner: S,
+    size: usize,
 ) -> Result<grammers_client::media::Uploaded, UiError> {
-    if bytes.is_empty() {
+    if size == 0 {
         return Err(UiError::new("FILE_EMPTY", "the file is empty"));
     }
-    if bytes.len() > MAX_SEND_BYTES {
+    if size > MAX_SEND_BYTES {
         return Err(UiError::new("FILE_TOO_BIG", "the file is too big"));
     }
-    let size = bytes.len();
     let ui = handles.ui.clone();
     let token = token.to_owned();
     let mut reader = Counting {
-        inner: std::io::Cursor::new(bytes),
+        inner,
         read: 0,
         reported: 0,
         report: Box::new(move |done| ui.upload_progress(&token, done)),
@@ -1116,6 +1139,94 @@ async fn upload(
         .upload_stream(&mut reader, size, name.to_owned())
         .await
         .map_err(|err| UiError::new("UPLOAD_FAILED", err.to_string()))
+}
+
+/// Where an upload's bytes come from: the raw IPC body (voice, or a fallback)
+/// or a staged temp file written chunk-by-chunk, so a large file never sits
+/// whole in WebView or Rust memory — `upload_stream` reads it back in chunks.
+#[derive(Clone, Copy)]
+pub enum UploadSource<'a> {
+    Bytes(&'a [u8]),
+    Staged { path: &'a std::path::Path, size: u64 },
+}
+
+impl UploadSource<'_> {
+    fn size(&self) -> u64 {
+        match self {
+            UploadSource::Bytes(bytes) => bytes.len() as u64,
+            UploadSource::Staged { size, .. } => *size,
+        }
+    }
+}
+
+async fn upload_source(
+    handles: &crate::tg::Handles,
+    name: &str,
+    token: &str,
+    source: UploadSource<'_>,
+) -> Result<grammers_client::media::Uploaded, UiError> {
+    match source {
+        UploadSource::Bytes(bytes) => {
+            upload(handles, name, token, std::io::Cursor::new(bytes), bytes.len()).await
+        }
+        UploadSource::Staged { path, size } => {
+            let file = tokio::fs::File::open(path)
+                .await
+                .map_err(|err| UiError::new("UPLOAD_FAILED", err.to_string()))?;
+            upload(handles, name, token, file, size as usize).await
+        }
+    }
+}
+
+/// Temp file holding a chunk-staged upload, keyed by account + token. Both are
+/// restricted to filename-safe characters so neither can escape the temp dir.
+pub fn staging_path(slot: &str, token: &str) -> Result<std::path::PathBuf, UiError> {
+    let safe = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !safe(slot) || !safe(token) {
+        return Err(UiError::new("BAD_REQUEST", "invalid upload staging key"));
+    }
+    Ok(std::env::temp_dir().join(format!("oxigram-upload-{slot}-{token}.part")))
+}
+
+/// Appends one chunk to a staged upload, returning the accumulated size. The
+/// window sends chunks sequentially, so a plain append is race-free per token.
+pub fn stage_chunk(slot: &str, token: &str, bytes: &[u8]) -> Result<u64, UiError> {
+    use std::io::Write;
+    let path = staging_path(slot, token)?;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    file.write_all(bytes)?;
+    Ok(file.metadata()?.len())
+}
+
+/// Removes a staged upload's temp file (best effort, after send or on error).
+pub fn discard_staged(slot: &str, token: &str) {
+    if let Ok(path) = staging_path(slot, token) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Reclaims staging temp files abandoned by a window that died mid-upload.
+fn prune_staging() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("oxigram-upload-") || !name.ends_with(".part") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= std::time::Duration::from_secs(60 * 60));
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 const WAITING_UPLOAD_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -1222,16 +1333,18 @@ fn prune_uploads(tg: &Telegram) -> Result<(), UiError> {
 }
 
 /// Uploads one file of an album and keeps it until `send_album` asks for it.
-pub async fn upload_file(
+async fn upload_file_inner(
     tg: &Telegram,
     slot: &str,
     name: &str,
     token: &str,
-    bytes: &[u8],
+    source: UploadSource<'_>,
 ) -> Result<(), UiError> {
     let handles = tg.handles_for(slot).await?;
     prune_uploads(tg)?;
-    let uploaded = upload(&handles, name, token, bytes).await?;
+    prune_staging();
+    let size = source.size();
+    let uploaded = upload_source(&handles, name, token, source).await?;
     let key = crate::tg::upload_key(&handles.slot, token);
     {
         let mut waiting = tg
@@ -1246,12 +1359,35 @@ pub async fn upload_file(
             key,
             WaitingUploadMeta {
                 inserted: std::time::Instant::now(),
-                bytes: bytes.len() as u64,
+                bytes: size,
             },
         );
     }
     prune_uploads(tg)?;
     Ok(())
+}
+
+/// Uploads one album file from the raw IPC body (bytes already in memory).
+pub async fn upload_file(
+    tg: &Telegram,
+    slot: &str,
+    name: &str,
+    token: &str,
+    bytes: &[u8],
+) -> Result<(), UiError> {
+    upload_file_inner(tg, slot, name, token, UploadSource::Bytes(bytes)).await
+}
+
+/// Uploads one album file staged chunk-by-chunk to a temp file.
+pub async fn upload_file_staged(
+    tg: &Telegram,
+    slot: &str,
+    name: &str,
+    token: &str,
+    path: &std::path::Path,
+    size: u64,
+) -> Result<(), UiError> {
+    upload_file_inner(tg, slot, name, token, UploadSource::Staged { path, size }).await
 }
 
 /// One file of an album, already uploaded under `token`.
@@ -1525,7 +1661,14 @@ pub async fn send_voice(
         .await
         .map_err(UiError::internal)??;
     let peer = resolve_peer(&handles, peer_id).await?;
-    let uploaded = upload(&handles, "voice.ogg", "voice", &converted.ogg).await?;
+    let uploaded = upload(
+        &handles,
+        "voice.ogg",
+        "voice",
+        std::io::Cursor::new(&converted.ogg),
+        converted.ogg.len(),
+    )
+    .await?;
 
     // grammers 0.12's `Attribute::Voice` carries both `duration` and
     // `waveform`; build equivalent raw media for SendMedia and retain the
@@ -1719,9 +1862,10 @@ mod tests {
     use super::{
         AlbumItem, AlbumJobGuard, AlbumJobState, SendEcho, WaitingUploadMeta, accepted_pending_row,
         cache_sent_rows_with, classify_send_response, clear_history, clear_history_until_done,
-        discard_uploads, drain_ready_uploads, edit_message, forward, invoke_accepted,
+        discard_staged, discard_uploads, drain_ready_uploads, edit_message, forward, invoke_accepted,
         invoke_accepted_vote, raw_uploaded_document, reaction_allowlist,
-        select_upload_evictions, send_file, send_voice, upload_metadata, validate_album_items,
+        select_upload_evictions, send_file, send_voice, stage_chunk, staging_path, upload_metadata,
+        validate_album_items,
         OutgoingFile,
     };
 
@@ -2329,5 +2473,31 @@ mod tests {
         assert_eq!(reaction_allowlist(None), None);
         // Explicit chatReactionsNone => reactions switched off => empty picker.
         assert_eq!(reaction_allowlist(Some(ChatReactions::None)), Some(Vec::new()));
+    }
+
+    #[test]
+    fn staging_rejects_keys_that_could_escape_the_temp_dir() {
+        assert!(staging_path("slot", "../evil").is_err());
+        assert!(staging_path("slot", "a/b").is_err());
+        assert!(staging_path("slot", "").is_err());
+        assert!(staging_path("../slot", "tok").is_err());
+        let ok = staging_path("slot-1", "tok_2-3").unwrap();
+        assert!(ok
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("oxigram-upload-"));
+    }
+
+    #[test]
+    fn stage_chunk_appends_sequential_chunks_then_discards() {
+        let token = format!("stage-test-{}", std::process::id());
+        assert_eq!(stage_chunk("slot", &token, b"abc").unwrap(), 3);
+        assert_eq!(stage_chunk("slot", &token, b"defg").unwrap(), 7);
+        let path = staging_path("slot", &token).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdefg");
+        discard_staged("slot", &token);
+        assert!(!path.exists());
     }
 }
