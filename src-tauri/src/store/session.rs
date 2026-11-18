@@ -91,11 +91,37 @@ type Result<T> = std::result::Result<T, SessionError>;
 /// overhead. The peer cache is write-through and holds the MERGED entries
 /// (a partial update must not lose a known access hash); unknown peers are
 /// never cached as `None`, so a later `cache_peers` still resolves them.
+/// The peer cache is write-through and the DB resolves any miss, so it can be
+/// bounded: a long-lived tray session in busy groups otherwise accumulates
+/// every user it ever sees (tens of MB per account, never freed).
+const PEER_CACHE_CAP: usize = 20_000;
+
 struct Cache {
     home_dc: i32,
     dc_options: HashMap<i32, DcOption>,
     peers: HashMap<i64, PeerInfo>,
+    /// Insertion order for FIFO eviction of `peers` (unique ids).
+    peer_order: std::collections::VecDeque<i64>,
     self_id: Option<i64>,
+}
+
+impl Cache {
+    /// Write-through insert with a FIFO bound. Evicted peers re-resolve from
+    /// the DB on the next lookup, so eviction loses nothing.
+    fn insert_peer(&mut self, id: i64, info: PeerInfo) {
+        if !self.peers.contains_key(&id) {
+            self.peer_order.push_back(id);
+        }
+        self.peers.insert(id, info);
+        while self.peers.len() > PEER_CACHE_CAP {
+            match self.peer_order.pop_front() {
+                Some(old) => {
+                    self.peers.remove(&old);
+                }
+                None => break,
+            }
+        }
+    }
 }
 
 pub struct SqliteSession {
@@ -150,6 +176,7 @@ impl SqliteSession {
         cache.home_dc = DEFAULT_DC;
         cache.dc_options.clear();
         cache.peers.clear();
+        cache.peer_order.clear();
         cache.self_id = None;
         Ok(())
     }
@@ -223,7 +250,7 @@ impl SqliteSession {
                 if matches!(info, PeerInfo::User { is_self: Some(true), .. }) {
                     cache.self_id = Some(id);
                 }
-                cache.peers.insert(id, info);
+                cache.insert_peer(id, info);
             }
         }
         Ok(())
@@ -257,7 +284,7 @@ impl SqliteSession {
                 if matches!(info, PeerInfo::User { is_self: Some(true), .. }) {
                     cache.self_id = Some(id);
                 }
-                cache.peers.insert(id, info.clone());
+                cache.insert_peer(id, info.clone());
             }
         }
         Ok(found)
@@ -380,6 +407,7 @@ fn read_cache(conn: &Connection) -> Result<Cache> {
         home_dc,
         dc_options,
         peers: HashMap::new(),
+        peer_order: std::collections::VecDeque::new(),
         self_id: None,
     })
 }
@@ -529,6 +557,29 @@ mod tests {
 
     fn user(id: i64) -> PeerId {
         PeerId::user(id).unwrap()
+    }
+
+    #[test]
+    fn peer_cache_is_bounded_and_evicts_oldest() {
+        let mut cache = super::Cache {
+            home_dc: super::DEFAULT_DC,
+            dc_options: HashMap::new(),
+            peers: HashMap::new(),
+            self_id: None,
+            peer_order: std::collections::VecDeque::new(),
+        };
+        for i in 0..(super::PEER_CACHE_CAP as i64 + 1) {
+            cache.insert_peer(
+                i,
+                PeerInfo::User { id: i, auth: None, bot: None, is_self: None },
+            );
+        }
+        assert_eq!(cache.peers.len(), super::PEER_CACHE_CAP);
+        assert!(!cache.peers.contains_key(&0), "the oldest peer is evicted");
+        assert!(
+            cache.peers.contains_key(&(super::PEER_CACHE_CAP as i64)),
+            "the newest peer is kept"
+        );
     }
 
     fn channel(id: i64) -> PeerId {
