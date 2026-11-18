@@ -1824,6 +1824,61 @@ pub async fn resolve_username(tg: &Telegram, username: &str) -> Result<FoundChat
     })
 }
 
+/// Global search by name: people, groups and channels (v0.3). Caches the
+/// returned peers so a result can be opened even without an existing chat.
+pub async fn search_people(tg: &Telegram, query: &str, limit: u32) -> Result<Vec<FoundChat>, UiError> {
+    use grammers_session::Session;
+    use grammers_session::types::{PeerId, PeerInfo};
+
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let handles = tg.handles().await?;
+    let request = tl::functions::contacts::Search {
+        q: q.to_owned(),
+        limit: limit as i32,
+        bots: false,
+        broadcasts: false,
+    };
+    let tl::enums::contacts::Found::Found(found) = handles.client.invoke(&request).await?;
+    let mut peers: Vec<PeerInfo> = found.users.iter().cloned().map(PeerInfo::from).collect();
+    peers.extend(found.chats.iter().cloned().map(PeerInfo::from));
+    handles.session.cache_peers(peers).await.map_err(UiError::internal)?;
+
+    let mut out = Vec::new();
+    for user in found.users {
+        if let tl::enums::User::User(u) = user {
+            if u.is_self || u.deleted {
+                continue;
+            }
+            let Some(pid) = PeerId::user(u.id) else { continue };
+            let title = [u.first_name.as_deref(), u.last_name.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let photo_id = match &u.photo {
+                Some(tl::enums::UserProfilePhoto::Photo(p)) => Some(p.photo_id.to_string()),
+                _ => None,
+            };
+            out.push(FoundChat { id: chats::dialog_id(pid), kind: "user".to_owned(), title, photo_id });
+        }
+    }
+    for chat in found.chats {
+        let (pid, kind, title) = match chat {
+            tl::enums::Chat::Chat(c) => (PeerId::chat(c.id), "group", c.title),
+            tl::enums::Chat::Channel(c) => (PeerId::channel(c.id), "channel", c.title),
+            _ => continue,
+        };
+        let Some(pid) = pid else { continue };
+        out.push(FoundChat { id: chats::dialog_id(pid), kind: kind.to_owned(), title, photo_id: None });
+    }
+    out.truncate(limit as usize);
+    Ok(out)
+}
+
 /// Messages in one chat containing `query`, newest first.
 pub async fn search_chat(
     tg: &Telegram,

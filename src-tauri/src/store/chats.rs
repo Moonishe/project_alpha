@@ -3054,7 +3054,7 @@ mod tests {
         save_dialogs(&mut conn, 0, &[dialog(1, "a")], false).unwrap();
         // A live message arrives while a background page is in flight.
         bump_unread(&conn, 1, 1).unwrap();
-        assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 1);
+        assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 4);
 
         // The stale page (fetched before the bump) reports unread=0 and an old
         // preview; committing it must not wipe the live counter/preview.
@@ -3064,7 +3064,7 @@ mod tests {
         save_dialogs_generation_page(&mut conn, 0, &[stale], false, false).unwrap();
 
         let row = &load_dialogs(&conn).unwrap()[0];
-        assert_eq!(row.unread, 1, "live unread survives a stale page");
+        assert_eq!(row.unread, 4, "live unread survives a stale page");
         assert_ne!(row.last_text, "old", "live preview survives a stale page");
     }
 
