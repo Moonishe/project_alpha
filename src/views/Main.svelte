@@ -957,8 +957,8 @@
         listDirty = patchIn(list, event.peerId, { readOutbox: event.maxId }) || listDirty;
       }
     } else if (event.type === "readInbox") {
-      // Read on another device: the badge clears right away.
-      listDirty = patchIn(list, event.peerId, { unread: 0 }) || listDirty;
+      // Read on another device: the badge drops to the server's remaining count.
+      listDirty = patchIn(list, event.peerId, { unread: event.stillUnread }) || listDirty;
     } else if (event.type === "typing") {
       ontyping(event.peerId, event.userId, event.action);
     } else if (event.type === "presence") {
@@ -1022,12 +1022,14 @@
   }
 
   async function signOut() {
-    try {
-      onstate(await api.signOut());
-    } catch (err) {
-      closeOverlays();
-      error = describeError(err);
-    }
+    // Route through the same path as the drawer logout: purge the account's
+    // drafts, invalidate its jobs, reset the lists and reconcile to whatever
+    // the backend picks next. The legacy sign_out left a stale view bound to
+    // the old slot while slot-less commands went to the new active account.
+    if (!accounts.length) await loadAccounts();
+    const account =
+      accounts.find((a) => a.slot === activeSlot) ?? ({ slot: activeSlot } as AccountInfo);
+    await logoutAccount(account);
   }
 
   /** Switching replaces every list and the profile, so the app starts over. */

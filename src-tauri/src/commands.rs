@@ -705,13 +705,11 @@ pub async fn message_revisions(
 #[tauri::command]
 pub async fn burn_ephemeral(
     tg: State<'_, Telegram>,
-    _slot: String,
+    slot: String,
     peer_id: i64,
     message_id: i32,
 ) -> Result<Option<String>, UiError> {
-    // TODO(wave-2f backend): chats::burn_ephemeral must accept this slot and
-    // use tg.handles_for(&_slot) instead of resolving the active account.
-    chats::burn_ephemeral(&tg, peer_id, message_id).await
+    chats::burn_ephemeral(&tg, &slot, peer_id, message_id).await
 }
 
 /// Votes in a poll; `options` are base64 option bytes from the payload.

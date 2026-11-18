@@ -67,9 +67,11 @@ pub enum UiEvent {
         peer_id: i64,
         max_id: i32,
     },
-    /// The user read this chat on another device: the badge clears.
+    /// The user read this chat on another device: the badge drops to the
+    /// server's remaining unread count (a partial read must not wipe it).
     ReadInbox {
         peer_id: i64,
+        still_unread: i32,
     },
     /// The reactions under a message changed.
     Reactions {
@@ -99,6 +101,13 @@ pub enum UiEvent {
     Presence {
         peer_id: i64,
         presence: Presence,
+    },
+    /// Anti-delete preserved a deleted message's media to a local file; the
+    /// open chat can now show the chip instead of a dead network URL.
+    MediaPreserved {
+        peer_id: i64,
+        id: i32,
+        path: String,
     },
 }
 
@@ -400,7 +409,7 @@ pub async fn run(
         // rows. A rolled-back batch is replayed later, so its effects must not
         // leak into the window as if it had been saved.
         if durable {
-            spawn_media_copies(&db, &client, &session, &cache_dir, &downloads, media);
+            spawn_media_copies(&db, &client, &session, &cache_dir, &downloads, &ui, media);
             // Notifications also wait for durability: a rolled-back message
             // must not ring as if it had been stored.
             notify_new(&ui, &db, &events);
@@ -540,14 +549,16 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
             // so the cached counter and the ghost marker reset, and the
             // window's badge clears right away.
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
-            ops.push(CacheOp::ReadInbox { peer_id });
-            Some(UiEvent::ReadInbox { peer_id })
+            let still_unread = read.still_unread_count.unwrap_or(0);
+            ops.push(CacheOp::ReadInbox { peer_id, still_unread });
+            Some(UiEvent::ReadInbox { peer_id, still_unread })
         }
         U::ReadChannelInbox(read) => {
             // Same for channels read on another device.
             let peer_id = chats::dialog_id(PeerId::channel(read.channel_id)?);
-            ops.push(CacheOp::ReadInbox { peer_id });
-            Some(UiEvent::ReadInbox { peer_id })
+            let still_unread = read.still_unread_count;
+            ops.push(CacheOp::ReadInbox { peer_id, still_unread });
+            Some(UiEvent::ReadInbox { peer_id, still_unread })
         }
         U::ReadChannelOutbox(read) => {
             let peer_id = chats::dialog_id(PeerId::channel(read.channel_id)?);
@@ -729,7 +740,7 @@ enum CacheOp {
     Reactions { peer_id: i64, id: i32, reactions: Vec<cache::Reaction> },
     ReadOutbox { peer_id: i64, max_id: i32 },
     BumpUnread { peer_id: i64, delta: i32 },
-    ReadInbox { peer_id: i64 },
+    ReadInbox { peer_id: i64, still_unread: i32 },
     Archive { peer_id: i64 },
     Receipt { peer_id: i64, max_id: i64, at: i64 },
     LastSeen { peer_id: i64, kind: String, at: i64 },
@@ -1028,7 +1039,7 @@ fn replay_cache_op(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result
         }
         CacheOp::ReadOutbox { peer_id, max_id } => cache::set_read_outbox(conn, peer_id, max_id),
         CacheOp::BumpUnread { peer_id, delta } => cache::bump_unread(conn, peer_id, delta),
-        CacheOp::ReadInbox { peer_id } => cache::note_read_inbox(conn, peer_id),
+        CacheOp::ReadInbox { peer_id, still_unread } => cache::note_read_inbox(conn, peer_id, still_unread),
         CacheOp::Archive { peer_id } => cache::mark_dialog_removed(conn, peer_id),
         CacheOp::Receipt { peer_id, max_id, at } => cache::log_read_receipt(conn, peer_id, max_id, at),
         CacheOp::LastSeen { peer_id, kind, at } => cache::note_last_seen(conn, peer_id, &kind, at),
@@ -1206,6 +1217,7 @@ fn spawn_media_copies(
     session: &Arc<SqliteSession>,
     cache_dir: &Path,
     downloads: &Arc<Semaphore>,
+    ui: &Arc<UiSink>,
     pending: Vec<(Option<i64>, Vec<i32>)>,
 ) {
     for (peer_id, ids) in pending {
@@ -1224,8 +1236,9 @@ fn spawn_media_copies(
             let session = Arc::clone(session);
             let cache_dir = cache_dir.to_path_buf();
             let downloads = Arc::clone(downloads);
+            let ui = Arc::clone(ui);
             crate::tg::spawn_logged("media-copy", async move {
-                media_copy::copy_deleted_media(
+                let preserved = media_copy::copy_deleted_media(
                     &client,
                     &cache_dir,
                     &db,
@@ -1235,6 +1248,20 @@ fn spawn_media_copies(
                     &target_ids,
                 )
                 .await;
+                // Tell the open chat the preserved paths so deleted rows show
+                // a local chip instead of retrying a dead network source.
+                if !preserved.is_empty() {
+                    ui.send(
+                        preserved
+                            .into_iter()
+                            .map(|p| UiEvent::MediaPreserved {
+                                peer_id: p.peer_id,
+                                id: p.id,
+                                path: p.path.to_string_lossy().into_owned(),
+                            })
+                            .collect(),
+                    );
+                }
             });
         }
     }

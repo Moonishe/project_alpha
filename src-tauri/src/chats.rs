@@ -295,32 +295,64 @@ pub async fn send_message(
     text: &str,
     reply_to: Option<i32>,
 ) -> Result<MessageRow, UiError> {
-    let text = text.trim();
-    if text.is_empty() {
+    // Validate what Telegram actually receives: markup delimiters do not count
+    // toward the limit, and delimiters alone are an empty message.
+    let (plain, entities) = crate::markup::parse(text.trim());
+    if plain.trim().is_empty() {
         return Err(UiError::new("MESSAGE_EMPTY", "message is empty"));
     }
-    if text.encode_utf16().count() > MAX_MESSAGE_LEN {
+    if plain.encode_utf16().count() > MAX_MESSAGE_LEN {
         return Err(UiError::new("MESSAGE_TOO_LONG", "message is too long"));
     }
 
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     // **bold**, __italic__, `code`… as typed in Telegram Desktop.
-    let (plain, entities) = crate::markup::parse(text);
     let message = grammers_client::message::InputMessage::new()
-        .text(plain)
-        .fmt_entities(entities)
+        .text(plain.clone())
+        .fmt_entities(entities.clone())
         .reply_to(reply_to);
-    let sent = handles.client.send_message(peer, message).await?;
-    let row = message_row(&sent, peer_id);
-    with_db(&handles.db, |conn| {
-        cache::save_messages(conn, std::slice::from_ref(&row))
-    })?;
-    // Ghost online: the send itself revealed us as online; the delayed
-    // offline packet closes that window again.
-    if tg.settings.get().ghost_online {
-        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
-    }
+    let random_id = crate::actions::generate_random_ids(1)[0];
+    let request = tl::functions::messages::SendMessage {
+        no_webpage: false,
+        silent: false,
+        background: false,
+        clear_draft: false,
+        peer: (&peer).into(),
+        reply_to: reply_to.map(crate::actions::input_reply_to),
+        message: plain.clone(),
+        random_id,
+        reply_markup: None,
+        entities: (!entities.is_empty()).then_some(entities),
+        schedule_date: None,
+        schedule_repeat_period: None,
+        send_as: None,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_floodskip: false,
+        allow_paid_stars: None,
+        suggested_post: None,
+        rich_message: None,
+    };
+    // Raw invoke: grammers' send_message panics on Combined/TooLong echoes and
+    // manufactures id=0. The offline hook fires before classification so no
+    // echo variant can bypass ghost-online's offline packet.
+    let response = crate::actions::invoke_accepted(
+        || handles.client.invoke(&request),
+        || crate::actions::schedule_send_offline(tg, &handles),
+    )
+    .await?;
+    let pending = crate::actions::accepted_pending_row(peer_id, random_id, plain, reply_to);
+    let row = crate::actions::resolve_single_message(
+        &handles, peer, peer_id, random_id, response, message, pending,
+    )
+    .await;
+    // The RPC already succeeded: a cache failure must not become a send error
+    // (that would invite a blind retry and a duplicate); the update stream repairs.
+    crate::actions::cache_sent_rows(&handles, std::slice::from_ref(&row));
     Ok(row)
 }
 
@@ -504,8 +536,10 @@ fn record_preserved_download(db: &Db, path: &Path, peer_id: i64, message_id: i32
     media_copy::mark_preserved(db, path, peer_id, message_id)
 }
 
-pub async fn burn_ephemeral(tg: &Telegram, peer_id: i64, message_id: i32) -> Result<Option<String>, UiError> {
-    let handles = tg.handles().await?;
+pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id: i32) -> Result<Option<String>, UiError> {
+    // Bind to the account the window captured: a burn is irreversible, so it
+    // must never land on whichever account happens to be active at RPC time.
+    let handles = tg.handles_for(slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let message = handles
         .client
