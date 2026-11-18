@@ -296,7 +296,13 @@
   }
 
   function firstUrl(text: string): string | null {
-    return /https?:\/\/[^\s<>"']+/i.exec(text)?.[0] ?? null;
+    const match = /https?:\/\/[^\s<>"']+/i.exec(text)?.[0];
+    if (!match) return null;
+    // A link copied out of prose usually drags sentence punctuation along;
+    // it is not part of the URL. Drop a trailing unmatched bracket too.
+    let url = match.replace(/[.,;:!?…]+$/g, "");
+    if (url.endsWith(")") && !url.includes("(")) url = url.slice(0, -1);
+    return url || null;
   }
 
   function fileTitle(message: Message): string {

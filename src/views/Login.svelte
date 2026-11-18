@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, describeError, errorCode, type UiState } from "../lib/ipc";
   import Card from "./Card.svelte";
+  import Confirm from "../lib/Confirm.svelte";
 
   type LoginState = Extract<UiState, { stage: "needPhone" | "needQr" | "needCode" | "needPassword" }>;
 
@@ -14,6 +15,8 @@
   let error = $state("");
   /** Telegram rejected the API keys themselves: offer to re-enter them. */
   let keysRejected = $state(false);
+  /** Changing API keys erases every local account — confirm before doing it. */
+  let confirmKeys = $state(false);
 
   const title = $derived(
     login.stage === "needPhone"
@@ -157,11 +160,23 @@
       class:attention={keysRejected}
       type="button"
       disabled={busy}
-      onclick={() => run(api.clearKeys)}
+      onclick={() => (confirmKeys = true)}
     >
       Сменить ключи API
     </button>
   </div>
+  {/if}
+  {#if confirmKeys}
+    <Confirm
+      title="Сменить ключи API?"
+      text="Смена ключей API удалит все локальные аккаунты и их кэш на этом устройстве. Войти придётся заново."
+      confirmLabel="Сменить ключи"
+      onconfirm={async () => {
+        await run(api.clearKeys);
+        confirmKeys = false;
+      }}
+      oncancel={() => (confirmKeys = false)}
+    />
   {/if}
 </Card>
 
