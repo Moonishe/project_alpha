@@ -1,5 +1,12 @@
+<script module lang="ts">
+  export function folderPreferenceKey(slot: string | undefined): string | null {
+    return slot ? `${slot}:folder` : null;
+  }
+</script>
+
 <script lang="ts">
-  import { dialogTitle, formatCount, formatListDate, isOnline, previewText, type Dialog, typingText, type TypingState, api, kindLabel, type FoundMessage, inFolder, type Folder } from "../lib/ipc";
+  import { tick } from "svelte";
+  import { dialogTitle, formatCount, formatListDate, isOnline, previewText, type Dialog, typingText, type TypingState, api, kindLabel, type FoundMessage, inFolder, type Folder, describeError } from "../lib/ipc";
   import { openMenu } from "../lib/menu.svelte";
   import VirtualList from "../lib/VirtualList.svelte";
   import Avatar from "../lib/Avatar.svelte";
@@ -27,6 +34,7 @@
     onclear,
     ondelete,
     compact = false,
+    slot = undefined,
     showArchive = $bindable(false),
   }: {
     onpin: (dialog: Dialog) => void;
@@ -45,6 +53,9 @@
     ondelete: (dialog: Dialog) => void;
     /** Avatar-only rows, for the narrowest sidebar. */
     compact?: boolean;
+    /** Account identity for per-account folder persistence. Without it the
+     * keyed account remount deliberately starts from "Все чаты". */
+    slot?: string;
     /** The Archive folder is shown instead of the main list. */
     showArchive?: boolean;
     dialogs: Dialog[];
@@ -91,45 +102,86 @@
   });
 
   let query = $state("");
+  let compactSearchOpen = $state(false);
+  let compactSearchInput = $state<HTMLInputElement>();
+  let compactSearchButton = $state<HTMLButtonElement>();
+
+  function openCompactSearch() {
+    compactSearchOpen = true;
+    void tick().then(() => compactSearchInput?.focus());
+  }
+
+  function closeCompactSearch() {
+    compactSearchOpen = false;
+    query = "";
+    void tick().then(() => compactSearchButton?.focus());
+  }
 
   const archivedCount = $derived(dialogs.filter((dialog) => dialog.archived).length);
-  // Searching also looks through messages in all chats, after a short pause.
+  // Local titles match immediately. Remote message search has an explicit
+  // lifecycle so a transport failure can never masquerade as zero results.
+  type SearchState = "idle" | "loading" | "results" | "empty" | "error";
   let found = $state.raw<FoundMessage[]>([]);
-  let searching = $state(false);
+  let remoteSearch = $state<SearchState>("idle");
+  let searchError = $state("");
+  let searchRetry = $state(0);
+  let searchSequence = 0;
   $effect(() => {
     const needle = query.trim();
+    void searchRetry;
+    const sequence = ++searchSequence;
     found = [];
-    if (needle.length < 2) return;
-    searching = true;
+    searchError = "";
+    if (needle.length < 2) {
+      remoteSearch = "idle";
+      return;
+    }
+    remoteSearch = "loading";
     let live = true;
     const timer = setTimeout(() => {
       api.searchGlobal(needle).then(
-        (list) => live && (found = list),
-        () => {},
-      ).finally(() => live && (searching = false));
+        (list) => {
+          if (!live || sequence !== searchSequence) return;
+          found = list;
+          remoteSearch = list.length > 0 ? "results" : "empty";
+        },
+        (err) => {
+          if (!live || sequence !== searchSequence) return;
+          searchError = describeError(err);
+          remoteSearch = "error";
+        },
+      );
     }, 450);
     return () => {
       live = false;
       clearTimeout(timer);
-      searching = false;
     };
   });
 
-  // Chat folders as tabs; the choice is remembered.
-  const FOLDER_KEY = "oxigram.folder";
-  let folderId = $state<number>(loadFolder());
-  function loadFolder(): number {
+  // Chat folders as tabs. Main currently keys this component by activeSlot;
+  // with no slot prop that remount resets safely to "Все чаты". Supplying a
+  // slot additionally restores only that account's own persisted choice.
+  let folderId = $state<number>(0);
+  function loadFolder(accountSlot: string | undefined): number {
+    const key = folderPreferenceKey(accountSlot);
+    if (key === null) return 0;
     try {
-      return Number(localStorage.getItem(FOLDER_KEY)) || 0;
+      const stored = Number(localStorage.getItem(key));
+      return Number.isInteger(stored) && stored > 0 ? stored : 0;
     } catch {
       return 0;
     }
   }
+  $effect(() => {
+    folderId = loadFolder(slot);
+  });
   function chooseFolder(id: number) {
     folderId = id;
     showArchive = false;
+    const key = folderPreferenceKey(slot);
+    if (key === null) return;
     try {
-      localStorage.setItem(FOLDER_KEY, String(id));
+      localStorage.setItem(key, String(id));
     } catch {
       // Not remembered; fine.
     }
@@ -190,6 +242,18 @@
     if (folder && !showArchive) return dialogs.filter((dialog) => inFolder(dialog, folder));
     return dialogs.filter((dialog) => dialog.archived === showArchive);
   });
+
+  const searchStatus = $derived.by<SearchState>(() => {
+    const needle = query.trim();
+    if (needle.length === 0) return "idle";
+    if (needle.length < 2) return shown.length > 0 ? "results" : "idle";
+    if (remoteSearch === "loading" || remoteSearch === "error") return remoteSearch;
+    return shown.length > 0 || found.length > 0 ? "results" : "empty";
+  });
+
+  function retrySearch() {
+    if (query.trim().length >= 2) searchRetry += 1;
+  }
 
   function chatsWord(count: number): string {
     const tens = count % 100;
@@ -379,40 +443,72 @@
 
 <div class="pane" class:compact>
   <header>
-    {#if showArchive && !query}
-      <button class="icon" onclick={() => (showArchive = false)} aria-label="Назад к чатам">
-        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-          <path
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            d="M15 6l-6 6 6 6"
-          />
-        </svg>
-      </button>
+    {#if compact && compactSearchOpen}
+      <div class="compact-search">
+        <input
+          class="search"
+          type="search"
+          bind:value={query}
+          bind:this={compactSearchInput}
+          placeholder="Поиск"
+          aria-label="Поиск"
+          spellcheck="false"
+        />
+        <button class="icon" onclick={closeCompactSearch} aria-label="Закрыть поиск">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18" />
+          </svg>
+        </button>
+      </div>
     {:else}
-      <button class="icon" onclick={onmenu} aria-label="Меню">
-        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-          <path
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            d="M4 7h16M4 12h16M4 17h16"
-          />
-        </svg>
-      </button>
-    {/if}
-    {#if !compact}
-      <input
-        class="search"
-        type="search"
-        bind:value={query}
-        placeholder={showArchive ? "Поиск в архиве" : "Поиск"}
-        spellcheck="false"
-      />
+      {#if showArchive && !query}
+        <button class="icon" onclick={() => (showArchive = false)} aria-label="Назад к чатам">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              d="M15 6l-6 6 6 6"
+            />
+          </svg>
+        </button>
+      {:else}
+        <button class="icon" onclick={onmenu} aria-label="Меню">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              d="M4 7h16M4 12h16M4 17h16"
+            />
+          </svg>
+        </button>
+      {/if}
+      {#if !compact}
+        <input
+          class="search"
+          type="search"
+          bind:value={query}
+          placeholder={showArchive ? "Поиск в архиве" : "Поиск"}
+          aria-label="Поиск"
+          spellcheck="false"
+        />
+      {:else}
+        <button
+          class="icon"
+          bind:this={compactSearchButton}
+          onclick={openCompactSearch}
+          aria-label="Поиск"
+        >
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2" />
+            <path d="m16 16 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+          </svg>
+        </button>
+      {/if}
     {/if}
   </header>
 
@@ -459,7 +555,7 @@
         {#each shown.slice(0, 30) as dialog (dialog.id)}
           <div class="result-row">{@render dialogRow(dialog)}</div>
         {/each}
-        {#if found.length > 0 || searching}
+        {#if found.length > 0 || searchStatus === "loading"}
           <p class="section">Сообщения</p>
         {/if}
         {#each found as hit (hit.message.peerId + ":" + hit.message.id)}
@@ -482,10 +578,17 @@
             </span>
           </button>
         {/each}
-        {#if searching && found.length === 0}
-          <p class="dim placeholder">Поиск сообщений…</p>
-        {:else if !searching && shown.length === 0 && found.length === 0}
+        {#if searchStatus === "loading" && found.length === 0}
+          <p class="dim placeholder" role="status">Поиск сообщений…</p>
+        {:else if searchStatus === "error"}
+          <div class="search-error" role="alert">
+            <p>{searchError}</p>
+            <button class="retry" onclick={retrySearch}>Повторить</button>
+          </div>
+        {:else if searchStatus === "empty"}
           <p class="dim placeholder">Ничего не найдено</p>
+        {:else if searchStatus === "idle" && query.trim()}
+          <p class="dim placeholder">Введите ещё хотя бы один символ</p>
         {/if}
       </div>
     {:else if shown.length === 0}
@@ -493,9 +596,11 @@
         {query ? "Ничего не найдено" : loading ? "Загрузка чатов…" : "Чатов нет"}
       </p>
     {:else}
-      <VirtualList items={shown} rowHeight={ROW_HEIGHT} key={(dialog) => dialog.id} {onend}>
-        {#snippet row(dialog)}{@render dialogRow(dialog)}{/snippet}
-      </VirtualList>
+      {#key slot ?? "account-remount"}
+        <VirtualList items={shown} rowHeight={ROW_HEIGHT} key={(dialog) => dialog.id} {onend}>
+          {#snippet row(dialog)}{@render dialogRow(dialog)}{/snippet}
+        </VirtualList>
+      {/key}
     {/if}
   </div>
 </div>
@@ -541,6 +646,37 @@
     border: 1px solid transparent;
     border-radius: 17px;
     background: var(--bg-input);
+  }
+
+  .compact-search {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    z-index: 12;
+    width: min(290px, calc(100vw - 12px));
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 22px;
+    background: var(--bg-raised);
+    box-shadow: 0 4px 18px rgb(0 0 0 / 35%);
+  }
+
+  .search-error {
+    padding: 16px 12px;
+    text-align: center;
+  }
+
+  .search-error p {
+    margin: 0 0 10px;
+  }
+
+  .retry {
+    padding: 6px 14px;
+    border-radius: 16px;
+    background: var(--bg-input);
+    color: var(--accent);
   }
 
   .offline {
