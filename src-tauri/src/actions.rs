@@ -1100,6 +1100,109 @@ pub struct AlbumItem {
     pub video: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlbumJobState {
+    Ready,
+    Sending,
+    Done,
+}
+
+/// Drops waiting-room state when a started album job errors or its future is
+/// cancelled. Ready jobs keep uploads for correction; Done jobs own no
+/// waiting-room cleanup because Telegram already accepted the send.
+struct AlbumJobGuard<'a> {
+    tg: &'a Telegram,
+    slot: String,
+    tokens: Vec<String>,
+    state: AlbumJobState,
+}
+
+impl<'a> AlbumJobGuard<'a> {
+    fn ready(tg: &'a Telegram, slot: &str, tokens: Vec<String>) -> Self {
+        Self {
+            tg,
+            slot: slot.to_owned(),
+            tokens,
+            state: AlbumJobState::Ready,
+        }
+    }
+
+    fn start_sending(&mut self) {
+        self.state = AlbumJobState::Sending;
+    }
+
+    fn mark_done(&mut self) {
+        self.state = AlbumJobState::Done;
+    }
+}
+
+impl Drop for AlbumJobGuard<'_> {
+    fn drop(&mut self) {
+        if self.state == AlbumJobState::Sending {
+            if let Err(err) = discard_uploads(self.tg, &self.slot, &self.tokens) {
+                tracing::warn!("failed to discard cancelled album uploads: {}", err.message);
+            }
+        }
+    }
+}
+
+/// Best-effort cancellation hook for album jobs. The slot is always explicit
+/// so one account can never discard another account's identical token.
+pub fn discard_uploads(tg: &Telegram, slot: &str, tokens: &[String]) -> Result<(), UiError> {
+    let mut waiting = tg
+        .uploads
+        .lock()
+        .map_err(|_| UiError::internal("uploads lock is poisoned"))?;
+    for token in tokens {
+        waiting.remove(&crate::tg::upload_key(slot, token));
+    }
+    Ok(())
+}
+
+fn validate_album_items(items: &[AlbumItem]) -> Result<(), UiError> {
+    if !(2..=10).contains(&items.len()) || items.iter().any(|item| item.token.trim().is_empty()) {
+        return Err(UiError::new(
+            "ALBUM_INVALID",
+            "an album needs 2 to 10 non-empty upload tokens",
+        ));
+    }
+    let mut tokens = std::collections::HashSet::with_capacity(items.len());
+    if items.iter().any(|item| !tokens.insert(item.token.as_str())) {
+        return Err(UiError::new(
+            "ALBUM_DUPLICATE_TOKEN",
+            "each album upload token must be unique",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates the complete token set under one lock before removing anything.
+/// A missing token therefore leaves every valid upload available for retry.
+fn drain_ready_uploads(
+    waiting: &mut std::collections::HashMap<
+        (String, String),
+        grammers_client::media::Uploaded,
+    >,
+    slot: &str,
+    items: &[AlbumItem],
+) -> Result<Vec<grammers_client::media::Uploaded>, UiError> {
+    validate_album_items(items)?;
+    if items
+        .iter()
+        .any(|item| !waiting.contains_key(&crate::tg::upload_key(slot, &item.token)))
+    {
+        return Err(UiError::new("UPLOAD_FAILED", "the upload is gone"));
+    }
+    Ok(items
+        .iter()
+        .map(|item| {
+            waiting
+                .remove(&crate::tg::upload_key(slot, &item.token))
+                .expect("the complete token set was checked under this lock")
+        })
+        .collect())
+}
+
 /// Sends files uploaded with `upload_file` as one album (2 to 10 photos and
 /// videos, or 2 to 10 files). The caption goes under the first one.
 pub async fn send_album(
@@ -1119,21 +1222,25 @@ pub async fn send_album(
     if caption.encode_utf16().count() > 1024 {
         return Err(UiError::new("CAPTION_TOO_LONG", "the caption is too long"));
     }
-    // Check out before touching the waiting room: only this account's tokens
-    // may be drained, even if the active account changes during the send.
+    validate_album_items(&items)?;
+    // Resolve the peer before touching the waiting room. Unknown peers and
+    // account-checkout errors are Ready-state failures: every token remains
+    // available for a corrected retry.
     let handles = tg.handles_for(slot).await?;
-    // Whatever happens next, the uploads leave the waiting room.
-    let mut uploaded = Vec::with_capacity(items.len());
-    {
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let mut job = AlbumJobGuard::ready(
+        tg,
+        &handles.slot,
+        items.iter().map(|item| item.token.clone()).collect(),
+    );
+    let uploaded = {
         let mut waiting = tg
             .uploads
             .lock()
             .map_err(|_| UiError::internal("uploads lock is poisoned"))?;
-        for item in &items {
-            uploaded.push(waiting.remove(&crate::tg::upload_key(&handles.slot, &item.token)));
-        }
-    }
-    let peer = resolve_peer(&handles, peer_id).await?;
+        drain_ready_uploads(&mut waiting, &handles.slot, &items)?
+    };
+    job.start_sending();
 
     let random_ids = generate_random_ids(items.len());
     let mut multi_media = Vec::with_capacity(items.len());
@@ -1143,7 +1250,6 @@ pub async fn send_album(
         .zip(random_ids.iter().copied())
         .enumerate()
     {
-        let file = file.ok_or_else(|| UiError::new("UPLOAD_FAILED", "the upload is gone"))?;
         let name = uploaded_name(&file);
         let media = if item.as_photo {
             raw_uploaded_photo(file)
@@ -1204,6 +1310,7 @@ pub async fn send_album(
         || schedule_send_offline(tg, &handles),
     )
     .await?;
+    job.mark_done();
     let ids = match classify_send_response(response, &random_ids) {
         SendEcho::Ids(ids) => ids,
         SendEcho::Short(short) => vec![short.id],
@@ -1432,9 +1539,10 @@ pub async fn search_global(
 #[cfg(test)]
 mod tests {
     use super::{
-        SendEcho, accepted_pending_row, cache_sent_rows_with, classify_send_response,
-        clear_history_until_done, edit_message, invoke_accepted, raw_uploaded_document, send_file,
-        send_voice, OutgoingFile,
+        AlbumItem, AlbumJobGuard, AlbumJobState, SendEcho, accepted_pending_row,
+        cache_sent_rows_with, classify_send_response, clear_history_until_done, discard_uploads,
+        drain_ready_uploads, edit_message, invoke_accepted, raw_uploaded_document, send_file,
+        send_voice, validate_album_items, OutgoingFile,
     };
 
     fn updates_response(updates: Vec<grammers_client::tl::enums::Update>) -> grammers_client::tl::enums::Updates {
@@ -1446,6 +1554,90 @@ mod tests {
             seq: 1,
         }
         .into()
+    }
+
+    fn album_item(token: &str) -> AlbumItem {
+        AlbumItem {
+            token: token.to_owned(),
+            as_photo: true,
+            video: String::new(),
+        }
+    }
+
+    fn uploaded_file(name: &str) -> grammers_client::media::Uploaded {
+        grammers_client::media::Uploaded::from_raw(
+            grammers_client::tl::types::InputFile {
+                id: 1,
+                parts: 1,
+                name: name.to_owned(),
+                md5_checksum: String::new(),
+            }
+            .into(),
+        )
+    }
+
+    #[test]
+    fn album_items_are_counted_and_deduplicated_before_network() {
+        assert_eq!(validate_album_items(&[album_item("a")]).unwrap_err().code, "ALBUM_INVALID");
+        assert_eq!(
+            validate_album_items(&(0..11).map(|index| album_item(&index.to_string())).collect::<Vec<_>>())
+                .unwrap_err()
+                .code,
+            "ALBUM_INVALID"
+        );
+        assert_eq!(
+            validate_album_items(&[album_item("same"), album_item("same")])
+                .unwrap_err()
+                .code,
+            "ALBUM_DUPLICATE_TOKEN"
+        );
+        assert!(validate_album_items(&[album_item("a"), album_item("b")]).is_ok());
+    }
+
+    #[test]
+    fn one_missing_album_token_does_not_drain_the_other_uploads() {
+        let mut waiting = std::collections::HashMap::new();
+        waiting.insert(crate::tg::upload_key("0", "present"), uploaded_file("a.jpg"));
+        let items = vec![album_item("present"), album_item("missing")];
+        let err = drain_ready_uploads(&mut waiting, "0", &items)
+            .expect_err("the album is not ready");
+        assert_eq!(err.code, "UPLOAD_FAILED");
+        assert_eq!(waiting.len(), 1);
+        assert!(waiting.contains_key(&crate::tg::upload_key("0", "present")));
+    }
+
+    #[test]
+    fn album_job_states_control_upload_cleanup() {
+        let dir = std::env::temp_dir().join(format!("oxigram-album-job-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+
+        tg.uploads
+            .lock()
+            .unwrap()
+            .insert(crate::tg::upload_key("0", "done"), uploaded_file("done.jpg"));
+        let mut done = AlbumJobGuard::ready(&tg, "0", vec!["done".to_owned()]);
+        assert_eq!(done.state, AlbumJobState::Ready);
+        done.start_sending();
+        assert_eq!(done.state, AlbumJobState::Sending);
+        done.mark_done();
+        assert_eq!(done.state, AlbumJobState::Done);
+        drop(done);
+        assert!(tg.uploads.lock().unwrap().contains_key(&crate::tg::upload_key("0", "done")));
+
+        tg.uploads
+            .lock()
+            .unwrap()
+            .insert(crate::tg::upload_key("0", "cancelled"), uploaded_file("cancel.jpg"));
+        let mut cancelled = AlbumJobGuard::ready(&tg, "0", vec!["cancelled".to_owned()]);
+        cancelled.start_sending();
+        drop(cancelled);
+        assert!(!tg.uploads.lock().unwrap().contains_key(&crate::tg::upload_key("0", "cancelled")));
+
+        discard_uploads(&tg, "0", &["done".to_owned()]).unwrap();
+        assert!(tg.uploads.lock().unwrap().is_empty());
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
