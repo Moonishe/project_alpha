@@ -3,6 +3,9 @@ import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 /** Identity of one UI operation at the account/epoch where it started. */
 export type AccountJob = { slot: string; epoch: number };
 
+/** Immutable identity and revision of one chat's unsent composer text. */
+export type DraftUpdate = { slot: string; peerId: number; text: string; revision: number };
+
 let currentAccountSlot = "";
 let accountEpoch = 0;
 
@@ -583,8 +586,8 @@ export const api = {
   messageRevisions: (peerId: number, messageId: number) =>
     invoke<Revision[]>("message_revisions", { peerId, messageId }),
   /** Burns a self-destructing message (irreversible; confirm in the UI). */
-  burnEphemeral: (peerId: number, messageId: number) =>
-    invoke<string | null>("burn_ephemeral", { peerId, messageId }),
+  burnEphemeral: (peerId: number, messageId: number, slot: string) =>
+    invoke<string | null>("burn_ephemeral", { peerId, messageId, slot }),
   /** Votes in a poll; options are the payload's base64 option bytes. */
   sendVote: (peerId: number, messageId: number, options: string[], slot: string) =>
     invoke<void>("send_vote", { slot, peerId, messageId, options }),
