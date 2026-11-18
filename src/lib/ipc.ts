@@ -199,7 +199,16 @@ export function toMarkup(text: string, entities: Entity[]): string {
     // The backend treats code/pre as opaque: markers inside them are literal
     // text, so no other entity can be opened inside an opaque span.
     const opaque = desired.find((span) => span.kind === "code" || span.kind === "pre");
-    if (opaque) desired = [opaque];
+    if (opaque) {
+      const outer = desired.filter((span) =>
+        span !== opaque &&
+        span.kind !== "code" &&
+        span.kind !== "pre" &&
+        span.offset <= opaque.offset &&
+        span.end >= opaque.end
+      );
+      desired = [...outer, opaque];
+    }
     // Nested entities of the same kind cannot be represented by this markup:
     // a second marker closes the first. Keep the outer interval in each slice.
     desired = desired.filter((span, index) => desired.findIndex((other) => other.kind === span.kind) === index);
@@ -208,6 +217,13 @@ export function toMarkup(text: string, entities: Entity[]): string {
     while (common < open.length && common < desired.length && open[common] === desired[common]) common++;
     for (let j = open.length - 1; j >= common; j--) out += MARKS[open[j].kind];
     for (let j = common; j < desired.length; j++) out += MARKS[desired[j].kind];
+    const last = desired[desired.length - 1];
+    if (last?.kind === "pre" && last.offset === at) {
+      const firstLine = text.slice(last.offset, last.end).split("\n", 1)[0];
+      // Rust's parser strips a language-looking first line. A disposable tag
+      // keeps language-less pre content byte-identical after that strip.
+      if (firstLine && !firstLine.includes(" ")) out += "x\n";
+    }
     out += text.slice(at, end);
     open = desired;
   }

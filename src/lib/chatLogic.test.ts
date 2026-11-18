@@ -70,6 +70,23 @@ describe("toMarkup interval serialization", () => {
     expect(toMarkup("fn **x**", [{ kind: "pre", offset: 0, length: 8 }])).toBe("```fn **x**```");
   });
 
+  it("keeps entities that enclose code instead of dropping their outer markers", () => {
+    expect(toMarkup("ab", [
+      { kind: "bold", offset: 0, length: 2 },
+      { kind: "code", offset: 0, length: 2 },
+    ])).toBe("**`ab`**");
+    expect(toMarkup("abc", [
+      { kind: "bold", offset: 0, length: 3 },
+      { kind: "code", offset: 1, length: 1 },
+    ])).toBe("**a`b`c**");
+  });
+
+  it("protects a language-less pre first line from the parser's language-tag rule", () => {
+    expect(toMarkup("hello\nworld", [{ kind: "pre", offset: 0, length: 11 }])).toBe(
+      "```x\nhello\nworld```",
+    );
+  });
+
   it("uses UTF-16 offsets around emoji", () => {
     expect(toMarkup("😀 bold", [{ kind: "bold", offset: 3, length: 4 }])).toBe("😀 **bold**");
     expect(
