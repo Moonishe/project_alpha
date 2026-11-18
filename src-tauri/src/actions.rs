@@ -17,6 +17,226 @@ fn dialog_peer(peer: &PeerRef) -> tl::enums::InputDialogPeer {
     tl::types::InputDialogPeer { peer: peer.into() }.into()
 }
 
+/// The useful part of a successful send response. `Pending` means Telegram
+/// accepted the request but did not return a usable message echo; the update
+/// stream remains authoritative and the caller must not retry blindly.
+#[derive(Debug, PartialEq)]
+enum SendEcho {
+    Ids(Vec<i32>),
+    Short(tl::types::UpdateShortSentMessage),
+    Pending,
+}
+
+/// Non-panicking replacement for grammers 0.12's private
+/// `map_random_ids_to_messages`, which accepts only `Updates::Updates` and
+/// manufactures `MessageEmpty(id=0)` when the echo is absent.
+fn classify_send_response(response: tl::enums::Updates, random_ids: &[i64]) -> SendEcho {
+    use std::collections::{HashMap, HashSet};
+
+    let updates = match response {
+        tl::enums::Updates::Updates(updates) => updates.updates,
+        tl::enums::Updates::Combined(combined) => combined.updates,
+        tl::enums::Updates::UpdateShortSentMessage(short) if short.id > 0 => {
+            return SendEcho::Short(short);
+        }
+        tl::enums::Updates::TooLong
+        | tl::enums::Updates::UpdateShortSentMessage(_)
+        | tl::enums::Updates::UpdateShort(_)
+        | tl::enums::Updates::UpdateShortMessage(_)
+        | tl::enums::Updates::UpdateShortChatMessage(_) => return SendEcho::Pending,
+    };
+    if random_ids.is_empty() {
+        return SendEcho::Pending;
+    }
+
+    let random_to_id: HashMap<i64, i32> = updates
+        .iter()
+        .filter_map(|update| match update {
+            tl::enums::Update::MessageId(update) if update.id > 0 => {
+                Some((update.random_id, update.id))
+            }
+            _ => None,
+        })
+        .collect();
+    let new_message_ids: Vec<i32> = updates
+        .iter()
+        .filter_map(|update| match update {
+            tl::enums::Update::NewMessage(update) => Some(update.message.id()),
+            tl::enums::Update::NewChannelMessage(update) => Some(update.message.id()),
+            tl::enums::Update::NewScheduledMessage(update) => Some(update.message.id()),
+            _ => None,
+        })
+        .filter(|id| *id > 0)
+        .collect();
+
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for random_id in random_ids {
+        let mapped = random_to_id.get(random_id).copied().or_else(|| {
+            // A single new-message update is unambiguous even when the
+            // server omitted UpdateMessageId.
+            (new_message_ids.len() == 1).then(|| new_message_ids[0])
+        });
+        if let Some(id) = mapped.filter(|id| *id > 0) {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+    }
+    if ids.is_empty() {
+        // Albums and forwards can omit every random-id echo while still
+        // carrying all new-message updates. Preserve their response order.
+        for id in new_message_ids {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+    }
+    if ids.is_empty() { SendEcho::Pending } else { SendEcho::Ids(ids) }
+}
+
+/// A successful RPC without an echo still needs a non-error result for the
+/// single-file/voice IPC shape. Negative IDs are local-only pending markers;
+/// they are never cached and are replaced by the real row from the update
+/// stream. Deriving the marker from random_id keeps it stable for a future
+/// persistent outbox without colliding with Telegram's positive ID space.
+fn accepted_pending_row(
+    peer_id: i64,
+    random_id: i64,
+    text: String,
+    reply_to_id: Option<i32>,
+) -> MessageRow {
+    let folded = (random_id as u64) ^ ((random_id as u64) >> 32);
+    let local_id = ((folded & 0x7fff_ffff) as i32).max(1);
+    let date = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default();
+    MessageRow {
+        id: -local_id,
+        peer_id,
+        sender_id: None,
+        sender_name: String::new(),
+        date,
+        text,
+        kind: "text".to_owned(),
+        outgoing: true,
+        edited: false,
+        image_w: 0,
+        image_h: 0,
+        file_name: String::new(),
+        file_size: 0,
+        playable: false,
+        duration: 0,
+        grouped_id: None,
+        reactions: Vec::new(),
+        reply_to_id,
+        entities: Vec::new(),
+        web: None,
+        deleted: false,
+        deleted_at: None,
+        media_path: None,
+        ephemeral: false,
+        stripped: None,
+        fwd_name: String::new(),
+        fwd_date: 0,
+        poll: None,
+    }
+}
+
+fn uploaded_name(file: &grammers_client::media::Uploaded) -> String {
+    match &file.raw {
+        tl::enums::InputFile::File(file) => file.name.clone(),
+        tl::enums::InputFile::Big(file) => file.name.clone(),
+        tl::enums::InputFile::StoryDocument(_) => String::new(),
+    }
+}
+
+fn raw_uploaded_document(
+    file: grammers_client::media::Uploaded,
+    mime_type: String,
+    extra_attributes: Vec<tl::enums::DocumentAttribute>,
+) -> tl::enums::InputMedia {
+    let file_name = uploaded_name(&file);
+    let mut attributes = Vec::with_capacity(1 + extra_attributes.len());
+    attributes.push(tl::types::DocumentAttributeFilename { file_name }.into());
+    attributes.extend(extra_attributes);
+    tl::types::InputMediaUploadedDocument {
+        nosound_video: false,
+        force_file: false,
+        spoiler: false,
+        file: file.raw,
+        thumb: None,
+        mime_type,
+        attributes,
+        stickers: None,
+        ttl_seconds: None,
+        video_cover: None,
+        video_timestamp: None,
+    }
+    .into()
+}
+
+fn raw_uploaded_photo(file: grammers_client::media::Uploaded) -> tl::enums::InputMedia {
+    tl::types::InputMediaUploadedPhoto {
+        spoiler: false,
+        file: file.raw,
+        stickers: None,
+        ttl_seconds: None,
+        live_photo: false,
+        video: None,
+    }
+    .into()
+}
+
+fn input_reply_to(reply_to_msg_id: i32) -> tl::enums::InputReplyTo {
+    tl::types::InputReplyToMessage {
+        reply_to_msg_id,
+        top_msg_id: None,
+        reply_to_peer_id: None,
+        quote_text: None,
+        quote_entities: None,
+        quote_offset: None,
+        monoforum_peer_id: None,
+        todo_item_id: None,
+        poll_option: None,
+        quote_rich: None,
+    }
+    .into()
+}
+
+/// Raw TL requests cannot call grammers' private MIME helper. Keep the same
+/// octet-stream fallback and cover the media families the window can pick;
+/// the filename attribute remains authoritative for ordinary documents.
+fn mime_for_name(name: &str) -> String {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "wav" => "audio/x-wav",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "txt" => "text/plain",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
+    .to_owned()
+}
+
 pub async fn pin_dialog(tg: &Telegram, peer_id: i64, pinned: bool) -> Result<(), UiError> {
     let handles = tg.handles().await?;
     if tg.settings.get().unlimited_pins {
@@ -358,63 +578,19 @@ pub async fn forward(
     let handles = tg.handles().await?;
     let source = resolve_peer(&handles, from_peer_id).await?;
     let destination = resolve_peer(&handles, to_peer_id).await?;
-    let sent = if drop_author {
-        forward_without_author(&handles, source, destination, ids).await?
-    } else {
-        handles.client.forward_messages(destination, ids, source).await?
-    };
-    let rows: Vec<MessageRow> = sent
-        .into_iter()
-        .flatten()
-        .map(|message| chats::message_row(&message, to_peer_id))
-        .collect();
-    with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
-    // Ghost online: forwarding reveals online just like sending does.
-    if tg.settings.get().ghost_online {
-        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
-    }
-    Ok(rows)
-}
-
-/// grammers 0.12 hardcodes `drop_author: false` inside `forward_messages`,
-/// so the "without author" variant builds the raw TL request itself. The
-/// response only carries raw updates, and grammers keeps its peer-map
-/// machinery private — instead of duplicating the whole `Message`/row
-/// mapping, the forwarded messages are fetched back by ID (one extra RPC
-/// on this path only) so the normal row pipeline applies unchanged.
-async fn forward_without_author(
-    handles: &crate::tg::Handles,
-    source: PeerRef,
-    destination: PeerRef,
-    ids: &[i32],
-) -> Result<Vec<Option<Message>>, UiError> {
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicI64, Ordering};
-
-    // Same scheme as grammers' private generate_random_ids: a nanosecond
-    // stamp bumped per ID, unique enough for the server's random_id echo.
-    static LAST_RANDOM: AtomicI64 = AtomicI64::new(0);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(1);
-    let _ = LAST_RANDOM.compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst);
-    let random_id: Vec<i64> = (0..ids.len())
-        .map(|_| LAST_RANDOM.fetch_add(1, Ordering::SeqCst))
-        .collect();
-
+    let random_ids = generate_random_ids(ids.len());
     let request = tl::functions::messages::ForwardMessages {
         silent: false,
         background: false,
         with_my_score: false,
-        drop_author: true,
+        drop_author,
         drop_media_captions: false,
         noforwards: false,
         allow_paid_floodskip: false,
         from_ephemeral: false,
         from_peer: (&source).into(),
         id: ids.to_vec(),
-        random_id: random_id.clone(),
+        random_id: random_ids.clone(),
         to_peer: (&destination).into(),
         top_msg_id: None,
         reply_to: None,
@@ -427,48 +603,98 @@ async fn forward_without_author(
         allow_paid_stars: None,
         suggested_post: None,
     };
-    let updates = match handles.client.invoke(&request).await? {
-        tl::enums::Updates::Updates(updates) => updates.updates,
-        tl::enums::Updates::Combined(combined) => combined.updates,
-        tl::enums::Updates::TooLong => {
-            // The forward HAPPENED, but the echo is too long to carry the
-            // ids; the rows arrive through the update stream. Returning
-            // Err here would make the UI retry and double-forward.
-            tracing::warn!("forward response too long; rows arrive via the update stream");
-            return Ok(Vec::new());
-        }
-        _ => return Err(UiError::internal("unexpected forward response")),
+    let response = handles.client.invoke(&request).await?;
+    let ids = match classify_send_response(response, &random_ids) {
+        SendEcho::Ids(ids) => ids,
+        SendEcho::Short(short) => vec![short.id],
+        SendEcho::Pending => Vec::new(),
     };
-
-    // The server echoes random_id -> new message ID in UpdateMessageId;
-    // keep the caller's order so failed forwards stay missing, as grammers
-    // does. Some responses omit the echo — fall back to the IDs carried by
-    // the new-message updates themselves.
-    let rnd_to_id: HashMap<i64, i32> = updates
-        .iter()
-        .filter_map(|update| match update {
-            tl::enums::Update::MessageId(u) => Some((u.random_id, u.id)),
-            _ => None,
-        })
-        .collect();
-    let mut new_ids: Vec<i32> = random_id
-        .iter()
-        .filter_map(|rnd| rnd_to_id.get(rnd).copied())
-        .collect();
-    if new_ids.is_empty() {
-        new_ids = updates
-            .iter()
-            .filter_map(|update| match update {
-                tl::enums::Update::NewMessage(u) => Some(u.message.id()),
-                tl::enums::Update::NewChannelMessage(u) => Some(u.message.id()),
-                _ => None,
-            })
-            .collect();
+    // No id means accepted-pending: do not manufacture id=0 and do not issue
+    // get_messages_by_id(&[]) just to confirm what the update stream owns.
+    let rows = fetch_message_rows(&handles, destination, &ids, to_peer_id).await;
+    with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
+    // Ghost online: forwarding reveals online just like sending does.
+    if tg.settings.get().ghost_online {
+        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
-    Ok(handles
-        .client
-        .get_messages_by_id(destination, &new_ids)
-        .await?)
+    Ok(rows)
+}
+
+/// Same scheme as grammers' private random-id generator: a nanosecond stamp
+/// bumped per ID, unique enough for the server's random_id echo.
+fn generate_random_ids(count: usize) -> Vec<i64> {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    static LAST_RANDOM: AtomicI64 = AtomicI64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as i64)
+        .unwrap_or(1);
+    let _ = LAST_RANDOM.compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst);
+    (0..count)
+        .map(|_| LAST_RANDOM.fetch_add(1, Ordering::SeqCst))
+        .collect()
+}
+
+/// Fetches concrete rows only when the accepted response supplied real IDs.
+/// Fetching is an echo-repair optimization, not a second send: once the send
+/// RPC succeeded, a fetch failure becomes accepted-pending instead of a
+/// retryable send error.
+async fn fetch_message_rows(
+    handles: &crate::tg::Handles,
+    destination: PeerRef,
+    ids: &[i32],
+    peer_id: i64,
+) -> Vec<MessageRow> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    match handles.client.get_messages_by_id(destination, ids).await {
+        Ok(messages) => messages
+            .into_iter()
+            .flatten()
+            .filter(|message| message.id() > 0)
+            .map(|message| chats::message_row(&message, peer_id))
+            .collect(),
+        Err(err) => {
+            tracing::warn!("sent message echo fetch failed; rows arrive via updates: {err}");
+            Vec::new()
+        }
+    }
+}
+
+/// Resolves one accepted SendMedia response without a fallible post-send
+/// step. Only the initial RPC can return an error to the caller.
+async fn resolve_single_message(
+    handles: &crate::tg::Handles,
+    peer: PeerRef,
+    peer_id: i64,
+    random_id: i64,
+    response: tl::enums::Updates,
+    input: grammers_client::message::InputMessage,
+    pending: MessageRow,
+) -> MessageRow {
+    match classify_send_response(response, &[random_id]) {
+        SendEcho::Short(short) => {
+            let message = Message::from_raw_short_updates(&handles.client, short, input, peer);
+            chats::message_row(&message, peer_id)
+        }
+        SendEcho::Ids(ids) => {
+            let mut rows = fetch_message_rows(handles, peer, &ids, peer_id).await;
+            if rows.len() == 1 {
+                rows.remove(0)
+            } else {
+                if !rows.is_empty() {
+                    tracing::warn!("single send returned several echoes; using the update stream");
+                }
+                pending
+            }
+        }
+        SendEcho::Pending => {
+            tracing::warn!("send accepted without a message echo; using a local pending row");
+            pending
+        }
+    }
 }
 
 /// Votes in a poll. `options` are the base64 option bytes the payload
@@ -663,17 +889,37 @@ pub async fn send_file(
 ) -> Result<MessageRow, UiError> {
     use grammers_client::message::InputMessage;
 
-    if file.caption.encode_utf16().count() > 1024 {
+    let (caption, entities) = crate::markup::parse(file.caption.trim());
+    if caption.encode_utf16().count() > 1024 {
         return Err(UiError::new("CAPTION_TOO_LONG", "the caption is too long"));
     }
     let handles = tg.handles_for(slot).await?;
     let peer = resolve_peer(&handles, file.peer_id).await?;
     let uploaded = upload(&handles, &file.name, &file.token, bytes).await?;
 
-    let (caption, entities) = crate::markup::parse(file.caption.trim());
+    let raw_attributes = file
+        .video
+        .map(|(seconds, w, h)| {
+            vec![
+                grammers_client::media::Attribute::Video {
+                    round_message: false,
+                    supports_streaming: true,
+                    duration: std::time::Duration::from_secs(seconds),
+                    w,
+                    h,
+                }
+                .into(),
+            ]
+        })
+        .unwrap_or_default();
+    let raw_media = if file.as_photo {
+        raw_uploaded_photo(uploaded.clone())
+    } else {
+        raw_uploaded_document(uploaded.clone(), mime_for_name(&file.name), raw_attributes)
+    };
     let message = InputMessage::new()
-        .text(caption)
-        .fmt_entities(entities)
+        .text(caption.clone())
+        .fmt_entities(entities.clone())
         .reply_to(file.reply_to);
     let message = if file.as_photo {
         message.photo(uploaded)
@@ -692,9 +938,62 @@ pub async fn send_file(
     } else {
         message.document(uploaded)
     };
-    let sent = handles.client.send_message(peer, message).await?;
-    let row = chats::message_row(&sent, file.peer_id);
-    with_db(&handles.db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)))?;
+
+    let random_id = generate_random_ids(1)[0];
+    let request = tl::functions::messages::SendMedia {
+        silent: false,
+        background: false,
+        clear_draft: false,
+        peer: (&peer).into(),
+        reply_to: file.reply_to.map(input_reply_to),
+        media: raw_media,
+        message: caption.clone(),
+        random_id,
+        reply_markup: None,
+        entities: (!entities.is_empty()).then_some(entities),
+        schedule_date: None,
+        schedule_repeat_period: None,
+        send_as: None,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_floodskip: false,
+        allow_paid_stars: None,
+        suggested_post: None,
+    };
+    let response = handles.client.invoke(&request).await?;
+    let mut pending = accepted_pending_row(file.peer_id, random_id, caption, file.reply_to);
+    pending.kind = if file.as_photo {
+        "photo"
+    } else if file.video.is_some() {
+        "video"
+    } else {
+        "document"
+    }
+    .to_owned();
+    pending.file_name = file.name;
+    pending.file_size = bytes.len() as i64;
+    pending.playable = file.video.is_some();
+    if let Some((seconds, w, h)) = file.video {
+        pending.duration = seconds.try_into().unwrap_or(i32::MAX);
+        pending.image_w = w;
+        pending.image_h = h;
+    }
+    let row = resolve_single_message(
+        &handles,
+        peer,
+        file.peer_id,
+        random_id,
+        response,
+        message,
+        pending,
+    )
+    .await;
+    if row.id > 0 {
+        with_db(&handles.db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)))?;
+    }
     // Ghost online: close the online window the send itself opened.
     if tg.settings.get().ghost_online {
         tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
@@ -770,11 +1069,12 @@ pub async fn send_album(
     caption: &str,
     reply_to: Option<i32>,
 ) -> Result<Vec<MessageRow>, UiError> {
-    use grammers_client::media::{Attribute, InputMedia};
+    use grammers_client::media::Attribute;
 
     // Validate BEFORE draining the waiting room: a too-long caption must
     // leave the uploads in place so the user can retry with the same tokens
     // instead of orphaning already-uploaded files.
+    let (caption, entities) = crate::markup::parse(caption.trim());
     if caption.encode_utf16().count() > 1024 {
         return Err(UiError::new("CAPTION_TOO_LONG", "the caption is too long"));
     }
@@ -793,37 +1093,78 @@ pub async fn send_album(
         }
     }
     let peer = resolve_peer(&handles, peer_id).await?;
-    let (caption, entities) = crate::markup::parse(caption.trim());
 
-    let mut medias = Vec::with_capacity(items.len());
-    for (index, (item, file)) in items.iter().zip(uploaded).enumerate() {
+    let random_ids = generate_random_ids(items.len());
+    let mut multi_media = Vec::with_capacity(items.len());
+    for (index, ((item, file), random_id)) in items
+        .iter()
+        .zip(uploaded)
+        .zip(random_ids.iter().copied())
+        .enumerate()
+    {
         let file = file.ok_or_else(|| UiError::new("UPLOAD_FAILED", "the upload is gone"))?;
-        let mut media = InputMedia::new();
-        if index == 0 {
-            media = media.caption(caption.clone()).fmt_entities(entities.clone()).reply_to(reply_to);
-        }
-        media = if item.as_photo {
-            media.photo(file)
-        } else if let Some((seconds, w, h)) = parse_video(&item.video) {
-            media.document(file).attribute(Attribute::Video {
-                round_message: false,
-                supports_streaming: true,
-                duration: std::time::Duration::from_secs(seconds),
-                w,
-                h,
-            })
+        let name = uploaded_name(&file);
+        let media = if item.as_photo {
+            raw_uploaded_photo(file)
         } else {
-            media.document(file)
+            let attributes = parse_video(&item.video)
+                .map(|(seconds, w, h)| {
+                    vec![Attribute::Video {
+                        round_message: false,
+                        supports_streaming: true,
+                        duration: std::time::Duration::from_secs(seconds),
+                        w,
+                        h,
+                    }
+                    .into()]
+                })
+                .unwrap_or_default();
+            raw_uploaded_document(file, mime_for_name(&name), attributes)
         };
-        medias.push(media);
+        // Match grammers' album preparation: uploaded media is first turned
+        // into a server-side reference, then SendMultiMedia carries that
+        // reference with our own random ID.
+        let media = handles
+            .client
+            .upload_media(peer, media)
+            .await?
+            .and_then(|media| media.to_raw_input_media())
+            .ok_or_else(|| UiError::new("UPLOAD_FAILED", "the media could not be prepared"))?;
+        multi_media.push(
+            tl::types::InputSingleMedia {
+                media,
+                random_id,
+                message: if index == 0 { caption.clone() } else { String::new() },
+                entities: (index == 0 && !entities.is_empty()).then(|| entities.clone()),
+            }
+            .into(),
+        );
     }
 
-    let sent = handles.client.send_album(peer, medias).await?;
-    let rows: Vec<MessageRow> = sent
-        .iter()
-        .flatten()
-        .map(|message| chats::message_row(message, peer_id))
-        .collect();
+    let request = tl::functions::messages::SendMultiMedia {
+        silent: false,
+        background: false,
+        clear_draft: false,
+        peer: (&peer).into(),
+        reply_to: reply_to.map(input_reply_to),
+        multi_media,
+        schedule_date: None,
+        send_as: None,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_floodskip: false,
+        allow_paid_stars: None,
+    };
+    let response = handles.client.invoke(&request).await?;
+    let ids = match classify_send_response(response, &random_ids) {
+        SendEcho::Ids(ids) => ids,
+        SendEcho::Short(short) => vec![short.id],
+        SendEcho::Pending => Vec::new(),
+    };
+    let rows = fetch_message_rows(&handles, peer, &ids, peer_id).await;
     with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
     // Ghost online: close the online window the send itself opened.
     if tg.settings.get().ghost_online {
@@ -861,21 +1202,68 @@ pub async fn send_voice(
     let uploaded = upload(&handles, "voice.ogg", "voice", &converted.ogg).await?;
 
     // grammers 0.12's `Attribute::Voice` carries both `duration` and
-    // `waveform` (media/attributes.rs), so the plain builder is enough — no
-    // raw `messages.sendMedia` needed for the waveform to reach Telegram.
-    // `mime_type` must be set before `document`, or the OGG guess from the
-    // name would not apply.
+    // `waveform`; build equivalent raw media for SendMedia and retain the
+    // high-level input solely for UpdateShortSentMessage row conversion.
+    let voice_attribute = |waveform| {
+        grammers_client::media::Attribute::Voice {
+            duration: std::time::Duration::from_secs(u64::from(converted.duration)),
+            waveform,
+        }
+    };
+    let raw_media = raw_uploaded_document(
+        uploaded.clone(),
+        "audio/ogg".to_owned(),
+        vec![voice_attribute(Some(converted.waveform.clone())).into()],
+    );
     let message = grammers_client::message::InputMessage::new()
         .reply_to(reply_to)
         .mime_type("audio/ogg")
         .document(uploaded)
-        .attribute(grammers_client::media::Attribute::Voice {
-            duration: std::time::Duration::from_secs(u64::from(converted.duration)),
-            waveform: Some(converted.waveform),
-        });
-    let sent = handles.client.send_message(peer, message).await?;
-    let row = chats::message_row(&sent, peer_id);
-    with_db(&handles.db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)))?;
+        .attribute(voice_attribute(Some(converted.waveform)));
+    let random_id = generate_random_ids(1)[0];
+    let request = tl::functions::messages::SendMedia {
+        silent: false,
+        background: false,
+        clear_draft: false,
+        peer: (&peer).into(),
+        reply_to: reply_to.map(input_reply_to),
+        media: raw_media,
+        message: String::new(),
+        random_id,
+        reply_markup: None,
+        entities: None,
+        schedule_date: None,
+        schedule_repeat_period: None,
+        send_as: None,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_floodskip: false,
+        allow_paid_stars: None,
+        suggested_post: None,
+    };
+    let response = handles.client.invoke(&request).await?;
+    let mut pending = accepted_pending_row(peer_id, random_id, String::new(), reply_to);
+    pending.kind = "voice".to_owned();
+    pending.file_name = "voice.ogg".to_owned();
+    pending.file_size = converted.ogg.len() as i64;
+    pending.playable = true;
+    pending.duration = converted.duration as i32;
+    let row = resolve_single_message(
+        &handles,
+        peer,
+        peer_id,
+        random_id,
+        response,
+        message,
+        pending,
+    )
+    .await;
+    if row.id > 0 {
+        with_db(&handles.db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)))?;
+    }
     // Ghost online: close the online window the send itself opened.
     if tg.settings.get().ghost_online {
         tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
@@ -1004,7 +1392,146 @@ pub async fn search_global(
 
 #[cfg(test)]
 mod tests {
-    use super::{clear_history_until_done, edit_message, send_voice};
+    use super::{
+        SendEcho, accepted_pending_row, classify_send_response, clear_history_until_done,
+        edit_message, raw_uploaded_document, send_file, send_voice, OutgoingFile,
+    };
+
+    fn updates_response(updates: Vec<grammers_client::tl::enums::Update>) -> grammers_client::tl::enums::Updates {
+        grammers_client::tl::types::Updates {
+            updates,
+            users: Vec::new(),
+            chats: Vec::new(),
+            date: 1,
+            seq: 1,
+        }
+        .into()
+    }
+
+    #[test]
+    fn accepted_pending_rows_have_negative_local_ids() {
+        let row = accepted_pending_row(9, 11, "caption".to_owned(), Some(4));
+        assert!(row.id < 0, "a local pending id cannot be mistaken for a Telegram id");
+        assert_eq!(row.peer_id, 9);
+        assert_eq!(row.text, "caption");
+        assert_eq!(row.reply_to_id, Some(4));
+        assert!(row.outgoing);
+    }
+
+    #[test]
+    fn raw_document_media_keeps_its_name_mime_and_attributes() {
+        use grammers_client::tl;
+        let uploaded = grammers_client::media::Uploaded::from_raw(
+            tl::types::InputFile {
+                id: 1,
+                parts: 1,
+                name: "movie.mp4".to_owned(),
+                md5_checksum: String::new(),
+            }
+            .into(),
+        );
+        let media = raw_uploaded_document(
+            uploaded,
+            "video/mp4".to_owned(),
+            vec![grammers_client::media::Attribute::Video {
+                round_message: false,
+                supports_streaming: true,
+                duration: std::time::Duration::from_secs(3),
+                w: 640,
+                h: 480,
+            }
+            .into()],
+        );
+        let tl::enums::InputMedia::UploadedDocument(document) = media else {
+            panic!("expected an uploaded document");
+        };
+        assert_eq!(document.mime_type, "video/mp4");
+        assert_eq!(document.attributes.len(), 2);
+        assert!(matches!(
+            &document.attributes[0],
+            tl::enums::DocumentAttribute::Filename(name) if name.file_name == "movie.mp4"
+        ));
+        assert!(matches!(
+            &document.attributes[1],
+            tl::enums::DocumentAttribute::Video(video) if video.w == 640 && video.h == 480
+        ));
+    }
+
+    #[test]
+    fn updates_echo_preserves_random_id_order() {
+        use grammers_client::tl;
+        let response = updates_response(vec![
+            tl::types::UpdateMessageId { id: 102, random_id: 12 }.into(),
+            tl::types::UpdateMessageId { id: 101, random_id: 11 }.into(),
+        ]);
+        assert_eq!(classify_send_response(response, &[11, 12]), SendEcho::Ids(vec![101, 102]));
+    }
+
+    #[test]
+    fn combined_echo_falls_back_to_the_new_message_id() {
+        use grammers_client::tl;
+        let response = tl::types::UpdatesCombined {
+            updates: vec![tl::types::UpdateNewMessage {
+                message: tl::enums::Message::Empty(tl::types::MessageEmpty { id: 77, peer_id: None }),
+                pts: 1,
+                pts_count: 1,
+            }
+            .into()],
+            users: Vec::new(),
+            chats: Vec::new(),
+            date: 1,
+            seq_start: 1,
+            seq: 1,
+        }
+        .into();
+        assert_eq!(classify_send_response(response, &[11]), SendEcho::Ids(vec![77]));
+    }
+
+    #[test]
+    fn short_sent_message_is_a_real_echo() {
+        let response = grammers_client::tl::types::UpdateShortSentMessage {
+            out: true,
+            id: 42,
+            pts: 1,
+            pts_count: 1,
+            date: 123,
+            media: None,
+            entities: None,
+            ttl_period: None,
+        }
+        .into();
+        let SendEcho::Short(short) = classify_send_response(response, &[11]) else {
+            panic!("UpdateShortSentMessage must remain a concrete echo");
+        };
+        assert_eq!(short.id, 42);
+    }
+
+    #[test]
+    fn too_long_is_accepted_pending() {
+        assert_eq!(
+            classify_send_response(grammers_client::tl::enums::Updates::TooLong, &[11]),
+            SendEcho::Pending
+        );
+    }
+
+    #[test]
+    fn missing_echo_is_accepted_pending_not_zero_id() {
+        assert_eq!(
+            classify_send_response(updates_response(Vec::new()), &[11]),
+            SendEcho::Pending
+        );
+        assert_eq!(
+            classify_send_response(
+                updates_response(vec![grammers_client::tl::types::UpdateMessageId {
+                    id: 0,
+                    random_id: 11,
+                }
+                .into()]),
+                &[11],
+            ),
+            SendEcho::Pending
+        );
+    }
 
     #[tokio::test]
     async fn clear_history_continues_beyond_fifty_steps() {
@@ -1071,6 +1598,28 @@ mod tests {
             .await
             .expect_err("4098 UTF-16 units exceed Telegram's limit");
         assert_eq!(err.code, "MESSAGE_TOO_LONG");
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_caption_length_counts_plain_text_not_markup() {
+        let dir = std::env::temp_dir().join(format!("oxigram-caption-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let file = OutgoingFile {
+            peer_id: 1,
+            name: "x.txt".to_owned(),
+            caption: "**a**".repeat(300),
+            reply_to: None,
+            as_photo: false,
+            token: "caption".to_owned(),
+            video: None,
+        };
+        let err = send_file(&tg, "0", file, b"x")
+            .await
+            .expect_err("validation should pass and reach the unavailable account");
+        assert_eq!(err.code, "NOT_AUTHORIZED");
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
     }
