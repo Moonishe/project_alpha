@@ -6,7 +6,7 @@
 
 <script lang="ts">
   import { tick } from "svelte";
-  import { dialogTitle, formatCount, formatListDate, isOnline, previewText, type Dialog, typingText, type TypingState, api, kindLabel, type FoundMessage, inFolder, type Folder, describeError } from "../lib/ipc";
+  import { dialogTitle, formatCount, formatListDate, isOnline, previewText, type Dialog, typingText, type TypingState, api, kindLabel, type FoundMessage, type FoundChat, inFolder, type Folder, describeError } from "../lib/ipc";
   import { openMenu } from "../lib/menu.svelte";
   import VirtualList from "../lib/VirtualList.svelte";
   import Avatar from "../lib/Avatar.svelte";
@@ -31,6 +31,7 @@
     drafts = {},
     folders = [],
     onopenmessage,
+    onopenchat,
     onclear,
     ondelete,
     compact = false,
@@ -49,6 +50,8 @@
     folders?: Folder[];
     /** A message from the global search was clicked. */
     onopenmessage: (found: FoundMessage) => void;
+    /** A person/group/channel from the name search was clicked. */
+    onopenchat?: (id: number) => void;
     onclear: (dialog: Dialog) => void;
     ondelete: (dialog: Dialog) => void;
     /** Avatar-only rows, for the narrowest sidebar. */
@@ -122,6 +125,7 @@
   // lifecycle so a transport failure can never masquerade as zero results.
   type SearchState = "idle" | "loading" | "results" | "empty" | "error";
   let found = $state.raw<FoundMessage[]>([]);
+  let people = $state.raw<FoundChat[]>([]);
   let remoteSearch = $state<SearchState>("idle");
   let searchError = $state("");
   let searchRetry = $state(0);
@@ -131,6 +135,7 @@
     void searchRetry;
     const sequence = ++searchSequence;
     found = [];
+    people = [];
     searchError = "";
     if (needle.length < 2) {
       remoteSearch = "idle";
@@ -139,6 +144,12 @@
     remoteSearch = "loading";
     let live = true;
     const timer = setTimeout(() => {
+      api.searchPeople(needle).then(
+        (list) => {
+          if (live && sequence === searchSequence) people = list;
+        },
+        () => {},
+      );
       api.searchGlobal(needle).then(
         (list) => {
           if (!live || sequence !== searchSequence) return;
@@ -555,6 +566,18 @@
         {#each shown.slice(0, 30) as dialog (dialog.id)}
           <div class="result-row">{@render dialogRow(dialog)}</div>
         {/each}
+        {#if people.length > 0}
+          <p class="section">Люди и чаты</p>
+          {#each people as p (p.id)}
+            <button class="dialog hit" onclick={() => onopenchat?.(p.id)}>
+              <Avatar peerId={p.id} photoId={p.photoId} title={p.title} size={48} />
+              <span class="body">
+                <span class="top"><span class="title">{p.title || "Без названия"}</span></span>
+                <span class="bottom"><span class="preview">{kindLabel(p.kind)}</span></span>
+              </span>
+            </button>
+          {/each}
+        {/if}
         {#if found.length > 0 || searchStatus === "loading"}
           <p class="section">Сообщения</p>
         {/if}

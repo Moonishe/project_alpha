@@ -549,7 +549,7 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
             // so the cached counter and the ghost marker reset, and the
             // window's badge clears right away.
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
-            let still_unread = read.still_unread_count.unwrap_or(0);
+            let still_unread = read.still_unread_count;
             ops.push(CacheOp::ReadInbox { peer_id, still_unread });
             Some(UiEvent::ReadInbox { peer_id, still_unread })
         }

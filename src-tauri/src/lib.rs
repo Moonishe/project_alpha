@@ -174,6 +174,7 @@ pub fn run() {
             commands::clear_cache,
             commands::search_chat,
             commands::search_global,
+            commands::search_people,
             commands::resolve_username,
             commands::pin_dialog,
             commands::mark_unread,

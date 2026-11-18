@@ -1139,6 +1139,7 @@
       drafts={listDrafts}
       {folders}
       onopenmessage={openFound}
+      onopenchat={(id) => openChat({ id })}
       {loading}
       {error}
       {online}

@@ -379,6 +379,14 @@ pub async fn search_global(
 }
 
 #[tauri::command]
+pub async fn search_people(
+    tg: State<'_, Telegram>,
+    query: String,
+) -> Result<Vec<actions::FoundChat>, UiError> {
+    actions::search_people(&tg, &query, 20).await
+}
+
+#[tauri::command]
 pub async fn cache_size(app: tauri::AppHandle) -> u64 {
     // The tree is resolved under the manager lock (async), the walk itself
     // runs on the blocking pool — never on Tauri's main thread.

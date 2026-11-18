@@ -1216,8 +1216,8 @@ impl Accounts {
         // erase locally regardless of the revocation outcome.
         let captured = self.revoke_remote(&slot).await;
         let mut inner = self.inner.lock().await;
-        if let Some(gen) = captured {
-            if self.lifecycle_gen(&slot) != gen {
+        if let Some(gen_seq) = captured {
+            if self.lifecycle_gen(&slot) != gen_seq {
                 return self.state_locked(&mut inner).await;
             }
         }
@@ -1357,8 +1357,8 @@ impl Accounts {
         // unconditional local teardown.
         let captured = self.revoke_remote(slot).await;
         let mut inner = self.inner.lock().await;
-        if let Some(gen) = captured {
-            if self.lifecycle_gen(slot) != gen {
+        if let Some(gen_seq) = captured {
+            if self.lifecycle_gen(slot) != gen_seq {
                 // Recycled while the revocation ran: the old incarnation is
                 // already gone; do not tear down its replacement.
                 return self.state_locked(&mut inner).await;
@@ -3249,7 +3249,7 @@ mod tests {
         let conn = db.lock().unwrap();
         conn.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
         conn.execute(
-            "INSERT INTO dc_option (dc_id, ipv4, ipv6, auth_key) VALUES (2, '127.0.0.1', '', X'01')",
+            "INSERT INTO dc_option (dc_id, ipv4, ipv6, auth_key) VALUES (2, '127.0.0.1:443', '[::1]:443', zeroblob(256))",
             [],
         )
         .unwrap();
@@ -3428,6 +3428,7 @@ mod tests {
         );
 
         // Second state(): fetch_me recovers → adopted under id 77.
+        tg.test_net.lock().unwrap().me_err = None;
         let state = tg.state().await.unwrap();
         assert!(matches!(&state, UiState::Ready { me } if me.id == 77));
         {
@@ -3487,6 +3488,7 @@ mod tests {
 
         // Recovery: get_me succeeds → the switch commits the target.
         tg.test_net.lock().unwrap().me = Some(Me { id: 222, ..Default::default() });
+        tg.test_net.lock().unwrap().me_err = None;
         let state = tg.accounts_switch("222").await.unwrap();
         assert!(matches!(&state, UiState::Ready { me } if me.id == 222));
         {
@@ -3525,8 +3527,8 @@ mod tests {
         }
         let handles111 = tg.handles_for("111").await.unwrap();
         let handles222 = tg.handles_for("222").await.unwrap();
-        let gen = handles111.generation;
-        assert!(tg.slot_is_current("111", gen));
+        let gen_seq = handles111.generation;
+        assert!(tg.slot_is_current("111", gen_seq));
 
         let uploaded = grammers_client::media::Uploaded::from_raw(
             tl::types::InputFile { id: 1, parts: 1, name: "f".into(), md5_checksum: String::new() }.into(),
@@ -3547,7 +3549,7 @@ mod tests {
             tg.forget_account(&mut inner, "111").await.unwrap();
         }
 
-        assert!(!tg.slot_is_current("111", gen), "captured handles are stale after forget");
+        assert!(!tg.slot_is_current("111", gen_seq), "captured handles are stale after forget");
         assert!(tg.uploads.lock().unwrap().get(&upload_key("111", "t")).is_none());
         assert!(tg.uploads.lock().unwrap().get(&upload_key("222", "t")).is_some());
         assert!(tg.image_batches.lock().unwrap().get(&("111".to_owned(), 5i64)).is_none());
@@ -3663,23 +3665,23 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let mut inner = tg.inner.lock().await;
         tg.ensure_account(&mut inner, "111");
-        let (gen, session) = {
+        let (gen_seq, session) = {
             let connection = tg.connect(&mut inner, "111").unwrap();
             (connection.generation, Arc::clone(&connection.session))
         };
-        assert!(tg.connection_is_current(&inner, "111", gen, &session));
-        assert!(!tg.connection_is_current(&inner, "111", gen + 1, &session));
-        assert!(!tg.connection_is_current(&inner, "missing", gen, &session));
+        assert!(tg.connection_is_current(&inner, "111", gen_seq, &session));
+        assert!(!tg.connection_is_current(&inner, "111", gen_seq + 1, &session));
+        assert!(!tg.connection_is_current(&inner, "missing", gen_seq, &session));
 
         tg.disconnect(&mut inner, "111").await;
-        assert!(!tg.connection_is_current(&inner, "111", gen, &session), "gone after disconnect");
+        assert!(!tg.connection_is_current(&inner, "111", gen_seq, &session), "gone after disconnect");
 
         let (gen2, session2) = {
             let connection = tg.connect(&mut inner, "111").unwrap();
             (connection.generation, Arc::clone(&connection.session))
         };
-        assert_ne!(gen2, gen, "a rebuilt connection gets a new sequence");
-        assert!(!tg.connection_is_current(&inner, "111", gen, &session), "the old connection is not the replacement");
+        assert_ne!(gen2, gen_seq, "a rebuilt connection gets a new sequence");
+        assert!(!tg.connection_is_current(&inner, "111", gen_seq, &session), "the old connection is not the replacement");
         assert!(tg.connection_is_current(&inner, "111", gen2, &session2));
         drop(inner);
 

@@ -677,6 +677,7 @@ export const api = {
   folders: (selfId: number) => invoke<Folder[]>("folders", { selfId }),
   searchChat: (peerId: number, query: string) => invoke<Message[]>("search_chat", { peerId, query }),
   searchGlobal: (query: string) => invoke<FoundMessage[]>("search_global", { query }),
+  searchPeople: (query: string) => invoke<FoundChat[]>("search_people", { query }),
   resolveUsername: (username: string) => invoke<FoundChat>("resolve_username", { username }),
   setTyping: (peerId: number) => invoke<void>("set_typing", { peerId }),
   ghostException: (peerId: number, on: boolean) =>
