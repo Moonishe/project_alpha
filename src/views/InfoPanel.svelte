@@ -196,10 +196,13 @@
     if (!pages[kind]) void loadMore(kind);
   }
 
+  /** Bound the media grid so a huge channel cannot mount thousands of cells. */
+  const MEDIA_GRID_CAP = 1000;
+
   async function loadMore(kind: SharedKind) {
     if (document.visibilityState !== "visible") return;
     const page = pages[kind] ?? EMPTY;
-    if (page.loading || page.done) return;
+    if (page.loading || page.done || page.items.length >= MEDIA_GRID_CAP) return;
     const gen = generation;
     const id = peerId;
     pages = { ...pages, [kind]: { ...page, loading: true, error: "" } };
@@ -843,6 +846,8 @@
   .cell {
     aspect-ratio: 1;
     min-width: 0;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 120px;
   }
 
   .list {
