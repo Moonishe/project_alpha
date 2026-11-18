@@ -418,8 +418,8 @@ pub async fn archive_dialog(tg: State<'_, Telegram>, peer_id: i64, archived: boo
 }
 
 #[tauri::command]
-pub async fn clear_history(tg: State<'_, Telegram>, peer_id: i64) -> Done {
-    actions::clear_history(&tg, peer_id).await
+pub async fn clear_history(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64) -> Done {
+    actions::clear_history(&tg, slot.as_deref(), peer_id).await
 }
 
 #[tauri::command]
@@ -443,11 +443,12 @@ pub async fn allowed_reactions(
 #[tauri::command]
 pub async fn edit_message(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     message_id: i32,
     text: String,
 ) -> Done {
-    actions::edit_message(&tg, peer_id, message_id, &text).await
+    actions::edit_message(&tg, slot.as_deref(), peer_id, message_id, &text).await
 }
 
 #[tauri::command]
@@ -473,12 +474,13 @@ pub async fn pin_message(
 #[tauri::command]
 pub async fn forward_messages(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     from_peer_id: i64,
     ids: Vec<i32>,
     to_peer_id: i64,
     drop_author: bool,
 ) -> Result<Vec<MessageRow>, UiError> {
-    actions::forward(&tg, from_peer_id, &ids, to_peer_id, drop_author).await
+    actions::forward(&tg, slot.as_deref(), from_peer_id, &ids, to_peer_id, drop_author).await
 }
 
 #[tauri::command]

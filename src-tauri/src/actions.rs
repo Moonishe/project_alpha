@@ -95,6 +95,18 @@ fn schedule_send_offline(tg: &Telegram, handles: &crate::tg::Handles) {
     }
 }
 
+/// Legacy callers keep the active-account checkout; callers that captured an
+/// account before an async UI job bind every subsequent RPC and DB write to it.
+async fn handles_for_action(
+    tg: &Telegram,
+    slot: Option<&str>,
+) -> Result<crate::tg::Handles, UiError> {
+    match slot {
+        Some(slot) => tg.handles_for(slot).await,
+        None => tg.handles().await,
+    }
+}
+
 /// The useful part of a successful send response. `Pending` means Telegram
 /// accepted the request but did not return a usable message echo; the update
 /// stream remains authoritative and the caller must not retry blindly.
@@ -401,8 +413,8 @@ where
 }
 
 /// Empties the chat for the user only. Not available for channels.
-pub async fn clear_history(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
-    let handles = tg.handles().await?;
+pub async fn clear_history(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Result<(), UiError> {
+    let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     if peer.id.kind() == PeerKind::Channel {
         return Err(UiError::new("CHANNEL_INVALID", "channels cannot be cleared"));
@@ -572,6 +584,7 @@ pub async fn allowed_reactions(tg: &Telegram, peer_id: i64) -> Result<Option<Vec
 
 pub async fn edit_message(
     tg: &Telegram,
+    slot: Option<&str>,
     peer_id: i64,
     message_id: i32,
     text: &str,
@@ -585,7 +598,7 @@ pub async fn edit_message(
     if plain.encode_utf16().count() > 4096 {
         return Err(UiError::new("MESSAGE_TOO_LONG", "message is too long"));
     }
-    let handles = tg.handles().await?;
+    let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let message = grammers_client::message::InputMessage::new()
         .text(plain)
@@ -648,12 +661,13 @@ pub async fn pin_message(
 /// non-panicking response path.
 pub async fn forward(
     tg: &Telegram,
+    slot: Option<&str>,
     from_peer_id: i64,
     ids: &[i32],
     to_peer_id: i64,
     drop_author: bool,
 ) -> Result<Vec<MessageRow>, UiError> {
-    let handles = tg.handles().await?;
+    let handles = handles_for_action(tg, slot).await?;
     let source = resolve_peer(&handles, from_peer_id).await?;
     let destination = resolve_peer(&handles, to_peer_id).await?;
     let random_ids = generate_random_ids(ids.len());
@@ -1692,8 +1706,9 @@ pub async fn search_global(
 mod tests {
     use super::{
         AlbumItem, AlbumJobGuard, AlbumJobState, SendEcho, WaitingUploadMeta, accepted_pending_row,
-        cache_sent_rows_with, classify_send_response, clear_history_until_done, discard_uploads,
-        drain_ready_uploads, edit_message, invoke_accepted, raw_uploaded_document,
+        cache_sent_rows_with, classify_send_response, clear_history, clear_history_until_done,
+        discard_uploads, drain_ready_uploads, edit_message, forward, invoke_accepted,
+        invoke_accepted_vote, raw_uploaded_document,
         select_upload_evictions, send_file, send_voice, upload_metadata, validate_album_items,
         OutgoingFile,
     };
@@ -2187,11 +2202,34 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn forward_clear_and_edit_honor_the_explicit_slot() {
+        let dir = std::env::temp_dir().join(format!("oxigram-action-slot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+
+        let forward_err = forward(&tg, Some("../x"), 1, &[1], 2, false)
+            .await
+            .expect_err("forward must use handles_for for an explicit slot");
+        assert_eq!(forward_err.code, "SLOT_INVALID");
+        let clear_err = clear_history(&tg, Some("../x"), 1)
+            .await
+            .expect_err("clear must use handles_for for an explicit slot");
+        assert_eq!(clear_err.code, "SLOT_INVALID");
+        let edit_err = edit_message(&tg, Some("../x"), 1, 1, "hello")
+            .await
+            .expect_err("edit must use handles_for for an explicit slot");
+        assert_eq!(edit_err.code, "SLOT_INVALID");
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn edit_rejects_markup_whose_plain_text_is_empty() {
         let dir = std::env::temp_dir().join(format!("oxigram-edit-empty-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
-        let err = edit_message(&tg, 1, 1, "****")
+        let err = edit_message(&tg, None, 1, 1, "****")
             .await
             .expect_err("markup-only input has no message text");
         assert_eq!(err.code, "MESSAGE_EMPTY");
@@ -2205,7 +2243,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         let too_long = "😀".repeat(2049);
-        let err = edit_message(&tg, 1, 1, &too_long)
+        let err = edit_message(&tg, None, 1, 1, &too_long)
             .await
             .expect_err("4098 UTF-16 units exceed Telegram's limit");
         assert_eq!(err.code, "MESSAGE_TOO_LONG");
