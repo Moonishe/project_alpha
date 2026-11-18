@@ -370,7 +370,16 @@ fn recover_with_fs(
     let backup = durable_backup(path, fs)?;
     // Backup deliberately precedes salvage: even a panic/error while reading
     // corrupt pages cannot leave the only copy without a recovery point.
-    let saved = broken.as_ref().map(salvage).unwrap_or_default();
+    let saved = match broken.as_ref() {
+        Some(conn) => salvage(conn),
+        None => Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map(|conn| salvage(&conn))
+            .unwrap_or_default(),
+    };
+    // A configuration failure (for example, the WAL pragma) says nothing
+    // about whether individual tables are readable. The raw connection above
+    // changes no journal mode and drops here, before staged replacement; only
+    // its open failure falls back to an empty salvage set.
     drop(broken);
     let staged_path = unique_sidecar(path, "recovery-staged");
     let mut staged = connect(&staged_path)?;
@@ -1045,6 +1054,75 @@ mod tests {
             drop(conn);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn connect_failure_still_salvages_partially_readable_tables() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxigram-recovery-connect-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oxigram.db");
+        versioned_binary_fixture(&path, 24);
+        let (messages_root, page_size) = {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+                .unwrap();
+            let root = conn
+                .query_row(
+                    "SELECT rootpage FROM sqlite_master WHERE name = 'messages'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap();
+            let page_size = conn
+                .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+                .unwrap();
+            (root, page_size)
+        };
+        // Damage only the messages B-tree. The schema and every local-only
+        // table remain readable through a raw read-only connection.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let start = ((messages_root - 1) * page_size) as usize;
+        let end = start + page_size as usize;
+        bytes[start..end].fill(0xA5);
+        std::fs::write(&path, bytes).unwrap();
+        {
+            let raw = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(
+                raw.query_row("SELECT dc_id FROM dc_home", [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                4
+            );
+            assert!(raw
+                .query_row(
+                    "SELECT text FROM messages WHERE peer_id = 7 AND id = 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .is_err());
+        }
+
+        // None is open()'s connection-setup failpoint: a WAL pragma returned
+        // confirmed corruption, so no configured Connection reached recovery.
+        let conn = recover_with_fs(&path, None, &NativeFs).unwrap();
+
+        assert_eq!(conn.query_row("SELECT dc_id FROM dc_home", [], |row| row.get::<_, i64>(0)).unwrap(), 4);
+        let auth: Vec<u8> = conn
+            .query_row("SELECT auth_key FROM dc_option", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(auth, [1, 2]);
+        assert_eq!(conn.query_row("SELECT count(*) FROM dialogs", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM edited_message", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM read_receipts", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM last_seen", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM ghost_read_peers", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM local_pins", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM messages", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The account-wide message-id index exists on a fresh database and is
