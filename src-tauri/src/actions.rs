@@ -535,10 +535,34 @@ pub async fn react(tg: &Telegram, peer_id: i64, message_id: i32, emoji: &str) ->
     Ok(())
 }
 
+/// Maps a chat's `available_reactions` to the picker allowlist. `None` means
+/// any emoji goes: that is ChatReactionsAll, OR the field being absent —
+/// Telegram always sends an explicit ChatReactionsNone when reactions are
+/// disabled, so an absent flag means "no restriction", not "off" (treating it
+/// as off wrongly hid the picker for legacy basic groups). `Some(empty)` is
+/// only an explicit ChatReactionsNone; `Some(list)` is an admin-chosen set.
+fn reaction_allowlist(available: Option<tl::enums::ChatReactions>) -> Option<Vec<String>> {
+    use tl::enums::ChatReactions;
+    match available {
+        Some(ChatReactions::All(_)) => None,
+        Some(ChatReactions::Some(some)) => Some(
+            some.reactions
+                .into_iter()
+                .filter_map(|reaction| match reaction {
+                    tl::enums::Reaction::Emoji(emoji) => Some(emoji.emoticon),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        Some(ChatReactions::None) => Some(Vec::new()),
+        None => None,
+    }
+}
+
 /// The reactions a chat allows: `None` when any emoji goes, otherwise the
 /// list its admins chose (empty when reactions are switched off).
 pub async fn allowed_reactions(tg: &Telegram, peer_id: i64) -> Result<Option<Vec<String>>, UiError> {
-    use tl::enums::{ChatFull, ChatReactions};
+    use tl::enums::ChatFull;
 
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
@@ -567,19 +591,7 @@ pub async fn allowed_reactions(tg: &Telegram, peer_id: i64) -> Result<Option<Vec
             }
         }
     };
-    Ok(match available {
-        Some(ChatReactions::All(_)) => None,
-        Some(ChatReactions::Some(some)) => Some(
-            some.reactions
-                .into_iter()
-                .filter_map(|reaction| match reaction {
-                    tl::enums::Reaction::Emoji(emoji) => Some(emoji.emoticon),
-                    _ => None,
-                })
-                .collect(),
-        ),
-        Some(ChatReactions::None) | None => Some(Vec::new()),
-    })
+    Ok(reaction_allowlist(available))
 }
 
 pub async fn edit_message(
@@ -1708,7 +1720,7 @@ mod tests {
         AlbumItem, AlbumJobGuard, AlbumJobState, SendEcho, WaitingUploadMeta, accepted_pending_row,
         cache_sent_rows_with, classify_send_response, clear_history, clear_history_until_done,
         discard_uploads, drain_ready_uploads, edit_message, forward, invoke_accepted,
-        invoke_accepted_vote, raw_uploaded_document,
+        invoke_accepted_vote, raw_uploaded_document, reaction_allowlist,
         select_upload_evictions, send_file, send_voice, upload_metadata, validate_album_items,
         OutgoingFile,
     };
@@ -2306,5 +2318,16 @@ mod tests {
         assert_eq!(err.code, "NOT_AUTHORIZED");
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reaction_allowlist_absent_field_means_unrestricted() {
+        use grammers_client::tl::enums::ChatReactions;
+        // An absent available_reactions flag means "no restriction" (full
+        // picker), not "off": Telegram signals disabled with an explicit
+        // ChatReactionsNone, never by omitting the field.
+        assert_eq!(reaction_allowlist(None), None);
+        // Explicit chatReactionsNone => reactions switched off => empty picker.
+        assert_eq!(reaction_allowlist(Some(ChatReactions::None)), Some(Vec::new()));
     }
 }
