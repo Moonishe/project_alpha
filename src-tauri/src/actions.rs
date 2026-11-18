@@ -925,6 +925,18 @@ pub async fn contacts(tg: &Telegram) -> Result<Vec<Contact>, UiError> {
 /// memory once, so this bounds the peak; Telegram itself allows 2 GB.
 const MAX_SEND_BYTES: usize = 512 * 1024 * 1024;
 
+/// The non-staged raw-IPC fallback is a legacy path (the window always stages
+/// large files in chunks); cap it so a caller cannot push a half-gigabyte body
+/// whole into Rust memory.
+pub const RAW_FALLBACK_CAP: usize = 8 * 1024 * 1024;
+
+pub fn raw_body_within_cap(bytes: &[u8]) -> Result<(), UiError> {
+    if bytes.len() > RAW_FALLBACK_CAP {
+        return Err(UiError::new("FILE_TOO_BIG", "stage large files in chunks"));
+    }
+    Ok(())
+}
+
 /// Counts bytes as the uploader reads them, to report progress.
 struct Counting<R> {
     inner: R,
@@ -2528,5 +2540,11 @@ mod tests {
         let path = staging_path("slot", &token).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
         discard_staged("slot", &token);
+    }
+
+    #[test]
+    fn raw_fallback_cap_rejects_oversized_bodies() {
+        assert!(super::raw_body_within_cap(&[0u8; 1024]).is_ok());
+        assert!(super::raw_body_within_cap(&vec![0u8; super::RAW_FALLBACK_CAP + 1]).is_err());
     }
 }

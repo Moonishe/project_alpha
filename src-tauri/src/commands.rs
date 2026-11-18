@@ -183,6 +183,7 @@ pub async fn send_file(
         let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
             return Err(UiError::new("BAD_REQUEST", "expected file bytes"));
         };
+        actions::raw_body_within_cap(bytes)?;
         actions::send_file(&tg, &slot, file, bytes).await
     }
 }
@@ -235,6 +236,7 @@ pub async fn upload_file(tg: State<'_, Telegram>, request: tauri::ipc::Request<'
         let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
             return Err(UiError::new("BAD_REQUEST", "expected file bytes"));
         };
+        actions::raw_body_within_cap(bytes)?;
         actions::upload_file(&tg, &slot, &name, &token, bytes).await
     }
 }
