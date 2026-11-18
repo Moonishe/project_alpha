@@ -572,7 +572,13 @@
   }
 
   async function loadPage(reset: boolean) {
-    if (loading || (done && !reset)) return;
+    if (loading) {
+      // Reconnect must not be lost behind an in-flight page: queue one
+      // trailing full resync instead of dropping it on the floor.
+      if (reset) resetRequested = true;
+      return;
+    }
+    if (done && !reset) return;
     loading = true;
     error = "";
     // Account-switch guard: a page fetched for the previous account must not
@@ -583,16 +589,34 @@
     try {
       const page = await api.loadDialogs(reset);
       if (gen !== pageGen || slot !== activeSlot) return;
-      const known = new Set(reset ? [] : dialogs.map((dialog) => dialog.id));
-      const fresh = page.dialogs.filter((dialog) => !known.has(dialog.id));
-      dialogs = pinOrder(reset ? fresh : [...dialogs, ...fresh]);
+      // Pages UPSERT into the current list: pins and the old tail survive
+      // until the full generation is done. Only its canonical snapshot may
+      // replace the whole list, never a lone page 1 or a retry's last page.
+      const byId = new Map(dialogs.map((dialog) => [dialog.id, dialog]));
+      for (const dialog of page.dialogs) byId.set(dialog.id, dialog);
+      if (page.done && page.start === 0) {
+        dialogs = pinOrder(page.dialogs);
+      } else {
+        dialogs = pinOrder([...byId.values()]);
+      }
       done = page.done;
     } catch (err) {
-      if (gen === pageGen) error = describeError(err);
+      if (gen === pageGen) {
+        error = describeError(err);
+        // Backend invalidated its iterator: the next call is a NEW generation,
+        // not an exhausted continuation, so it must be allowed through.
+        done = false;
+      }
     } finally {
       if (gen === pageGen) loading = false;
+      if (resetRequested) {
+        resetRequested = false;
+        queueMicrotask(() => loadPage(true));
+      }
     }
   }
+
+  let resetRequested = $state(false);
 
   let folders = $state.raw<Folder[]>([]);
   /** Bumped on account switch to discard in-flight dialog pages. */
@@ -1627,6 +1651,7 @@
     width: 280px;
     display: flex;
     flex-direction: column;
+    overflow-y: auto;
     background: var(--bg-raised);
     box-shadow: 4px 0 20px rgb(0 0 0 / 40%);
   }
@@ -1816,6 +1841,8 @@
     inset: 50% auto auto 50%;
     z-index: 16;
     width: min(420px, calc(100% - 32px));
+    max-height: calc(100dvh - 32px);
+    overflow-y: auto;
     transform: translate(-50%, -50%);
     display: flex;
     flex-direction: column;

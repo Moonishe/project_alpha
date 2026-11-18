@@ -11,6 +11,7 @@ use grammers_client::{Client, InvocationError, tl};
 use grammers_client::sender::UpdatesConfiguration;
 use grammers_session::types::PeerId;
 use grammers_session::updates::UpdatesLike;
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tokio::sync::{Semaphore, mpsc};
@@ -324,14 +325,11 @@ pub async fn run(
             events.push(UiEvent::Connection { online: true });
         }
         events.extend(apply(&mut ops, &mut media, first, &settings, self_id));
-        notify_new(&ui, &db, &events);
         // Gather whatever else arrives right away into the same batch.
         while events.len() < MAX_BATCH {
             match timeout(BATCH_WINDOW, stream.next()).await {
                 Ok(Ok(update)) => {
-                    let start = events.len();
                     events.extend(apply(&mut ops, &mut media, update, &settings, self_id));
-                    notify_new(&ui, &db, &events[start..]);
                 }
                 _ => break,
             }
@@ -352,31 +350,66 @@ pub async fn run(
             merged.push(op);
         }
         // One transaction for the whole batch, operations in arrival order:
-        // a burst costs one commit, not one per message. Best effort like
-        // the old per-write path — a failed op or commit only means the
-        // chat is refetched the next time it is opened.
+        // a burst costs one commit, not one per message. The update state is
+        // advanced only after a successful commit; otherwise the same updates
+        // are retried on the next connection instead of being skipped.
+        let mut durable = true;
         if !merged.is_empty() {
-            if let Ok(mut conn) = db.lock() {
-                if let Ok(tx) = conn.transaction() {
-                    for op in merged {
-                        // Poll updates produce their refresh HERE, after the
-                        // merge is written: the event carries the re-read row.
-                        if let Ok(Some(event)) = replay(&tx, op) {
-                            events.push(event);
+            match db.lock() {
+                Ok(mut conn) => match conn.transaction() {
+                    Ok(tx) => {
+                        for op in merged {
+                            // Poll updates produce their refresh HERE, after
+                            // the merge is written: the event is the re-read row.
+                            match replay(&tx, op) {
+                                Ok(mut replayed) => events.append(&mut replayed),
+                                Err(err) => {
+                                    durable = false;
+                                    tracing::warn!("update replay failed; batch rolled back: {err}");
+                                    break;
+                                }
+                            }
+                        }
+                        if durable {
+                            if let Err(err) = tx.commit() {
+                                durable = false;
+                                tracing::warn!("update batch commit failed: {err}");
+                            }
                         }
                     }
-                    let _ = tx.commit();
+                    Err(err) => {
+                        durable = false;
+                        tracing::warn!("update batch could not start a transaction: {err}");
+                    }
+                },
+                Err(err) => {
+                    durable = false;
+                    tracing::warn!("update batch could not lock the database: {err}");
                 }
             }
         }
-        // Preservation tasks start only AFTER the commit: they read the
-        // marked rows (media_path IS NULL), which must be visible first.
-        spawn_media_copies(&db, &client, &session, &cache_dir, &downloads, media);
-        // Messages arriving, being read or deleted move the unread count.
-        let unread_moved = events.iter().any(changed_unread);
-        ui.send(events);
-        if unread_moved {
-            on_unread();
+        if durable {
+            // Grammers does NOT save update state on drop. Persist pts/qts/seq
+            // after the durable batch so reconnect/catch_up does not replay the
+            // same messages, unread bumps and notifications.
+            if let Err(err) = stream.sync_update_state().await {
+                tracing::warn!("could not persist the update state: {err}");
+            }
+        }
+        // Preservation tasks and UI events are published only for durable
+        // rows. A rolled-back batch is replayed later, so its effects must not
+        // leak into the window as if it had been saved.
+        if durable {
+            spawn_media_copies(&db, &client, &session, &cache_dir, &downloads, media);
+            // Notifications also wait for durability: a rolled-back message
+            // must not ring as if it had been stored.
+            notify_new(&ui, &db, &events);
+            // Messages arriving, being read or deleted move the unread count.
+            let unread_moved = events.iter().any(changed_unread);
+            ui.send(events);
+            if unread_moved {
+                on_unread();
+            }
         }
     }
 }
@@ -718,26 +751,27 @@ enum CacheOp {
     },
 }
 
-/// Replays one buffered operation inside the batch transaction. Best
-/// effort: a failed op only means the chat is refetched when next opened.
-/// A poll update returns its window refresh (the row re-read AFTER the
-/// merge); every other op's event was already produced at apply time.
-fn replay(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<Option<UiEvent>> {
+/// Replays one buffered operation inside the batch transaction. Any error
+/// aborts the whole surrounding batch. Poll updates return one re-read Edited
+/// event per affected cached copy; every other op's event was produced at
+/// apply time.
+fn replay(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<Vec<UiEvent>> {
     match op {
         CacheOp::PollUpdate { peer_id, msg_id, poll_id, poll, results, vote } => {
             poll_update(conn, peer_id, msg_id, poll_id, poll, results, vote)
         }
         op => {
             replay_cache_op(conn, op)?;
-            Ok(None)
+            Ok(Vec::new())
         }
     }
 }
 
-/// Merges a live poll update into the cached row and re-reads it for the
-/// window — the SAME Edited event the edit path emits, carrying the full
-/// row. Runs inside the batch transaction, so earlier ops of the batch
-/// (a NewMessage that introduced the poll, say) are already visible.
+/// Merges a live poll update into every cached row it names and re-reads each
+/// one for the window. Exact (peer,msg) identity updates one row; otherwise a
+/// peer-scoped update refreshes every copy in that peer, and an update with no
+/// peer refreshes every copy in this account's database. Runs inside the batch
+/// transaction, so earlier ops (a NewMessage introducing a poll) are visible.
 fn poll_update(
     conn: &rusqlite::Connection,
     peer_id: Option<i64>,
@@ -746,22 +780,65 @@ fn poll_update(
     poll: Option<tl::types::Poll>,
     results: Option<tl::types::PollResults>,
     vote: Option<Vec<Vec<u8>>>,
+) -> rusqlite::Result<Vec<UiEvent>> {
+    let targets: Vec<(i64, i32)> = match (peer_id, msg_id) {
+        (Some(peer_id), Some(id)) => conn
+            .prepare_cached(
+                "SELECT peer_id, id FROM messages WHERE poll_id = ?1 AND peer_id = ?2 AND id = ?3",
+            )?
+            .query_row(rusqlite::params![poll_id, peer_id, id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?
+            .into_iter()
+            .collect(),
+        _ => {
+            let map_row = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
+            match peer_id {
+                Some(peer_id) => conn
+                    .prepare_cached(
+                        "SELECT peer_id, id FROM messages WHERE poll_id = ?1 AND peer_id = ?2 ORDER BY id",
+                    )?
+                    .query_map(rusqlite::params![poll_id, peer_id], map_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+                None => conn
+                    .prepare_cached(
+                        "SELECT peer_id, id FROM messages WHERE poll_id = ?1 ORDER BY peer_id, id",
+                    )?
+                    .query_map([poll_id], map_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            }
+        }
+    };
+    let mut events = Vec::with_capacity(targets.len());
+    for (peer_id, id) in targets {
+        if let Some(event) = poll_update_one(
+            conn,
+            peer_id,
+            id,
+            poll.as_ref(),
+            results.as_ref(),
+            vote.as_deref(),
+        )? {
+            events.push(event);
+        }
+    }
+    Ok(events)
+}
+
+fn poll_update_one(
+    conn: &rusqlite::Connection,
+    peer_id: i64,
+    id: i32,
+    poll: Option<&tl::types::Poll>,
+    results: Option<&tl::types::PollResults>,
+    vote: Option<&[Vec<u8>]>,
 ) -> rusqlite::Result<Option<UiEvent>> {
     use base64::Engine as _;
-    // The update may name only the poll: the v23 partial index finds the
-    // cached row (peer narrows the lookup when the update carries one).
-    let (peer_id, id) = match (peer_id, msg_id) {
-        (Some(peer_id), Some(id)) => (peer_id, id),
-        _ => match cache::poll_message(conn, poll_id, peer_id) {
-            Some(found) => found,
-            // Not cached: the row arrives with its payload when the chat opens.
-            None => return Ok(None),
-        },
-    };
     let Some(old) = cache::get_message(conn, peer_id, id) else {
         return Ok(None);
     };
-    let mut data = match (&poll, &results, &old.poll) {
+    let mut data = match (poll, results, &old.poll) {
         // A full poll rebuilds the payload (flags may have changed too).
         (Some(poll), Some(results), _) => {
             let mut rebuilt = chats::poll_data(poll, results);
@@ -835,16 +912,24 @@ fn poll_update(
                 .iter()
                 .map(|option| base64::engine::general_purpose::STANDARD.encode(option))
                 .collect();
+            let any_chosen_before = data.answers.iter().any(|answer| answer.chosen);
             for answer in &mut data.answers {
                 let now_chosen = chosen.contains(&answer.option);
                 if now_chosen != answer.chosen {
                     // Local approximation until the companion results push
-                    // lands with the real counts: one voter per flipped flag.
+                    // lands with the real counts: each option's counter moves
+                    // with its own flag, but total_voters counts PEOPLE, so a
+                    // multiple-choice voter is added/removed only when they
+                    // cross the no-choice ↔ any-choice boundary.
                     let delta = if now_chosen { 1 } else { -1 };
                     answer.voters = (answer.voters + delta).max(0);
-                    data.total_voters = (data.total_voters + delta).max(0);
                     answer.chosen = now_chosen;
                 }
+            }
+            let any_chosen_after = data.answers.iter().any(|answer| answer.chosen);
+            if any_chosen_before != any_chosen_after {
+                let delta = if any_chosen_after { 1 } else { -1 };
+                data.total_voters = (data.total_voters + delta).max(0);
             }
         }
     }
@@ -868,30 +953,76 @@ pub(crate) fn apply_raw_updates(
     for update in updates {
         events.extend(raw_event(&mut ops, update, settings, self_id));
     }
+    // The same durability rule as the live stream: if any op or the commit
+    // fails, the transaction rolls back and no event is published as saved.
+    let mut durable = true;
     if !ops.is_empty() {
-        if let Ok(mut conn) = db.lock() {
-            if let Ok(tx) = conn.transaction() {
-                for op in ops {
-                    if let Ok(Some(event)) = replay(&tx, op) {
-                        events.push(event);
+        match db.lock() {
+            Ok(mut conn) => match conn.transaction() {
+                Ok(tx) => {
+                    for op in ops {
+                        match replay(&tx, op) {
+                            Ok(mut replayed) => events.append(&mut replayed),
+                            Err(err) => {
+                                durable = false;
+                                tracing::warn!("raw update replay failed; batch rolled back: {err}");
+                                break;
+                            }
+                        }
+                    }
+                    if durable {
+                        if let Err(err) = tx.commit() {
+                            durable = false;
+                            tracing::warn!("raw update batch commit failed: {err}");
+                        }
                     }
                 }
-                let _ = tx.commit();
+                Err(err) => {
+                    durable = false;
+                    tracing::warn!("raw update batch could not start a transaction: {err}");
+                }
+            },
+            Err(err) => {
+                durable = false;
+                tracing::warn!("raw update batch could not lock the database: {err}");
             }
         }
     }
-    ui.send(events);
+    if durable {
+        ui.send(events);
+    }
 }
 
 fn replay_cache_op(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<()> {
     match op {
         // The replay wrapper routes poll updates to poll_update instead.
         CacheOp::PollUpdate { .. } => unreachable!("poll updates replay through poll_update"),
-        CacheOp::Save(rows) => cache::save_messages_inner(conn, &rows),
-        CacheOp::MarkDeleted { peer_id, ids } => {
-            cache::mark_messages_deleted_inner(conn, peer_id, &ids)
+        CacheOp::Save(rows) => {
+            // Whether this is a NEW row or an edit of a known one changes the
+            // preview guard: a delayed same-id arrival must not move it, but
+            // editing the current last message must refresh its text.
+            let known: std::collections::HashSet<(i64, i32)> = rows
+                .iter()
+                .filter_map(|row| {
+                    conn.prepare_cached("SELECT 1 FROM messages WHERE peer_id = ?1 AND id = ?2")
+                        .ok()?
+                        .query_row(rusqlite::params![row.peer_id, row.id], |_| Ok(()))
+                        .optional()
+                        .ok()?
+                        .map(|_| (row.peer_id, row.id))
+                })
+                .collect();
+            cache::save_messages_inner(conn, &rows)?;
+            update_dialog_previews(conn, &rows, &known)
         }
-        CacheOp::Delete { peer_id, ids } => cache::delete_messages_inner(conn, peer_id, &ids),
+        CacheOp::MarkDeleted { peer_id, ids } => {
+            cache::mark_messages_deleted_inner(conn, peer_id, &ids)?;
+            refresh_deleted_previews(conn, peer_id, &ids)
+        }
+        CacheOp::Delete { peer_id, ids } => {
+            cache::delete_messages_inner(conn, peer_id, &ids)?;
+            refresh_deleted_previews(conn, peer_id, &ids)
+        }
         CacheOp::Reactions { peer_id, id, reactions } => {
             cache::set_reactions(conn, peer_id, id, &reactions)
         }
@@ -926,6 +1057,95 @@ fn replay_cache_op(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result
             Ok(())
         }
     }
+}
+
+/// New and edited live messages maintain the dialog's cached preview. The
+/// last_id guard makes the operation monotonic: an older edit or delayed new
+/// message cannot replace a newer preview, while editing the current last
+/// message still refreshes its text/date/outgoing fields.
+fn update_dialog_previews(
+    conn: &rusqlite::Connection,
+    rows: &[MessageRow],
+    known: &std::collections::HashSet<(i64, i32)>,
+) -> rusqlite::Result<()> {
+    let mut newer = conn.prepare_cached(
+        "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5
+         WHERE peer_id = ?1 AND last_id < ?5",
+    )?;
+    let mut edit = conn.prepare_cached(
+        "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5
+         WHERE peer_id = ?1 AND last_id <= ?5",
+    )?;
+    for row in rows {
+        let params = rusqlite::params![row.peer_id, row.text, row.date, row.outgoing, row.id];
+        if known.contains(&(row.peer_id, row.id)) {
+            edit.execute(params)?;
+        } else {
+            newer.execute(params)?;
+        }
+    }
+    Ok(())
+}
+
+/// If a deletion removed the current preview, select the newest remaining
+/// live cached row. Preserved anti-delete/burn rows are not live successors.
+/// An empty result is represented by last_id = 0 and an empty preview, the
+/// refetch marker used until the next server dialog sync supplies the truth.
+fn refresh_deleted_previews(
+    conn: &rusqlite::Connection,
+    channel_peer_id: Option<i64>,
+    ids: &[i32],
+) -> rusqlite::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut targets = Vec::new();
+    match channel_peer_id {
+        Some(peer_id) => {
+            let last_id = conn
+                .prepare_cached("SELECT last_id FROM dialogs WHERE peer_id = ?1")?
+                .query_row([peer_id], |row| row.get::<_, i32>(0))
+                .optional()?;
+            if last_id.is_some_and(|last_id| ids.contains(&last_id)) {
+                targets.push(peer_id);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT peer_id FROM dialogs WHERE peer_id > ?1 AND last_id = ?2",
+            )?;
+            for id in ids {
+                if let Some(peer_id) = stmt
+                    .query_row(rusqlite::params![cache::CHANNEL_ID_CEILING, id], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .optional()?
+                {
+                    targets.push(peer_id);
+                }
+            }
+        }
+    }
+    for peer_id in targets {
+        let latest = conn
+            .prepare_cached(
+                "SELECT id, text, date, outgoing FROM messages
+                 WHERE peer_id = ?1 AND deleted = 0 AND media_path IS NULL
+                 ORDER BY id DESC LIMIT 1",
+            )?
+            .query_row([peer_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()?;
+        let (last_id, last_text, last_date, last_outgoing): (i32, String, i64, bool) =
+            latest.unwrap_or((0, String::new(), 0, false));
+        conn.prepare_cached(
+            "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5
+             WHERE peer_id = ?1",
+        )?
+        .execute(rusqlite::params![peer_id, last_text, last_date, last_outgoing, last_id])?;
+    }
+    Ok(())
 }
 
 /// Resolves the chats of deleted messages (outside channels the update
@@ -1151,18 +1371,18 @@ mod tests {
             },
         )
         .unwrap();
-        let Some(UiEvent::Edited { message }) = event else {
+        let [UiEvent::Edited { message }] = event.as_slice() else {
             panic!("a poll update must emit the Edited refresh with the full row");
         };
         assert_eq!(message.id, 1);
-        let poll = message.poll.expect("the refreshed row carries the poll");
+        let poll = message.poll.as_ref().expect("the refreshed row carries the poll");
         assert_eq!(poll.total_voters, 14);
         assert_eq!(poll.answers[0].voters, 5);
         assert!(poll.answers[0].chosen);
         assert_eq!(poll.answers[1].voters, 0, "an option absent from a full results list has no votes");
         assert!(!poll.answers[1].chosen);
         // The DB holds the same payload the event carried.
-        assert_eq!(cache::get_message(&conn, 7, 1).unwrap().poll, Some(poll));
+        assert_eq!(cache::get_message(&conn, 7, 1).unwrap().poll, Some(poll.clone()));
 
         // A vote echo from another device flips the chosen flags.
         let event = replay(
@@ -1177,8 +1397,8 @@ mod tests {
             },
         )
         .unwrap();
-        let Some(UiEvent::Edited { message }) = event else { panic!("vote echo refresh") };
-        let poll = message.poll.unwrap();
+        let [UiEvent::Edited { message }] = event.as_slice() else { panic!("vote echo refresh") };
+        let poll = message.poll.as_ref().unwrap();
         assert!(!poll.answers[0].chosen);
         assert!(poll.answers[1].chosen);
 
@@ -1195,7 +1415,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(event.is_none());
+        assert!(event.is_empty());
     }
 
     fn tl_poll() -> tl::types::Poll {
@@ -1260,10 +1480,217 @@ mod tests {
             },
         )
         .unwrap();
-        let Some(UiEvent::Edited { message }) = event else { panic!("refresh") };
-        let poll = message.poll.unwrap();
+        let [UiEvent::Edited { message }] = event.as_slice() else { panic!("refresh") };
+        let poll = message.poll.as_ref().unwrap();
         assert_eq!(poll.answers[0].voters, 5);
         assert_eq!(poll.answers[1].voters, 9, "a MIN push must not zero the unlisted option");
         assert_eq!(poll.total_voters, 14);
+    }
+
+    fn edited_messages(events: impl IntoIterator<Item = UiEvent>) -> Vec<MessageRow> {
+        events
+            .into_iter()
+            .map(|event| match event {
+                UiEvent::Edited { message } => message,
+                _ => panic!("poll replay must emit Edited events"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn multiple_choice_vote_echo_counts_the_voter_once() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        let mut payload = poll_payload();
+        payload.multiple_choice = true;
+        for answer in &mut payload.answers {
+            answer.chosen = false;
+        }
+        replay(
+            &conn,
+            CacheOp::Save(vec![MessageRow { kind: "poll".into(), poll: Some(payload), ..row(1, "") }]),
+        )
+        .unwrap();
+        let vote = |options| CacheOp::PollUpdate {
+            peer_id: Some(7),
+            msg_id: None,
+            poll_id: 42,
+            poll: None,
+            results: None,
+            vote: Some(options),
+        };
+
+        let events = replay(&conn, vote(vec![vec![0], vec![1]])).unwrap();
+        let refreshed = edited_messages(events);
+        let poll = refreshed[0].poll.as_ref().unwrap();
+        assert_eq!(poll.answers.iter().map(|a| a.voters).collect::<Vec<_>>(), [4, 10]);
+        assert_eq!(poll.total_voters, 13, "one voter selecting two options is still one voter");
+
+        let events = replay(&conn, vote(vec![vec![1]])).unwrap();
+        let refreshed = edited_messages(events);
+        let poll = refreshed[0].poll.as_ref().unwrap();
+        assert_eq!(poll.answers.iter().map(|a| a.voters).collect::<Vec<_>>(), [3, 10]);
+        assert_eq!(poll.total_voters, 13, "dropping one of two choices keeps the voter");
+
+        let events = replay(&conn, vote(vec![])).unwrap();
+        let refreshed = edited_messages(events);
+        let poll = refreshed[0].poll.as_ref().unwrap();
+        assert_eq!(poll.answers.iter().map(|a| a.voters).collect::<Vec<_>>(), [3, 9]);
+        assert_eq!(poll.total_voters, 12, "only the any-chosen transition removes the voter");
+    }
+
+    #[test]
+    fn poll_updates_refresh_every_matching_copy_or_one_exact_message() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        let poll_row = |peer_id, id| MessageRow {
+            peer_id,
+            id,
+            kind: "poll".into(),
+            poll: Some(poll_payload()),
+            ..row(id, "")
+        };
+        replay(&conn, CacheOp::Save(vec![poll_row(7, 1), poll_row(7, 2), poll_row(8, 1)])).unwrap();
+
+        let events = replay(
+            &conn,
+            CacheOp::PollUpdate {
+                peer_id: Some(7),
+                msg_id: None,
+                poll_id: 42,
+                poll: None,
+                results: Some(results(vec![voters(vec![0], 5, true)], 14)),
+                vote: None,
+            },
+        )
+        .unwrap();
+        let refreshed = edited_messages(events);
+        assert_eq!(refreshed.iter().map(|m| (m.peer_id, m.id)).collect::<Vec<_>>(), [(7, 1), (7, 2)]);
+        for id in [1, 2] {
+            assert_eq!(cache::get_message(&conn, 7, id).unwrap().poll.unwrap().total_voters, 14);
+        }
+        assert_eq!(cache::get_message(&conn, 8, 1).unwrap().poll.unwrap().total_voters, 12);
+
+        let events = replay(
+            &conn,
+            CacheOp::PollUpdate {
+                peer_id: Some(7),
+                msg_id: Some(2),
+                poll_id: 42,
+                poll: None,
+                results: Some(results(vec![voters(vec![0], 6, true)], 20)),
+                vote: None,
+            },
+        )
+        .unwrap();
+        let refreshed = edited_messages(events);
+        assert_eq!(refreshed.iter().map(|m| (m.peer_id, m.id)).collect::<Vec<_>>(), [(7, 2)]);
+        assert_eq!(cache::get_message(&conn, 7, 1).unwrap().poll.unwrap().total_voters, 14);
+        assert_eq!(cache::get_message(&conn, 7, 2).unwrap().poll.unwrap().total_voters, 20);
+    }
+
+    fn dialog(peer_id: i64, last_id: i32) -> cache::DialogRow {
+        cache::DialogRow {
+            id: peer_id,
+            kind: "user".into(),
+            title: "Ann".into(),
+            last_text: "cached".into(),
+            last_date: 100,
+            last_outgoing: false,
+            last_id,
+            unread: 0,
+            pinned: false,
+            local_pin_order: 0,
+            archived: false,
+            photo_id: None,
+            read_outbox: 0,
+            unread_reactions: 0,
+            muted: false,
+            contact: false,
+            bot: false,
+            presence: None,
+        }
+    }
+
+    fn preview(conn: &rusqlite::Connection, peer_id: i64) -> (String, i64, bool, i32) {
+        conn.query_row(
+            "SELECT last_text, last_date, last_outgoing, last_id FROM dialogs WHERE peer_id = ?1",
+            [peer_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn live_message_ops_keep_the_dialog_preview_monotonic() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        cache::save_dialogs(&mut conn, 0, &[dialog(7, 2)], false).unwrap();
+        replay(&conn, CacheOp::Save(vec![row(1, "one"), row(2, "two")])).unwrap();
+        assert_eq!(preview(&conn, 7), ("cached".into(), 100, false, 2));
+
+        replay(&conn, CacheOp::Save(vec![MessageRow { text: "two edited".into(), ..row(2, "two") }])).unwrap();
+        assert_eq!(preview(&conn, 7).0, "two edited", "editing the preview message refreshes its text");
+        replay(&conn, CacheOp::Save(vec![MessageRow { text: "late old edit".into(), ..row(1, "one") }])).unwrap();
+        assert_eq!(preview(&conn, 7).0, "two edited", "an older edit cannot move the preview backwards");
+
+        replay(&conn, CacheOp::Save(vec![MessageRow { outgoing: true, ..row(3, "three") }])).unwrap();
+        assert_eq!(preview(&conn, 7), ("three".into(), 1003, true, 3));
+        replay(&conn, CacheOp::MarkDeleted { peer_id: Some(7), ids: vec![3] }).unwrap();
+        assert_eq!(preview(&conn, 7), ("two edited".into(), 1002, false, 2));
+        replay(&conn, CacheOp::Delete { peer_id: Some(7), ids: vec![2, 1] }).unwrap();
+        assert_eq!(preview(&conn, 7), (String::new(), 0, false, 0), "no cached successor means refetch");
+    }
+
+    fn raw_read_outbox(max_id: i32) -> tl::enums::Update {
+        tl::enums::Update::ReadHistoryOutbox(tl::types::UpdateReadHistoryOutbox {
+            peer: tl::enums::Peer::User(tl::types::PeerUser { user_id: 7 }),
+            max_id,
+            pts: max_id,
+            pts_count: 1,
+        })
+    }
+
+    #[test]
+    fn replay_failure_rolls_back_every_op_and_suppresses_ui_events() {
+        let db = store::open(":memory:").unwrap();
+        {
+            let mut conn = db.lock().unwrap();
+            cache::save_dialogs(&mut conn, 0, &[dialog(7, 0)], false).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_second_receipt BEFORE INSERT ON read_receipts
+                 WHEN NEW.max_id = 2 BEGIN SELECT RAISE(ABORT, 'replay failpoint'); END;",
+            )
+            .unwrap();
+        }
+        let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let channel = {
+            let seen = Arc::clone(&seen);
+            Channel::<Vec<UiEventEnvelope>>::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                    seen.lock().unwrap().extend(serde_json::from_str::<Vec<serde_json::Value>>(&json).unwrap());
+                }
+                Ok(())
+            })
+        };
+        let ui = UiSink::with_account("test", "Test");
+        ui.attach(channel);
+        let settings = Settings::new(std::env::temp_dir().join(format!("oxigram-update-test-{}", std::process::id())));
+
+        let _ = apply_raw_updates(
+            &db,
+            &ui,
+            &settings,
+            7,
+            vec![raw_read_outbox(1), raw_read_outbox(2)],
+        );
+
+        assert!(seen.lock().unwrap().is_empty(), "a rolled-back batch emits no UI events");
+        let conn = db.lock().unwrap();
+        let read_outbox: i32 = conn
+            .query_row("SELECT read_outbox FROM dialogs WHERE peer_id = 7", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(read_outbox, 0, "the first operation rolls back with the failing second one");
+        assert_eq!(cache::read_receipts(&conn, 7, 10).unwrap().len(), 0);
     }
 }

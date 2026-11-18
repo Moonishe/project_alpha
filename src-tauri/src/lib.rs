@@ -23,8 +23,12 @@ pub fn run() {
     tauri::Builder::default()
         // A second copy would share the database and the session with the
         // first; starting Oxigram again just brings the running one forward.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            tray::show_main(app);
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // A duplicate autostart launch must not unexpectedly open the
+            // already running tray instance. An ordinary second launch does.
+            if !args.iter().any(|arg| arg == tray::MINIMIZED_ARG) {
+                tray::show_main(app);
+            }
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_http::init())

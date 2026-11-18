@@ -70,7 +70,15 @@
     if (event.key === "Escape") {
       event.stopPropagation();
       onclose();
-    } else if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    } else if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.isComposing &&
+      !event.repeat &&
+      event.target instanceof HTMLTextAreaElement
+    ) {
+      // Enter sends only from the caption. On «Убрать», «Добавить» or
+      // «Отмена» it must activate that button, not send the files by accident.
       event.preventDefault();
       submit();
     }

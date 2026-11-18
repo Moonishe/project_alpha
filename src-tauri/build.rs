@@ -6,14 +6,17 @@ fn main() {
     // make the GNU linker fail with ".rsrc merge failure: multiple non-default
     // manifests". Both toolchains below embed exactly one via the linker.
     let windows = tauri_build::WindowsAttributes::new_without_app_manifest();
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS");
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV");
-    if target_env.as_deref() == Ok("msvc") {
+    if target_os.as_deref() == Ok("windows") && target_env.as_deref() == Ok("msvc") {
         let dir = std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo");
         let manifest = std::path::Path::new(&dir).join("app-manifest.xml");
         println!("cargo:rerun-if-changed=app-manifest.xml");
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
-    } else if target_env.as_deref() == Ok("gnu") {
+    } else if target_os.as_deref() == Ok("windows") && target_env.as_deref() == Ok("gnu") {
+        // `gnu` also matches Linux: windres is Windows-only, so the OS check
+        // above is what keeps Linux CI/release builds from running it.
         // The gnu toolchain has no /MANIFEST linker flag: windres compiles
         // the manifest into a .o next to the build script's output, and the
         // linker folds it in. Without it the same ENTRYPOINT failure as

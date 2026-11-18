@@ -37,6 +37,14 @@ export function openMenu(event: MouseEvent, items: MenuItem[], strip: MenuStrip 
   contextMenu.y = event.clientY;
 }
 
+/** The next focused button in a menu, wrapping at both ends. Keeps Tab and
+ * arrow navigation inside the menu instead of escaping to the page behind it. */
+export function nextMenuIndex(current: number, delta: number, count: number): number {
+  if (count === 0) return -1;
+  if (current < 0) return delta < 0 ? count - 1 : 0;
+  return (current + delta + count) % count;
+}
+
 export function closeMenu() {
   if (contextMenu.items.length > 0 || contextMenu.strip) {
     contextMenu.items = [];

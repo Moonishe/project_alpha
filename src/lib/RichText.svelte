@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Entity } from "./ipc";
+  import { groupPieces, type Piece } from "./richText";
 
   /**
    * A message text with Telegram's formatting: bold, italic, code, spoilers,
@@ -26,19 +27,11 @@
   /** Plain links in texts that came without entities (older cache rows). */
   const URL_PATTERN = /https?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]]/g;
 
-  type Piece = {
-    text: string;
-    styles: Set<string>;
-    /** What a click does, if anything. */
-    link?: { kind: "url" | "mention" | "mentionId" | "email" | "phone"; value: string };
-    spoiler: number;
-  };
-
   let revealed = $state<Set<number>>(new Set());
 
-  const pieces = $derived.by((): Piece[] => {
+  const blocks = $derived.by(() => {
     const spans: Entity[] = entities.length > 0 ? entities : autoLinks(text);
-    if (spans.length === 0) return [{ text, styles: new Set(), spoiler: -1 }];
+    if (spans.length === 0) return groupPieces([{ text, styles: new Set(), spoiler: -1 }]);
 
     // Cut the text at every entity edge, then give each slice the entities
     // that cover it.
@@ -87,7 +80,7 @@
       });
       out.push(piece);
     }
-    return out;
+    return groupPieces(out);
   });
 
   function clamp(index: number): number {
@@ -125,19 +118,38 @@
   }
 </script>
 
-<span class="rich"
-  >{#each pieces as piece, index (index)}{#if piece.link && !(piece.spoiler >= 0 && !revealed.has(piece.spoiler))}<a
-        href={piece.link.kind === "url" ? piece.link.value : "#"}
-        class={classes(piece)}
-        onclick={(event) => follow(event, piece)}>{piece.text}</a
-      >{:else if piece.styles.size > 0}<!-- svelte-ignore a11y_no_noninteractive_tabindex --><span
-        class={classes(piece)}
-        onclick={() => reveal(piece)}
-        role={piece.spoiler >= 0 ? "button" : undefined}
-        tabindex={piece.spoiler >= 0 ? 0 : undefined}
-        onkeydown={(event) => event.key === "Enter" && reveal(piece)}>{piece.text}</span
-      >{:else}{piece.text}{/if}{/each}</span
->
+{#snippet pieceView(piece: Piece)}
+  {#if piece.link && !(piece.spoiler >= 0 && !revealed.has(piece.spoiler))}
+    <a
+      href={piece.link.kind === "url" ? piece.link.value : "#"}
+      class={classes(piece)}
+      onclick={(event) => follow(event, piece)}>{piece.text}</a
+    >
+  {:else if piece.styles.size > 0}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <span
+      class={classes(piece)}
+      onclick={() => reveal(piece)}
+      role={piece.spoiler >= 0 ? "button" : undefined}
+      tabindex={piece.spoiler >= 0 ? 0 : undefined}
+      onkeydown={(event) => event.key === "Enter" && reveal(piece)}>{piece.text}</span
+    >
+  {:else}
+    {piece.text}
+  {/if}
+{/snippet}
+
+<span class="rich">
+  {#each blocks as block}
+    {#if block.quote}
+      <span class="quote">
+        {#each block.pieces as piece}{@render pieceView(piece)}{/each}
+      </span>
+    {:else}
+      {#each block.pieces as piece}{@render pieceView(piece)}{/each}
+    {/if}
+  {/each}
+</span>
 
 <style>
   .rich {

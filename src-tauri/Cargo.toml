@@ -64,6 +64,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
 ] }
 # Already in the tree through Tauri; used to ask WebView2 to release memory
 # while the window is minimized.

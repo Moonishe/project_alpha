@@ -338,7 +338,9 @@ fn save(path: &Path, values: &AppSettings, active_slot: &Option<String>) -> Resu
         active_slot: active_slot.clone(),
     };
     let raw = serde_json::to_vec_pretty(&file).map_err(UiError::internal)?;
-    fs::write(path, raw)?;
+    // Atomic replace keeps a crash from truncating the last good settings;
+    // the helper also makes the file owner-only on Unix.
+    crate::config::write_private_json(path, &raw)?;
     Ok(())
 }
 

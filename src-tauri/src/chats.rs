@@ -8,6 +8,7 @@ use grammers_client::peer::{Dialog, Peer};
 use grammers_client::tl;
 use grammers_session::Session;
 use grammers_session::types::{PeerId, PeerKind, PeerRef};
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 
 use crate::error::UiError;
@@ -31,6 +32,11 @@ pub struct DialogPage {
     pub dialogs: Vec<DialogRow>,
     /// No more dialogs on the server after this page.
     pub done: bool,
+    /// Index of the first returned row in this generation (0 = full resync).
+    pub start: usize,
+    /// Monotonic generation ID; a new full resync must replace, not merge,
+    /// the previous generation's list in the window.
+    pub resync_id: u64,
 }
 
 /// How a chat is presented: enough to draw its row in the list.
@@ -56,9 +62,17 @@ pub async fn load_dialogs(tg: &Telegram, reset: bool) -> Result<DialogPage, UiEr
     let Handles { client, db, .. } = tg.handles().await?;
     let mut guard = tg.dialog_cursor.lock().await;
     if reset || guard.is_none() {
+        let generation = tg.dialog_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        // Capture the generation's retention semantics once: a mid-resync
+        // toggle cannot change what an unfinished generation means.
+        let settings = tg.settings.get();
         *guard = Some(DialogCursor {
             iter: client.iter_dialogs(),
             loaded: 0,
+            generation,
+            seen: Default::default(),
+            preserve_removed: settings.cache_removed_chats,
+            unlimited_pins: settings.unlimited_pins,
         });
     }
     let Some(cursor) = guard.as_mut() else {
@@ -87,41 +101,61 @@ pub async fn load_dialogs(tg: &Telegram, reset: bool) -> Result<DialogPage, UiEr
     }
 
     let start = cursor.loaded;
-    cursor.loaded += rows.len();
-    // A full resync (start = 0) must not purge the chats kept locally after
-    // a server-side delete, so chat caching is passed down to the store.
-    let preserve_removed = tg.settings.get().cache_removed_chats;
-    let unlimited_pins = tg.settings.get().unlimited_pins;
-    with_db(&db, |conn| {
-        cache::save_dialogs_with_pins(conn, start, &rows, preserve_removed, unlimited_pins)?;
-        if unlimited_pins {
+    // Save each page, but do NOT mass-delete or mass-mark the previous list.
+    // A full reconcile is valid only after the server iterator is exhausted.
+    if let Err(err) = with_db(&db, |conn| {
+        cache::save_dialogs_generation_page(conn, start, &rows, cursor.preserve_removed, cursor.unlimited_pins)?;
+        if cursor.unlimited_pins {
             // The window replaces its list with this page: reflect the
             // preserved DB pin state, or local pins vanish from the UI on
             // every full resync even though the store kept them.
             cache::overlay_local_pins(conn, &mut rows)?;
         }
         Ok(())
-    })?;
+    }) {
+        // A failed page may be replayed only from a NEW iterator; advancing
+        // `loaded` here would silently skip its rows forever.
+        *guard = None;
+        return Err(err);
+    }
+    cursor.loaded += rows.len();
+    cursor.seen.extend(rows.iter().map(|row| row.id));
+
     if done {
-        // The server list is exhausted: only now is the number of live
-        // dialogs final, so the removed chats parked out of the pages' way
-        // during the resync can take their tail positions. (The finalize is
-        // a separate store call because a single page save never sees the
-        // end of the list.)
-        with_db(&db, |conn| cache::finalize_removed_positions(conn, cursor.loaded))?;
-        // The window replaces its list with the page on a full resync; the
-        // kept removed chats ride the last page so they stay visible without
-        // a restart (the archive filter is what shows them).
-        let kept = with_db(&db, |conn| cache::load_removed(conn))?;
-        for chat in kept {
-            if !rows.iter().any(|row| row.id == chat.id) {
-                rows.push(chat);
+        if let Err(err) = with_db(&db, |conn| {
+            cache::reconcile_dialog_generation(
+                conn,
+                &cursor.seen,
+                cursor.preserve_removed,
+                cursor.unlimited_pins,
+            )?;
+            if start == 0 {
+                // A full generation has a canonical snapshot: this is what the
+                // window replaces its list with, not merely the final page.
+                rows = cache::load_dialogs(conn)?;
+            } else {
+                // The window appends the kept removed chats to the tail page.
+                let kept = cache::load_removed(conn)?;
+                for chat in kept {
+                    if !rows.iter().any(|row| row.id == chat.id) {
+                        rows.push(chat);
+                    }
+                }
             }
+            if cursor.unlimited_pins {
+                cache::overlay_local_pins(conn, &mut rows)?;
+            }
+            Ok(())
+        }) {
+            *guard = None;
+            return Err(err);
         }
     }
     Ok(DialogPage {
         dialogs: rows,
         done,
+        start,
+        resync_id: cursor.generation,
     })
 }
 
@@ -681,6 +715,32 @@ pub(crate) async fn download_to(
     Ok(())
 }
 
+/// Finds a locally available attachment and its TTL flag, without asking
+/// Telegram. Preserved rows win; the ordinary full-file cache is next.
+fn local_attachment(db: &Db, cache_dir: &Path, peer_id: i64, message_id: i32) -> Option<(PathBuf, bool)> {
+    let cached = db.lock().ok()?.query_row(
+        "SELECT media_path, ephemeral FROM messages WHERE peer_id = ?1 AND id = ?2",
+        rusqlite::params![peer_id, message_id],
+        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?)),
+    ).optional().ok()?;
+    if let Some((media_path, ephemeral)) = cached {
+        if let Some(path) = media_path {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                return Some((path, ephemeral));
+            }
+        }
+        let files = cache_dir.join("files");
+        for ext in ["mp4", "webm", "ogg", "mp3", "m4a", "jpg"] {
+            let path = files.join(format!("{peer_id}_{message_id}.{ext}"));
+            if path.is_file() {
+                return Some((path, ephemeral));
+            }
+        }
+    }
+    None
+}
+
 /// Copies the attachment of a message into `dir` under its own name (made
 /// unique) and returns the full path. Self-destructing media is refused, as
 /// official clients do.
@@ -691,6 +751,38 @@ pub async fn save_file(
     dir: PathBuf,
 ) -> Result<String, UiError> {
     let handles = tg.handles().await?;
+    // Local-first: preserved/deleted media and already played files can be
+    // exported offline. Only a miss is worth a Telegram fetch.
+    if let Some((source, ephemeral)) = local_attachment(&handles.db, &tg.cache_dir_for(&handles.slot), peer_id, message_id) {
+        if ephemeral && !allow_ephemeral_download(&tg.settings.get()) {
+            return Err(UiError::new(
+                "MEDIA_EPHEMERAL",
+                "self-destructing media cannot be saved",
+            ));
+        }
+        std::fs::create_dir_all(&dir)?;
+        let name = source
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let path = unique_path(&dir, &name);
+        let partial = path.with_extension(format!(
+            "{}oxipart",
+            path.extension()
+                .map(|ext| format!("{}.", ext.to_string_lossy()))
+                .unwrap_or_default()
+        ));
+        let copied = (|| {
+            std::fs::copy(&source, &partial)?;
+            std::fs::rename(&partial, &path)
+        })();
+        if copied.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        copied?;
+        return Ok(path_string(path));
+    }
     let peer = resolve_peer(&handles, peer_id).await?;
     let message = handles
         .client
@@ -1586,7 +1678,7 @@ mod ghost_tests {
 
 #[cfg(test)]
 mod ttl_tests {
-    use super::{allow_ephemeral_download, record_preserved_download};
+    use super::{allow_ephemeral_download, local_attachment, record_preserved_download};
     use crate::settings::AppSettings;
 
     #[test]
@@ -1595,6 +1687,27 @@ mod ttl_tests {
         assert!(!allow_ephemeral_download(&AppSettings { save_ttl: false, ..Default::default() }));
         // On: the user opted into keeping TTL media, so the download proceeds.
         assert!(allow_ephemeral_download(&AppSettings { save_ttl: true, ..Default::default() }));
+    }
+
+    #[test]
+    fn local_attachment_preserves_path_and_ephemeral_flag() {
+        let dir = std::env::temp_dir().join(format!("oxigram-local-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::store::open(dir.join("oxigram.db")).unwrap();
+        let preserved = dir.join("preserved.jpg");
+        std::fs::write(&preserved, b"jpeg").unwrap();
+        db.lock().unwrap().execute(
+            "INSERT INTO messages(peer_id,id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,reactions,entities,duration,ephemeral,media_path) VALUES(1,2,'',0,'','photo',0,0,0,0,'x.jpg',1,1,'[]','[]',0,1,?1)",
+            [preserved.to_string_lossy().as_ref()],
+        ).unwrap();
+
+        let (path, ephemeral) = local_attachment(&db, &dir, 1, 2).expect("preserved file is local");
+        assert_eq!(path, preserved);
+        assert!(ephemeral, "the TTL gate comes from the cached row, not a network fetch");
+        assert!(local_attachment(&db, &dir, 99, 99).is_none());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

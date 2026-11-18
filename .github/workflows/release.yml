@@ -42,7 +42,7 @@ jobs:
 
       - run: npm ci
 
-      # No secrets: Oxigram ships without API keys, users bring their own.
+      # Public Telegram Desktop keys are embedded; user overrides are optional.
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -53,7 +53,7 @@ jobs:
             Windows: `Oxigram_*_x64-setup.exe` (installer) or the `.msi`.
             Linux: `.AppImage`, `.deb` or `.rpm`.
 
-            On first start Oxigram asks for your own `api_id` / `api_hash` from https://my.telegram.org.
+            Sign in by scanning the QR code (or use the phone flow). Built-in public keys mean no api_id/api_hash is required; custom keys are optional.
           releaseDraft: true
           prerelease: true
           uploadPlainBinary: true

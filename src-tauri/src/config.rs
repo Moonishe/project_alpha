@@ -1,7 +1,7 @@
 //! User-supplied Telegram API keys, kept in a local config file.
 //!
-//! Oxigram never ships with an `api_id`: every user obtains their own at
-//! <https://my.telegram.org> and types it into the first-run screen.
+//! Public Telegram Desktop keys are embedded for the default QR login. A user
+//! can optionally replace them with their own from <https://my.telegram.org>.
 
 use std::fs;
 use std::io;
@@ -61,15 +61,90 @@ pub fn default_keys() -> ApiKeys {
     }
 }
 
+/// Writes a small private JSON file without exposing a partially written
+/// document on crash. The temporary file lives beside the destination, is
+/// flushed to disk and atomically replaces it; on Unix it is owner-only from
+/// the moment it is created (no chmod window).
+pub fn write_private_json(path: &Path, raw: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    restrict_dir_to_owner(parent)?;
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = parent.join(format!(".{file_name}.{}.{}.tmp", std::process::id(), nonce));
+    let result = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(raw)?;
+        file.flush()?;
+        file.sync_all()?;
+        replace_file(&temp, path)?;
+        restrict_to_owner(path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn replace_file(temp: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(temp, path)
+}
+
+#[cfg(windows)]
+fn replace_file(temp: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let existing: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // The replacement itself, not just the temp contents, is written through.
+    let ok = unsafe {
+        MoveFileExW(
+            existing.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn restrict_dir_to_owner(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_to_owner(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 pub fn save_keys(dir: &Path, keys: &ApiKeys) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
     let file = ConfigFile {
         keys: Some(keys.clone()),
     };
     let raw = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
-    let path = path(dir);
-    fs::write(&path, raw)?;
-    restrict_to_owner(&path)
+    write_private_json(&path(dir), &raw)
 }
 
 pub fn clear_keys(dir: &Path) -> io::Result<()> {
@@ -105,6 +180,31 @@ mod tests {
         assert!(ApiKeys::parse(-1, hash).is_none());
         assert!(ApiKeys::parse(1, "abc").is_none());
         assert!(ApiKeys::parse(1, "z123456789abcdef0123456789abcdef").is_none());
+    }
+
+    #[test]
+    fn private_json_replaces_existing_file_and_cleans_temp() {
+        let dir = std::env::temp_dir().join(format!("oxigram-private-json-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        write_private_json(&path, br#"{"first":true}"#).unwrap();
+        write_private_json(&path, br#"{"second":true}"#).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), br#"{"second":true}"#);
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name();
+                (name != "settings.json").then_some(name)
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "no temporary files survive replacement: {leftovers:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

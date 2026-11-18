@@ -477,12 +477,37 @@ fn save_dialog_row(conn: &Connection, position: i64, row: &DialogRow) -> rusqlit
 /// pins are device-only, so the server's pin flags are ignored and the
 /// locally collected orders are re-applied after EVERY page (the ghost_read
 /// preservation pattern — the peer-keyed upsert resets rows to the default 0).
+/// Stores one server page for a completed/in-flight resync generation.
+/// `start == 0` performs the legacy full reset (old API, covered by its tests).
 pub fn save_dialogs_with_pins(
     conn: &mut Connection,
     start: usize,
     rows: &[DialogRow],
     preserve_removed: bool,
     unlimited_pins: bool,
+) -> rusqlite::Result<()> {
+    save_dialogs_with_pins_impl(conn, start, rows, preserve_removed, unlimited_pins, false)
+}
+
+/// Stores one page of a NEW generation. Unlike the legacy full reset, page 1
+/// never deletes or tombstones anything: only reconcile-on-done is destructive.
+pub fn save_dialogs_generation_page(
+    conn: &mut Connection,
+    start: usize,
+    rows: &[DialogRow],
+    preserve_removed: bool,
+    unlimited_pins: bool,
+) -> rusqlite::Result<()> {
+    save_dialogs_with_pins_impl(conn, start, rows, preserve_removed, unlimited_pins, true)
+}
+
+fn save_dialogs_with_pins_impl(
+    conn: &mut Connection,
+    start: usize,
+    rows: &[DialogRow],
+    preserve_removed: bool,
+    unlimited_pins: bool,
+    generation: bool,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     // Ghost markers and local pins live in DURABLE side tables: a multi-page
@@ -491,17 +516,11 @@ pub fn save_dialogs_with_pins(
     // for peers a later page re-inserts. The side tables are re-applied after
     // EVERY page; the update task clears the ghost marker when a new message
     // arrives (bump_unread / note_read_inbox keep both stores in sync).
-    if start == 0 {
+    if start == 0 && !generation {
         if preserve_removed {
-            // Provisional: whatever the server does not return in this full
-            // resync is gone server-side. Marking every row removed up front
-            // keeps exactly those — the peer-keyed upsert below resets
-            // returned chats to removed = 0. An interrupted resync self-heals:
-            // the next complete one re-marks and resets again.
+            // Legacy full reset: whatever the server does not return is gone.
+            // Kept rows are parked before live inserts, then finalized later.
             tx.execute("UPDATE dialogs SET removed = 1", [])?;
-            // Parked right away, before any live row is inserted: position
-            // is the primary key, and a live row landing on a survivor's
-            // position must not displace the locally kept row.
             park_removed_rows(&tx)?;
         } else {
             tx.execute("DELETE FROM dialogs", [])?;
@@ -527,6 +546,80 @@ pub fn save_dialogs_with_pins(
             [],
         )?;
     }
+    tx.commit()
+}
+
+/// Finalizes ONE completed dialog generation. Until this runs, no destructive
+/// assumption is made about missing peers: an interrupted resync keeps the old
+/// cache instead of manufacturing removed chats or erasing them.
+pub fn reconcile_dialog_generation(
+    conn: &Connection,
+    seen: &std::collections::HashSet<i64>,
+    preserve_removed: bool,
+    unlimited_pins: bool,
+) -> rusqlite::Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let seen_json = serde_json::to_string(&seen.iter().collect::<Vec<_>>())
+        .unwrap_or_else(|_| "[]".to_owned());
+    if preserve_removed {
+        // Only chats missing from the COMPLETE server list become kept-removed.
+        tx.execute(
+            "UPDATE dialogs SET removed = 1, archived = 1, unread = 0,
+                unread_reactions = 0, pinned = 0, local_pin_order = 0
+             WHERE removed = 0 AND peer_id NOT IN (SELECT value FROM json_each(?1))",
+            [seen_json.clone()],
+        )?;
+        for table in ["local_pins", "ghost_read_peers"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE peer_id IN (SELECT peer_id FROM dialogs WHERE removed = 1)"),
+                [],
+            )?;
+        }
+    } else {
+        // With retention off, a completed full sync is allowed to purge both
+        // the dialog and its stale ghost/pin metadata — but only at the end.
+        tx.execute("DELETE FROM dialogs WHERE peer_id NOT IN (SELECT value FROM json_each(?1))", [seen_json.clone()])?;
+        for table in ["local_pins", "ghost_read_peers"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE peer_id NOT IN (SELECT value FROM json_each(?1))"), [seen_json.clone()])?;
+        }
+    }
+
+    // Rebuild positions from the actual final sets, not from cursor.loaded:
+    // duplicate/moved rows and removed rows cannot collide or leave gaps.
+    let mut stmt = tx.prepare("SELECT peer_id, removed FROM dialogs ORDER BY position, peer_id")?;
+    let rows: Vec<(i64, bool)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (index, (peer_id, _)) in rows.iter().enumerate() {
+        // Stage far above both normal and reserved positions before compacting.
+        tx.prepare_cached("UPDATE dialogs SET position = ?2 WHERE peer_id = ?1")?
+            .execute(params![peer_id, 2_000_000_000_i64 + index as i64])?;
+    }
+    let mut live = 0_i64;
+    let mut removed = 0_i64;
+    for (peer_id, is_removed) in rows {
+        let position = if is_removed {
+            let position = live + removed;
+            removed += 1;
+            position
+        } else {
+            let position = live;
+            live += 1;
+            position
+        };
+        tx.prepare_cached("UPDATE dialogs SET position = ?2 WHERE peer_id = ?1")?
+            .execute(params![peer_id, position])?;
+    }
+    if unlimited_pins {
+        tx.execute("UPDATE dialogs SET pinned = 0", [])?;
+        tx.execute(
+            "UPDATE dialogs SET pinned = 1,
+                local_pin_order = (SELECT pin_order FROM local_pins WHERE local_pins.peer_id = dialogs.peer_id)
+             WHERE removed = 0 AND peer_id IN (SELECT peer_id FROM local_pins)",
+            [],
+        )?;
+    }
+    drop(stmt);
     tx.commit()
 }
 
@@ -2853,5 +2946,86 @@ mod tests {
                 .join("\n");
             assert!(!plan.to_uppercase().contains("TEMP B-TREE"), "{table} sorts in memory: {plan}");
         }
+    }
+
+    #[test]
+    fn unfinished_generation_does_not_delete_or_mark_old_dialogs() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b"), dialog(3, "c")], false).unwrap();
+
+        save_dialogs_generation_page(&mut conn, 0, &[dialog(1, "a")], true, false).unwrap();
+
+        let rows = load_dialogs(&conn).unwrap();
+        assert_eq!(rows.len(), 3, "page 1 must not remove or tombstone the old list");
+        let removed: i64 = conn
+            .query_row("SELECT count(*) FROM dialogs WHERE removed = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(removed, 0);
+    }
+
+    #[test]
+    fn done_reconcile_purges_only_missing_and_compacts_positions() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b"), dialog(3, "c")], false).unwrap();
+        set_local_pin(&conn, 2, true).unwrap();
+        set_ghost_read(&conn, 3, true).unwrap();
+        save_dialogs_generation_page(&mut conn, 0, &[dialog(1, "a")], true, false).unwrap();
+        let seen = std::collections::HashSet::from([1_i64]);
+
+        reconcile_dialog_generation(&conn, &seen, true, true).unwrap();
+
+        let rows = load_dialogs(&conn).unwrap();
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [1, 2, 3]);
+        let removed: Vec<(i64, bool)> = conn
+            .prepare("SELECT peer_id, removed FROM dialogs ORDER BY position")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(removed.iter().skip(1).all(|(_, removed)| *removed));
+        let positions: Vec<i64> = conn
+            .prepare("SELECT position FROM dialogs ORDER BY position")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(positions, [0, 1, 2]);
+        assert_eq!(positions[0], 0);
+        let stale_pins: i64 = conn
+            .query_row("SELECT count(*) FROM local_pins WHERE peer_id > 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stale_pins, 0, "removed chats lose their pins and ghost markers");
+        let stale_ghost: i64 = conn
+            .query_row("SELECT count(*) FROM ghost_read_peers WHERE peer_id > 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stale_ghost, 0);
+    }
+
+    #[test]
+    fn done_without_retention_deletes_missing_dialogs_and_side_rows() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b")], false).unwrap();
+        set_local_pin(&conn, 2, true).unwrap();
+        set_ghost_read(&conn, 2, true).unwrap();
+        let seen = std::collections::HashSet::from([1_i64]);
+
+        reconcile_dialog_generation(&conn, &seen, false, false).unwrap();
+
+        let rows = load_dialogs(&conn).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 1);
+        let pins: i64 = conn
+            .query_row("SELECT count(*) FROM local_pins", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pins, 0);
+        let ghosts: i64 = conn
+            .query_row("SELECT count(*) FROM ghost_read_peers", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ghosts, 0);
     }
 }
