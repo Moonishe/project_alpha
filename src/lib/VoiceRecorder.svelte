@@ -23,7 +23,7 @@
   /** Set by «Отправить»: the blob is handed over once `onstop` fired. */
   let pending = false;
   /** Guards against a double click sending the note twice. */
-  let sent = false;
+  let sent = $state(false);
 
   let recording = $state(true);
   let seconds = $state(0);
@@ -35,6 +35,8 @@
   let stream: MediaStream | null = null;
   let audio: AudioContext | null = null;
   let analyser: AnalyserNode | null = null;
+  let disposed = false;
+  let ready = $state(false);
   let frame = 0;
   let timer = 0;
   const chunks: Blob[] = [];
@@ -55,6 +57,7 @@
   }
 
   function teardown() {
+    disposed = true;
     stopPulse();
     // A cancelled panel must not fire its handlers on a dead component.
     if (recorder && recorder.state !== "inactive") {
@@ -77,7 +80,7 @@
 
   /** «Отправить»: stops first if still recording, then hands over the blob. */
   function submit() {
-    if (sent) return;
+    if (sent || disposed || (recording && !ready)) return;
     sent = true;
     if (recording) {
       pending = true;
@@ -93,6 +96,7 @@
         audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
       });
     } catch (err) {
+      if (disposed) return;
       // A refused permission is the one failure the user can fix themselves.
       error =
         err instanceof DOMException && err.name === "NotAllowedError"
@@ -100,45 +104,58 @@
           : "Микрофон недоступен.";
       return;
     }
-    // Chrome's WebM holds opus, which Telegram's own clients record too.
-    type = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-      ? "audio/webm;codecs=opus"
-      : "audio/webm";
-    recorder = new MediaRecorder(stream, { mimeType: type });
-    // Chunks are small (~4 KB/s); keeping them all costs kilobytes.
-    recorder.ondataavailable = (event) => {
-      if (event.data.size > 0) chunks.push(event.data);
-    };
-    recorder.onstop = () => {
-      recording = false;
-      teardown();
-      if (pending) onsend(new Blob(chunks, { type }));
-    };
-    recorder.start(1000);
+    // The panel may have been closed while the permission prompt was open.
+    // Stop the late stream immediately instead of starting a hidden recorder.
+    if (disposed) {
+      releaseStream();
+      return;
+    }
+    try {
+      const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4;codecs=mp4a.40.2", "audio/mp4"];
+      const supported = candidates.find((candidate) => MediaRecorder.isTypeSupported(candidate));
+      if (!supported) throw new DOMException("No supported recording format", "NotSupportedError");
+      type = supported;
+      recorder = new MediaRecorder(stream, { mimeType: type });
+      // Chunks are small (~4 KB/s); keeping them all costs kilobytes.
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) chunks.push(event.data);
+      };
+      recorder.onstop = () => {
+        recording = false;
+        teardown();
+        if (pending) onsend(new Blob(chunks, { type }));
+      };
+      recorder.start(1000);
+      ready = true;
 
-    audio = new AudioContext();
-    const node = audio.createAnalyser();
-    audio.createMediaStreamSource(stream).connect(node);
-    analyser = node;
-    const data = new Uint8Array(node.fftSize);
-    const pulse = () => {
-      node.getByteTimeDomainData(data);
-      // RMS of the signal (its 0..255 bytes centered at 128) as 0..1.
-      let sum = 0;
-      for (const byte of data) {
-        const centered = byte - 128;
-        sum += centered * centered;
-      }
-      level = Math.min(1, Math.sqrt(sum / data.length) / 64);
+      audio = new AudioContext();
+      const node = audio.createAnalyser();
+      audio.createMediaStreamSource(stream).connect(node);
+      analyser = node;
+      const data = new Uint8Array(node.fftSize);
+      const pulse = () => {
+        node.getByteTimeDomainData(data);
+        // RMS of the signal (its 0..255 bytes centered at 128) as 0..1.
+        let sum = 0;
+        for (const byte of data) {
+          const centered = byte - 128;
+          sum += centered * centered;
+        }
+        level = Math.min(1, Math.sqrt(sum / data.length) / 64);
+        frame = requestAnimationFrame(pulse);
+      };
       frame = requestAnimationFrame(pulse);
-    };
-    frame = requestAnimationFrame(pulse);
 
-    const began = Date.now();
-    timer = window.setInterval(() => {
-      seconds = Math.floor((Date.now() - began) / 1000);
-      if (seconds >= MAX_SECONDS) stop();
-    }, 250);
+      const began = Date.now();
+      timer = window.setInterval(() => {
+        seconds = Math.floor((Date.now() - began) / 1000);
+        if (seconds >= MAX_SECONDS) stop();
+      }, 250);
+    } catch {
+      // Constructor/AudioContext failures must not leave a live microphone.
+      error = "Запись голосового не поддерживается в этом WebView.";
+      teardown();
+    }
   }
 
   function onkeydown(event: KeyboardEvent) {
@@ -175,7 +192,7 @@
     {/if}
     <span class="spacer"></span>
     <button class="ghost" onclick={oncancel}>Отмена</button>
-    <button class="primary" onclick={submit}>Отправить</button>
+    <button class="primary" disabled={sent || (recording && !ready)} onclick={submit}>Отправить</button>
   {/if}
 </div>
 

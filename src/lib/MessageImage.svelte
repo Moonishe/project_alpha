@@ -47,7 +47,13 @@
   let visible = $state(false);
 
   $effect(() => {
-    if (!box || !loops) return;
+    if (!loops) {
+      // Disabling autoplay must also release the already playing element.
+      visible = false;
+      loopSrc = null;
+      return;
+    }
+    if (!box) return;
     const { peerId, id } = message;
     let current = true;
     const observer = new IntersectionObserver(
@@ -72,17 +78,19 @@
 
   $effect(() => {
     if (!video) return;
-    if (visible) video.play().catch(() => {});
+    if (loops && visible) video.play().catch(() => {});
     else video.pause();
   });
 
   /** With automatic loading switched off, a picture waits for a click. */
   let asked = $state(false);
+  let retry = $state(0);
   const wanted = $derived(settings.autoloadImages || asked);
 
   // Download only when the picture scrolls near the viewport.
   $effect(() => {
     if (!box || !wanted) return;
+    const generation = retry;
     const { peerId, id } = message;
     let current = true;
     const observer = new IntersectionObserver(
@@ -91,8 +99,8 @@
         observer.disconnect();
         const load = message.deleted && message.mediaPath ? deletedMediaUrl : messageImageUrl;
         load(peerId, id).then(
-          (url) => current && (src = url),
-          () => current && (failed = true),
+          (url) => current && generation === retry && (src = url),
+          () => current && generation === retry && (failed = true),
         );
       },
       { rootMargin: "400px" },
@@ -132,13 +140,20 @@
   bind:this={box}
   style:aspect-ratio={cover ? undefined : `${message.imageW} / ${message.imageH}`}
   style:width={cover ? undefined : `${width}px`}
-  disabled={wanted && (!onopen || (!src && !playable))}
+  disabled={wanted && !failed && (!onopen || (!src && !playable))}
   onclick={() => {
-    if (!wanted) asked = true;
+    if (failed) {
+      // A failed download was terminal before: reconnecting no longer helps.
+      // Retry in place instead of requiring the whole chat to remount.
+      failed = false;
+      src = null;
+      asked = true;
+      retry += 1;
+    } else if (!wanted) asked = true;
     else if (src || playable) onopen?.(src ?? "");
   }}
 >
-  {#if loopSrc}
+  {#if loops && loopSrc}
     <!-- svelte-ignore a11y_media_has_caption -->
     <video bind:this={video} src={loopSrc} muted loop playsinline preload="auto" poster={src ?? undefined}></video>
   {:else if src}

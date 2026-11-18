@@ -62,10 +62,37 @@
     closeMenu();
   }
 
+  // Shift+F10 and the dedicated Menu key open the same context menu as the
+  // right mouse button, using the focused row's bottom-left corner. Every
+  // row keeps its existing oncontextmenu handler, so no per-view duplication.
+  function onmenukey(event: KeyboardEvent) {
+    if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    // Text fields keep the native editing menu (clipboard, IME, spelling).
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target.isContentEditable
+    ) {
+      return;
+    }
+    event.preventDefault();
+    const rect = target.getBoundingClientRect();
+    target.dispatchEvent(
+      new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        clientX: Math.round(rect.left),
+        clientY: Math.round(rect.bottom),
+      }),
+    );
+  }
+
   load();
 </script>
 
-<svelte:document {oncontextmenu} />
+<svelte:document {oncontextmenu} onkeydown={onmenukey} />
 
 <main>
   {#if ui === null}

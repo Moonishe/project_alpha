@@ -83,7 +83,16 @@ export type DialogPage = { dialogs: Array<DialogRow>,
 /**
  * No more dialogs on the server after this page.
  */
-done: boolean, };
+done: boolean, 
+/**
+ * Index of the first returned row in this generation (0 = full resync).
+ */
+start: number, 
+/**
+ * Monotonic generation ID; a new full resync must replace, not merge,
+ * the previous generation's list in the window.
+ */
+resync_id: number, };
 
 /**
  * One row of the chat list. `id` is the Bot-API style dialog ID, which is

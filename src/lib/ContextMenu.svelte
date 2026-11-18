@@ -1,9 +1,12 @@
 <script lang="ts">
-  import { closeMenu, contextMenu, type MenuItem } from "./menu.svelte";
+  import { tick } from "svelte";
+  import { closeMenu, contextMenu, nextMenuIndex, type MenuItem } from "./menu.svelte";
 
   let box = $state<HTMLDivElement>();
   let left = $state(0);
   let top = $state(0);
+  /** Index of the focused actionable button, shared by menu items and emojis. */
+  let active = $state(0);
 
   /** Simple 24x24 stroke icons, by key. */
   const ICONS: Record<string, string> = {
@@ -38,8 +41,57 @@
     top = Math.max(4, Math.min(y, window.innerHeight - box.offsetHeight - 4));
   });
 
-  function run(item: MenuItem) {
+  function buttons(): HTMLButtonElement[] {
+    return box ? Array.from(box.querySelectorAll<HTMLButtonElement>("button")) : [];
+  }
+
+  function focusButton(index: number) {
+    const list = buttons();
+    if (list.length === 0) return;
+    active = index;
+    list[index].tabIndex = 0;
+    list[index].focus();
+  }
+
+  function move(delta: number) {
+    const index = nextMenuIndex(active, delta, buttons().length);
+    if (index >= 0) focusButton(index);
+  }
+
+  // Focus enters on open and returns to the invoking row on close. The effect
+  // depends on the menu state only, not on `active` (which arrows change).
+  $effect(() => {
+    if (contextMenu.items.length === 0 && !contextMenu.strip) return;
+    const previous = document.activeElement as HTMLElement | null;
+    active = 0;
+    tick().then(() => focusButton(0));
+    return () => {
+      if (previous) previous.focus();
+    };
+  });
+
+  function handleKeydown(event: KeyboardEvent) {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      move(event.key === "ArrowDown" ? 1 : -1);
+    } else if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      const list = buttons();
+      if (list.length > 0) focusButton(event.key === "Home" ? 0 : list.length - 1);
+    } else if (event.key === "Tab") {
+      event.preventDefault();
+      move(event.shiftKey ? -1 : 1);
+    } else if (event.key === "Escape") {
+      event.stopPropagation();
+      closeMenu();
+    }
+  }
+
+  async function run(item: MenuItem) {
     closeMenu();
+    // Let the menu's focus-restoration cleanup finish BEFORE the action
+    // mounts a Confirm: otherwise the old invoker steals its initial focus.
+    await tick();
     item.action();
   }
 
@@ -59,20 +111,21 @@
 <svelte:document onpointerdowncapture={(event) => !box?.contains(event.target as Node) && closeMenu()} onscrollcapture={closeMenu} />
 
 {#if contextMenu.items.length > 0 || contextMenu.strip}
-  <div class="menu" role="menu" bind:this={box} style:left="{left}px" style:top="{top}px">
+  <div class="menu" role="menu" tabindex="-1" bind:this={box} style:left="{left}px" style:top="{top}px" onkeydown={handleKeydown}>
     {#if contextMenu.strip}
       <div class="strip">
-        {#each contextMenu.strip.emojis as emoji (emoji)}
+        {#each contextMenu.strip.emojis as emoji, emojiIndex (emoji)}
           <button
             class="emoji"
             class:on={emoji === contextMenu.strip.active}
+            tabindex={active === emojiIndex ? 0 : -1}
             onclick={() => pick(emoji)}>{emoji}</button
           >
         {/each}
       </div>
     {/if}
-    {#each contextMenu.items as item}
-      <button role="menuitem" class:danger={item.danger} onclick={() => run(item)}>
+    {#each contextMenu.items as item, index}
+      <button role="menuitem" class:danger={item.danger} tabindex={active === (contextMenu.strip ? contextMenu.strip.emojis.length : 0) + index ? 0 : -1} onclick={() => run(item)}>
         <span class="ico" aria-hidden="true">
           {#if item.icon && ICONS[item.icon]}
             <svg viewBox="0 0 24 24" width="18" height="18">
@@ -121,6 +174,11 @@
 
   button:hover {
     background: rgb(255 255 255 / 8%);
+  }
+
+  button:focus-visible {
+    outline: 2px solid var(--link);
+    outline-offset: -2px;
   }
 
   .ico {

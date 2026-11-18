@@ -246,6 +246,15 @@ fn deliver_picture_batch<T: Clone>(
 pub struct DialogCursor {
     pub iter: DialogIter,
     pub loaded: usize,
+    /// A full-resync generation, used by the frontend to replace stale pages.
+    pub generation: u64,
+    /// Peers actually returned during THIS generation. Final destructive
+    // reconciliation happens only when the iterator is exhausted.
+    pub seen: std::collections::HashSet<i64>,
+    /// Settings captured at generation start, so a mid-resync toggle cannot
+    // mix old and new retention/pin semantics.
+    pub preserve_removed: bool,
+    pub unlimited_pins: bool,
 }
 
 pub struct Accounts {
@@ -263,6 +272,8 @@ pub struct Accounts {
     window_channel: std::sync::Mutex<Option<tauri::ipc::Channel<Vec<crate::updates::UiEventEnvelope>>>>,
     /// Separate from `inner` so paging dialogs does not block other commands.
     pub dialog_cursor: Mutex<Option<DialogCursor>>,
+    /// Monotonic ID of every new full-resync generation.
+    pub dialog_generation: std::sync::atomic::AtomicU64,
     /// Downloaded thumbnails and avatars.
     pub downloads: Arc<Semaphore>,
     /// Files uploaded for an album and not sent yet, by (account slot, token).
@@ -645,6 +656,7 @@ impl Accounts {
             app: OnceLock::new(),
             window_channel: std::sync::Mutex::new(None),
             dialog_cursor: Mutex::new(None),
+            dialog_generation: std::sync::atomic::AtomicU64::new(0),
             downloads: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
             uploads: Default::default(),
             image_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1559,15 +1571,41 @@ impl Accounts {
             let keys = inner.keys.as_ref().unwrap();
             (keys.api_id, keys.api_hash.clone())
         };
-        let token = client
+        let mut token = client
             .invoke(&tl::functions::auth::ExportLoginToken {
                 api_id,
                 api_hash,
                 except_ids: Vec::new(),
             })
             .await?;
-        let tl::enums::auth::LoginToken::Token(login) = token else {
-            return Ok(UiState::NeedPhone);
+        // An export may itself land on another DC. Import there first and
+        // point the session at it; the returned token is what the QR shows.
+        // Migration is bounded so an unexpected server loop cannot hang login.
+        let mut migrations = 0;
+        let login = loop {
+            match token {
+                tl::enums::auth::LoginToken::Token(login) => break login,
+                tl::enums::auth::LoginToken::MigrateTo(migrate) => {
+                    if migrations >= 2 {
+                        return Err(UiError::new("QR_MIGRATION_FAILED", "too many DC redirects"));
+                    }
+                    token = client
+                        .invoke_in_dc(
+                            migrate.dc_id,
+                            &tl::functions::auth::ImportLoginToken {
+                                token: migrate.token,
+                            },
+                        )
+                        .await?;
+                    // Raw QR login does not pass through grammers' phone
+                    // helpers, which normally set the home DC for us.
+                    let _ = session.set_home_dc_id(migrate.dc_id).await;
+                    migrations += 1;
+                }
+                tl::enums::auth::LoginToken::Success(_) => {
+                    return Ok(UiState::NeedPhone);
+                }
+            }
         };
         // The QR encodes the tg:// URL, not the bare token: that is what the
         // official apps' scanner recognizes.
@@ -2391,6 +2429,9 @@ mod tests {
     async fn corrupt_settings_block_checkout_before_any_network_work() {
         let dir = tree("settings-block");
         let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        // An existing account passes the syntax/membership checks and reaches
+        // connection creation; the settings gate must stop it there.
+        std::fs::create_dir_all(account_dir(&dir.join("data"), "111")).unwrap();
         std::fs::create_dir_all(dir.join("config")).unwrap();
         std::fs::write(dir.join("config").join("settings.json"), b"not json").unwrap();
 

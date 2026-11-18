@@ -30,8 +30,8 @@
 
 <Card title="Ключи Telegram API">
   <p class="dim">
-    Oxigram не содержит встроенных ключей. Получите свои бесплатно на
-    <button class="link" type="button" onclick={() => openUrl("https://my.telegram.org/apps")}>
+    По умолчанию используются встроенные публичные ключи Telegram Desktop. Здесь можно заменить
+    их своими с <button class="link" type="button" onclick={() => openUrl("https://my.telegram.org/apps")}>
       my.telegram.org
     </button>
     → «API development tools». Ключи сохраняются только на этом компьютере.

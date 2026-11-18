@@ -5,7 +5,7 @@ name: CI
 on:
   workflow_dispatch:
 
-# Read-only token, and no secrets anywhere: Oxigram ships without API keys.
+# Read-only token, and no secrets anywhere: public client keys are embedded.
 permissions:
   contents: read
 

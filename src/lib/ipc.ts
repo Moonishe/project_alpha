@@ -590,7 +590,14 @@ export function typingText(action: TypingAction): string {
   }
 }
 
-export type DialogPage = { dialogs: Dialog[]; done: boolean };
+export type DialogPage = {
+  dialogs: Dialog[];
+  done: boolean;
+  /** Index of the first returned row in this generation (0 = full resync). */
+  start: number;
+  /** Monotonic generation ID; a new full resync replaces, not merges, the list. */
+  resync_id: number;
+};
 
 export const api = {
   getState: () => invoke<UiState>("get_state"),
