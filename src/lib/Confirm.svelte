@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+
   let {
     title,
     text = "",
@@ -12,26 +14,98 @@
     /** Label of an optional checkbox (checked by default). */
     checkbox?: string;
     confirmLabel: string;
-    onconfirm: (checked: boolean) => void;
+    onconfirm: (checked: boolean) => void | Promise<void>;
     oncancel: () => void;
   } = $props();
 
   let checked = $state(true);
+  let busy = $state(false);
+  let box = $state<HTMLDivElement>();
+  let cancelButton = $state<HTMLButtonElement>();
+  let invoker: HTMLElement | null = null;
+
+  onMount(() => {
+    invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    cancelButton?.focus();
+    return () => {
+      if (invoker?.isConnected) invoker.focus();
+    };
+  });
+
+  function cancel() {
+    if (!busy) oncancel();
+  }
+
+  function confirm() {
+    if (busy) return;
+    busy = true;
+    try {
+      const result = onconfirm(checked);
+      if (result && typeof result.then === "function") {
+        // Rejections belong to the caller's operation handling; the dialog
+        // must still become actionable again instead of staying latched busy.
+        void Promise.resolve(result).then(
+          () => (busy = false),
+          () => (busy = false),
+        );
+      } else {
+        busy = false;
+      }
+    } catch (error) {
+      busy = false;
+      throw error;
+    }
+  }
+
+  function trapTab(event: KeyboardEvent) {
+    if (!box) return;
+    const items = [
+      ...box.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      ),
+    ];
+    if (items.length === 0) {
+      event.preventDefault();
+      box.focus();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    const outside = !box.contains(active);
+    if (event.shiftKey && (active === first || outside)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (active === last || outside)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  function onkeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      cancel();
+    } else if (event.key === "Tab") {
+      trapTab(event);
+    }
+  }
 </script>
 
-<svelte:window onkeydown={(event) => event.key === "Escape" && oncancel()} />
+<svelte:window onkeydowncapture={onkeydown} />
 
 <div class="confirm">
-  <button class="backdrop" aria-label="Отмена" onclick={oncancel}></button>
-  <div class="box" role="alertdialog" aria-label={title}>
+  <button class="backdrop" aria-label="Отмена" onclick={cancel} disabled={busy}></button>
+  <div class="box" role="alertdialog" aria-modal="true" aria-label={title} tabindex="-1" bind:this={box}>
     <h2>{title}</h2>
     {#if text}<p>{text}</p>{/if}
     {#if checkbox}
-      <label class="check"><input type="checkbox" bind:checked /> {checkbox}</label>
+      <label class="check"><input type="checkbox" bind:checked disabled={busy} /> {checkbox}</label>
     {/if}
     <div class="actions">
-      <button class="ghost" onclick={oncancel}>Отмена</button>
-      <button class="danger" onclick={() => onconfirm(checked)}>{confirmLabel}</button>
+      <button class="ghost" bind:this={cancelButton} onclick={cancel} disabled={busy}>Отмена</button>
+      <button class="danger" onclick={confirm} disabled={busy} aria-busy={busy}>{confirmLabel}</button>
     </div>
   </div>
 </div>
@@ -101,5 +175,13 @@
   .danger {
     background: var(--danger);
     color: #fff;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .box,
+    button {
+      animation: none;
+      transition: none;
+    }
   }
 </style>
