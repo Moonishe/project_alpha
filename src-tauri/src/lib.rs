@@ -164,6 +164,7 @@ pub fn run() {
             commands::send_file,
             commands::send_voice,
             commands::upload_file,
+            commands::stage_file,
             commands::send_album,
             commands::set_typing,
             commands::folders,

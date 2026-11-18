@@ -152,9 +152,6 @@ pub async fn send_file(
     tg: State<'_, Telegram>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<MessageRow, UiError> {
-    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
-        return Err(UiError::new("BAD_REQUEST", "expected file bytes"));
-    };
     let header = |name: &str| {
         request
             .headers()
@@ -173,9 +170,21 @@ pub async fn send_file(
         video: actions::parse_video(&header("x-video")),
     };
     let slot = header("x-slot");
-    // The raw body slice goes to the uploader as-is: duplicating a 512 MB
-    // upload in memory buys nothing.
-    actions::send_file(&tg, &slot, file, bytes).await
+    let token = file.token.clone();
+    if header("x-staged") == "1" {
+        // Chunk-staged: the bytes are on disk; upload_stream reads them back in
+        // chunks, so a large file never sits whole in memory.
+        let path = actions::staging_path(&slot, &token)?;
+        let size = std::fs::metadata(&path)?.len();
+        let result = actions::send_file_staged(&tg, &slot, file, &path, size).await;
+        actions::discard_staged(&slot, &token);
+        result
+    } else {
+        let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+            return Err(UiError::new("BAD_REQUEST", "expected file bytes"));
+        };
+        actions::send_file(&tg, &slot, file, bytes).await
+    }
 }
 
 /// Sends a voice recording whose bytes are the raw request body; the chat and
@@ -205,9 +214,6 @@ pub async fn send_voice(
 /// Uploads one file of an album; `send_album` sends them together.
 #[tauri::command]
 pub async fn upload_file(tg: State<'_, Telegram>, request: tauri::ipc::Request<'_>) -> Done {
-    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
-        return Err(UiError::new("BAD_REQUEST", "expected file bytes"));
-    };
     let header = |name: &str| {
         request
             .headers()
@@ -217,7 +223,40 @@ pub async fn upload_file(tg: State<'_, Telegram>, request: tauri::ipc::Request<'
             .unwrap_or_default()
     };
     let slot = header("x-slot");
-    actions::upload_file(&tg, &slot, &header("x-name"), &header("x-token"), bytes).await
+    let name = header("x-name");
+    let token = header("x-token");
+    if header("x-staged") == "1" {
+        let path = actions::staging_path(&slot, &token)?;
+        let size = std::fs::metadata(&path)?.len();
+        let result = actions::upload_file_staged(&tg, &slot, &name, &token, &path, size).await;
+        actions::discard_staged(&slot, &token);
+        result
+    } else {
+        let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+            return Err(UiError::new("BAD_REQUEST", "expected file bytes"));
+        };
+        actions::upload_file(&tg, &slot, &name, &token, bytes).await
+    }
+}
+
+/// Receives one chunk of a staged upload and appends it to a temp file, so a
+/// large file crosses IPC in bounded pieces instead of one whole-file body.
+#[tauri::command]
+pub async fn stage_file(request: tauri::ipc::Request<'_>) -> Result<u64, UiError> {
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(decode_header)
+            .unwrap_or_default()
+    };
+    let slot = header("x-slot");
+    let token = header("x-token");
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(UiError::new("BAD_REQUEST", "expected chunk bytes"));
+    };
+    actions::stage_chunk(&slot, &token, bytes)
 }
 
 #[tauri::command]
