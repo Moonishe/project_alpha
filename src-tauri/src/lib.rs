@@ -20,6 +20,18 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Small runtime: a few workers with 512 KB stacks instead of the default
+    // one 2 MB-stack worker per core (which reserves tens of MB of stacks).
+    // The blocking pool still handles transcode/eviction off the workers.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(512 * 1024)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    tauri::async_runtime::set(runtime.handle().clone());
+    // The runtime must outlive every task; keep it for the process lifetime.
+    std::mem::forget(runtime);
     tauri::Builder::default()
         // A second copy would share the database and the session with the
         // first; starting Oxigram again just brings the running one forward.

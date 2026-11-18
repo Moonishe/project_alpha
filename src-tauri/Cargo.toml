@@ -24,7 +24,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-http = { version = "2", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["sync", "rt", "time", "macros", "fs"] }
+tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "time", "macros", "fs"] }
 # Raw TL types and `Client::invoke` are outside grammers' semver guarantees,
 # so minor versions are bumped by hand. The `proxy` feature turns on
 # `ConnectionParams::proxy_url` (socks5).
