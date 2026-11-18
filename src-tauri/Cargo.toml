@@ -21,7 +21,7 @@ tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 tauri-plugin-opener = "2"
 # ONLY for the AdGuard tracking-filter download (scoped to one URL in
 # capabilities/default.json); nothing else in the app speaks HTTP.
-tauri-plugin-http = "2"
+tauri-plugin-http = { version = "2", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "rt", "time", "macros", "fs"] }
@@ -45,7 +45,9 @@ symphonia = { version = "0.5", default-features = false, features = ["mkv", "ogg
 opus = "0.3"
 ogg = "0.9"
 # QR login: the token is shown as a QR code, no external tools needed.
-qrcode = "0.14"
+# SVG renderer only — the default `image` feature pulls the whole image crate
+# into a size-first binary for a renderer we never use.
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 base64 = "0.22"
 # Structured logging: stderr plus a daily-rotated file, so a tray-only
 # install still leaves a trace when something goes wrong. The appender's
