@@ -169,6 +169,12 @@ struct Connection {
     /// no is_finished): the wrapper clears it when `run` ends, the offline
     /// supervisor reads it to tell a dead task from a rebuilt one.
     update_alive: Arc<std::sync::atomic::AtomicBool>,
+    /// The `connection_seq` value stamped when this connection was built.
+    /// Supervisors and the half-finished `connect_slot` compare it after every
+    /// lock reacquire, so a stale task can never write an identity/file into —
+    /// or disconnect — a replacement built after a logout/re-add or a proxy
+    /// rebuild (A-M1).
+    generation: u64,
 }
 
 /// One signed-in (or signing-in) account: everything the single-account
@@ -206,6 +212,11 @@ pub struct Handles {
     /// Long RPCs must use these rather than asking who is active afterwards.
     pub ui: Arc<UiSink>,
     pub self_id: i64,
+    /// The slot's lifecycle generation at checkout (see `slot_is_current`).
+    /// Long-running operations re-check it after their awaits before touching
+    /// the account's files, so a concurrent logout/adopt makes them no-op
+    /// instead of recreating an erased tree (A-C3).
+    pub generation: u64,
 }
 
 /// Album uploads share token strings only within their account. Keeping the
@@ -306,6 +317,33 @@ pub struct Accounts {
     /// Slots with a pending connect-retry task (transient fetch_me failure):
     /// one retry chain per account, not one per failed attempt.
     connect_retrying: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Monotonic per-slot LIFECYCLE generation, bumped whenever the account is
+    /// forgotten/logged out or adopted away from a scratch slot. Handles capture
+    /// it at checkout; long-running tasks gate on `slot_is_current` so a logout
+    /// mid-flight cannot be resurrected by a late file write (A-C3). A mere
+    /// reconnect does NOT bump it, so a network blip never cancels live work.
+    slot_lifecycle: std::sync::Mutex<HashMap<String, u64>>,
+    /// Monotonic per-CONNECTION sequence: every fresh `Connection` stamps the
+    /// next value, so a supervisor or a half-finished connect can tell its own
+    /// connection from a replacement (A-M1).
+    connection_seq: std::sync::atomic::AtomicU64,
+    /// Test-only network injection: forces `is_authorized`/`fetch_me` results
+    /// so the identity-boundary paths can be exercised offline (A-C1/A-C2).
+    #[cfg(test)]
+    test_net: std::sync::Mutex<TestNet>,
+}
+
+/// Offline overrides for the two server round-trips the identity boundary
+/// depends on. `authorized`/`me` persist (every call sees them); the `_err`
+/// overrides are consumed once, modelling a transient failure followed by
+/// recovery on the next attempt.
+#[cfg(test)]
+#[derive(Default)]
+struct TestNet {
+    authorized: Option<bool>,
+    authorized_err: Option<UiError>,
+    me: Option<Me>,
+    me_err: Option<UiError>,
 }
 
 /// The old name of the manager, kept so the command wrappers (and their
@@ -376,6 +414,26 @@ fn validate_slot(slot: &str) -> Result<(), UiError> {
     Ok(())
 }
 
+/// True for symlinks AND Windows junctions/reparse points. Neither may be
+/// descended into: the target lives outside the tree we are allowed to touch,
+/// and a cyclic junction would recurse forever. `is_symlink()` alone misses
+/// junctions on Windows (their file type is a plain directory), so the reparse
+/// attribute is checked too (A-M13).
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Erases an account tree only when it is a real direct child of `root`:
 /// a symlink/junction is unlinked (never followed to its target), and a path
 /// that canonicalizes outside the root is refused. Defense in depth behind
@@ -386,7 +444,11 @@ fn erase_account_dir(dir: &Path, root: &Path) -> Result<(), UiError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err.into()),
     };
-    if meta.file_type().is_symlink() {
+    // A-M13: unlink junctions as well as symlinks. canonicalize() follows a
+    // junction to its target, so the parent check below would refuse it and
+    // fail closed — blocking logout. Unlinking the reparse point itself never
+    // touches the external target.
+    if is_link(&meta) {
         let _ = std::fs::remove_file(dir).or_else(|_| std::fs::remove_dir(dir));
         return Ok(());
     }
@@ -665,6 +727,10 @@ impl Accounts {
             unread_trailing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             offline_pending: std::sync::Mutex::new(HashMap::new()),
             connect_retrying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            slot_lifecycle: std::sync::Mutex::new(HashMap::new()),
+            connection_seq: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            test_net: std::sync::Mutex::new(TestNet::default()),
         }
     }
 
@@ -732,16 +798,20 @@ impl Accounts {
                 return;
             }
             match self.connect(&mut inner, slot) {
-                Ok(connection) => Some((connection.client.clone(), Arc::clone(&connection.session))),
+                Ok(connection) => Some((
+                    connection.client.clone(),
+                    Arc::clone(&connection.session),
+                    connection.generation,
+                )),
                 Err(_) => None,
             }
         };
-        let Some((client, session)) = prepared else { return };
+        let Some((client, session, generation)) = prepared else { return };
         // Nobody ever logged in here: the window's state() shows the login.
         if !session.has_auth_key() {
             return;
         }
-        let authorized = match client.is_authorized().await {
+        let authorized = match self.probe_authorized(&client).await {
             Ok(authorized) => authorized,
             Err(_) => {
                 // Offline: serve the cached identity; the update task's
@@ -750,6 +820,12 @@ impl Accounts {
                     return;
                 };
                 let mut inner = self.inner.lock().await;
+                // A-M1: the account may have been forgotten/replaced while
+                // is_authorized ran; never write into a connection that is no
+                // longer ours.
+                if !self.connection_is_current(&inner, slot, generation, &session) {
+                    return;
+                }
                 if let Some(connection) = inner
                     .accounts
                     .get_mut(slot)
@@ -771,6 +847,11 @@ impl Accounts {
                 // built connection (a connected-but-identity-less account makes
                 // the supervisor stand down forever) and retry shortly.
                 let mut inner = self.inner.lock().await;
+                // A-M1: only tear down OUR connection; a replacement built
+                // meanwhile owns its own retry chain.
+                if !self.connection_is_current(&inner, slot, generation, &session) {
+                    return;
+                }
                 self.disconnect(&mut inner, slot).await;
                 drop(inner);
                 self.schedule_connect_retry(slot);
@@ -778,6 +859,12 @@ impl Accounts {
             }
         };
         let mut inner = self.inner.lock().await;
+        // A-M1: a logout/re-add or rebuild during fetch_me replaced the
+        // connection (or removed the record). Writing account.json here used
+        // to leave a drawer ghost; now it is skipped.
+        if !self.connection_is_current(&inner, slot, generation, &session) {
+            return;
+        }
         if let Some(connection) = inner
             .accounts
             .get_mut(slot)
@@ -895,6 +982,7 @@ impl Accounts {
             slot: slot.to_owned(),
             ui,
             self_id: me.id,
+            generation: self.lifecycle_gen(slot),
         })
     }
 
@@ -974,20 +1062,45 @@ impl Accounts {
             return self.state_locked(&mut inner).await;
         }
 
-        // Authorization keys are bound to the api_id they were created with,
-        // so every account's session goes, not just the active one's.
-        self.forget_all_accounts(&mut inner).await?;
+        // A-M9: two-phase commit. Persist the new keys FIRST (the fallible
+        // config write), keeping a backup of the on-disk state. Erasing the
+        // accounts before the write used to leave the old keys on disk with
+        // every session already gone whenever the write failed. Authorization
+        // keys are bound to the api_id they were created with, so every
+        // account's session goes, not just the active one's.
+        let backup = config::load_keys(&self.config_dir);
         // Telegram only validates the keys when a login code is requested
         // (API_ID_INVALID), so nothing more can be checked at this point.
         config::save_keys(&self.config_dir, &keys)?;
+        if let Err(err) = self.forget_all_accounts(&mut inner).await {
+            // Roll the config back so a failed cleanup does not leave new keys
+            // paired with a half-erased account set.
+            match &backup {
+                Some(old) => {
+                    let _ = config::save_keys(&self.config_dir, old);
+                }
+                None => {
+                    let _ = config::clear_keys(&self.config_dir);
+                }
+            }
+            return Err(err);
+        }
         inner.keys = Some(keys);
         self.state_locked(&mut inner).await
     }
 
     pub async fn clear_keys(&self) -> Result<UiState, UiError> {
         let mut inner = self.inner.lock().await;
-        self.forget_all_accounts(&mut inner).await?;
+        // A-M9: clear the config first (fallible), back it up, and only then
+        // erase the accounts; roll back if the cleanup fails.
+        let backup = config::load_keys(&self.config_dir);
         config::clear_keys(&self.config_dir)?;
+        if let Err(err) = self.forget_all_accounts(&mut inner).await {
+            if let Some(old) = &backup {
+                let _ = config::save_keys(&self.config_dir, old);
+            }
+            return Err(err);
+        }
         inner.keys = None;
         Ok(UiState::NeedKeys)
     }
@@ -1095,8 +1208,19 @@ impl Accounts {
     /// The legacy single-account sign-out: the active account out of the
     /// server, out of the disk and out of the list.
     pub async fn sign_out(&self) -> Result<UiState, UiError> {
+        let slot = {
+            let inner = self.inner.lock().await;
+            self.active_slot(&inner)?
+        };
+        // A-M2: revoke remotely outside the lock (best-effort, bounded), then
+        // erase locally regardless of the revocation outcome.
+        let captured = self.revoke_remote(&slot).await;
         let mut inner = self.inner.lock().await;
-        let slot = self.active_slot(&inner)?;
+        if let Some(gen) = captured {
+            if self.lifecycle_gen(&slot) != gen {
+                return self.state_locked(&mut inner).await;
+            }
+        }
         self.logout_locked(&mut inner, &slot).await?;
         self.state_locked(&mut inner).await
     }
@@ -1136,12 +1260,24 @@ impl Accounts {
             return Err(UiError::new("ACCOUNT_UNKNOWN", "no such account"));
         }
         self.ensure_account(&mut inner, slot);
-        inner.active = slot.to_owned();
+        // A-C2: resolve the target BEFORE committing active. current_for can
+        // fail (is_authorized ok → fetch_me Err, or a connect error); committing
+        // first left the backend on the target while the UI restored the
+        // previous slot, so slot-less sends went to the wrong account. On error
+        // inner.active (and the persisted choice) stay untouched.
+        let state = self.current_for(&mut inner, slot).await?;
+        // A resolved Ready may have adopted a scratch slot under its real id;
+        // commit the adopted slot, not the scratch name that no longer exists.
+        let committed = match &state {
+            UiState::Ready { me } => me.id.to_string(),
+            _ => slot.to_owned(),
+        };
+        inner.active = committed.clone();
         self.sync_window_active(&inner);
         // The choice outlives the run: the app reopens into this account.
-        self.settings.set_active_slot(slot);
+        self.settings.set_active_slot(&committed);
         *self.dialog_cursor.lock().await = None;
-        self.state_locked(&mut inner).await
+        Ok(state)
     }
 
     /// `accounts_list`: the accounts on disk, with per-account unread, never
@@ -1217,7 +1353,17 @@ impl Accounts {
     /// the app is back at the phone screen).
     pub async fn accounts_logout(&self, slot: &str) -> Result<UiState, UiError> {
         validate_slot(slot)?;
+        // A-M2: best-effort remote revocation OUTSIDE the lock, then the
+        // unconditional local teardown.
+        let captured = self.revoke_remote(slot).await;
         let mut inner = self.inner.lock().await;
+        if let Some(gen) = captured {
+            if self.lifecycle_gen(slot) != gen {
+                // Recycled while the revocation ran: the old incarnation is
+                // already gone; do not tear down its replacement.
+                return self.state_locked(&mut inner).await;
+            }
+        }
         self.logout_locked(&mut inner, slot).await?;
         self.state_locked(&mut inner).await
     }
@@ -1332,6 +1478,104 @@ impl Accounts {
     }
 
     // ---- internals ------------------------------------------------------
+
+    /// The slot's current lifecycle generation (0 until first bumped).
+    fn lifecycle_gen(&self, slot: &str) -> u64 {
+        self.slot_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(slot)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Retires every Handle/long-task captured for `slot` before this point:
+    /// called on forget/logout and when an adopt moves the account away.
+    fn bump_lifecycle(&self, slot: &str) {
+        let mut map = self
+            .slot_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *map.entry(slot.to_owned()).or_insert(0) += 1;
+    }
+
+    /// Whether a captured `(slot, generation)` still names the live account.
+    /// Long-running downloads/uploads/media copies check this after every
+    /// await before touching the account's files: once a logout or adopt bumps
+    /// the generation they no-op instead of recreating an erased tree (A-C3).
+    pub fn slot_is_current(&self, slot: &str, generation: u64) -> bool {
+        self.lifecycle_gen(slot) == generation
+    }
+
+    /// The next per-connection sequence value (monotonic across all slots).
+    fn next_connection_seq(&self) -> u64 {
+        self.connection_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
+    /// Whether `slot`'s live connection is still the one captured earlier (same
+    /// connection sequence AND session). After a lock reacquire a logout/re-add
+    /// or a supervisor/proxy rebuild may have replaced it; a stale task must
+    /// then neither write identity/files nor disconnect the replacement (A-M1).
+    fn connection_is_current(
+        &self,
+        inner: &Inner,
+        slot: &str,
+        generation: u64,
+        session: &Arc<SqliteSession>,
+    ) -> bool {
+        inner
+            .accounts
+            .get(slot)
+            .and_then(|account| account.connection.as_ref())
+            .is_some_and(|connection| {
+                connection.generation == generation && Arc::ptr_eq(&connection.session, session)
+            })
+    }
+
+    /// Drops every per-slot queue entry on forget/logout so detached uploads,
+    /// picture batches and offline packets cannot outlive the account (A-C3).
+    /// Removing a picture batch drops its waiters' senders, so callers error
+    /// out instead of hanging on a fetch that will never be delivered.
+    fn purge_slot_queues(&self, slot: &str) {
+        self.uploads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(owner, _), _| owner.as_str() != slot);
+        self.image_batches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(owner, _), _| owner.as_str() != slot);
+        self.offline_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(slot);
+        self.connect_retrying
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(slot);
+    }
+
+    /// `is_authorized` with a test-only offline override. The override guard is
+    /// dropped before the network await, so it never nests with the manager
+    /// lock or spans a suspension point.
+    async fn probe_authorized(&self, client: &Client) -> Result<bool, UiError> {
+        #[cfg(test)]
+        {
+            let mut net = self
+                .test_net
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(err) = net.authorized_err.take() {
+                return Err(err);
+            }
+            if let Some(value) = net.authorized {
+                return Ok(value);
+            }
+        }
+        client.is_authorized().await.map_err(UiError::from)
+    }
 
     /// The account directories on disk, pending logins excluded.
     fn known_slots(&self) -> Vec<String> {
@@ -1495,7 +1739,13 @@ impl Accounts {
 
         let connection = self.connect(inner, slot)?;
         if let Some(me) = &connection.me {
-            return Ok(UiState::Ready { me: me.clone() });
+            // A-C1: Ready must name the adopted numeric slot. A cached identity
+            // sitting under a scratch/mismatched slot (a login that never
+            // adopted, or a legacy dir) falls through to re-resolve and adopt
+            // under the real id instead of serving Ready from the wrong slot.
+            if slot == me.id.to_string() {
+                return Ok(UiState::Ready { me: me.clone() });
+            }
         }
         // A stored session belongs to an account that merely needs to
         // reconnect. A `Ready` answer needs the server's blessing
@@ -1505,11 +1755,19 @@ impl Accounts {
         // QR export that generated a DC key without finishing) starts a
         // login below, exactly like an empty session.
         let authorized = if connection.session.has_auth_key() {
-            match connection.client.is_authorized().await {
+            match self.probe_authorized(&connection.client).await {
                 Ok(authorized) => authorized,
                 Err(_) => {
-                    if let Some(me) = read_account_file(&account_dir(&self.data_dir, slot)) {
-                        let me = Me::from(&me);
+                    if let Some(account) = read_account_file(&account_dir(&self.data_dir, slot)) {
+                        let me = Me::from(&account);
+                        // A-C1: a cached identity under a scratch/mismatched
+                        // slot is adopted under its real id (this works offline
+                        // too) rather than served Ready from the wrong slot.
+                        if slot != me.id.to_string() {
+                            let final_slot = me.id.to_string();
+                            self.adopt(inner, slot, me).await?;
+                            return Box::pin(self.current_for(inner, &final_slot)).await;
+                        }
                         // Offline the cached account still serves its chats:
                         // putting `me` into the connection unlocks the update
                         // task. If the very first stream_updates fails (no
@@ -1529,6 +1787,16 @@ impl Accounts {
         };
         if authorized {
             let me = self.fetch_me(&connection.client).await?;
+            // A-C1: a finished login still sitting in its scratch slot (a
+            // transient fetch_me failure after sign-in left it Idle) is adopted
+            // under the real user id — never Ready from the pending directory,
+            // which would leave handles() serving the OLD active account under
+            // the new identity (or NOT_AUTHORIZED on a first run).
+            if slot != me.id.to_string() {
+                let final_slot = me.id.to_string();
+                self.adopt(inner, slot, me).await?;
+                return Box::pin(self.current_for(inner, &final_slot)).await;
+            }
             let connection = self.connect(inner, slot)?;
             connection.me = Some(me.clone());
             // The freshly loaded `me` unlocks the update task.
@@ -1664,6 +1932,19 @@ impl Accounts {
     }
 
     async fn fetch_me(&self, client: &Client) -> Result<Me, UiError> {
+        #[cfg(test)]
+        {
+            let mut net = self
+                .test_net
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(err) = net.me_err.take() {
+                return Err(err);
+            }
+            if let Some(me) = &net.me {
+                return Ok(me.clone());
+            }
+        }
         let user = client.get_me().await?;
         Ok(Me {
             id: user.id().bare_id().unwrap_or_default(),
@@ -1704,6 +1985,11 @@ impl Accounts {
         // only one anyway.
         let was_adding = inner.adding.as_deref() == Some(slot);
         if slot != final_slot {
+            // A-C3/A-M1: the scratch slot goes away and the final slot's old
+            // connection (a re-login) is replaced; retire captured Handles for
+            // both so late tasks cannot write into the moved/erased trees.
+            self.bump_lifecycle(slot);
+            self.bump_lifecycle(&final_slot);
             // Windows refuses to rename a directory whose database is open:
             // stop the pool task first and drop the Db, then rename.
             self.disconnect(inner, slot).await;
@@ -1716,8 +2002,12 @@ impl Accounts {
                     // authorization from the fresh scratch session. Deleting
                     // the old tree here would lose all of that irrecoverably.
                     self.disconnect(inner, &final_slot).await;
-                    inner.accounts.remove(&final_slot);
                     merge_session(&from, &to)?;
+                    // A-C1: drop the existing record only AFTER the merge
+                    // succeeded. Removing it first left both connections dead
+                    // AND the record gone when merge_session errored; now a
+                    // merge failure keeps the old account recoverable.
+                    inner.accounts.remove(&final_slot);
                     let _ = std::fs::remove_dir_all(&from);
                 } else {
                     std::fs::rename(&from, &to)?;
@@ -1843,6 +2133,7 @@ impl Accounts {
         // the account is gone (adopt renames it, logout removes it).
         let (done_tx, mut done_rx) = tokio::sync::watch::channel(false);
         let update_alive = Arc::clone(&connection.update_alive);
+        let connection_generation = connection.generation;
         update_alive.store(true, std::sync::atomic::Ordering::Relaxed);
         let run_args = (
             connection.client.clone(),
@@ -1907,6 +2198,20 @@ impl Accounts {
                             connection.update_alive.load(std::sync::atomic::Ordering::Relaxed)
                         });
                     if alive {
+                        return;
+                    }
+                    // A-M1: a replacement connection (re-add of the same id
+                    // after a logout, or a proxy/supervisor rebuild) carries a
+                    // new sequence and its own supervisor. This stale one must
+                    // not disconnect the replacement while it prepares. A None
+                    // connection (our own teardown mid-retry) is not a
+                    // replacement, so the backoff retry below still runs.
+                    let replaced = inner
+                        .accounts
+                        .get(&slot_owned)
+                        .and_then(|account| account.connection.as_ref())
+                        .is_some_and(|connection| connection.generation != connection_generation);
+                    if replaced {
                         return;
                     }
                     tg.disconnect(&mut inner, &slot_owned).await;
@@ -2002,6 +2307,7 @@ impl Accounts {
                 // connection that never got there must not look alive to the
                 // supervisor's stand-down check.
                 update_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                generation: self.next_connection_seq(),
             });
         }
         Ok(account
@@ -2043,21 +2349,39 @@ impl Accounts {
         // already finished on its own.
         self.qr_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // A-C3: quiesce BEFORE erasing. Bumping the lifecycle generation makes
+        // every in-flight Handle (downloads, detached media copies, picture
+        // batches, album uploads) fail its `slot_is_current` re-check, and
+        // purging the per-slot queues drops their pending work, so a late task
+        // cannot recreate the tree we are about to erase.
+        self.bump_lifecycle(slot);
+        self.purge_slot_queues(slot);
         self.disconnect(inner, slot).await;
+        // Cached pictures belong to the account too. Each erase is guarded:
+        // a direct child of its root only, never a symlink/junction target.
+        // Aggregate the errors instead of stopping at the first: on Windows an
+        // open cloned Db makes remove_dir_all fail, and returning Err AFTER
+        // removing the record used to leave a zombie (the surviving directory
+        // is relisted by known_slots). Keep the record on failure so the logout
+        // is retryable once the handle closes.
+        let mut errors: Vec<String> = Vec::new();
+        for (dir, root) in [
+            (account_dir(&self.data_dir, slot), self.data_dir.join(ACCOUNTS_DIR)),
+            (media_dir(&self.cache_dir, slot), self.cache_dir.clone()),
+        ] {
+            if let Err(err) = erase_account_dir(&dir, &root) {
+                errors.push(format!("{}: {}", dir.display(), err.message));
+            }
+        }
+        if !errors.is_empty() {
+            return Err(UiError::new("ERASE_FAILED", errors.join("; ")));
+        }
         inner.accounts.remove(slot);
         if inner.active == slot {
             inner.active.clear();
         }
         if inner.adding.as_deref() == Some(slot) {
             inner.adding = None;
-        }
-        // Cached pictures belong to the account too. Each erase is guarded:
-        // a direct child of its root only, never a symlink target.
-        for (dir, root) in [
-            (account_dir(&self.data_dir, slot), self.data_dir.join(ACCOUNTS_DIR)),
-            (media_dir(&self.cache_dir, slot), self.cache_dir.clone()),
-        ] {
-            erase_account_dir(&dir, &root)?;
         }
         updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
         self.pick_active(inner);
@@ -2068,33 +2392,75 @@ impl Accounts {
     /// `save_keys`/`clear_keys`: the auth keys are bound to the api_id, so
     /// every session on disk is wiped (accounts and pending alike).
     async fn forget_all_accounts(&self, inner: &mut Inner) -> Result<(), UiError> {
-        let slots: Vec<String> = inner
+        let mut slots: Vec<String> = inner
             .accounts
             .keys()
             .cloned()
             .chain(self.known_slots())
             .chain(inner.adding.clone())
             .collect();
+        // The three sources overlap (a live account is also on disk); dedup so
+        // each slot is forgotten once, not once per source.
+        slots.sort();
+        slots.dedup();
+        // A-M9: aggregate cleanup errors instead of stopping at the first — a
+        // single locked directory must not leave the rest of the accounts
+        // half-erased with the key rotation already committed.
+        let mut errors: Vec<String> = Vec::new();
         for slot in &slots {
-            self.forget_account(inner, slot).await?;
-        }
-        inner.accounts.clear();
-        inner.active.clear();
-        inner.adding = None;
-        updates::set_account_count(0);
-        Ok(())
-    }
-
-    /// Server sign-out and full erase of `slot` (account or pending).
-    async fn logout_locked(&self, inner: &mut Inner, slot: &str) -> Result<(), UiError> {
-        if let Some(account) = inner.accounts.get(slot) {
-            if let Some(connection) = &account.connection {
-                // Only forget the session locally once Telegram has revoked
-                // it, otherwise it would stay active with no way to reach it.
-                connection.client.sign_out().await?;
+            if let Err(err) = self.forget_account(inner, slot).await {
+                errors.push(err.message);
             }
         }
+        if errors.is_empty() {
+            inner.accounts.clear();
+            inner.active.clear();
+            inner.adding = None;
+            updates::set_account_count(0);
+            Ok(())
+        } else {
+            // Failed slots keep their records (forget_account left them
+            // retryable); only retire bookkeeping that no longer points at a
+            // live account.
+            inner.adding = None;
+            if !inner.accounts.contains_key(&inner.active) {
+                inner.active.clear();
+            }
+            updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
+            Err(UiError::new("ERASE_FAILED", errors.join("; ")))
+        }
+    }
+
+    /// Local teardown of `slot` (account or pending): disconnect, quiesce and
+    /// erase. A-M2: the remote revocation runs separately (`revoke_remote`)
+    /// OUTSIDE the manager lock and best-effort, so a revoked key (401) or an
+    /// offline machine can never trap the account in the list — local erase is
+    /// unconditional once the user confirmed.
+    async fn logout_locked(&self, inner: &mut Inner, slot: &str) -> Result<(), UiError> {
         self.forget_account(inner, slot).await
+    }
+
+    /// Best-effort remote sign-out, bounded and run OUTSIDE the manager lock so
+    /// a dead network cannot freeze every account behind the global mutex.
+    /// Captures the lifecycle generation alongside the client so the caller can
+    /// detect a slot recycled during the RPC. `None`: no live connection to
+    /// revoke through (offline / never connected) — local erase still proceeds.
+    /// The outcome is reported through tracing; it never blocks the logout.
+    async fn revoke_remote(&self, slot: &str) -> Option<u64> {
+        let (client, generation) = {
+            let inner = self.inner.lock().await;
+            let connection = inner.accounts.get(slot)?.connection.as_ref()?;
+            (connection.client.clone(), self.lifecycle_gen(slot))
+        };
+        const REVOKE_TIMEOUT: Duration = Duration::from_secs(10);
+        match tokio::time::timeout(REVOKE_TIMEOUT, client.sign_out()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!("logout: remote sign-out failed, erasing locally anyway: {err}")
+            }
+            Err(_) => tracing::warn!("logout: remote sign-out timed out, erasing locally anyway"),
+        }
+        Some(generation)
     }
 
     /// Recomputes the tray unread total, at most once per second: a burst
@@ -2282,16 +2648,31 @@ impl Accounts {
 }
 
 /// Total bytes of a directory tree; unreadable entries count as zero.
+/// A-M13: never follows symlinks/junctions (symlink_metadata + is_link), so a
+/// planted link cannot pull an external target into the sum and a cyclic
+/// junction cannot overflow the stack.
 fn dir_size(dir: &Path) -> u64 {
+    if std::fs::symlink_metadata(dir).is_ok_and(|meta| is_link(&meta)) {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     entries
         .filter_map(Result::ok)
-        .map(|entry| match entry.metadata() {
-            Ok(meta) if meta.is_dir() => dir_size(&entry.path()),
-            Ok(meta) => meta.len(),
-            Err(_) => 0,
+        .map(|entry| {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return 0;
+            };
+            if is_link(&meta) {
+                return 0;
+            }
+            if meta.is_dir() {
+                dir_size(&path)
+            } else {
+                meta.len()
+            }
         })
         .sum()
 }
@@ -2299,16 +2680,31 @@ fn dir_size(dir: &Path) -> u64 {
 /// Deletes a downloaded media tree, skipping `deleted_media`: the preserved
 /// attachments of deleted messages cannot be fetched from Telegram again,
 /// so evicting them would break anti-delete permanently.
+/// A-M13: links (symlinks/junctions) are unlinked, never descended into — a
+/// planted junction must not delete its external target.
 fn clear_cache_tree(dir: &Path) {
+    // A link at the root is skipped outright: descending would walk the target.
+    if std::fs::symlink_metadata(dir).is_ok_and(|meta| is_link(&meta)) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
-        if path.is_dir() {
-            if entry.file_name().to_str() == Some("deleted_media") {
-                continue;
-            }
+        // Preserved anti-delete media is never evicted, link or not.
+        if entry.file_name().to_str() == Some("deleted_media") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_link(&meta) {
+            // Remove the link itself; the target outside the tree is untouched.
+            let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
+            continue;
+        }
+        if meta.is_dir() {
             clear_cache_tree(&path);
             let _ = std::fs::remove_dir(&path);
         } else {
@@ -2840,6 +3236,480 @@ mod tests {
         }
 
         drop(accounts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- account-lifecycle safety fixes (zone A) -------------------------
+
+    /// Seeds a session database with a home DC and an auth key, so a session
+    /// loaded from it reports `has_auth_key() == true`. The handle is dropped
+    /// (closed) before returning, so a later connect/rename can reopen it.
+    fn seed_auth_db(home: &Path) {
+        let db = store::open(home.join(DB_FILE)).unwrap();
+        let conn = db.lock().unwrap();
+        conn.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
+        conn.execute(
+            "INSERT INTO dc_option (dc_id, ipv4, ipv6, auth_key) VALUES (2, '127.0.0.1', '', X'01')",
+            [],
+        )
+        .unwrap();
+    }
+
+    /// Creates a directory link at `link` pointing to `target`: a junction on
+    /// Windows (via `mklink /J`, no symlink privilege needed), a symlink on
+    /// Unix. Returns false if the platform refuses, so a test can skip rather
+    /// than fail spuriously on a locked-down runner.
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            let junction = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output();
+            if matches!(&junction, Ok(out) if out.status.success()) {
+                return true;
+            }
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (link, target);
+            false
+        }
+    }
+
+    fn account_file(id: i64, name: &str) -> AccountFile {
+        AccountFile {
+            id,
+            name: name.to_owned(),
+            username: None,
+            phone: None,
+            photo_id: None,
+        }
+    }
+
+    /// A-M13: clearing the cache unlinks a planted junction/symlink instead of
+    /// descending into it — the external target's files must survive.
+    #[test]
+    fn clear_cache_never_follows_dir_links() {
+        let dir = tree("cache-link");
+        let external = dir.join("external");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("sentinel.txt"), b"keep").unwrap();
+        let media = dir.join("media");
+        std::fs::create_dir_all(media.join("files")).unwrap();
+        std::fs::write(media.join("files").join("1.jpg"), b"x").unwrap();
+        std::fs::create_dir_all(media.join("deleted_media")).unwrap();
+        std::fs::write(media.join("deleted_media").join("p.jpg"), b"kept").unwrap();
+        let link = media.join("link");
+        if !make_dir_link(&link, &external) {
+            eprintln!("skipping: platform refused to create a directory link");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        clear_cache_tree(&media);
+
+        assert_eq!(
+            std::fs::read(external.join("sentinel.txt")).unwrap(),
+            b"keep",
+            "the external junction target must not be deleted"
+        );
+        assert!(!media.join("files").join("1.jpg").exists(), "regular media is evicted");
+        assert!(!link.exists(), "the link itself is removed");
+        assert_eq!(
+            std::fs::read(media.join("deleted_media").join("p.jpg")).unwrap(),
+            b"kept",
+            "preserved anti-delete media still survives"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-M13 / N1: dir_size neither follows links (no external bytes counted)
+    /// nor recurses through a cyclic junction (no stack overflow).
+    #[test]
+    fn dir_size_ignores_links_and_cycles() {
+        let dir = tree("size-link");
+        let external = dir.join("external");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("big.bin"), vec![0u8; 4096]).unwrap();
+        let media = dir.join("media");
+        std::fs::create_dir_all(media.join("sub")).unwrap();
+        std::fs::write(media.join("sub").join("a.jpg"), b"12345").unwrap();
+        let cycle = media.join("cycle");
+        if !make_dir_link(&cycle, &media) {
+            eprintln!("skipping: platform refused to create a directory link");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let ext_link = media.join("ext");
+        let _ = make_dir_link(&ext_link, &external);
+
+        assert_eq!(dir_size(&media), 5, "only real files counted; links skipped, cycle safe");
+
+        let _ = std::fs::remove_file(&cycle).or_else(|_| std::fs::remove_dir(&cycle));
+        let _ = std::fs::remove_file(&ext_link).or_else(|_| std::fs::remove_dir(&ext_link));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-M13: erase_account_dir unlinks a top-level junction (Windows
+    /// is_symlink() is false for junctions) instead of canonicalizing through
+    /// it and failing closed — which used to block logout.
+    #[test]
+    fn erase_account_dir_unlinks_junction_without_following() {
+        let dir = tree("erase-link");
+        let root = dir.join("accounts");
+        std::fs::create_dir_all(&root).unwrap();
+        let external = dir.join("external");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("sentinel.txt"), b"keep").unwrap();
+        let link = root.join("111");
+        if !make_dir_link(&link, &external) {
+            eprintln!("skipping: platform refused to create a directory link");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        erase_account_dir(&link, &root).unwrap();
+
+        assert!(!link.exists(), "the junction is unlinked");
+        assert_eq!(
+            std::fs::read(external.join("sentinel.txt")).unwrap(),
+            b"keep",
+            "the external target survives the erase"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-C1: sign_in ok → ready()'s fetch_me fails transiently (login already
+    /// Idle) → the next state() must ADOPT under the real id, never return
+    /// Ready from the pending slot (which left handles() on the old account).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ready_after_transient_get_me_failure_adopts_under_real_id() {
+        let dir = tree("ready-adopt");
+        let tg = Telegram::new(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache").join("media"),
+        );
+        // The post-sign_in state: an authorized session sits in pending-1,
+        // login is Idle, adding still points at it.
+        let pending = account_dir(&dir.join("data"), "pending-1");
+        std::fs::create_dir_all(&pending).unwrap();
+        seed_auth_db(&pending);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "pending-1");
+            inner.adding = Some("pending-1".to_owned());
+        }
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 77, name: "Jane".into(), ..Default::default() });
+            net.me_err = Some(UiError::new("NETWORK", "transient get_me failure"));
+        }
+
+        // First state(): fetch_me fails → a clean error, not Ready-from-pending.
+        assert!(tg.state().await.is_err());
+        {
+            let inner = tg.inner.lock().await;
+            assert_eq!(inner.adding.as_deref(), Some("pending-1"));
+            assert!(inner.accounts.contains_key("pending-1"));
+            assert!(!inner.accounts.contains_key("77"));
+        }
+        assert!(
+            !pending.join(ACCOUNT_FILE).exists(),
+            "no account.json may be written into the pending directory"
+        );
+
+        // Second state(): fetch_me recovers → adopted under id 77.
+        let state = tg.state().await.unwrap();
+        assert!(matches!(&state, UiState::Ready { me } if me.id == 77));
+        {
+            let inner = tg.inner.lock().await;
+            assert!(inner.adding.is_none());
+            assert_eq!(inner.active, "77");
+            assert!(inner.accounts.contains_key("77"));
+            assert!(!inner.accounts.contains_key("pending-1"));
+        }
+        assert!(!pending.exists(), "the pending directory is renamed away");
+        assert!(account_dir(&dir.join("data"), "77").join(ACCOUNT_FILE).is_file());
+        // handles() now serves the adopted account, not a stale active slot.
+        assert_eq!(tg.handles().await.unwrap().self_id, 77);
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-C2: a switch whose is_authorized succeeds but get_me fails must leave
+    /// inner.active (and the persisted choice) on the previous account, so the
+    /// backend matches the UI's rollback; a later successful switch commits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn switch_get_me_failure_leaves_active_unchanged() {
+        let dir = tree("switch-rollback");
+        let tg = Telegram::new(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache").join("media"),
+        );
+        for (slot, id) in [("111", 111i64), ("222", 222)] {
+            let home = account_dir(&dir.join("data"), slot);
+            std::fs::create_dir_all(&home).unwrap();
+            seed_auth_db(&home);
+            write_account_file(&home, &account_file(id, slot)).unwrap();
+        }
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "111");
+            tg.connect(&mut inner, "111").unwrap().me = Some(Me { id: 111, ..Default::default() });
+            tg.ensure_account(&mut inner, "222");
+            inner.active = "111".to_owned();
+        }
+        tg.settings.set_active_slot("111");
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me_err = Some(UiError::new("NETWORK", "get_me failed"));
+        }
+
+        assert!(tg.accounts_switch("222").await.is_err());
+        {
+            let inner = tg.inner.lock().await;
+            assert_eq!(inner.active, "111", "backend stays on the previous account");
+        }
+        assert_eq!(tg.settings.active_slot().as_deref(), Some("111"));
+        assert_eq!(tg.handles().await.unwrap().self_id, 111);
+
+        // Recovery: get_me succeeds → the switch commits the target.
+        tg.test_net.lock().unwrap().me = Some(Me { id: 222, ..Default::default() });
+        let state = tg.accounts_switch("222").await.unwrap();
+        assert!(matches!(&state, UiState::Ready { me } if me.id == 222));
+        {
+            let inner = tg.inner.lock().await;
+            assert_eq!(inner.active, "222");
+        }
+        assert_eq!(tg.settings.active_slot().as_deref(), Some("222"));
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-C3: forget purges the per-slot queues (uploads, picture batches,
+    /// offline packets, connect retries) and invalidates captured Handles, so
+    /// a late download/upload gated on slot_is_current cannot recreate the tree.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forget_purges_slot_queues_and_invalidates_handles() {
+        let dir = tree("forget-purge");
+        let tg = Telegram::new(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache").join("media"),
+        );
+        for slot in ["111", "222"] {
+            let home = account_dir(&dir.join("data"), slot);
+            std::fs::create_dir_all(&home).unwrap();
+            write_account_file(&home, &account_file(slot.parse().unwrap(), slot)).unwrap();
+        }
+        {
+            let mut inner = tg.inner.lock().await;
+            for (slot, id) in [("111", 111i64), ("222", 222)] {
+                tg.ensure_account(&mut inner, slot);
+                tg.connect(&mut inner, slot).unwrap().me = Some(Me { id, ..Default::default() });
+            }
+            inner.active = "111".to_owned();
+        }
+        let handles111 = tg.handles_for("111").await.unwrap();
+        let handles222 = tg.handles_for("222").await.unwrap();
+        let gen = handles111.generation;
+        assert!(tg.slot_is_current("111", gen));
+
+        let uploaded = grammers_client::media::Uploaded::from_raw(
+            tl::types::InputFile { id: 1, parts: 1, name: "f".into(), md5_checksum: String::new() }.into(),
+        );
+        tg.uploads.lock().unwrap().insert(upload_key("111", "t"), uploaded.clone());
+        tg.uploads.lock().unwrap().insert(upload_key("222", "t"), uploaded);
+        tg.image_batches.lock().unwrap().insert(("111".to_owned(), 5i64), (handles111.clone(), Vec::new()));
+        tg.image_batches.lock().unwrap().insert(("222".to_owned(), 5i64), (handles222.clone(), Vec::new()));
+        tg.offline_pending.lock().unwrap().insert("111".to_owned(), Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        tg.offline_pending.lock().unwrap().insert("222".to_owned(), Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        tg.connect_retrying.lock().unwrap().insert("111".to_owned());
+        // Release the local db clones so the erase can close the files.
+        drop(handles111);
+        drop(handles222);
+
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.forget_account(&mut inner, "111").await.unwrap();
+        }
+
+        assert!(!tg.slot_is_current("111", gen), "captured handles are stale after forget");
+        assert!(tg.uploads.lock().unwrap().get(&upload_key("111", "t")).is_none());
+        assert!(tg.uploads.lock().unwrap().get(&upload_key("222", "t")).is_some());
+        assert!(tg.image_batches.lock().unwrap().get(&("111".to_owned(), 5i64)).is_none());
+        assert!(tg.image_batches.lock().unwrap().get(&("222".to_owned(), 5i64)).is_some());
+        assert!(tg.offline_pending.lock().unwrap().get("111").is_none());
+        assert!(tg.offline_pending.lock().unwrap().get("222").is_some());
+        assert!(!tg.connect_retrying.lock().unwrap().contains("111"));
+        assert!(!account_dir(&dir.join("data"), "111").exists());
+        assert!(tg.handles_for("111").await.is_err(), "a forgotten account cannot be checked out");
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-C3: a re-add of the same id after logout gets a NEW lifecycle
+    /// generation, so Handles captured before the logout stay stale forever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn readopt_after_logout_uses_a_new_generation() {
+        let dir = tree("regen");
+        let tg = Telegram::new(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache").join("media"),
+        );
+        let home = account_dir(&dir.join("data"), "111");
+        std::fs::create_dir_all(&home).unwrap();
+        write_account_file(&home, &account_file(111, "Alice")).unwrap();
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "111");
+            tg.connect(&mut inner, "111").unwrap().me = Some(Me { id: 111, ..Default::default() });
+        }
+        let old = tg.handles_for("111").await.unwrap();
+        let old_gen = old.generation;
+        drop(old);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.forget_account(&mut inner, "111").await.unwrap();
+        }
+        assert!(!tg.slot_is_current("111", old_gen));
+
+        std::fs::create_dir_all(&home).unwrap();
+        write_account_file(&home, &account_file(111, "Alice")).unwrap();
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "111");
+            tg.connect(&mut inner, "111").unwrap().me = Some(Me { id: 111, ..Default::default() });
+        }
+        let new = tg.handles_for("111").await.unwrap();
+        assert_ne!(new.generation, old_gen);
+        assert!(!tg.slot_is_current("111", old_gen), "old handles stay stale across the re-add");
+        assert!(tg.slot_is_current("111", new.generation));
+        drop(new);
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-C3: on Windows an open cloned Db makes the erase fail; forget must
+    /// keep the record (retryable) instead of removing it and leaving a zombie
+    /// directory that known_slots relists. Once the handle closes, retry wins.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forget_keeps_record_when_erase_fails() {
+        let dir = tree("forget-locked");
+        let tg = Telegram::new(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache").join("media"),
+        );
+        let home = account_dir(&dir.join("data"), "111");
+        std::fs::create_dir_all(&home).unwrap();
+        // An external open Db (an in-flight IPC clone) locks the file on Windows.
+        let locked_db = store::open(home.join(DB_FILE)).unwrap();
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "111");
+            inner.active = "111".to_owned();
+        }
+        {
+            let mut inner = tg.inner.lock().await;
+            let err = tg.forget_account(&mut inner, "111").await.unwrap_err();
+            assert_eq!(err.code, "ERASE_FAILED");
+            assert!(inner.accounts.contains_key("111"), "record kept so logout is retryable");
+            assert_eq!(inner.active, "111");
+        }
+        assert!(home.exists(), "the directory survives a failed erase");
+
+        drop(locked_db);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.forget_account(&mut inner, "111").await.unwrap();
+            assert!(!inner.accounts.contains_key("111"));
+        }
+        assert!(!home.exists());
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-M1: connection_is_current tells the captured connection from a
+    /// replacement (new sequence/session) or a removed record, so a stale
+    /// connect_slot/supervisor never writes into or disconnects the new one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connection_generation_guards_stale_writes() {
+        let dir = tree("conn-gen");
+        let tg = Telegram::new(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache").join("media"),
+        );
+        let home = account_dir(&dir.join("data"), "111");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut inner = tg.inner.lock().await;
+        tg.ensure_account(&mut inner, "111");
+        let (gen, session) = {
+            let connection = tg.connect(&mut inner, "111").unwrap();
+            (connection.generation, Arc::clone(&connection.session))
+        };
+        assert!(tg.connection_is_current(&inner, "111", gen, &session));
+        assert!(!tg.connection_is_current(&inner, "111", gen + 1, &session));
+        assert!(!tg.connection_is_current(&inner, "missing", gen, &session));
+
+        tg.disconnect(&mut inner, "111").await;
+        assert!(!tg.connection_is_current(&inner, "111", gen, &session), "gone after disconnect");
+
+        let (gen2, session2) = {
+            let connection = tg.connect(&mut inner, "111").unwrap();
+            (connection.generation, Arc::clone(&connection.session))
+        };
+        assert_ne!(gen2, gen, "a rebuilt connection gets a new sequence");
+        assert!(!tg.connection_is_current(&inner, "111", gen, &session), "the old connection is not the replacement");
+        assert!(tg.connection_is_current(&inner, "111", gen2, &session2));
+        drop(inner);
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-M9: the config write happens BEFORE the account erase. When the write
+    /// fails (config_dir is a regular file), no account is touched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn save_keys_config_failure_does_not_erase_accounts() {
+        let dir = tree("keys-order");
+        let data = dir.join("data");
+        let home = account_dir(&data, "111");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        write_account_file(&home, &account_file(111, "Alice")).unwrap();
+        // config_dir is a regular FILE: the config write cannot create its dir.
+        let config = dir.join("config");
+        std::fs::write(&config, b"block").unwrap();
+        let tg = Telegram::new(config.clone(), data, dir.join("cache").join("media"));
+
+        let res = tg.save_keys(9999, "0123456789abcdef0123456789abcdef").await;
+
+        assert!(res.is_err(), "the config write fails first");
+        assert!(home.exists(), "accounts are NOT erased before the config write succeeds");
+        assert!(tg.known_slots().contains(&"111".to_owned()));
+        assert_eq!(std::fs::read(&config).unwrap(), b"block", "the config is untouched");
+
+        drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
