@@ -277,7 +277,31 @@ async fn copy_one(
         std::fs::create_dir_all(dir)?;
         // A partial download must never be served as a preserved attachment.
         let partial = path.with_extension("part");
-        if let Err(err) = chats::download_to(client, &media, &partial, |_| {}).await {
+        let download_client = client.clone();
+        let refresh_client = client.clone();
+        let download_partial = partial.clone();
+        let result = media::with_fresh_reference(
+            media,
+            move |media| {
+                let client = download_client.clone();
+                let partial = download_partial.clone();
+                async move { chats::download_to(&client, &media, &partial, |_| {}).await }
+            },
+            move |_| {
+                let client = refresh_client.clone();
+                async move {
+                    let message = client
+                        .get_messages_by_id(peer, &[id])
+                        .await?
+                        .into_iter()
+                        .next()
+                        .flatten();
+                    Ok(message.and_then(|message| message.media()))
+                }
+            },
+        )
+        .await;
+        if let Err(err) = result {
             let _ = std::fs::remove_file(&partial);
             return Err(err);
         }
