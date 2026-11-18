@@ -47,7 +47,7 @@ fn wrap_db(conn: Connection) -> Db {
 /// never a new empty database.
 pub fn open_light(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let conn = Connection::open_with_flags(path.as_ref(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    conn.pragma_update(None, "cache_size", -2048)?;
+    conn.pragma_update(None, "cache_size", -1024)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.set_prepared_statement_cache_capacity(64);
     Ok(wrap_db(conn))
@@ -59,8 +59,8 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     // durable across app crashes, which is what matters for the auth key.
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
-    // Negative means KiB: cap the page cache at 2 MiB.
-    conn.pragma_update(None, "cache_size", -2048)?;
+    // Negative means KiB: cap the page cache at 1 MiB.
+    conn.pragma_update(None, "cache_size", -1024)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     // The hot statement set outgrew rusqlite's default 16-entry cache;
     // a bigger cache avoids LRU churn and re-preparation on every call.
@@ -587,6 +587,16 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_cache_is_capped_at_one_mib() {
+        let db = open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        let cache: i64 = conn
+            .pragma_query_value(None, "cache_size", |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache, -1024);
+    }
 
     #[test]
     fn a_damaged_file_is_replaced_and_still_opens() {
