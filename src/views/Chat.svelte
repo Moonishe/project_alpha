@@ -5,6 +5,7 @@
     api,
     videoInfo,
     accountJobIsCurrent,
+    canonicalMessageLink,
     dayKey,
     describeError,
     deletedMediaUrl,
@@ -28,13 +29,13 @@
     messageFileUrl,
     type AccountJob,
     type AppSettings,
+    type ChatUiEvent,
     type Dialog,
     type DraftUpdate,
     type Message,
     type Revision,
     type TypingAction,
     typingText,
-    type UiEvent,
   } from "../lib/ipc";
   import Avatar from "../lib/Avatar.svelte";
   import CustomEmoji from "../lib/CustomEmoji.svelte";
@@ -377,7 +378,13 @@
   }
 
   async function play(message: Message) {
-    if (audio[message.id]) return;
+    const current = audio[message.id];
+    if (current?.loading || current?.src) return;
+    if (current?.error) {
+      const next = { ...audio };
+      delete next[message.id];
+      audio = next; // A failed URL must not suppress an explicit Retry click.
+    }
     audio[message.id] = { src: "", loading: true, error: "" };
     try {
       const src = message.deleted && message.mediaPath
@@ -489,19 +496,59 @@
     replyTo = null;
   }
 
-  function scrollToMessage(id: number) {
+  type RevealState = { id: number; loading: boolean; error: string };
+  let revealState = $state.raw<RevealState | null>(null);
+
+  function scrollLoadedMessage(id: number): boolean {
     const target = items.find((item) => item.parts.some((part) => part.id === id));
     const element = target && content?.querySelector<HTMLElement>(`[data-key="${target.key}"]`);
-    if (!element) return;
+    if (!element) return false;
     element.scrollIntoView({ block: "center", behavior: "smooth" });
     element.classList.add("flash");
     setTimeout(() => element.classList.remove("flash"), 1300);
+    return true;
   }
+
+  /** Reveals a loaded message or pages back to it, with an honest Retry state. */
+  async function revealMessage(id: number) {
+    const job = startAccountJob(accountSlot);
+    if (!jobLive(job)) return;
+    const state: RevealState = { id, loading: true, error: "" };
+    revealState = state;
+    try {
+      while (jobLive(job) && !messages.some((message) => message.id === id) && !reachedStart) {
+        const previousFirst = messages[0]?.id;
+        await loadOlder();
+        if (!jobLive(job) || revealState !== state) return;
+        if (!messages.some((message) => message.id === id) && messages[0]?.id === previousFirst && !reachedStart) {
+          break; // A shared/already-finished page made no progress: do not spin.
+        }
+      }
+      if (!jobLive(job) || revealState !== state) return;
+      await tick();
+      if (!jobLive(job) || revealState !== state) return;
+      if (scrollLoadedMessage(id)) {
+        revealState = null;
+      } else {
+        revealState = { ...state, loading: false, error: "Сообщение не найдено в доступной истории." };
+      }
+    } catch (err) {
+      if (jobLive(job) && revealState === state) {
+        revealState = { ...state, loading: false, error: describeError(err) };
+      }
+    }
+  }
+
+  const reactionVersions = new Map<number, number>();
 
   /** Sets (or, if already chosen, removes) the own reaction; shown at once. */
   function react(target: Message, emoji: string) {
+    const job = startAccountJob(accountSlot);
+    if (!jobLive(job)) return;
     const old = target.reactions;
     const next = old.some((r) => r.mine && r.emoji === emoji) ? "" : emoji;
+    const version = (reactionVersions.get(target.id) ?? 0) + 1;
+    reactionVersions.set(target.id, version);
     let reactions = old
       .map((r) => (r.mine ? { ...r, count: r.count - 1, mine: false } : r))
       .filter((r) => r.count > 0);
@@ -514,6 +561,7 @@
       (messages = messages.map((m) => (m.id === target.id ? { ...m, reactions: value } : m)));
     set(reactions);
     api.react(peerId, target.id, next).catch((err) => {
+      if (!jobLive(job) || reactionVersions.get(target.id) !== version) return;
       set(old);
       error = describeError(err);
     });
@@ -614,15 +662,6 @@
   function closeSearch() {
     searchOpen = false;
     searchQuery = "";
-  }
-
-  /** Brings a message into view, loading older pages until it is there. */
-  async function jump(id: number) {
-    for (let i = 0; i < 30 && !messages.some((m) => m.id === id) && !reachedStart; i++) {
-      await loadOlder();
-    }
-    await tick();
-    scrollToMessage(id);
   }
 
   // Selecting several messages: "Выделить" in the menu, then clicks toggle.
@@ -816,14 +855,22 @@
     api.setTyping(peerId).catch(() => {});
   }
 
-  async function pinMessage(message: Message) {
+  async function pinMessage(message: Message, pin = pinned?.id !== message.id) {
+    const job = startAccountJob(accountSlot);
+    if (!jobLive(job)) return;
     try {
-      await api.pinMessage(peerId, message.id, true);
-      pinned = message;
+      await api.pinMessage(peerId, message.id, pin);
+      if (!jobLive(job)) return;
+      if (pin) {
+        pinned = message;
+      } else if (pinned?.id === message.id) {
+        pinned = null;
+      }
       pinnedHidden = false;
-      showToast("Сообщение закреплено");
+      showToast(pin ? "Сообщение закреплено" : "Сообщение откреплено");
+      if (!pin) loadPinned(job);
     } catch (err) {
-      error = describeError(err);
+      if (jobLive(job)) error = describeError(err);
     }
   }
 
@@ -860,14 +907,25 @@
         action: () => navigator.clipboard.writeText(item.text),
       });
     }
-    const link = (event.target as HTMLElement).closest("a")?.getAttribute("href");
+    const anchor = (event.target as HTMLElement).closest("a");
+    const link = anchor
+      ? canonicalMessageLink(item.parts, anchor.textContent ?? "", anchor.getAttribute("href") ?? "")
+      : null;
     if (link) {
       items.push({
         label: "Копировать ссылку",
         icon: "link",
-        action: () => navigator.clipboard.writeText(link),
+        action: () => navigator.clipboard.writeText(link.url),
       });
-      items.push({ label: "Открыть ссылку", icon: "link", action: () => openUrl(cleanUrlForOpen(link)) });
+      items.push({
+        label: "Открыть ссылку",
+        icon: "link",
+        action: () => {
+          if (link.kind === "mention") onopenchat({ username: link.username });
+          else if (link.kind === "mentionId") onopenchat({ id: link.id });
+          else openLink(link.url);
+        },
+      });
     }
     if (first.outgoing && first.kind === "text" && item.parts.length === 1) {
       items.push({ label: "Изменить", icon: "edit", action: () => startEdit(first) });
@@ -876,7 +934,12 @@
       const editedPart = item.parts.find((part) => part.edited) ?? first;
       items.push({ label: "История правок", icon: "edit", action: () => openRevisions(editedPart) });
     }
-    items.push({ label: "Закрепить", icon: "pin", action: () => pinMessage(first) });
+    const firstPinned = pinned?.id === first.id;
+    items.push({
+      label: firstPinned ? "Открепить" : "Закрепить",
+      icon: "pin",
+      action: () => pinMessage(first, !firstPinned),
+    });
     items.push({
       label: "Переслать",
       icon: "forward",
@@ -1068,36 +1131,55 @@
   $effect(() => {
     if (jumpTo === null || loading) return;
     const target = jumpTo;
-    onjumped();
-    jump(target);
+    revealMessage(target).finally(() => {
+      if (!destroyed && jumpTo === target) onjumped();
+    });
   });
 
-  async function loadOlder() {
-    if (loading || loadingOlder || reachedStart || messages.length === 0 || !scroller) return;
+  let olderRequest: Promise<void> | null = null;
+
+  function loadOlder(): Promise<void> {
+    if (olderRequest) return olderRequest;
+    const job = startAccountJob(accountSlot);
+    if (loading || loadingOlder || reachedStart || messages.length === 0 || !scroller || !jobLive(job)) {
+      return Promise.resolve();
+    }
     loadingOlder = true;
     error = "";
-    try {
-      const older = (await api.history(peerId, messages[0].id, PAGE)).reverse();
-      reachedStart = older.length < PAGE;
-      if (older.length > 0) {
-        // Keep the message under the user's eyes where it was.
-        const before = scroller.scrollHeight - scroller.scrollTop;
-        messages = [...older, ...messages];
-        await tick();
-        scroller.scrollTop = scroller.scrollHeight - before;
+    olderRequest = (async () => {
+      try {
+        const beforeId = messages[0].id;
+        const older = (await api.history(peerId, beforeId, PAGE)).reverse();
+        if (!jobLive(job)) return;
+        reachedStart = older.length < PAGE;
+        if (older.length > 0) {
+          // Keep the message under the user's eyes where it was and de-dupe
+          // any live row that arrived while this page was in flight.
+          const present = new Set(messages.map((message) => message.id));
+          const scroll = scroller;
+          const before = scroll.scrollHeight - scroll.scrollTop;
+          messages = [...older.filter((message) => !present.has(message.id)), ...messages];
+          await tick();
+          if (!jobLive(job)) return;
+          scroll.scrollTop = scroll.scrollHeight - before;
+        }
+      } finally {
+        olderRequest = null;
+        if (jobLive(job)) loadingOlder = false;
       }
-    } catch (err) {
-      error = describeError(err);
-    } finally {
-      loadingOlder = false;
-    }
+    })();
+    return olderRequest;
   }
 
   function onscroll() {
     if (!scroller) return;
     atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < BOTTOM_MARGIN;
     if (atBottom) unseen = 0;
-    if (scroller.scrollTop < LOAD_MARGIN) loadOlder();
+    if (scroller.scrollTop < LOAD_MARGIN) {
+      loadOlder().catch((err) => {
+        if (!destroyed) error = describeError(err);
+      });
+    }
   }
 
   function append(message: Message) {
@@ -1131,6 +1213,8 @@
             !(gone.has(message.id) && !message.mediaPath && !burning.has(message.id)),
         );
     }
+    const remainingSelected = [...selected].filter((id) => !gone.has(id));
+    if (remainingSelected.length !== selected.size) selected = new Set(remainingSelected);
   }
 
   /** Live events from Telegram, routed here by Main while this chat is open. */
@@ -1145,6 +1229,37 @@
   /** Files being uploaded right now, shown as a strip above the input. */
   let uploads = $state<{ token: string; name: string; size: number; done: number }[]>([]);
 
+  type FileEntry = { file: File; token: string; asPhoto: boolean; video: string };
+  type OutgoingPayload =
+    | { kind: "text"; text: string; reply: Message | null }
+    | { kind: "voice"; blob: Blob; reply: Message | null }
+    | {
+        kind: "files";
+        files: File[];
+        caption: string;
+        asPhoto: boolean;
+        reply: Message | null;
+        /** Null until metadata probing; after a failure, the failed + remaining groups. */
+        groups: FileEntry[][] | null;
+      };
+  type FailedOutgoing = { id: number; error: string; payload: OutgoingPayload };
+  let failedOutgoing = $state.raw<FailedOutgoing[]>([]);
+  let retrying = $state<Record<number, boolean>>({});
+  let nextOutgoingId = 0;
+
+  function failOutgoing(payload: OutgoingPayload, err: unknown, id?: number) {
+    const failure = { id: id ?? ++nextOutgoingId, error: describeError(err), payload };
+    failedOutgoing = [...failedOutgoing.filter((item) => item.id !== failure.id), failure];
+    error = failure.error;
+  }
+
+  function outgoingLabel(payload: OutgoingPayload): string {
+    if (payload.kind === "text") return payload.text;
+    if (payload.kind === "voice") return "Голосовое сообщение";
+    const count = payload.groups?.flat().length ?? payload.files.length;
+    return count === 1 ? (payload.files[0]?.name || "Файл") : `Файлы: ${count}`;
+  }
+
   function pick(files: FileList | File[] | null | undefined) {
     const list = [...(files ?? [])].filter((file) => file.size > 0);
     // More files while the send box is open join the ones already there.
@@ -1152,45 +1267,58 @@
   }
 
   async function sendFiles(files: File[], caption: string, asPhoto: boolean) {
+    const reply = replyTo;
+    picked = null;
+    await sendFilePayload({ kind: "files", files, caption, asPhoto, reply, groups: null });
+  }
+
+  async function sendFilePayload(payload: Extract<OutgoingPayload, { kind: "files" }>, failedId?: number) {
     const job = startAccountJob(accountSlot);
     if (!jobLive(job)) return;
-    picked = null;
-    const reply = replyTo?.id ?? null;
-    replyTo = null;
-    // What each file is sent as: photos and videos share albums, plain
-    // files form their own, as in Telegram.
-    const entries = await Promise.all(
-      files.map(async (file, index) => {
-        const isPicture = PHOTO_TYPES.has(file.type) && file.size <= 10 * 1024 * 1024;
-        const photo = asPhoto && isPicture;
-        return {
-          file,
-          token: `${Date.now()}-${index}-${Math.random().toString(36).slice(2)}`,
-          asPhoto: photo,
-          video: photo ? "" : await videoInfo(file),
-        };
-      }),
-    );
-    // Metadata probing can take seconds. Do not even create the first IPC
-    // upload if this chat's account ceased to be current meanwhile.
-    if (!jobLive(job)) return;
-    type Entry = (typeof entries)[number];
-    const visual = entries.filter((entry) => entry.asPhoto || entry.video);
-    const plain = entries.filter((entry) => !entry.asPhoto && !entry.video);
-    const groups: Entry[][] = [];
-    for (const list of [visual, plain]) {
-      for (let at = 0; at < list.length; at += ALBUM_MAX) groups.push(list.slice(at, at + ALBUM_MAX));
+    let groups = payload.groups;
+    try {
+      if (!groups) {
+        const entries = await Promise.all(
+          payload.files.map(async (file, index) => {
+            const isPicture = PHOTO_TYPES.has(file.type) && file.size <= 10 * 1024 * 1024;
+            const photo = payload.asPhoto && isPicture;
+            return {
+              file,
+              token: `${Date.now()}-${index}-${Math.random().toString(36).slice(2)}`,
+              asPhoto: photo,
+              video: photo ? "" : await videoInfo(file),
+            };
+          }),
+        );
+        if (!jobLive(job)) return;
+        const visual = entries.filter((entry) => entry.asPhoto || entry.video);
+        const plain = entries.filter((entry) => !entry.asPhoto && !entry.video);
+        groups = [];
+        for (const list of [visual, plain]) {
+          for (let at = 0; at < list.length; at += ALBUM_MAX) groups.push(list.slice(at, at + ALBUM_MAX));
+        }
+      }
+    } catch (err) {
+      if (jobLive(job)) failOutgoing(payload, err, failedId);
+      return;
     }
+    if (!jobLive(job) || groups.length === 0) return;
     uploads = [
       ...uploads,
-      ...entries.map(({ file, token }) => ({ token, name: file.name || "Файл", size: file.size, done: 0 })),
+      ...groups.flat().map(({ file, token }) => ({
+        token,
+        name: file.name || "Файл",
+        size: file.size,
+        done: 0,
+      })),
     ];
 
     for (const [index, group] of groups.entries()) {
       if (!jobLive(job)) return;
-      // The caption goes under the first message only, as in Telegram.
-      const text = index === 0 ? caption : "";
-      const replyId = index === 0 ? reply : null;
+      // After a failure the failed group is index zero: its caption/reply are
+      // the correct remaining payload, and later groups stay queued.
+      const text = index === 0 ? payload.caption : "";
+      const reply = index === 0 ? payload.reply : null;
       try {
         let sent: Message[];
         if (group.length === 1) {
@@ -1199,7 +1327,7 @@
             await api.sendFile(
               peerId,
               file,
-              { caption: text, asPhoto: photo, video, replyTo: replyId, token },
+              { caption: text, asPhoto: photo, video, replyTo: reply?.id ?? null, token },
               accountSlot,
             ),
           ];
@@ -1213,7 +1341,7 @@
             peerId,
             group.map(({ token, asPhoto: photo, video }) => ({ token, asPhoto: photo, video })),
             text,
-            replyId,
+            reply?.id ?? null,
             accountSlot,
           );
         }
@@ -1222,15 +1350,31 @@
           append(message);
           onsent(message);
         }
-        await scrollToBottom();
+        if (index === 0 && replyTo === reply) replyTo = null;
+        await scrollToBottom(job);
       } catch (err) {
-        if (jobLive(job)) error = describeError(err);
+        if (jobLive(job)) {
+          const remaining = groups!.slice(index);
+          const remainingTokens = new Set(remaining.flat().map((entry) => entry.token));
+          uploads = uploads.filter((upload) => !remainingTokens.has(upload.token));
+          failOutgoing({
+            ...payload,
+            files: remaining.flat().map((entry) => entry.file),
+            caption: text,
+            reply,
+            groups: remaining,
+          }, err, failedId);
+        }
+        return;
       } finally {
         if (jobLive(job)) {
           const done = new Set(group.map((entry) => entry.token));
           uploads = uploads.filter((upload) => !done.has(upload.token));
         }
       }
+    }
+    if (jobLive(job) && failedId !== undefined) {
+      failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
     }
   }
 
@@ -1273,7 +1417,7 @@
     pick(event.dataTransfer.files);
   }
 
-  export function receive(event: UiEvent) {
+  export function receive(event: ChatUiEvent) {
     if (event.type === "readOutbox" && event.peerId === peerId) {
       readAt = Math.floor(Date.now() / 1000);
     }
@@ -1286,6 +1430,15 @@
       uploads = uploads.map((upload) =>
         upload.token === event.token ? { ...upload, done: event.bytes } : upload,
       );
+      return;
+    }
+    if (event.type === "mediaPreserved") {
+      if (event.peerId === peerId) {
+        messages = messages.map((message) =>
+          message.id === event.id ? { ...message, mediaPath: event.path } : message,
+        );
+        invalidateMessageMedia(peerId, event.id, accountSlot);
+      }
       return;
     }
     if (event.type === "pinned") {
@@ -1308,6 +1461,7 @@
         message.id === edited.id ? mergeEditedMessage(message, edited) : message,
       );
     } else if (event.type === "reactions" && event.peerId === peerId) {
+      reactionVersions.set(event.id, (reactionVersions.get(event.id) ?? 0) + 1);
       messages = messages.map((message) =>
         message.id === event.id ? { ...message, reactions: event.reactions } : message,
       );
@@ -1318,32 +1472,57 @@
     }
   }
 
+  async function sendTextPayload(
+    text: string,
+    reply: Message | null,
+    clearDraft: { source: string; revision: number } | null,
+    failedId?: number,
+  ) {
+    const job = startAccountJob(accountSlot);
+    if (!jobLive(job)) return;
+    if (failedId === undefined) sending = true;
+    error = "";
+    try {
+      const sent = await api.sendMessage(peerId, text, reply?.id ?? null);
+      if (!jobLive(job)) return;
+      if (clearDraft && draft === clearDraft.source && draftRevision === clearDraft.revision) draft = "";
+      if (replyTo === reply) replyTo = null;
+      append(sent);
+      onsent(sent);
+      if (failedId !== undefined) failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
+      await scrollToBottom(job);
+    } catch (err) {
+      if (jobLive(job)) failOutgoing({ kind: "text", text, reply }, err, failedId);
+    } finally {
+      if (jobLive(job)) {
+        if (failedId === undefined) sending = false;
+        input?.focus();
+      }
+    }
+  }
+
   async function send() {
-    const text = draft.trim();
+    const source = draft;
+    const text = source.trim();
     if (!text || sending || destroyed) return;
+    if (!editing) {
+      await sendTextPayload(text, replyTo, { source, revision: draftRevision });
+      return;
+    }
+
     const job = startAccountJob(accountSlot);
     if (!jobLive(job)) return;
     sending = true;
     error = "";
     try {
-      if (editing) {
-        const target = editing;
-        if (text !== target.text) {
-          await api.editMessage(peerId, target.id, text);
-          if (!jobLive(job)) return;
-          messages = messages.map((m) => (m.id === target.id ? { ...m, text, edited: true } : m));
-        }
+      const target = editing;
+      if (text !== target.text) {
+        await api.editMessage(peerId, target.id, text);
         if (!jobLive(job)) return;
-        cancelCompose();
-        return;
+        messages = messages.map((m) => (m.id === target.id ? { ...m, text, edited: true } : m));
       }
-      const sent = await api.sendMessage(peerId, text, replyTo?.id ?? null);
       if (!jobLive(job)) return;
-      draft = "";
-      replyTo = null;
-      append(sent);
-      onsent(sent);
-      await scrollToBottom();
+      cancelCompose();
     } catch (err) {
       if (jobLive(job)) error = describeError(err);
     } finally {
@@ -1365,21 +1544,41 @@
 
   /** Sends the finished recording as a voice note. */
   async function sendVoice(blob: Blob) {
+    const reply = replyTo;
+    recording = false;
+    await sendVoicePayload(blob, reply);
+  }
+
+  async function sendVoicePayload(blob: Blob, reply: Message | null, failedId?: number) {
     const job = startAccountJob(accountSlot);
     if (!jobLive(job)) return;
-    recording = false;
     error = "";
     try {
-      const sent = await api.sendVoice(peerId, blob, replyTo?.id ?? null, accountSlot);
+      const sent = await api.sendVoice(peerId, blob, reply?.id ?? null, accountSlot);
       if (!jobLive(job)) return;
-      replyTo = null;
+      if (replyTo === reply) replyTo = null;
       append(sent);
       onsent(sent);
-      await scrollToBottom();
+      if (failedId !== undefined) failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
+      await scrollToBottom(job);
     } catch (err) {
-      if (jobLive(job)) error = describeError(err);
+      if (jobLive(job)) failOutgoing({ kind: "voice", blob, reply }, err, failedId);
     } finally {
       if (jobLive(job)) input?.focus();
+    }
+  }
+
+  async function retryOutgoing(failure: FailedOutgoing) {
+    const id = failure.id;
+    if (retrying[id]) return;
+    retrying = { ...retrying, [id]: true };
+    try {
+      const payload = failure.payload;
+      if (payload.kind === "text") await sendTextPayload(payload.text, payload.reply, null, id);
+      else if (payload.kind === "voice") await sendVoicePayload(payload.blob, payload.reply, id);
+      else await sendFilePayload(payload, id);
+    } finally {
+      if (!destroyed) retrying = { ...retrying, [id]: false };
     }
   }
 
@@ -1502,7 +1701,7 @@
     {#if searchResults.length > 0}
       <div class="cs-results">
         {#each searchResults as hit (hit.id)}
-          <button class="cs-hit" onclick={() => jump(hit.id)}>
+          <button class="cs-hit" onclick={() => revealMessage(hit.id)}>
             <span class="cs-who">{hit.outgoing ? "Вы" : hit.senderName || dialogTitle(dialog)}</span>
             <span class="cs-text">{snippet(hit)}</span>
             <span class="cs-date">{formatDay(hit.date)}</span>
@@ -1514,11 +1713,21 @@
 
   {#if pinned && !pinnedHidden}
     <div class="pinned">
-      <button class="pin-body" onclick={() => pinned && scrollToMessage(pinned.id)}>
+      <button class="pin-body" onclick={() => pinned && revealMessage(pinned.id)}>
         <span class="pin-title">Закреплённое сообщение</span>
         <span class="pin-text">{snippet(pinned)}</span>
       </button>
       <button class="pin-x" onclick={() => (pinnedHidden = true)} aria-label="Скрыть">✕</button>
+    </div>
+  {/if}
+
+  {#if revealState}
+    <div class="reveal-state" role={revealState.error ? "alert" : "status"}>
+      <span>{revealState.loading ? "Поиск сообщения…" : revealState.error}</span>
+      {#if !revealState.loading}
+        <button class="link" onclick={() => revealState && revealMessage(revealState.id)}>Повторить</button>
+      {/if}
+      <button class="pin-x" onclick={() => (revealState = null)} aria-label="Закрыть">✕</button>
     </div>
   {/if}
 
@@ -1678,7 +1887,7 @@
             {#if message.replyToId != null}
               {@const replyId = message.replyToId}
               {@const ref = byId.get(replyId)}
-              <button class="quote" onclick={() => scrollToMessage(replyId)}>
+              <button class="quote" onclick={() => revealMessage(replyId)}>
                 {#if ref}<span class="q-name">{senderOf(ref)}</span>{/if}
                 <span class="q-text">{ref ? snippet(ref) : "Сообщение"}</span>
               </button>
@@ -1763,16 +1972,16 @@
 
             {#if item.text || files.length > 0 || pictures.length === 0 || reacts.length > 0}
               <div class="body">
-                {#if item.text}{@const textPart = item.parts.find((part) => part.text === item.text)}<span
-                    class="text"
+                {#each item.parts.filter((part) => part.text) as textPart, captionIndex (textPart.id)}
+                  {#if captionIndex > 0}{"\n"}{/if}<span class="text"
                     ><RichText
-                      text={item.text}
-                      entities={textPart?.entities ?? []}
+                      text={textPart.text}
+                      entities={textPart.entities}
                       onlink={openLink}
                       onmention={(username) => onopenchat({ username })}
                       onmentionid={(id) => onopenchat({ id })}
                     /></span
-                  >{/if}{#if item.parts.find((part) => part.web)?.web}{@const web = item.parts.find((part) => part.web)!.web!}<button
+                  >{/each}{#if item.parts.find((part) => part.web)?.web}{@const web = item.parts.find((part) => part.web)!.web!}<button
                     class="web"
                     onclick={() => openLink(web.url)}
                     >{#if web.site}<span class="web-site">{web.site}</span>{/if}{#if web.title}<span class="web-title"
@@ -1850,6 +2059,16 @@
       <button class="cb-x" onclick={cancelCompose} aria-label="Отменить">✕</button>
     </div>
   {/if}
+
+  {#each failedOutgoing as failure (failure.id)}
+    <div class="failed-job" role="alert">
+      <span class="failed-name">Не отправлено: {outgoingLabel(failure.payload)}</span>
+      <span class="failed-error">{failure.error}</span>
+      <button class="ghost" disabled={retrying[failure.id]} onclick={() => retryOutgoing(failure)}>
+        {retrying[failure.id] ? "Повтор…" : "Повторить"}
+      </button>
+    </div>
+  {/each}
 
   {#each uploads as upload (upload.token)}
     <div class="upload">
@@ -2954,6 +3173,23 @@
     font-size: 12.5px;
   }
 
+  .reveal-state {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 38px;
+    padding: 4px 10px 4px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-raised);
+    color: var(--text-dim);
+    font-size: 13px;
+  }
+
+  .reveal-state span {
+    flex: 1;
+  }
+
   .pinned {
     flex: none;
     display: flex;
@@ -3028,6 +3264,36 @@
     background: var(--accent);
     color: #fff;
     font-weight: 600;
+  }
+
+  .failed-job {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px max(12px, calc((100% - 820px) / 2 + 16px));
+    border-top: 1px solid var(--border);
+    background: var(--bg-raised);
+    color: var(--danger);
+    font-size: 12px;
+  }
+
+  .failed-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+  }
+
+  .failed-error {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .failed-job .ghost {
+    flex: none;
+    color: var(--text);
   }
 
   .upload {
