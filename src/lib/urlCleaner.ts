@@ -250,21 +250,39 @@ function splitModifiers(s: string): string[] {
 
 function buildHostRegex(host: string): RegExp {
   let out = "^(?:.+\\.)?";
+  let prevStar = false;
   for (const c of host) {
-    if (c === "*") out += "[^/]+";
-    else if (REGEX_META.has(c)) out += "\\" + c;
-    else out += c.toLowerCase();
+    if (c === "*") {
+      // Collapse runs of `*` to one [^/]+: `**` is the same glob, but emitting
+      // [^/]+[^/]+ would create adjacent unbounded quantifiers (a polynomial
+      // backtracking shape). The optional `(?:.+\.)?` prefix is bounded, so
+      // this builder cannot go through safeRegExp — normalize the stars instead.
+      if (!prevStar) out += "[^/]+";
+      prevStar = true;
+    } else {
+      if (REGEX_META.has(c)) out += "\\" + c;
+      else out += c.toLowerCase();
+      prevStar = false;
+    }
   }
   return new RegExp(out + "$");
 }
 
 function wildcardToRegex(glob: string): RegExp {
   let out = "";
+  let prevStar = false;
   for (const c of glob) {
-    if (c === "*") out += ".*";
-    else if (c === "^") out += "(?:[^A-Za-z0-9._%~-]|$)";
-    else if (WILDCARD_META.has(c)) out += "\\" + c;
-    else out += c;
+    if (c === "*") {
+      // Collapse runs of `*` to one .* — `**` would otherwise emit adjacent
+      // unbounded quantifiers (.*.*), a polynomial backtracking shape.
+      if (!prevStar) out += ".*";
+      prevStar = true;
+    } else {
+      if (c === "^") out += "(?:[^A-Za-z0-9._%~-]|$)";
+      else if (WILDCARD_META.has(c)) out += "\\" + c;
+      else out += c;
+      prevStar = false;
+    }
   }
   return new RegExp(out);
 }
