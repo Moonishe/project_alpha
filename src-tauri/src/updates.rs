@@ -1148,10 +1148,11 @@ fn refresh_deleted_previews(
     Ok(())
 }
 
-/// Resolves account-wide deletion ids to their peers in ONE batched query,
-/// grouped by peer (the cached rows know their peer). Grouping lets each peer's
-/// whole batch go through a single preservation task / candidate query / fetch
-/// instead of one task per id. Channel-range ids (<= ceiling) are excluded.
+/// Resolves account-wide deletion ids to their peers in chunked batched
+/// queries, grouped by peer (the cached rows know their peer). Grouping lets
+/// each peer's whole batch go through a single preservation task / candidate
+/// query / fetch instead of one task per id. Channel-range ids (<= ceiling)
+/// are excluded.
 fn deletion_targets(conn: &rusqlite::Connection, ids: &[i32]) -> Vec<(i64, Vec<i32>)> {
     if ids.is_empty() {
         return Vec::new();
@@ -1726,7 +1727,7 @@ mod tests {
     }
 
     #[test]
-    fn deletion_targets_groups_ids_by_peer_in_one_query() {
+    fn deletion_targets_groups_ids_by_peer() {
         let db = store::open(":memory:").unwrap();
         let below_ceiling = cache::CHANNEL_ID_CEILING - 1;
         {

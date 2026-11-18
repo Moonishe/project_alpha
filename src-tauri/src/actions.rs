@@ -1194,9 +1194,11 @@ pub fn staging_path(slot: &str, token: &str) -> Result<std::path::PathBuf, UiErr
 pub fn stage_chunk(slot: &str, token: &str, bytes: &[u8], offset: u64) -> Result<u64, UiError> {
     use std::io::Write;
     let path = staging_path(slot, token)?;
-    if offset + bytes.len() as u64 > MAX_SEND_BYTES as u64 {
-        return Err(UiError::new("FILE_TOO_BIG", "the file is too big"));
-    }
+    // checked_add: a crafted x-offset header must not wrap past the cap.
+    offset
+        .checked_add(bytes.len() as u64)
+        .filter(|end| *end <= MAX_SEND_BYTES as u64)
+        .ok_or_else(|| UiError::new("FILE_TOO_BIG", "the file is too big"))?;
     let mut file = if offset == 0 {
         // The first chunk (re)creates the file, so a retry that reuses the token
         // truncates any earlier partial instead of appending to it (corruption).
