@@ -18,10 +18,18 @@ const MAX_THUMB_SIDE: i32 = 800;
 /// Stickers have no meaningful size when the attribute is missing.
 const STICKER_SIDE: i32 = 512;
 
+#[derive(Clone)]
+enum ImageRefresh {
+    Message { message: Message, allow_ephemeral: bool },
+    CustomEmoji(i64),
+}
+
 /// A downloadable picture: a photo thumbnail, a static sticker or an avatar.
+#[derive(Clone)]
 pub struct ImageSource {
     location: tl::enums::InputFileLocation,
     dc_id: Option<i32>,
+    refresh: Option<ImageRefresh>,
     /// Exact byte length when Telegram supplied it for this thumbnail/original.
     expected_size: Option<usize>,
     pub width: i32,
@@ -88,12 +96,36 @@ pub fn describe_with(message: &Message, allow_ephemeral: bool) -> MediaInfo {
             let gated = photo.raw.ttl_seconds.is_some() && !allow_ephemeral;
             MediaInfo {
                 file_ext: (!gated).then_some("jpg"),
-                image: if gated { None } else { photo_image(&photo.raw) },
+                image: if gated {
+                    None
+                } else {
+                    photo_image(
+                        &photo.raw,
+                        Some(ImageRefresh::Message {
+                            message: message.clone(),
+                            allow_ephemeral,
+                        }),
+                    )
+                },
                 ..MediaInfo::plain("photo")
             }
         }
-        Some(Media::Document(document)) => document_info_with(&document.raw, allow_ephemeral),
-        Some(Media::Sticker(sticker)) => document_info_with(&sticker.document.raw, allow_ephemeral),
+        Some(Media::Document(document)) => document_info_with(
+            &document.raw,
+            allow_ephemeral,
+            Some(ImageRefresh::Message {
+                message: message.clone(),
+                allow_ephemeral,
+            }),
+        ),
+        Some(Media::Sticker(sticker)) => document_info_with(
+            &sticker.document.raw,
+            allow_ephemeral,
+            Some(ImageRefresh::Message {
+                message: message.clone(),
+                allow_ephemeral,
+            }),
+        ),
         Some(Media::Contact(_)) => MediaInfo::plain("contact"),
         Some(Media::Poll(_)) => MediaInfo::plain("poll"),
         Some(Media::Geo(_) | Media::GeoLive(_) | Media::Venue(_)) => MediaInfo::plain("location"),
@@ -177,6 +209,7 @@ pub fn avatar(peer: PeerRef, photo_id: i64) -> ImageSource {
         }
         .into(),
         dc_id: None,
+        refresh: None,
         expected_size: None,
         width: 160,
         height: 160,
@@ -200,6 +233,7 @@ pub fn custom_emoji(document: &tl::types::Document) -> Option<ImageSource> {
         return Some(ImageSource {
             location: location(String::new()),
             dc_id: Some(document.dc_id),
+            refresh: Some(ImageRefresh::CustomEmoji(document.id)),
             expected_size: usize::try_from(document.size).ok(),
             width: 100,
             height: 100,
@@ -210,6 +244,7 @@ pub fn custom_emoji(document: &tl::types::Document) -> Option<ImageSource> {
     Some(ImageSource {
         location: location(thumb_size),
         dc_id: Some(document.dc_id),
+        refresh: Some(ImageRefresh::CustomEmoji(document.id)),
         expected_size,
         width,
         height,
@@ -218,14 +253,96 @@ pub fn custom_emoji(document: &tl::types::Document) -> Option<ImageSource> {
     })
 }
 
-/// Downloads `source` to `path`. The file appears under its final name only
-/// once complete, so a half-written picture is never served.
-pub async fn fetch(client: &Client, source: &ImageSource, path: &Path) -> Result<(), UiError> {
+/// Runs a download and, only for Telegram's FILE_REFERENCE_EXPIRED RPC error,
+/// refreshes its source and makes exactly one more attempt. Transport failures,
+/// storage failures and every other RPC error are returned immediately.
+pub(crate) async fn with_fresh_reference<S, T, D, R, DFut, RFut>(
+    source: S,
+    download: D,
+    refresh: R,
+) -> Result<T, UiError>
+where
+    S: Clone,
+    D: Fn(S) -> DFut,
+    R: FnOnce(S) -> RFut,
+    DFut: std::future::Future<Output = Result<T, UiError>>,
+    RFut: std::future::Future<Output = Result<Option<S>, UiError>>,
+{
+    match download(source.clone()).await {
+        Ok(value) => Ok(value),
+        Err(first) if first.code == "FILE_REFERENCE_EXPIRED" => match refresh(source).await? {
+            Some(fresh) => download(fresh).await,
+            None => Err(first),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+async fn refresh_image_source(
+    client: &Client,
+    source: &ImageSource,
+) -> Result<Option<ImageSource>, UiError> {
+    let Some(refresh) = source.refresh.as_ref() else {
+        return Ok(None);
+    };
+    match refresh {
+        ImageRefresh::Message { message, allow_ephemeral } => {
+            let Some(peer) = message.peer_ref().await.map_err(UiError::internal)? else {
+                return Ok(None);
+            };
+            let Some(message) = client
+                .get_messages_by_id(peer, &[message.id()])
+                .await?
+                .into_iter()
+                .next()
+                .flatten()
+            else {
+                return Ok(None);
+            };
+            Ok(describe_with(&message, *allow_ephemeral).image)
+        }
+        ImageRefresh::CustomEmoji(id) => {
+            let documents = client
+                .invoke(&tl::functions::messages::GetCustomEmojiDocuments {
+                    document_id: vec![*id],
+                })
+                .await?;
+            Ok(documents.iter().find_map(|document| match document {
+                tl::enums::Document::Document(document) if document.id == *id => {
+                    custom_emoji(document)
+                }
+                _ => None,
+            }))
+        }
+    }
+}
+
+async fn download_image(client: &Client, source: &ImageSource) -> Result<Vec<u8>, UiError> {
     let mut bytes = Vec::new();
     let mut download = client.iter_download(source);
     while let Some(chunk) = download.next().await? {
         bytes.extend_from_slice(&chunk);
     }
+    Ok(bytes)
+}
+
+/// Downloads `source` to `path`. The file appears under its final name only
+/// once complete, so a half-written picture is never served.
+pub async fn fetch(client: &Client, source: &ImageSource, path: &Path) -> Result<(), UiError> {
+    let download_client = client.clone();
+    let refresh_client = client.clone();
+    let bytes = with_fresh_reference(
+        source.clone(),
+        move |source| {
+            let client = download_client.clone();
+            async move { download_image(&client, &source).await }
+        },
+        move |source| {
+            let client = refresh_client.clone();
+            async move { refresh_image_source(&client, &source).await }
+        },
+    )
+    .await?;
     commit_image(path, &bytes, source.expected_size)
 }
 
@@ -258,7 +375,10 @@ fn commit_image(path: &Path, bytes: &[u8], expected_size: Option<usize>) -> Resu
     result
 }
 
-fn photo_image(media: &tl::types::MessageMediaPhoto) -> Option<ImageSource> {
+fn photo_image(
+    media: &tl::types::MessageMediaPhoto,
+    refresh: Option<ImageRefresh>,
+) -> Option<ImageSource> {
     // describe_with owns the TTL policy; rejecting it here again would also
     // block callers whose save_ttl opt-in explicitly lifted that gate.
     let Some(tl::enums::Photo::Photo(photo)) = &media.photo else {
@@ -274,6 +394,7 @@ fn photo_image(media: &tl::types::MessageMediaPhoto) -> Option<ImageSource> {
         }
         .into(),
         dc_id: Some(photo.dc_id),
+        refresh,
         expected_size,
         width,
         height,
@@ -281,7 +402,11 @@ fn photo_image(media: &tl::types::MessageMediaPhoto) -> Option<ImageSource> {
     })
 }
 
-fn document_info_with(media: &tl::types::MessageMediaDocument, allow_ephemeral: bool) -> MediaInfo {
+fn document_info_with(
+    media: &tl::types::MessageMediaDocument,
+    allow_ephemeral: bool,
+    refresh: Option<ImageRefresh>,
+) -> MediaInfo {
     let Some(tl::enums::Document::Document(document)) = &media.document else {
         return MediaInfo::plain("document");
     };
@@ -345,6 +470,7 @@ fn document_info_with(media: &tl::types::MessageMediaDocument, allow_ephemeral: 
         Some(ImageSource {
             location: location(String::new()),
             dc_id: Some(document.dc_id),
+            refresh,
             expected_size: usize::try_from(document.size).ok(),
             width,
             height,
@@ -359,6 +485,7 @@ fn document_info_with(media: &tl::types::MessageMediaDocument, allow_ephemeral: 
             .map(|(thumb_size, width, height, expected_size)| ImageSource {
                 location: location(thumb_size),
                 dc_id: Some(document.dc_id),
+                refresh,
                 expected_size,
                 width,
                 height,
@@ -491,6 +618,82 @@ mod tests {
         }
     }
 
+    fn expired_reference() -> UiError {
+        grammers_client::InvocationError::Rpc(grammers_client::sender::RpcError {
+            code: 400,
+            name: "FILE_REFERENCE_EXPIRED".to_owned(),
+            value: None,
+            caused_by: None,
+        })
+        .into()
+    }
+
+    #[tokio::test]
+    async fn expired_file_reference_is_refreshed_and_retried_once() {
+        let attempts = std::cell::Cell::new(0);
+        let refreshes = std::cell::Cell::new(0);
+        let bytes = with_fresh_reference(
+            "stale",
+            |source| {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(if source == "stale" {
+                    Err(expired_reference())
+                } else {
+                    Ok(b"fresh bytes".to_vec())
+                })
+            },
+            |source| {
+                assert_eq!(source, "stale");
+                refreshes.set(refreshes.get() + 1);
+                std::future::ready(Ok::<Option<&str>, UiError>(Some("fresh")))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, b"fresh bytes");
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(refreshes.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn arbitrary_download_errors_are_not_retried() {
+        let attempts = std::cell::Cell::new(0);
+        let err = with_fresh_reference(
+            "stale",
+            |_: &str| {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(Err::<Vec<u8>, UiError>(UiError::new("NETWORK", "offline")))
+            },
+            |_| std::future::ready(Ok::<Option<&str>, UiError>(Some("fresh"))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "NETWORK");
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_expired_file_reference_is_not_retried_again() {
+        let attempts = std::cell::Cell::new(0);
+        let refreshes = std::cell::Cell::new(0);
+        let err = with_fresh_reference(
+            "stale",
+            |_: &str| {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(Err::<Vec<u8>, UiError>(expired_reference()))
+            },
+            |_| {
+                refreshes.set(refreshes.get() + 1);
+                std::future::ready(Ok::<Option<&str>, UiError>(Some("fresh")))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "FILE_REFERENCE_EXPIRED");
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(refreshes.get(), 1);
+    }
+
     fn temp_image_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "oxigram-media-fetch-{name}-{}",
@@ -558,7 +761,7 @@ mod tests {
 
         // The caller has already applied save_ttl; this low-level constructor
         // must not reject the photo a second time and lose the download.
-        let source = photo_image(&media).expect("TTL photo source after the caller allowed it");
+        let source = photo_image(&media, None).expect("TTL photo source after the caller allowed it");
         assert_eq!((source.width, source.height, source.ext), (320, 240, "jpg"));
         assert_eq!(source.expected_size, Some(7_680));
     }
