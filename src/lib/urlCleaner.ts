@@ -8,6 +8,8 @@ import bundledText from "./assets/adguard_url_tracking.txt?raw";
 
 const FILTER_URL = "https://filters.adtidy.org/extension/ublock/filters/17.txt";
 const OVERRIDE_KEY = "adguard_url_tracking_override";
+const MAX_FILTER_LENGTH = 2_000_000;
+const MAX_FILTER_RULES = 20_000;
 
 // ---------------------------------------------------------------------------
 // Rule model (AdGuardRule.kt)
@@ -426,12 +428,23 @@ class UrlCleaner implements UrlCleanerImpl {
 }
 
 export function parseFilter(text: string): UrlCleanerImpl {
+  if (text.length > MAX_FILTER_LENGTH) throw new Error("filter too large");
   const rules: AdGuardRule[] = [];
   for (const line of text.split(/\r\n|\n|\r/)) {
+    // Apart from bounding memory this keeps pathological remote regex rules
+    // out of the synchronous cleaner path.
+    if (line.length > 4096) continue;
     const rule = parseRule(line);
     if (rule !== null) rules.push(rule);
+    if (rules.length > MAX_FILTER_RULES) throw new Error("too many filter rules");
   }
   return new UrlCleaner(rules);
+}
+
+function validatedFilter(text: string): UrlCleanerImpl {
+  const parsed = parseFilter(text);
+  if (parsed.ruleCount === 0) throw new Error("no usable rules");
+  return parsed;
 }
 
 /** `! TimeUpdated: <iso>` header, date part only (LinkCleaner.parseTimeUpdated). */
@@ -449,7 +462,16 @@ export function cleanTextUrls(text: string, clean: (url: string) => string): str
   return text.replace(/https?:\/\/[^\s<>"']+/g, (match) => {
     let end = match.length;
     while (end > 0 && ".,;:!?)".includes(match[end - 1])) {
-      if (match[end - 1] === ")" && match.slice(0, end).includes("(")) break;
+      if (match[end - 1] === ")") {
+        let balance = 0;
+        for (const char of match.slice(0, end)) {
+          if (char === "(") balance++;
+          else if (char === ")") balance--;
+        }
+        // Balanced nested parentheses belong to the URL; only an unmatched
+        // final closer is sentence punctuation.
+        if (balance >= 0) break;
+      }
       end--;
     }
     const url = match.slice(0, end);
@@ -488,12 +510,24 @@ function invalidate(): void {
 export function getTrackingCleaner(): UrlCleanerImpl | null {
   if (loaded) return cleaner;
   loaded = true;
+  const override = readOverride();
+  if (override !== null) {
+    try {
+      activeDate = parseTimeUpdated(override);
+      cleaner = validatedFilter(override);
+      return cleaner;
+    } catch {
+      // A truncated/corrupt override must not disable tracking cleanup.
+      cleaner = null;
+      activeDate = null;
+    }
+  }
   try {
-    const text = readOverride() ?? bundledText;
-    activeDate = parseTimeUpdated(text);
-    cleaner = parseFilter(text);
+    activeDate = parseTimeUpdated(bundledText);
+    cleaner = validatedFilter(bundledText);
   } catch {
     cleaner = null;
+    activeDate = null;
   }
   return cleaner;
 }
@@ -513,14 +547,26 @@ export async function updateTrackingFilter(): Promise<{ updated: boolean; date: 
   const current = trackingFilterDate();
   const response = await httpFetch(FILTER_URL, { method: "GET", maxRedirections: 0 });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const declaredLength = Number(response.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_FILTER_LENGTH) {
+    throw new Error("filter too large");
+  }
   const downloaded = await response.text();
+  const next = validatedFilter(downloaded);
   const downloadedTime = parseTimeUpdated(downloaded);
   if (downloadedTime === null) throw new Error("not a filter list");
   if (downloadedTime === current) return { updated: false, date: downloadedTime };
-  localStorage.setItem(OVERRIDE_KEY, downloaded);
-  invalidate();
-  getTrackingCleaner();
-  return { updated: true, date: trackingFilterDate() };
+  try {
+    localStorage.setItem(OVERRIDE_KEY, downloaded);
+  } catch {
+    // Quota/private-mode failure leaves the last known-good source active and
+    // honestly reports that no persisted update took place.
+    return { updated: false, date: current };
+  }
+  cleaner = next;
+  loaded = true;
+  activeDate = downloadedTime;
+  return { updated: true, date: downloadedTime };
 }
 
 export function resetTrackingFilter(): void {

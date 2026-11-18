@@ -131,18 +131,48 @@ const MARKS: Record<string, string> = {
  * message keeps its formatting (the backend parses them again on send).
  */
 export function toMarkup(text: string, entities: Entity[]): string {
-  const inserts: { at: number; mark: string; open: boolean }[] = [];
-  for (const entity of entities) {
-    const mark = MARKS[entity.kind];
-    if (!mark) continue;
-    inserts.push({ at: entity.offset, mark, open: true });
-    inserts.push({ at: entity.offset + entity.length, mark, open: false });
+  type Span = Entity & { end: number; order: number };
+  const spans: Span[] = entities.flatMap((entity, order) => {
+    const end = entity.offset + entity.length;
+    if (!MARKS[entity.kind] || entity.length <= 0 || entity.offset < 0 || end > text.length) return [];
+    return [{ ...entity, end, order }];
+  });
+  if (spans.length === 0) return text;
+
+  // Telegram entities form intervals, while the typing markup is a stack.
+  // Sweep every interval edge and close/reopen only the part of the stack
+  // whose nesting changes. Crossing spans are therefore split at the crossing
+  // edge instead of producing crossed, unparseable closers.
+  spans.sort((a, b) => a.offset - b.offset || b.end - a.end || a.order - b.order);
+  const cuts = new Set<number>([0, text.length]);
+  for (const span of spans) {
+    cuts.add(span.offset);
+    cuts.add(span.end);
   }
-  // From the end, so earlier offsets stay valid. At one spot an opener is
-  // inserted first, so the closer typed before it lands on its left.
-  inserts.sort((a, b) => b.at - a.at || Number(b.open) - Number(a.open));
-  let out = text;
-  for (const insert of inserts) out = out.slice(0, insert.at) + insert.mark + out.slice(insert.at);
+  const edges = [...cuts].sort((a, b) => a - b);
+  let open: Span[] = [];
+  let out = "";
+  for (let i = 0; i < edges.length - 1; i++) {
+    const at = edges[i];
+    const end = edges[i + 1];
+    if (at === end) continue;
+    let desired = spans.filter((span) => span.offset <= at && span.end >= end);
+    // The backend treats code/pre as opaque: markers inside them are literal
+    // text, so no other entity can be opened inside an opaque span.
+    const opaque = desired.find((span) => span.kind === "code" || span.kind === "pre");
+    if (opaque) desired = [opaque];
+    // Nested entities of the same kind cannot be represented by this markup:
+    // a second marker closes the first. Keep the outer interval in each slice.
+    desired = desired.filter((span, index) => desired.findIndex((other) => other.kind === span.kind) === index);
+
+    let common = 0;
+    while (common < open.length && common < desired.length && open[common] === desired[common]) common++;
+    for (let j = open.length - 1; j >= common; j--) out += MARKS[open[j].kind];
+    for (let j = common; j < desired.length; j++) out += MARKS[desired[j].kind];
+    out += text.slice(at, end);
+    open = desired;
+  }
+  for (let j = open.length - 1; j >= 0; j--) out += MARKS[open[j].kind];
   return out;
 }
 
@@ -368,6 +398,26 @@ export function mergeEditedMessage(old: Message, fresh: Message): Message {
     // not drop the stored one.
     poll: fresh.poll ?? old.poll,
   };
+}
+
+/**
+ * Replaces the cached head with a fresh network page without losing events
+ * that arrived while the request was in flight. Both inputs are oldest first.
+ * Fresh rows win content; keyed local rows supply anti-delete/media metadata.
+ */
+export function mergeHistoryPage(current: Message[], fresh: Message[]): Message[] {
+  const upperBound = fresh.reduce((max, row) => Math.max(max, row.id), 0);
+  const rows = new Map<number, Message>();
+  for (const row of current) {
+    if (fresh.length === 0 || row.id > upperBound || row.deleted || row.mediaPath) {
+      rows.set(row.id, row);
+    }
+  }
+  for (const row of fresh) {
+    const old = rows.get(row.id);
+    rows.set(row.id, old ? mergeEditedMessage(old, row) : row);
+  }
+  return [...rows.values()].sort((a, b) => a.id - b.id);
 }
 
 /** Mirrors `PeerInfo` in src-tauri/src/chats.rs. */
@@ -842,23 +892,50 @@ export function hasOwnMessageIds(peerId: number): boolean {
 }
 
 // Picture paths are resolved once per session; the files live on disk and the
-// map only holds short URL strings.
+// map only holds short URL strings. A small LRU prevents a long session from
+// retaining every avatar and thumbnail forever.
+const IMAGE_URL_LIMIT = 256;
 const imageUrls = new Map<string, Promise<string>>();
+
+type ProgressEntry = { version: number; listeners: Set<(bytes: number) => void> };
+/** Who wants to hear about a running full-file download, by cache key. */
+const fileProgress = new Map<string, ProgressEntry>();
+let fileProgressVersion = 0;
 
 /** Forgets fetched picture URLs, after the cache on disk was cleared. */
 export function forgetMediaUrls() {
   imageUrls.clear();
+  // Old Channel closures compare the entry identity/version before notifying;
+  // a new download of the same key can never reuse the old listener set.
+  fileProgress.clear();
+}
+
+/** Invalidates every URL and progress generation for one preserved message. */
+export function invalidateMessageMedia(peerId: number, messageId: number, slot = currentAccountSlot) {
+  for (const kind of ["m", "d", "f"]) imageUrls.delete(`${slot}:${kind}:${peerId}:${messageId}`);
+  fileProgress.delete(`${slot}:f:${peerId}:${messageId}`);
 }
 
 function cachedUrl(key: string, load: () => Promise<string>): Promise<string> {
-  let url = imageUrls.get(key);
-  if (!url) {
-    url = load().then(convertFileSrc);
-    // A failed download may succeed later (e.g. after reconnecting).
-    url.catch(() => imageUrls.delete(key));
-    imageUrls.set(key, url);
+  const cached = imageUrls.get(key);
+  if (cached) {
+    imageUrls.delete(key);
+    imageUrls.set(key, cached);
+    return cached;
   }
-  return url;
+  const pending = load().then(convertFileSrc);
+  // A failed download may succeed later, but an old failure must not evict a
+  // replacement installed by forgetMediaUrls() or an explicit invalidation.
+  pending.catch(() => {
+    if (imageUrls.get(key) === pending) imageUrls.delete(key);
+  });
+  imageUrls.set(key, pending);
+  while (imageUrls.size > IMAGE_URL_LIMIT) {
+    const oldest = imageUrls.keys().next().value;
+    if (oldest === undefined) break;
+    imageUrls.delete(oldest);
+  }
+  return pending;
 }
 
 export function avatarUrl(peerId: number, photoId: string, slot = currentAccountSlot): Promise<string> {
@@ -885,9 +962,6 @@ export function deletedMediaUrl(peerId: number, messageId: number, slot = curren
   );
 }
 
-/** Who wants to hear about a running full-file download, by cache key. */
-const fileProgress = new Map<string, Set<(bytes: number) => void>>();
-
 /**
  * The full video, audio or original photo; downloaded on first request.
  * `onprogress` gets the bytes received so far while it downloads.
@@ -899,15 +973,21 @@ export async function messageFileUrl(
   slot = currentAccountSlot,
 ): Promise<string> {
   const key = `${slot}:f:${peerId}:${messageId}`;
-  let listeners = fileProgress.get(key);
-  if (!listeners) {
-    listeners = new Set();
-    fileProgress.set(key, listeners);
+  let entry = fileProgress.get(key);
+  if (!entry) {
+    entry = { version: ++fileProgressVersion, listeners: new Set() };
+    fileProgress.set(key, entry);
   }
+  const listeners = entry.listeners;
   if (onprogress) listeners.add(onprogress);
   const url = cachedUrl(key, () => {
     const onProgress = new Channel<number>();
-    onProgress.onmessage = (bytes) => fileProgress.get(key)?.forEach((listener) => listener(bytes));
+    const version = entry!.version;
+    onProgress.onmessage = (bytes) => {
+      const current = fileProgress.get(key);
+      if (current !== entry || current.version !== version) return;
+      current.listeners.forEach((listener) => listener(bytes));
+    };
     return invoke<string>("message_file", { peerId, messageId, onProgress });
   });
   try {
@@ -917,10 +997,8 @@ export async function messageFileUrl(
     // The key must stay alive while the download is in flight, or a second
     // viewer of the same file would lose its progress feed; drop it only
     // once the download promise settled AND nobody listens anymore.
-    // The .catch swallows a failed download here the same way cachedUrl
-    // does — a retrying viewer re-registers the key with a fresh download.
     url.catch(() => {}).finally(() => {
-      if (fileProgress.get(key)?.size === 0) fileProgress.delete(key);
+      if (fileProgress.get(key) === entry && listeners.size === 0) fileProgress.delete(key);
     });
   }
 }
