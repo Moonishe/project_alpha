@@ -164,6 +164,11 @@
   let loadingOlder = $state(false);
   /** The server has nothing older than what is shown. */
   let reachedStart = $state(false);
+  // Tracks live edits landing DURING the head history request so the stale
+  // snapshot cannot roll them back (a second edit keeps edited=true, so a
+  // boolean heuristic cannot establish recency — the id set does).
+  let headRefreshPending = false;
+  let liveEditedIds = new Set<number>();
   let error = $state("");
   // svelte-ignore state_referenced_locally
   let draft = $state(initialDraft);
@@ -1096,10 +1101,13 @@
       // The cache is only a head start; the network load below reports errors.
     }
     if (!jobLive(job)) return;
+    liveEditedIds = new Set();
+    headRefreshPending = true;
     try {
       const fresh = (await api.history(peerId, null, PAGE)).reverse();
       if (!jobLive(job)) return;
-      messages = mergeHistoryPage(messages, fresh);
+      messages = mergeHistoryPage(messages, fresh, liveEditedIds);
+      headRefreshPending = false;
       reachedStart = fresh.length < PAGE;
       // With unread messages, start at the first of them, as Telegram does.
       const incoming = fresh.filter((message) => !message.outgoing);
@@ -1453,6 +1461,7 @@
       if (!event.message.outgoing && atBottom && document.hasFocus()) markRead();
     } else if (event.type === "edited" && event.message.peerId === peerId) {
       const edited = event.message;
+      if (headRefreshPending) liveEditedIds.add(edited.id);
       // The network row carries deleted=false; the local anti-delete
       // bookkeeping must survive an edit (the DB upsert already preserves it
       // — the UI has to match, or the "удалено" chip and the preserved media
@@ -1757,6 +1766,7 @@
             <span>{message.text || kindLabel(message.kind)}{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}</span>
           </p>
         {:else if message.kind === "sticker" && hasImage(message)}
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <div
             class="sticker"
             role="article"
@@ -1764,6 +1774,7 @@
             class:selected={selected.has(item.key)}
             class:deleted={itemDeleted}
             onclickcapture={(event) => selectClick(event, item)}
+            tabindex="0"
             oncontextmenu={(event) => messageMenu(event, item)}
             class:out={item.out}
           >
@@ -1790,6 +1801,7 @@
                the `voted` branch (it would hide the user's own choice for nothing). -->
           {@const showResults = voted || poll.closed || pollPreviewVisible(poll, showResultsBeforeVoting)}
           {@const selection = pollSelection[message.id] ?? []}
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <div
             class="message poll"
             role="article"
@@ -1797,6 +1809,7 @@
             class:selected={selected.has(item.key)}
             class:deleted={itemDeleted}
             onclickcapture={(event) => selectClick(event, item)}
+            tabindex="0"
             oncontextmenu={(event) => messageMenu(event, item)}
             class:out={item.out}
             class:joined={item.joined}
@@ -1866,6 +1879,7 @@
           {@const pictures = item.parts.filter(hasImage)}
           {@const files = item.parts.filter((part) => !hasImage(part) && part.kind !== "text")}
           {@const reacts = shownReactions(item.parts.find((part) => part.reactions.length > 0)?.reactions ?? [])}
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <div
             class="message"
             role="article"
@@ -1873,6 +1887,7 @@
             class:selected={selected.has(item.key)}
             class:deleted={itemDeleted}
             onclickcapture={(event) => selectClick(event, item)}
+            tabindex="0"
             oncontextmenu={(event) => messageMenu(event, item)}
             class:out={item.out}
             class:media={pictures.length > 0}
@@ -1973,8 +1988,7 @@
             {#if item.text || files.length > 0 || pictures.length === 0 || reacts.length > 0}
               <div class="body">
                 {#each item.parts.filter((part) => part.text) as textPart, captionIndex (textPart.id)}
-                  {#if captionIndex > 0}{"\n"}{/if}<span class="text"
-                    ><RichText
+                  <span class="text">{#if captionIndex > 0}{"\n"}{/if}<RichText
                       text={textPart.text}
                       entities={textPart.entities}
                       onlink={openLink}
@@ -2442,6 +2456,12 @@
        until the browser has measured the real one. */
     content-visibility: auto;
     contain-intrinsic-size: auto 44px;
+  }
+
+  .message:focus-visible,
+  .sticker:focus-visible {
+    outline: 2px solid var(--link);
+    outline-offset: 2px;
   }
 
   .message.tail {

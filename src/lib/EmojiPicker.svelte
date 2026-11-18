@@ -45,9 +45,7 @@
     try {
       const parsed: unknown = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
       if (!Array.isArray(parsed)) return [];
-      return parsed
-        .filter((emoji): emoji is string => typeof emoji === "string" && emoji.length > 0)
-        .slice(0, RECENT_MAX);
+      return [...new Set(parsed.filter((emoji): emoji is string => typeof emoji === "string" && emoji.length > 0))].slice(0, RECENT_MAX);
     } catch {
       return [];
     }
