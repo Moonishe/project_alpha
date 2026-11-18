@@ -45,9 +45,9 @@ pub fn run() {
             // installs leave a trace too. RUST_LOG overrides the level.
             let log_dir = app.path().app_log_dir()?;
             std::fs::create_dir_all(&log_dir)?;
-            let (file_writer, guard) = tracing_appender::non_blocking(
-                tracing_appender::rolling::daily(log_dir, "oxigram.log"),
-            );
+            let (file_writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+                .buffered_lines_limit(8192)
+                .finish(tracing_appender::rolling::daily(log_dir, "oxigram.log"));
             use tracing_subscriber::layer::SubscriberExt;
             use tracing_subscriber::util::SubscriberInitExt;
             let filter = tracing_subscriber::EnvFilter::try_from_default_env()
