@@ -254,7 +254,7 @@ fn decode_header(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_header;
+    use super::{contact_last_seen_from, decode_header};
 
     #[test]
     fn headers_decode_like_encode_uri_component() {
@@ -262,6 +262,16 @@ mod tests {
         assert_eq!(decode_header("plain"), "plain");
         assert_eq!(decode_header("50%"), "50%");
         assert_eq!(decode_header("%zz"), "%zz");
+    }
+
+    #[test]
+    fn last_seen_sql_errors_are_not_masked_as_missing() {
+        let db = crate::store::open(":memory:").unwrap();
+        db.lock().unwrap().execute_batch("DROP TABLE last_seen").unwrap();
+
+        let result = contact_last_seen_from(&db, 7);
+
+        assert!(result.is_err(), "a storage failure cannot become Ok(None)");
     }
 }
 
@@ -613,13 +623,20 @@ pub async fn chat_receipts(
 }
 
 /// AyuMode last-seen: the last recorded online status of a peer.
+fn contact_last_seen_from(
+    db: &crate::store::Db,
+    peer_id: i64,
+) -> Result<Option<crate::store::chats::LastSeen>, UiError> {
+    chats::with_db(db, |conn| crate::store::chats::last_seen_checked(conn, peer_id))
+}
+
 #[tauri::command]
 pub async fn contact_last_seen(
     tg: State<'_, Telegram>,
     peer_id: i64,
 ) -> Result<Option<crate::store::chats::LastSeen>, UiError> {
     let handles = tg.handles().await?;
-    chats::with_db(&handles.db, |conn| Ok(crate::store::chats::last_seen(conn, peer_id)))
+    contact_last_seen_from(&handles.db, peer_id)
 }
 
 /// AyuMode edit history: the archived previous versions of a message,
