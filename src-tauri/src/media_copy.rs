@@ -253,15 +253,23 @@ async fn copy_one(
     if media::is_ephemeral(&media) {
         return Ok(None);
     }
-    let ext = info.file_ext.unwrap_or(match info.kind {
-        "photo" => "jpg",
-        "video" | "gif" | "round" => "mp4",
-        "voice" => "ogg",
-        "audio" => "mp3",
-        "sticker" => "webp",
+    let ext = match &media {
+        grammers_client::media::Media::Photo(_) => "jpg".to_owned(),
+        grammers_client::media::Media::Document(document) => match &document.raw.document {
+            Some(grammers_client::tl::enums::Document::Document(document)) => {
+                media::document_preservation_ext(document)
+            }
+            _ => return Ok(None),
+        },
+        grammers_client::media::Media::Sticker(sticker) => match &sticker.document.raw.document {
+            Some(grammers_client::tl::enums::Document::Document(document)) => {
+                media::document_preservation_ext(document)
+            }
+            _ => return Ok(None),
+        },
         _ => return Ok(None),
-    });
-    let path = target_path(cache_dir, peer_id, id, ext);
+    };
+    let path = target_path(cache_dir, peer_id, id, &ext);
     if !path.is_file() {
         let dir = path
             .parent()

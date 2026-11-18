@@ -96,6 +96,61 @@ pub fn describe_with(message: &Message, allow_ephemeral: bool) -> MediaInfo {
     }
 }
 
+/// Extension for a preserved original document. Unlike `MediaInfo::file_ext`,
+/// this is not a WebView-playability gate: QuickTime, FLAC and animated Lottie
+/// files must keep their real format even when the UI can only show a preview.
+pub(crate) fn document_preservation_ext(document: &tl::types::Document) -> String {
+    let mime = document
+        .mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let from_mime = match mime.as_str() {
+        "image/jpeg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "video/x-matroska" => Some("mkv"),
+        "video/x-msvideo" => Some("avi"),
+        "video/x-flv" => Some("flv"),
+        "video/3gpp" => Some("3gp"),
+        "audio/mpeg" => Some("mp3"),
+        "audio/ogg" | "application/ogg" => Some("ogg"),
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => Some("m4a"),
+        "audio/flac" | "audio/x-flac" => Some("flac"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
+        "audio/aac" => Some("aac"),
+        "audio/webm" => Some("weba"),
+        "application/x-tgsticker" => Some("tgs"),
+        _ => None,
+    };
+    if let Some(ext) = from_mime {
+        return ext.to_owned();
+    }
+
+    document
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            tl::enums::DocumentAttribute::Filename(name) => {
+                let basename = name.file_name.rsplit(['/', '\\']).next().unwrap_or_default();
+                let (_, ext) = basename.rsplit_once('.')?;
+                let ext = ext.trim();
+                (1..=10).contains(&ext.len())
+                    .then_some(ext)
+                    .filter(|ext| ext.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+                    .map(str::to_ascii_lowercase)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "bin".to_owned())
+}
+
 /// Self-destructing ("view once" or timed) media, which is never stored.
 pub fn is_ephemeral(media: &Media) -> bool {
     match media {
@@ -360,6 +415,39 @@ mod tests {
 
         // Inline-only previews cannot be requested from the server.
         assert_eq!(pick_thumb(&[stripped]), None);
+    }
+
+    fn raw_document(mime: &str, name: &str) -> tl::types::Document {
+        tl::types::Document {
+            id: 10,
+            access_hash: 20,
+            file_reference: vec![1, 2, 3],
+            date: 30,
+            mime_type: mime.to_owned(),
+            size: 100,
+            thumbs: None,
+            video_thumbs: None,
+            dc_id: 4,
+            attributes: vec![tl::types::DocumentAttributeFilename {
+                file_name: name.to_owned(),
+            }
+            .into()],
+        }
+    }
+
+    #[test]
+    fn preservation_extensions_come_from_document_metadata() {
+        // These formats are deliberately not WebView-playable. Their preserved
+        // originals still need the real extension rather than a kind-based mp3/mp4/webp.
+        for (mime, name, expected) in [
+            ("video/quicktime", "clip.mov", "mov"),
+            ("audio/flac", "track.flac", "flac"),
+            ("application/x-tgsticker", "animated.tgs", "tgs"),
+            ("application/octet-stream", "compressed.zst", "zst"),
+        ] {
+            let document = raw_document(mime, name);
+            assert_eq!(document_preservation_ext(&document), expected, "MIME {mime}");
+        }
     }
 
     #[test]
