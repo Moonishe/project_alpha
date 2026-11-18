@@ -22,7 +22,7 @@
         "minHeight": 480,
         "theme": "Dark",
         "backgroundColor": "#0e1621",
-        "additionalBrowserArgs": "--in-process-gpu --disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --use-fake-ui-for-media-stream"
+        "additionalBrowserArgs": "--in-process-gpu --disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,MediaRouter,SitePerProcess,IsolateOrigins,site-per-process --use-fake-ui-for-media-stream --js-flags=--max-old-space-size=512 --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,AudioServiceInProcess"
       }
     ],
     "security": {
