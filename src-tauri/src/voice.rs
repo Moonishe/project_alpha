@@ -55,21 +55,36 @@ pub struct ConvertedVoice {
 /// opus and symphonia decode paths are interchangeable.
 type DecodeFn = Box<dyn FnMut(&[u8], &mut [f32]) -> Result<usize, String>>;
 
-/// Distributes per-packet energies (sum of squares of the mono samples that
-/// reached the encoder, one entry per decoded packet) into exactly `WINDOWS`
-/// bars by packet index: window `i` takes the packets
-/// `[i*len/100, (i+1)*len/100)` — equal-time buckets, since packets are
-/// ~20 ms each. Empty input gives zeros; fewer packets than windows leaves
-/// some windows empty, and every packet lands in exactly one window.
-fn windows_from_packets(energies: &[f64]) -> [f64; WINDOWS] {
+/// Distributes per-packet energies into exactly `WINDOWS` bars by OUTPUT SAMPLE
+/// (time), not packet index: each entry is `(energy, samples_reached_encoder)`
+/// and its energy is spread across the windows its sample span overlaps,
+/// assuming energy is uniform across the packet. Variable-duration packets
+/// (Opus allows 2.5–60 ms) therefore land in proportion to the time they cover,
+/// and the total energy is preserved. Empty input gives zeros.
+fn windows_from_samples(energies: &[(f64, u64)]) -> [f64; WINDOWS] {
     let mut windows = [0.0; WINDOWS];
-    let len = energies.len();
-    if len == 0 {
+    let total: u64 = energies.iter().map(|&(_, n)| n).sum();
+    if total == 0 {
         return windows;
     }
-    for (index, &energy) in energies.iter().enumerate() {
-        let w = (index * WINDOWS / len).min(WINDOWS - 1);
-        windows[w] += energy;
+    let mut start: u64 = 0;
+    for &(energy, n) in energies {
+        if n == 0 {
+            continue;
+        }
+        let end = start + n;
+        // Windows partition [0, total); add this packet's energy to each window
+        // in proportion to the sample overlap (the fractions sum to 1).
+        for w in 0..WINDOWS {
+            let w_start = w as u64 * total / WINDOWS as u64;
+            let w_end = (w as u64 + 1) * total / WINDOWS as u64;
+            let lo = start.max(w_start);
+            let hi = end.min(w_end);
+            if hi > lo {
+                windows[w] += energy * (hi - lo) as f64 / n as f64;
+            }
+        }
+        start = end;
     }
     windows
 }
@@ -125,6 +140,10 @@ struct VoiceEncoder {
     /// mapping prescribes.
     granule: u64,
     finished: bool,
+    /// The last encoded frame, held back one packet so finish() can mark it
+    /// EndStream instead of appending an extra silent frame (which added 20 ms
+    /// to every note). `(packet bytes, granule)`.
+    pending: Option<(Vec<u8>, u64)>,
 }
 
 impl VoiceEncoder {
@@ -134,20 +153,20 @@ impl VoiceEncoder {
                 .map_err(|e| e.to_string())?;
         encoder.set_bitrate(opus::Bitrate::Bits(BIT_RATE)).map_err(|e| e.to_string())?;
         let pre_skip = encoder.get_lookahead().map_err(|e| e.to_string())? as u32;
-        Ok(Self { encoder, pre_skip, frame: [0.0; FRAME], filled: 0, granule: 0, finished: false })
+        Ok(Self { encoder, pre_skip, frame: [0.0; FRAME], filled: 0, granule: 0, finished: false, pending: None })
     }
 
     /// Feeds one mono sample; encodes a frame whenever one fills up.
-    fn push(&mut self, sample: f32, out: &mut Vec<u8>) -> Result<(), String> {
+    fn push(&mut self, sample: f32, writer: &mut ogg::PacketWriter<&mut Vec<u8>>) -> Result<(), String> {
         self.frame[self.filled] = sample;
         self.filled += 1;
         if self.filled == FRAME {
-            self.flush(out)?;
+            self.flush(writer)?;
         }
         Ok(())
     }
 
-    fn flush(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
+    fn flush(&mut self, writer: &mut ogg::PacketWriter<&mut Vec<u8>>) -> Result<(), String> {
         if self.filled == 0 {
             return Ok(());
         }
@@ -158,21 +177,25 @@ impl VoiceEncoder {
             .map_err(|e| e.to_string())?;
         self.granule += self.filled as u64;
         self.filled = 0;
-        let mut writer = ogg::PacketWriter::new(out);
-        writer
-            .write_packet(
-                packet[..size].to_vec(),
-                SERIAL,
-                PacketWriteEndInfo::NormalPacket,
-                self.granule + self.pre_skip as u64,
-            )
-            .map_err(|e| e.to_string())
+        let granule = self.granule + self.pre_skip as u64;
+        // One-packet lookahead: write the PREVIOUS frame now and hold this one,
+        // so finish() can mark the last frame EndStream without appending an
+        // extra silent frame.
+        if let Some((prev, prev_granule)) = self.pending.take() {
+            writer
+                .write_packet(prev, SERIAL, PacketWriteEndInfo::NormalPacket, prev_granule)
+                .map_err(|e| e.to_string())?;
+        }
+        self.pending = Some((packet[..size].to_vec(), granule));
+        Ok(())
     }
 
-    /// Pads the tail to a full frame with silence and marks the last page,
-    /// so the stream ends on a frame boundary with a proper end-of-stream
-    /// flag. Idempotent, for the empty-input corner.
-    fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
+    /// Pads the tail to a full frame and marks the LAST real (or padded) frame
+    /// EndStream, so the stream ends on a frame boundary with a proper
+    /// end-of-stream flag and no extra silent frame inflating the duration.
+    /// Only an empty stream needs a silent frame for its end-of-stream page.
+    /// Idempotent.
+    fn finish(&mut self, writer: &mut ogg::PacketWriter<&mut Vec<u8>>) -> Result<(), String> {
         if self.finished {
             return Ok(());
         }
@@ -180,25 +203,32 @@ impl VoiceEncoder {
         if self.filled > 0 {
             self.frame[self.filled..].fill(0.0);
             self.filled = FRAME;
-            self.flush(out)?;
+            self.flush(writer)?;
         }
-        // An empty stream still needs one data page for the end-of-stream
-        // flag; libopus encodes a silent frame for it.
-        let mut packet = [0u8; MAX_PACKET_BYTES];
-        let size = self
-            .encoder
-            .encode_float(&[0.0; FRAME], &mut packet)
-            .map_err(|e| e.to_string())?;
-        self.granule += FRAME as u64;
-        let mut writer = ogg::PacketWriter::new(out);
-        writer
-            .write_packet(
-                packet[..size].to_vec(),
-                SERIAL,
-                PacketWriteEndInfo::EndStream,
-                self.granule + self.pre_skip as u64,
-            )
-            .map_err(|e| e.to_string())
+        if let Some((last, granule)) = self.pending.take() {
+            // The last real/padded frame ends the stream; its granule already
+            // reflects the audio, so duration matches the OGG granule.
+            writer
+                .write_packet(last, SERIAL, PacketWriteEndInfo::EndStream, granule)
+                .map_err(|e| e.to_string())
+        } else {
+            // An empty stream still needs one data page for the end-of-stream
+            // flag; libopus encodes a silent frame for it.
+            let mut packet = [0u8; MAX_PACKET_BYTES];
+            let size = self
+                .encoder
+                .encode_float(&[0.0; FRAME], &mut packet)
+                .map_err(|e| e.to_string())?;
+            let granule = FRAME as u64 + self.pre_skip as u64;
+            writer
+                .write_packet(
+                    packet[..size].to_vec(),
+                    SERIAL,
+                    PacketWriteEndInfo::EndStream,
+                    granule,
+                )
+                .map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -304,13 +334,11 @@ fn convert_inner(input: &[u8]) -> Result<ConvertedVoice, String> {
     let mut resampler = Resampler::new(src_rate);
 
     let mut ogg = Vec::new();
-    {
-        let mut writer = ogg::PacketWriter::new(&mut ogg);
-        write_stream_headers(&mut writer, RATE, encoder.pre_skip)
-            .map_err(|e| e.to_string())?;
-    }
-
     let mut output_samples = 0u64;
+    // One (energy, output-sample count) entry per decoded packet: the waveform
+    // is distributed over the whole note by TIME at finalize, so its shape
+    // tracks the audio even when packet durations vary.
+    let mut packet_energies: Vec<(f64, u64)> = Vec::new();
     let mut decode = if track.codec_params.codec == CODEC_TYPE_OPUS {
         // Symphonia 0.5 ships no Opus decoder, so its packets are handed to
         // libopus directly. A mono decoder downmixes stereo streams by
@@ -354,50 +382,58 @@ fn convert_inner(input: &[u8]) -> Result<ConvertedVoice, String> {
         }) as DecodeFn
     };
 
-    // One energy entry per decoded packet (~20 ms each): the waveform is
-    // distributed over the whole note by packet index at finalize, so its
-    // shape never depends on when the first packet happened to arrive.
-    let mut packet_energies: Vec<f64> = Vec::new();
-    loop {
-        let packet = match format.next_packet() {
-            Ok(p) => p,
-            // The demuxers signal a clean end the same way symphonia's
-            // examples do: an UnexpectedEof from the underlying reader.
-            Err(SymphoniaError::IoError(e))
-                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break;
-            }
-            Err(e) => return Err(format!("reading the audio failed: {e}")),
-        };
-
-        let len = decode(&packet.data, &mut decoded)?;
-        let mono = &decoded[..len];
-
-        if src_rate == RATE {
-            let mut energy = 0.0f64;
-            for &sample in mono {
-                energy += f64::from(sample) * f64::from(sample);
-                encoder.push(sample, &mut ogg)?;
-            }
-            output_samples += mono.len() as u64;
-            packet_energies.push(energy);
-        } else {
-            let mut energy = 0.0f64;
-            let mut sink = |sample: f32| {
-                energy += f64::from(sample) * f64::from(sample);
-                output_samples += 1;
-                encoder.push(sample, &mut ogg)
+    // A SINGLE PacketWriter for headers + audio + EOS: PacketWriter::new
+    // restarts the page sequence at 0, so recreating it per frame produced an
+    // invalid OGG stream (repeating page sequences). One writer keeps the
+    // sequence continuous; the block ends before `ogg` is moved out.
+    {
+        let mut writer = ogg::PacketWriter::new(&mut ogg);
+        write_stream_headers(&mut writer, RATE, encoder.pre_skip)
+            .map_err(|e| e.to_string())?;
+        loop {
+            let packet = match format.next_packet() {
+                Ok(p) => p,
+                // The demuxers signal a clean end the same way symphonia's
+                // examples do: an UnexpectedEof from the underlying reader.
+                Err(SymphoniaError::IoError(e))
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(e) => return Err(format!("reading the audio failed: {e}")),
             };
-            resampler.run(mono, &mut resampled, &mut sink)?;
-            packet_energies.push(energy);
-        }
-    }
-    encoder.finish(&mut ogg)?;
 
-    // The waveform is drawn over the note as heard: equal-time buckets of
-    // packets spread the energies across all 100 bars, whatever the length.
-    let waveform = peaks(&windows_from_packets(&packet_energies));
+            let len = decode(&packet.data, &mut decoded)?;
+            let mono = &decoded[..len];
+
+            if src_rate == RATE {
+                let mut energy = 0.0f64;
+                for &sample in mono {
+                    energy += f64::from(sample) * f64::from(sample);
+                    encoder.push(sample, &mut writer)?;
+                }
+                let n = mono.len() as u64;
+                output_samples += n;
+                packet_energies.push((energy, n));
+            } else {
+                let mut energy = 0.0f64;
+                let mut n = 0u64;
+                let mut sink = |sample: f32| {
+                    energy += f64::from(sample) * f64::from(sample);
+                    n += 1;
+                    encoder.push(sample, &mut writer)
+                };
+                resampler.run(mono, &mut resampled, &mut sink)?;
+                output_samples += n;
+                packet_energies.push((energy, n));
+            }
+        }
+        encoder.finish(&mut writer)?;
+    }
+
+    // The waveform is drawn over the note as heard: energy spread by output
+    // sample (time) across all 100 bars, whatever the packet durations.
+    let waveform = peaks(&windows_from_samples(&packet_energies));
     // Duration counts the samples that reached the encoder (at RATE), not the
     // decoded input samples — a 44.1 kHz source resamples to a different count.
     let duration = (output_samples.max(1) / RATE as u64) as u32;
@@ -501,10 +537,10 @@ mod tests {
                 let s = 0.5 * (std::f32::consts::TAU * 440.0 * t).sin();
                 energy += f64::from(s) * f64::from(s);
             }
-            energies.push(energy);
+            energies.push((energy, (end - start) as u64));
             start = end;
         }
-        let peaks = peaks(&windows_from_packets(&energies));
+        let peaks = peaks(&windows_from_samples(&energies));
         assert_eq!(peaks.len(), 100);
         assert!(peaks.iter().all(|&b| b <= 31));
         // The loudest window is scaled to the top of the range: zeros would
@@ -513,13 +549,13 @@ mod tests {
     }
 
     #[test]
-    fn windows_from_packets_silent_head_loud_tail() {
+    fn windows_from_samples_silent_head_loud_tail() {
         // 100 packets: first half silent, second half loud. The energy must
         // land in the LAST windows, with the boundary mid-array — not in
         // bar 99 alone (the first-packet-total bug).
-        let mut energies = vec![0.0; 50];
-        energies.extend(vec![10.0; 50]);
-        let windows = windows_from_packets(&energies);
+        let mut energies = vec![(0.0, 960u64); 50];
+        energies.extend(vec![(10.0, 960u64); 50]);
+        let windows = windows_from_samples(&energies);
         assert_eq!(windows[0], 0.0);
         assert_eq!(windows[49], 0.0);
         assert!(windows[50] > 0.0);
@@ -530,22 +566,38 @@ mod tests {
     }
 
     #[test]
-    fn windows_from_packets_uniform_energy_spreads_evenly() {
+    fn windows_from_samples_uniform_energy_spreads_evenly() {
         // 300 equal packets → exactly 3 per window, all windows equal.
-        let windows = windows_from_packets(&[4.0; 300]);
+        let windows = windows_from_samples(&[(4.0, 960u64); 300]);
         assert!(windows.iter().all(|&e| (e - 12.0).abs() < 1e-9));
     }
 
     #[test]
-    fn windows_from_packets_single_packet_lands_in_first_window() {
-        let windows = windows_from_packets(&[7.0]);
-        assert_eq!(windows[0], 7.0);
-        assert!(windows[1..].iter().all(|&e| e == 0.0));
+    fn windows_from_samples_weights_by_time_not_packet_index() {
+        // A short silent packet then a long loud one: by TIME the loud part
+        // covers 90% of the note (windows 10..99), not just window 50 as the
+        // old packet-index distribution did. This is the variable-duration
+        // skew C17 fixes.
+        let windows = windows_from_samples(&[(0.0, 100u64), (10.0, 900u64)]);
+        assert!(windows[..10].iter().all(|&e| e == 0.0));
+        assert!(windows[10..].iter().all(|&e| e > 0.0));
+        let sum: f64 = windows.iter().sum();
+        assert!((sum - 10.0).abs() < 1e-9);
     }
 
     #[test]
-    fn windows_from_packets_empty_is_silent() {
-        assert_eq!(windows_from_packets(&[]), [0.0; WINDOWS]);
+    fn windows_from_samples_single_packet_spreads_over_its_duration() {
+        // One packet spanning the whole note spreads across all 100 windows by
+        // time (the old packet-index piled it into window 0 alone).
+        let windows = windows_from_samples(&[(7.0, 960u64)]);
+        let sum: f64 = windows.iter().sum();
+        assert!((sum - 7.0).abs() < 1e-9);
+        assert!(windows.iter().all(|&e| e > 0.0));
+    }
+
+    #[test]
+    fn windows_from_samples_empty_is_silent() {
+        assert_eq!(windows_from_samples(&[]), [0.0; WINDOWS]);
     }
 
     #[test]
@@ -554,6 +606,30 @@ mod tests {
         assert_eq!(out.duration, 2);
         assert!(out.ogg.starts_with(b"OggS"), "output is not an OGG stream");
         assert_eq!(out.waveform.len(), 100);
+    }
+
+    #[test]
+    fn convert_does_not_append_an_extra_silent_frame() {
+        // 2 s exactly on a frame boundary: the last page granule must be the
+        // real sample count + pre-skip, NOT inflated by an extra 20 ms silent
+        // frame (the old finish() always appended one → granule 2.02 s).
+        let out = convert(&generated_voice()).expect("converts the generated stream");
+        let mut reader = ogg::PacketReader::new(Cursor::new(out.ogg));
+        let mut pre_skip = 0u64;
+        let mut last_granule = 0u64;
+        let mut index = 0usize;
+        while let Some(packet) = reader.read_packet().expect("ogg reads") {
+            // OpusHead is the first packet; pre-skip is its LE u16 at bytes 10..12.
+            if index == 0 && packet.data.starts_with(b"OpusHead") {
+                pre_skip = u16::from_le_bytes([packet.data[10], packet.data[11]]) as u64;
+            }
+            index += 1;
+            if packet.last_in_stream() {
+                last_granule = packet.absgp_page();
+            }
+        }
+        // 100 frames of 960 samples = 96000; granule = 96000 + pre_skip.
+        assert_eq!(last_granule, 96_000 + pre_skip);
     }
 
     #[test]
