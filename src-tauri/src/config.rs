@@ -221,4 +221,13 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn webview_args_cap_memory_and_trim_processes() {
+        let conf = include_str!("../tauri.conf.json");
+        assert!(conf.contains("--js-flags=--max-old-space-size="), "V8 heap cap");
+        assert!(conf.contains("--renderer-process-limit=1"), "single renderer");
+        assert!(conf.contains("BackForwardCache"), "disable back/forward cache");
+        assert!(conf.contains("NetworkServiceInProcess"), "fold network service");
+    }
 }
