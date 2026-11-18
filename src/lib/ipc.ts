@@ -119,6 +119,42 @@ export type Entity = {
   target?: string;
 };
 
+export type CanonicalMessageLink =
+  | { kind: "url"; url: string }
+  | { kind: "mention"; username: string; url: string }
+  | { kind: "mentionId"; id: number; url: string };
+
+/** Recovers the real link represented by RichText's action-only href="#". */
+export function canonicalMessageLink(
+  parts: { text: string; entities: Entity[] }[],
+  anchorText: string,
+  href: string,
+): CanonicalMessageLink | null {
+  if (href && href !== "#") return { kind: "url", url: href };
+  for (const part of parts) {
+    for (const entity of part.entities) {
+      const whole = part.text.slice(entity.offset, entity.offset + entity.length);
+      if (whole !== anchorText) continue;
+      if (entity.kind === "mention") {
+        const username = whole.replace(/^@/, "");
+        return { kind: "mention", username, url: `https://t.me/${username}` };
+      }
+      if (entity.kind === "mentionName") {
+        const id = Number(entity.target);
+        if (Number.isSafeInteger(id) && id !== 0) {
+          return { kind: "mentionId", id, url: `tg://user?id=${entity.target}` };
+        }
+      }
+      if (entity.kind === "textUrl" || entity.kind === "url") {
+        return { kind: "url", url: entity.target ?? whole };
+      }
+      if (entity.kind === "email") return { kind: "url", url: `mailto:${whole}` };
+      if (entity.kind === "phone") return { kind: "url", url: `tel:${whole}` };
+    }
+  }
+  return null;
+}
+
 /** Typing markers for the formatting the input understands. */
 const MARKS: Record<string, string> = {
   bold: "**",
@@ -484,6 +520,10 @@ export type UiEvent =
   | { type: "upload"; token: string; bytes: number }
   | { type: "typing"; peerId: number; userId: number; action: TypingAction }
   | { type: "pinned"; peerId: number };
+
+/** Frontend extension until updates.rs emits and regenerates this variant. */
+export type MediaPreservedUiEvent = { type: "mediaPreserved"; peerId: number; id: number; path: string };
+export type ChatUiEvent = UiEvent | MediaPreservedUiEvent;
 
 export type TypingAction = "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker";
 
