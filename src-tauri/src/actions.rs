@@ -30,6 +30,41 @@ where
     Ok(response)
 }
 
+/// SendVote is accepted for every Updates variant, not just the full echo.
+/// Only variants that actually carry Update values can repair the poll cache;
+/// the others leave that to the update stream without becoming send errors.
+fn vote_response_updates(response: tl::enums::Updates) -> Vec<tl::enums::Update> {
+    match response {
+        tl::enums::Updates::Updates(updates) => updates.updates,
+        tl::enums::Updates::Combined(combined) => combined.updates,
+        tl::enums::Updates::UpdateShort(short) => vec![short.update],
+        tl::enums::Updates::TooLong => {
+            tracing::warn!("vote response too long; results arrive via the update stream");
+            Vec::new()
+        }
+        tl::enums::Updates::UpdateShortSentMessage(_)
+        | tl::enums::Updates::UpdateShortMessage(_)
+        | tl::enums::Updates::UpdateShortChatMessage(_) => Vec::new(),
+    }
+}
+
+/// The acceptance hook runs before even response classification, so a TooLong
+/// or short response cannot bypass ghost-online's offline packet. The apply
+/// callback is infallible: once the RPC succeeds there is no send-error path.
+async fn invoke_accepted_vote<F, Fut, E>(
+    invoke: F,
+    on_accepted: impl FnOnce(),
+    apply: impl FnOnce(Vec<tl::enums::Update>),
+) -> Result<(), E>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<tl::enums::Updates, E>>,
+{
+    let response = invoke_accepted(invoke, on_accepted).await?;
+    apply(vote_response_updates(response));
+    Ok(())
+}
+
 fn cache_sent_rows_with(
     rows: &[MessageRow],
     save: impl FnOnce(&[MessageRow]) -> Result<(), UiError>,
@@ -769,32 +804,17 @@ pub async fn send_vote(
         msg_id: message_id,
         options,
     };
-    let updates = match handles.client.invoke(&request).await? {
-        tl::enums::Updates::Updates(updates) => updates.updates,
-        tl::enums::Updates::Combined(combined) => combined.updates,
-        tl::enums::Updates::TooLong => {
-            // The vote HAPPENED; the echo is too long to carry results.
-            // They arrive through the update stream — an Err here would
-            // make the UI retry and double-vote (the forward F16 pattern).
-            tracing::warn!("vote response too long; results arrive via the update stream");
-            return Ok(());
-        }
-        _ => return Err(UiError::internal("unexpected vote response")),
-    };
-    crate::updates::apply_raw_updates(
-        &handles.db,
-        &ui,
-        &tg.settings,
-        self_id,
-        updates,
-    );
+    invoke_accepted_vote(
+        || handles.client.invoke(&request),
+        || schedule_send_offline(tg, &handles),
+        |updates| {
+            crate::updates::apply_raw_updates(&handles.db, &ui, &tg.settings, self_id, updates);
+        },
+    )
+    .await?;
     // The echo may carry read-inbox updates: keep the tray in step without
     // waiting for the next stream event.
     tg.recompute_unread();
-    // Ghost online: voting reveals online just like sending does.
-    if tg.settings.get().ghost_online {
-        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
-    }
     Ok(())
 }
 
@@ -1872,6 +1892,123 @@ mod tests {
         });
         assert_eq!(rows, expected, "a cache failure cannot retract an accepted send");
         assert_eq!(events.into_inner(), vec!["rpc", "offline", "cache"]);
+    }
+
+    #[tokio::test]
+    async fn accepted_vote_variants_fire_offline_before_updates_without_send_errors() {
+        use grammers_client::tl;
+
+        let message_id = || {
+            tl::types::UpdateMessageId {
+                id: 7,
+                random_id: 11,
+            }
+            .into()
+        };
+        let cases = vec![
+            ("updates", updates_response(vec![message_id()]), 1),
+            (
+                "combined",
+                tl::types::UpdatesCombined {
+                    updates: vec![message_id()],
+                    users: Vec::new(),
+                    chats: Vec::new(),
+                    date: 1,
+                    seq_start: 1,
+                    seq: 1,
+                }
+                .into(),
+                1,
+            ),
+            (
+                "short",
+                tl::types::UpdateShort {
+                    update: message_id(),
+                    date: 1,
+                }
+                .into(),
+                1,
+            ),
+            (
+                "short-sent-message",
+                tl::types::UpdateShortSentMessage {
+                    out: true,
+                    id: 7,
+                    pts: 1,
+                    pts_count: 1,
+                    date: 1,
+                    media: None,
+                    entities: None,
+                    ttl_period: None,
+                }
+                .into(),
+                0,
+            ),
+            ("too-long", tl::enums::Updates::TooLong, 0),
+            (
+                "short-message",
+                tl::types::UpdateShortMessage {
+                    out: true,
+                    mentioned: false,
+                    media_unread: false,
+                    silent: false,
+                    id: 7,
+                    user_id: 1,
+                    message: String::new(),
+                    pts: 1,
+                    pts_count: 1,
+                    date: 1,
+                    fwd_from: None,
+                    via_bot_id: None,
+                    reply_to: None,
+                    entities: None,
+                    ttl_period: None,
+                }
+                .into(),
+                0,
+            ),
+            (
+                "short-chat-message",
+                tl::types::UpdateShortChatMessage {
+                    out: true,
+                    mentioned: false,
+                    media_unread: false,
+                    silent: false,
+                    id: 7,
+                    from_id: 1,
+                    chat_id: 2,
+                    message: String::new(),
+                    pts: 1,
+                    pts_count: 1,
+                    date: 1,
+                    fwd_from: None,
+                    via_bot_id: None,
+                    reply_to: None,
+                    entities: None,
+                    ttl_period: None,
+                }
+                .into(),
+                0,
+            ),
+        ];
+
+        for (name, response, expected_updates) in cases {
+            let events = std::cell::RefCell::new(Vec::new());
+            let result = invoke_accepted_vote(
+                || {
+                    events.borrow_mut().push("rpc");
+                    async move { Ok::<_, crate::error::UiError>(response) }
+                },
+                || events.borrow_mut().push("offline"),
+                |updates| {
+                    assert_eq!(updates.len(), expected_updates, "{name}");
+                    events.borrow_mut().push("cache");
+                },
+            )
+            .await;
+            assert!(result.is_ok(), "accepted {name} response became a send error");
+            assert_eq!(events.into_inner(), vec!["rpc", "offline", "cache"], "{name}");
+        }
     }
 
     #[test]
