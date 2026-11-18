@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { deletedMediaUrl, formatDuration, messageFileUrl, messageImageUrl, type Message } from "./ipc";
+  import { deletedMediaUrl, formatDuration, messageFileUrl, messageImageUrl, sizedImageUrl, type Message } from "./ipc";
   import { settings } from "./settings.svelte";
   import { strippedBytes, strippedToJpegUrl } from "./stripped";
 
@@ -123,10 +123,17 @@
     const load = () => {
       if (src || failed) return;
       const fn = message.deleted && message.mediaPath ? deletedMediaUrl : messageImageUrl;
-      fn(peerId, id).then(
-        (url) => current && generation === retry && (src = url),
-        () => current && generation === retry && (failed = true),
-      );
+      const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 1;
+      fn(peerId, id)
+        .then((url) => sizedImageUrl(url, width * dpr))
+        .then(
+          (url) => current && generation === retry && (src = url),
+          () => current && generation === retry && (failed = true),
+        );
+    };
+    const release = () => {
+      if (src?.startsWith("blob:")) URL.revokeObjectURL(src);
+      src = null;
     };
     const near = new IntersectionObserver(
       (entries) => {
@@ -136,7 +143,7 @@
     );
     const far = new IntersectionObserver(
       (entries) => {
-        if (!entries.some((entry) => entry.isIntersecting)) src = null;
+        if (!entries.some((entry) => entry.isIntersecting)) release();
       },
       { rootMargin: "800px" },
     );
@@ -144,6 +151,7 @@
     far.observe(box);
     return () => {
       current = false;
+      if (src?.startsWith("blob:")) URL.revokeObjectURL(src);
       near.disconnect();
       far.disconnect();
     };

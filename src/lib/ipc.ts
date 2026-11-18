@@ -1033,6 +1033,39 @@ export function invalidateMessageMedia(peerId: number, messageId: number, slot =
   fileProgress.delete(`${slot}:f:${peerId}:${messageId}`);
 }
 
+/** Decodes an image at its drawn size instead of the natural (≤800px) size,
+ * so WebView2's decoded bitmap stays small (a 160px avatar drawn at 42px costs
+ * ~7KB, not ~100KB). Falls back to the asset URL when createImageBitmap is
+ * unavailable. The caller revokes the returned object URL on cleanup. */
+export async function sizedImageUrl(assetUrl: string, widthPx: number): Promise<string> {
+  if (typeof createImageBitmap !== "function" || widthPx <= 0) return assetUrl;
+  try {
+    const response = await fetch(assetUrl);
+    const blob = await response.blob();
+    const bitmap = await createImageBitmap(blob, {
+      resizeWidth: Math.round(widthPx),
+      resizeQuality: "high",
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      bitmap.close();
+      return assetUrl;
+    }
+    ctx.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    return await new Promise<string>((resolve) => {
+      canvas.toBlob((out) => {
+        resolve(out ? URL.createObjectURL(out) : assetUrl);
+      }, "image/jpeg", 0.85);
+    });
+  } catch {
+    return assetUrl;
+  }
+}
+
 function cachedUrl(key: string, load: () => Promise<string>): Promise<string> {
   const cached = imageUrls.get(key);
   if (cached) {

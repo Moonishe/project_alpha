@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { avatarUrl } from "./ipc";
+  import { avatarUrl, sizedImageUrl } from "./ipc";
   import { settings } from "./settings.svelte";
 
   let {
@@ -27,11 +27,22 @@
     src = null;
     if (saved || !photoId || !settings.avatars) return;
     let current = true;
-    avatarUrl(peerId, photoId).then(
-      (url) => current && (src = url),
-      () => {},
-    );
-    return () => (current = false);
+    let objectUrl: string | null = null;
+    const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 1;
+    avatarUrl(peerId, photoId)
+      .then((url) => sizedImageUrl(url, size * dpr))
+      .then((url) => {
+        if (!current) {
+          if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+          return;
+        }
+        objectUrl = url.startsWith("blob:") ? url : null;
+        src = url;
+      }, () => {});
+    return () => {
+      current = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
   });
 
   const initial = $derived((Array.from(title.trim())[0] ?? "?").toUpperCase());
