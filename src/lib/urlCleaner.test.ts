@@ -41,6 +41,26 @@ describe("AdGuard rule parser", () => {
     expect(parseFilter("/(a|aa)+/$removeparam").ruleCount).toBe(0);
   });
 
+  it("skips a parameter regex with adjacent unbounded quantifiers", () => {
+    expect(parseFilter("*$removeparam=/a*a*/").ruleCount).toBe(0);
+    expect(parseFilter("*$removeparam=/.*.*/").ruleCount).toBe(0);
+    expect(parseFilter("*$removeparam=/\\d+\\d+/").ruleCount).toBe(0);
+    expect(parseFilter("*$removeparam=/.*.*.*/").ruleCount).toBe(0);
+  });
+
+  it("skips adjacent unbounded quantifiers even when lazy", () => {
+    expect(parseFilter("*$removeparam=/a*?a*?/").ruleCount).toBe(0);
+    expect(parseFilter("*$removeparam=/\\d+?\\d+?/").ruleCount).toBe(0);
+  });
+
+  it("keeps separated or bounded quantifiers", () => {
+    expect(parseFilter("*$removeparam=/\\w+_\\d+/").ruleCount).toBe(1);
+    expect(parseFilter("*$removeparam=/a{6}b{6}/").ruleCount).toBe(1);
+    expect(parseFilter("*$removeparam=/^utm_custom\\d+/").ruleCount).toBe(1);
+    expect(parseFilter("*$removeparam=/a{6}a*/").ruleCount).toBe(1);
+    expect(parseFilter("*$removeparam=/a*_b*/").ruleCount).toBe(1);
+  });
+
   it("drops cosmetic rules", () => {
     expect(parseFilter("example.com##.banner").ruleCount).toBe(0);
   });
