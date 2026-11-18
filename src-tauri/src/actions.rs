@@ -17,6 +17,49 @@ fn dialog_peer(peer: &PeerRef) -> tl::enums::InputDialogPeer {
     tl::types::InputDialogPeer { peer: peer.into() }.into()
 }
 
+/// Marks a send as accepted immediately after its RPC succeeds, before echo
+/// repair or any database work. Transport errors do not fire the hook: their
+/// ambiguity belongs to the follow-up persistent outbox design.
+async fn invoke_accepted<F, Fut, E>(invoke: F, on_accepted: impl FnOnce()) -> Result<tl::enums::Updates, E>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<tl::enums::Updates, E>>,
+{
+    let response = invoke().await?;
+    on_accepted();
+    Ok(response)
+}
+
+fn cache_sent_rows_with(
+    rows: &[MessageRow],
+    save: impl FnOnce(&[MessageRow]) -> Result<(), UiError>,
+) {
+    let durable: Vec<MessageRow> = rows.iter().filter(|row| row.id > 0).cloned().collect();
+    if durable.is_empty() {
+        return;
+    }
+    if let Err(err) = save(&durable) {
+        // The send is already accepted. Returning this error would invite a
+        // blind retry and a duplicate; the update stream repairs the cache.
+        tracing::warn!(
+            "sent message cache sync failed; update stream will repair it: {}",
+            err.message
+        );
+    }
+}
+
+fn cache_sent_rows(handles: &crate::tg::Handles, rows: &[MessageRow]) {
+    cache_sent_rows_with(rows, |durable| {
+        with_db(&handles.db, |conn| cache::save_messages(conn, durable))
+    });
+}
+
+fn schedule_send_offline(tg: &Telegram, handles: &crate::tg::Handles) {
+    if tg.settings.get().ghost_online {
+        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
+    }
+}
+
 /// The useful part of a successful send response. `Pending` means Telegram
 /// accepted the request but did not return a usable message echo; the update
 /// stream remains authoritative and the caller must not retry blindly.
@@ -566,8 +609,8 @@ pub async fn pin_message(
 }
 
 /// Forwards messages into another chat and returns them as they appear there.
-/// `drop_author` hides the original sender ("forward without author"); the
-/// default keeps the usual grammers path.
+/// `drop_author` hides the original sender; both modes share the same raw,
+/// non-panicking response path.
 pub async fn forward(
     tg: &Telegram,
     from_peer_id: i64,
@@ -603,7 +646,11 @@ pub async fn forward(
         allow_paid_stars: None,
         suggested_post: None,
     };
-    let response = handles.client.invoke(&request).await?;
+    let response = invoke_accepted(
+        || handles.client.invoke(&request),
+        || schedule_send_offline(tg, &handles),
+    )
+    .await?;
     let ids = match classify_send_response(response, &random_ids) {
         SendEcho::Ids(ids) => ids,
         SendEcho::Short(short) => vec![short.id],
@@ -612,11 +659,7 @@ pub async fn forward(
     // No id means accepted-pending: do not manufacture id=0 and do not issue
     // get_messages_by_id(&[]) just to confirm what the update stream owns.
     let rows = fetch_message_rows(&handles, destination, &ids, to_peer_id).await;
-    with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
-    // Ghost online: forwarding reveals online just like sending does.
-    if tg.settings.get().ghost_online {
-        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
-    }
+    cache_sent_rows(&handles, &rows);
     Ok(rows)
 }
 
@@ -963,7 +1006,11 @@ pub async fn send_file(
         allow_paid_stars: None,
         suggested_post: None,
     };
-    let response = handles.client.invoke(&request).await?;
+    let response = invoke_accepted(
+        || handles.client.invoke(&request),
+        || schedule_send_offline(tg, &handles),
+    )
+    .await?;
     let mut pending = accepted_pending_row(file.peer_id, random_id, caption, file.reply_to);
     pending.kind = if file.as_photo {
         "photo"
@@ -991,13 +1038,7 @@ pub async fn send_file(
         pending,
     )
     .await;
-    if row.id > 0 {
-        with_db(&handles.db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)))?;
-    }
-    // Ghost online: close the online window the send itself opened.
-    if tg.settings.get().ghost_online {
-        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
-    }
+    cache_sent_rows(&handles, std::slice::from_ref(&row));
     Ok(row)
 }
 
@@ -1158,18 +1199,18 @@ pub async fn send_album(
         allow_paid_floodskip: false,
         allow_paid_stars: None,
     };
-    let response = handles.client.invoke(&request).await?;
+    let response = invoke_accepted(
+        || handles.client.invoke(&request),
+        || schedule_send_offline(tg, &handles),
+    )
+    .await?;
     let ids = match classify_send_response(response, &random_ids) {
         SendEcho::Ids(ids) => ids,
         SendEcho::Short(short) => vec![short.id],
         SendEcho::Pending => Vec::new(),
     };
     let rows = fetch_message_rows(&handles, peer, &ids, peer_id).await;
-    with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
-    // Ghost online: close the online window the send itself opened.
-    if tg.settings.get().ghost_online {
-        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
-    }
+    cache_sent_rows(&handles, &rows);
     Ok(rows)
 }
 
@@ -1244,7 +1285,11 @@ pub async fn send_voice(
         allow_paid_stars: None,
         suggested_post: None,
     };
-    let response = handles.client.invoke(&request).await?;
+    let response = invoke_accepted(
+        || handles.client.invoke(&request),
+        || schedule_send_offline(tg, &handles),
+    )
+    .await?;
     let mut pending = accepted_pending_row(peer_id, random_id, String::new(), reply_to);
     pending.kind = "voice".to_owned();
     pending.file_name = "voice.ogg".to_owned();
@@ -1261,13 +1306,7 @@ pub async fn send_voice(
         pending,
     )
     .await;
-    if row.id > 0 {
-        with_db(&handles.db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)))?;
-    }
-    // Ghost online: close the online window the send itself opened.
-    if tg.settings.get().ghost_online {
-        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
-    }
+    cache_sent_rows(&handles, std::slice::from_ref(&row));
     Ok(row)
 }
 
@@ -1393,8 +1432,9 @@ pub async fn search_global(
 #[cfg(test)]
 mod tests {
     use super::{
-        SendEcho, accepted_pending_row, classify_send_response, clear_history_until_done,
-        edit_message, raw_uploaded_document, send_file, send_voice, OutgoingFile,
+        SendEcho, accepted_pending_row, cache_sent_rows_with, classify_send_response,
+        clear_history_until_done, edit_message, invoke_accepted, raw_uploaded_document, send_file,
+        send_voice, OutgoingFile,
     };
 
     fn updates_response(updates: Vec<grammers_client::tl::enums::Update>) -> grammers_client::tl::enums::Updates {
@@ -1406,6 +1446,40 @@ mod tests {
             seq: 1,
         }
         .into()
+    }
+
+    #[tokio::test]
+    async fn accepted_send_fires_offline_before_failed_cache_and_keeps_rows() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let response = invoke_accepted(
+            || {
+                events.borrow_mut().push("rpc");
+                async { Ok::<_, crate::error::UiError>(grammers_client::tl::enums::Updates::TooLong) }
+            },
+            || events.borrow_mut().push("offline"),
+        )
+        .await
+        .expect("the RPC was accepted");
+        assert_eq!(response, grammers_client::tl::enums::Updates::TooLong);
+
+        let mut row = accepted_pending_row(9, 11, "sent".to_owned(), None);
+        row.id = 55;
+        let rows = vec![row];
+        let expected = rows.clone();
+        cache_sent_rows_with(&rows, |_| {
+            events.borrow_mut().push("cache");
+            Err(crate::error::UiError::new("STORAGE", "injected cache failure"))
+        });
+        assert_eq!(rows, expected, "a cache failure cannot retract an accepted send");
+        assert_eq!(events.into_inner(), vec!["rpc", "offline", "cache"]);
+    }
+
+    #[test]
+    fn pending_rows_are_not_written_to_the_message_cache() {
+        let rows = vec![accepted_pending_row(9, 11, "pending".to_owned(), None)];
+        cache_sent_rows_with(&rows, |_| {
+            panic!("a negative local id must never reach save_messages")
+        });
     }
 
     #[test]
