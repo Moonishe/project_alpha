@@ -853,6 +853,7 @@ const MESSAGES: Record<string, string> = {
   USERNAME_NOT_OCCUPIED: "Такого имени пользователя нет.",
   USERNAME_INVALID: "Неверное имя пользователя.",
   FILE_TOO_BIG: "Файл больше 512 МБ — такой пока не отправить.",
+  RAW_BODY_TOO_BIG: "Файл больше 8 МБ нужно отправлять по частям.",
   FILE_EMPTY: "Файл пустой.",
   CAPTION_TOO_LONG: "Подпись длиннее 1024 символов.",
   UPLOAD_FAILED: "Не удалось загрузить файл.",
