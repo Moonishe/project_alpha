@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { deletedMediaUrl, formatDuration, messageFileUrl, messageImageUrl, sizedImageUrl, type Message } from "./ipc";
   import { settings } from "./settings.svelte";
   import { strippedBytes, strippedToJpegUrl } from "./stripped";
@@ -16,7 +17,18 @@
 
   let box = $state<HTMLElement>();
   let src = $state<string | null>(null);
+  /** The un-resized asset URL, handed to the viewer so it shows the full
+   * thumbnail rather than the downscaled bubble re-encode. */
+  let originalSrc = $state<string | null>(null);
   let failed = $state(false);
+
+  // The photo effect re-runs whenever the row object is replaced (a reaction /
+  // edit / mediaPreserved patch), so its teardown must NOT revoke the live blob
+  // (the bubble and viewer still point at it). Revoke only on destroy; the
+  // far-off-screen release() revokes when it actually clears src.
+  onDestroy(() => {
+    if (src?.startsWith("blob:")) URL.revokeObjectURL(src);
+  });
 
   // The stripped thumbnail is already in the message row: assemble its JPEG
   // and show it instantly while the real picture downloads (zero network).
@@ -137,7 +149,10 @@
       const fn = message.deleted && message.mediaPath ? deletedMediaUrl : messageImageUrl;
       const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 1;
       fn(peerId, id)
-        .then((url) => sizedImageUrl(url, width * dpr))
+        .then((url) => {
+          if (current && generation === retry) originalSrc = url;
+          return sizedImageUrl(url, width * dpr);
+        })
         .then(
           (url) => {
             pending = false;
@@ -155,6 +170,7 @@
     const release = () => {
       if (src?.startsWith("blob:")) URL.revokeObjectURL(src);
       src = null;
+      originalSrc = null;
     };
     const near = new IntersectionObserver(
       (entries) => {
@@ -173,7 +189,6 @@
     far.observe(box);
     return () => {
       current = false;
-      if (src?.startsWith("blob:")) URL.revokeObjectURL(src);
       near.disconnect();
       far.disconnect();
     };
@@ -214,10 +229,11 @@
       // Retry in place instead of requiring the whole chat to remount.
       failed = false;
       src = null;
+      originalSrc = null;
       asked = true;
       retry += 1;
     } else if (!wanted) asked = true;
-    else if (src || playable) onopen?.(src ?? "");
+    else if (src || playable) onopen?.(originalSrc ?? src ?? "");
   }}
 >
   {#if loops && loopSrc}

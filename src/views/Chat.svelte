@@ -1981,7 +1981,7 @@
                     onloadedmetadata={() => {
                       // Restore the position lost when this message's player
                       // was unmounted by another message taking over.
-                      if (audioEl && audioEl.currentTime === 0) audioEl.currentTime = player.position;
+                      if (audioEl && activeAudioId === file.id && audioEl.currentTime === 0) audioEl.currentTime = player.position;
                     }}
                   ></audio>
                 {:else}

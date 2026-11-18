@@ -1043,24 +1043,27 @@ export async function sizedImageUrl(assetUrl: string, widthPx: number): Promise<
   try {
     const response = await fetch(assetUrl);
     const blob = await response.blob();
-    const bitmap = await createImageBitmap(blob, {
-      resizeWidth: Math.round(widthPx),
-      resizeQuality: "high",
-    });
+    const bitmap = await createImageBitmap(blob);
+    // Downscale only: never upscale past the source, or a high-DPI target would
+    // grow the bitmap beyond the ≤800px thumbnail (a net memory increase).
+    const scale = Math.min(1, widthPx / bitmap.width);
     const canvas = document.createElement("canvas");
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
     const ctx = canvas.getContext("2d");
     if (!ctx) {
       bitmap.close();
       return assetUrl;
     }
-    ctx.drawImage(bitmap, 0, 0);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
     bitmap.close();
+    // Preserve alpha for stickers/transparent sources (JPEG would blacken it).
+    const mime =
+      blob.type === "image/webp" || blob.type === "image/png" ? "image/png" : "image/jpeg";
     return await new Promise<string>((resolve) => {
       canvas.toBlob((out) => {
         resolve(out ? URL.createObjectURL(out) : assetUrl);
-      }, "image/jpeg", 0.85);
+      }, mime, 0.85);
     });
   } catch {
     return assetUrl;

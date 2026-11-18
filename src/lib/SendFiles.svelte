@@ -45,32 +45,43 @@
   $effect(() => {
     let current = true;
     const urls: (string | null)[] = [];
+    // An async completion that lands after teardown must revoke its URL, or the
+    // full-file blob leaks past dialog close.
+    const publish = (url: string, index: number) => {
+      if (!current) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      urls[index] = url;
+      previews = [...urls];
+    };
     const make = async (file: File, index: number) => {
       if (!PHOTO_TYPES.has(file.type)) return;
       if (typeof createImageBitmap !== "function") {
-        const url = URL.createObjectURL(file);
-        urls[index] = url;
-        if (current) previews = [...urls];
+        publish(URL.createObjectURL(file), index);
         return;
       }
       try {
-        const bitmap = await createImageBitmap(file, { resizeWidth: 128, resizeQuality: "high" });
+        const bitmap = await createImageBitmap(file);
+        const scale = Math.min(1, 128 / bitmap.width);
         const canvas = document.createElement("canvas");
-        canvas.width = bitmap.width;
-        canvas.height = bitmap.height;
-        canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          bitmap.close();
+          publish(URL.createObjectURL(file), index);
+          return;
+        }
+        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
         bitmap.close();
+        const mime =
+          file.type === "image/png" || file.type === "image/webp" ? "image/png" : "image/jpeg";
         canvas.toBlob((out) => {
-          if (out) {
-            const url = URL.createObjectURL(out);
-            urls[index] = url;
-            if (current) previews = [...urls];
-          }
-        }, "image/jpeg", 0.8);
+          publish(out ? URL.createObjectURL(out) : URL.createObjectURL(file), index);
+        }, mime, 0.8);
       } catch {
-        const url = URL.createObjectURL(file);
-        urls[index] = url;
-        if (current) previews = [...urls];
+        publish(URL.createObjectURL(file), index);
       }
     };
     previews = [];
