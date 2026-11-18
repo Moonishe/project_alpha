@@ -554,14 +554,15 @@ export type UiEvent =
   | { type: "deleted"; peerId: number | null; ids: number[] }
   | { type: "connection"; online: boolean }
   | { type: "readOutbox"; peerId: number; maxId: number }
-  | { type: "readInbox"; peerId: number }
+  | { type: "readInbox"; peerId: number; stillUnread: number }
   | { type: "presence"; peerId: number; presence: Presence }
   | { type: "reactions"; peerId: number; id: number; reactions: Reaction[] }
   | { type: "upload"; token: string; bytes: number }
   | { type: "typing"; peerId: number; userId: number; action: TypingAction }
-  | { type: "pinned"; peerId: number };
+  | { type: "pinned"; peerId: number }
+  | { type: "mediaPreserved"; peerId: number; id: number; path: string };
 
-/** Frontend extension until updates.rs emits and regenerates this variant. */
+/** Kept as an alias for callers that imported the extension type. */
 export type MediaPreservedUiEvent = { type: "mediaPreserved"; peerId: number; id: number; path: string };
 export type ChatUiEvent = UiEvent | MediaPreservedUiEvent;
 

@@ -109,7 +109,9 @@
   {:else if ui.stage === "needKeys"}
     <Keys onstate={(next) => (ui = next)} />
   {:else if ui.stage === "ready"}
-    <Main me={ui.me} onstate={(next) => (ui = next)} />
+    {#key ui.me.id}
+      <Main me={ui.me} onstate={(next) => (ui = next)} />
+    {/key}
   {:else}
     <section class="center add-account">
       {#if hasAccounts}

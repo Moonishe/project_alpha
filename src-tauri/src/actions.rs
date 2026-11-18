@@ -20,7 +20,7 @@ fn dialog_peer(peer: &PeerRef) -> tl::enums::InputDialogPeer {
 /// Marks a send as accepted immediately after its RPC succeeds, before echo
 /// repair or any database work. Transport errors do not fire the hook: their
 /// ambiguity belongs to the follow-up persistent outbox design.
-async fn invoke_accepted<F, Fut, E>(invoke: F, on_accepted: impl FnOnce()) -> Result<tl::enums::Updates, E>
+pub(crate) async fn invoke_accepted<F, Fut, E>(invoke: F, on_accepted: impl FnOnce()) -> Result<tl::enums::Updates, E>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<tl::enums::Updates, E>>,
@@ -83,13 +83,13 @@ fn cache_sent_rows_with(
     }
 }
 
-fn cache_sent_rows(handles: &crate::tg::Handles, rows: &[MessageRow]) {
+pub(crate) fn cache_sent_rows(handles: &crate::tg::Handles, rows: &[MessageRow]) {
     cache_sent_rows_with(rows, |durable| {
         with_db(&handles.db, |conn| cache::save_messages(conn, durable))
     });
 }
 
-fn schedule_send_offline(tg: &Telegram, handles: &crate::tg::Handles) {
+pub(crate) fn schedule_send_offline(tg: &Telegram, handles: &crate::tg::Handles) {
     if tg.settings.get().ghost_online {
         tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
@@ -190,7 +190,7 @@ fn classify_send_response(response: tl::enums::Updates, random_ids: &[i64]) -> S
 /// they are never cached and are replaced by the real row from the update
 /// stream. Deriving the marker from random_id keeps it stable for a future
 /// persistent outbox without colliding with Telegram's positive ID space.
-fn accepted_pending_row(
+pub(crate) fn accepted_pending_row(
     peer_id: i64,
     random_id: i64,
     text: String,
@@ -279,7 +279,7 @@ fn raw_uploaded_photo(file: grammers_client::media::Uploaded) -> tl::enums::Inpu
     .into()
 }
 
-fn input_reply_to(reply_to_msg_id: i32) -> tl::enums::InputReplyTo {
+pub(crate) fn input_reply_to(reply_to_msg_id: i32) -> tl::enums::InputReplyTo {
     tl::types::InputReplyToMessage {
         reply_to_msg_id,
         top_msg_id: None,
@@ -726,7 +726,7 @@ pub async fn forward(
 
 /// Same scheme as grammers' private random-id generator: a nanosecond stamp
 /// bumped per ID, unique enough for the server's random_id echo.
-fn generate_random_ids(count: usize) -> Vec<i64> {
+pub(crate) fn generate_random_ids(count: usize) -> Vec<i64> {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     static LAST_RANDOM: AtomicI64 = AtomicI64::new(0);
@@ -769,7 +769,7 @@ async fn fetch_message_rows(
 
 /// Resolves one accepted SendMedia response without a fallible post-send
 /// step. Only the initial RPC can return an error to the caller.
-async fn resolve_single_message(
+pub(crate) async fn resolve_single_message(
     handles: &crate::tg::Handles,
     peer: PeerRef,
     peer_id: i64,

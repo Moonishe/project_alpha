@@ -330,6 +330,67 @@
     return result;
   });
 
+  // --- Render windowing (T10): bound DOM/component count regardless of history
+  // depth. Only items intersecting the viewport (+overscan) are mounted; the
+  // rest are represented by measured-height spacers. Heights are measured per
+  // row once mounted; unmeasured rows use an estimate until they render.
+  const EST_ROW_H = 72;
+  const OVERSCAN_PX = 1200;
+  let rowHeights = $state(new Map<number, number>());
+  let winTop = $state(0);
+  let winHeight = $state(800);
+  // Reveal/search-jump temporarily renders the full list so the target row is
+  // mounted and scrollable; normal browsing stays windowed.
+  let revealFull = $state(false);
+  const rowH = (key: number) => rowHeights.get(key) ?? EST_ROW_H;
+  const windowed = $derived.by(() => {
+    if (revealFull) return { start: 0, end: items.length, topPad: 0, bottomPad: 0, list: items };
+    const cum: number[] = [0];
+    for (const it of items) cum.push(cum[cum.length - 1] + rowH(it.key));
+    const total = cum[cum.length - 1];
+    const lo = Math.max(0, winTop - OVERSCAN_PX);
+    const hi = winTop + winHeight + OVERSCAN_PX;
+    let start = 0;
+    while (start < items.length && cum[start + 1] < lo) start++;
+    let end = start;
+    while (end < items.length && cum[end] < hi) end++;
+    return {
+      start,
+      end,
+      topPad: cum[start],
+      bottomPad: Math.max(0, total - cum[end]),
+      list: items.slice(start, end),
+    };
+  });
+
+  let rowObserver: ResizeObserver | null = null;
+  $effect(() => {
+    rowObserver = new ResizeObserver((entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        const key = Number((entry.target as HTMLElement).dataset.key);
+        const h = entry.contentRect.height;
+        if (Number.isFinite(key) && h > 0 && rowHeights.get(key) !== h) {
+          rowHeights.set(key, h);
+          changed = true;
+        }
+      }
+      if (changed) rowHeights = new Map(rowHeights);
+    });
+    return () => rowObserver?.disconnect();
+  });
+  // Observe the rows currently mounted in the window (after DOM update).
+  $effect(() => {
+    void windowed.start;
+    void windowed.end;
+    const obs = rowObserver;
+    const box = content;
+    if (!obs || !box) return;
+    void tick().then(() => {
+      box.querySelectorAll<HTMLElement>("[data-key]").forEach((el) => obs.observe(el));
+    });
+  });
+
   /** Splits text into plain runs and links. */
   /** t.me links open the chat here; anything else goes to the browser. */
   function openLink(url: string) {
@@ -541,9 +602,17 @@
         }
       }
       if (!jobLive(job) || revealState !== state) return;
+      // Mount the full list so the target row exists and can be scrolled to.
+      revealFull = true;
       await tick();
-      if (!jobLive(job) || revealState !== state) return;
-      if (scrollLoadedMessage(id)) {
+      if (!jobLive(job) || revealState !== state) {
+        revealFull = false;
+        return;
+      }
+      const found = scrollLoadedMessage(id);
+      onscroll();
+      revealFull = false;
+      if (found) {
         revealState = null;
       } else {
         revealState = { ...state, loading: false, error: "Сообщение не найдено в доступной истории." };
@@ -997,7 +1066,11 @@
   async function scrollToBottom(job?: AccountJob) {
     await tick();
     if (destroyed || (job && !jobLive(job))) return;
-    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    if (scroller) {
+      scroller.scrollTop = scroller.scrollHeight;
+      winTop = scroller.scrollTop;
+      winHeight = scroller.clientHeight || winHeight;
+    }
     atBottom = true;
     unseen = 0;
   }
@@ -1192,6 +1265,8 @@
 
   function onscroll() {
     if (!scroller) return;
+    winTop = scroller.scrollTop;
+    winHeight = scroller.clientHeight || winHeight;
     atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < BOTTOM_MARGIN;
     if (atBottom) unseen = 0;
     if (scroller.scrollTop < LOAD_MARGIN) {
@@ -1452,7 +1527,7 @@
       if (event.type === "readOutbox" && event.peerId === peerId) {
         readAt = Math.floor(Date.now() / 1000);
       } else if (event.type === "readInbox" && event.peerId === peerId) {
-        unseen = 0;
+        unseen = event.stillUnread;
       } else if (event.type === "upload") {
         uploads = uploads.map((upload) =>
           upload.token === event.token ? { ...upload, done: event.bytes } : upload,
@@ -1787,7 +1862,9 @@
         <p class="note">Начало переписки</p>
       {/if}
 
-      {#each items as item, index (item.key)}
+      <div style:height="{windowed.topPad}px" aria-hidden="true"></div>
+      {#each windowed.list as item, i (item.key)}
+        {@const index = windowed.start + i}
         {@const message = item.first}
         {@const itemDeleted = item.parts.some((part) => part.deleted)}
         {@const itemEphemeral = item.parts.some((part) => part.ephemeral)}
@@ -2086,6 +2163,7 @@
           </div>
         {/if}
       {/each}
+      <div style:height="{windowed.bottomPad}px" aria-hidden="true"></div>
 
       {#if messages.length === 0}
         <p class="note">{loading ? "Загрузка сообщений…" : "Сообщений нет"}</p>

@@ -400,7 +400,7 @@ fn first_free_dialog_position(conn: &Connection) -> rusqlite::Result<i64> {
 /// Writes one server row without REPLACE's double-UNIQUE delete semantics.
 /// Existing peers and position owners are moved in two phases, so moving p1
 /// onto p3's occupied position cannot silently delete p3.
-fn save_dialog_row(conn: &Connection, position: i64, row: &DialogRow) -> rusqlite::Result<()> {
+fn save_dialog_row(conn: &Connection, position: i64, row: &DialogRow, refresh_live: bool) -> rusqlite::Result<()> {
     let old_position = dialog_position(conn, row.id)?;
     let occupant = dialog_at_position(conn, position)?;
     if old_position != Some(position) {
@@ -434,16 +434,16 @@ fn save_dialog_row(conn: &Connection, position: i64, row: &DialogRow) -> rusqlit
              position = excluded.position,
              kind = excluded.kind,
              title = excluded.title,
-             last_text = excluded.last_text,
-             last_date = excluded.last_date,
-             last_outgoing = excluded.last_outgoing,
-             unread = excluded.unread,
+             last_text = CASE WHEN ?18 = 1 THEN excluded.last_text ELSE dialogs.last_text END,
+             last_date = CASE WHEN ?18 = 1 THEN excluded.last_date ELSE dialogs.last_date END,
+             last_outgoing = CASE WHEN ?18 = 1 THEN excluded.last_outgoing ELSE dialogs.last_outgoing END,
+             unread = CASE WHEN ?18 = 1 THEN excluded.unread ELSE dialogs.unread END,
              pinned = excluded.pinned,
              archived = excluded.archived,
              photo_id = excluded.photo_id,
-             read_outbox = excluded.read_outbox,
-             unread_reactions = excluded.unread_reactions,
-             last_id = excluded.last_id,
+             read_outbox = CASE WHEN ?18 = 1 THEN excluded.read_outbox ELSE dialogs.read_outbox END,
+             unread_reactions = CASE WHEN ?18 = 1 THEN excluded.unread_reactions ELSE dialogs.unread_reactions END,
+             last_id = CASE WHEN ?18 = 1 THEN excluded.last_id ELSE dialogs.last_id END,
              muted = excluded.muted,
              contact = excluded.contact,
              bot = excluded.bot,
@@ -469,6 +469,7 @@ fn save_dialog_row(conn: &Connection, position: i64, row: &DialogRow) -> rusqlit
         row.muted,
         row.contact,
         row.bot,
+        i32::from(refresh_live),
     ])?;
     Ok(())
 }
@@ -527,7 +528,10 @@ fn save_dialogs_with_pins_impl(
         }
     }
     for (offset, row) in rows.iter().enumerate() {
-        save_dialog_row(&tx, (start + offset) as i64, row)?;
+        // A background generation page is a stale snapshot: live unread/preview
+        // bumps committed while it was in flight must not be clobbered. Only a
+        // legacy full reset (rows re-inserted fresh) refreshes those fields.
+        save_dialog_row(&tx, (start + offset) as i64, row, !generation)?;
     }
     tx.execute(
         "UPDATE dialogs SET unread = 0, ghost_read = 1
@@ -595,11 +599,16 @@ pub fn reconcile_dialog_generation(
         tx.prepare_cached("UPDATE dialogs SET position = ?2 WHERE peer_id = ?1")?
             .execute(params![peer_id, 2_000_000_000_i64 + index as i64])?;
     }
+    // Removed rows must land ABOVE every live position. Using the running live
+    // count collides when a removed row sorts before/between live rows (a later
+    // live row would reuse a position already given to a removed row → UNIQUE
+    // failure rolls back the whole reconcile). Precompute the live total.
+    let total_live = rows.iter().filter(|(_, is_removed)| !*is_removed).count() as i64;
     let mut live = 0_i64;
     let mut removed = 0_i64;
     for (peer_id, is_removed) in rows {
         let position = if is_removed {
-            let position = live + removed;
+            let position = total_live + removed;
             removed += 1;
             position
         } else {
@@ -899,12 +908,18 @@ pub fn bump_unread(conn: &Connection, peer_id: i64, delta: i32) -> rusqlite::Res
 
 /// The user read the chat on another device: the server knows now, so both
 /// the counter and the ghost marker reset.
-pub fn note_read_inbox(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
+pub fn note_read_inbox(conn: &Connection, peer_id: i64, still_unread: i32) -> rusqlite::Result<()> {
     atomic_write(conn, |conn| {
-        conn.prepare_cached("UPDATE dialogs SET unread = 0, ghost_read = 0 WHERE peer_id = ?1")?
-            .execute([peer_id])?;
-        conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
-            .execute([peer_id])?;
+        // A partial read on another device leaves still_unread > 0: keep the
+        // badge at the server's count instead of wiping it.
+        conn.prepare_cached("UPDATE dialogs SET unread = ?2 WHERE peer_id = ?1")?
+            .execute(params![peer_id, still_unread])?;
+        if still_unread == 0 {
+            conn.prepare_cached("UPDATE dialogs SET ghost_read = 0 WHERE peer_id = ?1")?
+                .execute([peer_id])?;
+            conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
+                .execute([peer_id])?;
+        }
         Ok(())
     })
 }
@@ -2220,7 +2235,10 @@ mod tests {
 
         // A cross-device read zeroes both the counter and the marker.
         set_ghost_read(&conn, 1, true).unwrap();
-        note_read_inbox(&conn, 1).unwrap();
+        // A partial cross-device read keeps the server's remaining count.
+        note_read_inbox(&conn, 1, 3).unwrap();
+        assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 3);
+        note_read_inbox(&conn, 1, 0).unwrap();
         assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 0);
         let flagged: i64 = conn
             .query_row("SELECT ghost_read FROM dialogs WHERE peer_id = 1", [], |row| row.get(0))
@@ -3003,6 +3021,51 @@ mod tests {
             .query_row("SELECT count(*) FROM ghost_read_peers WHERE peer_id > 1", [], |row| row.get(0))
             .unwrap();
         assert_eq!(stale_ghost, 0);
+    }
+
+    #[test]
+    fn reconcile_with_interleaved_removed_rows_does_not_collide() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b"), dialog(3, "c")], false).unwrap();
+        // A removed row sorting BETWEEN two live rows used to make the running
+        // live count hand a later live row a position already given to the
+        // removed row → UNIQUE failure rolled back the whole reconcile.
+        mark_dialog_removed(&conn, 2).unwrap();
+        let seen = std::collections::HashSet::from([1_i64, 3]);
+
+        reconcile_dialog_generation(&conn, &seen, true, false).unwrap();
+
+        let rows: Vec<(i64, bool, i64)> = conn
+            .prepare("SELECT peer_id, removed, position FROM dialogs ORDER BY position")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // Live rows compact to 0..total_live-1; removed rows sit above them.
+        assert_eq!(rows, vec![(1, false, 0), (3, false, 1), (2, true, 2)]);
+    }
+
+    #[test]
+    fn generation_page_does_not_clobber_live_unread_and_preview() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a")], false).unwrap();
+        // A live message arrives while a background page is in flight.
+        bump_unread(&conn, 1, 1).unwrap();
+        assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 1);
+
+        // The stale page (fetched before the bump) reports unread=0 and an old
+        // preview; committing it must not wipe the live counter/preview.
+        let mut stale = dialog(1, "a");
+        stale.unread = 0;
+        stale.last_text = "old".into();
+        save_dialogs_generation_page(&mut conn, 0, &[stale], false, false).unwrap();
+
+        let row = &load_dialogs(&conn).unwrap()[0];
+        assert_eq!(row.unread, 1, "live unread survives a stale page");
+        assert_ne!(row.last_text, "old", "live preview survives a stale page");
     }
 
     #[test]
