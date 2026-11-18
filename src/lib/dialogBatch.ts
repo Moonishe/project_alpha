@@ -15,9 +15,12 @@ export function patchIn(list: Dialog[], id: number, change: Partial<Dialog>): bo
  * unpinned chat lands right after the pinned block. */
 export function liftIn(list: Dialog[], updated: Dialog): void {
   const at = list.findIndex((dialog) => dialog.id === updated.id);
+  const wasPinned = at >= 0 && list[at].pinned;
   if (at >= 0) list.splice(at, 1);
   if (updated.pinned) {
-    list.splice(at >= 0 ? at : 0, 0, updated);
+    // Only an already-pinned row keeps its old slot. A transition from the
+    // unpinned block must enter at the top of the pinned block instead.
+    list.splice(at >= 0 && wasPinned ? at : 0, 0, updated);
     return;
   }
   const firstUnpinned = list.findIndex((dialog) => !dialog.pinned);

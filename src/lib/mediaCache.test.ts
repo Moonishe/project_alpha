@@ -1,0 +1,80 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const tauri = vi.hoisted(() => ({
+  channels: [] as { onmessage: ((bytes: number) => void) | null }[],
+  invoke: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: tauri.invoke,
+  convertFileSrc: (path: string) => path,
+  Channel: class {
+    onmessage: ((bytes: number) => void) | null = null;
+    constructor() {
+      tauri.channels.push(this);
+    }
+  },
+}));
+
+import { avatarUrl, forgetMediaUrls, messageFileUrl } from "./ipc";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+beforeEach(() => {
+  tauri.invoke.mockReset();
+  tauri.channels.length = 0;
+  forgetMediaUrls();
+});
+
+describe("media cache generations", () => {
+  it("an old failure cannot evict the replacement promise after forgetMediaUrls", async () => {
+    const old = deferred<string>();
+    tauri.invoke
+      .mockImplementationOnce(() => old.promise)
+      .mockResolvedValueOnce("new.jpg");
+
+    const oldUrl = avatarUrl(7, "photo", "111");
+    forgetMediaUrls();
+    const newUrl = avatarUrl(7, "photo", "111");
+    old.reject(new Error("old download failed"));
+
+    await expect(oldUrl).rejects.toThrow("old download failed");
+    await expect(newUrl).resolves.toBe("new.jpg");
+    await expect(avatarUrl(7, "photo", "111")).resolves.toBe("new.jpg");
+    expect(tauri.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("an old download channel cannot notify listeners registered after forgetMediaUrls", async () => {
+    const old = deferred<string>();
+    const fresh = deferred<string>();
+    tauri.invoke
+      .mockImplementationOnce(() => old.promise)
+      .mockImplementationOnce(() => fresh.promise);
+    const oldBytes: number[] = [];
+    const freshBytes: number[] = [];
+
+    const oldUrl = messageFileUrl(7, 9, (bytes) => oldBytes.push(bytes), "111");
+    forgetMediaUrls();
+    const freshUrl = messageFileUrl(7, 9, (bytes) => freshBytes.push(bytes), "111");
+    expect(tauri.channels).toHaveLength(2);
+
+    tauri.channels[0].onmessage?.(10);
+    expect(freshBytes).toEqual([]);
+    tauri.channels[1].onmessage?.(20);
+    expect(freshBytes).toEqual([20]);
+
+    old.resolve("old.mp4");
+    fresh.resolve("fresh.mp4");
+    await expect(oldUrl).resolves.toBe("old.mp4");
+    await expect(freshUrl).resolves.toBe("fresh.mp4");
+    expect(oldBytes).toEqual([]);
+  });
+});
