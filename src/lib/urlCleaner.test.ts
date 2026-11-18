@@ -61,6 +61,14 @@ describe("AdGuard rule parser", () => {
     expect(parseFilter("*$removeparam=/a*_b*/").ruleCount).toBe(1);
   });
 
+  it("collapses redundant host-glob wildcards without changing matching", () => {
+    const cleaner = parseFilter("||**.example.com^$removeparam=utm_source");
+    expect(cleaner.ruleCount).toBe(1);
+    expect(cleaner.clean("https://a.b.example.com/p?utm_source=x&id=1")).toBe(
+      "https://a.b.example.com/p?id=1",
+    );
+  });
+
   it("drops cosmetic rules", () => {
     expect(parseFilter("example.com##.banner").ruleCount).toBe(0);
   });
