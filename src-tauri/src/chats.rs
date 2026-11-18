@@ -460,6 +460,9 @@ pub async fn message_file(
     let ext = media::describe_with(&message, allow_ttl).file_ext.ok_or_else(no_picture)?;
     let media = message.media().ok_or_else(no_picture)?;
 
+    // Full-file downloads share the thumbnail semaphore so opening many videos
+    // at once cannot stack unbounded 4-worker chunk pumps.
+    let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
     // Download under another name so an interrupted file is never played.
@@ -836,6 +839,7 @@ pub async fn save_file(
     let info = media::describe_with(&message, allow_ephemeral_download(&tg.settings.get()));
     let name = file_name(&info.file_name, info.kind, info.file_ext, message_id);
 
+    let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
     std::fs::create_dir_all(&dir)?;
     let path = unique_path(&dir, &name);
     let partial = path.with_extension(format!(
