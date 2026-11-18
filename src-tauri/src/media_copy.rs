@@ -1,11 +1,12 @@
 //! Best-effort full-media copies for messages kept by anti-delete.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use grammers_client::Client;
 use grammers_session::Session;
 use grammers_session::types::{PeerId, PeerRef};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use tokio::sync::Semaphore;
 
 use crate::chats;
@@ -102,6 +103,37 @@ struct LocalPreservation {
     misses: Vec<i32>,
 }
 
+/// One batched query for the whole deletion batch instead of one SELECT per
+/// id: returns the ids that still need preservation (media_path NULL, not
+/// ephemeral, a preservable kind), in the input order.
+fn preservable_ids(conn: &rusqlite::Connection, peer_id: i64, ids: &[i32]) -> Vec<i32> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "SELECT id FROM messages
+         WHERE peer_id = ? AND id IN ({placeholders}) AND media_path IS NULL AND ephemeral = 0
+           AND kind IN ('photo', 'video', 'voice', 'audio', 'sticker', 'gif', 'round')"
+    );
+    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 1);
+    params.push(&peer_id);
+    for id in ids {
+        params.push(id);
+    }
+    let found: std::collections::HashSet<i32> = match conn.prepare(&sql) {
+        Ok(mut stmt) => stmt
+            .query_map(params.as_slice(), |row| row.get::<_, i32>(0))
+            .map(|rows| rows.filter_map(|row| row.ok()).collect())
+            .unwrap_or_default(),
+        Err(err) => {
+            tracing::warn!("deleted media batch lookup failed for {peer_id}: {err}");
+            return Vec::new();
+        }
+    };
+    ids.iter().copied().filter(|id| found.contains(id)).collect()
+}
+
 /// Performs the complete local anti-delete pass. No peer resolution, semaphore
 /// or network client is needed: kicked chats and unknown peers keep their cached
 /// bytes, while only genuine cache misses are returned for the network fallback.
@@ -119,28 +151,7 @@ fn preserve_cached_candidates(
                 return LocalPreservation { preserved: Vec::new(), misses: Vec::new() };
             }
         };
-        message_ids
-            .iter()
-            .filter_map(|id| {
-                let found = conn
-                    .query_row(
-                        "SELECT id FROM messages
-                         WHERE peer_id = ?1 AND id = ?2 AND media_path IS NULL AND ephemeral = 0
-                           AND kind IN ('photo', 'video', 'voice', 'audio', 'sticker', 'gif', 'round')",
-                        params![peer_id, id],
-                        |row| row.get::<_, i32>(0),
-                    )
-                    .optional();
-                match found {
-                    Ok(Some(id)) => Some(id),
-                    Ok(None) => None,
-                    Err(err) => {
-                        tracing::warn!("deleted media lookup failed for {peer_id}/{id}: {err}");
-                        None
-                    }
-                }
-            })
-            .collect::<Vec<_>>()
+        preservable_ids(&conn, peer_id, message_ids)
     };
 
     let mut result = LocalPreservation { preserved: Vec::new(), misses: Vec::new() };
@@ -172,7 +183,7 @@ pub async fn copy_deleted_media(
     cache_dir: &Path,
     db: &Db,
     session: &SqliteSession,
-    downloads: &Semaphore,
+    downloads: &Arc<Semaphore>,
     peer_id: i64,
     message_ids: &[i32],
 ) -> Vec<PreservedMedia> {
@@ -198,47 +209,64 @@ pub async fn copy_deleted_media(
         }
     };
 
-    for id in misses {
-        let _permit = match downloads.acquire().await {
+    // One batched fetch for the whole miss list instead of one RPC per id
+    // (deleted messages are usually gone server-side, so this is mostly Nones).
+    let fetched = match client.get_messages_by_id(peer, &misses).await {
+        Ok(messages) => messages,
+        Err(err) => {
+            tracing::warn!("deleted media batch fetch failed for {peer_id}: {err}");
+            return preserved;
+        }
+    };
+
+    // Bounded workers: download + mark concurrently, capped by the semaphore.
+    let mut tasks = tokio::task::JoinSet::new();
+    for (id, message) in misses.into_iter().zip(fetched) {
+        let Some(message) = message else { continue };
+        let permit = match downloads.clone().acquire_owned().await {
             Ok(permit) => permit,
             Err(err) => {
-                tracing::warn!("deleted media download lock failed for {peer_id}/{id}: {err}");
-                return preserved;
+                tracing::warn!("deleted media download lock failed for {peer_id}: {err}");
+                break;
             }
         };
-        match copy_one(client, cache_dir, db, peer, peer_id, id).await {
-            Ok(Some(path)) => preserved.push(path),
-            Ok(None) => {}
-            Err(err) => tracing::warn!(
-                "deleted media copy failed for {peer_id}/{id}: {} ({})",
+        let client = client.clone();
+        let db = Arc::clone(db);
+        let cache_dir = cache_dir.to_path_buf();
+        tasks.spawn(async move {
+            let _permit = permit;
+            preserve_message(&client, &cache_dir, &db, peer, peer_id, id, message).await
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(Some(path))) => preserved.push(path),
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => tracing::warn!(
+                "deleted media copy failed for {peer_id}: {} ({})",
                 err.message, err.code
             ),
+            Err(err) => tracing::warn!("deleted media task failed for {peer_id}: {err}"),
         }
     }
     preserved
 }
 
-async fn copy_one(
+async fn preserve_message(
     client: &Client,
     cache_dir: &Path,
     db: &Db,
     peer: PeerRef,
     peer_id: i64,
     id: i32,
+    message: grammers_client::message::Message,
 ) -> Result<Option<PreservedMedia>, UiError> {
-    // A deleted message is usually gone server-side, so the cached copy is
-    // the reliable source; the network below is only a best-effort fallback.
+    // The local pass already tried the cache; re-check cheaply in case a file
+    // appeared, then fall back to the (already fetched) message's media.
     if let Some(path) = preserve_from_cache(cache_dir, peer_id, id) {
         mark_preserved(db, &path, peer_id, id)?;
         return Ok(Some(PreservedMedia { peer_id, id, path }));
     }
-    let message = client
-        .get_messages_by_id(peer, &[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or_else(|| UiError::new("MEDIA_EMPTY", "message is not available"))?;
     let info = media::describe(&message);
     if !matches!(
         info.kind,
@@ -431,5 +459,35 @@ mod tests {
         let preserved = preserve_from_cache(&dir, 8, 4).expect("the full file is preserved");
         assert_eq!(preserved, target_path(&dir, 8, 4, "mp4"));
         assert_eq!(std::fs::read(&preserved).unwrap(), b"full video");
+    }
+
+    #[test]
+    fn batched_candidate_lookup_filters_a_mixed_batch() {
+        let db = store::open(":memory:").unwrap();
+        let peer = 7i64;
+        {
+            let conn = db.lock().unwrap();
+            // (id, kind, ephemeral, media_path): only 1 and 5 are preservable.
+            let rows: [(i32, &str, i32, Option<&str>); 5] = [
+                (1, "photo", 0, None),
+                (2, "text", 0, None),
+                (3, "photo", 1, None),
+                (4, "video", 0, Some("/already-preserved")),
+                (5, "voice", 0, None),
+            ];
+            for (id, kind, eph, mp) in rows {
+                conn.execute(
+                    "INSERT INTO messages(peer_id,id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,reactions,entities,duration,ephemeral,media_path)
+                     VALUES(?1,?2,'',0,'',?3,0,0,0,0,'',0,0,'[]','[]',0,?4,?5)",
+                    rusqlite::params![peer, id, kind, eph, mp],
+                )
+                .unwrap();
+            }
+        }
+        let conn = db.lock().unwrap();
+        // id 6 is absent; the result keeps the input order, not the row order.
+        let got = super::preservable_ids(&conn, peer, &[5, 1, 2, 3, 4, 6]);
+        assert_eq!(got, vec![5, 1]);
+        assert_eq!(super::preservable_ids(&conn, peer, &[]), Vec::<i32>::new());
     }
 }

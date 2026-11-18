@@ -1148,6 +1148,46 @@ fn refresh_deleted_previews(
     Ok(())
 }
 
+/// Resolves account-wide deletion ids to their peers in ONE batched query,
+/// grouped by peer (the cached rows know their peer). Grouping lets each peer's
+/// whole batch go through a single preservation task / candidate query / fetch
+/// instead of one task per id. Channel-range ids (<= ceiling) are excluded.
+fn deletion_targets(conn: &rusqlite::Connection, ids: &[i32]) -> Vec<(i64, Vec<i32>)> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let sql = format!("SELECT id, peer_id FROM messages WHERE id IN ({placeholders}) AND peer_id > ?");
+    let ceiling = cache::CHANNEL_ID_CEILING;
+    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 1);
+    for id in ids {
+        params.push(id);
+    }
+    params.push(&ceiling);
+    let mut order: Vec<i64> = Vec::new();
+    let mut groups: std::collections::HashMap<i64, Vec<i32>> = std::collections::HashMap::new();
+    match conn.prepare(&sql) {
+        Ok(mut stmt) => {
+            let rows = stmt.query_map(params.as_slice(), |row| {
+                Ok((row.get::<_, i32>(0)?, row.get::<_, i64>(1)?))
+            });
+            if let Ok(rows) = rows {
+                for (id, peer) in rows.flatten() {
+                    if !groups.contains_key(&peer) {
+                        order.push(peer);
+                    }
+                    groups.entry(peer).or_default().push(id);
+                }
+            }
+        }
+        Err(err) => tracing::warn!("deleted media target batch lookup failed: {err}"),
+    }
+    order
+        .into_iter()
+        .map(|peer| (peer, groups.remove(&peer).unwrap_or_default()))
+        .collect()
+}
+
 /// Resolves the chats of deleted messages (outside channels the update
 /// carries only account-wide ids; the cached rows know their peer) and
 /// starts the preservation tasks. Runs AFTER the batch commit so the
@@ -1165,24 +1205,8 @@ fn spawn_media_copies(
         if let Some(peer_id) = peer_id {
             targets.push((peer_id, ids));
         } else {
-            use rusqlite::{OptionalExtension, params};
             match db.lock() {
-                Ok(conn) => {
-                    for id in &ids {
-                        match conn
-                            .query_row(
-                                "SELECT peer_id FROM messages WHERE id = ?1 AND peer_id > ?2",
-                                params![id, cache::CHANNEL_ID_CEILING],
-                                |row| row.get::<_, i64>(0),
-                            )
-                            .optional()
-                        {
-                            Ok(Some(peer_id)) => targets.push((peer_id, vec![*id])),
-                            Ok(None) => {}
-                            Err(err) => tracing::warn!("deleted media target lookup failed for {id}: {err}"),
-                        }
-                    }
-                }
+                Ok(conn) => targets.extend(deletion_targets(&conn, &ids)),
                 Err(err) => tracing::warn!("deleted media target lock failed: {err}"),
             }
         }
@@ -1692,5 +1716,32 @@ mod tests {
             .unwrap();
         assert_eq!(read_outbox, 0, "the first operation rolls back with the failing second one");
         assert_eq!(cache::read_receipts(&conn, 7, 10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn deletion_targets_groups_ids_by_peer_in_one_query() {
+        let db = store::open(":memory:").unwrap();
+        let below_ceiling = cache::CHANNEL_ID_CEILING - 1;
+        {
+            let conn = db.lock().unwrap();
+            // (id, peer): 1,2,4 -> peer 7; 3 -> peer 8; 6 -> channel range (excluded).
+            for (id, peer) in [(1i32, 7i64), (2, 7), (3, 8), (4, 7), (6, below_ceiling)] {
+                conn.execute(
+                    "INSERT INTO messages(peer_id,id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,reactions,entities,duration,ephemeral)
+                     VALUES(?1,?2,'',0,'','photo',0,0,0,0,'',0,0,'[]','[]',0,0)",
+                    rusqlite::params![peer, id],
+                )
+                .unwrap();
+            }
+        }
+        let conn = db.lock().unwrap();
+        // id 5 is absent; id 6 is in the channel range and must be excluded.
+        let mut targets = super::deletion_targets(&conn, &[1, 2, 3, 4, 5, 6]);
+        targets.sort_by_key(|(peer, _)| *peer);
+        for (_, ids) in &mut targets {
+            ids.sort();
+        }
+        assert_eq!(targets, vec![(7, vec![1, 2, 4]), (8, vec![3])]);
+        assert!(super::deletion_targets(&conn, &[]).is_empty());
     }
 }
