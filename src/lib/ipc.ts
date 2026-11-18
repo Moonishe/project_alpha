@@ -603,8 +603,11 @@ export type DialogPage = {
  * file. The backend appends each chunk to a temp file and streams it back to
  * Telegram in chunks, so neither side holds a large file whole in memory. */
 const UPLOAD_CHUNK_BYTES = 1024 * 1024;
+/** Matches the backend MAX_SEND_BYTES: fail fast before staging gigabytes. */
+const UPLOAD_MAX_BYTES = 512 * 1024 * 1024;
 
 async function stageFile(file: File, token: string, slot: string): Promise<void> {
+  if (file.size > UPLOAD_MAX_BYTES) throw new Error("the file is too big");
   let offset = 0;
   // do/while so an empty file still stages one (empty) chunk: the backend then
   // rejects it as FILE_EMPTY, exactly as the old whole-body path did.

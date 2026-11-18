@@ -103,9 +103,9 @@ struct LocalPreservation {
     misses: Vec<i32>,
 }
 
-/// One batched query for the whole deletion batch instead of one SELECT per
-/// id: returns the ids that still need preservation (media_path NULL, not
-/// ephemeral, a preservable kind), in the input order.
+/// Batched queries (chunked under SQLite's variable limit) instead of one
+/// SELECT per id: returns the ids that still need preservation (media_path
+/// NULL, not ephemeral, a preservable kind), in the input order.
 fn preservable_ids(conn: &rusqlite::Connection, peer_id: i64, ids: &[i32]) -> Vec<i32> {
     if ids.is_empty() {
         return Vec::new();
