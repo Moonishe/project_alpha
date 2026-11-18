@@ -94,11 +94,10 @@ describe("Chat history merge", () => {
     expect(alert?.textContent).toContain("не найден");
   });
 
-  // Known gap reported by this suite: a live edit to a row inside the fresh
-  // page window is overwritten by mergeHistoryPage's "fresh wins" rule. The
-  // test asserts the intended behaviour and is expected to fail until
-  // production distinguishes pending live edits from the stale fresh page.
-  it.fails(
+  // A live edit to a row inside the fresh page window must survive the
+  // refresh: mergeEditedMessage keeps the live edit (old.edited && !fresh.edited)
+  // and mergeHistoryPage merges the current row even inside the fresh window.
+  it(
     "keeps a live edit that landed before the fresh page resolved",
     async () => {
       const cached = deferredInvoke<Message[]>("cached_history");

@@ -438,8 +438,15 @@ export type PeerSummary = { kind: Dialog["kind"]; title: string; photoId: string
  * the network row carries deleted=false, but the DB upsert preserves the
  * flags — the UI has to match, or the chip and preserved media vanish. */
 export function mergeEditedMessage(old: Message, fresh: Message): Message {
+  // A live edit that landed AFTER the fresh snapshot was taken (old carries
+  // edited=true, the stale snapshot does not) wins over the snapshot text —
+  // otherwise a history refresh resolves over an in-flight edit and reverts it.
+  const liveEdit = old.edited && !fresh.edited;
   return {
     ...fresh,
+    text: liveEdit ? old.text : fresh.text,
+    entities: liveEdit ? old.entities : fresh.entities,
+    edited: old.edited || fresh.edited,
     deleted: old.deleted || fresh.deleted,
     deletedAt: old.deletedAt ?? fresh.deletedAt,
     mediaPath: old.mediaPath ?? fresh.mediaPath,
@@ -458,10 +465,12 @@ export function mergeEditedMessage(old: Message, fresh: Message): Message {
 /**
  * Replaces the cached head with a fresh network page without losing events
  * that arrived while the request was in flight. Both inputs are oldest first.
- * Fresh rows win content; keyed local rows supply anti-delete/media metadata.
+ * Fresh rows win content; keyed local rows supply anti-delete/media metadata
+ * and any live edit newer than the snapshot.
  */
 export function mergeHistoryPage(current: Message[], fresh: Message[]): Message[] {
   const upperBound = fresh.reduce((max, row) => Math.max(max, row.id), 0);
+  const currentById = new Map(current.map((row) => [row.id, row]));
   const rows = new Map<number, Message>();
   for (const row of current) {
     if (fresh.length === 0 || row.id > upperBound || row.deleted || row.mediaPath) {
@@ -469,7 +478,9 @@ export function mergeHistoryPage(current: Message[], fresh: Message[]): Message[
     }
   }
   for (const row of fresh) {
-    const old = rows.get(row.id);
+    // Fall back to the full current map so a live edit to a row INSIDE the
+    // fresh window (dropped above to reflect server state) still merges.
+    const old = rows.get(row.id) ?? currentById.get(row.id);
     rows.set(row.id, old ? mergeEditedMessage(old, row) : row);
   }
   return [...rows.values()].sort((a, b) => a.id - b.id);
