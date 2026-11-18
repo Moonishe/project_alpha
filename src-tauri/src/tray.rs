@@ -63,14 +63,49 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Russian plural for the unread tooltip: «1 непрочитанное сообщение»,
+/// «2 непрочитанных сообщения», «5 непрочитанных сообщений» (and the
+/// 11–14 / 111–114 exceptions that take the many form).
+fn unread_tip(n: u32) -> String {
+    let mod10 = n % 10;
+    let mod100 = n % 100;
+    let (adj, noun) = if mod10 == 1 && mod100 != 11 {
+        ("непрочитанное", "сообщение")
+    } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+        ("непрочитанных", "сообщения")
+    } else {
+        ("непрочитанных", "сообщений")
+    };
+    format!("Oxigram — {n} {adj} {noun}")
+}
+
 /// Shows the unread count in the tray tooltip.
 pub fn set_unread<R: Runtime>(app: &AppHandle<R>, unread: u32) {
     if let Some(tray) = app.tray_by_id(MAIN) {
-        let tip = match unread {
-            0 => "Oxigram".to_owned(),
-            n => format!("Oxigram — {n} непрочитанных"),
-        };
+        let tip = if unread == 0 { "Oxigram".to_owned() } else { unread_tip(unread) };
         let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unread_tip;
+
+    #[test]
+    fn unread_tooltip_uses_russian_plural_forms() {
+        assert_eq!(unread_tip(1), "Oxigram — 1 непрочитанное сообщение");
+        assert_eq!(unread_tip(2), "Oxigram — 2 непрочитанных сообщения");
+        assert_eq!(unread_tip(4), "Oxigram — 4 непрочитанных сообщения");
+        assert_eq!(unread_tip(5), "Oxigram — 5 непрочитанных сообщений");
+        assert_eq!(unread_tip(11), "Oxigram — 11 непрочитанных сообщений");
+        assert_eq!(unread_tip(14), "Oxigram — 14 непрочитанных сообщений");
+        assert_eq!(unread_tip(21), "Oxigram — 21 непрочитанное сообщение");
+        assert_eq!(unread_tip(22), "Oxigram — 22 непрочитанных сообщения");
+        assert_eq!(unread_tip(25), "Oxigram — 25 непрочитанных сообщений");
+        assert_eq!(unread_tip(100), "Oxigram — 100 непрочитанных сообщений");
+        assert_eq!(unread_tip(101), "Oxigram — 101 непрочитанное сообщение");
+        assert_eq!(unread_tip(111), "Oxigram — 111 непрочитанных сообщений");
+        assert_eq!(unread_tip(112), "Oxigram — 112 непрочитанных сообщений");
     }
 }
 

@@ -226,6 +226,12 @@ impl Resampler {
         dst: &mut [f32; MAX_DECODED],
         sink: &mut F,
     ) -> Result<(), String> {
+        // A zero rate would make `step` zero and spin forever; the demuxer
+        // should never report one, but a corrupt header must not hang a
+        // blocking thread.
+        if self.src_rate == 0 {
+            return Err("invalid source sample rate".into());
+        }
         let step = f64::from(self.src_rate) / f64::from(RATE);
         let mut produced = 0;
         // `pos` walks the source; the pair (prev, src[i]) brackets it. The
@@ -235,11 +241,18 @@ impl Resampler {
             let frac = (self.pos - self.pos.floor()) as f32;
             let s = if i == 0 { self.prev } else { src[i - 1] };
             let s = if i < src.len() { s * (1.0 - frac) + src[i] * frac } else { s };
-            // One output per ~src_rate/RATE source samples cannot overflow:
-            // upsampling at most doubles, and MAX_DECODED is twice the
-            // largest packet a demuxer hands out.
             dst[produced] = s;
             produced += 1;
+            // Upsampling multiplies the sample count (8 kHz → 48 kHz is 6×),
+            // so one packet can produce far more than MAX_DECODED samples.
+            // Flush whenever the buffer fills instead of assuming it always
+            // fits — a low-rate packet would otherwise write past `dst`.
+            if produced == dst.len() {
+                for &sample in &dst[..produced] {
+                    sink(sample)?;
+                }
+                produced = 0;
+            }
             self.pos += step;
         }
         if let Some(&last) = src.last() {
@@ -541,5 +554,37 @@ mod tests {
         assert_eq!(out.duration, 2);
         assert!(out.ogg.starts_with(b"OggS"), "output is not an OGG stream");
         assert_eq!(out.waveform.len(), 100);
+    }
+
+    #[test]
+    fn resampler_upsamples_low_rate_without_overflow() {
+        // 8 kHz → 48 kHz is 6×: a 1152-sample packet yields ~6912 output
+        // samples, more than MAX_DECODED (5760). The old fixed-buffer write
+        // panicked here; the streaming flush must feed every sample through.
+        let mut resampler = Resampler::new(8_000);
+        let src = vec![0.5f32; 1152];
+        let mut dst = [0.0f32; MAX_DECODED];
+        let mut count = 0usize;
+        resampler
+            .run(&src, &mut dst, &mut |_sample| {
+                count += 1;
+                Ok(())
+            })
+            .expect("low-rate upsampling must not overflow");
+        assert!(
+            (6900..=6925).contains(&count),
+            "expected ~6912 resampled samples, got {count}"
+        );
+    }
+
+    #[test]
+    fn resampler_rejects_zero_source_rate() {
+        let mut resampler = Resampler::new(0);
+        let src = vec![0.1f32; 100];
+        let mut dst = [0.0f32; MAX_DECODED];
+        let err = resampler
+            .run(&src, &mut dst, &mut |_| Ok(()))
+            .expect_err("a zero source rate must be rejected, not spin");
+        assert!(err.contains("sample rate"), "unexpected error: {err}");
     }
 }
