@@ -22,6 +22,8 @@ const STICKER_SIDE: i32 = 512;
 pub struct ImageSource {
     location: tl::enums::InputFileLocation,
     dc_id: Option<i32>,
+    /// Exact byte length when Telegram supplied it for this thumbnail/original.
+    expected_size: Option<usize>,
     pub width: i32,
     pub height: i32,
     /// File extension matching the image format.
@@ -35,6 +37,10 @@ impl Downloadable for ImageSource {
 
     fn dc_id(&self) -> Option<i32> {
         self.dc_id
+    }
+
+    fn size(&self) -> Option<usize> {
+        self.expected_size
     }
 }
 
@@ -171,6 +177,7 @@ pub fn avatar(peer: PeerRef, photo_id: i64) -> ImageSource {
         }
         .into(),
         dc_id: None,
+        expected_size: None,
         width: 160,
         height: 160,
         ext: "jpg",
@@ -193,15 +200,17 @@ pub fn custom_emoji(document: &tl::types::Document) -> Option<ImageSource> {
         return Some(ImageSource {
             location: location(String::new()),
             dc_id: Some(document.dc_id),
+            expected_size: usize::try_from(document.size).ok(),
             width: 100,
             height: 100,
             ext: "webp",
         });
     }
-    let (thumb_size, width, height) = pick_thumb(document.thumbs.as_deref()?)?;
+    let (thumb_size, width, height, expected_size) = pick_thumb(document.thumbs.as_deref()?)?;
     Some(ImageSource {
         location: location(thumb_size),
         dc_id: Some(document.dc_id),
+        expected_size,
         width,
         height,
         // Preview frames of emoji are WebP whatever their size type says.
@@ -217,17 +226,36 @@ pub async fn fetch(client: &Client, source: &ImageSource, path: &Path) -> Result
     while let Some(chunk) = download.next().await? {
         bytes.extend_from_slice(&chunk);
     }
-    if bytes.is_empty() {
-        return Err(UiError::new("MEDIA_EMPTY", "the picture is not available"));
-    }
+    commit_image(path, &bytes, source.expected_size)
+}
 
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+/// Validates and atomically installs a downloaded image. Every failure removes
+/// the partial file; an older complete cache entry, if any, is left untouched.
+fn commit_image(path: &Path, bytes: &[u8], expected_size: Option<usize>) -> Result<(), UiError> {
     let partial = path.with_extension("part");
-    std::fs::write(&partial, &bytes)?;
-    std::fs::rename(&partial, path)?;
-    Ok(())
+    let result = (|| {
+        if bytes.is_empty() {
+            return Err(UiError::new("MEDIA_EMPTY", "the picture is not available"));
+        }
+        if let Some(expected) = expected_size {
+            if bytes.len() != expected {
+                return Err(UiError::new(
+                    "MEDIA_INCOMPLETE",
+                    format!("picture size mismatch: expected {expected} bytes, got {}", bytes.len()),
+                ));
+            }
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&partial, bytes)?;
+        std::fs::rename(&partial, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result
 }
 
 fn photo_image(media: &tl::types::MessageMediaPhoto) -> Option<ImageSource> {
@@ -236,7 +264,7 @@ fn photo_image(media: &tl::types::MessageMediaPhoto) -> Option<ImageSource> {
     let Some(tl::enums::Photo::Photo(photo)) = &media.photo else {
         return None;
     };
-    let (thumb_size, width, height) = pick_thumb(&photo.sizes)?;
+    let (thumb_size, width, height, expected_size) = pick_thumb(&photo.sizes)?;
     Some(ImageSource {
         location: tl::types::InputPhotoFileLocation {
             id: photo.id,
@@ -246,6 +274,7 @@ fn photo_image(media: &tl::types::MessageMediaPhoto) -> Option<ImageSource> {
         }
         .into(),
         dc_id: Some(photo.dc_id),
+        expected_size,
         width,
         height,
         ext: "jpg",
@@ -316,6 +345,7 @@ fn document_info_with(media: &tl::types::MessageMediaDocument, allow_ephemeral: 
         Some(ImageSource {
             location: location(String::new()),
             dc_id: Some(document.dc_id),
+            expected_size: usize::try_from(document.size).ok(),
             width,
             height,
             ext: "webp",
@@ -326,9 +356,10 @@ fn document_info_with(media: &tl::types::MessageMediaDocument, allow_ephemeral: 
             .thumbs
             .as_deref()
             .and_then(pick_thumb)
-            .map(|(thumb_size, width, height)| ImageSource {
+            .map(|(thumb_size, width, height, expected_size)| ImageSource {
                 location: location(thumb_size),
                 dc_id: Some(document.dc_id),
+                expected_size,
                 width,
                 height,
                 ext: "jpg",
@@ -360,14 +391,24 @@ fn document_info_with(media: &tl::types::MessageMediaDocument, allow_ephemeral: 
 
 /// Picks the largest thumbnail that still fits `MAX_THUMB_SIDE`, or the
 /// smallest one when all are bigger. Returns its type and dimensions.
-fn pick_thumb(sizes: &[tl::enums::PhotoSize]) -> Option<(String, i32, i32)> {
+fn pick_thumb(sizes: &[tl::enums::PhotoSize]) -> Option<(String, i32, i32, Option<usize>)> {
     let downloadable = sizes.iter().filter_map(|size| match size {
-        tl::enums::PhotoSize::Size(s) => Some((s.r#type.clone(), s.w, s.h)),
-        tl::enums::PhotoSize::Progressive(s) => Some((s.r#type.clone(), s.w, s.h)),
+        tl::enums::PhotoSize::Size(s) => Some((
+            s.r#type.clone(),
+            s.w,
+            s.h,
+            usize::try_from(s.size).ok(),
+        )),
+        tl::enums::PhotoSize::Progressive(s) => Some((
+            s.r#type.clone(),
+            s.w,
+            s.h,
+            s.sizes.iter().max().and_then(|size| usize::try_from(*size).ok()),
+        )),
         _ => None,
     });
-    let (mut fitting, mut smallest): (Option<(String, i32, i32)>, Option<(String, i32, i32)>) =
-        (None, None);
+    type Candidate = (String, i32, i32, Option<usize>);
+    let (mut fitting, mut smallest): (Option<Candidate>, Option<Candidate>) = (None, None);
     for candidate in downloadable {
         let side = candidate.1.max(candidate.2);
         if side <= MAX_THUMB_SIDE && fitting.as_ref().is_none_or(|f| side > f.1.max(f.2)) {
@@ -407,11 +448,11 @@ mod tests {
             size("x", 800, 600),
             size("y", 1280, 960),
         ];
-        assert_eq!(pick_thumb(&sizes), Some(("x".to_owned(), 800, 600)));
+        assert_eq!(pick_thumb(&sizes), Some(("x".to_owned(), 800, 600, Some(48_000))));
 
         // Nothing fits: take the smallest rather than the multi-megabyte one.
         let big = [size("y", 1280, 960), size("w", 2560, 1920)];
-        assert_eq!(pick_thumb(&big), Some(("y".to_owned(), 1280, 960)));
+        assert_eq!(pick_thumb(&big), Some(("y".to_owned(), 1280, 960, Some(122_880))));
 
         // Inline-only previews cannot be requested from the server.
         assert_eq!(pick_thumb(&[stripped]), None);
@@ -450,6 +491,49 @@ mod tests {
         }
     }
 
+    fn temp_image_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oxigram-media-fetch-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn short_known_size_download_is_rejected_without_a_cache_hit() {
+        let dir = temp_image_dir("short");
+        let path = dir.join("photo.jpg");
+        let partial = path.with_extension("part");
+        std::fs::write(&partial, b"stale partial").unwrap();
+
+        let err = commit_image(&path, b"short", Some(12)).unwrap_err();
+        assert_eq!(err.code, "MEDIA_INCOMPLETE");
+        assert!(!path.exists(), "a short response must not become a cache hit");
+        assert!(!partial.exists(), "a failed response must not leave a partial file");
+    }
+
+    #[test]
+    fn rename_failure_removes_the_partial_image() {
+        let dir = temp_image_dir("rename");
+        let path = dir.join("photo.jpg");
+        let partial = path.with_extension("part");
+        std::fs::create_dir(&path).unwrap(); // Renaming a file over a directory fails.
+
+        commit_image(&path, b"exact", Some(5)).unwrap_err();
+        assert!(!partial.exists());
+    }
+
+    #[test]
+    fn exact_known_size_download_is_committed_atomically() {
+        let dir = temp_image_dir("exact");
+        let path = dir.join("photo.jpg");
+        commit_image(&path, b"exact", Some(5)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"exact");
+        assert!(!path.with_extension("part").exists());
+    }
+
     #[test]
     fn ttl_photo_source_exists_once_caller_allows_it() {
         let media = tl::types::MessageMediaPhoto {
@@ -476,5 +560,6 @@ mod tests {
         // must not reject the photo a second time and lose the download.
         let source = photo_image(&media).expect("TTL photo source after the caller allowed it");
         assert_eq!((source.width, source.height, source.ext), (320, 240, "jpg"));
+        assert_eq!(source.expected_size, Some(7_680));
     }
 }
