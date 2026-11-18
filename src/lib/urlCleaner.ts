@@ -37,7 +37,7 @@ interface AdGuardRule {
   domainExclude: string[];
 }
 
-type RegexGroup = { hasQuantifier: boolean; hasAlternation: boolean };
+type RegexGroup = { hasQuantifier: boolean; hasAlternation: boolean; prevUnbounded: boolean };
 
 function quantifierLength(source: string, at: number): number {
   const char = source[at];
@@ -46,23 +46,43 @@ function quantifierLength(source: string, at: number): number {
   return /^\{\d+(?:,\d*)?\}/.exec(source.slice(at))?.[0].length ?? 0;
 }
 
+/** An unbounded quantifier (`*`, `+`, open-ended `{n,}`) can repeat without
+ * limit; a bounded `{n}`/`{n,m}` or a plain atom separates two of them. */
+function isUnboundedQuantifier(source: string, at: number): boolean {
+  const char = source[at];
+  if (char === "*" || char === "+") return true;
+  return /^\{\d+,\}/.test(source.slice(at));
+}
+
 /**
- * Reject the common exponential-backtracking shapes before constructing a
- * RegExp from a remote filter. A repeated group containing either its own
- * quantifier or alternation is not needed by the bundled list and is unsafe
- * to run on an arbitrary URL on the UI thread.
+ * Reject the backtracking shapes that can freeze the UI thread before
+ * constructing a RegExp from a remote filter: a repeated group containing its
+ * own quantifier or alternation (exponential), and two adjacent unbounded
+ * quantified atoms with no mandatory separator (polynomial — O(n^3)+ for three
+ * or more, a real hang even on the 4096-char budget). Neither shape is needed
+ * by the bundled list. A bottom stack frame tracks the top level so
+ * out-of-group quantifiers are checked too.
  */
 function hasUnsafeRegexStructure(source: string): boolean {
-  const groups: RegexGroup[] = [];
+  const groups: RegexGroup[] = [
+    { hasQuantifier: false, hasAlternation: false, prevUnbounded: false },
+  ];
   let inClass = false;
   for (let i = 0; i < source.length; i++) {
     const char = source[i];
+    const group = groups[groups.length - 1];
     if (char === "\\") {
+      // An escaped atom is a separator unless it is itself quantified; that
+      // quantifier is handled at its own index below.
+      if (quantifierLength(source, i + 2) === 0) group.prevUnbounded = false;
       i++;
       continue;
     }
     if (inClass) {
-      if (char === "]") inClass = false;
+      if (char === "]") {
+        inClass = false;
+        if (quantifierLength(source, i + 1) === 0) group.prevUnbounded = false;
+      }
       continue;
     }
     if (char === "[") {
@@ -70,34 +90,54 @@ function hasUnsafeRegexStructure(source: string): boolean {
       continue;
     }
     if (char === "(") {
-      groups.push({ hasQuantifier: false, hasAlternation: false });
+      groups.push({ hasQuantifier: false, hasAlternation: false, prevUnbounded: false });
       continue;
     }
-    if (char === ")" && groups.length > 0) {
-      const group = groups.pop()!;
+    if (char === ")" && groups.length > 1) {
+      const closed = groups.pop()!;
       const repeated = quantifierLength(source, i + 1) > 0;
-      if (repeated && (group.hasQuantifier || group.hasAlternation)) return true;
+      if (repeated && (closed.hasQuantifier || closed.hasAlternation)) return true;
       const parent = groups[groups.length - 1];
-      if (parent) {
-        parent.hasQuantifier ||= group.hasQuantifier;
-        parent.hasAlternation ||= group.hasAlternation;
+      parent.hasQuantifier ||= closed.hasQuantifier;
+      parent.hasAlternation ||= closed.hasAlternation;
+      if (!repeated) {
+        parent.prevUnbounded = false;
+      } else if (isUnboundedQuantifier(source, i + 1)) {
+        if (parent.prevUnbounded) return true;
+        parent.prevUnbounded = true;
+      } else {
+        parent.prevUnbounded = false;
       }
       continue;
     }
-    const group = groups[groups.length - 1];
-    if (!group) continue;
     if (char === "|") {
       group.hasAlternation = true;
       continue;
     }
-    // The question mark in (?:...), (?=...), (?<name>...) and the other
-    // group prefixes is syntax, not a quantifier inside the group.
-    if (char === "?" && source[i - 1] === "(") continue;
+    // `?` right after `(` is a group prefix ((?:, (?=, (?<name>); right after
+    // a quantifier it is a lazy/possessive modifier. Neither is a new atom, so
+    // neither disturbs the adjacent-quantifier tracking.
+    if (
+      char === "?" &&
+      (source[i - 1] === "(" ||
+        source[i - 1] === "*" ||
+        source[i - 1] === "+" ||
+        source[i - 1] === "?" ||
+        source[i - 1] === "}")
+    ) {
+      continue;
+    }
     const length = quantifierLength(source, i);
     if (length > 0) {
+      const unbounded = isUnboundedQuantifier(source, i);
+      if (unbounded && group.prevUnbounded) return true;
+      group.prevUnbounded = unbounded;
       group.hasQuantifier = true;
       i += length - 1;
+      continue;
     }
+    // A plain unquantified atom separates two quantified ones.
+    if (quantifierLength(source, i + 1) === 0) group.prevUnbounded = false;
   }
   return false;
 }
