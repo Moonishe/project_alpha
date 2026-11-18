@@ -88,25 +88,35 @@ pub(crate) fn mark_preserved(db: &Db, path: &Path, peer_id: i64, id: i32) -> Res
     Ok(())
 }
 
-/// Copies every cached attachment that does not have a preserved file yet.
-/// A deletion must never lose the message itself just because its media failed.
-/// The session is the connection's own instance — a second `SqliteSession`
-/// on the same database would keep a second DC/peer cache that drifts.
-pub async fn copy_deleted_media(
-    client: &Client,
-    cache_dir: &Path,
+/// A durable preservation result that the caller can turn into an account-tagged
+/// `mediaPreserved` UI event after `copy_deleted_media` completes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreservedMedia {
+    pub peer_id: i64,
+    pub id: i32,
+    pub path: PathBuf,
+}
+
+struct LocalPreservation {
+    preserved: Vec<PreservedMedia>,
+    misses: Vec<i32>,
+}
+
+/// Performs the complete local anti-delete pass. No peer resolution, semaphore
+/// or network client is needed: kicked chats and unknown peers keep their cached
+/// bytes, while only genuine cache misses are returned for the network fallback.
+fn preserve_cached_candidates(
     db: &Db,
-    session: &SqliteSession,
-    downloads: &Semaphore,
+    cache_dir: &Path,
     peer_id: i64,
     message_ids: &[i32],
-) {
+) -> LocalPreservation {
     let candidates = {
         let conn = match db.lock() {
             Ok(conn) => conn,
             Err(err) => {
                 tracing::warn!("deleted media lookup failed for {peer_id}: {err}");
-                return;
+                return LocalPreservation { preserved: Vec::new(), misses: Vec::new() };
             }
         };
         message_ids
@@ -132,41 +142,80 @@ pub async fn copy_deleted_media(
             })
             .collect::<Vec<_>>()
     };
-    if candidates.is_empty() {
-        return;
+
+    let mut result = LocalPreservation { preserved: Vec::new(), misses: Vec::new() };
+    for id in candidates {
+        let Some(path) = preserve_from_cache(cache_dir, peer_id, id) else {
+            result.misses.push(id);
+            continue;
+        };
+        match mark_preserved(db, &path, peer_id, id) {
+            Ok(()) => result.preserved.push(PreservedMedia { peer_id, id, path }),
+            Err(err) => tracing::warn!(
+                "deleted media DB mark failed for {peer_id}/{id}: {} ({})",
+                err.message, err.code
+            ),
+        }
+    }
+    result
+}
+
+/// Copies every cached attachment that does not have a preserved file yet.
+/// A deletion must never lose the message itself just because its media failed.
+/// The session is the connection's own instance — a second `SqliteSession`
+/// on the same database would keep a second DC/peer cache that drifts.
+///
+/// Returns every path whose DB row was marked successfully so the updates layer
+/// can emit `mediaPreserved` events without guessing which fallbacks succeeded.
+pub async fn copy_deleted_media(
+    client: &Client,
+    cache_dir: &Path,
+    db: &Db,
+    session: &SqliteSession,
+    downloads: &Semaphore,
+    peer_id: i64,
+    message_ids: &[i32],
+) -> Vec<PreservedMedia> {
+    let LocalPreservation { mut preserved, misses } =
+        preserve_cached_candidates(db, cache_dir, peer_id, message_ids);
+    if misses.is_empty() {
+        return preserved;
     }
 
     let Some(id) = PeerId::from_bot_api_dialog_id(peer_id) else {
         tracing::warn!("deleted media peer is invalid: {peer_id}");
-        return;
+        return preserved;
     };
     let peer = match session.peer_ref(id).await {
         Ok(Some(peer)) => peer,
         Ok(None) => {
             tracing::warn!("deleted media peer is unknown: {peer_id}");
-            return;
+            return preserved;
         }
         Err(err) => {
             tracing::warn!("deleted media peer lookup failed for {peer_id}: {err}");
-            return;
+            return preserved;
         }
     };
 
-    for id in candidates {
+    for id in misses {
         let _permit = match downloads.acquire().await {
             Ok(permit) => permit,
             Err(err) => {
                 tracing::warn!("deleted media download lock failed for {peer_id}/{id}: {err}");
-                return;
+                return preserved;
             }
         };
-        if let Err(err) = copy_one(client, cache_dir, db, peer, peer_id, id).await {
-            tracing::warn!(
+        match copy_one(client, cache_dir, db, peer, peer_id, id).await {
+            Ok(Some(path)) => preserved.push(path),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(
                 "deleted media copy failed for {peer_id}/{id}: {} ({})",
                 err.message, err.code
-            );
+            ),
         }
     }
+    preserved
 }
 
 async fn copy_one(
@@ -176,11 +225,12 @@ async fn copy_one(
     peer: PeerRef,
     peer_id: i64,
     id: i32,
-) -> Result<(), UiError> {
+) -> Result<Option<PreservedMedia>, UiError> {
     // A deleted message is usually gone server-side, so the cached copy is
     // the reliable source; the network below is only a best-effort fallback.
     if let Some(path) = preserve_from_cache(cache_dir, peer_id, id) {
-        return mark_preserved(db, &path, peer_id, id);
+        mark_preserved(db, &path, peer_id, id)?;
+        return Ok(Some(PreservedMedia { peer_id, id, path }));
     }
     let message = client
         .get_messages_by_id(peer, &[id])
@@ -194,14 +244,14 @@ async fn copy_one(
         info.kind,
         "photo" | "video" | "voice" | "audio" | "sticker" | "gif" | "round"
     ) {
-        return Ok(());
+        return Ok(None);
     }
     let Some(media) = message.media() else {
-        return Ok(());
+        return Ok(None);
     };
     // Anti-delete is separate from the TTL switch: ephemeral media stays unpreserved.
     if media::is_ephemeral(&media) {
-        return Ok(());
+        return Ok(None);
     }
     let ext = info.file_ext.unwrap_or(match info.kind {
         "photo" => "jpg",
@@ -209,7 +259,7 @@ async fn copy_one(
         "voice" => "ogg",
         "audio" => "mp3",
         "sticker" => "webp",
-        _ => return Ok(()),
+        _ => return Ok(None),
     });
     let path = target_path(cache_dir, peer_id, id, ext);
     if !path.is_file() {
@@ -226,12 +276,16 @@ async fn copy_one(
         std::fs::rename(&partial, &path)?;
     }
 
-    mark_preserved(db, &path, peer_id, id)
+    mark_preserved(db, &path, peer_id, id)?;
+    Ok(Some(PreservedMedia { peer_id, id, path }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{mark_preserved, preserve_from_cache, target_path};
+    use super::{
+        LocalPreservation, PreservedMedia, mark_preserved, preserve_cached_candidates,
+        preserve_from_cache, target_path,
+    };
     use crate::store;
     use std::path::{Path, PathBuf};
 
@@ -280,6 +334,50 @@ mod tests {
         let again = preserve_from_cache(&dir, 7, 5).expect("the preserved file is found again");
         assert_eq!(again, preserved);
         assert_eq!(std::fs::read(&again).unwrap(), b"thumbnail bytes");
+    }
+
+    #[test]
+    fn local_pass_preserves_cached_rows_before_peer_resolution() {
+        let dir = temp_cache("local-first");
+        let peer_id = i64::MIN; // Invalid for PeerId: this pass must not resolve a peer at all.
+        let db = store::open(":memory:").unwrap();
+        {
+            let conn = db.lock().unwrap();
+            for id in [5, 6] {
+                conn.execute(
+                    "INSERT INTO messages(peer_id,id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,reactions,entities,duration,ephemeral)
+                     VALUES(?1,?2,'',0,'','photo',0,0,0,0,'',0,0,'[]','[]',0,0)",
+                    rusqlite::params![peer_id, id],
+                )
+                .unwrap();
+            }
+        }
+        let source = dir.join("messages").join(format!("{peer_id}_5.jpg"));
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"cached before deletion").unwrap();
+
+        // This is the complete local stage used by copy_deleted_media. It has
+        // no Client, Session or Semaphore, so an unknown peer and a forbidden
+        // network cannot prevent durable cache preservation.
+        let LocalPreservation { preserved, misses } =
+            preserve_cached_candidates(&db, &dir, peer_id, &[5, 6]);
+        let path = target_path(&dir, peer_id, 5, "jpg");
+        assert_eq!(misses, [6]);
+        assert_eq!(
+            preserved,
+            [PreservedMedia { peer_id, id: 5, path: path.clone() }]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"cached before deletion");
+        let stored: String = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT media_path FROM messages WHERE peer_id = ?1 AND id = 5",
+                [peer_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, path.to_string_lossy());
     }
 
     #[test]
