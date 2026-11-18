@@ -61,15 +61,19 @@
   let saved = $state.raw<Record<number, string>>({});
   let copied = $state(false);
   let muteError = $state("");
+  let muteBusy = $state(false);
+  let infoRetry = $state(0);
+  let visibilityVersion = $state(0);
   let viewer = $state<Message | null>(null);
   let sentinel = $state<HTMLElement>();
-  /** Bumped when the peer changes so stale responses are ignored. */
+  /** Bumped when the peer changes or unmounts so stale responses are ignored. */
   let generation = 0;
 
   $effect(() => {
     const id = peerId;
+    void infoRetry;
+    const gen = ++generation;
     let current = true;
-    generation++;
     info = null;
     seen = null;
     error = "";
@@ -78,18 +82,54 @@
     saved = {};
     viewer = null;
     muteError = "";
+    muteBusy = false;
     api.peerInfo(id).then(
       (result) => {
-        if (!current) return;
+        if (!current || gen !== generation) return;
         info = result;
       },
-      (err) => current && (error = describeError(err)),
+      (err) => {
+        if (current && gen === generation) error = describeError(err);
+      },
     );
-    api.contactLastSeen(id).then(
-      (result) => current && (seen = result),
-      () => {},
-    );
-    return () => (current = false);
+
+    // Last-seen is supplementary: do not add it to the dock's critical path.
+    // The request starts only while visible, at browser idle when available.
+    let requested = false;
+    let idleHandle: number | null = null;
+    let fallbackHandle: ReturnType<typeof setTimeout> | null = null;
+    const loadSeen = () => {
+      idleHandle = null;
+      fallbackHandle = null;
+      if (!current || requested || document.visibilityState !== "visible") return;
+      requested = true;
+      api.contactLastSeen(id).then(
+        (result) => {
+          if (current && gen === generation) seen = result;
+        },
+        () => {},
+      );
+    };
+    const scheduleSeen = () => {
+      if (!current || requested || document.visibilityState !== "visible") return;
+      if (idleHandle !== null || fallbackHandle !== null) return;
+      if (typeof window.requestIdleCallback === "function") {
+        idleHandle = window.requestIdleCallback(loadSeen, { timeout: 1000 });
+      } else {
+        fallbackHandle = setTimeout(loadSeen, 0);
+      }
+    };
+    scheduleSeen();
+    document.addEventListener("visibilitychange", scheduleSeen);
+    return () => {
+      current = false;
+      if (generation === gen) generation++;
+      document.removeEventListener("visibilitychange", scheduleSeen);
+      if (idleHandle !== null && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(idleHandle);
+      }
+      if (fallbackHandle !== null) clearTimeout(fallbackHandle);
+    };
   });
 
   const title = $derived(
@@ -149,19 +189,15 @@
     }));
   });
 
-  // Show the first tab, loaded lazily, once the info arrives.
-  $effect(() => {
-    if (tabs.length && (active === null || !tabs.some((tab) => tab.kind === active))) {
-      select(tabs[0].kind);
-    }
-  });
-
+  // Shared media is fetched only after an explicit tab selection. The tab
+  // strip itself comes from the profile summary and costs no media request.
   function select(kind: SharedKind) {
     active = kind;
     if (!pages[kind]) void loadMore(kind);
   }
 
   async function loadMore(kind: SharedKind) {
+    if (document.visibilityState !== "visible") return;
     const page = pages[kind] ?? EMPTY;
     if (page.loading || page.done) return;
     const gen = generation;
@@ -170,17 +206,24 @@
     const last = page.items.length ? page.items[page.items.length - 1].id : null;
     try {
       const batch = await api.sharedMedia(id, kind, last, 60);
-      if (gen !== generation) return;
+      if (gen !== generation || id !== peerId) return;
       const old = pages[kind] ?? EMPTY;
       pages = {
         ...pages,
         [kind]: { items: [...old.items, ...batch], done: batch.length === 0, loading: false, error: "" },
       };
     } catch (err) {
-      if (gen !== generation) return;
+      if (gen !== generation || id !== peerId) return;
       const old = pages[kind] ?? EMPTY;
-      pages = { ...pages, [kind]: { ...old, loading: false, done: true, error: describeError(err) } };
+      pages = { ...pages, [kind]: { ...old, loading: false, done: false, error: describeError(err) } };
     }
+  }
+
+  function retryPage(kind: SharedKind) {
+    const page = pages[kind] ?? EMPTY;
+    if (page.loading) return;
+    pages = { ...pages, [kind]: { ...page, done: false, error: "" } };
+    void loadMore(kind);
   }
 
   const current = $derived(active ? (pages[active] ?? EMPTY) : EMPTY);
@@ -189,7 +232,8 @@
   $effect(() => {
     const kind = active;
     void current.items.length;
-    if (!sentinel || !kind) return;
+    void visibilityVersion;
+    if (!sentinel || !kind || document.visibilityState !== "visible" || current.error) return;
     const observer = new IntersectionObserver(
       (entries) => entries.some((entry) => entry.isIntersecting) && void loadMore(kind),
       { rootMargin: "300px" },
@@ -198,17 +242,30 @@
     return () => observer.disconnect();
   });
 
+  function onvisibilitychange() {
+    if (document.visibilityState !== "visible") return;
+    visibilityVersion += 1;
+    if (active && !pages[active]) void loadMore(active);
+  }
+
   async function toggleMute() {
-    if (!info) return;
+    if (!info || muteBusy) return;
+    const id = peerId;
+    const gen = generation;
     const next = !info.muted;
+    muteBusy = true;
     muteError = "";
     info = { ...info, muted: next };
     try {
-      await api.setMuted(peerId, next);
+      await api.setMuted(id, next);
+      if (gen !== generation || id !== peerId) return;
       onmuted?.(next);
     } catch (err) {
+      if (gen !== generation || id !== peerId) return;
       if (info) info = { ...info, muted: !next };
       muteError = describeError(err);
+    } finally {
+      if (gen === generation && id === peerId) muteBusy = false;
     }
   }
 
@@ -224,11 +281,16 @@
   }
 
   async function save(message: Message) {
+    if (saved[message.id] === "Сохранение…") return;
+    const gen = generation;
+    const id = peerId;
     saved = { ...saved, [message.id]: "Сохранение…" };
     try {
       await api.saveFile(message.peerId, message.id);
+      if (gen !== generation || id !== peerId) return;
       saved = { ...saved, [message.id]: "Сохранено" };
     } catch (err) {
+      if (gen !== generation || id !== peerId) return;
       saved = { ...saved, [message.id]: describeError(err) };
     }
   }
@@ -292,7 +354,7 @@
   }
 </script>
 
-<svelte:window {onkeydown} />
+<svelte:window {onkeydown} {onvisibilitychange} />
 
 {#snippet icon(d: string)}
   <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path {d} /></svg>
@@ -308,7 +370,10 @@
   </header>
 
   {#if error}
-    <p class="error" role="alert">{error}</p>
+    <div class="error" role="alert">
+      <p>{error}</p>
+      <button class="retry" onclick={() => (infoRetry += 1)}>Повторить</button>
+    </div>
   {:else if !info}
     <p class="dim loading">Загрузка…</p>
   {:else}
@@ -327,7 +392,7 @@
     {#if canMute || (isGroupLike && shareLink)}
       <div class="actions">
         {#if canMute}
-          <button class="tile" onclick={toggleMute}>
+          <button class="tile" onclick={toggleMute} disabled={muteBusy} aria-busy={muteBusy}>
             {#if info.muted}
               {@render icon("M18 8a6 6 0 0 0-9.3-5M6.3 6.3A6 6 0 0 0 6 8c0 7-3 9-3 9h14M10.3 21a2 2 0 0 0 3.4 0M3 3l18 18")}
             {:else}
@@ -460,7 +525,12 @@
           <ul class="list">
             {#each current.items as message (message.id)}
               <li>
-                <button class="item file" onclick={() => save(message)}>
+                <button
+                  class="item file"
+                  onclick={() => save(message)}
+                  disabled={saved[message.id] === "Сохранение…"}
+                  aria-busy={saved[message.id] === "Сохранение…"}
+                >
                   <span class="ico small" style:background={active === "file" ? "hsl(205 60% 45%)" : "hsl(35 75% 48%)"}>
                     {#if active === "file"}
                       {@render icon("M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5")}
@@ -480,12 +550,17 @@
           </ul>
         {/if}
 
-        {#if current.error}<p class="error small" role="alert">{current.error}</p>{/if}
+        {#if current.error}
+          <div class="error small" role="alert">
+            <p>{current.error}</p>
+            <button class="retry" onclick={() => { if (active) retryPage(active); }}>Повторить</button>
+          </div>
+        {/if}
         {#if current.loading}<p class="dim center">Загрузка…</p>{/if}
         {#if !current.items.length && current.done && !current.error}
           <p class="dim center">Пусто</p>
         {/if}
-        {#if !current.done}<div class="sentinel" bind:this={sentinel}></div>{/if}
+        {#if !current.done && !current.error}<div class="sentinel" bind:this={sentinel}></div>{/if}
       </div>
     {/if}
   {/if}
@@ -498,7 +573,12 @@
       <button onclick={(event) => { event.stopPropagation(); viewer = null; }} aria-label="Закрыть">✕</button>
       {#if viewer.playable}
         {@const message = viewer}
-        <button class="save" onclick={(event) => { event.stopPropagation(); void save(message); }}>
+        <button
+          class="save"
+          disabled={saved[message.id] === "Сохранение…"}
+          aria-busy={saved[message.id] === "Сохранение…"}
+          onclick={(event) => { event.stopPropagation(); void save(message); }}
+        >
           {saved[message.id] ?? "Сохранить"}
         </button>
       {/if}
@@ -604,6 +684,18 @@
 
   .error.small {
     padding: 4px 16px 8px;
+    font-size: 12.5px;
+  }
+
+  .retry {
+    margin-top: 8px;
+    padding: 6px 14px;
+    border-radius: 16px;
+    background: var(--bg-input);
+    color: var(--accent);
+  }
+
+  .error.small .retry {
     font-size: 12.5px;
   }
 
