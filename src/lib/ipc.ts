@@ -468,7 +468,11 @@ export function mergeEditedMessage(old: Message, fresh: Message): Message {
  * Fresh rows win content; keyed local rows supply anti-delete/media metadata
  * and any live edit newer than the snapshot.
  */
-export function mergeHistoryPage(current: Message[], fresh: Message[]): Message[] {
+export function mergeHistoryPage(
+  current: Message[],
+  fresh: Message[],
+  liveEditedIds?: Set<number>,
+): Message[] {
   const upperBound = fresh.reduce((max, row) => Math.max(max, row.id), 0);
   const currentById = new Map(current.map((row) => [row.id, row]));
   const rows = new Map<number, Message>();
@@ -481,7 +485,16 @@ export function mergeHistoryPage(current: Message[], fresh: Message[]): Message[
     // Fall back to the full current map so a live edit to a row INSIDE the
     // fresh window (dropped above to reflect server state) still merges.
     const old = rows.get(row.id) ?? currentById.get(row.id);
-    rows.set(row.id, old ? mergeEditedMessage(old, row) : row);
+    if (old && liveEditedIds?.has(row.id)) {
+      // A live edit landed DURING this request: the current row is newer than
+      // the stale snapshot regardless of edited flags (a second edit keeps
+      // edited=true, so the boolean heuristic alone cannot establish recency).
+      // Keep the live content; take only non-text metadata from the snapshot.
+      const merged = mergeEditedMessage(old, row);
+      rows.set(row.id, { ...merged, text: old.text, entities: old.entities, edited: old.edited || merged.edited });
+    } else {
+      rows.set(row.id, old ? mergeEditedMessage(old, row) : row);
+    }
   }
   return [...rows.values()].sort((a, b) => a.id - b.id);
 }

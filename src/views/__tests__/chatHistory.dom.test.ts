@@ -122,4 +122,34 @@ describe("Chat history merge", () => {
       expect(document.body.textContent).toContain("edited live");
     },
   );
+
+  // A SECOND live edit (cached, live and stale rows all edited=true) must also
+  // survive: the boolean heuristic cannot establish recency, so the head-refresh
+  // live-edited id set protects the current content from the stale snapshot.
+  it(
+    "keeps a second live edit when cached, live and stale rows are all edited",
+    async () => {
+      const cached = deferredInvoke<Message[]>("cached_history");
+      const history = deferredInvoke<Message[]>("history");
+      const view = mountChat({ slot: "111" });
+      await settle();
+
+      cached.resolve([makeMessage(1, { text: "v1", edited: true })]);
+      await settle();
+
+      view.component.receive({
+        type: "edited",
+        message: makeMessage(1, { text: "v2 live", edited: true }),
+      });
+      await settle();
+      expect(document.body.textContent).toContain("v2 live");
+
+      // Stale snapshot still carries the first server edit (edited=true).
+      history.resolve([makeMessage(1, { text: "v1", edited: true })]);
+      await settle();
+
+      expect(document.body.textContent).toContain("v2 live");
+      expect(document.body.textContent).not.toContain(">v1<");
+    },
+  );
 });
