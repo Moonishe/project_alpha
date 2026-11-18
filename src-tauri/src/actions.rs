@@ -932,7 +932,7 @@ pub const RAW_FALLBACK_CAP: usize = 8 * 1024 * 1024;
 
 pub fn raw_body_within_cap(bytes: &[u8]) -> Result<(), UiError> {
     if bytes.len() > RAW_FALLBACK_CAP {
-        return Err(UiError::new("FILE_TOO_BIG", "stage large files in chunks"));
+        return Err(UiError::new("RAW_BODY_TOO_BIG", "stage large files in chunks"));
     }
     Ok(())
 }

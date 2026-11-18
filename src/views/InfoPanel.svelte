@@ -78,6 +78,7 @@
     seen = null;
     error = "";
     active = null;
+    allowMore = false;
     pages = {};
     saved = {};
     viewer = null;
@@ -193,16 +194,22 @@
   // strip itself comes from the profile summary and costs no media request.
   function select(kind: SharedKind) {
     active = kind;
+    allowMore = false;
     if (!pages[kind]) void loadMore(kind);
   }
 
-  /** Bound the media grid so a huge channel cannot mount thousands of cells. */
+  /** Bound the media grid so a huge channel cannot mount thousands of cells.
+   * Only the media grid is capped (it mounts a MessageImage per cell); the
+   * link/file/voice/audio lists stay unbounded. When the cap is hit an explicit
+   * "load more" button continues, so older items stay reachable. */
   const MEDIA_GRID_CAP = 1000;
+  let allowMore = $state(false);
 
   async function loadMore(kind: SharedKind) {
     if (document.visibilityState !== "visible") return;
     const page = pages[kind] ?? EMPTY;
-    if (page.loading || page.done || page.items.length >= MEDIA_GRID_CAP) return;
+    if (page.loading || page.done) return;
+    if (kind === "media" && !allowMore && page.items.length >= MEDIA_GRID_CAP) return;
     const gen = generation;
     const id = peerId;
     pages = { ...pages, [kind]: { ...page, loading: true, error: "" } };
@@ -569,7 +576,11 @@
         {#if !current.items.length && current.done && !current.error}
           <p class="dim center">Пусто</p>
         {/if}
-        {#if !current.done && !current.error}<div class="sentinel" bind:this={sentinel}></div>{/if}
+        {#if active === "media" && !allowMore && current.items.length >= MEDIA_GRID_CAP && !current.done}
+          <button class="retry" onclick={() => { allowMore = true; void loadMore("media"); }}>Показать ещё</button>
+        {:else if !current.done && !current.error}
+          <div class="sentinel" bind:this={sentinel}></div>
+        {/if}
       </div>
     {/if}
   {/if}

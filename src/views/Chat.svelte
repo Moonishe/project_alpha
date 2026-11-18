@@ -199,10 +199,11 @@
   /** Attachment kinds that are a file one can keep. */
   const SAVABLE = new Set(["photo", "video", "gif", "round", "voice", "audio", "document", "sticker"]);
   /** Audio players that were started, by message ID. */
-  let audio = $state<Record<number, { src: string; loading: boolean; error: string }>>({});
+  let audio = $state<Record<number, { src: string; loading: boolean; error: string; position: number }>>({});
   /** Only one <audio> element is mounted at a time; switching unmounts the
    * previous player and frees its buffer (the cached src string stays). */
   let activeAudioId = $state<number | null>(null);
+  let audioEl = $state<HTMLAudioElement>();
 
   /** Quick reactions offered in the message menu. */
   const QUICK = ["👍", "❤", "🔥", "😂", "😮", "😢", "🙏"];
@@ -399,15 +400,15 @@
       delete next[message.id];
       audio = next; // A failed URL must not suppress an explicit Retry click.
     }
-    audio[message.id] = { src: "", loading: true, error: "" };
+    audio[message.id] = { src: "", loading: true, error: "", position: 0 };
     activeAudioId = message.id;
     try {
       const src = message.deleted && message.mediaPath
         ? await deletedMediaUrl(message.peerId, message.id, accountSlot)
         : await messageFileUrl(message.peerId, message.id, undefined, accountSlot);
-      audio[message.id] = { src, loading: false, error: "" };
+      audio[message.id] = { src, loading: false, error: "", position: 0 };
     } catch (err) {
-      audio[message.id] = { src: "", loading: false, error: describeError(err) };
+      audio[message.id] = { src: "", loading: false, error: describeError(err), position: 0 };
     }
   }
 
@@ -1942,7 +1943,20 @@
               <div class="file">
                 {#if sound && player?.src && activeAudioId === file.id}
                   <!-- svelte-ignore a11y_media_has_caption -->
-                  <audio src={player.src} controls autoplay></audio>
+                  <audio
+                    bind:this={audioEl}
+                    src={player.src}
+                    controls
+                    autoplay
+                    ontimeupdate={() => {
+                      if (audioEl && activeAudioId === file.id) audio[file.id].position = audioEl.currentTime;
+                    }}
+                    onloadedmetadata={() => {
+                      // Restore the position lost when this message's player
+                      // was unmounted by another message taking over.
+                      if (audioEl && audioEl.currentTime === 0) audioEl.currentTime = player.position;
+                    }}
+                  ></audio>
                 {:else}
                 <button
                   class="file-icon"

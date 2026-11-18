@@ -67,12 +67,21 @@
     if (!box) return;
     const { peerId, id } = message;
     let current = true;
+    let pending = false;
     const load = () => {
-      if (loopSrc) return;
+      if (loopSrc || pending) return;
+      pending = true;
       const fn = message.deleted && message.mediaPath ? deletedMediaUrl : messageFileUrl;
       fn(peerId, id).then(
-        (url) => current && (loopSrc = url),
-        () => {},
+        (url) => {
+          pending = false;
+          // Apply only while still within the load margin (a far-release fired
+          // mid-fetch must not resurrect a released loop).
+          if (current && visible) loopSrc = url;
+        },
+        () => {
+          pending = false;
+        },
       );
     };
     const near = new IntersectionObserver(
@@ -120,15 +129,27 @@
     const generation = retry;
     const { peerId, id } = message;
     let current = true;
+    let nearState = false;
+    let pending = false;
     const load = () => {
-      if (src || failed) return;
+      if (src || failed || pending) return;
+      pending = true;
       const fn = message.deleted && message.mediaPath ? deletedMediaUrl : messageImageUrl;
       const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 1;
       fn(peerId, id)
         .then((url) => sizedImageUrl(url, width * dpr))
         .then(
-          (url) => current && generation === retry && (src = url),
-          () => current && generation === retry && (failed = true),
+          (url) => {
+            pending = false;
+            // Apply only while still within the load margin: a far-release that
+            // fired while the fetch was in flight must not leave the bubble
+            // disabled with a src that then gets cleared again.
+            if (current && generation === retry && nearState) src = url;
+          },
+          () => {
+            pending = false;
+            if (current && generation === retry) failed = true;
+          },
         );
     };
     const release = () => {
@@ -137,7 +158,8 @@
     };
     const near = new IntersectionObserver(
       (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) load();
+        nearState = entries.some((entry) => entry.isIntersecting);
+        if (nearState) load();
       },
       { rootMargin: "400px" },
     );
@@ -200,7 +222,7 @@
 >
   {#if loops && loopSrc}
     <!-- svelte-ignore a11y_media_has_caption -->
-    <video bind:this={video} src={loopSrc} muted loop playsinline preload="metadata" poster={src ?? undefined}></video>
+    <video bind:this={video} src={loopSrc} muted loop playsinline preload="auto" poster={src ?? undefined}></video>
   {:else if src}
     <img {src} alt="" draggable="false" />
   {:else if placeholder}
