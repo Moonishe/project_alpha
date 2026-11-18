@@ -474,7 +474,12 @@ pub async fn message_file(
     // the async worker right after each download, so it goes to the
     // blocking pool (fire and forget: a missed trim is caught by the next).
     let keep = path.clone();
-    tauri::async_runtime::spawn_blocking(move || trim_cache(&dir, FILE_CACHE_LIMIT, &keep));
+    tauri::async_runtime::spawn_blocking(move || {
+        // Single-flight + debounce: skip if a walk is already running; the next
+        // download's trim catches up, so concurrent downloads don't stack walks.
+        let Ok(_guard) = TRIM_RUNNING.try_lock() else { return };
+        trim_cache(&dir, FILE_CACHE_LIMIT, &keep);
+    });
     Ok(path_string(path))
 }
 
@@ -620,22 +625,45 @@ fn touch(path: &std::path::Path) {
         .and_then(|file| file.set_modified(std::time::SystemTime::now()));
 }
 
+/// An abandoned partial download older than this is reclaimed; a fresher one
+/// is still downloading and must never be evicted.
+const STALE_PART_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Single-flight guard: only one cache eviction walk runs at a time. A download
+/// that arrives mid-walk skips its trim (the next one catches up — a missed
+/// trim is harmless, the cache converges), so rapid downloads don't stack walks.
+static TRIM_RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Deletes the least recently written files in `dir` until it holds at most
-/// `limit` bytes. `keep` (the file just fetched) is never deleted.
+/// `limit` bytes. `keep` (the file just fetched) is never deleted. In-flight
+/// partial downloads (`.part`/`.oxipart`) are spared from eviction; only ones
+/// abandoned past `STALE_PART_AGE` are reclaimed.
 fn trim_cache(dir: &std::path::Path, limit: u64, keep: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut files: Vec<_> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let meta = entry.metadata().ok()?;
-            if !meta.is_file() {
-                return None;
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else { continue };
+        let path = entry.path();
+        let is_partial = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext == "part" || ext == "oxipart");
+        if is_partial {
+            // Reclaim only abandoned partials; a fresh one is still downloading.
+            if now.duration_since(modified).is_ok_and(|age| age >= STALE_PART_AGE) {
+                let _ = std::fs::remove_file(&path);
             }
-            Some((meta.modified().ok()?, meta.len(), entry.path()))
-        })
-        .collect();
+            continue;
+        }
+        files.push((modified, meta.len(), path));
+    }
     let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
     files.sort_by_key(|(modified, _, _)| *modified);
     for (_, len, path) in files {
@@ -1652,6 +1680,45 @@ mod cache_tests {
         let refreshed = path.metadata().unwrap().modified().unwrap();
         assert!(refreshed > ancient, "the hit must refresh the mtime");
         assert!(refreshed >= before_touch, "the refreshed mtime is fresh");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trim_spares_an_active_partial_download() {
+        let dir = std::env::temp_dir().join(format!("oxigram-trim-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), [0u8; 10]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("b"), [0u8; 10]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // A fresh .part is an in-flight download: eviction must never touch it.
+        std::fs::write(dir.join("active.part"), [0u8; 10]).unwrap();
+        trim_cache(&dir, 5, &dir.join("b"));
+        assert!(!dir.join("a").exists(), "the oldest final file is evicted");
+        assert!(dir.join("b").exists(), "the kept file stays");
+        assert!(dir.join("active.part").exists(), "an active download must survive eviction");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trim_reclaims_a_stale_partial_download() {
+        let dir = std::env::temp_dir().join(format!("oxigram-trim-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let abandoned = dir.join("abandoned.part");
+        std::fs::write(&abandoned, [0u8; 10]).unwrap();
+        let ancient =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&abandoned)
+            .unwrap()
+            .set_modified(ancient)
+            .unwrap();
+        // A high limit means no LRU eviction; the stale .part is reclaimed by age.
+        trim_cache(&dir, 1000, &dir.join("none"));
+        assert!(!abandoned.exists(), "an abandoned .part is reclaimed by age");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
