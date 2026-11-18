@@ -1437,59 +1437,86 @@
   }
 
   export function receive(event: ChatUiEvent) {
-    if (event.type === "readOutbox" && event.peerId === peerId) {
-      readAt = Math.floor(Date.now() / 1000);
-    }
-    if (event.type === "readInbox" && event.peerId === peerId) {
-      // Read on another device: the open chat's "new messages" pill is
-      // no longer unread.
-      unseen = 0;
-    }
-    if (event.type === "upload") {
-      uploads = uploads.map((upload) =>
-        upload.token === event.token ? { ...upload, done: event.bytes } : upload,
-      );
-      return;
-    }
-    if (event.type === "mediaPreserved") {
-      if (event.peerId === peerId) {
-        messages = messages.map((message) =>
-          message.id === event.id ? { ...message, mediaPath: event.path } : message,
+    receiveBatch([event]);
+  }
+
+  /** Applies a batch of envelopes with ONE messages rebuild: a busy group used
+   * to copy the whole history per event (edited/reactions/mediaPreserved each
+   * did messages.map). Mutate a working copy and publish once. */
+  export function receiveBatch(events: ChatUiEvent[]) {
+    const next = [...messages];
+    let changed = false;
+    let scroll = false;
+    let read = false;
+    for (const event of events) {
+      if (event.type === "readOutbox" && event.peerId === peerId) {
+        readAt = Math.floor(Date.now() / 1000);
+      } else if (event.type === "readInbox" && event.peerId === peerId) {
+        unseen = 0;
+      } else if (event.type === "upload") {
+        uploads = uploads.map((upload) =>
+          upload.token === event.token ? { ...upload, done: event.bytes } : upload,
         );
-        invalidateMessageMedia(peerId, event.id, accountSlot);
+      } else if (event.type === "mediaPreserved") {
+        if (event.peerId === peerId) {
+          const at = next.findIndex((m) => m.id === event.id);
+          if (at >= 0) {
+            next[at] = { ...next[at], mediaPath: event.path };
+            changed = true;
+          }
+          invalidateMessageMedia(peerId, event.id, accountSlot);
+        }
+      } else if (event.type === "pinned") {
+        if (event.peerId === peerId) loadPinned();
+      } else if (event.type === "message" && event.message.peerId === peerId) {
+        if (!next.some((m) => m.id === event.message.id)) {
+          next.push(event.message);
+          changed = true;
+          if (atBottom) scroll = true;
+          else unseen += 1;
+          if (!event.message.outgoing && atBottom && document.hasFocus()) read = true;
+        }
+      } else if (event.type === "edited" && event.message.peerId === peerId) {
+        const edited = event.message;
+        if (headRefreshPending) liveEditedIds.add(edited.id);
+        const at = next.findIndex((m) => m.id === edited.id);
+        if (at >= 0) {
+          next[at] = mergeEditedMessage(next[at], edited);
+          changed = true;
+        }
+      } else if (event.type === "reactions" && event.peerId === peerId) {
+        reactionVersions.set(event.id, (reactionVersions.get(event.id) ?? 0) + 1);
+        const at = next.findIndex((m) => m.id === event.id);
+        if (at >= 0) {
+          next[at] = { ...next[at], reactions: event.reactions };
+          changed = true;
+        }
+      } else if (event.type === "deleted") {
+        const here = event.peerId === peerId || (event.peerId === null && !hasOwnMessageIds(peerId));
+        if (!here) continue;
+        const gone = new Set(event.ids);
+        const deletedAt = Math.floor(Date.now() / 1000);
+        for (let i = 0; i < next.length; i++) {
+          const m = next[i];
+          if (!gone.has(m.id)) continue;
+          if (saveDeleted || m.mediaPath || burning.has(m.id)) {
+            next[i] = { ...m, deleted: true, deletedAt: m.deletedAt ?? deletedAt };
+          } else {
+            next[i] = { ...m, deleted: true, deletedAt };
+          }
+        }
+        // Remove only rows that should vanish (not preserved/anti-delete).
+        const kept = next.filter((m) => !gone.has(m.id) || saveDeleted || m.mediaPath || burning.has(m.id));
+        next.length = 0;
+        next.push(...kept);
+        changed = true;
+        const remainingSelected = [...selected].filter((id) => !gone.has(id));
+        if (remainingSelected.length !== selected.size) selected = new Set(remainingSelected);
       }
-      return;
     }
-    if (event.type === "pinned") {
-      if (event.peerId === peerId) loadPinned();
-      return;
-    }
-    if (event.type === "message" && event.message.peerId === peerId) {
-      if (!append(event.message)) return;
-      if (atBottom) scrollToBottom();
-      else unseen += 1;
-      // Reading happens only while the user is really looking at the chat.
-      if (!event.message.outgoing && atBottom && document.hasFocus()) markRead();
-    } else if (event.type === "edited" && event.message.peerId === peerId) {
-      const edited = event.message;
-      if (headRefreshPending) liveEditedIds.add(edited.id);
-      // The network row carries deleted=false; the local anti-delete
-      // bookkeeping must survive an edit (the DB upsert already preserves it
-      // — the UI has to match, or the "удалено" chip and the preserved media
-      // vanish on the first edit).
-      messages = messages.map((message) =>
-        message.id === edited.id ? mergeEditedMessage(message, edited) : message,
-      );
-    } else if (event.type === "reactions" && event.peerId === peerId) {
-      reactionVersions.set(event.id, (reactionVersions.get(event.id) ?? 0) + 1);
-      messages = messages.map((message) =>
-        message.id === event.id ? { ...message, reactions: event.reactions } : message,
-      );
-    } else if (event.type === "deleted") {
-      const here = event.peerId === peerId || (event.peerId === null && !hasOwnMessageIds(peerId));
-      if (!here) return;
-      applyDeletion(event.ids);
-    }
+    if (changed) messages = next;
+    if (scroll) scrollToBottom();
+    if (read) markRead();
   }
 
   async function sendTextPayload(

@@ -931,15 +931,18 @@
     if (mine.length === 0) return;
     const list = [...dialogs];
     listDirty = false;
+    const chatEvents: UiEvent[] = [];
     for (const { event } of mine) {
-      handleEvent(event, list);
+      handleEvent(event, list, chatEvents);
     }
     // Publish only when a mutation actually happened (typing/connection
     // batches leave the list untouched).
     if (listDirty) dialogs = list;
+    // One chat batch: the open chat rebuilds its message list once, not per event.
+    if (chatEvents.length) chat?.receiveBatch(chatEvents);
   }
 
-  function handleEvent(event: UiEvent, list: Dialog[]) {
+  function handleEvent(event: UiEvent, list: Dialog[], chatEvents: UiEvent[]) {
     if (event.type === "connection") {
       online = event.online;
       // Whatever happened while offline was missed: start from a fresh list.
@@ -963,7 +966,7 @@
         showLatestIn(list, event.message, event);
         if (!event.message.outgoing) ontyping(event.message.peerId, 0, "cancel");
       }
-      chat?.receive(event);
+      chatEvents.push(event);
     }
   }
 
