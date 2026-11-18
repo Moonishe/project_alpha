@@ -579,6 +579,10 @@
       return;
     }
     if (done && !reset) return;
+    // Cap background paging: a 10k-dialog account otherwise grows the JS list
+    // (and every rebuild's sort/filter cost) without bound. A full reset still
+    // re-syncs; the cap only stops endless auto-paging.
+    if (!reset && dialogs.length >= 2000) return;
     loading = true;
     error = "";
     // Account-switch guard: a page fetched for the previous account must not
