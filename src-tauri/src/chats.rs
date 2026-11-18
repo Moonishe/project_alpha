@@ -477,7 +477,12 @@ pub async fn message_file(
     tauri::async_runtime::spawn_blocking(move || {
         // Single-flight + debounce: skip if a walk is already running; the next
         // download's trim catches up, so concurrent downloads don't stack walks.
-        let Ok(_guard) = TRIM_RUNNING.try_lock() else { return };
+        // Recover a poisoned lock so one panic cannot disable eviction forever.
+        let _guard = match TRIM_RUNNING.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
         trim_cache(&dir, FILE_CACHE_LIMIT, &keep);
     });
     Ok(path_string(path))
