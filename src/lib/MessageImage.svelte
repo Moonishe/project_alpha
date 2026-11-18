@@ -45,6 +45,17 @@
   let loopSrc = $state<string | null>(null);
   let video = $state<HTMLVideoElement>();
   let visible = $state(false);
+  let pageVisible = $state(true);
+
+  // IntersectionObserver alone keeps reporting "visible" while the window is
+  // hidden, so looping media would keep decoding off-screen. Follow the page
+  // visibility too and pause everything when the window is hidden.
+  $effect(() => {
+    const update = () => (pageVisible = document.visibilityState === "visible");
+    update();
+    document.addEventListener("visibilitychange", update);
+    return () => document.removeEventListener("visibilitychange", update);
+  });
 
   $effect(() => {
     if (!loops) {
@@ -56,29 +67,42 @@
     if (!box) return;
     const { peerId, id } = message;
     let current = true;
-    const observer = new IntersectionObserver(
+    const load = () => {
+      if (loopSrc) return;
+      const fn = message.deleted && message.mediaPath ? deletedMediaUrl : messageFileUrl;
+      fn(peerId, id).then(
+        (url) => current && (loopSrc = url),
+        () => {},
+      );
+    };
+    const near = new IntersectionObserver(
       (entries) => {
         visible = entries.some((entry) => entry.isIntersecting);
-        if (visible && !loopSrc) {
-          const load = message.deleted && message.mediaPath ? deletedMediaUrl : messageFileUrl;
-          load(peerId, id).then(
-            (url) => current && (loopSrc = url),
-            () => {},
-          );
-        }
+        if (visible) load();
       },
       { rootMargin: "100px" },
     );
-    observer.observe(box);
+    // A paused <video> still holds its decoded buffer, so release it once the
+    // bubble is well off-screen (hysteresis: load at 100px, release at 300px).
+    // The poster stays; re-entering the near margin reloads the loop.
+    const far = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) loopSrc = null;
+      },
+      { rootMargin: "300px" },
+    );
+    near.observe(box);
+    far.observe(box);
     return () => {
       current = false;
-      observer.disconnect();
+      near.disconnect();
+      far.disconnect();
     };
   });
 
   $effect(() => {
     if (!video) return;
-    if (loops && visible) video.play().catch(() => {});
+    if (loops && visible && pageVisible) video.play().catch(() => {});
     else video.pause();
   });
 
@@ -87,28 +111,41 @@
   let retry = $state(0);
   const wanted = $derived(settings.autoloadImages || asked);
 
-  // Download only when the picture scrolls near the viewport.
+  // Download only when the picture scrolls near the viewport, and release it
+  // again well off-screen so a long scrollback does not retain every decoded
+  // picture. The stripped placeholder shows instantly; re-entry reloads from
+  // the disk cache (hysteresis: load at 400px, release at 800px).
   $effect(() => {
     if (!box || !wanted) return;
     const generation = retry;
     const { peerId, id } = message;
     let current = true;
-    const observer = new IntersectionObserver(
+    const load = () => {
+      if (src || failed) return;
+      const fn = message.deleted && message.mediaPath ? deletedMediaUrl : messageImageUrl;
+      fn(peerId, id).then(
+        (url) => current && generation === retry && (src = url),
+        () => current && generation === retry && (failed = true),
+      );
+    };
+    const near = new IntersectionObserver(
       (entries) => {
-        if (!entries.some((entry) => entry.isIntersecting)) return;
-        observer.disconnect();
-        const load = message.deleted && message.mediaPath ? deletedMediaUrl : messageImageUrl;
-        load(peerId, id).then(
-          (url) => current && generation === retry && (src = url),
-          () => current && generation === retry && (failed = true),
-        );
+        if (entries.some((entry) => entry.isIntersecting)) load();
       },
       { rootMargin: "400px" },
     );
-    observer.observe(box);
+    const far = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) src = null;
+      },
+      { rootMargin: "800px" },
+    );
+    near.observe(box);
+    far.observe(box);
     return () => {
       current = false;
-      observer.disconnect();
+      near.disconnect();
+      far.disconnect();
     };
   });
 
@@ -155,7 +192,7 @@
 >
   {#if loops && loopSrc}
     <!-- svelte-ignore a11y_media_has_caption -->
-    <video bind:this={video} src={loopSrc} muted loop playsinline preload="auto" poster={src ?? undefined}></video>
+    <video bind:this={video} src={loopSrc} muted loop playsinline preload="metadata" poster={src ?? undefined}></video>
   {:else if src}
     <img {src} alt="" draggable="false" />
   {:else if placeholder}
