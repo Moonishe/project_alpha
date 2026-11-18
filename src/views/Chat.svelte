@@ -200,6 +200,9 @@
   const SAVABLE = new Set(["photo", "video", "gif", "round", "voice", "audio", "document", "sticker"]);
   /** Audio players that were started, by message ID. */
   let audio = $state<Record<number, { src: string; loading: boolean; error: string }>>({});
+  /** Only one <audio> element is mounted at a time; switching unmounts the
+   * previous player and frees its buffer (the cached src string stays). */
+  let activeAudioId = $state<number | null>(null);
 
   /** Quick reactions offered in the message menu. */
   const QUICK = ["👍", "❤", "🔥", "😂", "😮", "😢", "🙏"];
@@ -384,13 +387,20 @@
 
   async function play(message: Message) {
     const current = audio[message.id];
-    if (current?.loading || current?.src) return;
+    if (current?.loading) return;
+    if (current?.src) {
+      // Re-activate the cached player: its element unmounted when another
+      // message took over the single shared player.
+      activeAudioId = message.id;
+      return;
+    }
     if (current?.error) {
       const next = { ...audio };
       delete next[message.id];
       audio = next; // A failed URL must not suppress an explicit Retry click.
     }
     audio[message.id] = { src: "", loading: true, error: "" };
+    activeAudioId = message.id;
     try {
       const src = message.deleted && message.mediaPath
         ? await deletedMediaUrl(message.peerId, message.id, accountSlot)
@@ -1930,7 +1940,7 @@
               {@const saving = saves[file.id]}
               {@const savable = SAVABLE.has(file.kind)}
               <div class="file">
-                {#if sound && player?.src}
+                {#if sound && player?.src && activeAudioId === file.id}
                   <!-- svelte-ignore a11y_media_has_caption -->
                   <audio src={player.src} controls autoplay></audio>
                 {:else}
