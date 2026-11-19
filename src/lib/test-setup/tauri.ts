@@ -53,6 +53,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showResultsBeforeVoting: true,
   unlimitedPins: false,
   showSeconds: false,
+  lazyAccounts: false,
   proxyUrl: "",
 };
 

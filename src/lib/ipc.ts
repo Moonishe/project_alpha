@@ -77,6 +77,7 @@ export type AppSettings = {
   showResultsBeforeVoting: boolean;
   unlimitedPins: boolean;
   showSeconds: boolean;
+  lazyAccounts: boolean;
   proxyUrl: string;
 };
 

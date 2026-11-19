@@ -65,6 +65,11 @@ unlimitedPins: boolean,
  */
 showSeconds: boolean, 
 /**
+ * Keep only the active account fully connected; inactive accounts refresh
+ * unread on a sweep (opt-in RAM saving, off by default).
+ */
+lazyAccounts: boolean,
+/**
  * A Socks5 proxy every connection goes through, `host:port` (empty:
  * direct connection).
  */

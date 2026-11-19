@@ -69,6 +69,7 @@ export function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings 
     showResultsBeforeVoting: true,
     unlimitedPins: false,
     showSeconds: false,
+    lazyAccounts: false,
     proxyUrl: "",
     ...overrides,
   };
