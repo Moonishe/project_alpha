@@ -339,7 +339,7 @@
     key:
       | "ghostRead" | "ghostTyping" | "ghostOnline" | "saveDeleted" | "saveTtl" | "cacheRemovedChats"
       | "stripTrackingOnOpen" | "stripTrackingOnPaste" | "dateOfForwardedMsg"
-      | "showResultsBeforeVoting" | "unlimitedPins" | "showSeconds",
+      | "showResultsBeforeVoting" | "unlimitedPins" | "showSeconds" | "lazyAccounts",
     value: boolean,
   ) {
     try {
@@ -1369,6 +1369,17 @@
           />
         </label>
       {/each}
+      <label class="pref">
+        <span class="pref-text">
+          <span>Неактивные аккаунты — без live-соединения</span>
+          <span class="dim">Экономит 2–4 МБ на аккаунт, но их уведомления из трея и живой unread приходят только periodic sweep; отправку перед переключением может не завершиться.</span>
+        </span>
+        <input
+          type="checkbox"
+          checked={privacy?.lazyAccounts ?? false}
+          onchange={(event) => toggleSetting("lazyAccounts", event.currentTarget.checked)}
+        />
+      </label>
     </div>
     <div class="actions">
       <button class="ghost" onclick={closeOverlays}>Закрыть</button>

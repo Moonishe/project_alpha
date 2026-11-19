@@ -30,6 +30,14 @@ and the WebView is destroyed: Oxigram keeps receiving messages from the tray
 for about 5 MB. Every additional online account costs about 2–4 MB — no
 extra WebView appears.
 
+By default every account stays online and rings from the tray. An optional
+«Экономия памяти» toggle (`lazyAccounts`, off by default) keeps only the active
+account fully connected; inactive accounts hold no live connection and their
+unread badges refresh on a periodic sweep. This saves the 2–4 MB per inactive
+account but trades away their real-time tray notifications and live unread, and
+an in-flight send started just before switching accounts may not complete.
+Enable it only if you prefer the smaller footprint over always-on badges.
+
 <div align="center">
   <img src="docs/memory.svg" width="680" alt="Memory use: 71 MB with the window open, 55 MB minimized, 5 MB in the tray, 4 MB when started with the system">
 </div>
