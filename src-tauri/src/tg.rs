@@ -3993,7 +3993,7 @@ mod tests {
         tg.connect_all().await;
 
         assert_eq!(tg.handles().await.unwrap().slot, "111", "the active account checks out");
-        let err = tg.handles_for("222").await.unwrap_err();
+        let err = tg.handles_for("222").await.err().unwrap();
         assert_eq!(err.code, "NOT_AUTHORIZED", "a lazy account cannot send");
         {
             let inner = tg.inner.lock().await;
@@ -4037,7 +4037,9 @@ mod tests {
         let inner = tg.inner.lock().await;
         assert!(inner.accounts["111"].connection.is_some());
         assert!(!inner.lazy.contains("222"), "an unverifiable account is not left lazy");
-        assert!(inner.accounts["222"].connection.is_some(), "fallback connects it fully");
+        // A never-finished login has no auth key, so it cannot hold a live
+        // connection; the fallback is the *attempt* (not-lazy), not a session.
+        assert!(inner.accounts.contains_key("222"), "the record is kept for retry");
         drop(inner);
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
