@@ -379,7 +379,10 @@
     });
     return () => rowObserver?.disconnect();
   });
-  // Observe the rows currently mounted in the window (after DOM update).
+  // Observe the rows currently mounted in the window (after DOM update), and
+  // unobserve rows that left the window so the observer does not retain their
+  // detached DOM subtrees (which would defeat the bounded-memory goal).
+  const observedRows = new Set<Element>();
   $effect(() => {
     void windowed.start;
     void windowed.end;
@@ -387,7 +390,18 @@
     const box = content;
     if (!obs || !box) return;
     void tick().then(() => {
-      box.querySelectorAll<HTMLElement>("[data-key]").forEach((el) => obs.observe(el));
+      for (const el of [...observedRows]) {
+        if (!box.contains(el)) {
+          obs.unobserve(el);
+          observedRows.delete(el);
+        }
+      }
+      box.querySelectorAll<HTMLElement>("[data-key]").forEach((el) => {
+        if (!observedRows.has(el)) {
+          observedRows.add(el);
+          obs.observe(el);
+        }
+      });
     });
   });
 
@@ -580,7 +594,10 @@
     const target = items.find((item) => item.parts.some((part) => part.id === id));
     const element = target && content?.querySelector<HTMLElement>(`[data-key="${target.key}"]`);
     if (!element) return false;
-    element.scrollIntoView({ block: "center", behavior: "smooth" });
+    // Instant (not smooth): revealFull re-windows around the post-scroll
+    // scrollTop synchronously; a smooth animation would land against the
+    // full-height layout and then be re-windowed around the pre-scroll position.
+    element.scrollIntoView({ block: "center", behavior: "auto" });
     element.classList.add("flash");
     setTimeout(() => element.classList.remove("flash"), 1300);
     return true;
