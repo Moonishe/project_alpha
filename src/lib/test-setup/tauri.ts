@@ -64,6 +64,7 @@ export function resetTauriMock(): void {
   const fallbacks: [string, Resolver][] = [
     ["get_settings", () => ({ ...DEFAULT_SETTINGS })],
     ["allowed_reactions", () => null],
+    ["search_people", () => []],
     ["chat_receipts", () => []],
     ["shared_media", () => []],
     ["cached_history", () => []],

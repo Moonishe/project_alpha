@@ -146,7 +146,7 @@
     const timer = setTimeout(() => {
       api.searchPeople(needle).then(
         (list) => {
-          if (live && sequence === searchSequence) people = list;
+          if (live && sequence === searchSequence) people = list ?? [];
         },
         () => {},
       );
