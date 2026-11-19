@@ -29,6 +29,11 @@ use crate::store::chats::{self as cache, MessageRow, Presence};
 const BATCH_WINDOW: Duration = Duration::from_millis(30);
 const MAX_BATCH: usize = 100;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// A message older than this is catch-up replay, not live news. Switching back
+/// to an account after a lazy period (E1) replays everything it missed while
+/// offline; a toast per stale message would spam the user. Live messages arrive
+/// with date ≈ now, so they always pass this gate unchanged.
+const NOTIFY_MAX_AGE_SECS: i64 = 60;
 
 /// One live event, tagged with the account (slot) it belongs to. The window
 /// shows the active account's events and uses the others' only for badges
@@ -434,11 +439,39 @@ fn changed_unread(event: &UiEvent) -> bool {
     )
 }
 
+/// Whether an incoming message is fresh enough to ring. Catch-up replay can
+/// deliver messages minutes or hours old (the account was lazy/offline); only
+/// recent ones deserve a toast. A future date (clock skew) counts as fresh, so
+/// a slightly-ahead server never silences a live message.
+fn message_is_fresh(date: i64, now: i64) -> bool {
+    date >= now - NOTIFY_MAX_AGE_SECS
+}
+
+/// The incoming messages of a batch that are fresh enough to notify, in arrival
+/// order. This is the catch-up age-gate: grammers replays the offline difference
+/// through the SAME stream as live updates (no phase marker), so freshness by
+/// `message.date` is what separates a stale replay from live news. Non-message
+/// events are ignored here (only new messages ring).
+fn fresh_message_notifications(events: &[UiEvent], now: i64) -> Vec<(&MessageRow, &PeerSummary)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            UiEvent::Message { message, peer } if message_is_fresh(message.date, now) => {
+                Some((message, peer))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn notify_new(ui: &UiSink, db: &Db, events: &[UiEvent]) {
-    for event in events {
-        if let UiEvent::Message { message, peer } = event {
-            ui.notify(db, message, peer, &message.sender_name);
-        }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // Skip stale catch-up replays; live fresh messages ring exactly as before.
+    for (message, peer) in fresh_message_notifications(events, now) {
+        ui.notify(db, message, peer, &message.sender_name);
     }
 }
 
@@ -1778,5 +1811,40 @@ mod tests {
         }
         assert_eq!(targets, vec![(7, vec![1, 2, 4]), (8, vec![3])]);
         assert!(super::deletion_targets(&conn, &[]).is_empty());
+    }
+
+    /// Item 4 — catch-up age-gate: switching back after a lazy period replays
+    /// stale messages; only fresh ones (<= 60s old) may ring. Live fresh
+    /// messages pass unchanged; non-message events never notify.
+    #[test]
+    fn catch_up_notifications_skip_stale_messages() {
+        let now = 1_700_000_000i64;
+        let peer = PeerSummary { kind: "user".into(), title: "Ann".into(), photo_id: None };
+        let msg = |id: i32, date: i64| UiEvent::Message {
+            message: MessageRow { date, ..row(id, "hi") },
+            peer: peer.clone(),
+        };
+        let events = vec![
+            msg(1, now - 120),                      // stale catch-up: skip
+            msg(2, now - 5),                        // live fresh: ring
+            msg(3, now - NOTIFY_MAX_AGE_SECS),      // boundary: ring
+            msg(4, now - NOTIFY_MAX_AGE_SECS - 1),  // just over: skip
+            msg(5, now + 10),                       // clock skew ahead: ring
+            UiEvent::Connection { online: true },   // not a message: ignored
+        ];
+        let ids: Vec<i32> = fresh_message_notifications(&events, now)
+            .iter()
+            .map(|(message, _)| message.id)
+            .collect();
+        assert_eq!(ids, vec![2, 3, 5], "only fresh messages ring; stale catch-up is skipped");
+    }
+
+    #[test]
+    fn message_freshness_boundary_and_clock_skew() {
+        let now = 1_700_000_000i64;
+        assert!(message_is_fresh(now, now), "a just-arrived message is fresh");
+        assert!(message_is_fresh(now - NOTIFY_MAX_AGE_SECS, now), "the 60s boundary still rings");
+        assert!(!message_is_fresh(now - NOTIFY_MAX_AGE_SECS - 1, now), "older than 60s is stale");
+        assert!(message_is_fresh(now + 30, now), "a future date (clock skew) counts as fresh");
     }
 }

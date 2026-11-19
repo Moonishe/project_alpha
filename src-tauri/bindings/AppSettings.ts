@@ -50,6 +50,13 @@ showResultsBeforeVoting: boolean,
  */
 unlimitedPins: boolean, 
 /**
+ * Connect only the active account at startup; the other signed-in
+ * accounts stay lazy (no live connection or update task) and their
+ * unread is swept from SQLite. Opt-in RAM saving: off (the default)
+ * keeps every account fully live so all of them ring from the tray.
+ */
+lazyAccounts: boolean, 
+/**
  * Show seconds in message timestamps.
  */
 showSeconds: boolean, 
