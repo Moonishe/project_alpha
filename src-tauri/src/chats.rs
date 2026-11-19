@@ -495,6 +495,10 @@ pub async fn message_file(
     // Full-file downloads share the thumbnail semaphore so opening many videos
     // at once cannot stack unbounded 4-worker chunk pumps.
     let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
+    // A logout during the fetch must not let this task recreate the erased tree.
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
     // Download under another name so an interrupted file is never played.
@@ -559,6 +563,9 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
     // receipt — "burning" one would only hide the row until the next sync.
     if !message.outgoing() && peer.id.kind() == PeerKind::Channel {
         return Err(UiError::new("MEDIA_NOT_BURNABLE", "channel posts cannot be burned manually"));
+    }
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
     let mut preserved_path: Option<String> = None;
     if tg.settings.get().save_ttl {
@@ -874,6 +881,9 @@ pub async fn save_file(
     let name = file_name(&info.file_name, info.kind, info.file_ext, message_id);
 
     let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
     std::fs::create_dir_all(&dir)?;
     let path = unique_path(&dir, &name);
     let partial = path.with_extension(format!(
