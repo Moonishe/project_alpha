@@ -45,6 +45,11 @@ pub struct AppSettings {
     pub show_results_before_voting: bool,
     /// Pin unlimited chats locally: no server RPC, this device only.
     pub unlimited_pins: bool,
+    /// Connect only the active account at startup; the other signed-in
+    /// accounts stay lazy (no live connection or update task) and their
+    /// unread is swept from SQLite. Opt-in RAM saving: off (the default)
+    /// keeps every account fully live so all of them ring from the tray.
+    pub lazy_accounts: bool,
     /// Show seconds in message timestamps.
     pub show_seconds: bool,
     /// A Socks5 proxy every connection goes through, `host:port` (empty:
@@ -56,7 +61,8 @@ impl Default for AppSettings {
     /// Privacy switches stay off until the user opts in; the display
     /// features ship on (tracking protection only removes junk parameters,
     /// it never changes where a link goes). Local pins stay off: they
-    /// change sync semantics, so they are opt-in.
+    /// change sync semantics, so they are opt-in. Lazy accounts stay off
+    /// too: trading live notifications for RAM is a power-user choice.
     fn default() -> Self {
         Self {
             ghost_read: false,
@@ -70,6 +76,7 @@ impl Default for AppSettings {
             date_of_forwarded_msg: true,
             show_results_before_voting: true,
             unlimited_pins: false,
+            lazy_accounts: false,
             show_seconds: true,
             proxy_url: String::new(),
         }
@@ -108,6 +115,7 @@ impl AppSettings {
                 self.show_results_before_voting = value
             }
             "unlimited_pins" | "unlimitedPins" => self.unlimited_pins = value,
+            "lazy_accounts" | "lazyAccounts" => self.lazy_accounts = value,
             "show_seconds" | "showSeconds" => self.show_seconds = value,
             _ => return Err(UiError::new("SETTING_UNKNOWN", "unknown setting")),
         }
@@ -366,6 +374,7 @@ mod tests {
         assert!(!fresh.save_ttl);
         assert!(!fresh.cache_removed_chats);
         assert!(!fresh.unlimited_pins);
+        assert!(!fresh.lazy_accounts, "lazy accounts are opt-in: off keeps every account live");
         assert!(fresh.strip_tracking_on_open);
         assert!(fresh.strip_tracking_on_paste);
         assert!(fresh.date_of_forwarded_msg);
@@ -432,6 +441,7 @@ mod tests {
         assert!(loaded.show_seconds, "missing new keys take their defaults");
         assert!(loaded.strip_tracking_on_open);
         assert!(!loaded.unlimited_pins);
+        assert!(!loaded.lazy_accounts, "an older file gains lazyAccounts off (full connect)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -466,6 +476,12 @@ mod tests {
         assert!(!seconds.show_seconds);
         let pins = settings.set("unlimited_pins", true).expect("snake_case key");
         assert!(pins.unlimited_pins);
+        // Lazy accounts accept both spellings and persist like the rest.
+        let lazy = settings.set("lazyAccounts", true).expect("camelCase key");
+        assert!(lazy.lazy_accounts);
+        assert!(Settings::new(dir.clone()).get().lazy_accounts, "the choice survives a reload");
+        let lazy_off = settings.set("lazy_accounts", false).expect("snake_case key");
+        assert!(!lazy_off.lazy_accounts);
         let tracking = settings.set("stripTrackingOnPaste", false).expect("camelCase key");
         assert!(!tracking.strip_tracking_on_paste);
 
