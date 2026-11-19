@@ -94,9 +94,10 @@ pub fn run() {
             );
             accounts.set_app(app.handle().clone());
             app.manage(accounts);
-            // Connect every account right away, not when the window first
-            // asks: started into the tray there is no window, yet new
-            // messages should still ring — from all of them.
+            // Connect the active account right away, not when the window first
+            // asks: started into the tray there is no window, yet its new
+            // messages should still ring. E1: the other accounts stay lazy (no
+            // live connection); their unread is swept from SQLite below.
             let handle = app.handle().clone();
             tg::spawn_logged("connect-all", async move {
                 handle.state::<tg::Telegram>().connect_all().await;
@@ -115,6 +116,25 @@ pub fn run() {
                         use tauri::Manager;
                         if let Some(tg) = handle.try_state::<tg::Telegram>() {
                             tg.checkpoint_caches();
+                        }
+                    })
+                    .await;
+                }
+            });
+            // E1: lazy (inactive) accounts hold no live connection, so their
+            // unread reaches the tray only through a read-only sweep of their
+            // SQLite. Recompute every 60s as a safety net under the event-driven
+            // sweeps — no network, and the blocking pool keeps the worker free.
+            let handle = app.handle().clone();
+            tg::spawn_logged("lazy-unread-sweep", async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    interval.tick().await;
+                    let handle = handle.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        use tauri::Manager;
+                        if let Some(tg) = handle.try_state::<tg::Telegram>() {
+                            tg.recompute_unread();
                         }
                     })
                     .await;

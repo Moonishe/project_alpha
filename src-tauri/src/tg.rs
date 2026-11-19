@@ -1,5 +1,9 @@
-//! Multi-account manager: every signed-in account keeps its own connection
-//! and update task, all online at once.
+//! Multi-account manager: the ACTIVE account keeps a live connection and
+//! update task; the other signed-in accounts stay lazy (E1) — no pool, no
+//! update task — to bound steady-state RAM. Their unread is swept from SQLite
+//! (read-only) so the tray total stays fresh, and switching back reconnects
+//! them. AyuMode (ghost read/typing/online) applies to the active account only;
+//! a lazy account holds no client and sends nothing.
 //!
 //! `grammers_client::Client` is a cheap, thread-safe handle; all network I/O
 //! for one account is driven by one background task (`SenderPoolRunner::run`).
@@ -195,6 +199,12 @@ struct Inner {
     adding: Option<String>,
     /// Guards the throttled unread recompute (see `refresh_unread`).
     unread_checked: Option<std::time::Instant>,
+    /// E1: slots demoted to lazy — signed-in accounts that hold NO live
+    /// connection or update task. Their unread is swept from SQLite (read-only)
+    /// instead, and a switch back reconnects them. Kept under the manager lock
+    /// so the update supervisor reads it atomically with the account state and
+    /// stands down rather than rebuilding a connection we intentionally dropped.
+    lazy: std::collections::HashSet<String>,
 }
 
 /// What the chat commands need; cheap to clone out of the lock so network
@@ -714,6 +724,7 @@ impl Accounts {
                 active: String::new(),
                 adding: None,
                 unread_checked: None,
+                lazy: std::collections::HashSet::new(),
             }),
             app: OnceLock::new(),
             window_channel: std::sync::Mutex::new(None),
@@ -740,27 +751,62 @@ impl Accounts {
         let _ = self.app.set(app);
     }
 
-    /// Connects every account found on disk, so all of them are online (and
-    /// ringing) from the start — with the window closed to the tray too.
+    /// Connects the accounts found on disk. E1: only the ACTIVE account is
+    /// fully connected (live updates, ghost-online, notifications); the other
+    /// signed-in accounts stay lazy — no pool, no update task — and their unread
+    /// is swept from SQLite by `recompute_unread` (see the periodic timer in
+    /// `lib.rs`). An account whose auth cannot be verified falls back to the old
+    /// full connect, so nothing about a missing/broken session changes behavior.
     pub async fn connect_all(&self) {
+        let slots = self.known_slots();
         let Some(app) = self.app.get().cloned() else {
-            // No app handle (tests): the sequential path, as before.
+            // No app handle (tests): the sequential path, as before, but only
+            // the active account (and any unverifiable one) is connected.
             let mut inner = self.inner.lock().await;
-            for slot in self.known_slots() {
-                let account = self.ensure_account(&mut inner, &slot);
-                if account.connection.is_none() {
-                    let _ = self.current_for(&mut inner, &slot).await;
-                }
+            for slot in &slots {
+                self.ensure_account(&mut inner, slot);
             }
             self.pick_active(&mut inner);
+            let active = inner.active.clone();
+            for slot in &slots {
+                let already = inner
+                    .accounts
+                    .get(slot)
+                    .is_some_and(|account| account.connection.is_some());
+                if already {
+                    continue;
+                }
+                if *slot == active || !self.can_stay_lazy(slot) {
+                    let _ = self.current_for(&mut inner, slot).await;
+                } else {
+                    inner.lazy.insert(slot.clone());
+                }
+            }
             updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
             return;
         };
-        // Parallel startup: each account's server round-trips run outside
-        // the manager lock, so N accounts cost one round-trip of latency,
-        // not N.
+        // Decide who connects and who stays lazy UNDER the lock (file reads
+        // only, no network), then run the active account's server round-trips
+        // OUTSIDE it so a dead proxy cannot freeze startup.
+        let connect_slots = {
+            let mut inner = self.inner.lock().await;
+            for slot in &slots {
+                self.ensure_account(&mut inner, slot);
+            }
+            self.pick_active(&mut inner);
+            let active = inner.active.clone();
+            let mut connect = Vec::new();
+            for slot in &slots {
+                if *slot == active || !self.can_stay_lazy(slot) {
+                    connect.push(slot.clone());
+                } else {
+                    inner.lazy.insert(slot.clone());
+                }
+            }
+            connect
+        };
         let mut tasks = Vec::new();
-        for slot in self.known_slots() {
+        for slot in connect_slots {
             let app = app.clone();
             tasks.push(spawn_logged("connect-slot", async move {
                 use tauri::Manager;
@@ -777,6 +823,31 @@ impl Accounts {
         updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
     }
 
+    /// E1: whether an inactive account can safely stay lazy at startup. It must
+    /// be a normal signed-in account: an identity file beside a database that
+    /// actually carries an auth key. Anything missing/unreadable (no file, no
+    /// database, no key, a corrupt page) returns false so the caller falls back
+    /// to the old full connect. Read-only, no network, no migration.
+    fn can_stay_lazy(&self, slot: &str) -> bool {
+        let home = account_dir(&self.data_dir, slot);
+        if read_account_file(&home).is_none() {
+            return false;
+        }
+        let Ok(db) = store::open_light(home.join(DB_FILE)) else {
+            return false;
+        };
+        let Ok(conn) = db.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT COUNT(*) FROM dc_option WHERE auth_key IS NOT NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count > 0)
+        .unwrap_or(false)
+    }
+
     /// One account's startup path: prepare the connection under the lock,
     /// ask the server OUTSIDE it, store the result under the lock again.
     /// The interactive path (`current_for`) holds the lock across its
@@ -787,6 +858,11 @@ impl Accounts {
             // A departed account (logged out / forgotten while a retry or
             // supervisor waited) must never have its directory recreated.
             let inner = self.inner.lock().await;
+            // E1: a lazy account stays offline on purpose; a retry/supervisor
+            // must not revive it. Promotion goes through accounts_switch.
+            if inner.lazy.contains(slot) {
+                return;
+            }
             if !inner.accounts.contains_key(slot) && !self.known_slots().contains(&slot.to_owned()) {
                 return;
             }
@@ -968,6 +1044,12 @@ impl Accounts {
         let mut inner = self.inner.lock().await;
         if !inner.accounts.contains_key(slot) && !self.known_slots().contains(&slot.to_owned()) {
             return Err(UiError::new("NOT_AUTHORIZED", "not signed in"));
+        }
+        // E1: a lazy account holds no connection. Checking it out would build a
+        // half-connection (a pool with no identity) and let an inactive account
+        // send; it must be promoted through accounts_switch first.
+        if inner.lazy.contains(slot) {
+            return Err(UiError::new("NOT_AUTHORIZED", "account is not connected"));
         }
         let ui = Arc::clone(&self.ensure_account(&mut inner, slot).ui);
         let connection = self.connect(&mut inner, slot)?;
@@ -1272,11 +1354,24 @@ impl Accounts {
             UiState::Ready { me } => me.id.to_string(),
             _ => slot.to_owned(),
         };
+        let previous = inner.active.clone();
         inner.active = committed.clone();
+        // E1: the promoted account is live again (current_for connected it and
+        // start_updates cleared the flag; clear it here too for the cached-me
+        // and mid-login paths that do not reach start_updates).
+        inner.lazy.remove(committed.as_str());
+        // E1: demote the previous active to lazy — drop its connection/update
+        // task but keep its record and database for the unread sweep.
+        if previous != committed && !previous.is_empty() {
+            self.demote_to_lazy(&mut inner, &previous).await;
+        }
         self.sync_window_active(&inner);
         // The choice outlives the run: the app reopens into this account.
         self.settings.set_active_slot(&committed);
         *self.dialog_cursor.lock().await = None;
+        // The tray total now spans the newly-live account and the demoted one's
+        // cached unread; recompute so it is correct immediately after a switch.
+        self.refresh_unread(&mut inner);
         Ok(state)
     }
 
@@ -2094,6 +2189,10 @@ impl Accounts {
     /// Starts (or restarts) the update task of a connected, authorized
     /// account.
     fn start_updates(&self, inner: &mut Inner, slot: &str) {
+        // E1: a live update task is the definition of "not lazy". Clear the flag
+        // up front (before the mutable account borrow below) so every promotion
+        // path — switch, startup, supervisor rebuild — retires it.
+        inner.lazy.remove(slot);
         let Some(account) = inner.accounts.get_mut(slot) else {
             return;
         };
@@ -2187,6 +2286,11 @@ impl Accounts {
                     let mut inner = tg.inner.lock().await;
                     // Gone (logout) or renamed (adopt): nothing to revive.
                     if !inner.accounts.contains_key(&slot_owned) {
+                        return;
+                    }
+                    // E1: demoted to lazy on an account switch — stay offline;
+                    // its unread is swept from SQLite instead. Do not rebuild.
+                    if inner.lazy.contains(&slot_owned) {
                         return;
                     }
                     // Someone already rebuilt a live task: stand down.
@@ -2337,6 +2441,29 @@ impl Accounts {
         // drop the rest (the Db first of all): closing the SQLite files is
         // what lets Windows rename (or delete) the directory afterwards.
         let _ = pool_task.await;
+    }
+
+    /// E1: demote a ready account to lazy — stop its network tasks and drop the
+    /// open handles, but keep its record, sink and on-disk data so the unread
+    /// sweep still counts it and a later switch reconnects it. A login in
+    /// progress (or an identity-less connection) is never demoted: that falls
+    /// back to the current behavior rather than orphaning the login step.
+    async fn demote_to_lazy(&self, inner: &mut Inner, slot: &str) {
+        let ready = inner.accounts.get(slot).is_some_and(|account| {
+            matches!(account.login, Login::Idle)
+                && account
+                    .connection
+                    .as_ref()
+                    .is_some_and(|connection| connection.me.is_some())
+        });
+        if !ready {
+            return;
+        }
+        // Mark BEFORE the teardown: the update task's supervisor wakes on the
+        // abort and reads this flag under the same manager lock, so it stands
+        // down instead of rebuilding the connection we just dropped.
+        inner.lazy.insert(slot.to_owned());
+        self.disconnect(inner, slot).await;
     }
 
     /// Drops `slot`'s connection and erases everything tied to the account.
@@ -3711,6 +3838,207 @@ mod tests {
         assert!(tg.known_slots().contains(&"111".to_owned()));
         assert_eq!(std::fs::read(&config).unwrap(), b"block", "the config is untouched");
 
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- E1: multi-account lazy connect --------------------------------
+
+    /// A signed-in account on disk (auth key + identity + cached dialogs),
+    /// ready to be connected or swept without a network.
+    fn seed_ready_account(data: &Path, slot: &str, id: i64) {
+        let home = account_dir(data, slot);
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        write_account_file(&home, &account_file(id, slot)).unwrap();
+        let db = store::open(home.join(DB_FILE)).unwrap();
+        seed_dialogs(&db);
+    }
+
+    /// Startup fully connects ONLY the active account; the others stay lazy
+    /// (no pool/update task) but keep their record and on-disk data.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_connects_only_the_active_account() {
+        let dir = tree("e1-startup");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        seed_ready_account(&data, "111", 111);
+        seed_ready_account(&data, "222", 222);
+        tg.settings.set_active_slot("111");
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 111, name: "Alice".into(), ..Default::default() });
+        }
+
+        tg.connect_all().await;
+
+        let inner = tg.inner.lock().await;
+        assert_eq!(inner.active, "111");
+        assert!(inner.accounts["111"].connection.is_some(), "the active account is live");
+        assert!(inner.accounts["222"].connection.is_none(), "an inactive account holds no connection");
+        assert!(inner.lazy.contains("222"), "the inactive account is marked lazy");
+        assert!(!inner.lazy.contains("111"));
+        drop(inner);
+        // The lazy account's data is untouched on disk.
+        assert!(account_dir(&data, "222").join(DB_FILE).is_file());
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lazy account's cached unread still reaches the tray total through the
+    /// read-only sweep (no connection, no network).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lazy_account_unread_is_counted_by_the_sweep() {
+        let dir = tree("e1-sweep");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        seed_ready_account(&data, "111", 111);
+        seed_ready_account(&data, "222", 222);
+        tg.settings.set_active_slot("111");
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 111, name: "Alice".into(), ..Default::default() });
+        }
+        tg.connect_all().await;
+
+        // 2 unmuted unread per account; muted excluded.
+        assert_eq!(tg.unread_total(), 4, "the lazy account's unread is swept from SQLite");
+        assert_eq!(tg.other_slots_unread(), 2, "the tray's other-slots part counts the lazy account");
+        let list = tg.accounts_list();
+        let bob = list.iter().find(|a| a.slot == "222").unwrap();
+        assert_eq!(bob.unread, 2);
+        assert!(!bob.online, "a lazy account is offline");
+
+        // recompute_unread (the periodic timer's call) sweeps the lazy account
+        // into the tray total. Bypass the 1s throttle so the sweep really runs.
+        crate::mem::UNREAD.store(0, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut inner = tg.inner.lock().await;
+            inner.unread_checked = None;
+        }
+        tg.recompute_unread();
+        assert_eq!(crate::mem::UNREAD.load(std::sync::atomic::Ordering::Relaxed), 4);
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Switching promotes the target (live connection, lazy flag cleared) and
+    /// demotes the previous active to lazy WITHOUT erasing its data; switching
+    /// back re-promotes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn switch_promotes_target_and_demotes_previous() {
+        let dir = tree("e1-switch");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        seed_ready_account(&data, "111", 111);
+        seed_ready_account(&data, "222", 222);
+        tg.settings.set_active_slot("111");
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 111, name: "Alice".into(), ..Default::default() });
+        }
+        tg.connect_all().await;
+
+        // Promote 222.
+        tg.test_net.lock().unwrap().me = Some(Me { id: 222, name: "Bob".into(), ..Default::default() });
+        let state = tg.accounts_switch("222").await.unwrap();
+        assert!(matches!(&state, UiState::Ready { me } if me.id == 222));
+        {
+            let inner = tg.inner.lock().await;
+            assert_eq!(inner.active, "222");
+            assert!(inner.accounts["222"].connection.is_some(), "the target is live");
+            assert!(!inner.lazy.contains("222"));
+            assert!(inner.accounts["111"].connection.is_none(), "the previous active is demoted");
+            assert!(inner.lazy.contains("111"));
+        }
+        // Demotion keeps the data and the unread total.
+        assert!(account_dir(&data, "111").join(DB_FILE).is_file());
+        assert_eq!(tg.unread_total(), 4);
+
+        // Switch back: 111 re-promotes, 222 demotes.
+        tg.test_net.lock().unwrap().me = Some(Me { id: 111, name: "Alice".into(), ..Default::default() });
+        tg.accounts_switch("111").await.unwrap();
+        {
+            let inner = tg.inner.lock().await;
+            assert_eq!(inner.active, "111");
+            assert!(inner.accounts["111"].connection.is_some());
+            assert!(!inner.lazy.contains("111"));
+            assert!(inner.accounts["222"].connection.is_none());
+            assert!(inner.lazy.contains("222"));
+        }
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lazy (inactive) account cannot be checked out for sending: it holds no
+    /// connection, so an inactive account sends nothing. The active one checks
+    /// out normally, and no half-connection is built for the lazy slot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lazy_account_cannot_be_checked_out_to_send() {
+        let dir = tree("e1-send");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        seed_ready_account(&data, "111", 111);
+        seed_ready_account(&data, "222", 222);
+        tg.settings.set_active_slot("111");
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 111, name: "Alice".into(), ..Default::default() });
+        }
+        tg.connect_all().await;
+
+        assert_eq!(tg.handles().await.unwrap().slot, "111", "the active account checks out");
+        let err = tg.handles_for("222").await.unwrap_err();
+        assert_eq!(err.code, "NOT_AUTHORIZED", "a lazy account cannot send");
+        {
+            let inner = tg.inner.lock().await;
+            assert!(inner.accounts["222"].connection.is_none(), "no half-connection is built");
+        }
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fallback: an account whose auth cannot be verified (no auth key on disk)
+    /// is connected fully at startup, exactly as before — never left lazy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn account_without_auth_falls_back_to_full_connect() {
+        let dir = tree("e1-fallback");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        seed_ready_account(&data, "111", 111);
+        // 222 has an identity file but NO auth key (a never-finished login).
+        let home222 = account_dir(&data, "222");
+        std::fs::create_dir_all(&home222).unwrap();
+        write_account_file(&home222, &account_file(222, "222")).unwrap();
+        {
+            let db = store::open(home222.join(DB_FILE)).unwrap();
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
+            conn.execute(
+                "INSERT INTO dc_option (dc_id, ipv4, ipv6, auth_key) VALUES (2, '127.0.0.1:443', '', NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        tg.settings.set_active_slot("111");
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 111, name: "Alice".into(), ..Default::default() });
+        }
+
+        tg.connect_all().await;
+
+        let inner = tg.inner.lock().await;
+        assert!(inner.accounts["111"].connection.is_some());
+        assert!(!inner.lazy.contains("222"), "an unverifiable account is not left lazy");
+        assert!(inner.accounts["222"].connection.is_some(), "fallback connects it fully");
+        drop(inner);
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
     }
