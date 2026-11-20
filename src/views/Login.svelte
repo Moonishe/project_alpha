@@ -172,7 +172,11 @@
   </form>
 
   <div class="links">
-    {#if login.stage !== "needPhone"}
+    {#if login.stage === "needPhone"}
+      <button class="link" type="button" disabled={busy} onclick={() => run(api.loginQr)}>
+        Войти по QR-коду
+      </button>
+    {:else}
       <button class="link" type="button" disabled={busy} onclick={() => run(api.backToPhone)}>
         Другой номер
       </button>

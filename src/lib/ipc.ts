@@ -669,6 +669,7 @@ export const api = {
   submitPassword: (password: string) =>
     invoke<UiState>("submit_password", { password }),
   backToPhone: () => invoke<UiState>("back_to_phone"),
+  loginQr: () => invoke<UiState>("login_qr"),
   qrRefresh: () => invoke<UiState>("qr_refresh"),
   checkQr: () => invoke<UiState>("check_qr"),
   signOut: () => invoke<UiState>("sign_out"),

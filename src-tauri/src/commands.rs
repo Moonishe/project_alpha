@@ -86,6 +86,12 @@ pub async fn back_to_phone(tg: State<'_, Telegram>) -> Reply {
     tg.back_to_phone().await
 }
 
+/// Back to the QR flow from the phone form.
+#[tauri::command]
+pub async fn login_qr(tg: State<'_, Telegram>) -> Reply {
+    tg.login_qr().await
+}
+
 /// Replaces the QR code on screen with a fresh token.
 #[tauri::command]
 pub async fn qr_refresh(tg: State<'_, Telegram>) -> Reply {
