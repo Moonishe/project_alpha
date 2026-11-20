@@ -51,6 +51,7 @@
   import VoiceRecorder from "../lib/VoiceRecorder.svelte";
   import { showToast } from "../lib/notify.svelte";
   import { openMenu, type MenuItem } from "../lib/menu.svelte";
+  import { offWindowStrippedIds } from "../lib/ramLighten";
   import { foreignLayerOpen, modalOpen } from "../lib/overlay";
   import {
     cleanTextUrls,
@@ -367,6 +368,45 @@
       bottomPad: Math.max(0, total - cum[end]),
       list: items.slice(start, end),
     };
+  });
+
+  // --- RAM: release the stripped placeholder off-window --------------------
+  // The base64 `stripped` JPEG is the fattest per-row payload. Rows outside the
+  // rendered window keep their id/text/deleted flags (quotes, selection and
+  // anti-delete need them) but drop the placeholder; MessageImage loads the
+  // real picture on re-entry, so the placeholder is only an instant nicety.
+  // Deep history only, and one O(n) pass per ~100 scrolled rows.
+  const LIGHTEN_MIN_ROWS = 600;
+  const LIGHTEN_MARGIN = 200;
+  let lightenStart = -1;
+  let lightenEnd = -1;
+  $effect(() => {
+    const { start, end } = windowed;
+    if (messages.length <= LIGHTEN_MIN_ROWS) return;
+    if (
+      lightenStart >= 0 &&
+      Math.abs(start - lightenStart) < 100 &&
+      Math.abs(end - lightenEnd) < 100
+    ) {
+      return;
+    }
+    lightenStart = start;
+    lightenEnd = end;
+    const list = windowed.list;
+    if (list.length === 0) return;
+    const firstParts = list[0].parts;
+    const lastParts = list[list.length - 1].parts;
+    const firstId = firstParts[0]?.id ?? 0;
+    const lastId = lastParts[lastParts.length - 1]?.id ?? firstId;
+    const release = new Set(
+      offWindowStrippedIds(messages, { firstId, lastId }, LIGHTEN_MARGIN),
+    );
+    if (release.size === 0) return;
+    for (const message of messages) {
+      // `$state.raw` is shallow: this frees bytes on rows that are not mounted
+      // and does not invalidate the keyed derived maps (stripped is not keyed).
+      if (release.has(message.id)) message.stripped = null;
+    }
   });
 
   let rowObserver: ResizeObserver | null = null;

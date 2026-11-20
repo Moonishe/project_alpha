@@ -1,0 +1,36 @@
+import { describe, expect, it } from "vitest";
+import { offWindowStrippedIds } from "./ramLighten";
+
+function rows(count: number, stripped = "AAAA") {
+  return Array.from({ length: count }, (_, index) => ({ id: index + 1, stripped }));
+}
+
+describe("off-window stripped release", () => {
+  it("lists only rows beyond the margin on either side of the window", () => {
+    // Window 4..6, margin 1 → keep 3..7, release 1,2 and 8..10.
+    expect(offWindowStrippedIds(rows(10), { firstId: 4, lastId: 6 }, 1)).toEqual([
+      1, 2, 8, 9, 10,
+    ]);
+  });
+
+  it("keeps everything inside the margin", () => {
+    expect(offWindowStrippedIds(rows(10), { firstId: 4, lastId: 6 }, 5)).toEqual([]);
+  });
+
+  it("ignores rows that have no placeholder or already released it", () => {
+    const list = [
+      { id: 1, stripped: null },
+      { id: 2, stripped: undefined },
+      { id: 3, stripped: "AAAA" },
+    ];
+    expect(offWindowStrippedIds(list, { firstId: 9, lastId: 9 }, 0)).toEqual([3]);
+  });
+
+  it("does not touch text, ids or order — it only reads", () => {
+    const list = rows(3).map((row) => ({ ...row, text: `message ${row.id}` }));
+    offWindowStrippedIds(list, { firstId: 2, lastId: 2 }, 0);
+    expect(list.map((row) => row.id)).toEqual([1, 2, 3]);
+    expect(list.map((row) => row.text)).toEqual(["message 1", "message 2", "message 3"]);
+    expect(list.every((row) => row.stripped === "AAAA")).toBe(true);
+  });
+});
