@@ -22,12 +22,20 @@ describe("deleted-media poster policy", () => {
     }
   });
 
+  it("covers other video containers and animated stickers", () => {
+    for (const ext of ["avi", "flv", "3gp", "mpg", "wmv"]) {
+      expect(skipsPosterFetch({ ...base, mediaPath: `C:/kept/7_1.${ext}` })).toBe(true);
+    }
+    expect(skipsPosterFetch({ ...base, kind: "sticker", mediaPath: "C:/kept/7_1.webm" })).toBe(true);
+    expect(skipsPosterFetch({ ...base, kind: "sticker", mediaPath: "C:/kept/7_1.webp" })).toBe(false);
+  });
+
   it("never touches live media", () => {
     expect(skipsPosterFetch({ ...base, deleted: false })).toBe(false);
   });
 
   it("never touches non-playable kinds", () => {
-    for (const kind of ["photo", "document", "voice", "audio", "sticker"]) {
+    for (const kind of ["photo", "document", "voice", "audio"]) {
       expect(skipsPosterFetch({ ...base, kind })).toBe(false);
     }
   });

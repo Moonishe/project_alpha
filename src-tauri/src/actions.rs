@@ -762,22 +762,39 @@ async fn copy_resend(
     to_peer_id: i64,
     destination: PeerRef,
 ) -> Result<Vec<MessageRow>, UiError> {
-    let source_messages = match handles.client.get_messages_by_id(source, ids).await {
-        Ok(list) => list,
-        Err(err) => return Err(UiError::from(err)),
-    };
+    let allow_ttl = tg.settings.get().save_ttl;
+    // get_messages_by_id takes at most 100 ids per request.
+    let mut source_messages = Vec::new();
+    for chunk in ids.chunks(100) {
+        match handles.client.get_messages_by_id(source, chunk).await {
+            Ok(list) => source_messages.extend(list),
+            Err(err) => return Err(UiError::from(err)),
+        }
+    }
     let mut rows = Vec::new();
-    let mut unsupported = false;
+    let mut first_error: Option<UiError> = None;
     for message in source_messages.into_iter().flatten() {
-        match copy_resend_one(handles, &message, to_peer_id, destination).await? {
-            CopyPlan::Row(row) => {
+        match copy_resend_one(handles, &message, to_peer_id, destination, allow_ttl).await {
+            Ok(CopyPlan::Row(row)) => {
                 schedule_send_offline(tg, handles);
                 rows.push(row);
             }
-            CopyPlan::Unsupported => unsupported = true,
+            // Skipped kinds (polls, service, TTL media with saving off) are
+            // reported by the caller as a row-count shortfall; a per-message
+            // failure must not abort copies that already went out, or a retry
+            // would duplicate them.
+            Ok(CopyPlan::Unsupported) => {}
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
         }
     }
-    if rows.is_empty() && unsupported {
+    if rows.is_empty() {
+        if let Some(err) = first_error {
+            return Err(err);
+        }
         return Err(UiError::new(
             "FORWARD_UNSUPPORTED",
             "this content cannot be copied out of a restricted channel",
@@ -793,11 +810,19 @@ async fn copy_resend_one(
     message: &Message,
     to_peer_id: i64,
     destination: PeerRef,
+    allow_ttl: bool,
 ) -> Result<CopyPlan, UiError> {
     let tl::enums::Message::Message(raw) = &message.raw else {
         // MessageEmpty / MessageService (pins, joins, calls) are not content.
         return Ok(CopyPlan::Unsupported);
     };
+    // A view-once item must not become a permanent message while the user's
+    // "save disappearing media" switch is off.
+    if let Some(media) = message.media() {
+        if crate::media::is_ephemeral(&media) && !allow_ttl {
+            return Ok(CopyPlan::Unsupported);
+        }
+    }
     let text = raw.message.clone();
     let entities: Vec<tl::enums::MessageEntity> = raw.entities.clone().unwrap_or_default();
 
@@ -1523,7 +1548,10 @@ pub fn prune_staging() {
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !name.starts_with("oxigram-upload-") || !name.ends_with(".part") {
+        let staging = name.starts_with("oxigram-upload-") && name.ends_with(".part");
+        // Copy-resend also stages a full media file in the temp dir.
+        let copy = name.starts_with("oxigram-copy-");
+        if !staging && !copy {
             continue;
         }
         let stale = entry
