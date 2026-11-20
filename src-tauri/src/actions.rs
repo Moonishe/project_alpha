@@ -710,11 +710,16 @@ pub async fn forward(
         allow_paid_stars: None,
         suggested_post: None,
     };
-    let response = invoke_accepted(
-        || handles.client.invoke(&request),
-        || schedule_send_offline(tg, &handles),
-    )
-    .await?;
+    let response = match handles.client.invoke(&request).await {
+        Ok(response) => response,
+        // Telegram refuses the forward from a channel that forbids saving its
+        // content; a member can still read it, so copy-and-resend instead.
+        Err(err) if forwards_restricted(&err) => {
+            return copy_resend(tg, &handles, source, ids, to_peer_id, destination).await;
+        }
+        Err(err) => return Err(err.into()),
+    };
+    schedule_send_offline(tg, &handles);
     let ids = match classify_send_response(response, &random_ids) {
         SendEcho::Ids(ids) => ids,
         SendEcho::Short(short) => vec![short.id],
@@ -725,6 +730,279 @@ pub async fn forward(
     let rows = fetch_message_rows(&handles, destination, &ids, to_peer_id).await;
     cache_sent_rows(&handles, &rows);
     Ok(rows)
+}
+
+/// Telegram refused the forward because the source channel forbids saving its
+/// content ("noforwards").
+fn forwards_restricted(err: &grammers_client::InvocationError) -> bool {
+    matches!(
+        err,
+        grammers_client::InvocationError::Rpc(rpc) if rpc.name == "CHAT_FORWARDS_RESTRICTED"
+    )
+}
+
+enum CopyPlan {
+    Row(MessageRow),
+    Unsupported,
+}
+
+/// Copy-and-resend for a channel that forbids forwarding. Telegram refuses the
+/// forward RPC but still lets a member read the messages, so each one is
+/// downloaded and sent as a NEW message (no forward header). Re-uploading with
+/// the source document's own attributes keeps the kind (voice stays voice, a
+/// round note stays round, sticker and audio tags survive), and the text /
+/// caption carries its original entities verbatim instead of a lossy markup
+/// re-parse. Content with no re-sendable media (polls, locations, contacts,
+/// dice, service messages) is skipped and reported, never silently dropped.
+async fn copy_resend(
+    tg: &Telegram,
+    handles: &crate::tg::Handles,
+    source: PeerRef,
+    ids: &[i32],
+    to_peer_id: i64,
+    destination: PeerRef,
+) -> Result<Vec<MessageRow>, UiError> {
+    let source_messages = match handles.client.get_messages_by_id(source, ids).await {
+        Ok(list) => list,
+        Err(err) => return Err(UiError::from(err)),
+    };
+    let mut rows = Vec::new();
+    let mut unsupported = false;
+    for message in source_messages.into_iter().flatten() {
+        match copy_resend_one(handles, &message, to_peer_id, destination).await? {
+            CopyPlan::Row(row) => {
+                schedule_send_offline(tg, handles);
+                rows.push(row);
+            }
+            CopyPlan::Unsupported => unsupported = true,
+        }
+    }
+    if rows.is_empty() && unsupported {
+        return Err(UiError::new(
+            "FORWARD_UNSUPPORTED",
+            "this content cannot be copied out of a restricted channel",
+        ));
+    }
+    Ok(rows)
+}
+
+/// Download one source message (or none, for text) and re-send it to the
+/// destination as a new message.
+async fn copy_resend_one(
+    handles: &crate::tg::Handles,
+    message: &Message,
+    to_peer_id: i64,
+    destination: PeerRef,
+) -> Result<CopyPlan, UiError> {
+    let tl::enums::Message::Message(raw) = &message.raw else {
+        // MessageEmpty / MessageService (pins, joins, calls) are not content.
+        return Ok(CopyPlan::Unsupported);
+    };
+    let text = raw.message.clone();
+    let entities: Vec<tl::enums::MessageEntity> = raw.entities.clone().unwrap_or_default();
+
+    // A link preview is still an ordinary text message; the preview itself is
+    // not copied (Telegram rebuilds it).
+    let media = match raw.media.as_ref() {
+        None | Some(tl::enums::MessageMedia::WebPage(_)) => None,
+        Some(tl::enums::MessageMedia::Photo(_)) => {
+            let Some(media) = message.media() else {
+                return Ok(CopyPlan::Unsupported);
+            };
+            Some(MediaCopy::Photo(media))
+        }
+        Some(tl::enums::MessageMedia::Document(doc)) => {
+            let Some(tl::enums::Document::Document(document)) = doc.document.as_ref() else {
+                return Ok(CopyPlan::Unsupported);
+            };
+            // Re-use the source's own attributes (minus the filename, which the
+            // upload helper derives from the uploaded name) so voice/round/
+            // sticker/audio identity survives the re-upload.
+            let attributes: Vec<tl::enums::DocumentAttribute> = document
+                .attributes
+                .iter()
+                .filter(|attribute| !matches!(attribute, tl::enums::DocumentAttribute::Filename(_)))
+                .cloned()
+                .collect();
+            let Some(media) = message.media() else {
+                return Ok(CopyPlan::Unsupported);
+            };
+            Some(MediaCopy::Document {
+                media,
+                mime: document.mime_type.clone(),
+                attributes,
+            })
+        }
+        // Polls, locations, contacts, dice, games: no re-sendable media.
+        _ => return Ok(CopyPlan::Unsupported),
+    };
+
+    let Some(media) = media else {
+        return send_text_copy(handles, destination, to_peer_id, text, entities).await;
+    };
+    let info = crate::media::describe(message);
+    let kind = info.kind;
+    if media.size().map(|size| size as u64).unwrap_or(0) > MAX_SEND_BYTES as u64 {
+        return Err(UiError::new("FILE_TOO_BIG", "the file is too big"));
+    }
+    let ext = info.file_ext.unwrap_or("bin");
+    let path = copy_temp_path(i64::from(raw.id), ext);
+    let downloaded = match &media {
+        MediaCopy::Photo(inner) | MediaCopy::Document { media: inner, .. } => {
+            crate::chats::download_to(&handles.client, inner, &path, |_| {}).await
+        }
+    };
+    if let Err(err) = downloaded {
+        let _ = std::fs::remove_file(&path);
+        return Err(err);
+    }
+    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    if size == 0 {
+        let _ = std::fs::remove_file(&path);
+        return Err(UiError::new("FILE_EMPTY", "the media could not be downloaded"));
+    }
+    let name = if info.file_name.is_empty() {
+        format!("file.{ext}")
+    } else {
+        info.file_name.clone()
+    };
+    let token = format!("copy-{}-{}", raw.id, generate_random_ids(1)[0]);
+    let uploaded = upload_source(
+        handles,
+        &name,
+        &token,
+        UploadSource::Staged { path: &path, size },
+    )
+    .await;
+    let _ = std::fs::remove_file(&path);
+    let uploaded = uploaded?;
+    let raw_media = match media {
+        MediaCopy::Photo(_) => raw_uploaded_photo(uploaded),
+        MediaCopy::Document { mime, attributes, .. } => {
+            raw_uploaded_document(uploaded, mime, attributes)
+        }
+    };
+    let random_id = generate_random_ids(1)[0];
+    let request = send_media_request(&destination, raw_media, &text, &entities, random_id);
+    let response = handles.client.invoke(&request).await.map_err(UiError::from)?;
+    let mut pending = accepted_pending_row(to_peer_id, random_id, text.clone(), None);
+    pending.kind = kind.to_owned();
+    pending.file_name = info.file_name.clone();
+    pending.file_size = info.file_size;
+    pending.playable = info.file_ext.is_some();
+    pending.duration = info.duration;
+    let input = grammers_client::message::InputMessage::new()
+        .text(text.clone())
+        .fmt_entities(entities.clone());
+    let row = resolve_single_message(
+        handles, destination, to_peer_id, random_id, response, input, pending,
+    )
+    .await;
+    cache_sent_rows(handles, std::slice::from_ref(&row));
+    Ok(CopyPlan::Row(row))
+}
+
+/// Which preserved file a copy needs, plus what makes it a document.
+enum MediaCopy {
+    Photo(grammers_client::media::Media),
+    Document {
+        media: grammers_client::media::Media,
+        mime: String,
+        attributes: Vec<tl::enums::DocumentAttribute>,
+    },
+}
+
+impl MediaCopy {
+    fn size(&self) -> Option<usize> {
+        match self {
+            MediaCopy::Photo(media) | MediaCopy::Document { media, .. } => media.size(),
+        }
+    }
+}
+
+/// A text-only copy: the exact text and entities, no forward header.
+async fn send_text_copy(
+    handles: &crate::tg::Handles,
+    destination: PeerRef,
+    to_peer_id: i64,
+    text: String,
+    entities: Vec<tl::enums::MessageEntity>,
+) -> Result<CopyPlan, UiError> {
+    let random_id = generate_random_ids(1)[0];
+    let request = tl::functions::messages::SendMessage {
+        no_webpage: false,
+        silent: false,
+        background: false,
+        clear_draft: false,
+        peer: (&destination).into(),
+        reply_to: None,
+        message: text.clone(),
+        random_id,
+        reply_markup: None,
+        entities: (!entities.is_empty()).then_some(entities.clone()),
+        schedule_date: None,
+        schedule_repeat_period: None,
+        send_as: None,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_floodskip: false,
+        allow_paid_stars: None,
+        suggested_post: None,
+        rich_message: None,
+    };
+    let response = handles.client.invoke(&request).await.map_err(UiError::from)?;
+    let pending = accepted_pending_row(to_peer_id, random_id, text.clone(), None);
+    let input = grammers_client::message::InputMessage::new()
+        .text(text)
+        .fmt_entities(entities);
+    let row = resolve_single_message(
+        handles, destination, to_peer_id, random_id, response, input, pending,
+    )
+    .await;
+    cache_sent_rows(handles, std::slice::from_ref(&row));
+    Ok(CopyPlan::Row(row))
+}
+
+/// A unique temp path for one downloaded copy.
+fn copy_temp_path(id: i64, ext: &str) -> std::path::PathBuf {
+    let token = generate_random_ids(1)[0].unsigned_abs();
+    std::env::temp_dir().join(format!("oxigram-copy-{id}-{token}.{ext}"))
+}
+
+/// `messages.sendMedia` carrying the copied caption and its exact entities.
+fn send_media_request(
+    destination: &PeerRef,
+    media: tl::enums::InputMedia,
+    text: &str,
+    entities: &[tl::enums::MessageEntity],
+    random_id: i64,
+) -> tl::functions::messages::SendMedia {
+    tl::functions::messages::SendMedia {
+        silent: false,
+        background: false,
+        clear_draft: false,
+        peer: destination.into(),
+        reply_to: None,
+        media,
+        message: text.to_owned(),
+        random_id,
+        reply_markup: None,
+        entities: (!entities.is_empty()).then_some(entities.to_vec()),
+        schedule_date: None,
+        schedule_repeat_period: None,
+        send_as: None,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_floodskip: false,
+        allow_paid_stars: None,
+        suggested_post: None,
+    }
 }
 
 /// Same scheme as grammers' private random-id generator: a nanosecond stamp
@@ -1961,6 +2239,24 @@ mod tests {
         stage_chunk, staging_path, upload_metadata, validate_album_items,
         OutgoingFile,
     };
+
+    #[test]
+    fn forwards_restricted_matches_only_the_restricted_error() {
+        let restricted = grammers_client::InvocationError::Rpc(grammers_client::sender::RpcError {
+            code: 400,
+            name: "CHAT_FORWARDS_RESTRICTED".into(),
+            value: None,
+            caused_by: None,
+        });
+        assert!(super::forwards_restricted(&restricted));
+        let other = grammers_client::InvocationError::Rpc(grammers_client::sender::RpcError {
+            code: 400,
+            name: "MESSAGE_EMPTY".into(),
+            value: None,
+            caused_by: None,
+        });
+        assert!(!super::forwards_restricted(&other));
+    }
 
     fn updates_response(updates: Vec<grammers_client::tl::enums::Update>) -> grammers_client::tl::enums::Updates {
         grammers_client::tl::types::Updates {
