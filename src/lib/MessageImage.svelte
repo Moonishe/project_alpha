@@ -3,6 +3,7 @@
   import { deletedMediaUrl, formatDuration, messageFileUrl, messageImageUrl, sizedImageUrl, type Message } from "./ipc";
   import { settings } from "./settings.svelte";
   import { strippedBytes, strippedToJpegUrl } from "./stripped";
+  import { skipsPosterFetch } from "./mediaPoster";
 
   let {
     message,
@@ -145,6 +146,10 @@
     let pending = false;
     const load = () => {
       if (src || failed || pending) return;
+      // The preserved copy is a video file: fetching it for a poster spends
+      // tens of MB and cannot decode. Show the placeholder; the loop effect /
+      // viewer loads the file when actually needed.
+      if (skipsPoster) return;
       pending = true;
       const fn = message.deleted && message.mediaPath ? deletedMediaUrl : messageImageUrl;
       const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 1;
@@ -217,6 +222,11 @@
   const playable = $derived(
     message.kind === "video" || message.kind === "gif" || message.kind === "round",
   );
+
+  /** A preserved copy that is a real video file is not worth fetching only to
+   * draw a poster (see skipsPosterFetch): the placeholder shows and the viewer
+   * loads the file on click. */
+  const skipsPoster = $derived(skipsPosterFetch(message));
 </script>
 
 <button
