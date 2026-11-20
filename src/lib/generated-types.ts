@@ -175,6 +175,16 @@ export type Folder = { id: number, title: string, emoticon: string | null, conta
 include: Array<number>, exclude: Array<number>, };
 
 /**
+ * Outcome of a forward. `rows` are the messages that landed; `skipped` is
+ * non-zero only on the copy-resend path (a noforwards channel), counting the
+ * selected messages that cannot be reproduced (polls, service messages, TTL
+ * media with saving off, failed downloads). The normal forward path always
+ * reports `skipped = 0`; its echo may legitimately be empty or short without
+ * meaning anything was skipped.
+ */
+export type ForwardResult = { rows: Array<MessageRow>, skipped: number, };
+
+/**
  * A chat found by its public @username.
  */
 export type FoundChat = { id: number, kind: "user" | "saved" | "group" | "channel", title: string, photoId: string | null, };

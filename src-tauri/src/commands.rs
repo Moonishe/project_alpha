@@ -562,7 +562,7 @@ pub async fn forward_messages(
     ids: Vec<i32>,
     to_peer_id: i64,
     drop_author: bool,
-) -> Result<Vec<MessageRow>, UiError> {
+) -> Result<crate::actions::ForwardResult, UiError> {
     actions::forward(&tg, slot.as_deref(), from_peer_id, &ids, to_peer_id, drop_author).await
 }
 

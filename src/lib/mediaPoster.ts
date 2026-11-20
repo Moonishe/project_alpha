@@ -2,13 +2,12 @@ import type { Message } from "./ipc";
 
 /** Video-container extensions a preserved copy can carry. Telegram "GIFs" are
  * mp4 documents, and round/voice notes are media files too. */
-const VIDEO_EXT = /\.(mp4|webm|mov|mkv|m4v|avi|flv|3gp|mpg|mpeg|wmv)$/i;
+const VIDEO_EXT = /\.(mp4|webm|mov|mkv|m4v|avi|flv|3gp|3g2|ogv|mpg|mpeg|wmv)$/i;
 
 /** Kinds whose bubble is a playable media card rather than a still picture.
- * `sticker` is included for animated/video stickers (a `.webm` preserved copy
- * hits the same mp4-blob trap); a static `.webp` sticker does not match the
- * extension and keeps its normal poster fetch. */
-const PLAYABLE_KINDS = new Set(["video", "gif", "round", "sticker"]);
+ * Stickers are deliberately excluded: their branch has no viewer, so skipping
+ * the poster would leave a blank bubble when autoplay is off. */
+const PLAYABLE_KINDS = new Set(["video", "gif", "round"]);
 
 /**
  * Whether a deleted message's poster must be drawn WITHOUT reading the

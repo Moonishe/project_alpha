@@ -890,14 +890,17 @@
     if (!pending) return;
     const job = startAccountJob(activeSlot);
     try {
-      const sent = await api.forwardMessages(pending.from, pending.ids, target.id, dropAuthor, activeSlot);
+      const result = await api.forwardMessages(pending.from, pending.ids, target.id, dropAuthor, activeSlot);
       if (destroyed || !accountJobIsCurrent(job)) return;
+      const sent = result.rows;
       const last = sent[sent.length - 1];
       if (last) showLatest(last);
-      if (sent.length < pending.ids.length) {
-        // Copy-resend from a noforwards channel skips content it cannot
-        // reproduce (polls, service messages, TTL media with saving off).
-        showToast(`Переслано ${sent.length} из ${pending.ids.length}: остальное скопировать нельзя`);
+      if (result.skipped > 0) {
+        // Only the copy-resend path reports skips; a normal forward's echo may
+        // be empty or short without anything being skipped.
+        showToast(
+          `Скопировано ${sent.length} из ${sent.length + result.skipped}: остальное скопировать нельзя`,
+        );
       } else {
         showToast(`Переслано в «${dialogTitle(target)}»`);
       }

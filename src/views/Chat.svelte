@@ -1423,6 +1423,9 @@
   /** The deletion event carries no anti-delete flag, so mirror the current setting. */
   function applyDeletion(ids: number[]) {
     const gone = new Set(ids);
+    // Only ids that were loaded can be known-purged; a paged-out target may
+    // still live in SQLite (anti-delete/preserved media), so its quote stays.
+    const present = new Set(messages.map((message) => message.id));
     if (saveDeleted) {
       const deletedAt = Math.floor(Date.now() / 1000);
       messages = messages.map((message) =>
@@ -1453,7 +1456,7 @@
         );
     }
     const alive = new Set(messages.map((message) => message.id));
-    forgetQuoteRows(ids.filter((id) => !alive.has(id)));
+    forgetQuoteRows(ids.filter((id) => present.has(id) && !alive.has(id)));
     const remainingSelected = [...selected].filter((id) => !gone.has(id));
     if (remainingSelected.length !== selected.size) selected = new Set(remainingSelected);
   }
@@ -1716,6 +1719,7 @@
       } else if (event.type === "deleted") {
         const here = event.peerId === peerId || (event.peerId === null && !hasOwnMessageIds(peerId));
         if (!here) continue;
+        const present = new Set(next.map((m) => m.id));
         const gone = new Set(event.ids);
         const deletedAt = Math.floor(Date.now() / 1000);
         // Rows already kept by anti-delete survive a replayed deletion even
@@ -1744,7 +1748,7 @@
         next.length = 0;
         next.push(...kept);
         const aliveAfter = new Set(next.map((m) => m.id));
-        forgetQuoteRows(event.ids.filter((id) => !aliveAfter.has(id)));
+        forgetQuoteRows(event.ids.filter((id) => present.has(id) && !aliveAfter.has(id)));
         changed = true;
         const remainingSelected = [...selected].filter((id) => !gone.has(id));
         if (remainingSelected.length !== selected.size) selected = new Set(remainingSelected);
