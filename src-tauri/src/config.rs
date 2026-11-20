@@ -64,10 +64,12 @@ pub fn load_keys(dir: &Path) -> Option<ApiKeys> {
 }
 
 /// Built-in keys used when the user has not supplied their own. These are the
-/// public Telegram Desktop keys (api_id 2040 / hash b18441a5…), sourced from
-/// Telegram's open-source client and widely embedded in third-party clients.
+/// public Telegram Desktop keys (api_id 2040 / hash b18441a1…), the canonical
+/// open-source client pair. Telegram can still refuse a published pair on a
+/// given account (API_ID_INVALID / API_ID_PUBLISHED_FLOOD); the login screen
+/// then offers the user's own keys from my.telegram.org.
 pub const DEFAULT_API_ID: i32 = 2040;
-pub const DEFAULT_API_HASH: &str = "b18441a5434e907746766487968e778a";
+pub const DEFAULT_API_HASH: &str = "b18441a1ff607e10a989891a5462e627";
 
 pub fn default_keys() -> ApiKeys {
     ApiKeys {
