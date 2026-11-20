@@ -32,11 +32,13 @@ extra WebView appears.
 
 By default every account stays online and rings from the tray. An optional
 «Экономия памяти» toggle (`lazyAccounts`, off by default) keeps only the active
-account fully connected; inactive accounts hold no live connection and their
-unread badges refresh on a periodic sweep. This saves the 2–4 MB per inactive
-account but trades away their real-time tray notifications and live unread, and
-an in-flight send started just before switching accounts may not complete.
-Enable it only if you prefer the smaller footprint over always-on badges.
+account fully connected. Inactive accounts hold no live connection: their unread
+counters are recomputed from the local cache about once a minute, and new
+messages or tray notifications arrive only once the account is connected again.
+An in-flight send started just before switching accounts may not complete.
+The setting is saved and applied on the next app launch; closing to the tray
+does not restart the process. Enable it only if you prefer the smaller footprint
+over always-on badges.
 
 <div align="center">
   <img src="docs/memory.svg" width="680" alt="Memory use: 71 MB with the window open, 55 MB minimized, 5 MB in the tray, 4 MB when started with the system">
@@ -78,7 +80,7 @@ The executable is about 7 MB. The live figure is always in the window title.
 - GIFs and video stickers loop while on screen
 - Send files by button, Ctrl+V or drag and drop
 - Parallel downloads with a progress ring
-- Cache capped at 500 MB, clearable in Settings
+- Downloaded-file cache capped at 500 MB, clearable in Settings
 
 </td>
 <td valign="top">

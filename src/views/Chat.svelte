@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, onDestroy } from "svelte";
+  import { allowedLinkHref } from "../lib/richText";
   import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
     api,
@@ -26,6 +27,7 @@
     setShowSeconds,
     startAccountJob,
     kindLabel,
+    markupLoss,
     messageFileUrl,
     type AccountJob,
     type AppSettings,
@@ -49,6 +51,7 @@
   import VoiceRecorder from "../lib/VoiceRecorder.svelte";
   import { showToast } from "../lib/notify.svelte";
   import { openMenu, type MenuItem } from "../lib/menu.svelte";
+  import { foreignLayerOpen, modalOpen } from "../lib/overlay";
   import {
     cleanTextUrls,
     cleanUrlForOpen,
@@ -228,6 +231,9 @@
   let confirmDel = $state<{ ids: number[]; checkbox: string } | null>(null);
   /** Burn confirmation for self-destructing messages (irreversible). */
   let confirmBurn = $state<{ ids: number[] } | null>(null);
+  /** Edit confirmation for a message whose formatting the draft cannot keep
+   * (N-07): entering edit mode would silently drop those entities. */
+  let confirmEdit = $state.raw<Message | null>(null);
   /** Burning an INCOMING ephemeral calls messages.ReadMessageContents, which
    * sends a read receipt and starts the server's destroy timer EVEN under
    * ghost_read (a deliberate exception — see chats.rs burn_ephemeral). The
@@ -408,6 +414,9 @@
   /** Splits text into plain runs and links. */
   /** t.me links open the chat here; anything else goes to the browser. */
   function openLink(url: string) {
+    // Never hand an arbitrary scheme (javascript:, data:, file:, …) to the OS
+    // opener — the context-menu path bypassed RichText's allowlist.
+    if (allowedLinkHref(url) === null) return;
     const match = /^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/([A-Za-z][A-Za-z0-9_]{3,31})\/?(?:\?.*)?$/.exec(url);
     if (match && !["joinchat", "addstickers", "share", "proxy", "socks"].includes(match[1].toLowerCase())) {
       onopenchat({ username: match[1] });
@@ -437,19 +446,22 @@
   /** Opens a picture or video full-window, fetching the real file behind the thumbnail. */
   async function view(message: Message, thumbnail: string) {
     const video = message.kind === "video" || message.kind === "gif" || message.kind === "round";
+    // A preserved copy opens even without thumbnail dims and when the WebView
+    // flagged the format unplayable (N-10): the file is local, not on Telegram.
+    const preserved = message.deleted && !!message.mediaPath;
     const opened: Viewer = {
       video,
       src: thumbnail,
-      loading: message.playable,
-      error: video && !message.playable ? "Этот формат видео пока не воспроизводится." : "",
+      loading: message.playable || preserved,
+      error: video && !message.playable && !preserved ? "Этот формат видео пока не воспроизводится." : "",
       size: message.fileSize,
       message,
     };
     viewer = opened;
     viewerBytes = 0;
-    if (!message.playable) return;
+    if (!message.playable && !preserved) return;
     try {
-      const src = message.deleted && message.mediaPath
+      const src = preserved
         ? await deletedMediaUrl(message.peerId, message.id, accountSlot)
         : await messageFileUrl(message.peerId, message.id, (bytes) => {
             if (viewer === opened) viewerBytes = bytes;
@@ -493,7 +505,7 @@
     if (current?.path) return reveal(current.path);
     saves[message.id] = { path: "", busy: true, error: "" };
     try {
-      const path = await api.saveFile(message.peerId, message.id);
+      const path = await api.saveFile(message.peerId, message.id, accountSlot);
       saves[message.id] = { path, busy: false, error: "" };
     } catch (err) {
       saves[message.id] = { path: "", busy: false, error: describeError(err) };
@@ -573,7 +585,30 @@
     input?.focus();
   }
 
+  /** Russian names of the formatting an edit draft drops, for the warning. */
+  const LOSS_LABELS: Record<string, string> = {
+    underline: "подчёркивание",
+    quote: "цитата",
+    textUrl: "ссылка со скрытым адресом",
+    mentionName: "упоминание по имени",
+  };
+  const editLossText = $derived.by(() => {
+    if (!confirmEdit) return "";
+    const lost = markupLoss(confirmEdit.entities).map((kind) => LOSS_LABELS[kind] ?? kind);
+    return `Поле ввода не поддерживает это форматирование: ${lost.join(", ")}. При сохранении правки оно будет потеряно.`;
+  });
+
   function startEdit(message: Message) {
+    // The typing markup cannot carry every entity (see markupLoss): warn
+    // first, so the loss is the user's choice rather than a silent drop.
+    if (markupLoss(message.entities).length > 0) {
+      confirmEdit = message;
+      return;
+    }
+    beginEdit(message);
+  }
+
+  function beginEdit(message: Message) {
     if (!editing) savedDraft = draft;
     replyTo = null;
     editing = message;
@@ -662,7 +697,7 @@
     const set = (value: Message["reactions"]) =>
       (messages = messages.map((m) => (m.id === target.id ? { ...m, reactions: value } : m)));
     set(reactions);
-    api.react(peerId, target.id, next).catch((err) => {
+    api.react(peerId, target.id, next, accountSlot).catch((err) => {
       if (!jobLive(job) || reactionVersions.get(target.id) !== version) return;
       set(old);
       error = describeError(err);
@@ -743,7 +778,7 @@
     searchBusy = true;
     let live = true;
     const timer = setTimeout(() => {
-      api.searchChat(peerId, needle).then(
+      api.searchChat(peerId, needle, accountSlot).then(
         (list) => live && (searchResults = list),
         (err) => live && (error = describeError(err)),
       ).finally(() => live && (searchBusy = false));
@@ -833,20 +868,24 @@
   }
 
   async function doDelete(checked: boolean) {
-    const job = confirmDel;
+    const job = startAccountJob(accountSlot);
+    const confirmation = confirmDel;
     confirmDel = null;
-    if (!job) return;
-    const forEveryone = hasOwnMessageIds(peerId) || (job.checkbox !== "" && checked);
+    if (!confirmation || !jobLive(job)) return;
+    const forEveryone = hasOwnMessageIds(peerId) || (confirmation.checkbox !== "" && checked);
     try {
-      await api.deleteMessages(peerId, job.ids, forEveryone);
-      applyDeletion(job.ids);
+      // The captured slot binds the RPC to this chat's account even if the
+      // window switches while the delete is in flight (N-02/N-11).
+      await api.deleteMessages(peerId, confirmation.ids, forEveryone, accountSlot);
+      if (!jobLive(job)) return;
+      applyDeletion(confirmation.ids);
       if (!saveDeleted) {
-        const gone = new Set(job.ids);
+        const gone = new Set(confirmation.ids);
         if (replyTo && gone.has(replyTo.id)) replyTo = null;
         if (editing && gone.has(editing.id)) cancelCompose();
       }
     } catch (err) {
-      error = describeError(err);
+      if (jobLive(job)) error = describeError(err);
     }
   }
 
@@ -910,7 +949,7 @@
     const job = { messageId: message.id, items: [] as Revision[], loading: true, error: "" };
     revisionsOverlay = job;
     try {
-      const items = await api.messageRevisions(peerId, message.id);
+      const items = await api.messageRevisions(peerId, message.id, accountSlot);
       if (revisionsOverlay === job) revisionsOverlay = { ...job, items, loading: false };
     } catch (err) {
       if (revisionsOverlay === job) {
@@ -926,7 +965,7 @@
   async function loadPinned(job = startAccountJob(accountSlot)) {
     if (!jobLive(job)) return;
     try {
-      const [latest] = await api.sharedMedia(peerId, "pinned", null, 1);
+      const [latest] = await api.sharedMedia(peerId, "pinned", null, 1, accountSlot);
       if (!jobLive(job)) return;
       pinned = latest ?? null;
       pinnedHidden = false;
@@ -954,14 +993,14 @@
     const now = Date.now();
     if (now - typingSentAt < 5000) return;
     typingSentAt = now;
-    api.setTyping(peerId).catch(() => {});
+    api.setTyping(peerId, accountSlot).catch(() => {});
   }
 
   async function pinMessage(message: Message, pin = pinned?.id !== message.id) {
     const job = startAccountJob(accountSlot);
     if (!jobLive(job)) return;
     try {
-      await api.pinMessage(peerId, message.id, pin);
+      await api.pinMessage(peerId, message.id, pin, accountSlot);
       if (!jobLive(job)) return;
       if (pin) {
         pinned = message;
@@ -1116,8 +1155,8 @@
   function publishDraft(text: string, revision: number) {
     if (destroyed || !accountJobIsCurrent(draftJob)) return;
     const update: DraftUpdate = { slot: accountSlot, peerId, text, revision };
-    // Transitional ABI: current Main consumes the first argument; its scoped
-    // follow-up switches to `update` and drops mutable chatSlot/chatPeer.
+    // Main saves under update.slot/update.peerId: on a fast chat switch the
+    // unmount flush lands after open() already moved its mutable fallbacks.
     ondraft(text, update);
   }
 
@@ -1150,7 +1189,7 @@
     // send a receipt after the window was hidden or the account switched.
     if (!jobLive(job) || document.visibilityState !== "visible" || !document.hasFocus()) return;
     try {
-      await api.markRead(peerId);
+      await api.markRead(peerId, accountSlot);
       if (!jobLive(job)) return;
       onread(peerId);
     } catch {
@@ -1163,14 +1202,14 @@
     if (!jobLive(job)) return;
     loadPinned(job);
     if (!jobLive(job)) return;
-    api.allowedReactions(peerId).then(
+    api.allowedReactions(peerId, accountSlot).then(
       (list) => {
         if (jobLive(job)) allowed = list;
       },
       () => {},
     );
     if (dialog.kind === "user" && jobLive(job)) {
-      api.chatReceipts(peerId, 1).then(
+      api.chatReceipts(peerId, 1, accountSlot).then(
         (list) => {
           if (jobLive(job)) readAt = list[0]?.at ?? null;
         },
@@ -1193,7 +1232,7 @@
     }
     if (!jobLive(job)) return;
     try {
-      const cached = await api.cachedHistory(peerId, null, PAGE);
+      const cached = await api.cachedHistory(peerId, null, PAGE, accountSlot);
       if (!jobLive(job)) return;
       messages = cached.reverse();
       await scrollToBottom(job);
@@ -1205,7 +1244,7 @@
     liveEditedIds = new Set();
     headRefreshPending = true;
     try {
-      const fresh = (await api.history(peerId, null, PAGE)).reverse();
+      const fresh = (await api.history(peerId, null, PAGE, accountSlot)).reverse();
       if (!jobLive(job)) return;
       messages = mergeHistoryPage(messages, fresh, liveEditedIds);
       headRefreshPending = false;
@@ -1258,7 +1297,7 @@
     olderRequest = (async () => {
       try {
         const beforeId = messages[0].id;
-        const older = (await api.history(peerId, beforeId, PAGE)).reverse();
+        const older = (await api.history(peerId, beforeId, PAGE, accountSlot)).reverse();
         if (!jobLive(job)) return;
         reachedStart = older.length < PAGE;
         if (older.length > 0) {
@@ -1622,7 +1661,7 @@
     if (failedId === undefined) sending = true;
     error = "";
     try {
-      const sent = await api.sendMessage(peerId, text, reply?.id ?? null);
+      const sent = await api.sendMessage(peerId, text, reply?.id ?? null, accountSlot);
       if (!jobLive(job)) return;
       if (clearDraft && draft === clearDraft.source && draftRevision === clearDraft.revision) draft = "";
       if (replyTo === reply) replyTo = null;
@@ -1655,8 +1694,11 @@
     error = "";
     try {
       const target = editing;
-      if (text !== target.text) {
-        await api.editMessage(peerId, target.id, text);
+      // The draft carries typing markers the stored plain text does not, so
+      // compare against the same serialization startEdit put in the composer:
+      // an untouched draft is a no-op, not an edit (N-23).
+      if (text !== toMarkup(target.text, target.entities).trim()) {
+        await api.editMessage(peerId, target.id, text, accountSlot);
         if (!jobLive(job)) return;
         messages = messages.map((m) => (m.id === target.id ? { ...m, text, edited: true } : m));
       }
@@ -1756,19 +1798,36 @@
 <svelte:window
   onpagehide={flushDraft}
   onkeydowncapture={(event) => {
-    // Ctrl+F searches this chat, as in Telegram Desktop.
+    // Ctrl+F searches this chat, as in Telegram Desktop — but never under a
+    // modal: the search bar would open behind it and steal the next Escape.
     if ((event.ctrlKey || event.metaKey) && event.code === "KeyF" && !event.shiftKey) {
       event.preventDefault();
+      if (modalOpen()) return;
       openSearch();
       return;
     }
     if (event.key !== "Escape") return;
-    if (viewer) viewer = null;
-    else if (revisionsOverlay) revisionsOverlay = null;
-    else if (document.querySelector(".menu[role=menu], .confirm, .picker")) return;
-    else if (selecting) clearSelection();
-    else if (searchOpen) closeSearch();
-    else cancelCompose();
+    // One layer per Escape. Each consuming branch stops the key so no other
+    // layer (Main's chat close, a panel behind) reacts to the same press.
+    if (viewer) {
+      event.stopImmediatePropagation();
+      viewer = null;
+    } else if (revisionsOverlay) {
+      event.stopImmediatePropagation();
+      revisionsOverlay = null;
+    } else if (foreignLayerOpen()) {
+      // A menu, Confirm, picker, recorder… closes itself with this key.
+      return;
+    } else if (selecting) {
+      event.stopImmediatePropagation();
+      clearSelection();
+    } else if (searchOpen) {
+      event.stopImmediatePropagation();
+      closeSearch();
+    } else {
+      event.stopImmediatePropagation();
+      cancelCompose();
+    }
   }}
 />
 
@@ -2057,7 +2116,11 @@
             {/if}
 
             {#each files as file (file.id)}
-              {@const sound = file.playable && (file.kind === "voice" || file.kind === "audio")}
+              {@const preserved = file.deleted && !!file.mediaPath}
+              {@const sound = (file.playable || preserved) && (file.kind === "voice" || file.kind === "audio")}
+              <!-- A preserved copy opens locally regardless of dims/playable
+                   (N-10); documents keep the working local-first export. -->
+              {@const opensPreserved = preserved && !sound && file.kind !== "document"}
               {@const player = audio[file.id]}
               {@const saving = saves[file.id]}
               {@const savable = SAVABLE.has(file.kind)}
@@ -2081,20 +2144,26 @@
                 {:else}
                 <button
                   class="file-icon"
-                  disabled={(!file.playable && !savable) || player?.loading || saving?.busy}
+                  disabled={(!file.playable && !savable && !preserved) || player?.loading || saving?.busy}
                   onclick={() =>
-                    sound ? play(file) : file.playable ? view(file, "") : save(file)}
-                  aria-label={file.playable
+                    sound ? play(file) : opensPreserved || file.playable ? view(file, "") : save(file)}
+                  aria-label={sound
                     ? "Воспроизвести"
-                    : saving?.path
-                      ? "Показать в папке"
-                      : savable
-                        ? "Сохранить в «Загрузки»"
-                        : "Файл"}
+                    : opensPreserved
+                      ? "Открыть сохранённое медиа"
+                      : file.playable
+                        ? "Воспроизвести"
+                        : saving?.path
+                          ? "Показать в папке"
+                          : savable
+                            ? "Сохранить в «Загрузки»"
+                            : "Файл"}
                 >
                   <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-                    {#if file.playable}
+                    {#if file.playable || (opensPreserved && (file.kind === "video" || file.kind === "gif" || file.kind === "round"))}
                       <path fill="currentColor" d="M8 5v14l11-7L8 5z" />
+                    {:else if opensPreserved}
+                      <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" />
                     {:else if saving?.path}
                       <path fill="none" stroke="currentColor" stroke-width="2" d="M4 7a1 1 0 0 1 1-1h4l2 2h8a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z" />
                     {:else if saving?.busy}
@@ -2347,6 +2416,20 @@
     confirmLabel="Сжечь"
     onconfirm={doBurn}
     oncancel={() => (confirmBurn = null)}
+  />
+{/if}
+
+{#if confirmEdit}
+  <Confirm
+    title="Изменить сообщение?"
+    text={editLossText}
+    confirmLabel="Изменить"
+    onconfirm={() => {
+      const target = confirmEdit;
+      confirmEdit = null;
+      if (target) beginEdit(target);
+    }}
+    oncancel={() => (confirmEdit = null)}
   />
 {/if}
 
@@ -2943,6 +3026,43 @@
     --link: #a9d4ff;
   }
 
+  /* The pale link above only clears AA on the dark bubble; the light bubble
+     is mid-blue, so links there turn deep navy (white would sit at 3.4). */
+  :global(:root[data-theme="light"]) .message.out {
+    --link: #071c30;
+  }
+
+  /* Same story for the own-reaction pill (white background, bubble-colored
+     text) and the read ticks: the light bubble needs deep-navy ink. The
+     media-only ticks stay white — they sit on the photo, not the bubble. */
+  :global(:root[data-theme="light"]) .message.out .reaction.mine {
+    color: #071c30;
+  }
+
+  :global(:root[data-theme="light"]) .message.out:not(.media-only) .ticks.read {
+    color: #071c30;
+  }
+
+  /* The timestamp, file size and reply preview on an outgoing bubble were
+     semi-transparent white — unreadable on the mid-blue light bubble (2.2–3.4).
+     Deep-navy ink clears AA there; the media-only timestamp stays white because
+     it sits on the photo, not the bubble (final-accept MED-3). */
+  :global(:root[data-theme="light"]) .message.out:not(.media-only) .meta {
+    color: #092540;
+  }
+
+  :global(:root[data-theme="light"]) .message.out .file-size {
+    color: #092540;
+  }
+
+  :global(:root[data-theme="light"]) .message.out .q-name {
+    color: #071c30;
+  }
+
+  :global(:root[data-theme="light"]) .message.out .q-text {
+    color: #092540;
+  }
+
   .foot {
     clear: both;
     display: flex;
@@ -2996,7 +3116,7 @@
 
   .reaction.mine {
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-text);
   }
 
   .message.out .reaction {
@@ -3019,7 +3139,7 @@
   }
 
   .ticks.read {
-    color: #6ec6ff;
+    color: #7fd0ff;
   }
 
   .message.media-only .ticks.read {

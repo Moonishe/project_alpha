@@ -29,9 +29,21 @@ const DEFAULTS: Stored = {
   prefetchChats: true,
 };
 
+const SIZES: TextSize[] = ["small", "normal", "large"];
+
 function load(): Stored {
   try {
-    return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) ?? "{}") };
+    const raw = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Record<string, unknown>;
+    const out = { ...DEFAULTS };
+    // Corrupt/foreign values must not reach CSS: an unknown textSize used to
+    // produce `--scale: "undefined"`, and a string boolean flipped truthiness.
+    if (typeof raw.textSize === "string" && (SIZES as string[]).includes(raw.textSize)) {
+      out.textSize = raw.textSize as TextSize;
+    }
+    for (const key of ["autoplayGifs", "avatars", "autoloadImages", "customEmoji", "prefetchChats"] as const) {
+      if (typeof raw[key] === "boolean") out[key] = raw[key] as boolean;
+    }
+    return out;
   } catch {
     return { ...DEFAULTS };
   }

@@ -39,12 +39,15 @@
   --bg-active: #3e88f7;
   --border: #e3e6ea;
   --text: #0f1419;
-  --text-dim: #707a85;
-  --accent: #3390ec;
+  /* Text tokens below are dark enough for WCAG AA (4.5) on the white
+     surfaces AND on --bg-input; themeSurfaces.test.ts guards the pairs. */
+  --text-dim: #616b76;
+  --accent: #1c6fc4;
   --accent-text: #ffffff;
-  --danger: #e53935;
-  --ok: #2e9d5b;
-  --link: #2f7fd6;
+  --danger: #c62828;
+  --danger-text: #ffffff;
+  --ok: #1f7a44;
+  --link: #2a6fc0;
   --bubble-in: #ffffff;
   --bubble-out: #3d8ee6;
   --pill-bg: rgb(60 90 120 / 32%);
@@ -66,10 +69,15 @@
   --bg-active: #2b5278;
   --border: #0f1923;
   --text: #f5f5f5;
-  --text-dim: #7f91a4;
+  /* Light enough for AA on --bg-raised AND on the lighter --bg-input
+     (placeholders) and --bg-hover; themeSurfaces.test.ts guards the pairs. */
+  --text-dim: #8a9cae;
   --accent: #5ea5e8;
   --accent-text: #06121f;
   --danger: #ff6b6b;
+  /* --danger stays bright for error TEXT on dark surfaces; buttons filled
+     with it take near-black text, like --accent/--accent-text. */
+  --danger-text: #06121f;
   --ok: #4cd08a;
   --link: #6ab3f3;
   --bubble-in: #182533;

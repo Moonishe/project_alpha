@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { api, describeError, isOnline, presenceText, type Contact } from "../lib/ipc";
   import Avatar from "../lib/Avatar.svelte";
   import VirtualList from "../lib/VirtualList.svelte";
@@ -7,46 +8,102 @@
     now,
     onpick,
     onclose,
+    slot,
   }: {
     /** Unix seconds, for the presence lines. */
     now: number;
     onpick: (contact: Contact) => void;
     onclose: () => void;
+    /** Account identity for the slot-bound contacts read. */
+    slot?: string;
   } = $props();
 
   let contacts = $state.raw<Contact[]>([]);
   let loading = $state(true);
   let error = $state("");
   let query = $state("");
+  let box = $state<HTMLDivElement>();
+  let input = $state<HTMLInputElement>();
+  let invoker: HTMLElement | null = null;
 
-  api.contacts().then(
-    (list) => {
-      contacts = list;
-      loading = false;
-    },
-    (err) => {
-      error = describeError(err);
-      loading = false;
-    },
-  );
+  $effect(() => {
+    // Re-runs when the account changes; reads the slot inside the effect so a
+    // remount/switch never fetches the previous account's contacts.
+    const accountSlot = slot;
+    api.contacts(accountSlot).then(
+      (list) => {
+        contacts = list;
+        loading = false;
+      },
+      (err) => {
+        error = describeError(err);
+        loading = false;
+      },
+    );
+  });
 
   const shown = $derived.by(() => {
     const needle = query.trim().toLocaleLowerCase();
     if (!needle) return contacts;
     return contacts.filter((contact) => contact.title.toLocaleLowerCase().includes(needle));
   });
+
+  // Focus enters on open and returns to the invoking element on close, like Confirm.
+  onMount(() => {
+    invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    input?.focus();
+    return () => {
+      if (invoker?.isConnected) invoker.focus();
+    };
+  });
+
+  function trapTab(event: KeyboardEvent) {
+    if (!box) return;
+    const items = [
+      ...box.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      ),
+    ];
+    if (items.length === 0) {
+      event.preventDefault();
+      box.focus();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    const outside = !box.contains(active);
+    if (event.shiftKey && (active === first || outside)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (active === last || outside)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  // Capture + stopImmediatePropagation, like Confirm: a voice recorder may be
+  // live underneath, and its window bubble Escape handler must not fire.
+  function onkeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      onclose();
+    } else if (event.key === "Tab") {
+      trapTab(event);
+    }
+  }
 </script>
 
-<svelte:window onkeydown={(event) => event.key === "Escape" && onclose()} />
+<svelte:window onkeydowncapture={onkeydown} />
 
 <div class="backdrop" onclick={onclose} role="presentation"></div>
-<div class="modal picker" role="dialog" aria-label="Контакты">
+<div class="modal picker" role="dialog" aria-modal="true" aria-label="Контакты" tabindex="-1" bind:this={box}>
   <header>
     <h2>Контакты</h2>
     <button class="close" onclick={onclose} aria-label="Закрыть">✕</button>
   </header>
-  <!-- svelte-ignore a11y_autofocus -->
-  <input class="search" type="search" bind:value={query} placeholder="Поиск" spellcheck="false" autofocus />
+  <input class="search" type="search" bind:this={input} bind:value={query} placeholder="Поиск" spellcheck="false" />
   <div class="list">
     {#if error}
       <p class="error">{error}</p>

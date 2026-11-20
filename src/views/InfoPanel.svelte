@@ -22,20 +22,31 @@
 
   let {
     peerId,
+    slot,
     profile = false,
     docked = false,
+    now = Math.floor(Date.now() / 1000),
     onclose,
     onmuted,
   }: {
     peerId: number;
+    /** Account captured by Main when this panel was mounted. */
+    slot: string;
     /** Show the own account as a profile rather than as "Saved Messages". */
     profile?: boolean;
     /** A fixed column beside the chat (wide windows) instead of an overlay. */
     docked?: boolean;
+    /** Main's ticking clock, so "last seen" does not freeze while open. */
+    now?: number;
     onclose: () => void;
     /** Notifications for the chat were switched on or off here. */
     onmuted?: (muted: boolean) => void;
   } = $props();
+
+  // Props can outlive an async continuation by one microtask; this immutable
+  // copy is the account every RPC from this mounted panel must keep using.
+  // svelte-ignore state_referenced_locally
+  const accountSlot = slot;
 
   type Page = { items: Message[]; done: boolean; loading: boolean; error: string };
   const EMPTY: Page = { items: [], done: false, loading: false, error: "" };
@@ -60,6 +71,7 @@
   let pages = $state.raw<Partial<Record<SharedKind, Page>>>({});
   let saved = $state.raw<Record<number, string>>({});
   let copied = $state(false);
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
   let muteError = $state("");
   let muteBusy = $state(false);
   let infoRetry = $state(0);
@@ -84,7 +96,7 @@
     viewer = null;
     muteError = "";
     muteBusy = false;
-    api.peerInfo(id).then(
+    api.peerInfo(id, accountSlot).then(
       (result) => {
         if (!current || gen !== generation) return;
         info = result;
@@ -104,7 +116,7 @@
       fallbackHandle = null;
       if (!current || requested || document.visibilityState !== "visible") return;
       requested = true;
-      api.contactLastSeen(id).then(
+      api.contactLastSeen(id, accountSlot).then(
         (result) => {
           if (current && gen === generation) seen = result;
         },
@@ -215,7 +227,7 @@
     pages = { ...pages, [kind]: { ...page, loading: true, error: "" } };
     const last = page.items.length ? page.items[page.items.length - 1].id : null;
     try {
-      const batch = await api.sharedMedia(id, kind, last, 60);
+      const batch = await api.sharedMedia(id, kind, last, 60, accountSlot);
       if (gen !== generation || id !== peerId) return;
       const old = pages[kind] ?? EMPTY;
       pages = {
@@ -267,7 +279,7 @@
     muteError = "";
     info = { ...info, muted: next };
     try {
-      await api.setMuted(id, next);
+      await api.setMuted(id, next, accountSlot);
       if (gen !== generation || id !== peerId) return;
       onmuted?.(next);
     } catch (err) {
@@ -279,12 +291,21 @@
     }
   }
 
+  // A cleared timer must not fire after the panel closes (or the peer changes).
+  $effect(() => () => {
+    if (copiedTimer) clearTimeout(copiedTimer);
+  });
+
   async function copyLink() {
     if (!shareLink) return;
     try {
       await navigator.clipboard.writeText(shareLink);
       copied = true;
-      setTimeout(() => (copied = false), 1500);
+      if (copiedTimer) clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => {
+        copied = false;
+        copiedTimer = null;
+      }, 1500);
     } catch {
       /* clipboard unavailable */
     }
@@ -296,7 +317,7 @@
     const id = peerId;
     saved = { ...saved, [message.id]: "Сохранение…" };
     try {
-      await api.saveFile(message.peerId, message.id);
+      await api.saveFile(message.peerId, message.id, accountSlot);
       if (gen !== generation || id !== peerId) return;
       saved = { ...saved, [message.id]: "Сохранено" };
     } catch (err) {
@@ -328,6 +349,50 @@
     viewer?.kind === "video" || viewer?.kind === "gif" || viewer?.kind === "round",
   );
 
+  /** The viewer is a modal: focus it on open, trap Tab, restore on close. */
+  let viewerEl = $state<HTMLDivElement>();
+  let viewerOpened = false;
+  let viewerReturn: HTMLElement | null = null;
+
+  $effect(() => {
+    if (viewer && viewerEl && !viewerOpened) {
+      viewerOpened = true;
+      viewerReturn =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      viewerEl.focus();
+    } else if (!viewer && viewerOpened) {
+      viewerOpened = false;
+      if (viewerReturn?.isConnected) viewerReturn.focus();
+      viewerReturn = null;
+    }
+  });
+
+  function trapViewerTab(event: KeyboardEvent) {
+    if (event.key !== "Tab" || !viewerEl) return;
+    const focusable = [
+      ...viewerEl.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], video[controls], [tabindex]:not([tabindex="-1"])',
+      ),
+    ];
+    if (focusable.length === 0) {
+      event.preventDefault();
+      viewerEl.focus();
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    // The container itself is the starting point: Tab must enter the modal.
+    const outside = active === viewerEl || !viewerEl.contains(active);
+    if (event.shiftKey && (active === first || outside)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (active === last || outside)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
   $effect(() => {
     const message = viewer;
     thumb = null;
@@ -336,12 +401,12 @@
     viewerBytes = 0;
     if (!message) return;
     let live = true;
-    messageImageUrl(message.peerId, message.id).then(
+    messageImageUrl(message.peerId, message.id, accountSlot).then(
       (url) => live && (thumb = url),
       () => {},
     );
     if (message.playable) {
-      messageFileUrl(message.peerId, message.id, (bytes) => live && (viewerBytes = bytes)).then(
+      messageFileUrl(message.peerId, message.id, (bytes) => live && (viewerBytes = bytes), accountSlot).then(
         (url) => live && (full = url),
         (err) => live && (viewerError = describeError(err)),
       );
@@ -351,8 +416,19 @@
 
   function onkeydown(event: KeyboardEvent) {
     if (event.key !== "Escape") return;
-    if (viewer) viewer = null;
-    else if (!docked) onclose();
+    // Capture + stopImmediate: a VoiceRecorder underneath also listens on the
+    // window bubble phase; closing the panel must peel ONE layer, not also
+    // cancel the recording (review finding 9). The docked panel owns no layer
+    // and must let the key through.
+    if (viewer) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      viewer = null;
+    } else if (!docked) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      onclose();
+    }
   }
 
   /**
@@ -370,7 +446,7 @@
   }
 </script>
 
-<svelte:window {onkeydown} {onvisibilitychange} />
+<svelte:window onkeydowncapture={onkeydown} {onvisibilitychange} />
 
 {#snippet icon(d: string)}
   <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path {d} /></svg>
@@ -462,7 +538,7 @@
           <div class="row">
             <span class="ico" style:background="hsl(200 15% 45%)">{@render icon("M12 8v4l3 3M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18")}</span>
             <div>
-              <dd>{presenceText({ kind: seen.kind as Presence["kind"], at: seen.at }, Math.floor(Date.now() / 1000))}</dd>
+              <dd>{presenceText({ kind: seen.kind as Presence["kind"], at: seen.at }, now)}</dd>
               <dt>Был(а) в сети</dt>
             </div>
           </div>
@@ -588,7 +664,7 @@
 
 {#if viewer}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div class="viewer" onclick={() => (viewer = null)} role="dialog" aria-modal="true" aria-label="Просмотр" tabindex="-1">
+  <div class="viewer" bind:this={viewerEl} onkeydown={trapViewerTab} onclick={() => (viewer = null)} role="dialog" aria-modal="true" aria-label="Просмотр" tabindex="-1">
     <div class="viewer-bar">
       <button onclick={(event) => { event.stopPropagation(); viewer = null; }} aria-label="Закрыть">✕</button>
       {#if viewer.playable}

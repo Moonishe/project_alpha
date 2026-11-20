@@ -5,70 +5,72 @@
 /**
  * One row of the frontend's account list.
  */
-export type AccountInfo = { slot: string, userId: number, name: string, username: string | null, phone: string | null, photoId: string | null, unread: number, 
+export type AccountInfo = { slot: string, userId: number, name: string, username: string | null, phone: string | null, photoId: string | null, unread: number,
 /**
  * Whether this account's update task is alive right now.
  */
 online: boolean, };
 
-export type AppSettings = { 
+export type AppSettings = {
 /**
  * Read messages without sending read receipts to Telegram.
  */
-ghostRead: boolean, 
+ghostRead: boolean,
 /**
  * Never tell the other side that the user is typing.
  */
-ghostTyping: boolean, 
+ghostTyping: boolean,
 /**
  * Hide the online status: every send is followed by an offline packet
  * a second later, closing the window the send itself opened.
  */
-ghostOnline: boolean, 
+ghostOnline: boolean,
 /**
  * Keep messages the other side deleted (anti-delete).
  */
-saveDeleted: boolean, 
+saveDeleted: boolean,
 /**
  * Keep media past its self-destruct timer (TTL).
  */
-saveTtl: boolean, 
+saveTtl: boolean,
 /**
  * Keep chats that were deleted or that the user was kicked from:
  * they move to the archive instead of vanishing, history readable.
  */
-cacheRemovedChats: boolean, 
+cacheRemovedChats: boolean,
 /**
  * Strip tracking parameters from links before opening them (AdGuard
  * URL Tracking Protection filter).
  */
-stripTrackingOnOpen: boolean, 
+stripTrackingOnOpen: boolean,
 /**
  * Strip tracking parameters from links inside pasted text.
  */
-stripTrackingOnPaste: boolean, 
+stripTrackingOnPaste: boolean,
 /**
  * Show the original date beside a forwarded message's header.
  */
-dateOfForwardedMsg: boolean, 
+dateOfForwardedMsg: boolean,
 /**
  * Show poll results before voting when the server already sent them
  * (UI only — never votes on the user's behalf).
  */
-showResultsBeforeVoting: boolean, 
+showResultsBeforeVoting: boolean,
 /**
  * Pin unlimited chats locally: no server RPC, this device only.
  */
-unlimitedPins: boolean, 
+unlimitedPins: boolean,
+/**
+ * Connect only the active account at startup; the other signed-in
+ * accounts stay lazy (no live connection or update task) and their
+ * unread is swept from SQLite. Opt-in RAM saving: off (the default)
+ * keeps every account fully live so all of them ring from the tray.
+ */
+lazyAccounts: boolean,
 /**
  * Show seconds in message timestamps.
  */
-showSeconds: boolean, 
-/**
- * Keep only the active account fully connected; inactive accounts refresh
- * unread on a sweep (opt-in RAM saving, off by default).
- */
-lazyAccounts: boolean,
+showSeconds: boolean,
 /**
  * A Socks5 proxy every connection goes through, `host:port` (empty:
  * direct connection).
@@ -78,21 +80,21 @@ proxyUrl: string, };
 /**
  * One row of the contacts list.
  */
-export type Contact = { 
+export type Contact = {
 /**
  * Also the ID of the private chat with them.
  */
 id: number, title: string, photoId: string | null, presence: Presence | null, };
 
-export type DialogPage = { dialogs: Array<DialogRow>, 
+export type DialogPage = { dialogs: Array<DialogRow>,
 /**
  * No more dialogs on the server after this page.
  */
-done: boolean, 
+done: boolean,
 /**
  * Index of the first returned row in this generation (0 = full resync).
  */
-start: number, 
+start: number,
 /**
  * Monotonic generation ID; a new full resync must replace, not merge,
  * the previous generation's list in the window.
@@ -103,45 +105,45 @@ resync_id: number, };
  * One row of the chat list. `id` is the Bot-API style dialog ID, which is
  * unique across users, groups and channels.
  */
-export type DialogRow = { id: number, kind: "user" | "saved" | "group" | "channel", title: string, lastText: string, lastDate: number, lastOutgoing: boolean, 
+export type DialogRow = { id: number, kind: "user" | "saved" | "group" | "channel", title: string, lastText: string, lastDate: number, lastOutgoing: boolean,
 /**
  * ID of the last message, to tell whether an own one was read.
  */
-lastId: number, unread: number, pinned: boolean, 
+lastId: number, unread: number, pinned: boolean,
 /**
  * Device-only pin order (unlimitedPins mode): 0 = not locally pinned.
  * The newest pin carries the highest number; the pinned block sorts
  * by it descending. Server resyncs never produce it.
  */
-localPinOrder: number, 
+localPinOrder: number,
 /**
  * Lives in the Archive folder rather than the main list.
  */
-archived: boolean, 
+archived: boolean,
 /**
  * Profile photo ID, as a string: it does not fit a JavaScript number.
  */
-photoId: string | null, 
+photoId: string | null,
 /**
  * Own messages up to this ID have been read by the other side.
  */
-readOutbox: number, 
+readOutbox: number,
 /**
  * Reactions to own messages not seen yet.
  */
-unreadReactions: number, 
+unreadReactions: number,
 /**
  * Notifications are off for this chat.
  */
-muted: boolean, 
+muted: boolean,
 /**
  * A private chat with someone in the user's contacts.
  */
-contact: boolean, 
+contact: boolean,
 /**
  * A private chat with a bot.
  */
-bot: boolean, 
+bot: boolean,
 /**
  * Online status of a private chat's user. Changes too often to be worth
  * caching, so rows loaded from disk have none.
@@ -151,13 +153,13 @@ presence: Presence | null, };
 /**
  * One span of formatting or a link inside a message text.
  */
-export type Entity = { 
+export type Entity = {
 /**
  * "bold", "italic", "underline", "strike", "code", "pre", "spoiler",
  * "quote", "url", "textUrl", "mention", "mentionName", "hashtag",
  * "email", "phone", "command".
  */
-kind: string, offset: number, length: number, 
+kind: string, offset: number, length: number,
 /**
  * Target of a "textUrl", or the user ID of a "mentionName".
  */
@@ -166,7 +168,7 @@ target?: string, };
 /**
  * A chat folder, with the rules official clients use to fill it.
  */
-export type Folder = { id: number, title: string, emoticon: string | null, contacts: boolean, nonContacts: boolean, groups: boolean, channels: boolean, bots: boolean, excludeMuted: boolean, excludeRead: boolean, excludeArchived: boolean, 
+export type Folder = { id: number, title: string, emoticon: string | null, contacts: boolean, nonContacts: boolean, groups: boolean, channels: boolean, bots: boolean, excludeMuted: boolean, excludeRead: boolean, excludeArchived: boolean,
 /**
  * Chats always in the folder, pinned ones first.
  */
@@ -187,7 +189,7 @@ export type FoundMessage = { message: MessageRow, peer: PeerSummary, };
  */
 export type LastSeen = { kind: string, at: number, };
 
-export type Me = { id: number, name: string, username: string | null, phone: string | null, 
+export type Me = { id: number, name: string, username: string | null, phone: string | null,
 /**
  * Profile photo ID, as a string: it does not fit a JavaScript number.
  */
@@ -195,71 +197,71 @@ photoId: string | null, };
 
 export type MediaCount = { kind: "photo" | "video" | "file" | "audio" | "link" | "voice" | "gif", count: number, };
 
-export type MessageRow = { id: number, peerId: number, senderId: number | null, senderName: string, date: number, text: string, 
+export type MessageRow = { id: number, peerId: number, senderId: number | null, senderName: string, date: number, text: string,
 /**
  * "text", or what stands in for content the client does not render yet.
  */
-kind: string, outgoing: boolean, edited: boolean, 
+kind: string, outgoing: boolean, edited: boolean,
 /**
  * Size of the picture `message_image` can fetch; 0 when there is none.
  */
-imageW: number, imageH: number, fileName: string, fileSize: number, 
+imageW: number, imageH: number, fileName: string, fileSize: number,
 /**
  * The full file can be fetched with `message_file` and played or shown.
  */
-playable: boolean, 
+playable: boolean,
 /**
  * Seconds of audio or video; 0 when not known.
  */
-duration: number, 
+duration: number,
 /**
  * Messages sharing this value form one album.
  */
-groupedId: string | null, reactions: Array<Reaction>, 
+groupedId: string | null, reactions: Array<Reaction>,
 /**
  * The message this one answers, in the same chat.
  */
-replyToId: number | null, 
+replyToId: number | null,
 /**
  * Formatting and links inside `text` (offsets in UTF-16 units, as in
  * JavaScript strings).
  */
-entities: Array<Entity>, 
+entities: Array<Entity>,
 /**
  * The link preview under the text.
  */
-web: WebPreview | null, 
+web: WebPreview | null,
 /**
  * True when Telegram deleted this message but anti-delete kept it.
  * Default so old IPC payloads without the field still deserialize.
  */
-deleted: boolean, 
+deleted: boolean,
 /**
  * Unix time when the deletion was observed locally.
  */
-deletedAt: number | null, 
+deletedAt: number | null,
 /**
  * Path the media file was preserved to before the message was deleted.
  */
-mediaPath: string | null, 
+mediaPath: string | null,
 /**
  * Self-destructing (TTL / view-once) media. Default so older IPC payloads
  * without the field still deserialize.
  */
-ephemeral?: boolean, 
+ephemeral?: boolean,
 /**
  * Base64 of Telegram's stripped thumbnail (instant blurry placeholder).
  */
-stripped?: string | null, 
+stripped?: string | null,
 /**
  * Whose message this one forwards ("Переслано от …"); "" when not
  * forwarded or the source hid its name (the UI shows a generic header).
  */
-fwdName?: string, 
+fwdName?: string,
 /**
  * Original date of the forwarded message; 0 when unknown.
  */
-fwdDate?: number, 
+fwdDate?: number,
 /**
  * Poll/quiz payload when `kind` is "poll"; stored as poll_json.
  */
@@ -268,23 +270,23 @@ poll?: PollData | null, };
 /**
  * What the profile panel shows about a chat.
  */
-export type PeerInfo = { id: number, kind: "user" | "saved" | "group" | "channel", title: string, photoId: string | null, username: string | null, phone: string | null, about: string, members: number | null, 
+export type PeerInfo = { id: number, kind: "user" | "saved" | "group" | "channel", title: string, photoId: string | null, username: string | null, phone: string | null, about: string, members: number | null,
 /**
  * Members online now (supergroups and channels).
  */
-online: number | null, 
+online: number | null,
 /**
  * "13.11" or "13.11.1990".
  */
-birthday: string | null, 
+birthday: string | null,
 /**
  * Groups shared with this user.
  */
-commonChats: number | null, 
+commonChats: number | null,
 /**
  * The chat's invite link, when the user may see it.
  */
-inviteLink: string | null, muted: boolean, 
+inviteLink: string | null, muted: boolean,
 /**
  * Shared media, files and links in the chat, non-zero counts only.
  */
@@ -298,16 +300,16 @@ export type PeerSummary = { kind: "user" | "saved" | "group" | "channel", title:
 /**
  * One answer of a poll, with its live result counters.
  */
-export type PollAnswer = { text: string, 
+export type PollAnswer = { text: string,
 /**
  * The option bytes, base64-encoded for the TS boundary (voting sends
  * them back verbatim).
  */
-option: string, voters: number, 
+option: string, voters: number,
 /**
  * The signed-in user voted for this answer.
  */
-chosen: boolean, 
+chosen: boolean,
 /**
  * Quiz: this is the correct answer.
  */
@@ -316,19 +318,19 @@ correct: boolean, };
 /**
  * A poll or quiz and its current results, as the window renders it.
  */
-export type PollData = { pollId: number, question: string, answers: Array<PollAnswer>, totalVoters: number, closed: boolean, publicVoters: boolean, multipleChoice: boolean, quiz: boolean, 
+export type PollData = { pollId: number, question: string, answers: Array<PollAnswer>, totalVoters: number, closed: boolean, publicVoters: boolean, multipleChoice: boolean, quiz: boolean,
 /**
  * Results stay hidden until the poll closes (creators excepted).
  */
-hideResultsUntilClose: boolean, 
+hideResultsUntilClose: boolean,
 /**
  * The signed-in user created this poll.
  */
-creator: boolean, 
+creator: boolean,
 /**
  * The server sent a non-empty results list.
  */
-hasResults: boolean, 
+hasResults: boolean,
 /**
  * Quiz explanation, shown once the results are visible.
  */
@@ -337,11 +339,11 @@ solution: string, };
 /**
  * What Telegram reveals about when a user was last online.
  */
-export type Presence = { 
+export type Presence = {
 /**
  * "online", "offline", "recently", "week", "month" or "hidden".
  */
-kind: "online" | "offline" | "recently" | "week" | "month" | "hidden", 
+kind: "online" | "offline" | "recently" | "week" | "month" | "hidden",
 /**
  * Unix time: until when "online" holds, or when "offline" began.
  */
@@ -350,11 +352,11 @@ at: number, };
 /**
  * One reaction under a message, as Telegram counts it.
  */
-export type Reaction = { 
+export type Reaction = {
 /**
  * The emoji, or "" for a custom (premium) emoji the client cannot draw.
  */
-emoji: string, count: number, 
+emoji: string, count: number,
 /**
  * The user's own reaction.
  */
@@ -378,13 +380,13 @@ export type Revision = { text: string, entities: Array<Entity>, date: number, sa
  * `code` is stable and machine-readable (Telegram's RPC error name where there
  * is one); the frontend maps it to a localized text and falls back to `message`.
  */
-export type UiError = { code: string, message: string, 
+export type UiError = { code: string, message: string,
 /**
  * Set for flood waits: how long Telegram asks to wait before retrying.
  */
 waitSeconds: number | null, };
 
-export type UiEvent = { "type": "message", message: MessageRow, 
+export type UiEvent = { "type": "message", message: MessageRow,
 /**
  * Enough to show a chat that is not in the list yet.
  */

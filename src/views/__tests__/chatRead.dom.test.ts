@@ -50,7 +50,7 @@ describe("Chat markRead lifecycle", () => {
     await settle();
 
     expect(callsOf("mark_read")).toHaveLength(1);
-    expect(lastCallOf("mark_read")?.args[0]).toEqual({ peerId: 7 });
+    expect(lastCallOf("mark_read")?.args[0]).toEqual({ slot: "111", peerId: 7 });
     expect(view.handlers.onread).toHaveBeenCalledTimes(1);
     expect(view.handlers.onread).toHaveBeenCalledWith(7);
   });

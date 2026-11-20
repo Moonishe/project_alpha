@@ -21,6 +21,15 @@
   } = $props();
 
   function onpaste(event: ClipboardEvent) {
+    // The caption textarea pastes text. When the clipboard also carries an
+    // image (copied rich content), let the text reach the field instead of
+    // silently attaching the image and swallowing the text.
+    if (
+      event.target instanceof HTMLTextAreaElement &&
+      event.clipboardData?.getData("text/plain")
+    ) {
+      return;
+    }
     const pasted = event.clipboardData?.files;
     if (pasted && pasted.length > 0) {
       event.preventDefault();
@@ -113,7 +122,12 @@
 
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
-      event.stopPropagation();
+      // Capture + stopImmediate: a live VoiceRecorder underneath also listens
+      // on the window bubble phase; stopPropagation alone would not stop it,
+      // and one Escape would close the sendbox AND cancel the recording
+      // (final-accept MED-2). Same pattern as Confirm.
+      event.preventDefault();
+      event.stopImmediatePropagation();
       onclose();
     } else if (
       event.key === "Enter" &&
@@ -130,7 +144,7 @@
   }
 </script>
 
-<svelte:window {onkeydown} onpastecapture={onpaste} />
+<svelte:window onkeydowncapture={onkeydown} onpastecapture={onpaste} />
 
 <div class="backdrop" onclick={onclose} role="presentation"></div>
 <div class="sendbox" role="dialog" aria-label={title}>

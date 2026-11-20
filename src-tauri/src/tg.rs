@@ -180,6 +180,11 @@ struct Connection {
     /// or disconnect — a replacement built after a logout/re-add or a proxy
     /// rebuild (A-M1).
     generation: u64,
+    /// The proxy this pool was built with (`None` = direct). A SenderPool fixes
+    /// its ConnectionParams at creation, so this snapshot lets `reconnect_all`
+    /// tell a mid-login connection that still dials the OLD proxy and must be
+    /// rebuilt (B2).
+    proxy_url: Option<String>,
 }
 
 /// One signed-in (or signing-in) account: everything the single-account
@@ -293,7 +298,12 @@ pub struct Accounts {
     /// account sink as it is created.
     window_channel: std::sync::Mutex<Option<tauri::ipc::Channel<Vec<crate::updates::UiEventEnvelope>>>>,
     /// Separate from `inner` so paging dialogs does not block other commands.
-    pub dialog_cursor: Mutex<Option<DialogCursor>>,
+    /// Keyed by account slot: each account's cursor has its own async mutex,
+    /// so a slow GetDialogs for one account cannot block a switch/logout (or
+    /// another account's paging) while this map is locked only briefly.
+    pub dialog_cursor: std::sync::Mutex<
+        std::collections::HashMap<String, Arc<tokio::sync::Mutex<DialogCursor>>>,
+    >,
     /// Monotonic ID of every new full-resync generation.
     pub dialog_generation: std::sync::atomic::AtomicU64,
     /// Downloaded thumbnails and avatars.
@@ -334,6 +344,10 @@ pub struct Accounts {
     /// mid-flight cannot be resurrected by a late file write (A-C3). A mere
     /// reconnect does NOT bump it, so a network blip never cancels live work.
     slot_lifecycle: std::sync::Mutex<HashMap<String, u64>>,
+    /// Slots with a logout/revoke in flight. `reconnect_all` skips them: a
+    /// concurrent proxy change must not kill the temporary revoke connection
+    /// before sign_out completes, or the server session stays alive (A2).
+    logging_out: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Monotonic per-CONNECTION sequence: every fresh `Connection` stamps the
     /// next value, so a supervisor or a half-finished connect can tell its own
     /// connection from a replacement (A-M1).
@@ -342,6 +356,20 @@ pub struct Accounts {
     /// so the identity-boundary paths can be exercised offline (A-C1/A-C2).
     #[cfg(test)]
     test_net: std::sync::Mutex<TestNet>,
+    /// F-2 test seam: parks `reconnect_all` right before the per-slot rebuild
+    /// decision so a test can flip an account mid-login → ready inside the
+    /// window the old stale snapshot used to act on.
+    #[cfg(test)]
+    reconnect_gate: std::sync::Mutex<Option<ReconnectGate>>,
+}
+
+/// F-2 test seam: `parked` fires when reconnect_all reaches the rebuild
+/// decision; the test then flips the account and releases `resume`.
+#[cfg(test)]
+#[derive(Clone)]
+struct ReconnectGate {
+    parked: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
 }
 
 /// Offline overrides for the two server round-trips the identity boundary
@@ -361,6 +389,14 @@ struct TestNet {
     /// fully offline without a single shared `me` override adopting one slot
     /// into another.
     offline: bool,
+    /// B3 test seam: every remote sign-out attempt records the slot and whether
+    /// its directory was still on disk at that moment — a logout must attempt
+    /// the revoke BEFORE the local erase, even for a lazy/offline account.
+    sign_out_attempts: Vec<(String, bool)>,
+    /// Consumed once: forces the next remote sign-out to fail (models an
+    /// offline machine or a revoked key), so a test can prove the local erase
+    /// still proceeds.
+    sign_out_err: Option<UiError>,
 }
 
 /// The old name of the manager, kept so the command wrappers (and their
@@ -436,7 +472,7 @@ fn validate_slot(slot: &str) -> Result<(), UiError> {
 /// and a cyclic junction would recurse forever. `is_symlink()` alone misses
 /// junctions on Windows (their file type is a plain directory), so the reparse
 /// attribute is checked too (A-M13).
-fn is_link(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -583,10 +619,75 @@ fn read_account_file(home: &Path) -> Option<AccountFile> {
 }
 
 fn write_account_file(home: &Path, account: &AccountFile) -> Result<(), UiError> {
-    std::fs::create_dir_all(home)?;
     let raw = serde_json::to_vec_pretty(account).map_err(UiError::internal)?;
-    std::fs::write(home.join(ACCOUNT_FILE), raw)?;
-    Ok(())
+    // B9: atomic + private replacement (temp file beside the destination, flushed
+    // and renamed) so a crash mid-write can never leave a truncated account.json
+    // that would silently drop the slot from the drawer. write_private_json also
+    // creates the directory.
+    config::write_private_json(&home.join(ACCOUNT_FILE), &raw).map_err(UiError::from)
+}
+
+/// B9: account.json is missing or corrupt. Recover a minimal identity so the
+/// slot stays in the drawer instead of silently vanishing. Prefer the self id
+/// cached in the session's `peer_info`; fall back to the slot name (adopted slots
+/// ARE the user id). The placeholder name is repaired by the next `fetch_me`.
+/// Returns None only when neither source yields an id.
+///
+/// F-5: only a REAL session may resurrect a slot — a database carrying an auth
+/// key or the self peer. A scratch/empty numeric dir (the first-run "0" left by
+/// an abandoned login, a stray empty folder) is not an account and must not be
+/// listed just because its name parses as a number.
+fn fallback_account_file(home: &Path, slot: &str) -> Option<AccountFile> {
+    let id = match self_id_from_peer_info(home) {
+        Some(id) => id,
+        None => {
+            if !db_has_auth_key(home) {
+                return None;
+            }
+            // Real Telegram user ids are positive; the first-run scratch "0"
+            // (which can hold a QR-export auth key) is not an account (#2).
+            slot.parse::<i64>().ok().filter(|id| *id > 0)?
+        }
+    };
+    Some(AccountFile {
+        id,
+        name: format!("Account {id}"),
+        username: None,
+        phone: None,
+        photo_id: None,
+    })
+}
+
+/// Whether the session database carries an authorization key (read-only, no
+/// CREATE, no migration). Shared by the B9 identity fallback's F-5 gate and
+/// `can_stay_lazy`'s "normal signed-in account" check.
+fn db_has_auth_key(home: &Path) -> bool {
+    let Ok(db) = store::open_light(home.join(DB_FILE)) else {
+        return false;
+    };
+    let Ok(conn) = db.lock() else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT COUNT(*) FROM dc_option WHERE auth_key IS NOT NULL",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count > 0)
+    .unwrap_or(false)
+}
+
+/// The self user's bare id from the session's `peer_info` (read-only, no CREATE).
+/// The self peer is flagged with subtype bit 1 (USER_SELF in store::session).
+fn self_id_from_peer_info(home: &Path) -> Option<i64> {
+    let db = store::open_light(home.join(DB_FILE)).ok()?;
+    let conn = db.lock().ok()?;
+    conn.query_row(
+        "SELECT peer_id FROM peer_info WHERE subtype & 1 LIMIT 1",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .ok()
 }
 
 /// The first free `pending-<n>`: one login at a time, but a crashed run may
@@ -684,6 +785,13 @@ async fn qr_poll_loop(
             _ => continue,
         }
     }
+    // The login may have been replaced while the import was in flight (a
+    // proxy reconnect bumps the generation): the authorized session is then
+    // recovered by the next state() probe, but this stale poller must not
+    // claim the scan for a login nobody watches.
+    if generation != qr_generation.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     scanned.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -715,6 +823,20 @@ where
     })
 }
 
+/// Clears a slot's logout marker even when the logout future is dropped (a
+/// webview reload cancels the command). Otherwise `reconnect_all`, the
+/// supervisor and `demote_to_lazy` would skip the slot until the next start.
+struct LoggingOutGuard<'a> {
+    tg: &'a Accounts,
+    slot: &'a str,
+}
+
+impl Drop for LoggingOutGuard<'_> {
+    fn drop(&mut self) {
+        self.tg.clear_logging_out(self.slot);
+    }
+}
+
 impl Accounts {
     pub fn new(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
         // The user's saved keys win; without them the built-in defaults kick
@@ -735,7 +857,7 @@ impl Accounts {
             }),
             app: OnceLock::new(),
             window_channel: std::sync::Mutex::new(None),
-            dialog_cursor: Mutex::new(None),
+            dialog_cursor: std::sync::Mutex::new(std::collections::HashMap::new()),
             dialog_generation: std::sync::atomic::AtomicU64::new(0),
             downloads: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
             uploads: Default::default(),
@@ -746,9 +868,12 @@ impl Accounts {
             offline_pending: std::sync::Mutex::new(HashMap::new()),
             connect_retrying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             slot_lifecycle: std::sync::Mutex::new(HashMap::new()),
+            logging_out: std::sync::Mutex::new(std::collections::HashSet::new()),
             connection_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             test_net: std::sync::Mutex::new(TestNet::default()),
+            #[cfg(test)]
+            reconnect_gate: std::sync::Mutex::new(None),
         }
     }
 
@@ -852,22 +977,7 @@ impl Accounts {
             return false;
         }
         let home = account_dir(&self.data_dir, slot);
-        if read_account_file(&home).is_none() {
-            return false;
-        }
-        let Ok(db) = store::open_light(home.join(DB_FILE)) else {
-            return false;
-        };
-        let Ok(conn) = db.lock() else {
-            return false;
-        };
-        conn.query_row(
-            "SELECT COUNT(*) FROM dc_option WHERE auth_key IS NOT NULL",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map(|count| count > 0)
-        .unwrap_or(false)
+        read_account_file(&home).is_some() && db_has_auth_key(&home)
     }
 
     /// One account's startup path: prepare the connection under the lock,
@@ -914,7 +1024,11 @@ impl Accounts {
             Err(_) => {
                 // Offline: serve the cached identity; the update task's
                 // supervisor rebuilds the connection when the network returns.
-                let Some(me) = read_account_file(&account_dir(&self.data_dir, slot)) else {
+                // F-4: a corrupt/missing account.json falls back to the session
+                // (B9) instead of leaving the connection identity-less — which
+                // the supervisor reads as a revoked session and stands down from.
+                let home = account_dir(&self.data_dir, slot);
+                let Some(me) = read_account_file(&home).or_else(|| fallback_account_file(&home, slot)) else {
                     return;
                 };
                 let mut inner = self.inner.lock().await;
@@ -1003,39 +1117,125 @@ impl Accounts {
     }
 
     /// Applies a proxy change immediately: a SenderPool fixes its
-    /// ConnectionParams at creation, so every connected account is rebuilt
-    /// through the normal disconnect + current_for path (new pool, new
-    /// update task, supervisor included). Accounts without a connection
-    /// (mid-login, pending) pick the proxy up on their next connect.
+    /// ConnectionParams at creation, so every connected account is rebuilt with
+    /// the new proxy. Ready accounts go through disconnect + connect_slot (new
+    /// pool, new update task, supervisor included). A MID-LOGIN account (a
+    /// connection but no identity) is rebuilt too, preserving its login step
+    /// (B2) — the old code skipped it and `connect` reused the old pool, so the
+    /// login kept dialing the OLD proxy. A QR login is the exception: its poll
+    /// task holds the old client and the raw token is not retained, so it cannot
+    /// be safely restarted; it picks the new proxy up when the login completes
+    /// or is refreshed.
+    ///
+    /// F-2: the ready/mid-login/QR decision is re-checked UNDER the lock the
+    /// rebuild uses, not on an earlier snapshot — a login can finish between
+    /// the slot list and the rebuild, and acting on a stale mid-login snapshot
+    /// rebuilt a now-ready account without its update task (a deaf account).
     pub async fn reconnect_all(&self) {
         let slots: Vec<String> = {
             let inner = self.inner.lock().await;
             inner.accounts.keys().cloned().collect()
         };
         for slot in slots {
-            // Skip accounts mid-login (QR/phone): they have a connection
-            // but no identity yet, and disconnecting would orphan the
-            // login step. Their next connect picks the new proxy up.
-            let ready = {
-                let inner = self.inner.lock().await;
-                inner.accounts.get(&slot).is_some_and(|account| {
-                    account
-                        .connection
-                        .as_ref()
-                        .is_some_and(|connection| connection.me.is_some())
-                })
-            };
-            if !ready {
+            #[cfg(test)]
+            self.reconnect_gate_wait().await;
+            let mut inner = self.inner.lock().await;
+            // A2: never rebuild a slot whose logout/revoke is in flight — the
+            // rebuild would drop the temporary revoke connection and leave the
+            // server session alive while the local data is erased.
+            if self.is_logging_out(&slot) {
                 continue;
             }
-            {
-                let mut inner = self.inner.lock().await;
+            let (ready, qr) = {
+                let Some(account) = inner.accounts.get(&slot) else {
+                    continue;
+                };
+                let Some(connection) = account.connection.as_ref() else {
+                    // Nothing to rebuild; the next connect uses the new proxy.
+                    continue;
+                };
+                let ready = connection.me.is_some();
+                let qr = match &account.login {
+                    Login::Qr {
+                        svg,
+                        scanned,
+                        expires,
+                    } => Some((svg.clone(), Arc::clone(scanned), *expires)),
+                    _ => None,
+                };
+                (ready, qr)
+            };
+            if let Some((svg, scanned, expires)) = qr {
+                // A1: the QR poller holds a client dialed through the OLD
+                // proxy. Retire it, rebuild the pool through the NEW proxy.
+                // If the scan/import already succeeded, keep the flag so the
+                // next state() finishes Ready instead of asking for a second
+                // scan; otherwise drop to Idle and let state() re-export a
+                // fresh QR. No network here: the export runs outside this lock.
+                // Retire the poller BEFORE reading the flag: a poll that
+                // completes in this window then sees the new generation and
+                // does not claim a scan for the login we are replacing.
+                self.qr_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let was_scanned = scanned.load(std::sync::atomic::Ordering::Relaxed);
                 self.disconnect(&mut inner, &slot).await;
+                if let Some(account) = inner.accounts.get_mut(&slot) {
+                    account.login = if was_scanned {
+                        Login::Qr {
+                            svg,
+                            scanned,
+                            expires,
+                        }
+                    } else {
+                        Login::Idle
+                    };
+                }
+                let _ = self.connect(&mut inner, &slot);
+                continue;
             }
-            // The network round-trips run OUTSIDE the manager lock
-            // (connect_slot), so a dead proxy cannot freeze the whole UI
-            // for N timeouts.
-            self.connect_slot(&slot).await;
+            if ready {
+                self.disconnect(&mut inner, &slot).await;
+                drop(inner);
+                // The network round-trips run OUTSIDE the manager lock, and
+                // through connect_slot so the rebuilt account gets its update
+                // task and supervisor — a bare connect would leave it deaf,
+                // and a dead proxy cannot freeze the whole UI for N timeouts.
+                self.connect_slot(&slot).await;
+            } else {
+                // B2: mid-login (phone/code/password) or a half-built connection.
+                // Rebuild the pool with the new proxy WITHOUT orphaning the login
+                // step: disconnect resets login to Idle, so capture and restore it.
+                // The session (auth key) is reloaded from disk, so a pending
+                // LoginToken/PasswordToken stays valid for the same key. connect
+                // opens sockets lazily, so this holds no network await and the
+                // whole rebuild is atomic under this one lock hold.
+                let Some(account) = inner.accounts.get_mut(&slot) else {
+                    continue;
+                };
+                let login = std::mem::replace(&mut account.login, Login::Idle);
+                self.disconnect(&mut inner, &slot).await;
+                let _ = self.connect(&mut inner, &slot);
+                // Restore the step even if connect failed transiently: the
+                // window's state() re-drives it rather than dropping the user
+                // back to an empty login.
+                if let Some(account) = inner.accounts.get_mut(&slot) {
+                    account.login = login;
+                }
+            }
+        }
+    }
+
+    /// F-2 test seam: consumed once per reconnect_all call (first slot).
+    #[cfg(test)]
+    async fn reconnect_gate_wait(&self) {
+        let gate = self
+            .reconnect_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            gate.parked.notify_one();
+            gate.resume.notified().await;
         }
     }
 
@@ -1352,10 +1552,19 @@ impl Accounts {
             let inner = self.inner.lock().await;
             self.active_slot(&inner)?
         };
+        // The page may hold the SQLite handle; the erase below must not race it.
+        let _slot_page = self.hold_slot_cursor(&slot).await;
+        {
+            // A2: hold the logout guard while the remote revoke runs.
+            let _inner = self.inner.lock().await;
+            self.mark_logging_out(&slot);
+        }
+        let _logging_out = LoggingOutGuard { tg: self, slot: &slot };
         // A-M2: revoke remotely outside the lock (best-effort, bounded), then
         // erase locally regardless of the revocation outcome.
         let captured = self.revoke_remote(&slot).await;
         let mut inner = self.inner.lock().await;
+        self.clear_logging_out(&slot);
         if let Some(gen_seq) = captured {
             if self.lifecycle_gen(&slot) != gen_seq {
                 return self.state_locked(&mut inner).await;
@@ -1426,7 +1635,13 @@ impl Accounts {
         self.sync_window_active(&inner);
         // The choice outlives the run: the app reopens into this account.
         self.settings.set_active_slot(&committed);
-        *self.dialog_cursor.lock().await = None;
+        // The newly active account starts a fresh dialog generation; other
+        // accounts keep their own cursors untouched. The map lock is brief:
+        // an in-flight page holds only its own per-slot cursor mutex.
+        self.dialog_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(committed.as_str());
         // The tray total now spans the newly-live account and the demoted one's
         // cached unread; recompute so it is correct immediately after a switch.
         self.refresh_unread(&mut inner);
@@ -1475,7 +1690,9 @@ impl Accounts {
             .into_iter()
             .filter_map(|slot| {
                 let home = account_dir(&self.data_dir, &slot);
-                let account = read_account_file(&home)?;
+                // B9: a corrupt/missing account.json must not silently drop the
+                // slot — recover a minimal identity from the session instead.
+                let account = read_account_file(&home).or_else(|| fallback_account_file(&home, &slot))?;
                 let count = |db: &Db| db.lock().ok().and_then(|conn| cache::unread_unmuted(&conn).ok());
                 let unread = match live.get(&slot) {
                     Some(db) => count(db).unwrap_or(0),
@@ -1506,10 +1723,19 @@ impl Accounts {
     /// the app is back at the phone screen).
     pub async fn accounts_logout(&self, slot: &str) -> Result<UiState, UiError> {
         validate_slot(slot)?;
+        // The page may hold the SQLite handle; the erase below must not race it.
+        let _slot_page = self.hold_slot_cursor(slot).await;
+        {
+            // A2: hold the logout guard while the remote revoke runs.
+            let _inner = self.inner.lock().await;
+            self.mark_logging_out(slot);
+        }
+        let _logging_out = LoggingOutGuard { tg: self, slot };
         // A-M2: best-effort remote revocation OUTSIDE the lock, then the
         // unconditional local teardown.
         let captured = self.revoke_remote(slot).await;
         let mut inner = self.inner.lock().await;
+        self.clear_logging_out(slot);
         if let Some(gen_seq) = captured {
             if self.lifecycle_gen(slot) != gen_seq {
                 // Recycled while the revocation ran: the old incarnation is
@@ -1609,17 +1835,19 @@ impl Accounts {
     /// Points every account's sink at the window's channel (the one
     /// `subscribe` received). Accounts created later pick it up in
     /// `ensure_account`.
-    pub fn attach_ui(&self, channel: tauri::ipc::Channel<Vec<crate::updates::UiEventEnvelope>>) {
+    pub async fn attach_ui(&self, channel: tauri::ipc::Channel<Vec<crate::updates::UiEventEnvelope>>) {
         self.window_channel
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .replace(channel.clone());
-        if let Ok(inner) = self.inner.try_lock() {
-            for account in inner.accounts.values() {
-                account.ui.attach(channel.clone());
-            }
-            self.sync_window_active(&inner);
+        // Await the manager lock instead of try_lock: a subscribe that lands
+        // while a slow login/probe holds the lock must still attach, or the
+        // window stays deaf to live events until the next restart (B1).
+        let inner = self.inner.lock().await;
+        for account in inner.accounts.values() {
+            account.ui.attach(channel.clone());
         }
+        self.sync_window_active(&inner);
     }
 
     pub fn set_active_chat(&self, peer_id: Option<i64>) {
@@ -1650,6 +1878,45 @@ impl Accounts {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *map.entry(slot.to_owned()).or_insert(0) += 1;
+    }
+
+    /// Marks a logout/revoke in flight so a concurrent `reconnect_all` does
+    /// not rebuild (and thereby kill) the temporary revoke connection (A2).
+    /// Called with the manager lock held, keeping the inner→logging_out order.
+    fn mark_logging_out(&self, slot: &str) {
+        self.logging_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(slot.to_owned());
+    }
+
+    fn clear_logging_out(&self, slot: &str) {
+        self.logging_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(slot);
+    }
+
+    /// Waits until this account's in-flight dialog page (if any) finishes.
+    /// That page holds the account's SQLite handle for its whole duration, and
+    /// Windows refuses to remove a directory with an open file. Called OUTSIDE
+    /// `inner`, so only this account waits; other accounts keep working.
+    async fn hold_slot_cursor(&self, slot: &str) -> Option<tokio::sync::OwnedMutexGuard<DialogCursor>> {
+        let cursor = {
+            let cursors = self
+                .dialog_cursor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cursors.get(slot).map(std::sync::Arc::clone)
+        }?;
+        Some(cursor.lock_owned().await)
+    }
+
+    fn is_logging_out(&self, slot: &str) -> bool {
+        self.logging_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(slot)
     }
 
     /// Whether a captured `(slot, generation)` still names the live account.
@@ -1920,7 +2187,13 @@ impl Accounts {
             match self.probe_authorized(&connection.client).await {
                 Ok(authorized) => authorized,
                 Err(_) => {
-                    if let Some(account) = read_account_file(&account_dir(&self.data_dir, slot)) {
+                    // F-4: a corrupt/missing account.json recovers from the
+                    // session (B9) offline too, instead of bouncing a signed-in
+                    // account back to the phone screen.
+                    let home = account_dir(&self.data_dir, slot);
+                    if let Some(account) =
+                        read_account_file(&home).or_else(|| fallback_account_file(&home, slot))
+                    {
                         let me = Me::from(&account);
                         // A-C1: a cached identity under a scratch/mismatched
                         // slot is adopted under its real id (this works offline
@@ -2146,6 +2419,7 @@ impl Accounts {
         // the first run or a re-login, where the adopted account is the
         // only one anyway.
         let was_adding = inner.adding.as_deref() == Some(slot);
+        let previous_active = inner.active.clone();
         if slot != final_slot {
             // A-C3/A-M1: the scratch slot goes away and the final slot's old
             // connection (a re-login) is replaced; retire captured Handles for
@@ -2218,6 +2492,13 @@ impl Accounts {
             || !inner.accounts.contains_key(&inner.active)
         {
             inner.active = final_slot.clone();
+        }
+        // E1 invariant: after adding an account, only the NEW active stays
+        // live. The previous active must be demoted just like on a manual
+        // switch, or its pool/update task keeps running and the RAM saving is
+        // lost until the next switch/restart (B5).
+        if was_adding && !previous_active.is_empty() && previous_active != final_slot {
+            self.demote_to_lazy(inner, &previous_active).await;
         }
         self.sync_window_active(inner);
         // Remember the adopted account as the one to reopen into (a fresh
@@ -2360,6 +2641,11 @@ impl Accounts {
                     if !inner.accounts.contains_key(&slot_owned) {
                         return;
                     }
+                    // A2: a logout/revoke owns this slot's connection right
+                    // now; rebuilding it would kill the sign_out round-trip.
+                    if tg.is_logging_out(&slot_owned) {
+                        return;
+                    }
                     // E1: demoted to lazy on an account switch — stay offline;
                     // its unread is swept from SQLite instead. Do not rebuild.
                     if inner.lazy.contains(&slot_owned) {
@@ -2446,6 +2732,13 @@ impl Accounts {
             std::fs::create_dir_all(&home)?;
             let db = store::open(home.join(DB_FILE))?;
             let session = Arc::new(SqliteSession::load(Arc::clone(&db)).map_err(UiError::internal)?);
+            // Empty means a direct connection (`Some("")` would break the URL
+            // parser inside the sender). Snapshot it for the Connection so a
+            // later proxy change can tell this pool dials the old proxy (B2).
+            let proxy_url = {
+                let url = self.settings.proxy_url();
+                (!url.is_empty()).then_some(url)
+            };
             let params = ConnectionParams {
                 app_version: env!("CARGO_PKG_VERSION").to_owned(),
                 // The default policy sleeps through flood waits of up to a
@@ -2456,12 +2749,7 @@ impl Accounts {
                     threshold: Duration::from_secs(3),
                     io_errors_as_flood_of: Some(Duration::from_secs(1)),
                 }),
-                // Empty means a direct connection (`Some("")` would break
-                // the URL parser inside the sender).
-                proxy_url: {
-                    let url = self.settings.proxy_url();
-                    (!url.is_empty()).then_some(url)
-                },
+                proxy_url: proxy_url.clone(),
                 ..Default::default()
             };
             let SenderPool {
@@ -2484,6 +2772,7 @@ impl Accounts {
                 // supervisor's stand-down check.
                 update_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 generation: self.next_connection_seq(),
+                proxy_url,
             });
         }
         Ok(account
@@ -2494,7 +2783,13 @@ impl Accounts {
 
     /// Stops `slot`'s network tasks and drops its open database.
     async fn disconnect(&self, inner: &mut Inner, slot: &str) {
-        *self.dialog_cursor.lock().await = None;
+        // A dropped connection must not leave a dialog iterator behind: the
+        // next load for this slot has to start a new generation. Removing the
+        // Arc is immediate even while that slot's page is still in flight.
+        self.dialog_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(slot);
         let Some(account) = inner.accounts.get_mut(slot) else {
             return;
         };
@@ -2521,6 +2816,10 @@ impl Accounts {
     /// progress (or an identity-less connection) is never demoted: that falls
     /// back to the current behavior rather than orphaning the login step.
     async fn demote_to_lazy(&self, inner: &mut Inner, slot: &str) {
+        // A2: never tear down a connection whose logout/revoke is in flight.
+        if self.is_logging_out(slot) {
+            return;
+        }
         // Opt-in: with `lazyAccounts` off the previous active stays fully live
         // after a switch (pre-E1 behavior), so every account keeps ringing.
         if !self.lazy_accounts_on() {
@@ -2653,24 +2952,134 @@ impl Accounts {
     /// Best-effort remote sign-out, bounded and run OUTSIDE the manager lock so
     /// a dead network cannot freeze every account behind the global mutex.
     /// Captures the lifecycle generation alongside the client so the caller can
-    /// detect a slot recycled during the RPC. `None`: no live connection to
-    /// revoke through (offline / never connected) — local erase still proceeds.
+    /// detect a slot recycled during the RPC. A live connection revokes through
+    /// itself; a lazy/offline account (no connection) gets a TEMPORARY one built
+    /// from its on-disk auth key (B3). `None`: nothing to revoke through (no auth
+    /// key, or the connection could not be opened) — local erase still proceeds.
     /// The outcome is reported through tracing; it never blocks the logout.
     async fn revoke_remote(&self, slot: &str) -> Option<u64> {
-        let (client, generation) = {
+        let live = {
             let inner = self.inner.lock().await;
-            let connection = inner.accounts.get(slot)?.connection.as_ref()?;
-            (connection.client.clone(), self.lifecycle_gen(slot))
+            inner
+                .accounts
+                .get(slot)
+                .and_then(|account| account.connection.as_ref())
+                .map(|connection| (connection.client.clone(), self.lifecycle_gen(slot)))
         };
-        const REVOKE_TIMEOUT: Duration = Duration::from_secs(10);
-        match tokio::time::timeout(REVOKE_TIMEOUT, client.sign_out()).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => {
-                tracing::warn!("logout: remote sign-out failed, erasing locally anyway: {err}")
+        if let Some((client, generation)) = live {
+            self.sign_out_bounded(slot, &client).await;
+            return Some(generation);
+        }
+        self.revoke_without_connection(slot).await
+    }
+
+    /// B3: a lazy/offline account holds no live connection, so the fast path
+    /// cannot revoke its server session. Build a TEMPORARY connection from the
+    /// on-disk auth key, sign out through it (bounded), then tear it down so the
+    /// erase can close the files and no half-connection is left for a supervisor
+    /// to revive. Best-effort: any failure is logged and the caller still erases
+    /// locally. Returns the lifecycle generation captured before the round-trip
+    /// (recycle detection), or `None` when there was nothing to revoke through.
+    async fn revoke_without_connection(&self, slot: &str) -> Option<u64> {
+        // Only worth a round-trip if the slot actually carries an auth key.
+        if !self.slot_has_auth_key(slot) {
+            return None;
+        }
+        let generation = self.lifecycle_gen(slot);
+        let prepared = {
+            let mut inner = self.inner.lock().await;
+            // The slot may have been forgotten while we checked the disk.
+            if !inner.accounts.contains_key(slot) && !self.known_slots().contains(&slot.to_owned()) {
+                return None;
             }
-            Err(_) => tracing::warn!("logout: remote sign-out timed out, erasing locally anyway"),
+            match self.connect(&mut inner, slot) {
+                Ok(connection) => Some((
+                    connection.client.clone(),
+                    Arc::clone(&connection.session),
+                    connection.generation,
+                )),
+                Err(err) => {
+                    tracing::warn!(
+                        "logout: could not open a connection to revoke {slot}: {}",
+                        err.message
+                    );
+                    None
+                }
+            }
+        };
+        let Some((client, session, conn_generation)) = prepared else {
+            return None;
+        };
+        if session.has_auth_key() {
+            self.sign_out_bounded(slot, &client).await;
+        }
+        // Always drop the temporary connection (only if it is still ours).
+        let mut inner = self.inner.lock().await;
+        if self.connection_is_current(&inner, slot, conn_generation, &session) {
+            self.disconnect(&mut inner, slot).await;
         }
         Some(generation)
+    }
+
+    /// Whether the slot's on-disk session carries an auth key (read-only, no
+    /// network, no CREATE): the precondition for a best-effort remote revoke.
+    fn slot_has_auth_key(&self, slot: &str) -> bool {
+        let home = account_dir(&self.data_dir, slot);
+        let Ok(db) = store::open_light(home.join(DB_FILE)) else {
+            return false;
+        };
+        let Ok(conn) = db.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT COUNT(*) FROM dc_option WHERE auth_key IS NOT NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count > 0)
+        .unwrap_or(false)
+    }
+
+    /// The bounded remote sign-out shared by both revoke paths. The outcome is
+    /// logged, never propagated: a revoked key (401) or a dead network must not
+    /// trap the account in the list.
+    async fn sign_out_bounded(&self, slot: &str, client: &Client) {
+        const REVOKE_TIMEOUT: Duration = Duration::from_secs(10);
+        match tokio::time::timeout(REVOKE_TIMEOUT, self.revoke_sign_out(slot, client)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(
+                "logout: remote sign-out failed ({}), erasing locally anyway: {}",
+                err.code,
+                err.message
+            ),
+            Err(_) => tracing::warn!("logout: remote sign-out timed out, erasing locally anyway"),
+        }
+    }
+
+    /// Remote sign-out with a test seam. In tests the network is never touched:
+    /// the attempt is recorded (slot + whether its directory still exists, so a
+    /// test can prove the revoke precedes the erase) and an optional override
+    /// errors. In production it is the real `auth.logOut` RPC.
+    async fn revoke_sign_out(&self, slot: &str, client: &Client) -> Result<(), UiError> {
+        #[cfg(test)]
+        {
+            let mut net = self
+                .test_net
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = client;
+            let dir_present = account_dir(&self.data_dir, slot).exists();
+            net.sign_out_attempts.push((slot.to_owned(), dir_present));
+            if let Some(err) = net.sign_out_err.take() {
+                return Err(err);
+            }
+            return Ok(());
+        }
+        #[cfg(not(test))]
+        {
+            let _ = slot;
+            client.sign_out().await.map(|_| ()).map_err(UiError::from)
+        }
     }
 
     /// Recomputes the tray unread total, at most once per second: a burst
@@ -2809,10 +3218,35 @@ impl Accounts {
     /// never blocks writers; a busy database simply checkpoints next time.
     pub fn checkpoint_caches(&self) {
         for slot in self.known_slots() {
-            if let Ok(db) = store::open_light(account_dir(&self.data_dir, &slot).join(DB_FILE)) {
-                if let Ok(conn) = db.lock() {
-                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            let path = account_dir(&self.data_dir, &slot).join(DB_FILE);
+            // B7: a checkpoint needs a WRITE connection — the old read-only
+            // `open_light` made `wal_checkpoint` a silent no-op (SQLITE_READONLY),
+            // so the WAL grew without bound. No CREATE: a missing file is skipped,
+            // never created; no journal-mode change and no migrations, this is a
+            // maintenance pass over an existing database.
+            let Ok(conn) = rusqlite::Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            ) else {
+                continue;
+            };
+            let _ = conn.busy_timeout(Duration::from_secs(5));
+            // wal_checkpoint returns (busy, log, checkpointed); a non-zero busy
+            // means another connection held the WAL — log it and move on, the
+            // next pass checkpoints whatever is free now.
+            match conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            }) {
+                Ok((busy, _log, _checkpointed)) => {
+                    if busy != 0 {
+                        tracing::debug!("checkpoint: WAL busy for slot {slot}, will retry next pass");
+                    }
                 }
+                Err(err) => tracing::debug!("checkpoint: slot {slot} failed: {err}"),
             }
         }
     }
@@ -2902,8 +3336,12 @@ fn clear_cache_tree(dir: &Path) {
     };
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
-        // Preserved anti-delete media is never evicted, link or not.
+        // Preserved anti-delete media is never evicted, link or not. Only the
+        // orphaned partial copies inside it are garbage (C-3).
         if entry.file_name().to_str() == Some("deleted_media") {
+            if std::fs::symlink_metadata(&path).is_ok_and(|meta| !is_link(&meta)) {
+                sweep_partial_preservations(&path);
+            }
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -2918,6 +3356,69 @@ fn clear_cache_tree(dir: &Path) {
             clear_cache_tree(&path);
             let _ = std::fs::remove_dir(&path);
         } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// C-3: inside `deleted_media`, only OUR interrupted partial copies are
+/// garbage. The name pattern is `<id>.<pid>.<seq>[.ext].part` (see
+/// `media::unique_partial`); a legacy final preserved file may itself end in
+/// `.part` (sender-controlled names were allowed before the denylist), so a
+/// bare `*.part` is NOT safe to delete. Final preserved files are never
+/// touched. A-M13: links are unlinked, never descended into.
+fn is_our_partial_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let parts: Vec<&str> = name.split('.').collect();
+    let len = parts.len();
+    if len < 4 || parts[len - 1] != "part" {
+        return false;
+    }
+    // Deleted-media targets are `<message id>.<ext>`; the partial inserts
+    // `<pid>.<seq>` before the optional extension.
+    if parts[0].parse::<i64>().is_err() {
+        return false;
+    }
+    let seq = if parts[len - 2].parse::<u64>().is_ok() {
+        len - 2
+    } else if len >= 4 && parts[len - 3].parse::<u64>().is_ok() {
+        len - 3
+    } else {
+        return false;
+    };
+    seq >= 1 && parts[seq - 1].parse::<u32>().is_ok()
+}
+
+fn sweep_partial_preservations(dir: &Path) {
+    // Only an abandoned copy is garbage: a fresh partial may still be
+    // downloading, and deleting it would lose the attachment on rename.
+    const STALE_PART_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_link(&meta) {
+            let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
+            continue;
+        }
+        if meta.is_dir() {
+            sweep_partial_preservations(&path);
+        } else if path
+            .file_name()
+            .is_some_and(is_our_partial_name)
+            && meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= STALE_PART_AGE)
+        {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -3083,6 +3584,94 @@ mod tests {
             tg.handles_for("missing").await.err().map(|err| err.code).as_deref(),
             Some("NOT_AUTHORIZED")
         );
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N-02/N-11: a command that captured an explicit slot must keep addressing
+    /// that account after another one became active. Ghost mode keeps mark_read
+    /// fully local, the typing exception forces the pre-RPC peer lookup, and
+    /// the media commands are served from seeded local state — so the whole
+    /// check runs without a Telegram connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_slot_commands_stay_on_their_account_after_a_switch() {
+        let dir = tree("explicit-slot");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        {
+            let mut inner = tg.inner.lock().await;
+            for (slot, id) in [("111", 111), ("222", 222)] {
+                tg.ensure_account(&mut inner, slot);
+                tg.connect(&mut inner, slot).unwrap().me = Some(Me {
+                    id,
+                    ..Default::default()
+                });
+            }
+            inner.active = "222".to_owned();
+        }
+        tg.settings.set("ghost_read", true).unwrap();
+        tg.settings.set("ghost_typing", true).unwrap();
+        let alice = tg.handles_for("111").await.unwrap();
+        let bob = tg.handles_for("222").await.unwrap();
+
+        // mark_read under ghost mode is a local-only write: it must land in
+        // the explicit slot's database, never the active one's.
+        crate::chats::mark_read(&tg, Some("111"), 7).await.unwrap();
+        let ghost_read_marked = |db: &crate::store::Db| {
+            crate::chats::with_db(db, |conn| {
+                use rusqlite::OptionalExtension;
+                conn.query_row("SELECT 1 FROM ghost_read_peers WHERE peer_id = 7", [], |_| Ok(()))
+                    .optional()
+                    .map(|found| found.is_some())
+            })
+            .unwrap()
+        };
+        assert!(ghost_read_marked(&alice.db), "the ghost read belongs to slot 111");
+        assert!(!ghost_read_marked(&bob.db), "the active slot must not receive the mark");
+        // Without a slot the command still follows the active account.
+        crate::chats::mark_read(&tg, None, 7).await.unwrap();
+        assert!(ghost_read_marked(&bob.db));
+
+        // set_typing reads its per-chat exception from the checkout's database:
+        // slot 111 excepts peer 7, so the gate lifts and the (offline) peer
+        // lookup fails; slot 222 has no exception and swallows the call.
+        crate::chats::with_db(&alice.db, |conn| {
+            crate::store::chats::set_ghost_typing_exception(conn, 7, true)
+        })
+        .unwrap();
+        let err = crate::actions::set_typing(&tg, Some("111"), 7)
+            .await
+            .expect_err("the exception lifts the gate into the peer lookup");
+        assert_eq!(err.code, "PEER_UNKNOWN");
+        crate::actions::set_typing(&tg, Some("222"), 7).await.unwrap();
+
+        // message_image serves a cached picture from the explicit slot's tree.
+        let picture = tg.cache_dir_for("111").join("messages").join("7_1.jpg");
+        std::fs::create_dir_all(picture.parent().unwrap()).unwrap();
+        std::fs::write(&picture, b"jpeg").unwrap();
+        let path = crate::chats::message_image(&tg, Some("111"), 7, 1).await.unwrap();
+        assert_eq!(path, picture.to_string_lossy());
+        let err = crate::chats::message_image(&tg, Some("222"), 7, 1)
+            .await
+            .expect_err("slot 222 has no cached picture and no known peer");
+        assert_eq!(err.code, "PEER_UNKNOWN");
+
+        // deleted_media_path reads the preserved row from the explicit slot's DB.
+        crate::chats::with_db(&alice.db, |conn| {
+            conn.execute(
+                "INSERT INTO messages(peer_id,id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,reactions,entities,duration,ephemeral,media_path) VALUES(7,2,'',0,'','photo',0,0,0,0,'x.jpg',1,1,'[]','[]',0,1,'C:/kept/x.jpg')",
+                [],
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            crate::chats::deleted_media_path(&tg, Some("111"), 7, 2).await.unwrap(),
+            "C:/kept/x.jpg"
+        );
+        let err = crate::chats::deleted_media_path(&tg, Some("222"), 7, 2)
+            .await
+            .expect_err("slot 222 never preserved this media");
+        assert_eq!(err.code, "MEDIA_EMPTY");
 
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4349,6 +4938,779 @@ mod tests {
         assert!(inner.active.is_empty());
         drop(inner);
         drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B3: logging out a LAZY account (no live connection) must still attempt a
+    /// remote sign-out — through a temporary connection built from the on-disk
+    /// auth key — BEFORE the local erase, not skip revocation entirely.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lazy_logout_attempts_remote_revoke_before_erase() {
+        let dir = tree("b3-lazy-revoke");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        seed_ready_account(&data, "111", 111);
+        seed_ready_account(&data, "222", 222);
+        tg.settings.set_active_slot("111");
+        tg.settings.set("lazyAccounts", true).unwrap();
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 111, name: "Alice".into(), ..Default::default() });
+        }
+        tg.connect_all().await;
+        // 222 is lazy: no live connection to revoke through.
+        {
+            let inner = tg.inner.lock().await;
+            assert!(inner.accounts["222"].connection.is_none());
+            assert!(inner.lazy.contains("222"));
+        }
+
+        tg.accounts_logout("222").await.unwrap();
+
+        let attempts = tg.test_net.lock().unwrap().sign_out_attempts.clone();
+        assert!(
+            attempts.iter().any(|(slot, dir_present)| slot == "222" && *dir_present),
+            "a remote sign-out for the lazy slot must be attempted while its directory still exists: {attempts:?}"
+        );
+        assert!(!account_dir(&data, "222").exists(), "the local erase still happens");
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B3: a failed best-effort revoke (offline / revoked key) is logged but
+    /// never traps the account — the local erase proceeds regardless.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lazy_logout_erases_even_when_revoke_fails() {
+        let dir = tree("b3-lazy-revoke-fail");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        seed_ready_account(&data, "111", 111);
+        seed_ready_account(&data, "222", 222);
+        tg.settings.set_active_slot("111");
+        tg.settings.set("lazyAccounts", true).unwrap();
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 111, name: "Alice".into(), ..Default::default() });
+        }
+        tg.connect_all().await;
+        tg.test_net.lock().unwrap().sign_out_err = Some(UiError::new("NETWORK", "offline (test)"));
+
+        tg.accounts_logout("222").await.unwrap();
+
+        let attempts = tg.test_net.lock().unwrap().sign_out_attempts.clone();
+        assert!(
+            attempts.iter().any(|(slot, _)| slot == "222"),
+            "the revoke must be attempted even though it will fail: {attempts:?}"
+        );
+        assert!(!account_dir(&data, "222").exists(), "local erase proceeds despite the revoke failure");
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B7: checkpoint_caches must actually checkpoint the WAL. The old read-only
+    /// open made `wal_checkpoint` a silent no-op, so the -wal sidecar grew without
+    /// bound. A write connection (no CREATE) backfills the frames and, being the
+    /// last connection, its close removes the WAL.
+    #[test]
+    fn checkpoint_caches_shrinks_the_wal() {
+        let dir = tree("b7-wal");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        let home = account_dir(&data, "111");
+        std::fs::create_dir_all(&home).unwrap();
+        let db_path = home.join(DB_FILE);
+        let wal_path = {
+            let mut name = db_path.clone().into_os_string();
+            name.push("-wal");
+            std::path::PathBuf::from(name)
+        };
+        // Grow a WAL, then leave it on disk with NO open connection (a hot WAL,
+        // as after a crash): copy it aside, close the writer (which checkpoints
+        // and deletes it), then restore the copy.
+        let wal_bytes = {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE blobby(x);").unwrap();
+            conn.execute("INSERT INTO blobby VALUES (zeroblob(1000000))", []).unwrap();
+            let bytes = std::fs::read(&wal_path).unwrap();
+            assert!(!bytes.is_empty(), "the write must produce a WAL");
+            bytes
+        };
+        std::fs::write(&wal_path, &wal_bytes).unwrap();
+        let before = std::fs::metadata(&wal_path).unwrap().len();
+        assert!(before > 0, "a WAL must be present before the checkpoint");
+
+        tg.checkpoint_caches();
+
+        let after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            after < before,
+            "the WAL must shrink after a real checkpoint: before={before} after={after}"
+        );
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B9: a truncated/corrupt account.json must not silently erase the slot from
+    /// the drawer. accounts_list falls back to a recovered identity (the slot is
+    /// the user id) so the account stays visible and can be logged out / repaired.
+    #[test]
+    fn corrupt_account_file_keeps_the_slot_visible() {
+        let dir = tree("b9-corrupt-account");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        let home = account_dir(&data, "222");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        // A half-written account.json (crash mid-write): truncated JSON.
+        std::fs::write(home.join(ACCOUNT_FILE), br#"{"id":222,"name":"Bo"#).unwrap();
+
+        let list = tg.accounts_list();
+        let bob = list.iter().find(|a| a.slot == "222");
+        assert!(
+            bob.is_some(),
+            "a corrupt account.json must not silently drop the slot ({} accounts listed)",
+            list.len()
+        );
+        assert_eq!(bob.unwrap().user_id, 222);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B9: when account.json is corrupt the recovered identity comes from the
+    /// session's self peer (peer_info), even for a slot whose name is not numeric.
+    #[test]
+    fn corrupt_account_file_recovers_self_id_from_peer_info() {
+        let dir = tree("b9-peer-info");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        let home = account_dir(&data, "legacy");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let db = store::open(home.join(DB_FILE)).unwrap();
+            let conn = db.lock().unwrap();
+            // subtype bit 1 = USER_SELF (see store::session); a non-self user too.
+            conn.execute("INSERT INTO peer_info (peer_id, hash, subtype) VALUES (222, NULL, 1)", []).unwrap();
+            conn.execute("INSERT INTO peer_info (peer_id, hash, subtype) VALUES (333, NULL, 2)", []).unwrap();
+        }
+        std::fs::write(home.join(ACCOUNT_FILE), b"{corrupt").unwrap();
+
+        let list = tg.accounts_list();
+        let recovered = list.iter().find(|a| a.slot == "legacy");
+        assert!(
+            recovered.is_some(),
+            "the slot must stay visible ({} accounts listed)",
+            list.len()
+        );
+        assert_eq!(
+            recovered.unwrap().user_id,
+            222,
+            "the self id must be recovered from peer_info, not the non-numeric slot name"
+        );
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B2: a proxy change must rebuild a MID-LOGIN connection (no identity yet)
+    /// with the new proxy, preserving the login step. The old code skipped
+    /// mid-login accounts and `connect` reused the old pool, so the login kept
+    /// dialing the OLD proxy — enabling a proxy must route the login through it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconnect_rebuilds_mid_login_connection_with_new_proxy() {
+        let dir = tree("b2-mid-login-proxy");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        tg.settings.set_proxy_url("127.0.0.1:9050").unwrap();
+        let (old_gen, old_proxy) = {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            let conn = tg.connect(&mut inner, "0").unwrap();
+            conn.me = None; // mid-login: no identity yet
+            let generation = conn.generation;
+            let proxy = conn.proxy_url.clone();
+            tg.ensure_account(&mut inner, "0").login = Login::Phone;
+            (generation, proxy)
+        };
+        assert_eq!(old_proxy.as_deref(), Some("socks5://127.0.0.1:9050"));
+
+        tg.settings.set_proxy_url("10.0.0.2:1080").unwrap();
+        tg.reconnect_all().await;
+
+        let inner = tg.inner.lock().await;
+        let account = inner.accounts.get("0").expect("the account survives the rebuild");
+        let conn = account
+            .connection
+            .as_ref()
+            .expect("a mid-login connection is rebuilt, not dropped");
+        assert_ne!(conn.generation, old_gen, "the pool must be rebuilt (new generation)");
+        assert_eq!(
+            conn.proxy_url.as_deref(),
+            Some("socks5://10.0.0.2:1080"),
+            "the rebuilt pool must dial the NEW proxy"
+        );
+        assert!(conn.me.is_none(), "still mid-login: no identity");
+        assert!(matches!(account.login, Login::Phone), "the login step is preserved");
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A1: a QR login on the old proxy must not keep polling through it after
+    /// the user changes the proxy. The pool is rebuilt through the new proxy
+    /// and the login drops to Idle so the next state() re-exports a fresh QR.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconnect_cancels_qr_login_and_rebuilds_with_new_proxy() {
+        let dir = tree("a1-qr-proxy");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        tg.settings.set_proxy_url("127.0.0.1:9050").unwrap();
+        let old_gen = {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            let conn = tg.connect(&mut inner, "0").unwrap();
+            conn.me = None; // mid-login
+            let generation = conn.generation;
+            tg.ensure_account(&mut inner, "0").login = Login::Qr {
+                svg: "<svg/>".into(),
+                scanned: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                expires: 0,
+            };
+            generation
+        };
+
+        tg.settings.set_proxy_url("10.0.0.2:1080").unwrap();
+        tg.reconnect_all().await;
+
+        let inner = tg.inner.lock().await;
+        let account = inner.accounts.get("0").expect("the account survives the rebuild");
+        let conn = account
+            .connection
+            .as_ref()
+            .expect("the QR pool is rebuilt, not left on the old proxy");
+        assert_ne!(conn.generation, old_gen, "the pool must be rebuilt (new generation)");
+        assert_eq!(
+            conn.proxy_url.as_deref(),
+            Some("socks5://10.0.0.2:1080"),
+            "the rebuilt pool must dial the NEW proxy"
+        );
+        assert!(
+            matches!(account.login, Login::Idle),
+            "the QR is retired so the next state() exports a fresh token"
+        );
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A2: a proxy change must not rebuild a slot whose logout/revoke is in
+    /// flight — the rebuild would kill the temporary revoke connection and
+    /// leave the server session alive while the local data is erased.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconnect_skips_a_slot_whose_logout_is_in_flight() {
+        let dir = tree("a2-logout-guard");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        tg.settings.set_proxy_url("127.0.0.1:9050").unwrap();
+        let old_gen = {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "77");
+            let conn = tg.connect(&mut inner, "77").unwrap();
+            conn.me = None;
+            tg.mark_logging_out("77");
+            conn.generation
+        };
+        tg.settings.set_proxy_url("10.0.0.2:1080").unwrap();
+        tg.reconnect_all().await;
+        {
+            let inner = tg.inner.lock().await;
+            let conn = inner.accounts.get("77").unwrap().connection.as_ref().unwrap();
+            assert_eq!(conn.generation, old_gen, "a logout-in-flight slot must not be rebuilt");
+            assert_eq!(
+                conn.proxy_url.as_deref(),
+                Some("socks5://127.0.0.1:9050"),
+                "the revoke connection keeps its proxy until the logout finishes"
+            );
+        }
+        {
+            let _inner = tg.inner.lock().await;
+            tg.clear_logging_out("77");
+        }
+        tg.reconnect_all().await;
+        let inner = tg.inner.lock().await;
+        let conn = inner.accounts.get("77").unwrap().connection.as_ref().unwrap();
+        assert_ne!(conn.generation, old_gen, "after the logout the slot reconnects on the new proxy");
+        assert_eq!(conn.proxy_url.as_deref(), Some("socks5://10.0.0.2:1080"));
+    }
+
+    /// A1 follow-up: if the QR scan was already confirmed before the proxy
+    /// change, the rebuilt connection must keep the scanned flag so the next
+    /// state() finishes Ready instead of asking for a second scan.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconnect_keeps_a_completed_qr_scan_after_proxy_change() {
+        let dir = tree("a1-qr-scanned");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        tg.settings.set_proxy_url("127.0.0.1:9050").unwrap();
+        let scanned = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            let conn = tg.connect(&mut inner, "0").unwrap();
+            conn.me = None;
+            tg.ensure_account(&mut inner, "0").login = Login::Qr {
+                svg: "<svg/>".into(),
+                scanned: Arc::clone(&scanned),
+                expires: 0,
+            };
+        }
+
+        tg.settings.set_proxy_url("10.0.0.2:1080").unwrap();
+        tg.reconnect_all().await;
+
+        let inner = tg.inner.lock().await;
+        let account = inner.accounts.get("0").unwrap();
+        match &account.login {
+            Login::Qr { scanned: kept, .. } => {
+                assert!(
+                    kept.load(std::sync::atomic::Ordering::Relaxed),
+                    "the completed scan must survive the proxy rebuild"
+                );
+            }
+            _ => panic!("expected the scanned QR login to be kept"),
+        }
+        let conn = account.connection.as_ref().expect("the pool is rebuilt");
+        assert_eq!(conn.proxy_url.as_deref(), Some("socks5://10.0.0.2:1080"));
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-2: a login that finishes BETWEEN reconnect_all's snapshot and its
+    /// rebuild must be treated as READY: the rebuild goes through
+    /// disconnect + connect_slot so the account keeps a live update task.
+    /// Acting on the stale mid-login snapshot rebuilt the pool without an
+    /// update task — a deaf account that never rings again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconnect_treats_account_that_became_ready_as_ready() {
+        let dir = tree("f2-ready-race");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        tg.settings.set_proxy_url("10.0.0.2:1080").unwrap();
+        let home = account_dir(&data, "77");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "77");
+            tg.connect(&mut inner, "77").unwrap().me = None; // mid-login
+            inner.accounts.get_mut("77").unwrap().login = Login::Phone;
+        }
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 77, name: "Jane".into(), ..Default::default() });
+        }
+        let gate = ReconnectGate {
+            parked: Arc::new(tokio::sync::Notify::new()),
+            resume: Arc::new(tokio::sync::Notify::new()),
+        };
+        *tg.reconnect_gate.lock().unwrap() = Some(gate.clone());
+
+        tokio::join!(
+            async { tg.reconnect_all().await },
+            async {
+                // Wait until reconnect_all reaches its rebuild decision, then
+                // finish the login behind its back (mid-login → ready).
+                gate.parked.notified().await;
+                {
+                    let mut inner = tg.inner.lock().await;
+                    let account = inner.accounts.get_mut("77").unwrap();
+                    account.login = Login::Idle;
+                    account.connection.as_mut().unwrap().me =
+                        Some(Me { id: 77, name: "Jane".into(), ..Default::default() });
+                }
+                gate.resume.notify_one();
+            }
+        );
+
+        let inner = tg.inner.lock().await;
+        let account = inner.accounts.get("77").expect("the account survives the rebuild");
+        let connection = account
+            .connection
+            .as_ref()
+            .expect("the now-ready account is rebuilt, not dropped");
+        assert!(connection.me.is_some(), "the finished identity is kept");
+        assert!(
+            connection.update_task.is_some(),
+            "a ready account rebuilt by reconnect_all must run its update task (not go deaf)"
+        );
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-4: offline, a corrupt account.json must not bounce a signed-in
+    /// account to the phone screen: current_for serves the recovered cached
+    /// identity (the B9 fallback) exactly like an intact file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offline_current_for_uses_recovered_identity() {
+        let dir = tree("f4-offline-state");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        let home = account_dir(&data, "222");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        std::fs::write(home.join(ACCOUNT_FILE), b"{corrupt").unwrap();
+        tg.settings.set_active_slot("222");
+        tg.test_net.lock().unwrap().offline = true;
+
+        let state = tg.state().await.unwrap();
+        assert!(
+            matches!(&state, UiState::Ready { me } if me.id == 222),
+            "offline + corrupt account.json must serve the recovered identity, not NeedPhone"
+        );
+        let inner = tg.inner.lock().await;
+        let connection = inner.accounts["222"]
+            .connection
+            .as_ref()
+            .expect("the offline account holds a connection");
+        assert!(connection.me.is_some(), "the recovered identity is cached");
+        assert!(connection.update_task.is_some(), "the recovered identity unlocks updates");
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-4: the startup/reconnect path (connect_slot) also serves the
+    /// recovered identity offline instead of leaving a connection with no
+    /// identity — which the supervisor reads as a revoked session and stands
+    /// down from, leaving the account permanently offline.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offline_connect_slot_uses_recovered_identity() {
+        let dir = tree("f4-offline-connect");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        let home = account_dir(&data, "222");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        std::fs::write(home.join(ACCOUNT_FILE), b"{corrupt").unwrap();
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "222");
+            inner.active = "222".to_owned();
+        }
+        tg.test_net.lock().unwrap().offline = true;
+
+        tg.connect_slot("222").await;
+
+        let inner = tg.inner.lock().await;
+        let connection = inner.accounts["222"]
+            .connection
+            .as_ref()
+            .expect("connect_slot builds the connection");
+        assert_eq!(
+            connection.me.as_ref().map(|me| me.id),
+            Some(222),
+            "the recovered identity must be cached on the connection"
+        );
+        assert!(connection.update_task.is_some(), "the recovered identity unlocks updates");
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-5: the B9 fallback must not resurrect a scratch/empty numeric
+    /// directory as an account. A slot with NO database (the first-run "0"
+    /// left behind by an abandoned login, an empty stray dir) is not an
+    /// account and must not be listed.
+    #[test]
+    fn empty_numeric_slot_without_database_is_not_listed() {
+        let dir = tree("f5-empty-slot");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        std::fs::create_dir_all(account_dir(&data, "0")).unwrap();
+        std::fs::create_dir_all(account_dir(&data, "333")).unwrap();
+
+        let list = tg.accounts_list();
+        assert!(
+            list.is_empty(),
+            "a numeric dir without a session is not an account ({} listed)",
+            list.len()
+        );
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-5: a database without an auth key AND without a self peer is not a
+    /// signed-in account either (a never-finished login): the fallback stays
+    /// out even though the slot name is numeric.
+    #[test]
+    fn numeric_slot_with_keyless_database_is_not_listed() {
+        let dir = tree("f5-keyless-slot");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        let home = account_dir(&data, "333");
+        std::fs::create_dir_all(&home).unwrap();
+        {
+            let db = store::open(home.join(DB_FILE)).unwrap();
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
+            conn.execute(
+                "INSERT INTO dc_option (dc_id, ipv4, ipv6, auth_key) VALUES (2, '127.0.0.1:443', '', NULL)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let list = tg.accounts_list();
+        assert!(
+            list.is_empty(),
+            "a keyless session is not a signed-in account ({} listed)",
+            list.len()
+        );
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-5 / final-accept #2: the first-run scratch "0" can carry a real auth
+    /// key (QR ExportLoginToken writes one before the user finishes logging
+    /// in). Abandoning the login leaves that key behind with no account.json
+    /// and no self peer — it must NOT resurrect as a ghost "Account 0".
+    #[test]
+    fn first_run_scratch_zero_with_qr_export_key_is_not_listed() {
+        let dir = tree("f5-scratch-zero");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        let home = account_dir(&data, "0");
+        std::fs::create_dir_all(&home).unwrap();
+        {
+            let db = store::open(home.join(DB_FILE)).unwrap();
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
+            conn.execute(
+                "INSERT INTO dc_option (dc_id, ipv4, ipv6, auth_key) VALUES (2, '127.0.0.1:443', '', X'0102')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let list = tg.accounts_list();
+        assert!(
+            list.is_empty(),
+            "the abandoned first-run scratch 0 must not become Account 0 ({} listed)",
+            list.len()
+        );
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-5: the self peer alone is enough to recover an identity (a session
+    /// whose auth key row is gone but whose peer cache names the account).
+    #[test]
+    fn self_peer_without_auth_key_still_recovers_identity() {
+        let dir = tree("f5-self-peer-only");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        let home = account_dir(&data, "444");
+        std::fs::create_dir_all(&home).unwrap();
+        {
+            let db = store::open(home.join(DB_FILE)).unwrap();
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO peer_info (peer_id, hash, subtype) VALUES (444, NULL, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        std::fs::write(home.join(ACCOUNT_FILE), b"{corrupt").unwrap();
+
+        let list = tg.accounts_list();
+        let recovered = list.iter().find(|a| a.slot == "444");
+        assert!(recovered.is_some(), "the self peer keeps the slot visible");
+        assert_eq!(recovered.unwrap().user_id, 444);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B5/F-6: adopting a finished "add another account" login demotes the
+    /// PREVIOUS active to lazy (its pool/update task stop, its data stays for
+    /// the unread sweep) — the same invariant a manual switch keeps.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adopt_demotes_previous_active_when_lazy() {
+        let dir = tree("b5-adopt-demote");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        seed_ready_account(&data, "111", 111);
+        seed_ready_account(&data, "222", 222);
+        tg.settings.set("lazyAccounts", true).unwrap();
+        let pending = account_dir(&data, "pending-1");
+        std::fs::create_dir_all(&pending).unwrap();
+        seed_auth_db(&pending);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "111");
+            tg.connect(&mut inner, "111").unwrap().me =
+                Some(Me { id: 111, name: "Alice".into(), ..Default::default() });
+            tg.ensure_account(&mut inner, "222");
+            tg.ensure_account(&mut inner, "pending-1");
+            inner.adding = Some("pending-1".to_owned());
+            inner.active = "111".to_owned();
+        }
+
+        tg.adopt_pending(222, "Bob", None, None, None).await.unwrap();
+
+        let inner = tg.inner.lock().await;
+        assert_eq!(inner.active, "222");
+        assert!(inner.lazy.contains("111"), "the previous active is demoted to lazy");
+        assert!(
+            inner.accounts["111"].connection.is_none(),
+            "the demoted account's pool/update task are stopped"
+        );
+        assert!(!inner.lazy.contains("222"), "the adopted active account is not lazy");
+        drop(inner);
+        // The demoted account's data survives for the unread sweep.
+        assert!(account_dir(&data, "111").join(DB_FILE).is_file());
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B5/F-6: with lazyAccounts OFF the previous active stays fully live
+    /// after an adopt — every account keeps ringing (pre-E1 behavior).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adopt_keeps_previous_active_live_by_default() {
+        let dir = tree("b5-adopt-default");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        seed_ready_account(&data, "111", 111);
+        seed_ready_account(&data, "222", 222);
+        // lazyAccounts stays at its default (false).
+        let pending = account_dir(&data, "pending-1");
+        std::fs::create_dir_all(&pending).unwrap();
+        seed_auth_db(&pending);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "111");
+            tg.connect(&mut inner, "111").unwrap().me =
+                Some(Me { id: 111, name: "Alice".into(), ..Default::default() });
+            tg.ensure_account(&mut inner, "222");
+            tg.ensure_account(&mut inner, "pending-1");
+            inner.adding = Some("pending-1".to_owned());
+            inner.active = "111".to_owned();
+        }
+
+        tg.adopt_pending(222, "Bob", None, None, None).await.unwrap();
+
+        let inner = tg.inner.lock().await;
+        assert_eq!(inner.active, "222");
+        assert!(inner.lazy.is_empty(), "default off: nobody is demoted");
+        let connection = inner.accounts["111"]
+            .connection
+            .as_ref()
+            .expect("default off: the previous active stays live");
+        assert!(connection.me.is_some());
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C-3: a crash between copy and rename leaves orphaned `.part` files in
+    /// deleted_media. Clearing the cache sweeps those orphans but NEVER the
+    /// final preserved files — with or without a DB row they cannot be fetched
+    /// from Telegram again (the anti-delete policy).
+    #[test]
+    fn clear_cache_sweeps_orphan_parts_but_never_preserved_files() {
+        let dir = tree("c3-orphan-parts");
+        let media = dir.join("media");
+        let deleted = media.join("deleted_media");
+        std::fs::create_dir_all(deleted.join("7")).unwrap();
+        std::fs::write(deleted.join("7").join("5.jpg"), b"preserved").unwrap();
+        // A legacy final preserved file could itself end in .part (sender
+        // names allowed it before the denylist): it must survive.
+        std::fs::write(deleted.join("7").join("7.part"), b"legacy final").unwrap();
+        std::fs::write(deleted.join("7").join("9.12345.0.part"), b"interrupted").unwrap();
+        std::fs::write(deleted.join("8.12345.1.jpg.part"), b"interrupted root").unwrap();
+        // A fresh partial may still be downloading: it must survive.
+        std::fs::write(deleted.join("7").join("11.12345.2.jpg.part"), b"in flight").unwrap();
+        std::fs::write(deleted.join("7").join("notes.txt"), b"not a part").unwrap();
+        // Age only the abandoned copies past the stale threshold.
+        let ancient = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        for name in ["7/9.12345.0.part", "8.12345.1.jpg.part"] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(deleted.join(name))
+                .unwrap()
+                .set_modified(ancient)
+                .unwrap();
+        }
+
+        clear_cache_tree(&media);
+
+        assert_eq!(
+            std::fs::read(deleted.join("7").join("5.jpg")).unwrap(),
+            b"preserved",
+            "a preserved file survives even with no DB row in sight"
+        );
+        assert_eq!(
+            std::fs::read(deleted.join("7").join("7.part")).unwrap(),
+            b"legacy final",
+            "a legacy final .part is not an interrupted partial"
+        );
+        assert_eq!(
+            std::fs::read(deleted.join("7").join("notes.txt")).unwrap(),
+            b"not a part",
+            "only our partial names are swept, nothing else"
+        );
+        assert!(
+            !deleted.join("7").join("9.12345.0.part").exists(),
+            "our orphan partial copy is swept"
+        );
+        assert!(
+            !deleted.join("8.12345.1.jpg.part").exists(),
+            "root-level orphan is swept too"
+        );
+        assert!(
+            deleted.join("7").join("11.12345.2.jpg.part").is_file(),
+            "a fresh partial may still be downloading and is spared"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C-3/A-M13: the part sweep unlinks a planted junction inside
+    /// deleted_media instead of descending into it — the external target's
+    /// files (parts included) are untouched.
+    #[test]
+    fn part_sweep_never_follows_dir_links() {
+        let dir = tree("c3-part-link");
+        let external = dir.join("external");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("sentinel.txt"), b"keep").unwrap();
+        std::fs::write(external.join("1.part"), b"external part").unwrap();
+        let media = dir.join("media");
+        let deleted = media.join("deleted_media");
+        std::fs::create_dir_all(&deleted).unwrap();
+        std::fs::write(deleted.join("9.12345.0.part"), b"orphan").unwrap();
+        let link = deleted.join("7");
+        if !make_dir_link(&link, &external) {
+            eprintln!("skipping: platform refused to create a directory link");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        clear_cache_tree(&media);
+
+        assert_eq!(
+            std::fs::read(external.join("sentinel.txt")).unwrap(),
+            b"keep",
+            "the external junction target must not be touched"
+        );
+        assert!(
+            external.join("1.part").exists(),
+            "the sweep never descends into the link, so external parts stay"
+        );
+        assert!(!link.exists(), "the junction itself is unlinked");
+        assert!(!deleted.join("9.part").exists(), "real orphans are still swept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

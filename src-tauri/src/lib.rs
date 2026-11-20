@@ -83,14 +83,12 @@ pub fn run() {
             // A pre-multi-account install moves into its account slot before
             // the manager reads the directories; a failed move must not keep
             // the app from starting (the login can always be redone).
-            let _ = tg::migrate_legacy_layout(
-                &paths.app_data_dir()?,
-                &paths.app_cache_dir()?.join("media"),
-            );
+            let cache_media_root = paths.app_cache_dir()?.join("media");
+            let _ = tg::migrate_legacy_layout(&paths.app_data_dir()?, &cache_media_root);
             let accounts = tg::Accounts::new(
                 paths.app_config_dir()?,
                 paths.app_data_dir()?,
-                paths.app_cache_dir()?.join("media"),
+                cache_media_root.clone(),
             );
             accounts.set_app(app.handle().clone());
             app.manage(accounts);
@@ -104,6 +102,10 @@ pub fn run() {
             });
             // Reclaim upload staging temp files abandoned by a previous session.
             tauri::async_runtime::spawn_blocking(actions::prune_staging);
+            // Reclaim interrupted picture/avatar/emoji downloads (C-1): only
+            // `.part` files past the stale age are removed, so a download
+            // starting now is never raced.
+            tauri::async_runtime::spawn_blocking(move || media::sweep_stale_partials(&cache_media_root));
             // WAL hygiene: checkpoint every account's cache every 5 minutes
             // so the -wal sidecars stay bounded on long-running sessions.
             let handle = app.handle().clone();

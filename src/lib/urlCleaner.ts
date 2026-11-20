@@ -10,6 +10,12 @@ const FILTER_URL = "https://filters.adtidy.org/extension/ublock/filters/17.txt";
 const OVERRIDE_KEY = "adguard_url_tracking_override";
 const MAX_FILTER_LENGTH = 2_000_000;
 const MAX_FILTER_RULES = 20_000;
+/** The filter download must not hang the settings pane on a dead CDN. */
+const FILTER_FETCH_TIMEOUT_MS = 15_000;
+/** adtidy redirects the filter URL to a CDN, so a 3xx is legitimate. A small
+ * positive cap follows it while reqwest's limited policy still rejects a
+ * redirect loop once the cap is exceeded. */
+const FILTER_MAX_REDIRECTIONS = 3;
 // JavaScript RegExp cannot be interrupted once test() starts. Keep every
 // synchronous match bounded; longer links are left byte-for-byte unchanged.
 const MAX_CLEAN_URL_LENGTH = 4096;
@@ -37,7 +43,15 @@ interface AdGuardRule {
   domainExclude: string[];
 }
 
-type RegexGroup = { hasQuantifier: boolean; hasAlternation: boolean; prevUnbounded: boolean };
+type RegexGroup = {
+  hasQuantifier: boolean;
+  hasAlternation: boolean;
+  prevUnbounded: boolean;
+  /** Unbounded quantifiers in this group, separators included. THREE of them
+   * anywhere in one group is the catastrophic `.*a.*b.*c` shape; two separated
+   * by a mandatory literal (e.g. `\w+_\d+`) stay polynomial-but-bounded. */
+  unboundedCount: number;
+};
 
 function quantifierLength(source: string, at: number): number {
   const char = source[at];
@@ -65,7 +79,7 @@ function isUnboundedQuantifier(source: string, at: number): boolean {
  */
 function hasUnsafeRegexStructure(source: string): boolean {
   const groups: RegexGroup[] = [
-    { hasQuantifier: false, hasAlternation: false, prevUnbounded: false },
+    { hasQuantifier: false, hasAlternation: false, prevUnbounded: false, unboundedCount: 0 },
   ];
   let inClass = false;
   for (let i = 0; i < source.length; i++) {
@@ -90,7 +104,7 @@ function hasUnsafeRegexStructure(source: string): boolean {
       continue;
     }
     if (char === "(") {
-      groups.push({ hasQuantifier: false, hasAlternation: false, prevUnbounded: false });
+      groups.push({ hasQuantifier: false, hasAlternation: false, prevUnbounded: false, unboundedCount: 0 });
       continue;
     }
     if (char === ")" && groups.length > 1) {
@@ -100,10 +114,16 @@ function hasUnsafeRegexStructure(source: string): boolean {
       const parent = groups[groups.length - 1];
       parent.hasQuantifier ||= closed.hasQuantifier;
       parent.hasAlternation ||= closed.hasAlternation;
+      // A non-repeated group's unbounded quantifiers still count toward the
+      // parent's cubic shape: `(.*a)(.*b)(.*c)` is as dangerous as `.*a.*b.*c`.
+      parent.unboundedCount += closed.unboundedCount;
+      if (parent.unboundedCount >= 3) return true;
       if (!repeated) {
         parent.prevUnbounded = false;
       } else if (isUnboundedQuantifier(source, i + 1)) {
         if (parent.prevUnbounded) return true;
+        parent.unboundedCount += 1;
+        if (parent.unboundedCount >= 3) return true;
         parent.prevUnbounded = true;
       } else {
         parent.prevUnbounded = false;
@@ -130,7 +150,13 @@ function hasUnsafeRegexStructure(source: string): boolean {
     const length = quantifierLength(source, i);
     if (length > 0) {
       const unbounded = isUnboundedQuantifier(source, i);
-      if (unbounded && group.prevUnbounded) return true;
+      if (unbounded) {
+        group.unboundedCount += 1;
+        // Three unbounded quantifiers in one group (adjacent or separated by
+        // literals) are the `.*a.*b.*c` cubic shape — a real hang at the
+        // 4096-char budget. Two separated by a mandatory literal stay bounded.
+        if (group.unboundedCount >= 3 || group.prevUnbounded) return true;
+      }
       group.prevUnbounded = unbounded;
       group.hasQuantifier = true;
       i += length - 1;
@@ -445,8 +471,18 @@ class ParsedUrl {
 
     const at = authority.lastIndexOf("@");
     const hostPort = at < 0 ? authority : authority.slice(at + 1);
-    const colon = hostPort.indexOf(":");
-    const host = colon < 0 ? hostPort : hostPort.slice(0, colon);
+    // A bracketed IPv6 literal keeps its colons: the port starts only after
+    // the closing `]`, so splitting on the first `:` would leave "["
+    // (F-review: host rules never matched IPv6 addresses).
+    let host: string;
+    if (hostPort.startsWith("[")) {
+      const close = hostPort.indexOf("]");
+      if (close < 0) return null;
+      host = hostPort.slice(0, close + 1);
+    } else {
+      const colon = hostPort.indexOf(":");
+      host = colon < 0 ? hostPort : hostPort.slice(0, colon);
+    }
     if (host === "") return null;
 
     return new ParsedUrl(
@@ -676,23 +712,44 @@ export function cleanUrlForOpen(url: string): string {
 
 export async function updateTrackingFilter(): Promise<{ updated: boolean; date: string | null }> {
   const current = trackingFilterDate();
-  const response = await httpFetch(FILTER_URL, { method: "GET", maxRedirections: 0 });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const declaredLength = Number(response.headers.get("content-length") ?? "0");
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_FILTER_LENGTH) {
-    throw new Error("filter too large");
+  // A dead CDN used to leave the request open forever; abort it instead.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FILTER_FETCH_TIMEOUT_MS);
+  let downloaded: string;
+  try {
+    const response = await httpFetch(FILTER_URL, {
+      method: "GET",
+      maxRedirections: FILTER_MAX_REDIRECTIONS,
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const declaredLength = Number(response.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_FILTER_LENGTH) {
+      throw new Error("filter too large");
+    }
+    // The timer must cover the BODY too: plugin-http resolves on headers and
+    // streams the body afterwards, so clearing it early left a hung body
+    // spinning `filterBusy` forever (review finding 1).
+    downloaded = await response.text();
+  } finally {
+    clearTimeout(timer);
   }
-  const downloaded = await response.text();
+  // Chunked responses carry no content-length; cap the parsed body too.
+  if (downloaded.length > MAX_FILTER_LENGTH) throw new Error("filter too large");
   const next = validatedFilter(downloaded);
   const downloadedTime = parseTimeUpdated(downloaded);
   if (downloadedTime === null) throw new Error("not a filter list");
   if (downloadedTime === current) return { updated: false, date: downloadedTime };
   try {
     localStorage.setItem(OVERRIDE_KEY, downloaded);
-  } catch {
-    // Quota/private-mode failure leaves the last known-good source active and
-    // honestly reports that no persisted update took place.
-    return { updated: false, date: current };
+  } catch (err) {
+    // Quota/private-mode failure must be an explicit error, not a silent
+    // "already current": the caller shows a toast and the last known-good
+    // source stays active, but nothing was actually persisted or updated.
+    throw new Error(
+      "Не удалось сохранить обновлённый фильтр: в локальном хранилище нет места. Продолжает работать прежний фильтр.",
+      { cause: err },
+    );
   }
   cleaner = next;
   loaded = true;

@@ -64,10 +64,12 @@ describe("tracking filter validation and fallback", () => {
     });
     const cleanerModule = await import("./urlCleaner");
 
-    await expect(cleanerModule.updateTrackingFilter()).resolves.toEqual({
-      updated: false,
-      date: parseTimeUpdated(bundledText),
-    });
+    // A quota failure is an explicit error (the UI shows a toast), not a silent
+    // "already current"; the last known-good bundled filter stays active.
+    await expect(cleanerModule.updateTrackingFilter()).rejects.toThrow(
+      "Не удалось сохранить обновлённый фильтр",
+    );
     expect(cleanerModule.getTrackingCleaner()?.ruleCount).toBeGreaterThan(500);
+    expect(store.has("adguard_url_tracking_override")).toBe(false);
   });
 });

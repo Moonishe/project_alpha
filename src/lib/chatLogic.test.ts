@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  markupLoss,
   mergeHistoryPage,
   toMarkup,
   type Entity,
@@ -95,6 +96,62 @@ describe("toMarkup interval serialization", () => {
         { kind: "italic", offset: 0, length: 2 },
       ]),
     ).toBe("**__😀__**");
+  });
+
+  // Characterization of the backend contract (src-tauri/src/markup.rs parses
+  // only the six marks above): these entities cannot be typed back, so the
+  // draft keeps their text but loses the formatting / hidden target.
+  it("cannot represent underline or a hidden link target", () => {
+    expect(toMarkup("under", [{ kind: "underline", offset: 0, length: 5 }])).toBe("under");
+    expect(
+      toMarkup("link", [{ kind: "textUrl", offset: 0, length: 4, target: "https://example.com" }]),
+    ).toBe("link");
+  });
+});
+
+describe("markupLoss: what an edit draft cannot keep", () => {
+  it("flags formatting and hidden targets the typing markup cannot represent", () => {
+    expect(
+      markupLoss([
+        { kind: "underline", offset: 0, length: 1 },
+        { kind: "quote", offset: 0, length: 1 },
+        { kind: "textUrl", offset: 0, length: 1, target: "https://example.com" },
+        { kind: "mentionName", offset: 0, length: 1, target: "42" },
+      ]),
+    ).toEqual(["underline", "quote", "textUrl", "mentionName"]);
+  });
+
+  it("ignores marks the backend parses and links Telegram re-derives from text", () => {
+    expect(
+      markupLoss([
+        { kind: "bold", offset: 0, length: 1 },
+        { kind: "italic", offset: 0, length: 1 },
+        { kind: "strike", offset: 0, length: 1 },
+        { kind: "spoiler", offset: 0, length: 1 },
+        { kind: "code", offset: 0, length: 1 },
+        { kind: "pre", offset: 0, length: 1 },
+        { kind: "url", offset: 0, length: 1 },
+        { kind: "mention", offset: 0, length: 1 },
+        { kind: "email", offset: 0, length: 1 },
+        { kind: "phone", offset: 0, length: 1 },
+        { kind: "hashtag", offset: 0, length: 1 },
+        { kind: "command", offset: 0, length: 1 },
+      ]),
+    ).toEqual([]);
+  });
+
+  it("deduplicates repeated kinds and keeps a stable order", () => {
+    expect(
+      markupLoss([
+        { kind: "textUrl", offset: 0, length: 1, target: "https://a.example" },
+        { kind: "underline", offset: 0, length: 1 },
+        { kind: "textUrl", offset: 1, length: 1, target: "https://b.example" },
+      ]),
+    ).toEqual(["underline", "textUrl"]);
+  });
+
+  it("returns nothing for an empty entity list", () => {
+    expect(markupLoss([])).toEqual([]);
   });
 });
 

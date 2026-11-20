@@ -134,6 +134,10 @@ pub struct Settings {
     /// `Some(true)` after a corrupt/unreadable file was loaded. A missing
     /// file is a normal first run and leaves connections allowed.
     unavailable: Mutex<Option<bool>>,
+    /// A syntactically corrupt file whose raw text still named a proxy. The
+    /// value is unknowable, so unrelated toggles must not lift the block; only
+    /// an explicit `set_proxy_url` (even empty) resolves it.
+    proxy_unresolved: std::sync::atomic::AtomicBool,
 }
 
 impl Settings {
@@ -143,18 +147,21 @@ impl Settings {
             cached: Mutex::new(None),
             active_slot: Mutex::new(None),
             unavailable: Mutex::new(None),
+            proxy_unresolved: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     pub fn get(&self) -> AppSettings {
         let mut cached = self.lock();
         if cached.is_none() {
-            let (file, unavailable) = load_with_status(&self.path);
+            let (file, unavailable, proxy_unresolved) = load_with_status(&self.path);
             *cached = Some(file.values);
             *self
                 .unavailable
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(unavailable);
+            self.proxy_unresolved
+                .store(proxy_unresolved, std::sync::atomic::Ordering::Relaxed);
         }
         cached.clone().unwrap()
     }
@@ -195,6 +202,15 @@ impl Settings {
         let mut current = cached.clone().unwrap_or_else(|| load(&self.path).values);
         current.proxy_url = normalized;
         self.persist(&current, cached)?;
+        // An explicit proxy choice (including clearing it) resolves whatever
+        // value a corrupt file may have held.
+        self.proxy_unresolved
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        *self
+            .unavailable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(proxy_blocks_network(&current.proxy_url));
         Ok(current)
     }
 
@@ -211,12 +227,20 @@ impl Settings {
     ) -> Result<(), UiError> {
         save(&self.path, current, &*self.slot_lock())?;
         *cached = Some(current.clone());
-        // A valid replacement file is an explicit recovery: future connects
-        // are allowed again, now using the persisted settings.
+        // A valid replacement file is an explicit recovery — but only if the
+        // proxy itself is usable. Re-saving an invalid proxy (any unrelated
+        // toggle) must NOT lift the fail-closed block, or the next connect
+        // dials direct behind the user's back (final-accept #1).
         *self
             .unavailable
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(false);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(proxy_blocks_network(&current.proxy_url) || {
+                // A corrupted file whose proxy was unreadable keeps the block
+                // until the user names a proxy explicitly.
+                self.proxy_unresolved
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            });
         Ok(())
     }
 
@@ -241,11 +265,13 @@ impl Settings {
         let mut remembered = self.slot_lock();
         if save(&self.path, &current, &Some(slot.to_owned())).is_ok() {
             *remembered = Some(slot.to_owned());
-            // This is also a valid replacement for a previously corrupt file.
+            // Same recovery rule as persist: an invalid proxy keeps the block
+            // even though the file was just rewritten (final-accept #1).
             *self
                 .unavailable
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(false);
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(proxy_blocks_network(&current.proxy_url));
         }
     }
 
@@ -281,17 +307,47 @@ fn parse_proxy_url(raw: &str) -> Option<String> {
         // Only when it looks like user:pass or user (no colons in the host
         // part that could be mistaken for credentials).
         Some((user, host)) if !user.contains(']') && host.contains(':') => {
+            // A raw URL-breaking character would make grammers' own Url parse
+            // fail later, after `set_proxy_url` already said Ok.
+            if user.is_empty()
+                || user.chars().any(|c| {
+                    c.is_whitespace() || matches!(c, '/' | '?' | '#' | '[' | ']' | '@')
+                })
+            {
+                return None;
+            }
             (format!("{user}@"), host)
         }
         _ => (String::new(), rest),
     };
     let (host, port) = rest.rsplit_once(':')?;
     let port: u16 = port.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
     let host = host.trim();
-    if host.is_empty() || host.contains('/') || host.contains(' ') {
+    if host.is_empty() {
+        return None;
+    }
+    if host.starts_with('[') {
+        // A bracketed IPv6 literal must be a real address.
+        let inner = host.strip_prefix('[')?.strip_suffix(']')?;
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+    } else if host.chars().any(|c| {
+        // A bare IPv6 has several colons and must be bracketed; the rest would
+        // break the URL grammers builds.
+        c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '[' | ']' | ':')
+    }) {
         return None;
     }
     Some(format!("socks5://{credentials}{host}:{port}"))
+}
+
+/// Whether a persisted proxy string must keep the network blocked: it is
+/// present but not a usable socks5 address. An empty proxy is a deliberate
+/// direct connection and does not block.
+fn proxy_blocks_network(raw: &str) -> bool {
+    !raw.trim().is_empty() && parse_proxy_url(raw).is_none()
 }
 
 /// Tolerates unknown fields so an older binary still opens a newer file.
@@ -302,22 +358,50 @@ fn load(path: &Path) -> SettingsFile {
     load_with_status(path).0
 }
 
-fn load_with_status(path: &Path) -> (SettingsFile, bool) {
+/// Whether a corrupt file's raw text still names a non-empty proxy. The value
+/// itself is unknowable; the block stays until `set_proxy_url` resolves it.
+fn raw_mentions_proxy(raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw);
+    let Some(at) = text.find("\"proxyUrl\"") else {
+        return false;
+    };
+    let tail = text[at + "\"proxyUrl\"".len()..].trim_start();
+    let Some(tail) = tail.strip_prefix(':') else {
+        return false;
+    };
+    let tail = tail.trim_start();
+    !(tail.is_empty() || tail.starts_with("\"\""))
+}
+
+fn load_with_status(path: &Path) -> (SettingsFile, bool, bool) {
     let raw = match fs::read(path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return (SettingsFile::default(), false);
+            return (SettingsFile::default(), false, false);
         }
         Err(err) => {
             tracing::warn!("settings.json cannot be read ({err}); failing closed");
-            return (fail_closed_file(), true);
+            return (fail_closed_file(), true, false);
         }
     };
-    match serde_json::from_slice(&raw) {
-        Ok(file) => (file, false),
+    match serde_json::from_slice::<SettingsFile>(&raw) {
+        Ok(file) => {
+            // Syntactically valid JSON can still carry a semantically invalid
+            // proxy. Silently dropping it would dial direct behind the user's
+            // back (B12), so treat it like a corrupt file and fail closed.
+            if proxy_blocks_network(&file.values.proxy_url) {
+                tracing::warn!("settings.json has an invalid proxyUrl; failing closed");
+                // Keep the user's recoverable switches; only block the network.
+                // Replacing them with fail-closed defaults would let a later
+                // toggle persist privacy=on and silently clear the proxy (F-3).
+                (file, true, false)
+            } else {
+                (file, false, false)
+            }
+        }
         Err(err) => {
             tracing::warn!("settings.json is corrupt ({err}); failing closed (privacy on)");
-            (fail_closed_file(), true)
+            (fail_closed_file(), true, raw_mentions_proxy(&raw))
         }
     }
 }
@@ -493,6 +577,49 @@ mod tests {
     }
 
     #[test]
+    fn proxy_url_rejects_shapes_grammers_cannot_parse() {
+        for bad in [
+            "::1:1080",             // bare IPv6 must be bracketed
+            "user:p/ss@host:1080",  // a slash in the password breaks the URL
+            "user:p#ss@host:1080",  // as does a fragment marker
+            "host:0",               // no usable port
+            "[::1]x:1080",          // malformed brackets
+            "host/path:1080",
+        ] {
+            assert!(parse_proxy_url(bad).is_none(), "{bad} must be rejected");
+        }
+        assert_eq!(
+            parse_proxy_url("[::1]:1080").as_deref(),
+            Some("socks5://[::1]:1080")
+        );
+    }
+
+    #[test]
+    fn a_corrupt_file_with_a_proxy_stays_blocked_until_set_explicitly() {
+        let dir = dir("corrupt-proxy");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Truncated JSON: unparseable, but the proxy was clearly configured.
+        std::fs::write(
+            dir.join(FILE_NAME),
+            br#"{"ghostRead":true,"proxyUrl":"socks5://127.0.0.1:9050""#,
+        )
+        .unwrap();
+        let settings = Settings::new(dir.clone());
+        assert!(!settings.network_allowed());
+        // An unrelated toggle must not silently dial direct.
+        settings.set("ghost_read", true).unwrap();
+        assert!(
+            !settings.network_allowed(),
+            "a toggle must not clear an unresolved proxy"
+        );
+        // Naming a proxy explicitly (even empty = direct) is the way out.
+        settings.set_proxy_url("").unwrap();
+        assert!(settings.network_allowed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn proxy_url_validation_and_persistence() {
         let dir = dir("proxy");
         let _ = std::fs::remove_dir_all(&dir);
@@ -529,6 +656,56 @@ mod tests {
         assert!(reloaded.get().ghost_read);
 
         drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_semantically_invalid_proxy_file_fails_closed() {
+        let dir = dir("bad-proxy-file");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(FILE_NAME),
+            r#"{"ghostRead":false,"saveDeleted":false,"proxyUrl":"garbage"}"#,
+        )
+        .unwrap();
+
+        let settings = Settings::new(dir.clone());
+        assert!(!settings.network_allowed(), "an invalid proxy must not silently dial direct");
+        // The user's recoverable switches survive; only the network is blocked.
+        assert!(!settings.get().ghost_read);
+        assert!(!settings.get().save_deleted);
+
+        // A valid replacement is an explicit recovery and lifts the block
+        // without clobbering the user's switches or silently clearing proxy.
+        settings.set_proxy_url("127.0.0.1:9050").unwrap();
+        assert!(settings.network_allowed());
+        assert!(!settings.get().ghost_read);
+        assert!(!settings.get().save_deleted);
+        assert_eq!(settings.proxy_url(), "socks5://127.0.0.1:9050");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_proxy_block_survives_unrelated_writes() {
+        // Final-accept #1: persist/set_active_slot used to clear the fail-closed
+        // flag unconditionally, so ANY toggle or account switch lifted the block
+        // while the invalid proxy stayed in the file → silent direct dial.
+        let dir = dir("invalid-proxy-persist");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE_NAME), r#"{"ghostRead":false,"proxyUrl":"garbage"}"#).unwrap();
+
+        let settings = Settings::new(dir.clone());
+        assert!(!settings.network_allowed());
+        settings.set("show_seconds", false).unwrap();
+        assert!(!settings.network_allowed(), "a toggle must not lift the invalid-proxy block");
+        settings.set_active_slot("111");
+        assert!(!settings.network_allowed(), "an account switch must not lift it either");
+
+        // Only an explicit valid proxy (or clearing it) is a recovery.
+        settings.set_proxy_url("127.0.0.1:9050").unwrap();
+        assert!(settings.network_allowed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

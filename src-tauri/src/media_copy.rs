@@ -59,8 +59,9 @@ pub(crate) fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Op
         return Some(target);
     }
     std::fs::create_dir_all(target.parent()?).ok()?;
-    // A partial copy must never be served as a preserved attachment.
-    let partial = target.with_extension("part");
+    // A partial copy must never be served as a preserved attachment. Unique
+    // per attempt so two concurrent preserves of the same id cannot collide.
+    let partial = media::unique_partial(&target);
     if std::fs::copy(&source, &partial).is_err() || std::fs::rename(&partial, &target).is_err() {
         let _ = std::fs::remove_file(&partial);
         return None;
@@ -137,7 +138,15 @@ fn preservable_ids(conn: &rusqlite::Connection, peer_id: i64, ids: &[i32]) -> Ve
             Err(err) => tracing::warn!("deleted media batch lookup failed for {peer_id}: {err}"),
         }
     }
-    ids.iter().copied().filter(|id| found.contains(id)).collect()
+    // C-4: a batch may name the same id twice (a retry, overlapping update
+    // windows). Keep only its FIRST occurrence, so one message costs one
+    // preservation and the window one mediaPreserved event — not one per
+    // input occurrence.
+    let mut seen: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    ids.iter()
+        .copied()
+        .filter(|id| found.contains(id) && seen.insert(*id))
+        .collect()
 }
 
 /// Performs the complete local anti-delete pass. No peer resolution, semaphore
@@ -193,8 +202,28 @@ pub async fn copy_deleted_media(
     peer_id: i64,
     message_ids: &[i32],
 ) -> Vec<PreservedMedia> {
+    // The local pass copies whole cached files and locks SQLite: blocking disk
+// I/O must not run on the async workers that also serve updates/IPC.
+    let cached_db = Arc::clone(db);
+    let cached_dir = cache_dir.to_path_buf();
+    let cached_ids = message_ids.to_vec();
     let LocalPreservation { mut preserved, misses } =
-        preserve_cached_candidates(db, cache_dir, peer_id, message_ids);
+        match tauri::async_runtime::spawn_blocking(move || {
+            preserve_cached_candidates(&cached_db, &cached_dir, peer_id, &cached_ids)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                // A panicked task must not lose the messages: let the network
+                // fallback try every id.
+                tracing::warn!("cached preservation task failed: {err}");
+                LocalPreservation {
+                    preserved: Vec::new(),
+                    misses: message_ids.to_vec(),
+                }
+            }
+        };
     if misses.is_empty() {
         return preserved;
     }
@@ -266,6 +295,28 @@ pub async fn copy_deleted_media(
     preserved
 }
 
+/// The preserved-file extension this media would get, or None when anti-delete
+/// does not keep it. Shared by the first pass and the retry, so a message
+/// edited between attempts cannot change the target path (C-5).
+fn preservation_ext(media: &grammers_client::media::Media) -> Option<String> {
+    match media {
+        grammers_client::media::Media::Photo(_) => Some("jpg".to_owned()),
+        grammers_client::media::Media::Document(document) => match &document.raw.document {
+            Some(grammers_client::tl::enums::Document::Document(document)) => {
+                Some(media::document_preservation_ext(document))
+            }
+            _ => None,
+        },
+        grammers_client::media::Media::Sticker(sticker) => match &sticker.document.raw.document {
+            Some(grammers_client::tl::enums::Document::Document(document)) => {
+                Some(media::document_preservation_ext(document))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 async fn preserve_message(
     client: &Client,
     cache_dir: &Path,
@@ -295,21 +346,8 @@ async fn preserve_message(
     if media::is_ephemeral(&media) {
         return Ok(None);
     }
-    let ext = match &media {
-        grammers_client::media::Media::Photo(_) => "jpg".to_owned(),
-        grammers_client::media::Media::Document(document) => match &document.raw.document {
-            Some(grammers_client::tl::enums::Document::Document(document)) => {
-                media::document_preservation_ext(document)
-            }
-            _ => return Ok(None),
-        },
-        grammers_client::media::Media::Sticker(sticker) => match &sticker.document.raw.document {
-            Some(grammers_client::tl::enums::Document::Document(document)) => {
-                media::document_preservation_ext(document)
-            }
-            _ => return Ok(None),
-        },
-        _ => return Ok(None),
+    let Some(ext) = preservation_ext(&media) else {
+        return Ok(None);
     };
     let path = target_path(cache_dir, peer_id, id, &ext);
     if !path.is_file() {
@@ -318,10 +356,12 @@ async fn preserve_message(
             .ok_or_else(|| UiError::internal("deleted media path has no parent"))?;
         std::fs::create_dir_all(dir)?;
         // A partial download must never be served as a preserved attachment.
-        let partial = path.with_extension("part");
+        // Unique per attempt so a concurrent preserve/retry cannot collide.
+        let partial = media::unique_partial(&path);
         let download_client = client.clone();
         let refresh_client = client.clone();
         let download_partial = partial.clone();
+        let expected_ext = ext.clone();
         let result = media::with_fresh_reference(
             media,
             move |media| {
@@ -331,6 +371,7 @@ async fn preserve_message(
             },
             move |_| {
                 let client = refresh_client.clone();
+                let expected_ext = expected_ext.clone();
                 async move {
                     let message = client
                         .get_messages_by_id(peer, &[id])
@@ -338,7 +379,18 @@ async fn preserve_message(
                         .into_iter()
                         .next()
                         .flatten();
-                    Ok(message.and_then(|message| message.media()))
+                    let Some(media) = message.and_then(|message| message.media()) else {
+                        return Ok(None);
+                    };
+                    // The retry obeys the same policy as the first pass:
+                    // ephemeral media is never preserved by anti-delete, and a
+                    // changed format must not be renamed into the old path.
+                    if media::is_ephemeral(&media)
+                        || preservation_ext(&media).as_deref() != Some(expected_ext.as_str())
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(media))
                 }
             },
         )
@@ -503,5 +555,63 @@ mod tests {
         let got = super::preservable_ids(&conn, peer, &[5, 1, 2, 3, 4, 6]);
         assert_eq!(got, vec![5, 1]);
         assert_eq!(super::preservable_ids(&conn, peer, &[]), Vec::<i32>::new());
+    }
+
+    /// C-4: a deletion batch may name the same id twice (a retry, overlapping
+    /// update windows). The candidate lookup must collapse duplicates to their
+    /// FIRST occurrence, or the local pass preserves the same message twice and
+    /// the window receives two mediaPreserved events for one attachment.
+    #[test]
+    fn duplicate_ids_collapse_to_first_occurrence() {
+        let db = store::open(":memory:").unwrap();
+        let peer = 7i64;
+        {
+            let conn = db.lock().unwrap();
+            for id in [5, 1] {
+                conn.execute(
+                    "INSERT INTO messages(peer_id,id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,reactions,entities,duration,ephemeral)
+                     VALUES(?1,?2,'',0,'','photo',0,0,0,0,'',0,0,'[]','[]',0,0)",
+                    rusqlite::params![peer, id],
+                )
+                .unwrap();
+            }
+        }
+        let conn = db.lock().unwrap();
+        let got = super::preservable_ids(&conn, peer, &[5, 1, 5, 1, 5]);
+        assert_eq!(got, vec![5, 1], "duplicates collapse, first occurrence wins");
+    }
+
+    /// C-4 end to end: the local preservation pass over a batch with duplicate
+    /// ids yields ONE PreservedMedia per id (one mediaPreserved event) and one
+    /// miss per uncached id — not one per input occurrence.
+    #[test]
+    fn duplicate_batch_ids_preserve_once() {
+        let dir = temp_cache("dup-local");
+        let peer_id = 7i64;
+        let db = store::open(":memory:").unwrap();
+        {
+            let conn = db.lock().unwrap();
+            for id in [5, 6] {
+                conn.execute(
+                    "INSERT INTO messages(peer_id,id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,reactions,entities,duration,ephemeral)
+                     VALUES(?1,?2,'',0,'','photo',0,0,0,0,'',0,0,'[]','[]',0,0)",
+                    rusqlite::params![peer_id, id],
+                )
+                .unwrap();
+            }
+        }
+        let source = dir.join("messages").join(format!("{peer_id}_5.jpg"));
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"cached bytes").unwrap();
+
+        let LocalPreservation { preserved, misses } =
+            preserve_cached_candidates(&db, &dir, peer_id, &[5, 6, 5, 6]);
+        assert_eq!(
+            preserved,
+            [PreservedMedia { peer_id, id: 5, path: target_path(&dir, peer_id, 5, "jpg") }],
+            "one preservation per id, not per input occurrence"
+        );
+        assert_eq!(misses, [6], "one network-fallback miss per uncached id");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

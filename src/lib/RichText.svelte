@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Entity } from "./ipc";
-  import { groupPieces, type Piece } from "./richText";
+  import { autoLinkEntities, allowedLinkHref, groupPieces, type Piece } from "./richText";
 
   /**
    * A message text with Telegram's formatting: bold, italic, code, spoilers,
@@ -24,13 +24,10 @@
     onmentionid: (peerId: number) => void;
   } = $props();
 
-  /** Plain links in texts that came without entities (older cache rows). */
-  const URL_PATTERN = /https?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]]/g;
-
   let revealed = $state<Set<number>>(new Set());
 
   const blocks = $derived.by(() => {
-    const spans: Entity[] = entities.length > 0 ? entities : autoLinks(text);
+    const spans: Entity[] = entities.length > 0 ? entities : autoLinkEntities(text);
     if (spans.length === 0) return groupPieces([{ text, styles: new Set(), spoiler: -1 }]);
 
     // Cut the text at every entity edge, then give each slice the entities
@@ -87,23 +84,33 @@
     return Math.max(0, Math.min(text.length, index));
   }
 
-  function autoLinks(source: string): Entity[] {
-    return [...source.matchAll(URL_PATTERN)].map((match) => ({
-      kind: "url",
-      offset: match.index ?? 0,
-      length: match[0].length,
-    }));
-  }
-
   function follow(event: MouseEvent, piece: Piece) {
     event.preventDefault();
     const link = piece.link;
     if (!link) return;
     if (link.kind === "mention") onmention(link.value);
-    else if (link.kind === "mentionId") onmentionid(Number(link.value));
+    else if (link.kind === "mentionId") {
+      const id = Number(link.value);
+      if (Number.isSafeInteger(id) && id > 0) onmentionid(id);
+    }
     else if (link.kind === "email") onlink(`mailto:${link.value}`);
     else if (link.kind === "phone") navigator.clipboard.writeText(link.value);
-    else onlink(/^[a-z][a-z0-9+.-]*:/i.test(link.value) ? link.value : `https://${link.value}`);
+    else {
+      // Never hand an arbitrary scheme (javascript:, data:, file:, …) to the
+      // OS opener. Unknown schemes are ignored, not opened.
+      const href = allowedLinkHref(link.value);
+      if (href !== null) onlink(href);
+    }
+  }
+
+  /** The href is only a fallback/context-menu target; follow() owns the click.
+   * Keeping it safe also stops a middle-click from navigating around us. */
+  function hrefFor(piece: Piece): string {
+    const link = piece.link;
+    if (!link) return "#";
+    if (link.kind === "email") return `mailto:${link.value}`;
+    if (link.kind === "url") return allowedLinkHref(link.value) ?? "#";
+    return "#";
   }
 
   function reveal(piece: Piece) {
@@ -121,9 +128,14 @@
 {#snippet pieceView(piece: Piece)}
   {#if piece.link && !(piece.spoiler >= 0 && !revealed.has(piece.spoiler))}
     <a
-      href={piece.link.kind === "url" ? piece.link.value : "#"}
+      href={hrefFor(piece)}
       class={classes(piece)}
-      onclick={(event) => follow(event, piece)}>{piece.text}</a
+      onclick={(event) => follow(event, piece)}
+      onauxclick={(event) => {
+        // Middle-click must go through openLink too (tracking strip, t.me
+        // routing); the right button keeps the native context menu.
+        if (event.button === 1) follow(event, piece);
+      }}>{piece.text}</a
     >
   {:else if piece.styles.size > 0}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -132,7 +144,12 @@
       onclick={() => reveal(piece)}
       role={piece.spoiler >= 0 ? "button" : undefined}
       tabindex={piece.spoiler >= 0 ? 0 : undefined}
-      onkeydown={(event) => event.key === "Enter" && reveal(piece)}>{piece.text}</span
+      onkeydown={(event) => {
+        if ((event.key === "Enter" || event.key === " ") && piece.spoiler >= 0) {
+          event.preventDefault();
+          reveal(piece);
+        }
+      }}>{piece.text}</span
     >
   {:else}
     {piece.text}

@@ -104,43 +104,50 @@ pub async fn sign_out(tg: State<'_, Telegram>) -> Reply {
 }
 
 #[tauri::command]
-pub async fn cached_dialogs(tg: State<'_, Telegram>) -> Result<Vec<DialogRow>, UiError> {
-    chats::cached_dialogs(&tg).await
+pub async fn cached_dialogs(tg: State<'_, Telegram>, slot: Option<String>) -> Result<Vec<DialogRow>, UiError> {
+    chats::cached_dialogs(&tg, slot.as_deref()).await
 }
 
 #[tauri::command]
-pub async fn load_dialogs(tg: State<'_, Telegram>, reset: bool) -> Result<DialogPage, UiError> {
-    chats::load_dialogs(&tg, reset).await
+pub async fn load_dialogs(
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    reset: bool,
+) -> Result<DialogPage, UiError> {
+    chats::load_dialogs(&tg, slot.as_deref(), reset).await
 }
 
 #[tauri::command]
 pub async fn cached_history(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     before_id: Option<i32>,
     limit: usize,
 ) -> Result<Vec<MessageRow>, UiError> {
-    chats::cached_history(&tg, peer_id, before_id, limit).await
+    chats::cached_history(&tg, slot.as_deref(), peer_id, before_id, limit).await
 }
 
 #[tauri::command]
 pub async fn history(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     before_id: Option<i32>,
     limit: usize,
 ) -> Result<Vec<MessageRow>, UiError> {
-    chats::history(&tg, peer_id, before_id, limit).await
+    chats::history(&tg, slot.as_deref(), peer_id, before_id, limit).await
 }
 
 #[tauri::command]
 pub async fn send_message(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     text: String,
     reply_to: Option<i32>,
 ) -> Result<MessageRow, UiError> {
-    chats::send_message(&tg, peer_id, &text, reply_to).await
+    chats::send_message(&tg, slot.as_deref(), peer_id, &text, reply_to).await
 }
 
 type Done = Result<(), UiError>;
@@ -198,6 +205,12 @@ pub async fn send_voice(
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err(UiError::new("BAD_REQUEST", "expected recording bytes"));
     };
+    // A 10-minute recording is far below this; the cap only stops an arbitrary
+    // body from being copied into memory as "voice".
+    const VOICE_BODY_CAP: usize = 32 * 1024 * 1024;
+    if bytes.len() > VOICE_BODY_CAP {
+        return Err(UiError::new("RAW_BODY_TOO_BIG", "recording is too big"));
+    }
     let header = |name: &str| {
         request
             .headers()
@@ -259,6 +272,9 @@ pub async fn stage_file(request: tauri::ipc::Request<'_>) -> Result<u64, UiError
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err(UiError::new("BAD_REQUEST", "expected chunk bytes"));
     };
+    // The window stages 1 MiB pieces; the shared fallback cap keeps a caller
+    // from appending an arbitrary body in one call.
+    actions::raw_body_within_cap(bytes)?;
     // The append is blocking disk I/O; keep it off the async workers.
     let bytes = bytes.to_vec();
     tauri::async_runtime::spawn_blocking(move || actions::stage_chunk(&slot, &token, &bytes, offset))
@@ -349,41 +365,45 @@ pub fn set_active_chat(tg: State<'_, Telegram>, peer_id: Option<i64>) {
 }
 
 #[tauri::command]
-pub async fn contacts(tg: State<'_, Telegram>) -> Result<Vec<actions::Contact>, UiError> {
-    actions::contacts(&tg).await
+pub async fn contacts(tg: State<'_, Telegram>, slot: Option<String>) -> Result<Vec<actions::Contact>, UiError> {
+    actions::contacts(&tg, slot.as_deref()).await
 }
 
 #[tauri::command]
 pub async fn resolve_username(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     username: String,
 ) -> Result<actions::FoundChat, UiError> {
-    actions::resolve_username(&tg, &username).await
+    actions::resolve_username(&tg, slot.as_deref(), &username).await
 }
 
 #[tauri::command]
 pub async fn search_chat(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     query: String,
 ) -> Result<Vec<MessageRow>, UiError> {
-    actions::search_chat(&tg, peer_id, &query, 50).await
+    actions::search_chat(&tg, slot.as_deref(), peer_id, &query, 50).await
 }
 
 #[tauri::command]
 pub async fn search_global(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     query: String,
 ) -> Result<Vec<actions::FoundMessage>, UiError> {
-    actions::search_global(&tg, &query, 30).await
+    actions::search_global(&tg, slot.as_deref(), &query, 30).await
 }
 
 #[tauri::command]
 pub async fn search_people(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     query: String,
 ) -> Result<Vec<actions::FoundChat>, UiError> {
-    actions::search_people(&tg, &query, 20).await
+    actions::search_people(&tg, slot.as_deref(), &query, 20).await
 }
 
 #[tauri::command]
@@ -401,29 +421,34 @@ pub async fn clear_cache(app: tauri::AppHandle) -> u64 {
 }
 
 #[tauri::command]
-pub async fn folders(tg: State<'_, Telegram>, self_id: i64) -> Result<Vec<chats::Folder>, UiError> {
-    chats::folders(&tg, self_id).await
+pub async fn folders(
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    self_id: i64,
+) -> Result<Vec<chats::Folder>, UiError> {
+    chats::folders(&tg, slot.as_deref(), self_id).await
 }
 
 #[tauri::command]
-pub async fn set_typing(tg: State<'_, Telegram>, peer_id: i64) -> Done {
-    actions::set_typing(&tg, peer_id).await
+pub async fn set_typing(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64) -> Done {
+    actions::set_typing(&tg, slot.as_deref(), peer_id).await
 }
 
 /// Adds or removes this chat's ghost-mode exception for read receipts.
 #[tauri::command]
 pub async fn ghost_exception(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     on: bool,
 ) -> Result<(), UiError> {
-    actions::toggle_ghost_exception(&tg, peer_id, on).await
+    actions::toggle_ghost_exception(&tg, slot.as_deref(), peer_id, on).await
 }
 
 /// Lists all chats with a ghost-mode exception (read receipts allowed).
 #[tauri::command]
-pub async fn ghost_exceptions(tg: State<'_, Telegram>) -> Result<Vec<i64>, UiError> {
-    let handles = tg.handles().await?;
+pub async fn ghost_exceptions(tg: State<'_, Telegram>, slot: Option<String>) -> Result<Vec<i64>, UiError> {
+    let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
     chats::with_db(&handles.db, |conn| {
         let mut stmt = conn.prepare("SELECT peer_id FROM ghost_exceptions")?;
         let ids = stmt
@@ -437,16 +462,17 @@ pub async fn ghost_exceptions(tg: State<'_, Telegram>) -> Result<Vec<i64>, UiErr
 #[tauri::command]
 pub async fn ghost_typing_exception(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     on: bool,
 ) -> Result<(), UiError> {
-    actions::toggle_ghost_typing_exception(&tg, peer_id, on).await
+    actions::toggle_ghost_typing_exception(&tg, slot.as_deref(), peer_id, on).await
 }
 
 /// Lists all chats with a ghost-typing exception (typing notices allowed).
 #[tauri::command]
-pub async fn ghost_typing_exceptions(tg: State<'_, Telegram>) -> Result<Vec<i64>, UiError> {
-    let handles = tg.handles().await?;
+pub async fn ghost_typing_exceptions(tg: State<'_, Telegram>, slot: Option<String>) -> Result<Vec<i64>, UiError> {
+    let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
     chats::with_db(&handles.db, |conn| {
         let mut stmt = conn.prepare("SELECT peer_id FROM ghost_typing_exceptions")?;
         let ids = stmt
@@ -457,18 +483,18 @@ pub async fn ghost_typing_exceptions(tg: State<'_, Telegram>) -> Result<Vec<i64>
 }
 
 #[tauri::command]
-pub async fn pin_dialog(tg: State<'_, Telegram>, peer_id: i64, pinned: bool) -> Done {
-    actions::pin_dialog(&tg, peer_id, pinned).await
+pub async fn pin_dialog(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64, pinned: bool) -> Done {
+    actions::pin_dialog(&tg, slot.as_deref(), peer_id, pinned).await
 }
 
 #[tauri::command]
-pub async fn mark_unread(tg: State<'_, Telegram>, peer_id: i64, unread: bool) -> Done {
-    actions::mark_unread(&tg, peer_id, unread).await
+pub async fn mark_unread(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64, unread: bool) -> Done {
+    actions::mark_unread(&tg, slot.as_deref(), peer_id, unread).await
 }
 
 #[tauri::command]
-pub async fn archive_dialog(tg: State<'_, Telegram>, peer_id: i64, archived: bool) -> Done {
-    actions::archive(&tg, peer_id, archived).await
+pub async fn archive_dialog(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64, archived: bool) -> Done {
+    actions::archive(&tg, slot.as_deref(), peer_id, archived).await
 }
 
 #[tauri::command]
@@ -477,21 +503,22 @@ pub async fn clear_history(tg: State<'_, Telegram>, slot: Option<String>, peer_i
 }
 
 #[tauri::command]
-pub async fn delete_chat(tg: State<'_, Telegram>, peer_id: i64) -> Done {
-    actions::delete_chat(&tg, peer_id).await
+pub async fn delete_chat(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64) -> Done {
+    actions::delete_chat(&tg, slot.as_deref(), peer_id).await
 }
 
 #[tauri::command]
-pub async fn react(tg: State<'_, Telegram>, peer_id: i64, message_id: i32, emoji: String) -> Done {
-    actions::react(&tg, peer_id, message_id, &emoji).await
+pub async fn react(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64, message_id: i32, emoji: String) -> Done {
+    actions::react(&tg, slot.as_deref(), peer_id, message_id, &emoji).await
 }
 
 #[tauri::command]
 pub async fn allowed_reactions(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
 ) -> Result<Option<Vec<String>>, UiError> {
-    actions::allowed_reactions(&tg, peer_id).await
+    actions::allowed_reactions(&tg, slot.as_deref(), peer_id).await
 }
 
 #[tauri::command]
@@ -508,21 +535,23 @@ pub async fn edit_message(
 #[tauri::command]
 pub async fn delete_messages(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     ids: Vec<i32>,
     for_everyone: bool,
 ) -> Done {
-    actions::delete_messages(&tg, peer_id, &ids, for_everyone).await
+    actions::delete_messages(&tg, slot.as_deref(), peer_id, &ids, for_everyone).await
 }
 
 #[tauri::command]
 pub async fn pin_message(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     message_id: i32,
     pinned: bool,
 ) -> Done {
-    actions::pin_message(&tg, peer_id, message_id, pinned).await
+    actions::pin_message(&tg, slot.as_deref(), peer_id, message_id, pinned).await
 }
 
 #[tauri::command]
@@ -538,41 +567,48 @@ pub async fn forward_messages(
 }
 
 #[tauri::command]
-pub async fn mark_read(tg: State<'_, Telegram>, peer_id: i64) -> Result<(), UiError> {
-    chats::mark_read(&tg, peer_id).await
+pub async fn mark_read(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64) -> Result<(), UiError> {
+    chats::mark_read(&tg, slot.as_deref(), peer_id).await
 }
 
 #[tauri::command]
 pub async fn message_image(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     message_id: i32,
 ) -> Result<String, UiError> {
-    chats::message_image(&tg, peer_id, message_id).await
+    chats::message_image(&tg, slot.as_deref(), peer_id, message_id).await
 }
 
 #[tauri::command]
-pub async fn custom_emoji(tg: State<'_, Telegram>, id: String) -> Result<String, UiError> {
-    chats::custom_emoji(&tg, &id).await
+pub async fn custom_emoji(
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    id: String,
+) -> Result<String, UiError> {
+    chats::custom_emoji(&tg, slot.as_deref(), &id).await
 }
 
 #[tauri::command]
 pub async fn avatar(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     photo_id: String,
 ) -> Result<String, UiError> {
-    chats::avatar(&tg, peer_id, &photo_id).await
+    chats::avatar(&tg, slot.as_deref(), peer_id, &photo_id).await
 }
 
 #[tauri::command]
 pub async fn message_file(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     message_id: i32,
     on_progress: Channel<u64>,
 ) -> Result<String, UiError> {
-    chats::message_file(&tg, peer_id, message_id, |bytes| {
+    chats::message_file(&tg, slot.as_deref(), peer_id, message_id, |bytes| {
         let _ = on_progress.send(bytes);
     })
     .await
@@ -581,10 +617,11 @@ pub async fn message_file(
 #[tauri::command]
 pub async fn deleted_media_path(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     message_id: i32,
 ) -> Result<String, UiError> {
-    chats::deleted_media_path(&tg, peer_id, message_id).await
+    chats::deleted_media_path(&tg, slot.as_deref(), peer_id, message_id).await
 }
 
 /// Saves the attachment to the user's Downloads folder and returns its path.
@@ -592,6 +629,7 @@ pub async fn deleted_media_path(
 pub async fn save_file(
     app: tauri::AppHandle,
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     message_id: i32,
 ) -> Result<String, UiError> {
@@ -599,36 +637,42 @@ pub async fn save_file(
         .path()
         .download_dir()
         .map_err(|err| UiError::new("NO_DOWNLOADS_DIR", err.to_string()))?;
-    chats::save_file(&tg, peer_id, message_id, dir).await
+    chats::save_file(&tg, slot.as_deref(), peer_id, message_id, dir).await
 }
 
 #[tauri::command]
 pub async fn shared_media(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     kind: String,
     before_id: Option<i32>,
     limit: usize,
 ) -> Result<Vec<MessageRow>, UiError> {
-    chats::shared_media(&tg, peer_id, &kind, before_id, limit).await
+    chats::shared_media(&tg, slot.as_deref(), peer_id, &kind, before_id, limit).await
 }
 
 #[tauri::command]
-pub async fn set_muted(tg: State<'_, Telegram>, peer_id: i64, muted: bool) -> Result<(), UiError> {
-    chats::set_muted(&tg, peer_id, muted).await
+pub async fn set_muted(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64, muted: bool) -> Result<(), UiError> {
+    chats::set_muted(&tg, slot.as_deref(), peer_id, muted).await
 }
 
 #[tauri::command]
 pub async fn peer_presence(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
 ) -> Result<Option<Presence>, UiError> {
-    chats::peer_presence(&tg, peer_id).await
+    chats::peer_presence(&tg, slot.as_deref(), peer_id).await
 }
 
 #[tauri::command]
-pub async fn peer_info(tg: State<'_, Telegram>, peer_id: i64) -> Result<PeerInfo, UiError> {
-    chats::peer_info(&tg, peer_id).await
+pub async fn peer_info(
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Result<PeerInfo, UiError> {
+    chats::peer_info(&tg, slot.as_deref(), peer_id).await
 }
 
 /// Points the live event stream at this window. Called once per page load.
@@ -638,7 +682,7 @@ pub async fn subscribe(
     tg: State<'_, Telegram>,
     on_event: Channel<Vec<UiEventEnvelope>>,
 ) -> Result<(), UiError> {
-    tg.attach_ui(on_event);
+    tg.attach_ui(on_event).await;
     Ok(())
 }
 
@@ -669,10 +713,11 @@ pub async fn set_proxy(tg: State<'_, Telegram>, url: String) -> Result<AppSettin
 #[tauri::command]
 pub async fn chat_receipts(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     limit: usize,
 ) -> Result<Vec<crate::store::chats::ReadReceipt>, UiError> {
-    let handles = tg.handles().await?;
+    let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
     chats::with_db(&handles.db, |conn| {
         crate::store::chats::read_receipts(conn, peer_id, limit.clamp(1, 500))
     })
@@ -689,9 +734,10 @@ fn contact_last_seen_from(
 #[tauri::command]
 pub async fn contact_last_seen(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
 ) -> Result<Option<crate::store::chats::LastSeen>, UiError> {
-    let handles = tg.handles().await?;
+    let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
     contact_last_seen_from(&handles.db, peer_id)
 }
 
@@ -700,10 +746,11 @@ pub async fn contact_last_seen(
 #[tauri::command]
 pub async fn message_revisions(
     tg: State<'_, Telegram>,
+    slot: Option<String>,
     peer_id: i64,
     message_id: i32,
 ) -> Result<Vec<crate::store::chats::Revision>, UiError> {
-    let handles = tg.handles().await?;
+    let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
     chats::with_db(&handles.db, |conn| {
         crate::store::chats::load_revisions(conn, peer_id, message_id)
     })

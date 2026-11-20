@@ -6,7 +6,8 @@ vi.mock("@tauri-apps/api/core", async () => {
   return mock.tauriCoreMock();
 });
 
-import type { Message } from "../../lib/ipc";
+import { flushSync } from "svelte";
+import { setShowSeconds, type Message } from "../../lib/ipc";
 import {
   maybeMessageElement,
   mountChat,
@@ -14,7 +15,7 @@ import {
   switchDuring,
 } from "../../lib/test-setup/chat";
 import { makeMessage, makeSettings } from "../../lib/test-setup/fixtures";
-import { callsOf, deferredInvoke } from "../../lib/test-setup/tauri";
+import { callsOf, deferredInvoke, stubCommand } from "../../lib/test-setup/tauri";
 
 describe("Chat open() lifecycle", () => {
   it("stops after getSettings when the account switched while it was pending", async () => {
@@ -112,5 +113,32 @@ describe("Chat open() lifecycle", () => {
     expect(document.body.textContent).toContain("fresh one");
     expect(callsOf("mark_read")).toHaveLength(1);
     expect(view.handlers.onread).toHaveBeenCalledWith(7);
+  });
+
+  it("re-renders already drawn times when showSeconds toggles", async () => {
+    stubCommand("get_settings", () => makeSettings({ showSeconds: true }));
+    const message = makeMessage(1);
+    mountChat({ slot: "111", cached: [message], dialog: {} });
+    await settle();
+
+    const meta = () => maybeMessageElement(1)?.querySelector(".meta")?.textContent ?? "";
+    const date = message.date * 1000;
+    const withSeconds = new Intl.DateTimeFormat("ru", {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    }).format(date);
+    expect(meta()).toContain(withSeconds);
+
+    setShowSeconds(false);
+    flushSync();
+
+    const withoutSeconds = new Intl.DateTimeFormat("ru", {
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(date);
+    expect(meta()).toContain(withoutSeconds);
+    expect(meta()).not.toContain(withSeconds);
+    setShowSeconds(true);
   });
 });

@@ -174,7 +174,7 @@
 
   .danger {
     background: var(--danger);
-    color: #fff;
+    color: var(--danger-text);
   }
 
   @media (prefers-reduced-motion: reduce) {

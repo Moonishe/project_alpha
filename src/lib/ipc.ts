@@ -1,4 +1,5 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { secondsShown, setShowSecondsFlag } from "./showSeconds.svelte";
 
 /** Identity of one UI operation at the account/epoch where it started. */
 export type AccountJob = { slot: string; epoch: number };
@@ -8,13 +9,28 @@ export type DraftUpdate = { slot: string; peerId: number; text: string; revision
 
 let currentAccountSlot = "";
 let accountEpoch = 0;
+/** True after an empty-slot invalidation: the next activation of the same
+ * slot must still bump the epoch, or a job born in that window would revive. */
+let slotInvalidated = false;
 
 /** Switches the UI operation registry. Switching back still bumps the epoch,
  * so a job from the previous visit to the same account never becomes valid
  * again. Backend operations carry their own explicit slot independently. */
 export function activateAccount(slot: string): void {
-  if (slot === currentAccountSlot) return;
+  // An empty slot invalidates every in-flight job but must not blank the
+  // media default: Avatar/CustomEmoji/MessageImage send it implicitly, and a
+  // blank slot is rejected by the backend without a retry. While a switch is
+  // in flight the visible rows still belong to the previous account
+  // (`activeSlot` changes only after it completes), so keeping the previous
+  // slot is honest — and a deleted account still fails closed on the server.
+  if (!slot) {
+    accountEpoch += 1;
+    slotInvalidated = true;
+    return;
+  }
+  if (slot === currentAccountSlot && !slotInvalidated) return;
   currentAccountSlot = slot;
+  slotInvalidated = false;
   accountEpoch += 1;
 }
 
@@ -230,6 +246,22 @@ export function toMarkup(text: string, entities: Entity[]): string {
   }
   for (let j = open.length - 1; j >= 0; j--) out += MARKS[open[j].kind];
   return out;
+}
+
+/** Entity kinds whose information an edit draft cannot carry. The backend
+ * parser (src-tauri/src/markup.rs) knows only the six MARKS above, and
+ * `edit_message` accepts text alone — no entities — so underline/quote
+ * formatting, a textUrl's hidden address and a mentionName's user ID are
+ * lost when the edit is saved. Auto-detected kinds (url, mention, hashtag,
+ * email, phone, command) are NOT listed: their text survives verbatim and
+ * Telegram re-derives them from it, exactly as for `send_message`. */
+const MARKUP_LOSS = ["underline", "quote", "textUrl", "mentionName"];
+
+/** The lossy kinds present in `entities`, deduplicated, in a stable order.
+ * Empty when editing keeps everything; the UI warns before dropping them. */
+export function markupLoss(entities: Entity[]): string[] {
+  const present = new Set(entities.map((entity) => entity.kind));
+  return MARKUP_LOSS.filter((kind) => present.has(kind));
 }
 
 export type WebPreview = { url: string; site: string; title: string; description: string };
@@ -635,67 +667,73 @@ export const api = {
   qrRefresh: () => invoke<UiState>("qr_refresh"),
   checkQr: () => invoke<UiState>("check_qr"),
   signOut: () => invoke<UiState>("sign_out"),
-  cachedDialogs: () => invoke<Dialog[]>("cached_dialogs"),
-  loadDialogs: (reset: boolean) => invoke<DialogPage>("load_dialogs", { reset }),
+  cachedDialogs: (slot = currentAccountSlot) => invoke<Dialog[]>("cached_dialogs", { slot }),
+  loadDialogs: (reset: boolean, slot = currentAccountSlot) => invoke<DialogPage>("load_dialogs", { slot, reset }),
   /** Both history calls return messages newest first. */
-  cachedHistory: (peerId: number, beforeId: number | null, limit: number) =>
-    invoke<Message[]>("cached_history", { peerId, beforeId, limit }),
-  history: (peerId: number, beforeId: number | null, limit: number) =>
-    invoke<Message[]>("history", { peerId, beforeId, limit }),
-  sendMessage: (peerId: number, text: string, replyTo: number | null = null) =>
-    invoke<Message>("send_message", { peerId, text, replyTo }),
-  pinDialog: (peerId: number, pinned: boolean) => invoke<void>("pin_dialog", { peerId, pinned }),
-  markUnread: (peerId: number, unread: boolean) => invoke<void>("mark_unread", { peerId, unread }),
-  archiveDialog: (peerId: number, archived: boolean) =>
-    invoke<void>("archive_dialog", { peerId, archived }),
-  clearHistory: (peerId: number) => invoke<void>("clear_history", { peerId }),
-  deleteChat: (peerId: number) => invoke<void>("delete_chat", { peerId }),
+  cachedHistory: (peerId: number, beforeId: number | null, limit: number, slot = currentAccountSlot) =>
+    invoke<Message[]>("cached_history", { slot, peerId, beforeId, limit }),
+  history: (peerId: number, beforeId: number | null, limit: number, slot = currentAccountSlot) =>
+    invoke<Message[]>("history", { slot, peerId, beforeId, limit }),
+  /** `slot` binds the send to the account captured before the first await:
+   * a later account switch must not retarget the RPC (N-02/N-11). */
+  sendMessage: (peerId: number, text: string, replyTo: number | null, slot: string) =>
+    invoke<Message>("send_message", { slot, peerId, text, replyTo }),
+  pinDialog: (peerId: number, pinned: boolean, slot: string) =>
+    invoke<void>("pin_dialog", { slot, peerId, pinned }),
+  markUnread: (peerId: number, unread: boolean, slot: string) =>
+    invoke<void>("mark_unread", { slot, peerId, unread }),
+  archiveDialog: (peerId: number, archived: boolean, slot: string) =>
+    invoke<void>("archive_dialog", { slot, peerId, archived }),
+  clearHistory: (peerId: number, slot: string) => invoke<void>("clear_history", { slot, peerId }),
+  deleteChat: (peerId: number, slot = currentAccountSlot) => invoke<void>("delete_chat", { slot, peerId }),
   /** `emoji: ""` removes the own reaction. */
   /** `null`: any emoji is allowed; a list: only these (empty: none). */
-  allowedReactions: (peerId: number) => invoke<string[] | null>("allowed_reactions", { peerId }),
-  react: (peerId: number, messageId: number, emoji: string) =>
-    invoke<void>("react", { peerId, messageId, emoji }),
-  editMessage: (peerId: number, messageId: number, text: string) =>
-    invoke<void>("edit_message", { peerId, messageId, text }),
-  deleteMessages: (peerId: number, ids: number[], forEveryone: boolean) =>
-    invoke<void>("delete_messages", { peerId, ids, forEveryone }),
-  pinMessage: (peerId: number, messageId: number, pinned: boolean) =>
-    invoke<void>("pin_message", { peerId, messageId, pinned }),
+  allowedReactions: (peerId: number, slot = currentAccountSlot) => invoke<string[] | null>("allowed_reactions", { slot, peerId }),
+  react: (peerId: number, messageId: number, emoji: string, slot: string) =>
+    invoke<void>("react", { slot, peerId, messageId, emoji }),
+  editMessage: (peerId: number, messageId: number, text: string, slot: string) =>
+    invoke<void>("edit_message", { slot, peerId, messageId, text }),
+  deleteMessages: (peerId: number, ids: number[], forEveryone: boolean, slot: string) =>
+    invoke<void>("delete_messages", { slot, peerId, ids, forEveryone }),
+  pinMessage: (peerId: number, messageId: number, pinned: boolean, slot: string) =>
+    invoke<void>("pin_message", { slot, peerId, messageId, pinned }),
   /** `dropAuthor` forwards without the original sender ("без автора"). */
-  forwardMessages: (fromPeerId: number, ids: number[], toPeerId: number, dropAuthor = false) =>
-    invoke<Message[]>("forward_messages", { fromPeerId, ids, toPeerId, dropAuthor }),
-  markRead: (peerId: number) => invoke<void>("mark_read", { peerId }),
-  peerInfo: (peerId: number) => invoke<PeerInfo>("peer_info", { peerId }),
+  forwardMessages: (fromPeerId: number, ids: number[], toPeerId: number, dropAuthor: boolean, slot: string) =>
+    invoke<Message[]>("forward_messages", { slot, fromPeerId, ids, toPeerId, dropAuthor }),
+  markRead: (peerId: number, slot: string) => invoke<void>("mark_read", { slot, peerId }),
+  peerInfo: (peerId: number, slot: string) => invoke<PeerInfo>("peer_info", { slot, peerId }),
   /** Shared media of one kind, newest first; pages older than `beforeId`. */
-  sharedMedia: (peerId: number, kind: SharedKind | "pinned", beforeId: number | null, limit = 60) =>
-    invoke<Message[]>("shared_media", { peerId, kind, beforeId, limit }),
-  setMuted: (peerId: number, muted: boolean) => invoke<void>("set_muted", { peerId, muted }),
-  contacts: () => invoke<Contact[]>("contacts"),
+  sharedMedia: (peerId: number, kind: SharedKind | "pinned", beforeId: number | null, limit = 60, slot = currentAccountSlot) =>
+    invoke<Message[]>("shared_media", { slot, peerId, kind, beforeId, limit }),
+  setMuted: (peerId: number, muted: boolean, slot: string) =>
+    invoke<void>("set_muted", { slot, peerId, muted }),
+  contacts: (slot = currentAccountSlot) => invoke<Contact[]>("contacts", { slot }),
   cacheSize: () => invoke<number>("cache_size"),
   clearCache: () => invoke<number>("clear_cache"),
   autostartEnabled: () => invoke<boolean>("plugin:autostart|is_enabled"),
   setAutostart: (on: boolean) => invoke<void>(on ? "plugin:autostart|enable" : "plugin:autostart|disable"),
-  folders: (selfId: number) => invoke<Folder[]>("folders", { selfId }),
-  searchChat: (peerId: number, query: string) => invoke<Message[]>("search_chat", { peerId, query }),
-  searchGlobal: (query: string) => invoke<FoundMessage[]>("search_global", { query }),
-  searchPeople: (query: string) => invoke<FoundChat[]>("search_people", { query }),
-  resolveUsername: (username: string) => invoke<FoundChat>("resolve_username", { username }),
-  setTyping: (peerId: number) => invoke<void>("set_typing", { peerId }),
-  ghostException: (peerId: number, on: boolean) =>
-    invoke<void>("ghost_exception", { peerId, on }),
-  ghostExceptions: () => invoke<number[]>("ghost_exceptions"),
-  ghostTypingException: (peerId: number, on: boolean) =>
-    invoke<void>("ghost_typing_exception", { peerId, on }),
-  ghostTypingExceptions: () => invoke<number[]>("ghost_typing_exceptions"),
+  folders: (selfId: number, slot = currentAccountSlot) => invoke<Folder[]>("folders", { slot, selfId }),
+  searchChat: (peerId: number, query: string, slot = currentAccountSlot) => invoke<Message[]>("search_chat", { slot, peerId, query }),
+  searchGlobal: (query: string, slot = currentAccountSlot) => invoke<FoundMessage[]>("search_global", { slot, query }),
+  searchPeople: (query: string, slot = currentAccountSlot) => invoke<FoundChat[]>("search_people", { slot, query }),
+  resolveUsername: (username: string, slot = currentAccountSlot) => invoke<FoundChat>("resolve_username", { slot, username }),
+  setTyping: (peerId: number, slot: string) => invoke<void>("set_typing", { slot, peerId }),
+  ghostException: (peerId: number, on: boolean, slot = currentAccountSlot) =>
+    invoke<void>("ghost_exception", { slot, peerId, on }),
+  ghostExceptions: (slot = currentAccountSlot) => invoke<number[]>("ghost_exceptions", { slot }),
+  ghostTypingException: (peerId: number, on: boolean, slot = currentAccountSlot) =>
+    invoke<void>("ghost_typing_exception", { slot, peerId, on }),
+  ghostTypingExceptions: (slot = currentAccountSlot) =>
+    invoke<number[]>("ghost_typing_exceptions", { slot }),
   /** AyuMode spy: when the other side read our messages in this chat. */
-  chatReceipts: (peerId: number, limit = 50) =>
-    invoke<ReadReceipt[]>("chat_receipts", { peerId, limit }),
+  chatReceipts: (peerId: number, limit = 50, slot = currentAccountSlot) =>
+    invoke<ReadReceipt[]>("chat_receipts", { slot, peerId, limit }),
   /** AyuMode last-seen: the last recorded online status of a peer. */
-  contactLastSeen: (peerId: number) =>
-    invoke<LastSeen | null>("contact_last_seen", { peerId }),
+  contactLastSeen: (peerId: number, slot = currentAccountSlot) =>
+    invoke<LastSeen | null>("contact_last_seen", { slot, peerId }),
   /** AyuMode edit history: archived previous versions, newest first. */
-  messageRevisions: (peerId: number, messageId: number) =>
-    invoke<Revision[]>("message_revisions", { peerId, messageId }),
+  messageRevisions: (peerId: number, messageId: number, slot = currentAccountSlot) =>
+    invoke<Revision[]>("message_revisions", { slot, peerId, messageId }),
   /** Burns a self-destructing message (irreversible; confirm in the UI). */
   burnEphemeral: (peerId: number, messageId: number, slot: string) =>
     invoke<string | null>("burn_ephemeral", { peerId, messageId, slot }),
@@ -777,10 +815,10 @@ export const api = {
     replyTo: number | null,
     slot: string,
   ) => invoke<Message[]>("send_album", { slot, peerId, items, caption, replyTo }),
-  peerPresence: (peerId: number) => invoke<Presence | null>("peer_presence", { peerId }),
+  peerPresence: (peerId: number, slot = currentAccountSlot) => invoke<Presence | null>("peer_presence", { slot, peerId }),
   /** Saves the attachment to Downloads; resolves to the saved file's path. */
-  saveFile: (peerId: number, messageId: number) =>
-    invoke<string>("save_file", { peerId, messageId }),
+  saveFile: (peerId: number, messageId: number, slot: string) =>
+    invoke<string>("save_file", { slot, peerId, messageId }),
   /**
    * Starts the live event stream; envelopes arrive in batches, each tagged
    * with its account. The handler gets envelopes (not bare events) because
@@ -928,12 +966,16 @@ export function previewText(text: string): string {
   return match ? (kindLabel(match[1]) ?? text) : text;
 }
 
-// Seconds ship on (the showSeconds default); setShowSeconds rebuilds the
-// formatter on toggle, so formatTime stays allocation-free per call.
-let timeFormat = new Intl.DateTimeFormat("ru", {
+// Two prebuilt formatters: `formatTime` picks one per call (no allocation).
+// The choice reads a reactive flag, so a toggle re-renders every drawn time.
+const timeFormatWithSeconds = new Intl.DateTimeFormat("ru", {
   hour: "2-digit",
   minute: "2-digit",
   second: "2-digit",
+});
+const timeFormatWithoutSeconds = new Intl.DateTimeFormat("ru", {
+  hour: "2-digit",
+  minute: "2-digit",
 });
 const dayFormat = new Intl.DateTimeFormat("ru", { day: "numeric", month: "long", year: "numeric" });
 const shortDayFormat = new Intl.DateTimeFormat("ru", { day: "2-digit", month: "2-digit", year: "2-digit" });
@@ -941,11 +983,7 @@ const shortDayFormat = new Intl.DateTimeFormat("ru", { day: "2-digit", month: "2
 /** The showSeconds setting: seconds in message times, today's list times
  * and read receipts. */
 export function setShowSeconds(on: boolean): void {
-  timeFormat = new Intl.DateTimeFormat("ru", {
-    hour: "2-digit",
-    minute: "2-digit",
-    ...(on ? { second: "2-digit" as const } : {}),
-  });
+  setShowSecondsFlag(on);
 }
 
 const countFormat = new Intl.NumberFormat("ru");
@@ -958,7 +996,9 @@ export function formatCount(n: number): string {
 }
 
 export function formatTime(unixSeconds: number): string {
-  return timeFormat.format(unixSeconds * 1000);
+  return (secondsShown() ? timeFormatWithSeconds : timeFormatWithoutSeconds).format(
+    unixSeconds * 1000,
+  );
 }
 
 export function formatDay(unixSeconds: number): string {
@@ -1097,25 +1137,25 @@ function cachedUrl(key: string, load: () => Promise<string>): Promise<string> {
 
 export function avatarUrl(peerId: number, photoId: string, slot = currentAccountSlot): Promise<string> {
   return cachedUrl(`${slot}:a:${peerId}:${photoId}`, () =>
-    invoke<string>("avatar", { peerId, photoId }),
+    invoke<string>("avatar", { slot, peerId, photoId }),
   );
 }
 
 /** The picture of a custom emoji (premium reactions), by its document ID. */
 export function customEmojiUrl(id: string, slot = currentAccountSlot): Promise<string> {
-  return cachedUrl(`${slot}:e:${id}`, () => invoke<string>("custom_emoji", { id }));
+  return cachedUrl(`${slot}:e:${id}`, () => invoke<string>("custom_emoji", { slot, id }));
 }
 
 export function messageImageUrl(peerId: number, messageId: number, slot = currentAccountSlot): Promise<string> {
   return cachedUrl(`${slot}:m:${peerId}:${messageId}`, () =>
-    invoke<string>("message_image", { peerId, messageId }),
+    invoke<string>("message_image", { slot, peerId, messageId }),
   );
 }
 
 /** The preserved attachment of a deleted message; never downloads from Telegram. */
 export function deletedMediaUrl(peerId: number, messageId: number, slot = currentAccountSlot): Promise<string> {
   return cachedUrl(`${slot}:d:${peerId}:${messageId}`, () =>
-    invoke<string>("deleted_media_path", { peerId, messageId }),
+    invoke<string>("deleted_media_path", { slot, peerId, messageId }),
   );
 }
 
@@ -1145,7 +1185,7 @@ export async function messageFileUrl(
       if (current !== entry || current.version !== version) return;
       current.listeners.forEach((listener) => listener(bytes));
     };
-    return invoke<string>("message_file", { peerId, messageId, onProgress });
+    return invoke<string>("message_file", { slot, peerId, messageId, onProgress });
   });
   try {
     return await url;

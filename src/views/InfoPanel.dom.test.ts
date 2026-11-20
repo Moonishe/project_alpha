@@ -39,6 +39,7 @@ function mountPanel(peerId = 7, options: { docked?: boolean; onmuted?: (muted: b
     target,
     props: {
       peerId,
+      slot: "111",
       docked: options.docked ?? false,
       onclose: vi.fn(),
       onmuted: options.onmuted ?? vi.fn(),

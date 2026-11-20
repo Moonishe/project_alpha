@@ -44,6 +44,9 @@ class StubAudioContext {
   async resume(): Promise<void> {}
 }
 
+/** Mirrors the real MediaRecorder state machine: requestData/stop on an
+ * inactive recorder throw InvalidStateError instead of silently no-opping,
+ * so lifecycle races (a second stop after the first) surface in tests. */
 class StubMediaRecorder {
   static isTypeSupported(): boolean {
     return true;
@@ -57,17 +60,41 @@ class StubMediaRecorder {
     public options?: unknown,
   ) {}
   start(): void {
+    if (this.state !== "inactive") {
+      throw new DOMException("The recorder is not inactive", "InvalidStateError");
+    }
     this.state = "recording";
   }
   stop(): void {
+    if (this.state === "inactive") {
+      throw new DOMException("The recorder is inactive", "InvalidStateError");
+    }
     this.state = "inactive";
     this.onstop?.();
   }
-  pause(): void {}
-  resume(): void {}
+  requestData(): void {
+    if (this.state === "inactive") {
+      throw new DOMException("The recorder is inactive", "InvalidStateError");
+    }
+  }
+  pause(): void {
+    if (this.state !== "recording") {
+      throw new DOMException("The recorder is not recording", "InvalidStateError");
+    }
+    this.state = "paused";
+  }
+  resume(): void {
+    if (this.state !== "paused") {
+      throw new DOMException("The recorder is not paused", "InvalidStateError");
+    }
+    this.state = "recording";
+  }
 }
 
 let nextAccount = 0;
+/** Per-test sequence so every created blob URL is distinct: a leak (a URL
+ * created but never revoked) can be told apart from a correct revoke. */
+let blobSeq = 0;
 
 function installGlobals(): void {
   if (typeof globalThis.ResizeObserver === "undefined") {
@@ -78,8 +105,10 @@ function installGlobals(): void {
       StubIntersectionObserver as unknown as typeof IntersectionObserver;
   }
   if (typeof globalThis.requestAnimationFrame === "undefined") {
+    // `unknown` first: under node typings setTimeout returns a Timeout object,
+    // not the number the DOM handle type expects.
     globalThis.requestAnimationFrame = ((callback: FrameRequestCallback) =>
-      setTimeout(() => callback(performance.now()), 16)) as typeof requestAnimationFrame;
+      setTimeout(() => callback(performance.now()), 16)) as unknown as typeof requestAnimationFrame;
     globalThis.cancelAnimationFrame = ((handle: number) =>
       clearTimeout(handle)) as typeof cancelAnimationFrame;
   }
@@ -136,7 +165,8 @@ beforeEach(async () => {
       value: () => true,
     });
   }
-  URL.createObjectURL = vi.fn(() => "blob:mock-url");
+  blobSeq = 0;
+  URL.createObjectURL = vi.fn(() => `blob:mock-${(blobSeq += 1)}`);
   URL.revokeObjectURL = vi.fn();
 });
 
