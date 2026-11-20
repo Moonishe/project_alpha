@@ -1226,7 +1226,8 @@ fn sync_history_page_inner(
         tx.execute(
             &format!(
                 "DELETE FROM messages
-                 WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND media_path IS NULL{absent}"
+                 WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND media_path IS NULL
+                   AND deleted = 0{absent}"
             ),
             params![peer_id, lower, upper],
         )?;
@@ -1395,9 +1396,9 @@ pub fn delete_messages_inner(
 ) -> rusqlite::Result<()> {
     let now = unix_now();
     let mut in_channel =
-        conn.prepare_cached("DELETE FROM messages WHERE peer_id = ?1 AND id = ?2 AND media_path IS NULL")?;
+        conn.prepare_cached("DELETE FROM messages WHERE peer_id = ?1 AND id = ?2 AND media_path IS NULL AND deleted = 0")?;
     let mut elsewhere =
-        conn.prepare_cached("DELETE FROM messages WHERE id = ?1 AND peer_id > ?2 AND media_path IS NULL")?;
+        conn.prepare_cached("DELETE FROM messages WHERE id = ?1 AND peer_id > ?2 AND media_path IS NULL AND deleted = 0")?;
     let mut keep_in_channel = conn.prepare_cached(
         "UPDATE messages SET deleted = 1, deleted_at = COALESCE(deleted_at, ?3)
          WHERE peer_id = ?1 AND id = ?2 AND media_path IS NOT NULL",
@@ -2494,6 +2495,41 @@ mod tests {
         assert_eq!(rows.len(), 5, "save=true must not drop rows");
         let marked = rows.iter().find(|r| r.id == 3).unwrap();
         assert!(marked.deleted, "flag survives the resync");
+    }
+
+    #[test]
+    fn save_off_history_sync_spares_previously_flagged_rows() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[message(1), message(2), message(3)]).unwrap();
+        // Anti-delete had been on: id 2 was flagged as deleted locally.
+        mark_messages_deleted(&mut conn, Some(7), &[2]).unwrap();
+
+        // Anti-delete is now off and the server no longer returns id 2. The
+        // flagged TEXT row is a local record and must survive the sync, not be
+        // hard-deleted.
+        sync_history_page(&mut conn, false, 7, None, 3, &[message(1), message(3)]).unwrap();
+
+        let kept = get_message_checked(&conn, 7, 2)
+            .unwrap()
+            .expect("a previously flagged text row survives a save=false sync");
+        assert!(kept.deleted, "its deleted flag stays");
+    }
+
+    #[test]
+    fn save_off_hard_delete_spares_previously_flagged_rows() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[message(1), message(2)]).unwrap();
+        mark_messages_deleted(&mut conn, Some(7), &[2]).unwrap();
+
+        // A re-delivered deletion update for the already-flagged id, save off.
+        delete_messages(&mut conn, false, Some(7), &[2]).unwrap();
+
+        let kept = get_message_checked(&conn, 7, 2)
+            .unwrap()
+            .expect("a previously flagged row survives a hard delete with save off");
+        assert!(kept.deleted);
     }
 
     #[test]
