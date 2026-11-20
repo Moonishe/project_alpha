@@ -701,6 +701,10 @@ export const api = {
   forwardMessages: (fromPeerId: number, ids: number[], toPeerId: number, dropAuthor: boolean, slot: string) =>
     invoke<Message[]>("forward_messages", { slot, fromPeerId, ids, toPeerId, dropAuthor }),
   markRead: (peerId: number, slot: string) => invoke<void>("mark_read", { slot, peerId }),
+  /** One cached message (deleted rows included) for a reply quote whose target
+   * is no longer in the loaded window. */
+  cachedMessage: (peerId: number, messageId: number, slot: string) =>
+    invoke<Message | null>("cached_message", { slot, peerId, messageId }),
   peerInfo: (peerId: number, slot: string) => invoke<PeerInfo>("peer_info", { slot, peerId }),
   /** Shared media of one kind, newest first; pages older than `beforeId`. */
   sharedMedia: (peerId: number, kind: SharedKind | "pinned", beforeId: number | null, limit = 60, slot = currentAccountSlot) =>

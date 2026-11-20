@@ -756,6 +756,23 @@ pub async fn message_revisions(
     })
 }
 
+/// One cached message by its primary key, DELETED rows included. A reply quote
+/// whose target was paged out of the window — or was deleted by the other side
+/// and kept by anti-delete — draws its text from here instead of the generic
+/// «Сообщение» placeholder.
+#[tauri::command]
+pub async fn cached_message(
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<Option<crate::store::chats::MessageRow>, UiError> {
+    let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
+    chats::with_db(&handles.db, |conn| {
+        crate::store::chats::get_message_checked(conn, peer_id, message_id)
+    })
+}
+
 /// Burns a self-destructing message (irreversible; the UI confirms first).
 #[tauri::command]
 pub async fn burn_ephemeral(

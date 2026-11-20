@@ -569,6 +569,34 @@
 
   const byId = $derived(new Map(messages.map((message) => [message.id, message])));
 
+  /** Reply targets that are not in the loaded array (paged out, or deleted by
+   * the other side and kept by anti-delete) resolve their quote text from
+   * SQLite instead of the generic «Сообщение» placeholder. Each id is asked
+   * once per chat mount; a cache miss stays a placeholder. */
+  let quoteRows = $state.raw(new Map<number, Message>());
+  const quoteRequested = new Set<number>();
+  $effect(() => {
+    const missing: number[] = [];
+    for (const message of messages) {
+      const id = message.replyToId;
+      if (id == null || byId.has(id) || quoteRows.has(id) || quoteRequested.has(id)) continue;
+      quoteRequested.add(id);
+      missing.push(id);
+    }
+    for (const id of missing) {
+      const job = startAccountJob(accountSlot);
+      api.cachedMessage(peerId, id, accountSlot).then(
+        (row) => {
+          if (!row || !jobLive(job)) return;
+          quoteRows = new Map(quoteRows).set(id, row);
+        },
+        () => {
+          // A cache miss keeps the «Сообщение» fallback; nothing to report.
+        },
+      );
+    }
+  });
+
   function senderOf(message: Message): string {
     return message.outgoing ? "Вы" : message.senderName || dialogTitle(dialog);
   }
@@ -2092,7 +2120,7 @@
 
             {#if message.replyToId != null}
               {@const replyId = message.replyToId}
-              {@const ref = byId.get(replyId)}
+              {@const ref = byId.get(replyId) ?? quoteRows.get(replyId)}
               <button class="quote" onclick={() => revealMessage(replyId)}>
                 {#if ref}<span class="q-name">{senderOf(ref)}</span>{/if}
                 <span class="q-text">{ref ? snippet(ref) : "Сообщение"}</span>

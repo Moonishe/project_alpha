@@ -232,6 +232,7 @@ pub fn run() {
             commands::chat_receipts,
             commands::contact_last_seen,
             commands::message_revisions,
+            commands::cached_message,
             commands::burn_ephemeral,
             commands::send_vote,
         ])
