@@ -1129,9 +1129,10 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
 /// fetched from Telegram (`rows`, newest first, at most `limit` of them).
 ///
 /// Cached messages inside the span the page covers that the server did not
-/// return were deleted remotely. With `save = false` they are dropped here
-/// too; with `save = true` (anti-delete) they are flagged instead, so the
-/// user still sees what was removed.
+/// return were deleted remotely. With `save = false` live rows are dropped
+/// here; rows already flagged (or holding preserved media) stay as local
+/// records. With `save = true` (anti-delete) every removed row is flagged
+/// instead, so the user still sees what was removed.
 pub fn sync_history_page(
     conn: &mut Connection,
     save: bool,
@@ -2529,6 +2530,23 @@ mod tests {
         let kept = get_message_checked(&conn, 7, 2)
             .unwrap()
             .expect("a previously flagged row survives a hard delete with save off");
+        assert!(kept.deleted);
+    }
+
+    #[test]
+    fn save_off_elsewhere_hard_delete_spares_previously_flagged_rows() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[message(1), message(2)]).unwrap();
+        mark_messages_deleted(&mut conn, None, &[2]).unwrap();
+
+        // An account-wide deletion arrives without a peer: the "elsewhere"
+        // branch matches any id-space above the channel ceiling.
+        delete_messages(&mut conn, false, None, &[2]).unwrap();
+
+        let kept = get_message_checked(&conn, 7, 2)
+            .unwrap()
+            .expect("a previously flagged row survives the elsewhere hard delete");
         assert!(kept.deleted);
     }
 

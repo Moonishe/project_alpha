@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", async () => {
   const mock = await import("../../lib/test-setup/tauri");
@@ -12,7 +12,13 @@ import {
   settle,
 } from "../../lib/test-setup/chat";
 import { makeMessage, makePeer } from "../../lib/test-setup/fixtures";
-import { deferredInvoke } from "../../lib/test-setup/tauri";
+import { deferredInvoke, stubCommand } from "../../lib/test-setup/tauri";
+
+// A quote to a target not in the loaded array falls back to the cache; a
+// miss keeps the «Сообщение» placeholder. Pin the miss explicitly.
+beforeEach(() => {
+  stubCommand("cached_message", () => null);
+});
 
 describe("Chat history merge", () => {
   it("keeps a live message that arrived while the fresh page was in flight", async () => {

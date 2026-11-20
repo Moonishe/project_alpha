@@ -26,6 +26,17 @@ describe("off-window stripped release", () => {
     expect(offWindowStrippedIds(list, { firstId: 9, lastId: 9 }, 0)).toEqual([3]);
   });
 
+  it("keeps the stripped JPEG of a deleted row whose media was not preserved", () => {
+    const list = [
+      { id: 1, stripped: "AAAA", deleted: true, mediaPath: null },
+      { id: 2, stripped: "BBBB", deleted: true, mediaPath: "C:/kept/2.jpg" },
+      { id: 3, stripped: "CCCC", deleted: false, mediaPath: null },
+    ];
+    // Window far away: the protected deleted photo (1) keeps its only visual;
+    // the media-backed deleted row (2) and the live row (3) are released.
+    expect(offWindowStrippedIds(list, { firstId: 100, lastId: 100 }, 0)).toEqual([2, 3]);
+  });
+
   it("does not touch text, ids or order — it only reads", () => {
     const list = rows(3).map((row) => ({ ...row, text: `message ${row.id}` }));
     offWindowStrippedIds(list, { firstId: 2, lastId: 2 }, 0);

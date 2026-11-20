@@ -10,15 +10,21 @@ export type WindowBounds = { firstId: number; lastId: number };
  * flags intact (quotes, selection and anti-delete still work) and MessageImage
  * fetches the real picture when the row scrolls back in.
  */
-export function offWindowStrippedIds<T extends { id: number; stripped?: string | null }>(
-  messages: readonly T[],
-  bounds: WindowBounds,
-  margin: number,
-): number[] {
+export function offWindowStrippedIds<
+  T extends {
+    id: number;
+    stripped?: string | null;
+    deleted?: boolean;
+    mediaPath?: string | null;
+  },
+>(messages: readonly T[], bounds: WindowBounds, margin: number): number[] {
   const { firstId, lastId } = bounds;
   const ids: number[] = [];
   for (const message of messages) {
     if (!message.stripped) continue;
+    // For a deleted photo whose media was not preserved, the embedded stripped
+    // JPEG is the last-resort visual: MessageImage cannot refetch it, so keep it.
+    if (message.deleted && !message.mediaPath) continue;
     if (message.id < firstId - margin || message.id > lastId + margin) ids.push(message.id);
   }
   return ids;

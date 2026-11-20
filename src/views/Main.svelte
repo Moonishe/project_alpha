@@ -894,7 +894,13 @@
       if (destroyed || !accountJobIsCurrent(job)) return;
       const last = sent[sent.length - 1];
       if (last) showLatest(last);
-      showToast(`Переслано в «${dialogTitle(target)}»`);
+      if (sent.length < pending.ids.length) {
+        // Copy-resend from a noforwards channel skips content it cannot
+        // reproduce (polls, service messages, TTL media with saving off).
+        showToast(`Переслано ${sent.length} из ${pending.ids.length}: остальное скопировать нельзя`);
+      } else {
+        showToast(`Переслано в «${dialogTitle(target)}»`);
+      }
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
     }

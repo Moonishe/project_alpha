@@ -628,7 +628,9 @@
       api.cachedMessage(peerId, id, accountSlot).then(
         (row) => {
           if (!row || !jobLive(job)) return;
-          quoteRows = new Map(quoteRows).set(id, row);
+          // Only the snippet is needed; drop the fat base64 placeholder so the
+          // cache does not defeat the off-window RAM lightening.
+          quoteRows = new Map(quoteRows).set(id, { ...row, stripped: null });
         },
         () => {
           // A cache miss keeps the «Сообщение» fallback; nothing to report.
@@ -636,6 +638,18 @@
       );
     }
   });
+
+  /** Forgets cached quote rows for ids the user's deletion actually purged, so
+   * a purged target's text does not linger in the open chat. */
+  function forgetQuoteRows(ids: Iterable<number>) {
+    let next: Map<number, Message> | null = null;
+    for (const id of ids) {
+      if (!quoteRows.has(id)) continue;
+      if (!next) next = new Map(quoteRows);
+      next.delete(id);
+    }
+    if (next) quoteRows = next;
+  }
 
   function senderOf(message: Message): string {
     return message.outgoing ? "Вы" : message.senderName || dialogTitle(dialog);
@@ -1417,20 +1431,29 @@
           : message,
       );
     } else {
-      // Preserved media (a burn with save_ttl) stays reachable: its row
-      // becomes a chip instead of vanishing together with the file.
+      // Preserved media (a burn with save_ttl) and rows already kept by
+      // anti-delete stay reachable: the row becomes a chip instead of
+      // vanishing together with the file.
       const deletedAt = Math.floor(Date.now() / 1000);
       messages = messages
         .map((message) =>
-          gone.has(message.id) && (message.mediaPath || burning.has(message.id))
+          gone.has(message.id) &&
+          (message.mediaPath || burning.has(message.id) || message.deleted)
             ? { ...message, deleted: true, deletedAt: message.deletedAt ?? deletedAt }
             : message,
         )
         .filter(
           (message) =>
-            !(gone.has(message.id) && !message.mediaPath && !burning.has(message.id)),
+            !(
+              gone.has(message.id) &&
+              !message.mediaPath &&
+              !burning.has(message.id) &&
+              !message.deleted
+            ),
         );
     }
+    const alive = new Set(messages.map((message) => message.id));
+    forgetQuoteRows(ids.filter((id) => !alive.has(id)));
     const remainingSelected = [...selected].filter((id) => !gone.has(id));
     if (remainingSelected.length !== selected.size) selected = new Set(remainingSelected);
   }
@@ -1695,6 +1718,11 @@
         if (!here) continue;
         const gone = new Set(event.ids);
         const deletedAt = Math.floor(Date.now() / 1000);
+        // Rows already kept by anti-delete survive a replayed deletion even
+        // with the switch now off (the backend keeps them as local records).
+        const alreadyFlagged = new Set(
+          next.filter((m) => gone.has(m.id) && m.deleted).map((m) => m.id),
+        );
         for (let i = 0; i < next.length; i++) {
           const m = next[i];
           if (!gone.has(m.id)) continue;
@@ -1705,9 +1733,18 @@
           }
         }
         // Remove only rows that should vanish (not preserved/anti-delete).
-        const kept = next.filter((m) => !gone.has(m.id) || saveDeleted || m.mediaPath || burning.has(m.id));
+        const kept = next.filter(
+          (m) =>
+            !gone.has(m.id) ||
+            saveDeleted ||
+            m.mediaPath ||
+            burning.has(m.id) ||
+            alreadyFlagged.has(m.id),
+        );
         next.length = 0;
         next.push(...kept);
+        const aliveAfter = new Set(next.map((m) => m.id));
+        forgetQuoteRows(event.ids.filter((id) => !aliveAfter.has(id)));
         changed = true;
         const remainingSelected = [...selected].filter((id) => !gone.has(id));
         if (remainingSelected.length !== selected.size) selected = new Set(remainingSelected);
