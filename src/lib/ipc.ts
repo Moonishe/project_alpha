@@ -654,6 +654,11 @@ async function stageFile(file: File, token: string, slot: string): Promise<void>
   } while (offset < file.size);
 }
 
+/** Result of `forward_messages`: the rows that landed plus how many selected
+ * messages could not be reproduced (non-zero only on the noforwards copy path;
+ * a normal forward may return an empty/short echo without skipping anything). */
+export type ForwardResult = { rows: Message[]; skipped: number };
+
 export const api = {
   getState: () => invoke<UiState>("get_state"),
   saveKeys: (apiId: number, apiHash: string) =>
@@ -699,7 +704,7 @@ export const api = {
     invoke<void>("pin_message", { slot, peerId, messageId, pinned }),
   /** `dropAuthor` forwards without the original sender ("без автора"). */
   forwardMessages: (fromPeerId: number, ids: number[], toPeerId: number, dropAuthor: boolean, slot: string) =>
-    invoke<Message[]>("forward_messages", { slot, fromPeerId, ids, toPeerId, dropAuthor }),
+    invoke<ForwardResult>("forward_messages", { slot, fromPeerId, ids, toPeerId, dropAuthor }),
   markRead: (peerId: number, slot: string) => invoke<void>("mark_read", { slot, peerId }),
   /** One cached message (deleted rows included) for a reply quote whose target
    * is no longer in the loaded window. */

@@ -671,6 +671,20 @@ pub async fn pin_message(
     Ok(())
 }
 
+/// Outcome of a forward. `rows` are the messages that landed; `skipped` is
+/// non-zero only on the copy-resend path (a noforwards channel), counting the
+/// selected messages that cannot be reproduced (polls, service messages, TTL
+/// media with saving off, failed downloads). The normal forward path always
+/// reports `skipped = 0`; its echo may legitimately be empty or short without
+/// meaning anything was skipped.
+#[derive(Clone, Debug, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ForwardResult {
+    pub rows: Vec<MessageRow>,
+    pub skipped: u32,
+}
+
 /// Forwards messages into another chat and returns them as they appear there.
 /// `drop_author` hides the original sender; both modes share the same raw,
 /// non-panicking response path.
@@ -681,7 +695,7 @@ pub async fn forward(
     ids: &[i32],
     to_peer_id: i64,
     drop_author: bool,
-) -> Result<Vec<MessageRow>, UiError> {
+) -> Result<ForwardResult, UiError> {
     let handles = handles_for_action(tg, slot).await?;
     let source = resolve_peer(&handles, from_peer_id).await?;
     let destination = resolve_peer(&handles, to_peer_id).await?;
@@ -729,7 +743,7 @@ pub async fn forward(
     // get_messages_by_id(&[]) just to confirm what the update stream owns.
     let rows = fetch_message_rows(&handles, destination, &ids, to_peer_id).await;
     cache_sent_rows(&handles, &rows);
-    Ok(rows)
+    Ok(ForwardResult { rows, skipped: 0 })
 }
 
 /// Telegram refused the forward because the source channel forbids saving its
@@ -761,7 +775,7 @@ async fn copy_resend(
     ids: &[i32],
     to_peer_id: i64,
     destination: PeerRef,
-) -> Result<Vec<MessageRow>, UiError> {
+) -> Result<ForwardResult, UiError> {
     let allow_ttl = tg.settings.get().save_ttl;
     // get_messages_by_id takes at most 100 ids per request.
     let mut source_messages = Vec::new();
@@ -800,7 +814,8 @@ async fn copy_resend(
             "this content cannot be copied out of a restricted channel",
         ));
     }
-    Ok(rows)
+    let skipped = ids.len().saturating_sub(rows.len()) as u32;
+    Ok(ForwardResult { rows, skipped })
 }
 
 /// Download one source message (or none, for text) and re-send it to the

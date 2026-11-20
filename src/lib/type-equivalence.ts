@@ -47,4 +47,5 @@ type _UiEventEnvelope = Assert<Eq<ipc.UiEventEnvelope, gen.UiEventEnvelope>>;
 type _ReadReceipt = Assert<Eq<ipc.ReadReceipt, gen.ReadReceipt>>;
 type _LastSeen = Assert<Eq<ipc.LastSeen, gen.LastSeen>>;
 type _Revision = Assert<Eq<ipc.Revision, gen.Revision>>;
+type _ForwardResult = Assert<Eq<ipc.ForwardResult, gen.ForwardResult>>;
 type _UiError = Assert<Eq<ipc.UiError, gen.UiError>>;

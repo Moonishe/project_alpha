@@ -22,12 +22,13 @@ describe("deleted-media poster policy", () => {
     }
   });
 
-  it("covers other video containers and animated stickers", () => {
-    for (const ext of ["avi", "flv", "3gp", "mpg", "wmv"]) {
+  it("covers other video containers", () => {
+    for (const ext of ["avi", "flv", "3gp", "3g2", "ogv", "mpg", "wmv"]) {
       expect(skipsPosterFetch({ ...base, mediaPath: `C:/kept/7_1.${ext}` })).toBe(true);
     }
-    expect(skipsPosterFetch({ ...base, kind: "sticker", mediaPath: "C:/kept/7_1.webm" })).toBe(true);
-    expect(skipsPosterFetch({ ...base, kind: "sticker", mediaPath: "C:/kept/7_1.webp" })).toBe(false);
+    // Stickers are not in the allowlist: their branch has no viewer, so a
+    // skipped poster would leave a blank bubble with autoplay off.
+    expect(skipsPosterFetch({ ...base, kind: "sticker", mediaPath: "C:/kept/7_1.webm" })).toBe(false);
   });
 
   it("never touches live media", () => {
