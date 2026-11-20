@@ -3,6 +3,7 @@
   import Keys from "./views/Keys.svelte";
   import Login from "./views/Login.svelte";
   import Main from "./views/Main.svelte";
+  import Confirm from "./lib/Confirm.svelte";
   import ContextMenu from "./lib/ContextMenu.svelte";
   import Logo from "./lib/Logo.svelte";
   import { closeMenu } from "./lib/menu.svelte";
@@ -11,6 +12,9 @@
   let startupError = $state<string | null>(null);
   /** Whether a login screen on top of existing accounts can still be left. */
   let hasAccounts = $state(false);
+  /** Changing API keys erases every local account — confirm before doing it,
+   * exactly as the same button in Login does (N-08). */
+  let confirmKeys = $state(false);
 
   async function load() {
     startupError = null;
@@ -18,6 +22,41 @@
       ui = await api.getState();
     } catch (err) {
       startupError = describeError(err);
+    }
+  }
+
+  /**
+   * An invalid saved proxy blocks every connection and leaves the app on this
+   * startup error screen, where the settings panel (and its proxy field) is
+   * unreachable. Offer the same fix here: save validates, reconnects, retries.
+   */
+  let proxyDraft = $state("");
+  let proxyBusy = $state(false);
+  let proxyLoaded = false;
+  /** Set by the first keystroke: a late prefill must not overwrite typing. */
+  let proxyTouched = false;
+
+  $effect(() => {
+    if (startupError === null || proxyLoaded) return;
+    proxyLoaded = true;
+    api.getSettings().then(
+      (settings) => {
+        if (!proxyTouched) proxyDraft = settings?.proxyUrl ?? "";
+      },
+      () => {},
+    );
+  });
+
+  async function saveProxy() {
+    if (proxyBusy) return;
+    proxyBusy = true;
+    try {
+      await api.setProxy(proxyDraft.trim());
+      await load();
+    } catch (err) {
+      startupError = describeError(err);
+    } finally {
+      proxyBusy = false;
     }
   }
 
@@ -100,8 +139,21 @@
       <Logo size={96} />
       {#if startupError}
         <p class="error">{startupError}</p>
+        <div class="proxy-row">
+          <input
+            type="text"
+            bind:value={proxyDraft}
+            oninput={() => (proxyTouched = true)}
+            placeholder="Прокси: host:port (пусто — напрямую)"
+            aria-label="Прокси"
+            spellcheck="false"
+          />
+          <button onclick={saveProxy} disabled={proxyBusy}>
+            {proxyBusy ? "…" : "Сохранить прокси"}
+          </button>
+        </div>
         <button onclick={load}>Повторить</button>
-        <button class="link" onclick={changeKeys}>Сменить ключи API</button>
+        <button class="link" onclick={() => (confirmKeys = true)}>Сменить ключи API</button>
       {:else}
         <p class="dim">Подключение…</p>
       {/if}
@@ -122,6 +174,19 @@
     <Login state={ui} onstate={(next) => (ui = next)} />
   {/if}
 </main>
+
+{#if confirmKeys}
+  <Confirm
+    title="Сменить ключи API?"
+    text="Смена ключей API удалит все локальные аккаунты и их кэш на этом устройстве. Войти придётся заново."
+    confirmLabel="Сменить ключи"
+    onconfirm={async () => {
+      await changeKeys();
+      confirmKeys = false;
+    }}
+    oncancel={() => (confirmKeys = false)}
+  />
+{/if}
 
 <ContextMenu />
 
@@ -157,5 +222,17 @@
     margin: 0;
     font-size: 15px;
     font-weight: 600;
+  }
+
+  .proxy-row {
+    display: flex;
+    gap: 8px;
+    width: 100%;
+    max-width: 420px;
+  }
+
+  .proxy-row input {
+    flex: 1;
+    min-width: 0;
   }
 </style>

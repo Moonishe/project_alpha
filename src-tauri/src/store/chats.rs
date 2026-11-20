@@ -912,14 +912,13 @@ pub fn note_read_inbox(conn: &Connection, peer_id: i64, still_unread: i32) -> ru
     atomic_write(conn, |conn| {
         // A partial read on another device leaves still_unread > 0: keep the
         // badge at the server's count instead of wiping it.
-        conn.prepare_cached("UPDATE dialogs SET unread = ?2 WHERE peer_id = ?1")?
+        conn.prepare_cached("UPDATE dialogs SET unread = ?2, ghost_read = 0 WHERE peer_id = ?1")?
             .execute(params![peer_id, still_unread])?;
-        if still_unread == 0 {
-            conn.prepare_cached("UPDATE dialogs SET ghost_read = 0 WHERE peer_id = ?1")?
-                .execute([peer_id])?;
-            conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
-                .execute([peer_id])?;
-        }
+        // The server saw a read, so ghost suppression is over for this peer.
+        // Keeping the marker with still_unread > 0 would make the next dialog
+        // page force the badge back to zero (P2).
+        conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
+            .execute([peer_id])?;
         Ok(())
     })
 }
@@ -1002,12 +1001,22 @@ pub fn last_seen(conn: &Connection, peer_id: i64) -> Option<LastSeen> {
 /// unmarking clears it. Persisted so the tray total knows the mark even
 /// with the window closed.
 pub fn mark_dialog_unread(conn: &Connection, peer_id: i64, on: bool) -> rusqlite::Result<()> {
-    conn.prepare_cached(
-        "UPDATE dialogs SET unread = CASE WHEN ?2 THEN MAX(unread, 1) ELSE 0 END
-         WHERE peer_id = ?1",
-    )?
-    .execute(params![peer_id, on])?;
-    Ok(())
+    atomic_write(conn, |conn| {
+        conn.prepare_cached(
+            "UPDATE dialogs SET unread = CASE WHEN ?2 THEN MAX(unread, 1) ELSE 0 END
+             WHERE peer_id = ?1",
+        )?
+        .execute(params![peer_id, on])?;
+        if on {
+            // An explicit unread mark outranks ghost-read suppression: without
+            // this the next dialog page would zero the badge again.
+            conn.prepare_cached("UPDATE dialogs SET ghost_read = 0 WHERE peer_id = ?1")?
+                .execute([peer_id])?;
+            conn.prepare_cached("DELETE FROM ghost_read_peers WHERE peer_id = ?1")?
+                .execute([peer_id])?;
+        }
+        Ok(())
+    })
 }
 
 /// The archive move, cached locally so the tray total (which skips archived
@@ -1131,7 +1140,43 @@ pub fn sync_history_page(
     limit: usize,
     rows: &[MessageRow],
 ) -> rusqlite::Result<Vec<MessageRow>> {
-    let upper = before_id.unwrap_or(i32::MAX);
+    sync_history_page_inner(conn, save, peer_id, before_id, limit, rows, None)
+}
+
+/// Like [`sync_history_page`], but the caller supplies the exclusive upper
+/// bound of the reconcile span captured BEFORE the network fetch. Live
+/// messages committed after that snapshot are newer than the bound and must
+/// not be treated as remotely deleted (N-01).
+pub fn sync_history_page_bounded(
+    conn: &mut Connection,
+    save: bool,
+    peer_id: i64,
+    before_id: Option<i32>,
+    limit: usize,
+    rows: &[MessageRow],
+    snapshot_upper: i32,
+) -> rusqlite::Result<Vec<MessageRow>> {
+    sync_history_page_inner(conn, save, peer_id, before_id, limit, rows, Some(snapshot_upper))
+}
+
+fn sync_history_page_inner(
+    conn: &mut Connection,
+    save: bool,
+    peer_id: i64,
+    before_id: Option<i32>,
+    limit: usize,
+    rows: &[MessageRow],
+    snapshot_upper: Option<i32>,
+) -> rusqlite::Result<Vec<MessageRow>> {
+    let upper = before_id.unwrap_or_else(|| {
+        snapshot_upper.unwrap_or_else(|| {
+            rows.iter()
+                .map(|row| row.id)
+                .max()
+                .map(|max| max.saturating_add(1))
+                .unwrap_or(i32::MAX)
+        })
+    });
     // A short page means the server has nothing older: the span reaches the
     // start of the chat. A full page only vouches for IDs down to its oldest.
     let lower = if rows.len() < limit {
@@ -2139,6 +2184,28 @@ mod tests {
         // Unmarking clears.
         mark_dialog_unread(&conn, 1, false).unwrap();
         assert_eq!(load_dialogs(&conn).unwrap().iter().find(|row| row.id == 1).unwrap().unread, 0);
+
+        // An explicit unread mark outranks ghost suppression: without this the
+        // next page pass would zero the badge again.
+        set_ghost_read(&conn, 1, true).unwrap();
+        mark_dialog_unread(&conn, 1, true).unwrap();
+        let ghost_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ghost_read_peers WHERE peer_id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ghost_rows, 0, "an explicit unread mark clears the ghost marker");
+        // A page snapshot with a remaining count must survive: only the ghost
+        // pass could have zeroed it, and that pass no longer applies.
+        save_dialogs(
+            &mut conn,
+            0,
+            &[DialogRow { unread: 2, ..dialog(1, "a") }],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            load_dialogs(&conn).unwrap().iter().find(|row| row.id == 1).unwrap().unread,
+            2
+        );
     }
 
     /// The batch replay invariant: operations apply in arrival order. A
@@ -2238,6 +2305,18 @@ mod tests {
         // A partial cross-device read keeps the server's remaining count.
         note_read_inbox(&conn, 1, 3).unwrap();
         assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 3);
+        // The server read ends ghost suppression even with a remainder: the
+        // next dialog page must not zero the badge again.
+        let ghost_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ghost_read_peers WHERE peer_id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ghost_rows, 0, "a server read ends the ghost suppression");
+        save_dialogs(&mut conn, 0, &[dialog(1, "a")], true).unwrap();
+        assert_eq!(
+            load_dialogs(&conn).unwrap()[0].unread,
+            3,
+            "a page pass must keep the server's remaining count"
+        );
         note_read_inbox(&conn, 1, 0).unwrap();
         assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 0);
         let flagged: i64 = conn
@@ -2415,6 +2494,38 @@ mod tests {
         assert_eq!(rows.len(), 5, "save=true must not drop rows");
         let marked = rows.iter().find(|r| r.id == 3).unwrap();
         assert!(marked.deleted, "flag survives the resync");
+    }
+
+    #[test]
+    fn history_sync_spares_live_messages_newer_than_the_page() {
+        // A live message can commit between the server snapshot and the page
+        // commit. It is newer than anything the page vouches for, so the
+        // reconcile span must not reach it (N-01).
+        for save in [true, false] {
+            let db = store::open(":memory:").unwrap();
+            let mut conn = db.lock().unwrap();
+            save_messages(&mut conn, &[message(4)]).unwrap();
+            let page = [message(3), message(2), message(1)];
+            sync_history_page(&mut conn, save, 7, None, 3, &page).unwrap();
+            let rows = load_messages(&conn, 7, None, 10).unwrap();
+            let live = rows.iter().find(|r| r.id == 4).expect("live row survives");
+            assert!(!live.deleted, "save={save}: live row must not be flagged");
+        }
+    }
+
+    #[test]
+    fn bounded_history_sync_spares_live_rows_after_an_empty_snapshot() {
+        // The snapshot was empty (ceiling 1); a live message arrives before the
+        // empty page commits. Even an empty reconcile must not reach it.
+        for save in [true, false] {
+            let db = store::open(":memory:").unwrap();
+            let mut conn = db.lock().unwrap();
+            save_messages(&mut conn, &[message(4)]).unwrap();
+            sync_history_page_bounded(&mut conn, save, 7, None, 3, &[], 1).unwrap();
+            let rows = load_messages(&conn, 7, None, 10).unwrap();
+            let live = rows.iter().find(|r| r.id == 4).expect("live row survives");
+            assert!(!live.deleted, "save={save}: live row must not be flagged");
+        }
     }
 
     #[test]

@@ -160,6 +160,10 @@
             // fired while the fetch was in flight must not leave the bubble
             // disabled with a src that then gets cleared again.
             if (current && generation === retry && nearState) src = url;
+            // A late re-encode (unmount, far-release, row replacement) produced
+            // a blob URL nobody will ever display or revoke — release it here.
+            // Asset URLs fall through: they belong to the shared ipc cache.
+            else if (url.startsWith("blob:")) URL.revokeObjectURL(url);
           },
           () => {
             pending = false;

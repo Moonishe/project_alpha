@@ -274,13 +274,27 @@ fn salvage(conn: &Connection) -> Rows {
             let mut statement = conn.prepare(query)?;
             let columns = statement.column_names().into_iter().map(str::to_owned).collect();
             let column_count = statement.column_count();
-            let rows = statement.query_map([], |row| {
+            // Accumulate row by row: a corrupt page fails ONE row, not the whole
+            // table (N-03). Every row read before the bad page is kept. The
+            // cursor cannot be trusted past a corrupt page, so the readable
+            // prefix is this table's entire salvage; the rest stays in the
+            // durable backup.
+            let mut rows = Vec::new();
+            for row in statement.query_map([], |row| {
                 (0..column_count).map(|index| row.get(index)).collect()
-            })?;
-            Ok(SavedRows {
-                columns,
-                rows: rows.collect::<rusqlite::Result<Vec<_>>>()?,
-            })
+            })? {
+                match row {
+                    Ok(row) => rows.push(row),
+                    Err(err) => {
+                        tracing::warn!(
+                            "salvage of {table} stopped after {} readable rows: {err}",
+                            rows.len()
+                        );
+                        break;
+                    }
+                }
+            }
+            Ok(SavedRows { columns, rows })
         })();
         if let Ok(rows) = rows {
             saved.push((table, rows));
@@ -385,6 +399,15 @@ fn recover_with_fs(
     let mut staged = connect(&staged_path)?;
     migrate(&mut staged)?;
     restore(&mut staged, &saved)?;
+    // The v24 backfill ran during migrate, before the salvaged dialog rows
+    // existed: repeat it now so a recovered database keeps its ghost-read
+    // markers and device-only pins (idempotent).
+    staged.execute_batch(
+        "INSERT OR IGNORE INTO ghost_read_peers
+            SELECT peer_id FROM dialogs WHERE ghost_read = 1;
+         INSERT OR IGNORE INTO local_pins
+            SELECT peer_id, local_pin_order FROM dialogs WHERE local_pin_order > 0;",
+    )?;
     staged.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?;
     if health(&staged)? != Health::Healthy {
         return Err(sqlite_error(
@@ -1235,5 +1258,166 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM ghost_read_peers", [], |r| r.get(0))
             .unwrap();
         assert_eq!(marked, 1);
+    }
+
+    /// Fills the right-most leaf page of the messages B-tree with garbage while
+    /// the root and every earlier leaf stay intact. A scan in key order reads
+    /// the early preserved rows and only then steps onto a corrupt NON-root
+    /// page — the exact shape that used to drop the whole table (N-03). The
+    /// walk follows the actual page flags (table or index b-tree) rather than
+    /// assuming one representation, and asserts the layout so a wrong
+    /// assumption fails loudly instead of corrupting the wrong page.
+    fn corrupt_rightmost_messages_leaf(path: &Path) {
+        let (root, page_size) = {
+            let conn = Connection::open(path).unwrap();
+            let root: i64 = conn
+                .query_row(
+                    "SELECT rootpage FROM sqlite_master WHERE name = 'messages'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+            (root as usize, page_size as usize)
+        };
+        let mut bytes = std::fs::read(path).unwrap();
+        let page_off = |n: usize| (n - 1) * page_size;
+        let max_pages = bytes.len() / page_size;
+        let mut page = root;
+        let mut depth = 0usize;
+        loop {
+            let off = page_off(page);
+            match bytes[off] {
+                // Interior table (0x02) or index (0x05) page: the right-most
+                // child pointer sits at header offset 8 and leads to the
+                // largest keys, i.e. the leaf a key-order scan reaches last.
+                0x02 | 0x05 => {
+                    let rightmost = u32::from_be_bytes([
+                        bytes[off + 8],
+                        bytes[off + 9],
+                        bytes[off + 10],
+                        bytes[off + 11],
+                    ]) as usize;
+                    assert!(rightmost >= 2 && rightmost <= max_pages, "bad right-most child {rightmost}");
+                    page = rightmost;
+                    depth += 1;
+                    assert!(depth <= max_pages, "the B-tree walk did not terminate");
+                }
+                // Leaf table (0x0A) or index (0x0D) page.
+                0x0A | 0x0D => break,
+                other => panic!("unexpected messages B-tree flag {other:#x} on page {page}"),
+            }
+        }
+        assert!(depth >= 1, "the messages table must span multiple pages (a non-root leaf)");
+        let leaf_off = page_off(page);
+        bytes[leaf_off..leaf_off + page_size].fill(0xA5);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn salvage_keeps_the_readable_prefix_of_a_damaged_multi_page_table() {
+        let dir = std::env::temp_dir()
+            .join(format!("oxigram-salvage-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oxigram.db");
+        versioned_binary_fixture(&path, 24);
+        // Grow the messages B-tree across many leaf pages, every row preserved.
+        const EXTRA: i32 = 300;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("BEGIN").unwrap();
+            for id in 100..100 + EXTRA {
+                conn.execute(
+                    "INSERT INTO messages (peer_id, id, sender_name, date, text, kind, outgoing,
+                        edited, image_w, image_h, file_name, file_size, playable, reactions,
+                        entities, duration, ephemeral, deleted, deleted_at, media_path)
+                     VALUES (7, ?1, '', 1, ?2, 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0, 0, 1, 2, NULL)",
+                    rusqlite::params![id, "x".repeat(200)],
+                )
+                .unwrap();
+            }
+            conn.execute_batch(
+                "COMMIT; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;",
+            )
+            .unwrap();
+        }
+        corrupt_rightmost_messages_leaf(&path);
+        let total_preserved = 1 + EXTRA as usize; // the fixture's (7,1) row plus the bulk
+
+        // Premise: a raw scan reads the early rows and then dies on the bad leaf.
+        {
+            let raw =
+                Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let mut stmt = raw
+                .prepare("SELECT * FROM messages WHERE deleted = 1 OR media_path IS NOT NULL")
+                .unwrap();
+            let count = stmt.column_count();
+            let mut read = 0usize;
+            let mut damaged = false;
+            let rows = stmt
+                .query_map([], |row| {
+                    (0..count)
+                        .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap();
+            for row in rows {
+                match row {
+                    Ok(_) => read += 1,
+                    Err(_) => {
+                        damaged = true;
+                        break;
+                    }
+                }
+            }
+            assert!(damaged, "the fixture must actually damage the scan");
+            assert!(
+                read > 0 && read < total_preserved,
+                "some early rows read, the tail is lost: read={read}"
+            );
+        }
+
+        // N-03: the readable prefix is salvaged, not the whole table dropped.
+        let raw = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let saved = salvage(&raw);
+        let messages = saved
+            .iter()
+            .find(|(table, _)| *table == "messages")
+            .expect("the messages table is salvaged with its readable prefix");
+        assert!(
+            !messages.1.rows.is_empty() && messages.1.rows.len() < total_preserved,
+            "the prefix is kept, the corrupt tail is not: {} rows",
+            messages.1.rows.len()
+        );
+        let id_idx = messages.1.columns.iter().position(|c| c == "id").unwrap();
+        assert_eq!(
+            messages.1.rows[0][id_idx],
+            rusqlite::types::Value::Integer(1),
+            "the earliest preserved row (the fixture's id 1) survives"
+        );
+        drop(raw);
+
+        // Full recovery restores that prefix durably, alongside other tables.
+        let conn = recover_with_fs(&path, None, &NativeFs).unwrap();
+        let kept: i64 = conn
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert!(kept > 0 && kept < total_preserved as i64, "kept={kept}");
+        let first: (i64, i32, String) = conn
+            .query_row(
+                "SELECT peer_id, id, text FROM messages ORDER BY peer_id, id LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(first, (7, 1, "deleted".to_owned()));
+        assert_eq!(
+            conn.query_row("SELECT dc_id FROM dc_home", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

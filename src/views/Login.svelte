@@ -54,6 +54,9 @@
   // Seconds until the on-screen QR token expires; a plain countdown, the
   // refresh itself happens when the next check brings back a fresh QR.
   let secondsLeft = $state(0);
+  // One QR check in flight at a time: the old tick could resolve after the
+  // user switched to the phone flow and drag the screen back to needQr.
+  let qrCheckBusy = false;
 
   // While a QR is on screen, poll for the scan: the backend's watcher flips
   // its flag and the next check finishes the login. The same tick advances
@@ -61,13 +64,32 @@
   // so the next check returns a fresh QR and the effect starts it over.
   $effect(() => {
     if (login.stage !== "needQr") return;
+    let live = true;
     const left = () => Math.max(0, login.expires - Math.floor(Date.now() / 1000));
     secondsLeft = left();
     const timer = setInterval(() => {
       secondsLeft = left();
-      api.checkQr().then(onstate, () => {});
+      if (qrCheckBusy) return;
+      qrCheckBusy = true;
+      api
+        .checkQr()
+        .then(
+          (next) => {
+            // A late answer after leaving the QR screen (cancel/phone switch)
+            // must not drag the UI back to needQr.
+            if (live) onstate(next);
+          },
+          () => {},
+        )
+        .finally(() => {
+          qrCheckBusy = false;
+        });
     }, 2000);
-    return () => clearInterval(timer);
+    return () => {
+      live = false;
+      qrCheckBusy = false;
+      clearInterval(timer);
+    };
   });
 
   function submit(event: SubmitEvent) {

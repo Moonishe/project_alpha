@@ -16,7 +16,7 @@
     transform: translateX(-50%);
     padding: 9px 16px;
     border-radius: 18px;
-    background: #1f2c3a;
+    background: var(--bg-raised);
     box-shadow: 0 6px 24px rgb(0 0 0 / 45%);
     color: var(--text);
     font-size: 14px;

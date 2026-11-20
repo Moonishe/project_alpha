@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { dialogTitle, type Dialog } from "./ipc";
   import Avatar from "./Avatar.svelte";
 
@@ -17,6 +18,8 @@
   const LIMIT = 100;
   let query = $state("");
   let input = $state<HTMLInputElement>();
+  let box = $state<HTMLDivElement>();
+  let invoker: HTMLElement | null = null;
   // Telegram's drop_author flag: the forwarded copy hides the original sender.
   let dropAuthor = $state(false);
 
@@ -28,14 +31,59 @@
     return all.slice(0, LIMIT);
   });
 
-  $effect(() => input?.focus());
+  // Focus enters on open and returns to the invoking row on close, like Confirm.
+  onMount(() => {
+    invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    input?.focus();
+    return () => {
+      if (invoker?.isConnected) invoker.focus();
+    };
+  });
+
+  function trapTab(event: KeyboardEvent) {
+    if (!box) return;
+    const items = [
+      ...box.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      ),
+    ];
+    if (items.length === 0) {
+      event.preventDefault();
+      box.focus();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    const outside = !box.contains(active);
+    if (event.shiftKey && (active === first || outside)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (active === last || outside)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  // Capture + stopImmediatePropagation, like Confirm: the recorder underneath
+  // listens on the window bubble phase, and a plain stopPropagation there
+  // would still let its Escape handler cancel the recording.
+  function onkeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      onclose();
+    } else if (event.key === "Tab") {
+      trapTab(event);
+    }
+  }
 </script>
 
-<svelte:window onkeydown={(event) => event.key === "Escape" && onclose()} />
+<svelte:window onkeydowncapture={onkeydown} />
 
 <div class="picker">
   <button class="backdrop" aria-label="Закрыть" onclick={onclose}></button>
-  <div class="box" role="dialog" aria-label="Переслать">
+  <div class="box" role="dialog" aria-modal="true" aria-label="Переслать" tabindex="-1" bind:this={box}>
     <h2>Переслать</h2>
     <input bind:this={input} bind:value={query} type="search" placeholder="Поиск" spellcheck="false" />
     <label class="drop-author">

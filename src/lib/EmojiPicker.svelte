@@ -149,6 +149,9 @@
       // Not remembered; fine.
     }
     onpick(emoji);
+    // The panel is modal: after a pick both the composer focus and Tab must
+    // return to the chat, not stay trapped in the grid.
+    onclose();
   }
 </script>
 
@@ -208,7 +211,7 @@
     bottom: 60px;
     left: max(12px, calc((100% - 820px) / 2 + 16px));
     z-index: 25;
-    width: 340px;
+    width: min(340px, calc(100% - 24px));
     max-height: 340px;
     padding: 6px 8px 10px;
     overflow-y: auto;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { groupPieces, type Piece } from "./richText";
+import { allowedLinkHref, autoLinkEntities, groupPieces, type Piece } from "./richText";
 
 function piece(text: string, styles: string[] = [], spoiler = -1): Piece {
   return { text, styles: new Set(styles), spoiler };
@@ -38,5 +38,36 @@ describe("RichText blockquote grouping", () => {
     linked.link = { kind: "url", value: "https://example.com" };
     const groups = groupPieces([linked]);
     expect(groups[0].pieces[0].link).toEqual(linked.link);
+  });
+});
+
+describe("RichText auto links", () => {
+  function linkedText(source: string): string[] {
+    return autoLinkEntities(source).map((entity) =>
+      source.slice(entity.offset, entity.offset + entity.length),
+    );
+  }
+
+  it("keeps balanced wiki parentheses", () => {
+    expect(linkedText("see https://en.wikipedia.org/wiki/Foo_(bar) ok")).toEqual([
+      "https://en.wikipedia.org/wiki/Foo_(bar)",
+    ]);
+  });
+
+  it("strips trailing punctuation and unmatched closing brackets", () => {
+    expect(linkedText("see https://example.com/a.")).toEqual(["https://example.com/a"]);
+    expect(linkedText("(https://example.com/a)")).toEqual(["https://example.com/a"]);
+    expect(linkedText("https://example.com/a), and more")).toEqual(["https://example.com/a"]);
+  });
+
+  it("passes only allowlisted schemes to the OS opener", () => {
+    expect(allowedLinkHref("https://x.test/a")).toBe("https://x.test/a");
+    expect(allowedLinkHref("tg://resolve?domain=x")).toBe("tg://resolve?domain=x");
+    expect(allowedLinkHref("mailto:a@b.test")).toBe("mailto:a@b.test");
+    expect(allowedLinkHref("tel:+100")).toBe("tel:+100");
+    expect(allowedLinkHref("example.com/a")).toBe("https://example.com/a");
+    for (const unsafe of ["javascript:alert(1)", "data:text/html,x", "file:///C:/x", "vbscript:msgbox"]) {
+      expect(allowedLinkHref(unsafe)).toBeNull();
+    }
   });
 });

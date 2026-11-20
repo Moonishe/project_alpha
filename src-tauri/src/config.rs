@@ -42,8 +42,23 @@ fn path(dir: &Path) -> PathBuf {
 /// keys (api_id=2040), so a fresh install shows the QR code immediately
 /// without asking for keys.
 pub fn load_keys(dir: &Path) -> Option<ApiKeys> {
-    let raw = fs::read(path(dir)).ok()?;
-    let file: ConfigFile = serde_json::from_slice(&raw).ok()?;
+    let raw = match fs::read(path(dir)) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            // Not "no file": a broken config must not silently swap the user's
+            // keys for the built-in Telegram Desktop ones.
+            tracing::warn!("config.json cannot be read ({err}); using built-in keys");
+            return None;
+        }
+    };
+    let file: ConfigFile = match serde_json::from_slice(&raw) {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!("config.json is corrupt ({err}); using built-in keys");
+            return None;
+        }
+    };
     file.keys
         .and_then(|keys| ApiKeys::parse(keys.api_id, &keys.api_hash))
 }

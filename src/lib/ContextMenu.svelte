@@ -155,7 +155,7 @@
     flex-direction: column;
     padding: 5px;
     border-radius: 10px;
-    background: #1f2c3a;
+    background: var(--bg-raised);
     box-shadow: 0 6px 24px rgb(0 0 0 / 45%);
   }
 
@@ -173,7 +173,7 @@
   }
 
   button:hover {
-    background: rgb(255 255 255 / 8%);
+    background: var(--bg-hover);
   }
 
   button:focus-visible {
@@ -199,7 +199,7 @@
     gap: 2px;
     padding: 2px 2px 6px;
     margin-bottom: 4px;
-    border-bottom: 1px solid rgb(255 255 255 / 8%);
+    border-bottom: 1px solid var(--border);
   }
 
   .emoji {
@@ -212,6 +212,6 @@
   }
 
   .emoji.on {
-    background: rgb(255 255 255 / 14%);
+    background: var(--bg-hover);
   }
 </style>

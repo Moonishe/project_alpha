@@ -34,6 +34,7 @@ describe("Chat outgoing payload preservation", () => {
 
     expect(callsOf("send_message")).toHaveLength(1);
     expect(lastCallOf("send_message")?.args[0]).toEqual({
+      slot: "111",
       peerId: 7,
       text: "hello retry",
       replyTo: null,
@@ -50,6 +51,7 @@ describe("Chat outgoing payload preservation", () => {
 
     expect(callsOf("send_message")).toHaveLength(2);
     expect(lastCallOf("send_message")?.args[0]).toEqual({
+      slot: "111",
       peerId: 7,
       text: "hello retry",
       replyTo: null,
@@ -81,6 +83,7 @@ describe("Chat outgoing payload preservation", () => {
     clickSend();
     await settle();
     expect(lastCallOf("send_message")?.args[0]).toEqual({
+      slot: "111",
       peerId: 7,
       text: "with reply",
       replyTo: 1,
@@ -95,6 +98,7 @@ describe("Chat outgoing payload preservation", () => {
     click(".failed-job button.ghost");
     await settle();
     expect(lastCallOf("send_message")?.args[0]).toEqual({
+      slot: "111",
       peerId: 7,
       text: "with reply",
       replyTo: 1,

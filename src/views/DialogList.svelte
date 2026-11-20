@@ -85,20 +85,34 @@
   let ghostExcepted = $state<Set<number>>(new Set());
   // Same pattern for the ghost-typing exceptions (independent backend table).
   let ghostTypingExcepted = $state<Set<number>>(new Set());
+  // Peers the user toggled before the initial load resolved: its late answer
+  // must not clobber the optimistic state.
+  const ghostTouched = new Set<number>();
+  const ghostTypingTouched = new Set<number>();
 
   // The backend is the source of truth: load the persisted exceptions once,
   // so a chat the user excepted in an earlier session shows the right label
   // right away (not only after a fresh toggle).
   $effect(() => {
-    api.ghostExceptions().then(
+    api.ghostExceptions(slot).then(
       (ids) => {
-        ghostExcepted = new Set(ids);
+        const loaded = new Set(ids);
+        for (const id of ghostTouched) {
+          if (ghostExcepted.has(id)) loaded.add(id);
+          else loaded.delete(id);
+        }
+        ghostExcepted = loaded;
       },
       () => {},
     );
-    api.ghostTypingExceptions().then(
+    api.ghostTypingExceptions(slot).then(
       (ids) => {
-        ghostTypingExcepted = new Set(ids);
+        const loaded = new Set(ids);
+        for (const id of ghostTypingTouched) {
+          if (ghostTypingExcepted.has(id)) loaded.add(id);
+          else loaded.delete(id);
+        }
+        ghostTypingExcepted = loaded;
       },
       () => {},
     );
@@ -118,6 +132,25 @@
     compactSearchOpen = false;
     query = "";
     void tick().then(() => compactSearchButton?.focus());
+  }
+
+  /** Escape closes the compact search even when focus left its input; the
+   * LAYERS/FOREIGN guards otherwise made the key a no-op (LOW-4). */
+  function compactEscape(event: KeyboardEvent) {
+    if (event.key !== "Escape" || !compactSearchOpen) return;
+    // A layer above the sidebar (menu/Confirm/picker/viewer/chat search/
+    // drawer/modal) owns this key. Without this guard the window-capture
+    // listener swallowed the first Escape meant for that layer.
+    if (
+      document.querySelector(
+        ".menu[role=menu], .confirm, .picker, .viewer, .emoji-panel, .chat-search, .revisions, .sendbox, .panel:not(.docked), .modal, .drawer",
+      )
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    closeCompactSearch();
   }
 
   const archivedCount = $derived(dialogs.filter((dialog) => dialog.archived).length);
@@ -144,13 +177,13 @@
     remoteSearch = "loading";
     let live = true;
     const timer = setTimeout(() => {
-      api.searchPeople(needle).then(
+      api.searchPeople(needle, slot).then(
         (list) => {
           if (live && sequence === searchSequence) people = list ?? [];
         },
         () => {},
       );
-      api.searchGlobal(needle).then(
+      api.searchGlobal(needle, slot).then(
         (list) => {
           if (!live || sequence !== searchSequence) return;
           found = list;
@@ -311,7 +344,8 @@
           const next = !ghostExcepted.has(dialog.id);
           if (next) ghostExcepted.add(dialog.id);
           else ghostExcepted.delete(dialog.id);
-          api.ghostException(dialog.id, next).catch(() => {
+          ghostTouched.add(dialog.id);
+          api.ghostException(dialog.id, next, slot).catch(() => {
             // Revert the optimistic toggle on failure.
             if (next) ghostExcepted.delete(dialog.id);
             else ghostExcepted.add(dialog.id);
@@ -330,7 +364,8 @@
           const next = !ghostTypingExcepted.has(dialog.id);
           if (next) ghostTypingExcepted.add(dialog.id);
           else ghostTypingExcepted.delete(dialog.id);
-          api.ghostTypingException(dialog.id, next).catch(() => {
+          ghostTypingTouched.add(dialog.id);
+          api.ghostTypingException(dialog.id, next, slot).catch(() => {
             // Revert the optimistic toggle on failure.
             if (next) ghostTypingExcepted.delete(dialog.id);
             else ghostTypingExcepted.add(dialog.id);
@@ -464,6 +499,13 @@
           placeholder="Поиск"
           aria-label="Поиск"
           spellcheck="false"
+          onkeydown={(event) => {
+            // Escape peels this layer only; Main and Chat defer to it.
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              closeCompactSearch();
+            }
+          }}
         />
         <button class="icon" onclick={closeCompactSearch} aria-label="Закрыть поиск">
           <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
@@ -619,7 +661,7 @@
         {query ? "Ничего не найдено" : loading ? "Загрузка чатов…" : "Чатов нет"}
       </p>
     {:else}
-      {#key slot ?? "account-remount"}
+      {#key `${slot ?? "account-remount"}:${folderId}:${showArchive}`}
         <VirtualList items={shown} rowHeight={ROW_HEIGHT} key={(dialog) => dialog.id} {onend}>
           {#snippet row(dialog)}{@render dialogRow(dialog)}{/snippet}
         </VirtualList>
@@ -627,6 +669,8 @@
     {/if}
   </div>
 </div>
+
+<svelte:window onkeydowncapture={compactEscape} />
 
 <style>
   .pane {

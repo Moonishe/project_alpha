@@ -29,28 +29,50 @@ enum Kind {
 pub fn parse(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
     let mut out = String::with_capacity(text.len());
     let mut units: i32 = 0; // UTF-16 length of `out`
-    let mut open: Vec<(Kind, i32)> = Vec::new();
+    // (kind, start, has_real_content): restored literal markers do NOT count as
+    // content, so `**__**` stays fully literal instead of becoming bold.
+    let mut open: Vec<(Kind, i32, bool)> = Vec::new();
     let mut entities = Vec::new();
     let mut rest = text;
 
     while !rest.is_empty() {
         // Inside code nothing is parsed until the same marker closes it.
-        if let Some(&(kind, start)) = open.last() {
+        if let Some(&(kind, start, _)) = open.last() {
             if matches!(kind, Kind::Code | Kind::Pre) {
                 let marker = if kind == Kind::Pre { "```" } else { "`" };
                 if let Some(end) = rest.find(marker) {
-                    let body = &rest[..end];
-                    // A language tag on the first line of a block is dropped.
+                    let raw_body = &rest[..end];
+                    // A language tag on the first line of a block is dropped,
+                    // but never at the cost of emptying the whole body: a
+                    // language-only block keeps its text instead of vanishing.
                     let body = if kind == Kind::Pre && units == start {
-                        strip_language(body)
+                        let stripped = strip_language(raw_body);
+                        if stripped.is_empty() { raw_body } else { stripped }
                     } else {
-                        body
+                        raw_body
                     };
                     out.push_str(body);
                     units += utf16_len(body);
+                    let has_content = !body.is_empty();
+                    if has_content {
+                        for span in &mut open {
+                            span.2 = true;
+                        }
+                    }
                     open.pop();
-                    if units > start {
+                    if has_content {
                         entities.push(entity(kind, start, units - start));
+                    } else {
+                        // An empty span must not swallow the markers: keep
+                        // both as literal text (M-1).
+                        let marker_units = utf16_len(marker);
+                        out.insert_str(byte_index(&out, start), marker);
+                        units += marker_units;
+                        for entity in &mut entities {
+                            shift_after(entity, start, marker_units);
+                        }
+                        out.push_str(marker);
+                        units += marker_units;
                     }
                     rest = &rest[end + marker.len()..];
                     continue;
@@ -68,12 +90,14 @@ pub fn parse(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
         }
 
         if let Some(&(marker, kind)) = MARKERS.iter().find(|(m, _)| rest.starts_with(m)) {
-            if let Some(index) = open.iter().rposition(|(k, _)| *k == kind) {
-                // Closing. Markers opened inside it and never closed were
-                // literal text: put them back where they were typed.
-                let inner: Vec<(Kind, i32)> = open.drain(index + 1..).collect();
-                let (_, start) = open.pop().expect("index is in range");
-                for (inner_kind, at) in inner.into_iter().rev() {
+            if let Some(index) = open.iter().rposition(|(k, _, _)| *k == kind) {
+                // Closing. A span with NO real content is empty even if it
+                // contains restored literal markers: those are not content.
+                let start = open[index].1;
+                let empty = !open[index].2;
+                let inner: Vec<(Kind, i32, bool)> = open.drain(index + 1..).collect();
+                open.pop().expect("index is in range");
+                for (inner_kind, at, _) in inner.into_iter().rev() {
                     let text = MARKERS.iter().find(|(_, k)| *k == inner_kind).expect("known kind").0;
                     out.insert_str(byte_index(&out, at), text);
                     units += utf16_len(text);
@@ -81,11 +105,21 @@ pub fn parse(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
                         shift_after(entity, at, utf16_len(text));
                     }
                 }
-                if units > start {
+                if !empty && units > start {
                     entities.push(entity(kind, start, units - start));
+                } else {
+                    // Empty span: the markers were literal after all (M-1).
+                    let marker_units = utf16_len(marker);
+                    out.insert_str(byte_index(&out, start), marker);
+                    units += marker_units;
+                    for entity in &mut entities {
+                        shift_after(entity, start, marker_units);
+                    }
+                    out.push_str(marker);
+                    units += marker_units;
                 }
             } else {
-                open.push((kind, units));
+                open.push((kind, units, false));
             }
             rest = &rest[marker.len()..];
             continue;
@@ -94,11 +128,14 @@ pub fn parse(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
         let c = rest.chars().next().expect("rest is not empty");
         out.push(c);
         units += c.len_utf16() as i32;
+        for span in &mut open {
+            span.2 = true;
+        }
         rest = &rest[c.len_utf8()..];
     }
 
     // Markers never closed stay as typed: put them back, last first.
-    while let Some((kind, start)) = open.pop() {
+    while let Some((kind, start, _)) = open.pop() {
         let marker = MARKERS.iter().find(|(_, k)| *k == kind).expect("known kind").0;
         let marker_units = utf16_len(marker);
         out.insert_str(byte_index(&out, start), marker);
@@ -246,5 +283,28 @@ mod tests {
             spans("**жирный __и курсив__**"),
             ("жирный и курсив".into(), vec![("bold", 0, 15), ("italic", 7, 8)])
         );
+    }
+
+    #[test]
+    fn empty_spans_stay_literal() {
+        // M-1: a marker pair with no content must not delete the characters
+        // the user typed.
+        assert_eq!(spans("****"), ("****".into(), vec![]));
+        assert_eq!(spans("~~~~"), ("~~~~".into(), vec![]));
+        assert_eq!(spans("||||"), ("||||".into(), vec![]));
+        assert_eq!(spans("____"), ("____".into(), vec![]));
+        assert_eq!(spans("a``b"), ("a``b".into(), vec![]));
+        assert_eq!(spans("``````"), ("``````".into(), vec![]));
+        // Nested empty spans: the inner markers are literal, so the outer pair
+        // is empty too and must also stay literal (no entity over "__").
+        assert_eq!(spans("**__**"), ("**__**".into(), vec![]));
+        assert_eq!(spans("**``**"), ("**``**".into(), vec![]));
+        assert_eq!(spans("**____**"), ("**____**".into(), vec![]));
+    }
+
+    #[test]
+    fn language_only_pre_keeps_its_text() {
+        // Stripping the language tag must not empty the block and swallow it.
+        assert_eq!(spans("```rust\n```"), ("rust\n".into(), vec![("pre", 0, 5)]));
     }
 }

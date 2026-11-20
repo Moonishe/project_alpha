@@ -56,14 +56,17 @@
     stream = null;
   }
 
+  /** Releases the microphone and timers. Does NOT mark the panel disposed:
+   * the 10-minute auto-stop lands here too, and its ready-to-send state must
+   * keep working. Only unmount (or a fatal start error) sets `disposed`. */
   function teardown() {
-    disposed = true;
     stopPulse();
-    // A cancelled panel must not fire its handlers on a dead component.
-    if (recorder && recorder.state !== "inactive") {
+    if (recorder) {
+      // Detach even when a stop is already in flight: its queued onstop must
+      // not reach a cancelled/unmounted panel (a send after unmount).
       recorder.onstop = null;
       recorder.ondataavailable = null;
-      recorder.stop();
+      if (recorder.state !== "inactive") recorder.stop();
     }
     recorder = null;
     releaseStream();
@@ -72,7 +75,10 @@
 
   /** Stops the recording, leaving the ready-to-send state behind. */
   function stop() {
-    if (!recorder || !recording) return;
+    // `recording` only flips in onstop, which lags behind stop(): the 10-minute
+    // tick can land in that window after a submit already stopped the recorder.
+    // requestData/stop on an inactive recorder throw InvalidStateError.
+    if (!recorder || !recording || recorder.state === "inactive") return;
     // Requesting data first flushes the tail a plain stop would miss.
     recorder.requestData();
     recorder.stop();
@@ -125,26 +131,44 @@
         teardown();
         if (pending) onsend(new Blob(chunks, { type }));
       };
+      // An encoder failure mid-recording is fatal: surface it like a start
+      // error instead of pulsing forever against a dead recorder.
+      recorder.onerror = () => {
+        error = "Запись голосового прервана.";
+        disposed = true;
+        teardown();
+      };
       recorder.start(1000);
       ready = true;
 
-      audio = new AudioContext();
-      const node = audio.createAnalyser();
-      audio.createMediaStreamSource(stream).connect(node);
-      analyser = node;
-      const data = new Uint8Array(node.fftSize);
-      const pulse = () => {
-        node.getByteTimeDomainData(data);
-        // RMS of the signal (its 0..255 bytes centered at 128) as 0..1.
-        let sum = 0;
-        for (const byte of data) {
-          const centered = byte - 128;
-          sum += centered * centered;
-        }
-        level = Math.min(1, Math.sqrt(sum / data.length) / 64);
+      // The track ends when the mic is unplugged or the OS revokes it: stop
+      // gracefully so everything recorded so far stays sendable.
+      for (const track of stream.getTracks()) {
+        track.onended = () => stop();
+      }
+
+      // Reduced motion: the mic's pulse is an inline transform, which no CSS
+      // transition guard can stop — skip the analyser loop entirely and keep
+      // the icon at rest. The recording itself is unaffected.
+      if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        audio = new AudioContext();
+        const node = audio.createAnalyser();
+        audio.createMediaStreamSource(stream).connect(node);
+        analyser = node;
+        const data = new Uint8Array(node.fftSize);
+        const pulse = () => {
+          node.getByteTimeDomainData(data);
+          // RMS of the signal (its 0..255 bytes centered at 128) as 0..1.
+          let sum = 0;
+          for (const byte of data) {
+            const centered = byte - 128;
+            sum += centered * centered;
+          }
+          level = Math.min(1, Math.sqrt(sum / data.length) / 64);
+          frame = requestAnimationFrame(pulse);
+        };
         frame = requestAnimationFrame(pulse);
-      };
-      frame = requestAnimationFrame(pulse);
+      }
 
       const began = Date.now();
       timer = window.setInterval(() => {
@@ -154,6 +178,7 @@
     } catch {
       // Constructor/AudioContext failures must not leave a live microphone.
       error = "Запись голосового не поддерживается в этом WebView.";
+      disposed = true;
       teardown();
     }
   }
@@ -165,7 +190,10 @@
     }
   }
 
-  $effect(() => () => teardown());
+  $effect(() => () => {
+    disposed = true;
+    teardown();
+  });
 
   start();
 </script>
@@ -218,7 +246,7 @@
     justify-content: center;
     border-radius: 50%;
     background: var(--danger);
-    color: #fff;
+    color: var(--danger-text);
     transition: transform 80ms ease-out;
   }
 
@@ -262,5 +290,15 @@
     margin: 0;
     color: var(--danger);
     font-size: 14px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .mic {
+      transition: none;
+    }
+
+    .dot {
+      animation: none;
+    }
   }
 </style>

@@ -1,6 +1,20 @@
-import { describe, expect, it } from "vitest";
-import { cleanTextUrls, parseFilter, parseTimeUpdated } from "./urlCleaner";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  cleanTextUrls,
+  getTrackingCleaner,
+  parseFilter,
+  parseTimeUpdated,
+  resetTrackingFilter,
+  trackingFilterDate,
+  updateTrackingFilter,
+} from "./urlCleaner";
 import bundledText from "./assets/adguard_url_tracking.txt?raw";
+import mainSource from "../views/Main.svelte?raw";
+
+// The download path goes through the Rust plugin; the test only needs to
+// control its response and inspect the client options it was called with.
+const http = vi.hoisted(() => ({ fetch: vi.fn() }));
+vi.mock("@tauri-apps/plugin-http", () => ({ fetch: http.fetch }));
 
 describe("AdGuard rule parser", () => {
   it("keeps a literal removeparam rule", () => {
@@ -51,6 +65,21 @@ describe("AdGuard rule parser", () => {
   it("skips adjacent unbounded quantifiers even when lazy", () => {
     expect(parseFilter("*$removeparam=/a*?a*?/").ruleCount).toBe(0);
     expect(parseFilter("*$removeparam=/\\d+?\\d+?/").ruleCount).toBe(0);
+  });
+
+  it("skips three separated unbounded quantifiers (cubic backtracking)", () => {
+    expect(parseFilter("*$removeparam=/.*a.*b.*c/").ruleCount).toBe(0);
+    expect(parseFilter("*$removeparam=/.+x.+y.+z/").ruleCount).toBe(0);
+    expect(parseFilter("*$removeparam=/(.*a)(.*b)(.*c)/").ruleCount).toBe(0);
+    expect(parseFilter("*$removeparam=/(?:.*a)(?:.*b)(?:.*c)/").ruleCount).toBe(0);
+  });
+
+  it("matches a bracketed IPv6 host", () => {
+    const cleaner = parseFilter("||[::1]^$removeparam=utm_source");
+    expect(cleaner.ruleCount).toBe(1);
+    expect(cleaner.clean("http://[::1]:8080/p?utm_source=x&id=1")).toBe(
+      "http://[::1]:8080/p?id=1",
+    );
   });
 
   it("keeps separated or bounded quantifiers", () => {
@@ -185,5 +214,77 @@ describe("bundled filter", () => {
 
   it("has a TimeUpdated header", () => {
     expect(parseTimeUpdated(bundledText)).not.toBeNull();
+  });
+});
+
+describe("tracking filter download", () => {
+  const OVERRIDE_KEY = "adguard_url_tracking_override";
+  const DOWNLOADED = "! TimeUpdated: 2999-01-01T00:00:00Z\n||example.com^$removeparam=utm_source\n";
+
+  let store: Map<string, string>;
+
+  beforeEach(() => {
+    http.fetch.mockReset();
+    store = new Map();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => { store.set(key, value); },
+      removeItem: (key: string) => store.delete(key),
+    });
+    // Every test starts from the bundled source, whatever the previous one did.
+    resetTrackingFilter();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("rejects when localStorage cannot persist the update and keeps the active filter", async () => {
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: () => { throw new DOMException("quota", "QuotaExceededError"); },
+      removeItem: (key: string) => store.delete(key),
+    });
+    http.fetch.mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => DOWNLOADED,
+    });
+
+    await expect(updateTrackingFilter()).rejects.toThrow(
+      "Не удалось сохранить обновлённый фильтр",
+    );
+
+    // The downloaded source (one rule) must not replace the bundled one.
+    expect(getTrackingCleaner()?.ruleCount).toBeGreaterThan(500);
+    expect(trackingFilterDate()).toBe(parseTimeUpdated(bundledText));
+    expect(store.has(OVERRIDE_KEY)).toBe(false);
+  });
+
+  it("allows a bounded redirect chain instead of rejecting every 3xx", async () => {
+    http.fetch.mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => DOWNLOADED,
+    });
+
+    await updateTrackingFilter();
+
+    const init = http.fetch.mock.calls[0][1] as { maxRedirections?: number };
+    // Zero fataled legitimate adtidy -> CDN redirects. A small positive cap
+    // keeps them working while still rejecting a redirect loop.
+    expect(init.maxRedirections).toBe(3);
+  });
+});
+
+describe("Main tracking filter reset", () => {
+  it("disables «Сбросить» while a refresh is running", () => {
+    expect(mainSource).toMatch(/onclick=\{resetFilter\}\s+disabled=\{filterBusy\}/);
+  });
+
+  it("guards resetFilter against a click that lands while the refresh is busy", () => {
+    expect(mainSource).toMatch(/function resetFilter\(\)\s*\{\s*if \(filterBusy\)\s+return;/);
   });
 });

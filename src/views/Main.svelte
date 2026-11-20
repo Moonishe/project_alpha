@@ -5,6 +5,7 @@
     accountJobIsCurrent,
     activateAccount,
     describeError,
+    errorCode,
     dialogTitle,
     type AccountInfo,
     type AppSettings,
@@ -40,6 +41,7 @@
   } from "../lib/urlCleaner";
   import { setShowSeconds } from "../lib/ipc";
   import { openMenu } from "../lib/menu.svelte";
+  import { layerOpen, modalOpen } from "../lib/overlay";
 
   let { me, onstate }: { me: Me; onstate: (next: UiState) => void } = $props();
 
@@ -122,7 +124,12 @@
   /** Matches the first page a chat loads when opened. */
   const PREFETCH_PAGE = 50;
   let destroyed = false;
-  $effect(() => () => (destroyed = true));
+  $effect(() => () => {
+    destroyed = true;
+    // The typing expiries must not fire into a dead view's state.
+    for (const timer of typingTimers.values()) clearTimeout(timer);
+    typingTimers.clear();
+  });
   function loadDrafts(slot: string): Record<string, string> {
     try {
       const stored: Record<string, string> =
@@ -238,7 +245,7 @@
       readOutbox: 0,
       unreadReactions: 0,
       muted: false,
-      contact: false,
+      contact: true,
       bot: false,
       presence: contact.presence,
     };
@@ -279,7 +286,7 @@
   async function openChat(target: { username?: string; id?: number }) {
     try {
       let found: FoundChat | null = null;
-      if (target.username) found = await api.resolveUsername(target.username);
+      if (target.username) found = await api.resolveUsername(target.username, activeSlot);
       const id = found?.id ?? target.id;
       if (id === undefined) return;
       const known = dialogs.find((dialog) => dialog.id === id);
@@ -319,11 +326,15 @@
   let autostart = $state(false);
   let privacy = $state<AppSettings | null>(null);
 
-  // Figures for the settings window, fetched each time it opens.
+  // Figures for the settings window, fetched each time it opens. The memory
+  // saver shares the same privacy snapshot, so it must refresh it too.
   $effect(() => {
-    if (!settings) return;
-    api.cacheSize().then((bytes) => (cacheBytes = bytes), () => (cacheBytes = null));
-    api.autostartEnabled().then((on) => (autostart = on), () => {});
+    if (!settings && !saver) return;
+    if (settings) {
+      api.cacheSize().then((bytes) => (cacheBytes = bytes), () => (cacheBytes = null));
+      api.autostartEnabled().then((on) => (autostart = on), () => {});
+      filterDate = trackingFilterDate();
+    }
     api.getSettings().then(
       (s) => {
         privacy = s;
@@ -332,7 +343,6 @@
       },
       () => (privacy = null),
     );
-    filterDate = trackingFilterDate();
   });
 
   async function toggleSetting(
@@ -341,7 +351,9 @@
       | "stripTrackingOnOpen" | "stripTrackingOnPaste" | "dateOfForwardedMsg"
       | "showResultsBeforeVoting" | "unlimitedPins" | "showSeconds" | "lazyAccounts",
     value: boolean,
+    event?: Event,
   ) {
+    const input = event?.currentTarget instanceof HTMLInputElement ? event.currentTarget : null;
     try {
       privacy = await api.setSetting(key, value);
       setTrackingSettings({
@@ -351,7 +363,15 @@
       setShowSeconds(privacy.showSeconds);
       unlimitedPins = privacy.unlimitedPins;
       dialogs = pinOrder(dialogs);
+      // Leaving local-pin mode must restore the server's pin order.
+      if (key === "unlimitedPins" && !value) loadPage(true);
     } catch (err) {
+      // The native checkbox already flipped; a rejected write must not leave
+      // the UI claiming a value the backend never accepted. When no event was
+      // passed (most toggles), reassign `privacy` so the bound `checked`
+      // re-evaluates and Svelte restores the previous value.
+      if (input) input.checked = privacy?.[key] ?? !value;
+      else if (privacy) privacy = { ...privacy };
       showToast(describeError(err));
     }
   }
@@ -374,6 +394,7 @@
   }
 
   function resetFilter() {
+    if (filterBusy) return;
     resetTrackingFilter();
     filterDate = trackingFilterDate();
     showToast("Фильтр сброшен на встроенный");
@@ -422,6 +443,9 @@
 
   /** Asked once before signing out, since it cannot be undone. */
   let confirmSignOut = $state(false);
+  /** Drawer logout (✕ / context menu) asks through the shared Confirm before
+   * the irreversible accounts_logout, like Settings does inline (N-09). */
+  let confirmLogout = $state.raw<AccountInfo | null>(null);
   let infoId = $state<number | null>(null);
   /** The panel shows the own profile, not the "Saved Messages" chat. */
   let infoProfile = $state(false);
@@ -572,6 +596,8 @@
   }
 
   async function loadPage(reset: boolean) {
+    // A page queued or resolved after unmount belongs to nobody.
+    if (destroyed) return;
     if (loading) {
       // Reconnect must not be lost behind an in-flight page: queue one
       // trailing full resync instead of dropping it on the floor.
@@ -591,22 +617,47 @@
     const gen = ++pageGen;
     const slot = activeSlot;
     try {
-      const page = await api.loadDialogs(reset);
+      const page = await api.loadDialogs(reset, slot);
       if (gen !== pageGen || slot !== activeSlot) return;
       // Pages UPSERT into the current list: pins and the old tail survive
       // until the full generation is done. Only its canonical snapshot may
       // replace the whole list, never a lone page 1 or a retry's last page.
       const byId = new Map(dialogs.map((dialog) => [dialog.id, dialog]));
       for (const dialog of page.dialogs) byId.set(dialog.id, dialog);
-      if (page.done && page.start === 0) {
+      const previousDepth = dialogs.length;
+      if (page.resync_id !== resyncId) {
+        // A new backend generation must REPLACE the list, even when its first
+        // page is not the last: a mid-pagination generation switch used to
+        // UPSERT new-gen rows into the old list (resync_id was ignored).
+        const previous = dialogs;
+        resyncId = page.resync_id;
+        dialogs = pinOrder(page.dialogs);
+        // The open chat may sit beyond page 1, or be a local stub the server
+        // list does not contain. Keep its old row until the pages catch up;
+        // otherwise every refresh/reconnect unmounts the Chat and jumps the
+        // list to the top.
+        const open = previous.find((dialog) => dialog.id === activeId);
+        if (open && !dialogs.some((dialog) => dialog.id === open.id)) {
+          dialogs = pinOrder([...dialogs, open]);
+        }
+        // The first page is short; keep paging in the background so a
+        // refresh/reconnect does not truncate the already-loaded list.
+        pendingDepth = previousDepth;
+      } else if (page.done && page.start === 0) {
         dialogs = pinOrder(page.dialogs);
       } else {
         dialogs = pinOrder([...byId.values()]);
       }
       done = page.done;
+      if (pendingDepth > 0) {
+        if (page.done || dialogs.length >= pendingDepth) pendingDepth = 0;
+        else queueMicrotask(() => loadPage(false));
+      }
     } catch (err) {
       if (gen === pageGen) {
-        error = describeError(err);
+        // A generation replaced under us is not a user-visible failure: the
+        // reset path already reloads; just allow the next call through.
+        if (errorCode(err) !== "DIALOGS_SUPERSEDED") error = describeError(err);
         // Backend invalidated its iterator: the next call is a NEW generation,
         // not an exhausted continuation, so it must be allowed through.
         done = false;
@@ -625,6 +676,10 @@
   let folders = $state.raw<Folder[]>([]);
   /** Bumped on account switch to discard in-flight dialog pages. */
   let pageGen = 0;
+  /** The backend generation the visible list belongs to (resync_id). */
+  let resyncId = 0;
+  /** Depth to restore after a generation switch replaced the list. */
+  let pendingDepth = 0;
 
   async function start() {
     getVersion().then(
@@ -633,6 +688,7 @@
     );
     try {
       const s = await api.getSettings();
+      privacy = s;
       unlimitedPins = s.unlimitedPins;
       setShowSeconds(s.showSeconds);
       setTrackingSettings({ onOpen: s.stripTrackingOnOpen, onPaste: s.stripTrackingOnPaste });
@@ -640,23 +696,29 @@
       // The module defaults already match the shipping settings.
     }
     try {
-      dialogs = pinOrder(await api.cachedDialogs());
+      dialogs = pinOrder(await api.cachedDialogs(activeSlot));
     } catch {
       // The cache is only a head start; the network load below reports errors.
     }
     await loadPage(true);
     const startSlot = activeSlot;
-    api.folders(me.id).then(
+    api.folders(me.id, activeSlot).then(
       (list) => {
-        if (activeSlot === startSlot) folders = list;
+        if (!destroyed && activeSlot === startSlot) folders = list;
       },
       () => {},
     );
+    // A remounted view owns the subscription: an old Main finishing a slow
+    // first page must not attach after its successor did, or every live event
+    // would go to a channel whose handler already returns on `destroyed`.
+    if (destroyed) return;
     try {
       await api.subscribe(onevents);
     } catch (err) {
-      error = describeError(err);
+      if (!destroyed) error = describeError(err);
     }
+    // The view may have been swapped out while subscribe was in flight.
+    if (destroyed) return;
     prefetch();
   }
 
@@ -666,12 +728,12 @@
    * of waiting for the network. Nothing is marked read.
    */
   async function prefetch() {
-    if (!prefs.prefetchChats) return;
+    if (destroyed || !prefs.prefetchChats) return;
     const top = dialogs.filter((dialog) => !dialog.archived).slice(0, PREFETCH_CHATS);
     for (const dialog of top) {
       if (destroyed) return;
       try {
-        await api.history(dialog.id, null, PREFETCH_PAGE);
+        await api.history(dialog.id, null, PREFETCH_PAGE, activeSlot);
       } catch {
         return; // Offline or rate-limited: opening a chat loads it anyway.
       }
@@ -688,7 +750,7 @@
     infoProfile = false;
     // The list's status may be minutes old; ask for the current one.
     if (dialog.kind === "user") {
-      api.peerPresence(dialog.id).then(
+      api.peerPresence(dialog.id, activeSlot).then(
         (presence) => presence && patch(dialog.id, { presence }),
         () => {},
       );
@@ -717,6 +779,8 @@
   /** Drops every account-owned overlay/job target along with the list. */
   function resetForAccountChange() {
     pageGen++;
+    resyncId = 0;
+    pendingDepth = 0;
     loading = false;
     done = false;
     closeOverlays();
@@ -731,8 +795,10 @@
   }
 
   async function togglePin(dialog: Dialog) {
+    const job = startAccountJob(activeSlot);
     try {
-      await api.pinDialog(dialog.id, !dialog.pinned);
+      await api.pinDialog(dialog.id, !dialog.pinned, activeSlot);
+      if (destroyed || !accountJobIsCurrent(job)) return;
       const updated = { ...dialog, pinned: !dialog.pinned };
       if (updated.pinned) {
         if (unlimitedPins) {
@@ -746,25 +812,29 @@
         dialogs = [updated, ...dialogs.filter((d) => d.id !== dialog.id)];
       } else lift(updated);
     } catch (err) {
-      showToast(describeError(err));
+      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
     }
   }
 
   async function markUnread(dialog: Dialog) {
+    const job = startAccountJob(activeSlot);
     try {
-      await api.markUnread(dialog.id, true);
+      await api.markUnread(dialog.id, true, activeSlot);
+      if (destroyed || !accountJobIsCurrent(job)) return;
       patch(dialog.id, { unread: Math.max(1, dialog.unread) });
     } catch (err) {
-      showToast(describeError(err));
+      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
     }
   }
 
   async function toggleMute(dialog: Dialog) {
+    const job = startAccountJob(activeSlot);
     try {
-      await api.setMuted(dialog.id, !dialog.muted);
+      await api.setMuted(dialog.id, !dialog.muted, activeSlot);
+      if (destroyed || !accountJobIsCurrent(job)) return;
       patch(dialog.id, { muted: !dialog.muted });
     } catch (err) {
-      showToast(describeError(err));
+      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
     }
   }
 
@@ -781,11 +851,13 @@
   });
 
   async function toggleArchive(dialog: Dialog) {
+    const job = startAccountJob(activeSlot);
     try {
-      await api.archiveDialog(dialog.id, !dialog.archived);
+      await api.archiveDialog(dialog.id, !dialog.archived, activeSlot);
+      if (destroyed || !accountJobIsCurrent(job)) return;
       patch(dialog.id, { archived: !dialog.archived });
     } catch (err) {
-      showToast(describeError(err));
+      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
     }
   }
 
@@ -797,12 +869,12 @@
     const { kind, dialog } = current;
     try {
       if (kind === "clear") {
-        await api.clearHistory(dialog.id);
+        await api.clearHistory(dialog.id, activeSlot);
         if (destroyed || !accountJobIsCurrent(job)) return;
         patch(dialog.id, { lastText: "", unread: 0, unreadReactions: 0 });
         if (dialog.id === activeId) chatEpoch += 1;
       } else {
-        await api.deleteChat(dialog.id);
+        await api.deleteChat(dialog.id, activeSlot);
         if (destroyed || !accountJobIsCurrent(job)) return;
         dialogs = dialogs.filter((d) => d.id !== dialog.id);
         if (activeId === dialog.id) activeId = null;
@@ -818,7 +890,7 @@
     if (!pending) return;
     const job = startAccountJob(activeSlot);
     try {
-      const sent = await api.forwardMessages(pending.from, pending.ids, target.id, dropAuthor);
+      const sent = await api.forwardMessages(pending.from, pending.ids, target.id, dropAuthor, activeSlot);
       if (destroyed || !accountJobIsCurrent(job)) return;
       const last = sent[sent.length - 1];
       if (last) showLatest(last);
@@ -851,11 +923,13 @@
   });
 
   async function markRead(dialog: Dialog) {
+    const job = startAccountJob(activeSlot);
     try {
-      await api.markRead(dialog.id);
+      await api.markRead(dialog.id, activeSlot);
+      if (destroyed || !accountJobIsCurrent(job)) return;
       onread(dialog.id);
     } catch (err) {
-      error = describeError(err);
+      if (!destroyed && accountJobIsCurrent(job)) error = describeError(err);
     }
   }
 
@@ -898,7 +972,10 @@
       bot: false,
       presence: null,
     };
-    // An older message arriving late must not replace a newer preview.
+    // An older message arriving late must not replace a newer preview, and a
+    // duplicate of the current last message (same id/date) must not bump the
+    // unread badge a second time.
+    if (current && message.id === current.lastId) return;
     if (current && message.date < current.lastDate) return;
     liftIn(list, {
       ...base,
@@ -931,6 +1008,8 @@
    * each event sees the previous one's result.
    */
   function onevents(envelopes: UiEventEnvelope[]) {
+    // The backend may still deliver a batch after this view was swapped out.
+    if (destroyed) return;
     const mine = envelopes.filter(({ account }) => account === activeSlot);
     if (mine.length === 0) return;
     const list = [...dialogs];
@@ -979,6 +1058,7 @@
     settings = false;
     saver = false;
     confirmSignOut = false;
+    confirmLogout = null;
   }
 
   function openSaved() {
@@ -997,6 +1077,8 @@
     // Ctrl+Tab / Ctrl+Shift+Tab: next / previous chat, as in Telegram Desktop.
     if (event.ctrlKey && event.key === "Tab") {
       event.preventDefault();
+      // A modal owns the keyboard: switching chats underneath would strand it.
+      if (modalOpen()) return;
       const list = dialogs.filter((dialog) => !dialog.archived);
       if (list.length === 0) return;
       const at = list.findIndex((dialog) => dialog.id === activeId);
@@ -1006,16 +1088,37 @@
     }
     if (event.key !== "Escape" || event.repeat) return;
     if (contactsOpen) return;
+    // The logout Confirm owns this Escape and cancels itself; closing the
+    // drawer underneath would strand the confirmation (one layer per key).
+    if (confirmLogout) return;
+    // A context menu/Confirm/picker can sit ABOVE the drawer; it owns this
+    // Escape. Consuming the key here used to leave the menu hanging.
+    if (
+      document.querySelector(
+        ".menu[role=menu], .confirm, .picker, .viewer, .emoji-panel",
+      )
+    ) {
+      return;
+    }
     if (drawer || settings || saver) {
+      // stopImmediate (not stopPropagation): other window-capture listeners
+      // would otherwise peel a second layer with the same key.
+      event.stopImmediatePropagation();
       closeOverlays();
       return;
     }
-    if (document.querySelector(".menu[role=menu], .viewer, .confirm, .picker, .compose-bar, .sendbox, .select-bar, .emoji-panel, .chat-search")) return;
+    if (layerOpen()) return;
     if (infoId !== null) {
-      // The overlay closes itself; a docked profile is closed here.
-      if (wide) infoId = null;
+      // A docked profile is closed here; the overlay panel closes itself, so
+      // in that case the key must keep propagating to its own handler.
+      if (wide) {
+        event.stopPropagation();
+        infoId = null;
+      }
       return;
     }
+    // This handler consumes the key: no layer below may also react to it.
+    event.stopPropagation();
     activeId = null;
     // Otherwise the chat's row keeps its keyboard-focus outline.
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
@@ -1049,7 +1152,7 @@
       loadPage(true);
       if (next.stage === "ready") {
         const switchSlot = activeSlot;
-        api.folders(next.me.id).then(
+        api.folders(next.me.id, activeSlot).then(
           (list) => {
             if (activeSlot === switchSlot) folders = list;
           },
@@ -1075,6 +1178,17 @@
     }
   }
 
+  /** Drawer logout asks first: the session and cache erase cannot be undone. */
+  function askLogout(account: AccountInfo) {
+    confirmLogout = account;
+  }
+
+  async function doLogout() {
+    const account = confirmLogout;
+    confirmLogout = null;
+    if (account) await logoutAccount(account);
+  }
+
   async function logoutAccount(account: AccountInfo) {
     try {
       const next = await api.accountsLogout(account.slot);
@@ -1095,10 +1209,12 @@
         if (next.stage === "ready") activeSlot = String(next.me.id);
         resetForAccountChange();
         onstate(next);
-        loadPage(true);
+        // Without a ready account there is no slot to page: the list is
+        // already cleared by resetForAccountChange.
+        if (next.stage === "ready") loadPage(true);
         if (next.stage === "ready") {
           const logoutSlot = activeSlot;
-          api.folders(next.me.id).then(
+          api.folders(next.me.id, activeSlot).then(
             (list) => {
               if (activeSlot === logoutSlot) folders = list;
             },
@@ -1138,6 +1254,7 @@
       {typing}
       drafts={listDrafts}
       {folders}
+      slot={activeSlot}
       onopenmessage={openFound}
       onopenchat={(id) => openChat({ id })}
       {loading}
@@ -1193,7 +1310,11 @@
           initialDraft={drafts[`${activeSlot}:${active.id}`] ?? ""}
           {jumpTo}
           onjumped={() => (jumpTo = null)}
-          ondraft={(text) => saveDraft(chatSlot, chatPeer, text)}
+          ondraft={(text, update) =>
+            // The immutable payload names the chat that produced the text.
+            // The mutable chatSlot/chatPeer already point at the NEXT chat
+            // when a fast switch flushes this one's draft on unmount.
+            saveDraft(update?.slot ?? chatSlot, update?.peerId ?? chatPeer, update?.text ?? text)}
         />
       {/key}
     {:else}
@@ -1202,6 +1323,8 @@
     {#if infoId !== null && !wide}
       <InfoPanel
         peerId={infoId}
+        slot={activeSlot}
+        {now}
         profile={infoProfile}
         onclose={() => (infoId = null)}
         onmuted={(muted) => infoId !== null && patch(infoId, { muted })}
@@ -1213,6 +1336,8 @@
       {#key dockId}
         <InfoPanel
           peerId={dockId}
+          slot={activeSlot}
+          {now}
           profile={infoId !== null && infoProfile}
           docked
           onclose={closeDock}
@@ -1230,6 +1355,16 @@
     confirmLabel={pendingTexts.label}
     onconfirm={confirmPending}
     oncancel={() => (pendingDelete = null)}
+  />
+{/if}
+
+{#if confirmLogout}
+  <Confirm
+    title="Выйти из аккаунта?"
+    text="Сессия и кэш на этом компьютере будут удалены. Войти придётся заново."
+    confirmLabel="Выйти"
+    onconfirm={doLogout}
+    oncancel={() => (confirmLogout = null)}
   />
 {/if}
 
@@ -1269,7 +1404,7 @@
               {
                 label: "Выйти из аккаунта",
                 danger: true,
-                action: () => logoutAccount(account),
+                action: () => askLogout(account),
               },
             ])}
         >
@@ -1288,7 +1423,7 @@
             title="Выйти из аккаунта"
             onclick={(event) => {
               event.stopPropagation();
-              logoutAccount(account);
+              askLogout(account);
             }}>✕</button
           >
         </div>
@@ -1342,7 +1477,7 @@
 {/if}
 
 {#if contactsOpen}
-  <Contacts {now} onpick={openContact} onclose={() => (contactsOpen = false)} />
+  <Contacts {now} slot={activeSlot} onpick={openContact} onclose={() => (contactsOpen = false)} />
 {/if}
 
 {#if saver}
@@ -1372,12 +1507,13 @@
       <label class="pref">
         <span class="pref-text">
           <span>Неактивные аккаунты — без live-соединения</span>
-          <span class="dim">Экономит 2–4 МБ на аккаунт, но их уведомления из трея и живой unread приходят только periodic sweep; отправку перед переключением может не завершиться.</span>
+          <span class="dim">Экономит память и трафик. Непрочитанное неактивных аккаунтов пересчитывается из локального кэша раз в минуту; новые сообщения и уведомления из трея приходят только когда аккаунт подключён. Отправку перед переключением может не завершиться. Настройка применяется при следующем запуске приложения (закрытие в трей не перезапускает его).</span>
         </span>
         <input
           type="checkbox"
           checked={privacy?.lazyAccounts ?? false}
-          onchange={(event) => toggleSetting("lazyAccounts", event.currentTarget.checked)}
+          disabled={privacy === null}
+          onchange={(event) => toggleSetting("lazyAccounts", event.currentTarget.checked, event)}
         />
       </label>
     </div>
@@ -1397,7 +1533,7 @@
       <dt>Аккаунт</dt>
       <dd>{me.name}{me.username ? ` · @${me.username}` : ""}</dd>
       <dt>Ключи API</dt>
-      <dd>Свои, хранятся только на этом компьютере. Сменить их можно после выхода из аккаунта.</dd>
+      <dd>Встроенные ключи Telegram Desktop; свои можно задать после выхода из аккаунта.</dd>
     </dl>
 
     <div class="prefs">
@@ -1434,7 +1570,7 @@
         <input
           type="checkbox"
           checked={privacy?.ghostRead ?? false}
-          onchange={(event) => toggleSetting("ghostRead", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("ghostRead", event.currentTarget.checked, event)}
         />
       </label>
       <label class="pref">
@@ -1442,7 +1578,7 @@
         <input
           type="checkbox"
           checked={privacy?.ghostTyping ?? false}
-          onchange={(event) => toggleSetting("ghostTyping", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("ghostTyping", event.currentTarget.checked, event)}
         />
       </label>
       <label class="pref">
@@ -1450,7 +1586,7 @@
         <input
           type="checkbox"
           checked={privacy?.ghostOnline ?? false}
-          onchange={(event) => toggleSetting("ghostOnline", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("ghostOnline", event.currentTarget.checked, event)}
         />
       </label>
       <label class="pref">
@@ -1458,7 +1594,7 @@
         <input
           type="checkbox"
           checked={privacy?.saveDeleted ?? false}
-          onchange={(event) => toggleSetting("saveDeleted", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("saveDeleted", event.currentTarget.checked, event)}
         />
       </label>
       <label class="pref">
@@ -1466,7 +1602,7 @@
         <input
           type="checkbox"
           checked={privacy?.saveTtl ?? false}
-          onchange={(event) => toggleSetting("saveTtl", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("saveTtl", event.currentTarget.checked, event)}
         />
       </label>
       <p class="dim hint">
@@ -1481,7 +1617,7 @@
         <input
           type="checkbox"
           checked={privacy?.cacheRemovedChats ?? false}
-          onchange={(event) => toggleSetting("cacheRemovedChats", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("cacheRemovedChats", event.currentTarget.checked, event)}
         />
       </label>
       <div class="pref">
@@ -1511,7 +1647,7 @@
         <input
           type="checkbox"
           checked={privacy?.stripTrackingOnOpen ?? true}
-          onchange={(event) => toggleSetting("stripTrackingOnOpen", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("stripTrackingOnOpen", event.currentTarget.checked, event)}
         />
       </label>
       <label class="pref">
@@ -1519,7 +1655,7 @@
         <input
           type="checkbox"
           checked={privacy?.stripTrackingOnPaste ?? true}
-          onchange={(event) => toggleSetting("stripTrackingOnPaste", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("stripTrackingOnPaste", event.currentTarget.checked, event)}
         />
       </label>
       <div class="pref">
@@ -1527,7 +1663,7 @@
         <button class="ghost" onclick={refreshFilter} disabled={filterBusy}>
           {filterBusy ? "…" : "Обновить"}
         </button>
-        <button class="ghost" onclick={resetFilter}>Сбросить</button>
+        <button class="ghost" onclick={resetFilter} disabled={filterBusy}>Сбросить</button>
       </div>
       <p class="dim hint">
         Фильтр AdGuard URL Tracking Protection: убирает utm-метки и прочие трекинг-параметры, адрес сайта не меняется.
@@ -1541,7 +1677,7 @@
         <input
           type="checkbox"
           checked={privacy?.dateOfForwardedMsg ?? true}
-          onchange={(event) => toggleSetting("dateOfForwardedMsg", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("dateOfForwardedMsg", event.currentTarget.checked, event)}
         />
       </label>
       <label class="pref">
@@ -1549,7 +1685,7 @@
         <input
           type="checkbox"
           checked={privacy?.showResultsBeforeVoting ?? true}
-          onchange={(event) => toggleSetting("showResultsBeforeVoting", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("showResultsBeforeVoting", event.currentTarget.checked, event)}
         />
       </label>
       <label class="pref">
@@ -1557,7 +1693,7 @@
         <input
           type="checkbox"
           checked={privacy?.showSeconds ?? true}
-          onchange={(event) => toggleSetting("showSeconds", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("showSeconds", event.currentTarget.checked, event)}
         />
       </label>
       <label class="pref">
@@ -1565,7 +1701,7 @@
         <input
           type="checkbox"
           checked={privacy?.unlimitedPins ?? false}
-          onchange={(event) => toggleSetting("unlimitedPins", event.currentTarget.checked)}
+          onchange={(event) => toggleSetting("unlimitedPins", event.currentTarget.checked, event)}
         />
       </label>
       <p class="dim hint">
@@ -1785,7 +1921,7 @@
 
   .drawer .account-leave:hover {
     background: var(--danger);
-    color: #fff;
+    color: var(--danger-text);
   }
 
   .drawer .add-account {
@@ -1981,7 +2117,7 @@
 
   .danger {
     background: var(--danger);
-    color: #fff;
+    color: var(--danger-text);
   }
 
   .danger-text {

@@ -256,10 +256,11 @@ impl Resampler {
         dst: &mut [f32; MAX_DECODED],
         sink: &mut F,
     ) -> Result<(), String> {
-        // A zero rate would make `step` zero and spin forever; the demuxer
-        // should never report one, but a corrupt header must not hang a
-        // blocking thread.
-        if self.src_rate == 0 {
+        // A zero rate would make `step` zero and spin forever; an absurdly
+        // low rate would multiply every input sample into tens of thousands of
+        // output samples (CPU/memory amplification from a crafted header).
+        // Reject anything outside the sane audio range instead.
+        if self.src_rate == 0 || !(8000..=192_000).contains(&self.src_rate) {
             return Err("invalid source sample rate".into());
         }
         let step = f64::from(self.src_rate) / f64::from(RATE);
@@ -320,11 +321,23 @@ fn convert_inner(input: &[u8]) -> Result<ConvertedVoice, String> {
         .map_err(|e| format!("unrecognized audio format: {e}"))?;
     let mut format = probed.format;
 
+    // default_track() is just the first track and may be video in a webm;
+    // pick the first track that actually carries audio channels (V-2).
     let track = format
-        .default_track()
+        .tracks()
+        .iter()
+        .find(|track| track.codec_params.channels.is_some())
+        .or_else(|| format.default_track())
         .ok_or("the file has no audio track")?
         .clone();
-    let src_rate = track.codec_params.sample_rate.unwrap_or(RATE);
+    // libopus always decodes to 48 kHz regardless of the container's declared
+    // rate; trusting a crafted WebM SamplingFrequency would play the note at
+    // the wrong speed (V-1).
+    let src_rate = if track.codec_params.codec == CODEC_TYPE_OPUS {
+        RATE
+    } else {
+        track.codec_params.sample_rate.unwrap_or(RATE)
+    };
 
     // The two decode paths share everything downstream: decode to mono f32
     // at the source rate, then resample (or pass) to 48 kHz.
@@ -402,6 +415,13 @@ fn convert_inner(input: &[u8]) -> Result<ConvertedVoice, String> {
                 }
                 Err(e) => return Err(format!("reading the audio failed: {e}")),
             };
+
+            // A container can carry several tracks (or video+audio). Only the
+            // chosen audio track belongs in the voice note; foreign packets
+            // would confuse the decoder (UC-5).
+            if packet.track_id() != track.id {
+                continue;
+            }
 
             let len = decode(&packet.data, &mut decoded)?;
             let mono = &decoded[..len];
@@ -662,5 +682,18 @@ mod tests {
             .run(&src, &mut dst, &mut |_| Ok(()))
             .expect_err("a zero source rate must be rejected, not spin");
         assert!(err.contains("sample rate"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn resampler_rejects_absurd_source_rates() {
+        for rate in [1, 7999, 192_001, u32::MAX] {
+            let mut resampler = Resampler::new(rate);
+            let src = vec![0.1f32; 10];
+            let mut dst = [0.0f32; MAX_DECODED];
+            assert!(
+                resampler.run(&src, &mut dst, &mut |_| Ok(())).is_err(),
+                "rate {rate} must be rejected, not amplified"
+            );
+        }
     }
 }

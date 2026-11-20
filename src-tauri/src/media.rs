@@ -134,6 +134,27 @@ pub fn describe_with(message: &Message, allow_ephemeral: bool) -> MediaInfo {
     }
 }
 
+/// Extensions a preserved original may keep from its sender-provided filename.
+/// The MIME map in `document_preservation_ext` comes first; this list is the
+/// fallback for documents whose MIME type is missing or generic. It is an
+/// allowlist of media, documents and archives, so an unknown — or actively
+/// dangerous — extension always collapses to "bin" (C-2).
+const PRESERVABLE_EXTENSIONS: &[&str] = &[
+    // Images.
+    "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif",
+    // Video.
+    "mp4", "m4v", "webm", "mkv", "mov", "avi", "flv", "3gp", "3g2", "mpg", "mpeg", "wmv", "ogv",
+    // Audio.
+    "mp3", "ogg", "oga", "opus", "m4a", "flac", "wav", "aac", "weba", "wma", "amr", "mid", "midi",
+    // Documents.
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "csv", "md", "epub", "odt",
+    "ods", "odp", "json", "log", "yaml", "yml", "toml", "ini",
+    // Archives.
+    "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "lz4", "lzma", "cab",
+    // Telegram animated sticker.
+    "tgs",
+];
+
 /// Extension for a preserved original document. Unlike `MediaInfo::file_ext`,
 /// this is not a WebView-playability gate: QuickTime, FLAC and animated Lottie
 /// files must keep their real format even when the UI can only show a preview.
@@ -183,6 +204,13 @@ pub(crate) fn document_preservation_ext(document: &tl::types::Document) -> Strin
                     .then_some(ext)
                     .filter(|ext| ext.bytes().all(|byte| byte.is_ascii_alphanumeric()))
                     .map(str::to_ascii_lowercase)
+                    // C-2: a sender-controlled filename must not turn a
+                    // preserved "voice note" named note.exe into something
+                    // Explorer executes, nor smuggle any format the allowlist
+                    // does not know. Unknown extensions become "bin".
+                    // "part" is not on the list either: it is reserved for
+                    // in-flight download partials (C-3).
+                    .filter(|ext| PRESERVABLE_EXTENSIONS.contains(&ext.as_str()))
             }
             _ => None,
         })
@@ -362,6 +390,7 @@ where
 pub async fn fetch(client: &Client, source: &ImageSource, path: &Path) -> Result<(), UiError> {
     let download_client = client.clone();
     let refresh_client = client.clone();
+    let original_ext = source.ext;
     fetch_with(
         source.clone(),
         path,
@@ -372,16 +401,110 @@ pub async fn fetch(client: &Client, source: &ImageSource, path: &Path) -> Result
         },
         move |source| {
             let client = refresh_client.clone();
-            async move { refresh_image_source(&client, &source).await }
+            async move {
+                let fresh = refresh_image_source(&client, &source).await?;
+                // C-5: an edit that changed the media kind (photo→sticker/…)
+                // leaves the caller's path on the OLD extension. Refuse the
+                // retry rather than writing new-format bytes under the old
+                // cache key; the next call builds a path from the fresh ext.
+                Ok(fresh.filter(|fresh| fresh.ext == original_ext))
+            }
         },
     )
     .await
 }
 
+/// A per-attempt partial path. It keeps the conventional `.part` suffix (the
+/// stale-part sweeper looks for it) but carries `pid.seq` so two concurrent
+/// downloads of the same target never write/rename the same file (C-1).
+pub(crate) fn unique_partial(path: &Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|ext| format!(".{}", ext.to_string_lossy()))
+        .unwrap_or_default();
+    path.with_file_name(format!("{stem}.{}.{seq}{ext}.part", std::process::id()))
+}
+
+/// C-1: removes `.part` files abandoned by a crashed session under the
+/// per-account `messages`, `avatars` and `emoji` cache trees. Only entries
+/// older than `STALE_PART_AGE` are reclaimed: a fresher one may still be
+/// downloading. Final cached files never end in `.part`, so they are never
+/// touched. Links are skipped, never followed or deleted.
+pub(crate) fn sweep_stale_partials(cache_media_root: &Path) {
+    const STALE_PART_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+    const TREES: [&str; 3] = ["messages", "avatars", "emoji"];
+    let now = std::time::SystemTime::now();
+    // The root itself may be a junction planted in place of the cache tree.
+    let Ok(root_meta) = std::fs::symlink_metadata(cache_media_root) else {
+        return;
+    };
+    if !root_meta.is_dir() || crate::tg::is_link(&root_meta) {
+        return;
+    }
+    let Ok(accounts) = std::fs::read_dir(cache_media_root) else {
+        return;
+    };
+    for account in accounts.filter_map(Result::ok) {
+        let account_path = account.path();
+        // A junction/symlink may point outside the tree we are allowed to
+        // touch; skip it instead of descending (A-M13).
+        let Ok(meta) = std::fs::symlink_metadata(&account_path) else {
+            continue;
+        };
+        if !meta.is_dir() || crate::tg::is_link(&meta) {
+            continue;
+        }
+        for tree in TREES {
+            let tree_path = account_path.join(tree);
+            let Ok(tree_meta) = std::fs::symlink_metadata(&tree_path) else {
+                continue;
+            };
+            if !tree_meta.is_dir() || crate::tg::is_link(&tree_meta) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&tree_path) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                if !path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext == "part")
+                {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                // symlink_metadata: a link is not a file, so it is left alone.
+                if !meta.is_file() {
+                    continue;
+                }
+                let stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .is_some_and(|age| age >= STALE_PART_AGE);
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
 /// Validates and atomically installs a downloaded image. Every failure removes
 /// the partial file; an older complete cache entry, if any, is left untouched.
 fn commit_image(path: &Path, bytes: &[u8], expected_size: Option<usize>) -> Result<(), UiError> {
-    let partial = path.with_extension("part");
+    let partial = unique_partial(path);
     let result = (|| {
         if bytes.is_empty() {
             return Err(UiError::new("MEDIA_EMPTY", "the picture is not available"));
@@ -650,6 +773,105 @@ mod tests {
         }
     }
 
+    #[test]
+    fn partial_paths_are_unique_and_keep_the_part_suffix() {
+        let a = unique_partial(Path::new("7/9.jpg"));
+        let b = unique_partial(Path::new("7/9.jpg"));
+        assert_ne!(a, b, "two attempts must not share a partial file");
+        assert!(a.to_string_lossy().ends_with(".part"), "sweepers look for *.part");
+        assert_eq!(a.parent(), Some(Path::new("7")));
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("9."));
+    }
+
+    #[test]
+    fn stale_partials_are_swept_without_touching_fresh_or_final_files() {
+        // C-1: a crashed session leaves `*.part` files in the per-account
+        // picture caches. Only ones past the stale age are reclaimed; a
+        // download still running (fresh mtime) and every final file survive.
+        let root = std::env::temp_dir().join(format!(
+            "oxigram-media-sweep-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("123").join("messages");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join("1_2.4242.7.jpg.part");
+        let fresh = dir.join("1_3.4242.8.jpg.part");
+        let final_file = dir.join("1_4.jpg");
+        for path in [&stale, &fresh, &final_file] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let ancient = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        let touch = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(ancient)
+                .unwrap();
+        };
+        touch(&stale);
+
+        // The other picture trees are reached too.
+        let avatars = root.join("123").join("avatars");
+        std::fs::create_dir_all(&avatars).unwrap();
+        let stale_avatar = avatars.join("9_9.4242.9.jpg.part");
+        std::fs::write(&stale_avatar, b"x").unwrap();
+        touch(&stale_avatar);
+        // A directory is not a file and must be left alone.
+        let part_dir = dir.join("nested.part");
+        std::fs::create_dir_all(&part_dir).unwrap();
+
+        sweep_stale_partials(&root);
+
+        assert!(!stale.exists(), "an abandoned partial is reclaimed");
+        assert!(!stale_avatar.exists());
+        assert!(fresh.exists(), "a fresh partial may still be downloading");
+        assert!(final_file.exists(), "final cached pictures are never touched");
+        assert!(part_dir.exists(), "a directory is not a partial file");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn executable_filenames_are_not_preserved_as_executables() {
+        // C-2: a sender-controlled filename must not turn a preserved note
+        // into something Explorer will execute on double-click.
+        for name in ["note.exe", "script.bat", "tool.cmd", "screen.scr", "payload.com", "install.msi"] {
+            let document = raw_document("application/octet-stream", name);
+            assert_eq!(document_preservation_ext(&document), "bin", "{name}");
+        }
+        // C-2 completeness + C-3: more executable shapes, and ".part" is
+        // reserved for download partials (a final .part would be swept).
+        for name in ["app.hta", "shortcut.lnk", "link.url", "run.jar", "x.cpl", "y.reg", "z.part", "m.docm"] {
+            let document = raw_document("application/octet-stream", name);
+            assert_eq!(document_preservation_ext(&document), "bin", "{name}");
+        }
+    }
+
+    #[test]
+    fn filename_fallback_keeps_only_allowlisted_extensions() {
+        // C-2: the filename fallback is an allowlist, not a denylist. Safe
+        // media, documents and archives keep their real format; anything the
+        // list does not know becomes "bin".
+        for (name, expected) in [
+            ("note.exe", "bin"),
+            ("photo.jpg", "jpg"),
+            ("archive.zip", "zip"),
+            ("unknown.xyz", "bin"),
+            ("compressed.zst", "zst"),
+            ("clip.mp4", "mp4"),
+            ("report.pdf", "pdf"),
+            ("audio.flac", "flac"),
+            ("sticker.tgs", "tgs"),
+        ] {
+            let document = raw_document("application/octet-stream", name);
+            assert_eq!(document_preservation_ext(&document), expected, "{name}");
+        }
+        // The MIME map stays authoritative even when the filename disagrees.
+        let document = raw_document("image/jpeg", "note.exe");
+        assert_eq!(document_preservation_ext(&document), "jpg");
+    }
+
     fn expired_reference() -> UiError {
         grammers_client::InvocationError::Rpc(grammers_client::sender::RpcError {
             code: 400,
@@ -778,24 +1000,28 @@ mod tests {
     fn short_known_size_download_is_rejected_without_a_cache_hit() {
         let dir = temp_image_dir("short");
         let path = dir.join("photo.jpg");
-        let partial = path.with_extension("part");
-        std::fs::write(&partial, b"stale partial").unwrap();
-
         let err = commit_image(&path, b"short", Some(12)).unwrap_err();
         assert_eq!(err.code, "MEDIA_INCOMPLETE");
         assert!(!path.exists(), "a short response must not become a cache hit");
-        assert!(!partial.exists(), "a failed response must not leave a partial file");
+        assert_eq!(partial_count(&dir), 0, "a failed response must not leave a partial file");
     }
 
     #[test]
     fn rename_failure_removes_the_partial_image() {
         let dir = temp_image_dir("rename");
         let path = dir.join("photo.jpg");
-        let partial = path.with_extension("part");
         std::fs::create_dir(&path).unwrap(); // Renaming a file over a directory fails.
 
         commit_image(&path, b"exact", Some(5)).unwrap_err();
-        assert!(!partial.exists());
+        assert_eq!(partial_count(&dir), 0);
+    }
+
+    fn partial_count(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "part"))
+            .count()
     }
 
     #[test]

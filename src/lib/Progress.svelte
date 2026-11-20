@@ -18,7 +18,11 @@
   const RADIUS = 30;
   const LENGTH = 2 * Math.PI * RADIUS;
 
-  const percent = $derived(total > 0 ? Math.min(100, Math.floor((done / total) * 100)) : null);
+  const percent = $derived(
+    total > 0 && Number.isFinite(done) && Number.isFinite(total)
+      ? Math.max(0, Math.min(100, Math.floor((done / total) * 100)))
+      : null,
+  );
 </script>
 
 <div class="progress" style:width="{size}px" style:height="{size}px" role="progressbar" aria-valuenow={percent ?? undefined} aria-valuemin={0} aria-valuemax={100}>
@@ -86,5 +90,15 @@
     font-size: 15px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    svg.spin {
+      animation: none;
+    }
+
+    .bar {
+      transition: none;
+    }
   }
 </style>

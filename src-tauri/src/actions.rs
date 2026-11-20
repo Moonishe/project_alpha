@@ -97,7 +97,7 @@ pub(crate) fn schedule_send_offline(tg: &Telegram, handles: &crate::tg::Handles)
 
 /// Legacy callers keep the active-account checkout; callers that captured an
 /// account before an async UI job bind every subsequent RPC and DB write to it.
-async fn handles_for_action(
+pub(crate) async fn handles_for_action(
     tg: &Telegram,
     slot: Option<&str>,
 ) -> Result<crate::tg::Handles, UiError> {
@@ -327,8 +327,8 @@ fn mime_for_name(name: &str) -> String {
     .to_owned()
 }
 
-pub async fn pin_dialog(tg: &Telegram, peer_id: i64, pinned: bool) -> Result<(), UiError> {
-    let handles = tg.handles().await?;
+pub async fn pin_dialog(tg: &Telegram, slot: Option<&str>, peer_id: i64, pinned: bool) -> Result<(), UiError> {
+    let handles = handles_for_action(tg, slot).await?;
     if tg.settings.get().unlimited_pins {
         // Device-only pin: no RPC, no server five-pin limit. The window
         // lifts the row optimistically; resyncs preserve the local order.
@@ -347,8 +347,8 @@ pub async fn pin_dialog(tg: &Telegram, peer_id: i64, pinned: bool) -> Result<(),
 /// The "unread" mark of a chat, which official clients set by hand. The
 /// mark is cached too, so the tray total knows it even with the window
 /// closed (the server's own mark rides the RPC above).
-pub async fn mark_unread(tg: &Telegram, peer_id: i64, unread: bool) -> Result<(), UiError> {
-    let handles = tg.handles().await?;
+pub async fn mark_unread(tg: &Telegram, slot: Option<&str>, peer_id: i64, unread: bool) -> Result<(), UiError> {
+    let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let request = tl::functions::messages::MarkDialogUnread {
         unread,
@@ -361,8 +361,8 @@ pub async fn mark_unread(tg: &Telegram, peer_id: i64, unread: bool) -> Result<()
     Ok(())
 }
 
-pub async fn archive(tg: &Telegram, peer_id: i64, archived: bool) -> Result<(), UiError> {
-    let handles = tg.handles().await?;
+pub async fn archive(tg: &Telegram, slot: Option<&str>, peer_id: i64, archived: bool) -> Result<(), UiError> {
+    let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let request = tl::functions::folders::EditPeerFolders {
         folder_peers: vec![
@@ -450,8 +450,8 @@ pub async fn clear_history(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> R
 
 /// Removes the chat from the list: leaves groups and channels, deletes the
 /// history of a private chat for the user.
-pub async fn delete_chat(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
-    let handles = tg.handles().await?;
+pub async fn delete_chat(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Result<(), UiError> {
+    let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     handles.client.delete_dialog(peer).await?;
     with_db(&handles.db, |conn| {
@@ -472,8 +472,8 @@ pub async fn delete_chat(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
 /// mode swallows the whole call: the other side must not even suspect typing.
 /// A per-chat exception lifts the ban for that one chat (mirror of the
 /// ghost-read exception), so the override is read before the gate decides.
-pub async fn set_typing(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
-    let handles = tg.handles().await?;
+pub async fn set_typing(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Result<(), UiError> {
+    let handles = handles_for_action(tg, slot).await?;
     // The exception lookup only matters when ghost typing is on; the
     // default path must not pay a DB read on every typing call.
     if tg.settings.get().ghost_typing {
@@ -493,24 +493,25 @@ pub async fn set_typing(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
 }
 
 /// Adds or removes the per-chat ghost-mode exception (see `chats::send_read`).
-pub async fn toggle_ghost_exception(tg: &Telegram, peer_id: i64, on: bool) -> Result<(), UiError> {
-    let handles = tg.handles().await?;
+pub async fn toggle_ghost_exception(tg: &Telegram, slot: Option<&str>, peer_id: i64, on: bool) -> Result<(), UiError> {
+    let handles = handles_for_action(tg, slot).await?;
     with_db(&handles.db, |conn| cache::set_ghost_exception(conn, peer_id, on))
 }
 
 /// Adds or removes the per-chat ghost-typing exception (see `set_typing`).
 pub async fn toggle_ghost_typing_exception(
     tg: &Telegram,
+    slot: Option<&str>,
     peer_id: i64,
     on: bool,
 ) -> Result<(), UiError> {
-    let handles = tg.handles().await?;
+    let handles = handles_for_action(tg, slot).await?;
     with_db(&handles.db, |conn| cache::set_ghost_typing_exception(conn, peer_id, on))
 }
 
 /// Sets the user's reaction to `emoji`, or removes it when `emoji` is empty.
-pub async fn react(tg: &Telegram, peer_id: i64, message_id: i32, emoji: &str) -> Result<(), UiError> {
-    let handles = tg.handles().await?;
+pub async fn react(tg: &Telegram, slot: Option<&str>, peer_id: i64, message_id: i32, emoji: &str) -> Result<(), UiError> {
+    let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     // Telegram names its reactions without the "emoji presentation" mark
     // that keyboards and pickers add (the red heart is the usual victim).
@@ -561,10 +562,10 @@ fn reaction_allowlist(available: Option<tl::enums::ChatReactions>) -> Option<Vec
 
 /// The reactions a chat allows: `None` when any emoji goes, otherwise the
 /// list its admins chose (empty when reactions are switched off).
-pub async fn allowed_reactions(tg: &Telegram, peer_id: i64) -> Result<Option<Vec<String>>, UiError> {
+pub async fn allowed_reactions(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Result<Option<Vec<String>>, UiError> {
     use tl::enums::ChatFull;
 
-    let handles = tg.handles().await?;
+    let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let available = match peer.id.kind() {
         PeerKind::User => return Ok(None),
@@ -628,11 +629,12 @@ pub async fn edit_message(
 /// supergroups deletion is always for everyone.
 pub async fn delete_messages(
     tg: &Telegram,
+    slot: Option<&str>,
     peer_id: i64,
     ids: &[i32],
     for_everyone: bool,
 ) -> Result<(), UiError> {
-    let handles = tg.handles().await?;
+    let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     if peer.id.kind() == PeerKind::Channel {
         handles.client.delete_messages(peer, ids).await?;
@@ -650,11 +652,12 @@ pub async fn delete_messages(
 
 pub async fn pin_message(
     tg: &Telegram,
+    slot: Option<&str>,
     peer_id: i64,
     message_id: i32,
     pinned: bool,
 ) -> Result<(), UiError> {
-    let handles = tg.handles().await?;
+    let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     if pinned {
         handles.client.pin_message(peer, message_id).await?;
@@ -859,11 +862,11 @@ pub struct Contact {
 /// The user's contacts, online ones first, then by name. Their peers are
 /// remembered in the session so a chat with any of them can be opened even
 /// when there is no conversation yet.
-pub async fn contacts(tg: &Telegram) -> Result<Vec<Contact>, UiError> {
+pub async fn contacts(tg: &Telegram, slot: Option<&str>) -> Result<Vec<Contact>, UiError> {
     use grammers_session::Session;
     use grammers_session::types::{PeerId, PeerInfo};
 
-    let handles = tg.handles().await?;
+    let handles = handles_for_action(tg, slot).await?;
     let request = tl::functions::contacts::GetContacts { hash: 0 };
     let tl::enums::contacts::Contacts::Contacts(found) = handles.client.invoke(&request).await?
     else {
@@ -1769,9 +1772,14 @@ pub async fn send_voice(
 /// "seconds,width,height" of a video, as the window measured them.
 pub fn parse_video(value: &str) -> Option<(u64, i32, i32)> {
     let mut parts = value.split(',');
-    let seconds = parts.next()?.parse().ok()?;
+    let seconds: u64 = parts.next()?.parse().ok()?;
     let width: i32 = parts.next()?.parse().ok()?;
     let height: i32 = parts.next()?.parse().ok()?;
+    // The window measures real videos; a crafted header must not push an
+    // absurd duration into the upload attributes (N-14).
+    if seconds > 86_400 {
+        return None;
+    }
     (width > 0 && height > 0).then_some((seconds, width, height))
 }
 
@@ -1790,7 +1798,7 @@ pub struct FoundChat {
 
 /// Finds a user, group or channel by @username (as in mentions and t.me
 /// links) and remembers it, so its chat can be opened right away.
-pub async fn resolve_username(tg: &Telegram, username: &str) -> Result<FoundChat, UiError> {
+pub async fn resolve_username(tg: &Telegram, slot: Option<&str>, username: &str) -> Result<FoundChat, UiError> {
     use grammers_session::Session;
     use grammers_session::types::{PeerId, PeerInfo};
 
@@ -1798,7 +1806,7 @@ pub async fn resolve_username(tg: &Telegram, username: &str) -> Result<FoundChat
     if username.is_empty() {
         return Err(UiError::new("USERNAME_INVALID", "empty username"));
     }
-    let handles = tg.handles().await?;
+    let handles = handles_for_action(tg, slot).await?;
     let request = tl::functions::contacts::ResolveUsername {
         username: username.to_owned(),
         referer: None,
@@ -1826,7 +1834,7 @@ pub async fn resolve_username(tg: &Telegram, username: &str) -> Result<FoundChat
 
 /// Global search by name: people, groups and channels (v0.3). Caches the
 /// returned peers so a result can be opened even without an existing chat.
-pub async fn search_people(tg: &Telegram, query: &str, limit: u32) -> Result<Vec<FoundChat>, UiError> {
+pub async fn search_people(tg: &Telegram, slot: Option<&str>, query: &str, limit: u32) -> Result<Vec<FoundChat>, UiError> {
     use grammers_session::Session;
     use grammers_session::types::{PeerId, PeerInfo};
 
@@ -1834,7 +1842,7 @@ pub async fn search_people(tg: &Telegram, query: &str, limit: u32) -> Result<Vec
     if q.is_empty() {
         return Ok(Vec::new());
     }
-    let handles = tg.handles().await?;
+    let handles = handles_for_action(tg, slot).await?;
     let request = tl::functions::contacts::Search {
         q: q.to_owned(),
         limit: limit as i32,
@@ -1882,6 +1890,7 @@ pub async fn search_people(tg: &Telegram, query: &str, limit: u32) -> Result<Vec
 /// Messages in one chat containing `query`, newest first.
 pub async fn search_chat(
     tg: &Telegram,
+    slot: Option<&str>,
     peer_id: i64,
     query: &str,
     limit: usize,
@@ -1890,7 +1899,7 @@ pub async fn search_chat(
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let handles = tg.handles().await?;
+    let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let mut iter = handles
         .client
@@ -1916,6 +1925,7 @@ pub struct FoundMessage {
 /// Messages in all chats containing `query`, newest first.
 pub async fn search_global(
     tg: &Telegram,
+    slot: Option<&str>,
     query: &str,
     limit: usize,
 ) -> Result<Vec<FoundMessage>, UiError> {
@@ -1923,7 +1933,7 @@ pub async fn search_global(
     if query.chars().count() < 2 {
         return Ok(Vec::new());
     }
-    let handles = tg.handles().await?;
+    let handles = handles_for_action(tg, slot).await?;
     let mut iter = handles
         .client
         .search_all_messages()
@@ -1944,11 +1954,11 @@ pub async fn search_global(
 mod tests {
     use super::{
         AlbumItem, AlbumJobGuard, AlbumJobState, SendEcho, WaitingUploadMeta, accepted_pending_row,
-        cache_sent_rows_with, classify_send_response, clear_history, clear_history_until_done,
-        discard_staged, discard_uploads, drain_ready_uploads, edit_message, forward, invoke_accepted,
-        invoke_accepted_vote, raw_uploaded_document, reaction_allowlist,
-        select_upload_evictions, send_file, send_voice, stage_chunk, staging_path, upload_metadata,
-        validate_album_items,
+        archive, cache_sent_rows_with, classify_send_response, clear_history, clear_history_until_done,
+        delete_messages, discard_staged, discard_uploads, drain_ready_uploads, edit_message, forward,
+        invoke_accepted, invoke_accepted_vote, mark_unread, pin_dialog, pin_message, raw_uploaded_document,
+        reaction_allowlist, react, select_upload_evictions, send_file, send_voice, set_typing,
+        stage_chunk, staging_path, upload_metadata, validate_album_items,
         OutgoingFile,
     };
 
@@ -2463,14 +2473,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The dialog/message actions added by N-02/N-11 must route through
+    /// handles_for (and its slot validation) when given an explicit slot,
+    /// exactly like forward/clear/edit above.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dialog_and_message_actions_honor_the_explicit_slot() {
+        let dir = std::env::temp_dir().join(format!("oxigram-action-slot2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+
+        let bad = "../x";
+        let pin_dialog_err = pin_dialog(&tg, Some(bad), 1, true).await.expect_err("pin_dialog must validate the slot");
+        assert_eq!(pin_dialog_err.code, "SLOT_INVALID");
+        let mark_unread_err = mark_unread(&tg, Some(bad), 1, true).await.expect_err("mark_unread must validate the slot");
+        assert_eq!(mark_unread_err.code, "SLOT_INVALID");
+        let archive_err = archive(&tg, Some(bad), 1, true).await.expect_err("archive must validate the slot");
+        assert_eq!(archive_err.code, "SLOT_INVALID");
+        let typing_err = set_typing(&tg, Some(bad), 1).await.expect_err("set_typing must validate the slot");
+        assert_eq!(typing_err.code, "SLOT_INVALID");
+        let react_err = react(&tg, Some(bad), 1, 1, "👍").await.expect_err("react must validate the slot");
+        assert_eq!(react_err.code, "SLOT_INVALID");
+        let delete_err = delete_messages(&tg, Some(bad), 1, &[1], false).await.expect_err("delete_messages must validate the slot");
+        assert_eq!(delete_err.code, "SLOT_INVALID");
+        let pin_err = pin_message(&tg, Some(bad), 1, 1, true).await.expect_err("pin_message must validate the slot");
+        assert_eq!(pin_err.code, "SLOT_INVALID");
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn edit_rejects_markup_whose_plain_text_is_empty() {
         let dir = std::env::temp_dir().join(format!("oxigram-edit-empty-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
-        let err = edit_message(&tg, None, 1, 1, "****")
+        // M-1 keeps an empty marker pair ("****") literal, so the delimiters
+        // around whitespace are the input whose plain text trims to nothing.
+        let err = edit_message(&tg, None, 1, 1, "** **")
             .await
-            .expect_err("markup-only input has no message text");
+            .expect_err("markup around whitespace has no message text");
         assert_eq!(err.code, "MESSAGE_EMPTY");
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);

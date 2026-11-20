@@ -1,6 +1,7 @@
 //! Live updates: one task reads Telegram's update stream, keeps the local
 //! cache in step and forwards what the window needs to redraw.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -9,8 +10,9 @@ use std::time::Duration;
 use grammers_client::update::Update;
 use grammers_client::{Client, InvocationError, tl};
 use grammers_client::sender::UpdatesConfiguration;
-use grammers_session::types::PeerId;
-use grammers_session::updates::UpdatesLike;
+use grammers_session::types::{PeerId, UpdateState};
+use grammers_session::updates::{MessageBox, State, UpdatesLike};
+use grammers_session::Session;
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -310,8 +312,12 @@ pub async fn run(
     let mut online_state = true;
     let mut backoff = Duration::from_secs(1);
     loop {
-        let first = match stream.next().await {
-            Ok(update) => update,
+        let (first, mut watermark) = match stream.next_raw().await {
+            Ok((raw, state, peers)) => {
+                let mut watermark = BatchWatermark::default();
+                watermark.observe(&state);
+                (Update::from_raw(&client, raw, state, peers), watermark)
+            }
             // The network task is gone (sign-out or shutdown): nothing to read.
             Err(InvocationError::Dropped(_)) => {
                 online.store(false, Ordering::Relaxed);
@@ -339,10 +345,15 @@ pub async fn run(
             events.push(UiEvent::Connection { online: true });
         }
         events.extend(apply(&mut ops, &mut media, first, &settings, self_id));
-        // Gather whatever else arrives right away into the same batch.
-        while events.len() < MAX_BATCH {
-            match timeout(BATCH_WINDOW, stream.next()).await {
-                Ok(Ok(update)) => {
+        // Gather whatever else arrives right away into the same batch. Count the
+        // cache operations too: poll/vote updates produce no UiEvent, so a
+        // stream of them would otherwise grow the batch (and its transaction)
+        // without a bound.
+        while events.len() + ops.len() < MAX_BATCH {
+            match timeout(BATCH_WINDOW, stream.next_raw()).await {
+                Ok(Ok((raw, state, peers))) => {
+                    watermark.observe(&state);
+                    let update = Update::from_raw(&client, raw, state, peers);
                     events.extend(apply(&mut ops, &mut media, update, &settings, self_id));
                 }
                 _ => break,
@@ -402,29 +413,103 @@ pub async fn run(
                 }
             }
         }
-        if durable {
-            // Grammers does NOT save update state on drop. Persist pts/qts/seq
-            // after the durable batch so reconnect/catch_up does not replay the
-            // same messages, unread bumps and notifications.
-            if let Err(err) = stream.sync_update_state().await {
-                tracing::warn!("could not persist the update state: {err}");
+        if !durable {
+            // The in-memory message box has already advanced past this batch.
+            // Continuing would let a later sync persist state covering work
+            // that was never committed (N-02). Drop the connection so the
+            // supervisor rebuilds it and catch_up resumes from the last
+            // durable watermark instead of skipping the failed batch.
+            //
+            // Do NOT publish `online: false`: the rebuild is immediate, and a
+            // fresh task starts believing the window is online (it only
+            // announces a transition). Telling the window "offline" here used
+            // to leave it stuck on "reconnecting" until the next network
+            // error, because the rebuilt task never announced `online: true`.
+            return;
+        }
+        // Persist the watermark of EVERY message box touched by the committed
+        // batch, not just the last one: a mixed private+channel batch must not
+        // leave the other box behind, or reconnect/catch_up replays it and
+        // double-counts unread/notifications (F-1). Grammers does NOT save
+        // update state on drop.
+        for state in watermark.into_states() {
+            if let Err(err) = session.set_update_state(state).await {
+                tracing::warn!("could not persist the update watermark: {err}");
             }
         }
         // Preservation tasks and UI events are published only for durable
         // rows. A rolled-back batch is replayed later, so its effects must not
-        // leak into the window as if it had been saved.
-        if durable {
-            spawn_media_copies(&db, &client, &session, &cache_dir, &downloads, &ui, media);
-            // Notifications also wait for durability: a rolled-back message
-            // must not ring as if it had been stored.
-            notify_new(&ui, &db, &events);
-            // Messages arriving, being read or deleted move the unread count.
-            let unread_moved = events.iter().any(changed_unread);
-            ui.send(events);
-            if unread_moved {
-                on_unread();
-            }
+        // leak into the window as if it had been saved. (The !durable case
+        // returned above, so everything below is durable by construction.)
+        spawn_media_copies(&db, &client, &session, &cache_dir, &downloads, &ui, media);
+        // Notifications also wait for durability: a rolled-back message
+        // must not ring as if it had been stored.
+        notify_new(&ui, &db, &events);
+        // Messages arriving, being read or deleted move the unread count.
+        let unread_moved = events.iter().any(changed_unread);
+        ui.send(events);
+        if unread_moved {
+            on_unread();
         }
+    }
+}
+
+/// The durable watermark carried by one raw update: the state up to and
+/// including that update, suitable for `Session::set_update_state`. Updates
+/// without a message-box change (typing, presence, …) carry no pts/qts advance
+/// and return `None`, so they never push the persisted state past committed
+/// message work.
+fn update_watermark(state: &State) -> Option<UpdateState> {
+    match state.message_box {
+        Some(MessageBox::Common { pts }) => Some(UpdateState::Primary {
+            pts,
+            date: state.date,
+            seq: state.seq,
+        }),
+        Some(MessageBox::Secondary { qts }) => Some(UpdateState::Secondary { qts }),
+        Some(MessageBox::Channel { channel_id, pts }) => {
+            Some(UpdateState::Channel { id: channel_id, pts })
+        }
+        None => None,
+    }
+}
+
+/// Accumulates the durable watermark of every message box touched by a batch.
+/// Each raw update advances exactly ONE box (or none); persisting only the
+/// last one would leave the others behind and replay them on reconnect (F-1).
+#[derive(Default)]
+struct BatchWatermark {
+    primary: Option<UpdateState>,
+    secondary: Option<UpdateState>,
+    channels: HashMap<i64, UpdateState>,
+}
+
+impl BatchWatermark {
+    fn observe(&mut self, state: &State) {
+        match update_watermark(state) {
+            Some(UpdateState::Primary { pts, date, seq }) => {
+                self.primary = Some(UpdateState::Primary { pts, date, seq });
+            }
+            Some(UpdateState::Secondary { qts }) => {
+                self.secondary = Some(UpdateState::Secondary { qts });
+            }
+            Some(UpdateState::Channel { id, pts }) => {
+                self.channels.insert(id, UpdateState::Channel { id, pts });
+            }
+            _ => {}
+        }
+    }
+
+    fn into_states(self) -> Vec<UpdateState> {
+        let mut states = Vec::new();
+        if let Some(state) = self.primary {
+            states.push(state);
+        }
+        if let Some(state) = self.secondary {
+            states.push(state);
+        }
+        states.extend(self.channels.into_values());
+        states
     }
 }
 
@@ -1846,5 +1931,45 @@ mod tests {
         assert!(message_is_fresh(now - NOTIFY_MAX_AGE_SECS, now), "the 60s boundary still rings");
         assert!(!message_is_fresh(now - NOTIFY_MAX_AGE_SECS - 1, now), "older than 60s is stale");
         assert!(message_is_fresh(now + 30, now), "a future date (clock skew) counts as fresh");
+    }
+
+    #[test]
+    fn update_watermark_maps_the_committed_message_box_state() {
+        let common = State { date: 10, seq: 20, message_box: Some(MessageBox::Common { pts: 30 }) };
+        match update_watermark(&common) {
+            Some(UpdateState::Primary { pts, date, seq }) => {
+                assert_eq!((pts, date, seq), (30, 10, 20));
+            }
+            _ => panic!("expected Primary watermark"),
+        }
+
+        let secondary = State { date: 1, seq: 2, message_box: Some(MessageBox::Secondary { qts: 7 }) };
+        assert!(matches!(update_watermark(&secondary), Some(UpdateState::Secondary { qts: 7 })));
+
+        let channel = State {
+            date: 3,
+            seq: 4,
+            message_box: Some(MessageBox::Channel { channel_id: 99, pts: 5 }),
+        };
+        assert!(matches!(update_watermark(&channel), Some(UpdateState::Channel { id: 99, pts: 5 })));
+
+        let typing = State { date: 8, seq: 9, message_box: None };
+        assert!(update_watermark(&typing).is_none(), "no message-box advance must not persist a watermark");
+    }
+
+    #[test]
+    fn mixed_batch_watermark_keeps_every_box() {
+        // F-1: a batch touching private + channel + secondary state must
+        // persist all of them, not just the last update's box.
+        let mut watermark = BatchWatermark::default();
+        watermark.observe(&State { date: 1, seq: 2, message_box: Some(MessageBox::Common { pts: 10 }) });
+        watermark.observe(&State { date: 3, seq: 4, message_box: Some(MessageBox::Channel { channel_id: 99, pts: 5 }) });
+        watermark.observe(&State { date: 5, seq: 6, message_box: Some(MessageBox::Secondary { qts: 7 }) });
+        watermark.observe(&State { date: 7, seq: 8, message_box: None });
+        let states = watermark.into_states();
+        assert!(states.iter().any(|s| matches!(s, UpdateState::Primary { pts: 10, .. })));
+        assert!(states.iter().any(|s| matches!(s, UpdateState::Secondary { qts: 7 })));
+        assert!(states.iter().any(|s| matches!(s, UpdateState::Channel { id: 99, pts: 5 })));
+        assert_eq!(states.len(), 3);
     }
 }
