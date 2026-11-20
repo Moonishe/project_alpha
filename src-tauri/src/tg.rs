@@ -1545,6 +1545,18 @@ impl Accounts {
         self.state_locked(&mut inner).await
     }
 
+    /// `login_qr`: the user picked the QR flow after the phone form (or a
+    /// rejected code). Retires the pending phone login and exports a fresh QR.
+    pub async fn login_qr(&self) -> Result<UiState, UiError> {
+        let mut inner = self.inner.lock().await;
+        let slot = self.login_slot(&mut inner);
+        // `Idle`, not `Phone`: an Idle account falls through `state_locked`
+        // into a fresh QR export instead of returning the phone form. The
+        // export's generation bump retires any poller left from an earlier QR.
+        self.ensure_account(&mut inner, &slot).login = Login::Idle;
+        self.state_locked(&mut inner).await
+    }
+
     /// The legacy single-account sign-out: the active account out of the
     /// server, out of the disk and out of the list.
     pub async fn sign_out(&self) -> Result<UiState, UiError> {

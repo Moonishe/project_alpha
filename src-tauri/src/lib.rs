@@ -170,6 +170,7 @@ pub fn run() {
             commands::submit_code,
             commands::submit_password,
             commands::back_to_phone,
+            commands::login_qr,
             commands::qr_refresh,
             commands::check_qr,
             commands::sign_out,
