@@ -1547,14 +1547,24 @@ impl Accounts {
 
     /// `login_qr`: the user picked the QR flow after the phone form (or a
     /// rejected code). Retires the pending phone login and exports a fresh QR.
+    /// The export error is returned as-is: the initial `state()` swallows it to
+    /// fall back to the phone form, but an explicit button press must say why
+    /// (e.g. Telegram refusing the embedded api_id) instead of doing nothing.
     pub async fn login_qr(&self) -> Result<UiState, UiError> {
         let mut inner = self.inner.lock().await;
+        if inner.keys.is_none() {
+            return Ok(UiState::NeedKeys);
+        }
         let slot = self.login_slot(&mut inner);
-        // `Idle`, not `Phone`: an Idle account falls through `state_locked`
-        // into a fresh QR export instead of returning the phone form. The
-        // export's generation bump retires any poller left from an earlier QR.
+        // `Idle`, not `Phone`: an Idle account exports a fresh QR instead of
+        // returning the phone form. The export's generation bump retires any
+        // poller left from an earlier QR.
         self.ensure_account(&mut inner, &slot).login = Login::Idle;
-        self.state_locked(&mut inner).await
+        let (client, session) = {
+            let connection = self.connect(&mut inner, &slot)?;
+            (connection.client.clone(), Arc::clone(&connection.session))
+        };
+        self.start_qr_login(&mut inner, &slot, &client, &session).await
     }
 
     /// The legacy single-account sign-out: the active account out of the
@@ -2266,7 +2276,12 @@ impl Accounts {
         let session = Arc::clone(&connection.session);
         match self.start_qr_login(inner, slot, &client, &session).await {
             Ok(state) => Ok(state),
-            Err(_) => Ok(UiState::NeedPhone),
+            Err(err) => {
+                // Keep the phone fallback for the automatic first screen, but
+                // leave a trace: a silent failure looks like a dead button.
+                tracing::warn!("QR export failed ({err:?}); falling back to the phone form");
+                Ok(UiState::NeedPhone)
+            }
         }
     }
 
