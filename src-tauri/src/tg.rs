@@ -211,6 +211,11 @@ struct Inner {
     /// so the update supervisor reads it atomically with the account state and
     /// stands down rather than rebuilding a connection we intentionally dropped.
     lazy: std::collections::HashSet<String>,
+    /// Handle of the live QR poll task. Aborting and awaiting it drops the
+    /// task's client/session before a rename: on Windows an open session/DB
+    /// inside the scratch account tree makes `adopt`'s rename fail with
+    /// access denied.
+    qr_task: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 
 /// What the chat commands need; cheap to clone out of the lock so network
@@ -854,6 +859,7 @@ impl Accounts {
                 adding: None,
                 unread_checked: None,
                 lazy: std::collections::HashSet::new(),
+                qr_task: None,
             }),
             app: OnceLock::new(),
             window_channel: std::sync::Mutex::new(None),
@@ -1541,6 +1547,10 @@ impl Accounts {
         // phone form the user just chose.
         self.qr_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(task) = inner.qr_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
         self.ensure_account(&mut inner, &slot).login = Login::Phone;
         self.state_locked(&mut inner).await
     }
@@ -1560,6 +1570,10 @@ impl Accounts {
         // returning the phone form. The export's generation bump retires any
         // poller left from an earlier QR.
         self.ensure_account(&mut inner, &slot).login = Login::Idle;
+        if let Some(task) = inner.qr_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
         let (client, session) = {
             let connection = self.connect(&mut inner, &slot)?;
             (connection.client.clone(), Arc::clone(&connection.session))
@@ -2351,14 +2365,21 @@ impl Accounts {
         // Bump only now, after the export succeeded: a failed export keeps
         // the previous poller (and its still-scannable QR) alive.
         let generation = self.qr_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        spawn_logged("qr-poll", qr_poll_loop(
+        // A previous poller (refresh) must be gone before this one starts:
+        // abort+await drops its client/session instead of leaving two pollers
+        // racing over the same login.
+        if let Some(previous) = inner.qr_task.take() {
+            previous.abort();
+            let _ = previous.await;
+        }
+        inner.qr_task = Some(spawn_logged("qr-poll", qr_poll_loop(
             client.clone(),
             login.token.clone(),
             Arc::clone(session),
             Arc::clone(&scanned),
             Arc::clone(&self.qr_generation),
             generation,
-        ));
+        )));
         self.ensure_account(inner, slot).login = Login::Qr {
             svg: svg.clone(),
             scanned: Arc::clone(&scanned),
@@ -2453,6 +2474,13 @@ impl Accounts {
             // both so late tasks cannot write into the moved/erased trees.
             self.bump_lifecycle(slot);
             self.bump_lifecycle(&final_slot);
+            // Also drop a live QR poller (it holds this slot's client/session):
+            // abort+await so the files inside the scratch tree are closed
+            // before the rename below.
+            if let Some(task) = inner.qr_task.take() {
+                task.abort();
+                let _ = task.await;
+            }
             // Windows refuses to rename a directory whose database is open:
             // stop the pool task first and drop the Db, then rename.
             self.disconnect(inner, slot).await;
@@ -2879,6 +2907,12 @@ impl Accounts {
         // already finished on its own.
         self.qr_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Abort+await the live poller: the generation bump only stops it at its
+        // next 3 s wake, and the erase below would hit an open session/DB.
+        if let Some(task) = inner.qr_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
         // A-C3: quiesce BEFORE erasing. Bumping the lifecycle generation makes
         // every in-flight Handle (downloads, detached media copies, picture
         // batches, album uploads) fail its `slot_is_current` re-check, and

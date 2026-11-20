@@ -160,6 +160,14 @@
 
     <p class="error" role="alert">{error}</p>
 
+    {#if keysRejected}
+      <p class="dim">
+        Telegram заблокировал встроенный ключ. Возьмите свой на
+        <span class="mono">my.telegram.org/apps</span> и вставьте через «Сменить ключи API» —
+        после этого QR и номер заработают.
+      </p>
+    {/if}
+
     <button
       type="submit"
       disabled={busy ||
