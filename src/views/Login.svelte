@@ -18,6 +18,22 @@
   /** Changing API keys erases every local account — confirm before doing it. */
   let confirmKeys = $state(false);
 
+  /** The component is gone once App switches to the main screen; a late
+   * answer must not pull the signed-in user back to a login form. */
+  let alive = true;
+  $effect(() => () => {
+    alive = false;
+  });
+
+  /** Bumped by every applied state, so results from an older generation can
+   * be told apart from the current screen and dropped. */
+  let uiGen = 0;
+
+  function applyState(next: UiState) {
+    uiGen += 1;
+    onstate(next);
+  }
+
   const title = $derived(
     login.stage === "needPhone"
       ? "Вход в Telegram"
@@ -30,33 +46,58 @@
 
   async function run(action: () => Promise<UiState>) {
     if (busy) return;
+    const gen = uiGen;
     busy = true;
     error = "";
     keysRejected = false;
     try {
       const next = await action();
+      // The screen may have been left (or moved on) while the command ran.
+      if (!alive || gen !== uiGen) return;
       code = "";
       password = "";
-      onstate(next);
+      applyState(next);
     } catch (err) {
+      if (!alive || gen !== uiGen) return;
       error = describeError(err);
       const failure = errorCode(err);
       keysRejected = failure === "API_ID_INVALID" || failure === "API_ID_PUBLISHED_FLOOD";
       // The backend dropped the pending step: resync with it.
       if (failure === "WRONG_STAGE" || failure === "PHONE_CODE_EXPIRED") {
-        api.getState().then(onstate, () => {});
+        api.getState().then(
+          (next) => {
+            if (alive && gen === uiGen) applyState(next);
+          },
+          () => {},
+        );
       }
     } finally {
       busy = false;
     }
   }
 
+  // A new login stage invalidates the leftovers of the previous screen: an
+  // error raised there, the API-key hint and a typed password. The effect
+  // fires only on an actual stage change, so an error from run() on the same
+  // screen stays visible.
+  let lastStage: LoginState["stage"] | null = null;
+  $effect(() => {
+    const stage = login.stage;
+    // The first run only remembers the stage the screen opened on.
+    if (lastStage === null) {
+      lastStage = stage;
+      return;
+    }
+    if (stage === lastStage) return;
+    lastStage = stage;
+    error = "";
+    keysRejected = false;
+    password = "";
+  });
+
   // Seconds until the on-screen QR token expires; a plain countdown, the
   // refresh itself happens when the next check brings back a fresh QR.
   let secondsLeft = $state(0);
-  // One QR check in flight at a time: the old tick could resolve after the
-  // user switched to the phone flow and drag the screen back to needQr.
-  let qrCheckBusy = false;
 
   // While a QR is on screen, poll for the scan: the backend's watcher flips
   // its flag and the next check finishes the login. The same tick advances
@@ -65,6 +106,11 @@
   $effect(() => {
     if (login.stage !== "needQr") return;
     let live = true;
+    // One QR check in flight per effect generation: the old tick could
+    // resolve after the user switched stages and drag the screen back.
+    let qrCheckBusy = false;
+    /** Consecutive check failures; a successful answer restores the count. */
+    let failures = 0;
     const left = () => Math.max(0, login.expires - Math.floor(Date.now() / 1000));
     secondsLeft = left();
     const timer = setInterval(() => {
@@ -77,9 +123,19 @@
           (next) => {
             // A late answer after leaving the QR screen (cancel/phone switch)
             // must not drag the UI back to needQr.
-            if (live) onstate(next);
+            if (!live) return;
+            failures = 0;
+            applyState(next);
           },
-          () => {},
+          () => {
+            if (!live) return;
+            failures += 1;
+            // A dead connection otherwise freezes the countdown at 0 s with
+            // no hint why the QR stops following the clock.
+            if (failures >= 3) {
+              error = "Нет связи с Telegram — код не обновляется. Проверьте сеть или прокси.";
+            }
+          },
         )
         .finally(() => {
           qrCheckBusy = false;
@@ -87,7 +143,6 @@
     }, 2000);
     return () => {
       live = false;
-      qrCheckBusy = false;
       clearInterval(timer);
     };
   });
@@ -106,7 +161,7 @@
 
 <Card {title}>
   {#if login.stage === "needQr"}
-    <div class="qr">
+    <div class="qr" role="img" aria-label="QR-код для входа в Telegram">
       <!-- The backend renders the SVG; it is our own output, not user input. -->
       {@html login.token}
     </div>
@@ -114,7 +169,11 @@
       Откройте Telegram на телефоне: Настройки → Устройства → Подключить устройство и наведите
       камеру на код.
     </p>
-    <p class="dim">Код обновится через {secondsLeft} с</p>
+    {#if login.expires > 0}
+      <p class="dim">
+        {secondsLeft === 0 ? "Обновляем код…" : `Код обновится через ${secondsLeft} с`}
+      </p>
+    {/if}
     <div class="links">
       <button class="link" type="button" disabled={busy} onclick={() => run(api.qrRefresh)}>
         Обновить код
@@ -124,67 +183,68 @@
       </button>
     </div>
   {:else}
-  <form onsubmit={submit}>
-    {#if login.stage === "needPhone"}
-      <label class="field">
-        <span>Номер телефона в международном формате</span>
-        <input
-          bind:value={phone}
-          use:focus
-          type="tel"
-          autocomplete="off"
-          placeholder="+7 900 000 00 00"
-        />
-      </label>
-    {:else if login.stage === "needCode"}
-      <p class="dim">
-        Код отправлен на {login.phone} — в приложение Telegram на другом устройстве или по SMS.
-      </p>
-      <label class="field">
-        <span>Код</span>
-        <input
-          bind:value={code}
-          use:focus
-          inputmode="numeric"
-          autocomplete="one-time-code"
-          placeholder="12345"
-        />
-      </label>
-    {:else}
-      <p class="dim">На аккаунте включена двухэтапная проверка.</p>
-      <label class="field">
-        <span>Пароль{login.hint ? ` (подсказка: ${login.hint})` : ""}</span>
-        <input bind:value={password} use:focus type="password" autocomplete="off" />
-      </label>
-    {/if}
+    <form onsubmit={submit}>
+      {#if login.stage === "needPhone"}
+        <label class="field">
+          <span>Номер телефона в международном формате</span>
+          <input
+            bind:value={phone}
+            use:focus
+            type="tel"
+            autocomplete="off"
+            placeholder="+7 900 000 00 00"
+          />
+        </label>
+      {:else if login.stage === "needCode"}
+        <p class="dim">
+          Код отправлен на {login.phone} — в приложение Telegram на другом устройстве или по SMS.
+        </p>
+        <label class="field">
+          <span>Код</span>
+          <input
+            bind:value={code}
+            use:focus
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            placeholder="12345"
+          />
+        </label>
+      {:else}
+        <p class="dim">На аккаунте включена двухэтапная проверка.</p>
+        <label class="field">
+          <span>Пароль{login.hint ? ` (подсказка: ${login.hint})` : ""}</span>
+          <input bind:value={password} use:focus type="password" autocomplete="off" />
+        </label>
+      {/if}
 
-    <p class="error" role="alert">{error}</p>
+      <button
+        type="submit"
+        disabled={busy ||
+          (login.stage === "needPhone" && phone.trim().length < 5) ||
+          (login.stage === "needCode" && code.trim().length === 0) ||
+          (login.stage === "needPassword" && password.length === 0)}
+      >
+        {busy ? "Подождите…" : login.stage === "needPhone" ? "Получить код" : "Войти"}
+      </button>
+    </form>
+  {/if}
 
-    {#if keysRejected}
-      <p class="dim">
-        Telegram заблокировал встроенный ключ. Возьмите свой на
-        <span class="mono">my.telegram.org/apps</span> и вставьте через «Сменить ключи API» —
-        после этого QR и номер заработают.
-      </p>
-    {/if}
+  <p class="error" role="alert">{error}</p>
 
-    <button
-      type="submit"
-      disabled={busy ||
-        (login.stage === "needPhone" && phone.trim().length < 5) ||
-        (login.stage === "needCode" && code.trim().length === 0) ||
-        (login.stage === "needPassword" && password.length === 0)}
-    >
-      {busy ? "Подождите…" : login.stage === "needPhone" ? "Получить код" : "Войти"}
-    </button>
-  </form>
+  {#if keysRejected}
+    <p class="dim">
+      Telegram заблокировал встроенный ключ. Возьмите свой на
+      <span class="mono">my.telegram.org/apps</span> и вставьте через «Сменить ключи API» —
+      после этого QR и номер заработают.
+    </p>
+  {/if}
 
   <div class="links">
     {#if login.stage === "needPhone"}
       <button class="link" type="button" disabled={busy} onclick={() => run(api.loginQr)}>
         Войти по QR-коду
       </button>
-    {:else}
+    {:else if login.stage !== "needQr"}
       <button class="link" type="button" disabled={busy} onclick={() => run(api.backToPhone)}>
         Другой номер
       </button>
@@ -199,7 +259,7 @@
       Сменить ключи API
     </button>
   </div>
-  {/if}
+
   {#if confirmKeys}
     <Confirm
       title="Сменить ключи API?"
