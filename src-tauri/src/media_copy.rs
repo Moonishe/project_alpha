@@ -251,10 +251,16 @@ pub async fn copy_deleted_media(
     let mut fetched: Vec<Option<grammers_client::message::Message>> =
         Vec::with_capacity(misses.len());
     for chunk in misses.chunks(100) {
-        match client.get_messages_by_id(peer, chunk).await {
+        let batch = crate::download::timed(
+            "deleted media metadata",
+            crate::download::METADATA_TIMEOUT,
+            async { Ok(client.get_messages_by_id(peer, chunk).await?) },
+        )
+        .await;
+        match batch {
             Ok(messages) => fetched.extend(messages),
             Err(err) => {
-                tracing::warn!("deleted media batch fetch failed for {peer_id}: {err}");
+                tracing::warn!("deleted media batch fetch failed for {peer_id}: {} ({})", err.message, err.code);
                 fetched.resize(fetched.len() + chunk.len(), None);
             }
         }
@@ -367,18 +373,21 @@ async fn preserve_message(
             move |media| {
                 let client = download_client.clone();
                 let partial = download_partial.clone();
-                async move { chats::download_to(&client, &media, &partial, |_| {}).await }
+                async move { chats::download_to(&client, &media, &partial, |_| {}, None).await }
             },
             move |_| {
                 let client = refresh_client.clone();
                 let expected_ext = expected_ext.clone();
                 async move {
-                    let message = client
-                        .get_messages_by_id(peer, &[id])
-                        .await?
-                        .into_iter()
-                        .next()
-                        .flatten();
+                    let message = crate::download::timed(
+                        "deleted media metadata",
+                        crate::download::METADATA_TIMEOUT,
+                        async { Ok(client.get_messages_by_id(peer, &[id]).await?) },
+                    )
+                    .await?
+                    .into_iter()
+                    .next()
+                    .flatten();
                     let Some(media) = message.and_then(|message| message.media()) else {
                         return Ok(None);
                     };

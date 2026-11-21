@@ -620,6 +620,24 @@ pub async fn message_file(
     .await
 }
 
+/// Cancels the in-flight viewer download of one file (closed viewer, switched
+/// file). Returns whether a download was actually running; a miss is fine —
+/// the file may already be cached or finished. The per-chunk timeout remains
+/// the safety net for callers that never send this.
+#[tauri::command]
+pub async fn cancel_download(
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<bool, UiError> {
+    let slot = match slot {
+        Some(slot) => slot,
+        None => tg.active_slot_name().await,
+    };
+    Ok(tg.cancel_download(&slot, peer_id, message_id))
+}
+
 #[tauri::command]
 pub async fn deleted_media_path(
     tg: State<'_, Telegram>,

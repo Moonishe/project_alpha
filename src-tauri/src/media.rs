@@ -386,8 +386,19 @@ where
 }
 
 /// Downloads `source` to `path`. The file appears under its final name only
-/// once complete, so a half-written picture is never served.
+/// once complete, so a half-written picture is never served. The whole fetch
+/// (download plus its one reference-refresh retry) is bounded: a dead
+/// connection must return the caller's thumbnail permit, not hold it forever.
 pub async fn fetch(client: &Client, source: &ImageSource, path: &Path) -> Result<(), UiError> {
+    crate::download::timed(
+        "thumbnail",
+        crate::download::THUMB_TIMEOUT,
+        fetch_inner(client, source, path),
+    )
+    .await
+}
+
+async fn fetch_inner(client: &Client, source: &ImageSource, path: &Path) -> Result<(), UiError> {
     let download_client = client.clone();
     let refresh_client = client.clone();
     let original_ext = source.ext;
