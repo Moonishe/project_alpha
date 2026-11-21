@@ -829,6 +829,10 @@ export const api = {
   /** Saves the attachment to Downloads; resolves to the saved file's path. */
   saveFile: (peerId: number, messageId: number, slot: string) =>
     invoke<string>("save_file", { slot, peerId, messageId }),
+  /** Cancels an in-flight full-file download (viewer closed / file switched).
+   *  A miss is not an error; per-chunk timeouts bound it even without this. */
+  cancelDownload: (peerId: number, messageId: number, slot?: string) =>
+    invoke<boolean>("cancel_download", { slot: slot ?? null, peerId, messageId }),
   /**
    * Starts the live event stream; envelopes arrive in batches, each tagged
    * with its account. The handler gets envelopes (not bare events) because
