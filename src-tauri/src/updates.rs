@@ -12,7 +12,6 @@ use grammers_client::{Client, InvocationError, tl};
 use grammers_client::sender::UpdatesConfiguration;
 use grammers_session::types::{PeerId, UpdateState};
 use grammers_session::updates::{MessageBox, State, UpdatesLike};
-use grammers_session::Session;
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -23,7 +22,7 @@ use crate::chats::{self, PeerSummary};
 use crate::media_copy;
 use crate::settings::Settings;
 use crate::store::Db;
-use crate::store::session::SqliteSession;
+use crate::store::session::{SqliteSession, write_update_state_in_tx};
 use crate::store::chats::{self as cache, MessageRow, Presence};
 
 /// Updates arriving within this window travel to the window as one batch,
@@ -359,54 +358,27 @@ pub async fn run(
                 _ => break,
             }
         }
-        // Coalesce ADJACENT per-peer unread bumps (a run of incoming messages
-        // costs one UPDATE). Only adjacent: a ReadInbox or mark between bumps
-        // must keep its place, or the counter would settle on a wrong value.
-        let mut merged: Vec<CacheOp> = Vec::with_capacity(ops.len());
-        for op in ops {
-            if let CacheOp::BumpUnread { peer_id, delta } = &op {
-                if let Some(CacheOp::BumpUnread { peer_id: prev, delta: sum }) = merged.last_mut() {
-                    if prev == peer_id {
-                        *sum += delta;
-                        continue;
-                    }
-                }
-            }
-            merged.push(op);
-        }
-        // One transaction for the whole batch, operations in arrival order:
-        // a burst costs one commit, not one per message. The update state is
-        // advanced only after a successful commit; otherwise the same updates
-        // are retried on the next connection instead of being skipped.
+        // Coalesce/dedup the batch's cache ops, preserving arrival order for
+        // everything that is not merged (see `coalesce_ops` for the per-type
+        // safety rules: adjacent bumps/disjoint Saves, last Read* per peer).
+        let merged = coalesce_ops(ops);
+        // The watermark of EVERY message box the batch touched (F-1: a mixed
+        // private+channel batch must not leave a box behind). Computed BEFORE
+        // the transaction so it can commit atomically with the cache ops.
+        let states = watermark.into_states();
+        // One transaction for the whole batch, operations in arrival order: a
+        // burst costs one commit, not one per message. The watermark writes
+        // ride the SAME transaction, so a rollback rewinds the state too and
+        // the same updates are retried on the next connection instead of being
+        // skipped. CRITICAL: an empty `merged` with a non-empty watermark still
+        // needs the transaction (a box advance can produce no cache op), hence
+        // `||` — not `!merged.is_empty()` alone.
         let mut durable = true;
-        if !merged.is_empty() {
+        if !merged.is_empty() || !states.is_empty() {
             match db.lock() {
-                Ok(mut conn) => match conn.transaction() {
-                    Ok(tx) => {
-                        for op in merged {
-                            // Poll updates produce their refresh HERE, after
-                            // the merge is written: the event is the re-read row.
-                            match replay(&tx, op) {
-                                Ok(mut replayed) => events.append(&mut replayed),
-                                Err(err) => {
-                                    durable = false;
-                                    tracing::warn!("update replay failed; batch rolled back: {err}");
-                                    break;
-                                }
-                            }
-                        }
-                        if durable {
-                            if let Err(err) = tx.commit() {
-                                durable = false;
-                                tracing::warn!("update batch commit failed: {err}");
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        durable = false;
-                        tracing::warn!("update batch could not start a transaction: {err}");
-                    }
-                },
+                Ok(mut conn) => {
+                    durable = commit_batch(&mut conn, merged, &states, &mut events);
+                }
                 Err(err) => {
                     durable = false;
                     tracing::warn!("update batch could not lock the database: {err}");
@@ -427,16 +399,9 @@ pub async fn run(
             // error, because the rebuilt task never announced `online: true`.
             return;
         }
-        // Persist the watermark of EVERY message box touched by the committed
-        // batch, not just the last one: a mixed private+channel batch must not
-        // leave the other box behind, or reconnect/catch_up replays it and
-        // double-counts unread/notifications (F-1). Grammers does NOT save
-        // update state on drop.
-        for state in watermark.into_states() {
-            if let Err(err) = session.set_update_state(state).await {
-                tracing::warn!("could not persist the update watermark: {err}");
-            }
-        }
+        // Transient indicators (presence/typing) collapse to the last value
+        // per peer within the batch window; every other event keeps its place.
+        dedup_ephemeral_events(&mut events);
         // Preservation tasks and UI events are published only for durable
         // rows. A rolled-back batch is replayed later, so its effects must not
         // leak into the window as if it had been saved. (The !durable case
@@ -452,6 +417,181 @@ pub async fn run(
             on_unread();
         }
     }
+}
+
+/// Replays the batch's cache ops and persists every touched message box's
+/// watermark inside ONE transaction on the already-locked connection. Returns
+/// `false` (rolling the whole transaction back) if any op, any watermark write
+/// or the commit fails: the watermark advances only together with the committed
+/// cache work, never ahead of it. `events` collects the replay-produced refresh
+/// events (poll updates); on failure the caller drops them with the batch.
+fn commit_batch(
+    conn: &mut rusqlite::Connection,
+    merged: Vec<CacheOp>,
+    states: &[UpdateState],
+    events: &mut Vec<UiEvent>,
+) -> bool {
+    let tx = match conn.transaction() {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::warn!("update batch could not start a transaction: {err}");
+            return false;
+        }
+    };
+    for op in merged {
+        // Poll updates produce their refresh HERE, after the merge is written:
+        // the event is the re-read row.
+        match replay(&tx, op) {
+            Ok(mut replayed) => events.append(&mut replayed),
+            Err(err) => {
+                tracing::warn!("update replay failed; batch rolled back: {err}");
+                return false;
+            }
+        }
+    }
+    // The watermark rides the same transaction: a failure here rolls back the
+    // ops above too (dropping `tx` without a commit rolls back).
+    for state in states {
+        if let Err(err) = write_update_state_in_tx(&tx, state) {
+            tracing::warn!("update watermark write failed; batch rolled back: {err}");
+            return false;
+        }
+    }
+    if let Err(err) = tx.commit() {
+        tracing::warn!("update batch commit failed: {err}");
+        return false;
+    }
+    true
+}
+
+/// Coalesces and deduplicates a batch's cache ops WITHOUT changing the final
+/// database state or the arrival order of anything that is not merged:
+///
+/// * adjacent per-peer `BumpUnread` bumps sum into one UPDATE (a ReadInbox or
+///   mark between bumps keeps its place — see the Read* dedup below);
+/// * adjacent `Save`s merge ONLY when their `(peer_id, id)` sets are disjoint:
+///   the upserts and the per-row preview guards are then independent, so the
+///   merged op replays identically. Same-id adjacency is kept separate (the
+///   replay-time `known` set picks a different preview guard), and an edit
+///   series is separated by its `CaptureRevision` ops, so it is NEVER merged —
+///   merging would let a later capture read a stale row and lose a version.
+/// * `ReadInbox` per peer keeps the LAST occurrence in place: it absolutely
+///   sets `unread` and clears the ghost marker, wiping every intermediate bump
+///   between the duplicates, so the final state is identical.
+/// * `ReadOutbox` per peer keeps the LAST occurrence carrying the MAX of the
+///   duplicates: the replay is `MAX(read_outbox, ?)`, so the merged value gives
+///   the same final column even if the pushes arrived out of order.
+///
+/// `LastSeen` and `Receipt` are deliberately NOT deduplicated: `note_last_seen`
+/// keeps a precise timestamp against a later fuzzy (at=0) status, so dropping
+/// an intermediate update loses it; `log_read_receipt` is an append-only spy
+/// history. `CaptureRevision`, `PollUpdate`, `MarkDeleted`/`Delete`, `Reactions`
+/// and `Archive` are never merged (order/identity sensitive).
+fn coalesce_ops(ops: Vec<CacheOp>) -> Vec<CacheOp> {
+    // Pass 1 — per-peer Read* dedup, last occurrence wins (in place).
+    let mut last_inbox: HashMap<i64, usize> = HashMap::new();
+    let mut last_outbox: HashMap<i64, (usize, i32)> = HashMap::new();
+    for (index, op) in ops.iter().enumerate() {
+        match op {
+            CacheOp::ReadInbox { peer_id, .. } => {
+                last_inbox.insert(*peer_id, index);
+            }
+            CacheOp::ReadOutbox { peer_id, max_id } => {
+                let slot = last_outbox.entry(*peer_id).or_insert((index, *max_id));
+                slot.0 = index;
+                slot.1 = slot.1.max(*max_id);
+            }
+            _ => {}
+        }
+    }
+    let mut deduped: Vec<CacheOp> = Vec::with_capacity(ops.len());
+    for (index, op) in ops.into_iter().enumerate() {
+        match &op {
+            CacheOp::ReadInbox { peer_id, .. } => {
+                if last_inbox.get(peer_id) != Some(&index) {
+                    continue;
+                }
+            }
+            CacheOp::ReadOutbox { peer_id, .. } => {
+                if let Some(&(last, max)) = last_outbox.get(peer_id) {
+                    if last != index {
+                        continue;
+                    }
+                    deduped.push(CacheOp::ReadOutbox { peer_id: *peer_id, max_id: max });
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        deduped.push(op);
+    }
+    // Pass 2 — adjacent coalescing (bumps sum; disjoint-id Saves merge).
+    let mut merged: Vec<CacheOp> = Vec::with_capacity(deduped.len());
+    for op in deduped {
+        match &op {
+            CacheOp::BumpUnread { peer_id, delta } => {
+                if let Some(CacheOp::BumpUnread { peer_id: prev, delta: sum }) = merged.last_mut() {
+                    if prev == peer_id {
+                        *sum += delta;
+                        continue;
+                    }
+                }
+            }
+            CacheOp::Save(rows) => {
+                if let Some(CacheOp::Save(prev_rows)) = merged.last_mut() {
+                    if save_keys_disjoint(prev_rows, rows) {
+                        prev_rows.extend(rows.iter().cloned());
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        merged.push(op);
+    }
+    merged
+}
+
+/// Whether two Save payloads touch no common `(peer_id, id)` row key.
+fn save_keys_disjoint(a: &[MessageRow], b: &[MessageRow]) -> bool {
+    let keys: std::collections::HashSet<(i64, i32)> =
+        a.iter().map(|row| (row.peer_id, row.id)).collect();
+    b.iter().all(|row| !keys.contains(&(row.peer_id, row.id)))
+}
+
+/// Collapses transient presence/typing indicators to their LAST value within
+/// the batch: Presence per peer, Typing per `(peer, user)` (a group has several
+/// typists — per-peer alone would drop the others). The last occurrence keeps
+/// its place; earlier duplicates are removed and every other event keeps its
+/// arrival order. These indicators are ephemeral: only the latest value can
+/// still be on screen when the batch lands, so the skipped intermediates are
+/// invisible. Message/Edited/Deleted/Read*/poll events are never touched.
+fn dedup_ephemeral_events(events: &mut Vec<UiEvent>) {
+    let mut last_presence: HashMap<i64, usize> = HashMap::new();
+    let mut last_typing: HashMap<(i64, i64), usize> = HashMap::new();
+    for (index, event) in events.iter().enumerate() {
+        match event {
+            UiEvent::Presence { peer_id, .. } => {
+                last_presence.insert(*peer_id, index);
+            }
+            UiEvent::Typing { peer_id, user_id, .. } => {
+                last_typing.insert((*peer_id, *user_id), index);
+            }
+            _ => {}
+        }
+    }
+    let mut index = 0;
+    events.retain(|event| {
+        let keep = match event {
+            UiEvent::Presence { peer_id, .. } => last_presence.get(peer_id) == Some(&index),
+            UiEvent::Typing { peer_id, user_id, .. } => {
+                last_typing.get(&(*peer_id, *user_id)) == Some(&index)
+            }
+            _ => true,
+        };
+        index += 1;
+        keep
+    });
 }
 
 /// The durable watermark carried by one raw update: the state up to and
@@ -1971,5 +2111,207 @@ mod tests {
         assert!(states.iter().any(|s| matches!(s, UpdateState::Secondary { qts: 7 })));
         assert!(states.iter().any(|s| matches!(s, UpdateState::Channel { id: 99, pts: 5 })));
         assert_eq!(states.len(), 3);
+    }
+
+    /// (a) The critical trap: an empty `merged` with a non-empty watermark (a
+    /// box advance that produced no cache op) must STILL run the transaction
+    /// and persist the state. `commit_batch` is the exact tx body `run` uses.
+    #[test]
+    fn empty_batch_with_a_watermark_still_commits_the_state() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let states = vec![
+            UpdateState::Primary { pts: 30, date: 10, seq: 20 },
+            UpdateState::Channel { id: 99, pts: 5 },
+        ];
+        let mut events = Vec::new();
+        assert!(commit_batch(&mut conn, Vec::new(), &states, &mut events));
+        assert!(events.is_empty());
+        let (pts, date, seq): (i64, i64, i64) = conn
+            .query_row("SELECT pts, date, seq FROM update_state", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((pts, date, seq), (30, 10, 20));
+        let channel_pts: i64 = conn
+            .query_row("SELECT pts FROM channel_state WHERE peer_id = 99", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(channel_pts, 5);
+    }
+
+    /// (b) The batch and its watermark are atomic: a failing op rolls back BOTH
+    /// the cache work and the watermark advance (the state stays at the last
+    /// durable value, so catch_up replays the failed batch instead of skipping).
+    #[test]
+    fn batch_and_watermark_roll_back_together() {
+        let db = store::open(":memory:").unwrap();
+        {
+            let mut conn = db.lock().unwrap();
+            cache::save_dialogs(&mut conn, 0, &[dialog(7, 0)], false).unwrap();
+            // A durable starting watermark the failed batch must not pass.
+            let tx = conn.transaction().unwrap();
+            write_update_state_in_tx(&tx, &UpdateState::Primary { pts: 1, date: 1, seq: 1 })
+                .unwrap();
+            tx.commit().unwrap();
+            // Failpoint: a receipt inside the batch aborts the transaction.
+            conn.execute_batch(
+                "CREATE TRIGGER fail_receipt BEFORE INSERT ON read_receipts
+                 WHEN NEW.max_id = 2 BEGIN SELECT RAISE(ABORT, 'replay failpoint'); END;",
+            )
+            .unwrap();
+        }
+        let mut conn = db.lock().unwrap();
+        let ops = coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id: 7, max_id: 1 },
+            CacheOp::Receipt { peer_id: 7, max_id: 1, at: 10 },
+            CacheOp::ReadOutbox { peer_id: 7, max_id: 2 },
+            CacheOp::Receipt { peer_id: 7, max_id: 2, at: 11 },
+        ]);
+        let states = vec![UpdateState::Primary { pts: 99, date: 99, seq: 99 }];
+        let mut events = Vec::new();
+        assert!(!commit_batch(&mut conn, ops, &states, &mut events));
+        let read_outbox: i32 = conn
+            .query_row("SELECT read_outbox FROM dialogs WHERE peer_id = 7", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(read_outbox, 0, "the first ReadOutbox rolls back with the failing op");
+        assert_eq!(cache::read_receipts(&conn, 7, 10).unwrap().len(), 0);
+        let pts: i64 = conn.query_row("SELECT pts FROM update_state", [], |r| r.get(0)).unwrap();
+        assert_eq!(pts, 1, "the watermark rolls back to the last durable value, not 99");
+    }
+
+    /// (c) Presence/Typing dedup keeps the LAST value per peer (Typing per
+    /// peer+user, so a group's other typists survive); order of the rest holds.
+    #[test]
+    fn ephemeral_event_dedup_keeps_the_last_per_peer() {
+        let presence = |peer_id: i64, kind: &'static str| UiEvent::Presence {
+            peer_id,
+            presence: Presence { kind, at: 0 },
+        };
+        let typing = |peer_id: i64, user_id: i64, action: &'static str| UiEvent::Typing {
+            peer_id,
+            user_id,
+            action,
+        };
+        let mut events = vec![
+            presence(7, "online"),
+            typing(7, 7, "typing"),
+            presence(8, "online"),
+            typing(9, 100, "typing"),
+            presence(7, "offline"),
+            typing(7, 7, "cancel"),
+            typing(9, 200, "voice"),
+            UiEvent::Connection { online: true },
+        ];
+        dedup_ephemeral_events(&mut events);
+        let presences: Vec<(i64, &'static str)> = events
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::Presence { peer_id, presence } => Some((*peer_id, presence.kind)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(presences, vec![(8, "online"), (7, "offline")]);
+        let typings: Vec<(i64, i64, &'static str)> = events
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::Typing { peer_id, user_id, action } => Some((*peer_id, *user_id, *action)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typings, vec![(9, 100, "typing"), (7, 7, "cancel"), (9, 200, "voice")]);
+        assert!(matches!(events.last(), Some(UiEvent::Connection { online: true })));
+        assert_eq!(events.len(), 6);
+    }
+
+    /// (d) Coalescing adjacent Saves must not reorder a deletion mark: the
+    /// later Save of a deleted id keeps the row flagged (anti-delete), and the
+    /// disjoint new-message Saves still merge into one.
+    #[test]
+    fn coalescing_saves_preserves_anti_delete_order() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        cache::save_dialogs(&mut conn, 0, &[dialog(7, 0)], false).unwrap();
+        let ops = vec![
+            CacheOp::Save(vec![row(1, "v1")]),
+            CacheOp::Save(vec![row(2, "two")]),
+            CacheOp::MarkDeleted { peer_id: Some(7), ids: vec![1] },
+            CacheOp::Save(vec![MessageRow { text: "v2".into(), ..row(1, "v1") }]),
+        ];
+        let merged = coalesce_ops(ops);
+        assert_eq!(merged.len(), 3, "the two disjoint new Saves merge; the mark keeps its place");
+        assert!(matches!(&merged[0], CacheOp::Save(rows) if rows.len() == 2));
+        assert!(matches!(&merged[1], CacheOp::MarkDeleted { .. }));
+        assert!(matches!(&merged[2], CacheOp::Save(rows) if rows.len() == 1));
+        let tx = conn.transaction().unwrap();
+        for op in merged {
+            replay(&tx, op).unwrap();
+        }
+        tx.commit().unwrap();
+        let one = cache::get_message(&conn, 7, 1).unwrap();
+        assert!(one.deleted, "the deleted row stays flagged despite the later Save");
+        assert_eq!(one.text, "v2", "the later edit's text still lands");
+        assert!(!cache::get_message(&conn, 7, 2).unwrap().deleted);
+    }
+
+    /// An edit series is separated by CaptureRevision ops, so coalescing never
+    /// merges it — every intermediate version is still captured in order.
+    #[test]
+    fn coalescing_never_merges_an_edit_series_across_capture_revision() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let ops = vec![
+            CacheOp::Save(vec![row(1, "v1")]),
+            CacheOp::CaptureRevision { peer_id: 7, message_id: 1, new_text: "v2".into(), new_entities: Vec::new() },
+            CacheOp::Save(vec![row(1, "v2")]),
+            CacheOp::CaptureRevision { peer_id: 7, message_id: 1, new_text: "v3".into(), new_entities: Vec::new() },
+            CacheOp::Save(vec![row(1, "v3")]),
+        ];
+        let merged = coalesce_ops(ops);
+        assert_eq!(merged.len(), 5, "an edit series is never coalesced");
+        let tx = conn.transaction().unwrap();
+        for op in merged {
+            replay(&tx, op).unwrap();
+        }
+        tx.commit().unwrap();
+        let revs = cache::load_revisions(&conn, 7, 1).unwrap();
+        assert_eq!(revs.len(), 2);
+        assert_eq!(revs[0].text, "v2", "newest first");
+        assert_eq!(revs[1].text, "v1");
+    }
+
+    /// ReadInbox keeps the last absolute count; ReadOutbox keeps the MAX even
+    /// when pushes arrive out of order; the bumps around a dropped ReadInbox
+    /// merge — and the final state matches replaying every op in order.
+    #[test]
+    fn read_dedup_keeps_the_last_inbox_and_the_max_outbox() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        cache::save_dialogs(&mut conn, 0, &[dialog(7, 0)], false).unwrap();
+        let ops = vec![
+            CacheOp::BumpUnread { peer_id: 7, delta: 1 },
+            CacheOp::ReadInbox { peer_id: 7, still_unread: 5 },
+            CacheOp::BumpUnread { peer_id: 7, delta: 1 },
+            CacheOp::ReadInbox { peer_id: 7, still_unread: 2 },
+            CacheOp::ReadOutbox { peer_id: 7, max_id: 9 },
+            CacheOp::ReadOutbox { peer_id: 7, max_id: 4 },
+        ];
+        let merged = coalesce_ops(ops);
+        assert_eq!(merged.len(), 3);
+        assert!(matches!(&merged[0], CacheOp::BumpUnread { delta: 2, .. }));
+        assert!(matches!(&merged[1], CacheOp::ReadInbox { still_unread: 2, .. }));
+        assert!(matches!(&merged[2], CacheOp::ReadOutbox { max_id: 9, .. }));
+        let tx = conn.transaction().unwrap();
+        for op in merged {
+            replay(&tx, op).unwrap();
+        }
+        tx.commit().unwrap();
+        let unread: i32 = conn
+            .query_row("SELECT unread FROM dialogs WHERE peer_id = 7", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(unread, 2);
+        let read_outbox: i32 = conn
+            .query_row("SELECT read_outbox FROM dialogs WHERE peer_id = 7", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(read_outbox, 9, "the max wins even though 4 arrived last");
     }
 }
