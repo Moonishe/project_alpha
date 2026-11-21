@@ -2009,7 +2009,7 @@ pub async fn send_voice(
     // needs 'static — recordings are a few MB at most, so unlike file
     // uploads this copy is cheap.
     let recording = bytes.to_vec();
-    let converted = tauri::async_runtime::spawn_blocking(move || crate::voice::convert(&recording))
+    let converted = tauri::async_runtime::spawn_blocking(move || crate::voice::convert(recording))
         .await
         .map_err(UiError::internal)??;
     let peer = resolve_peer(&handles, peer_id).await?;
