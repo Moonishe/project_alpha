@@ -55,7 +55,7 @@ describe("Login QR scan with a cloud password", () => {
     expect(view.container.textContent).toContain("подсказка: подсказка");
     // The QR countdown belongs to the QR screen only.
     expect(view.container.textContent).not.toContain("Код обновится");
-    expect(view.container.textContent).not.toContain("Обновляем код");
+    expect(view.container.textContent).not.toContain("Код истёк");
 
     // The QR interval is gone: no further checks are made.
     const checks = callsOf("check_qr").length;
@@ -85,7 +85,7 @@ describe("Login QR scan with a cloud password", () => {
     check.resolve(qrState());
     await settle();
 
-    expect(document.body.textContent).toContain("Обновляем код…");
+    expect(document.body.textContent).toContain("Код истёк — обновится автоматически…");
     expect(document.body.textContent).not.toContain("Код обновится через 0 с");
   });
 });
