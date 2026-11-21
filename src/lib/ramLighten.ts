@@ -9,6 +9,11 @@ export type WindowBounds = { firstId: number; lastId: number };
  * placeholder is pure heap weight; releasing it keeps the id, text and deleted
  * flags intact (quotes, selection and anti-delete still work) and MessageImage
  * fetches the real picture when the row scrolls back in.
+ *
+ * `margin` is counted in ARRAY POSITIONS, not Telegram id deltas: personal-chat
+ * ids are sparse (gaps of thousands between neighbours), so subtracting ids
+ * pushed rows that sit right next to the window outside the margin and dropped
+ * their previews early. The window is located by index instead.
  */
 export function offWindowStrippedIds<
   T extends {
@@ -19,13 +24,19 @@ export function offWindowStrippedIds<
   },
 >(messages: readonly T[], bounds: WindowBounds, margin: number): number[] {
   const { firstId, lastId } = bounds;
+  // Index of the window's edges within the loaded array. -1 when an edge id is
+  // not loaded (the caller always passes ids from this array, so this is only a
+  // safe fallback): the keep-range then collapses and off-window rows release.
+  const firstIndex = messages.findIndex((message) => message.id === firstId);
+  const lastIndex = messages.findIndex((message) => message.id === lastId);
   const ids: number[] = [];
-  for (const message of messages) {
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
     if (!message.stripped) continue;
     // For a deleted photo whose media was not preserved, the embedded stripped
     // JPEG is the last-resort visual: MessageImage cannot refetch it, so keep it.
     if (message.deleted && !message.mediaPath) continue;
-    if (message.id < firstId - margin || message.id > lastId + margin) ids.push(message.id);
+    if (index < firstIndex - margin || index > lastIndex + margin) ids.push(message.id);
   }
   return ids;
 }

@@ -1094,14 +1094,22 @@ export function invalidateMessageMedia(peerId: number, messageId: number, slot =
 
 /** Decodes an image at its drawn size instead of the natural (≤800px) size,
  * so WebView2's decoded bitmap stays small (a 160px avatar drawn at 42px costs
- * ~7KB, not ~100KB). Falls back to the asset URL when createImageBitmap is
- * unavailable. The caller revokes the returned object URL on cleanup. */
+ * ~7KB, not ~100KB). Returns the asset URL unchanged when it is already at or
+ * below the drawn size, or when createImageBitmap is unavailable. The caller
+ * revokes the result on cleanup only when it is a `blob:` object URL. */
 export async function sizedImageUrl(assetUrl: string, widthPx: number): Promise<string> {
   if (typeof createImageBitmap !== "function" || widthPx <= 0) return assetUrl;
   try {
     const response = await fetch(assetUrl);
     const blob = await response.blob();
     const bitmap = await createImageBitmap(blob);
+    // Already at or below the drawn size: a re-encode would only trade a compact
+    // WebP/JPEG for a fatter PNG blob and cost a canvas allocation. Hand back the
+    // asset URL untouched (no blob is created, so nothing new enters the LRU).
+    if (widthPx >= bitmap.width) {
+      bitmap.close();
+      return assetUrl;
+    }
     // Downscale only: never upscale past the source, or a high-DPI target would
     // grow the bitmap beyond the ≤800px thumbnail (a net memory increase).
     const scale = Math.min(1, widthPx / bitmap.width);

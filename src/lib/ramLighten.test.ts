@@ -44,4 +44,25 @@ describe("off-window stripped release", () => {
     expect(list.map((row) => row.text)).toEqual(["message 1", "message 2", "message 3"]);
     expect(list.every((row) => row.stripped === "AAAA")).toBe(true);
   });
+
+  it("measures the margin by array index, not by Telegram id gaps", () => {
+    // Sparse personal-chat ids: 100 → 105 → 100000. The old id-delta margin
+    // (firstId - margin) released id 100 even though it sits one position from
+    // the window; the index margin keeps it. Window = indices 1..2 (105..100000).
+    const list = [
+      { id: 100, stripped: "AAAA" },
+      { id: 105, stripped: "BBBB" },
+      { id: 100000, stripped: "CCCC" },
+      { id: 100001, stripped: "DDDD" },
+      { id: 900000, stripped: "EEEE" },
+      { id: 900001, stripped: "FFFF", deleted: true, mediaPath: null },
+    ];
+    // margin 1 → keep indices 0..3; release index 4 (id 900000). Index 5 is a
+    // deleted photo with no preserved media: its only visual is never released.
+    expect(offWindowStrippedIds(list, { firstId: 105, lastId: 100000 }, 1)).toEqual([900000]);
+    // margin 0 keeps exactly the two window rows despite the huge id gaps.
+    expect(offWindowStrippedIds(list, { firstId: 105, lastId: 100000 }, 0)).toEqual([
+      100, 100001, 900000,
+    ]);
+  });
 });
