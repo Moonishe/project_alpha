@@ -205,7 +205,7 @@ describe("preserved media without dimensions opens from the UI (N-10)", () => {
     });
     await settle();
 
-    click('.message[data-key="1"] button.file-icon');
+    click('.message[data-key="1"] button.voice-play');
     await settle();
 
     expect(callsOf("deleted_media_path")).toHaveLength(1);
