@@ -117,6 +117,7 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        crate::mem::wake();
         return;
     }
     let Some(config) = app.config().app.windows.first() else {
@@ -127,6 +128,7 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
         if let Ok(window) = builder.build() {
             let _ = window.show();
             let _ = window.set_focus();
+            crate::mem::wake();
         }
     }
 }

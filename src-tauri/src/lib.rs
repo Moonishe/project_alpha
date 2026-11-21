@@ -163,13 +163,23 @@ pub fn run() {
                     let _ = window.destroy();
                 } else {
                     let _ = window.show();
+                    mem::wake();
                 }
             }
             Ok(())
         })
         .on_window_event(|window, event| match event {
-            tauri::WindowEvent::Resized(_) => webview::on_resized(window),
-            tauri::WindowEvent::Destroyed => webview::on_destroyed(window),
+            tauri::WindowEvent::Resized(_) => {
+                webview::on_resized(window);
+                // Restore from minimize fires Resized: wake the title task
+                // so it leaves its tray pause promptly (it re-checks visibility).
+                mem::wake();
+            }
+            tauri::WindowEvent::Destroyed => {
+                webview::on_destroyed(window);
+                // Window gone: let the title task re-evaluate and park at once.
+                mem::wake();
+            }
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
