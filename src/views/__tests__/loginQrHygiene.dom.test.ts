@@ -50,7 +50,7 @@ describe("Login state hygiene across stages", () => {
     await view.rerender({ state: passwordState, onstate });
     await settle();
 
-    expect(screen.getByRole("alert").textContent).toBe("");
+    expect(screen.queryByRole("alert")).toBeNull();
     expect(view.container.textContent).not.toContain("my.telegram.org/apps");
     expect(screen.getByRole("heading", { name: "Облачный пароль" })).toBeTruthy();
   });
@@ -92,6 +92,28 @@ describe("Login state hygiene across stages", () => {
     await settle();
 
     const again = view.container.querySelector("input[type=password]") as HTMLInputElement;
+    expect(again.value).toBe("");
+  });
+
+  it("clears a code typed on a previous screen", async () => {
+    const onstate = vi.fn<(next: UiState) => void>();
+    const view = render(Login, {
+      props: { state: { stage: "needCode", phone: "+7 900 000 00 00" }, onstate },
+    });
+    await settle();
+
+    const input = view.container.querySelector("input[inputmode=numeric]") as HTMLInputElement;
+    expect(input).not.toBeNull();
+    await fireEvent.input(input, { target: { value: "12345" } });
+    expect(input.value).toBe("12345");
+
+    // A different screen, then the code form again: the draft is gone.
+    await view.rerender({ state: { stage: "needPassword", hint: null }, onstate });
+    await settle();
+    await view.rerender({ state: { stage: "needCode", phone: "+7 900 000 00 00" }, onstate });
+    await settle();
+
+    const again = view.container.querySelector("input[inputmode=numeric]") as HTMLInputElement;
     expect(again.value).toBe("");
   });
 });

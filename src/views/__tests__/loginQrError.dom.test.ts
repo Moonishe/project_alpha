@@ -94,6 +94,36 @@ describe("Login QR screen error reporting", () => {
     expect(screen.getByRole("img", { name: "QR-код для входа в Telegram" })).toBeTruthy();
   });
 
+  it("clears the dead-connection hint once a poll succeeds on the same stage", async () => {
+    const failing = [
+      deferredInvoke<UiState>("check_qr"),
+      deferredInvoke<UiState>("check_qr"),
+      deferredInvoke<UiState>("check_qr"),
+    ];
+    const onstate = vi.fn<(next: UiState) => void>();
+    render(Login, { props: { state: qrState(), onstate } });
+    await settle();
+
+    for (let round = 0; round < failing.length; round += 1) {
+      await vi.advanceTimersByTimeAsync(2000);
+      failing[round].reject({ code: "NETWORK", message: "offline" });
+      await settle();
+    }
+    expect(screen.getByRole("alert").textContent).toBe(
+      "Нет связи с Telegram — код не обновляется. Проверьте сеть или прокси.",
+    );
+
+    // The connection comes back while the stage stays needQr: the hint has to
+    // expire on its own, without waiting for a stage change.
+    const recovered = deferredInvoke<UiState>("check_qr");
+    await vi.advanceTimersByTimeAsync(2000);
+    recovered.resolve(qrState());
+    await settle();
+
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(onstate).toHaveBeenCalledTimes(1);
+  });
+
   it("restores the failure counter after a successful poll", async () => {
     const checks = [
       deferredInvoke<UiState>("check_qr"),
@@ -112,7 +142,7 @@ describe("Login QR screen error reporting", () => {
       checks[round].reject({ code: "NETWORK", message: "offline" });
       await settle();
     }
-    expect(screen.getByRole("alert").textContent).toBe("");
+    expect(screen.queryByRole("alert")).toBeNull();
 
     // A success breaks the streak, so the next two failures stay quiet.
     await vi.advanceTimersByTimeAsync(2000);
@@ -125,7 +155,7 @@ describe("Login QR screen error reporting", () => {
       checks[round].reject({ code: "NETWORK", message: "offline" });
       await settle();
     }
-    expect(screen.getByRole("alert").textContent).toBe("");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("hides the countdown when the expiry is unknown", async () => {

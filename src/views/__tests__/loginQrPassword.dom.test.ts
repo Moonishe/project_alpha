@@ -65,6 +65,9 @@ describe("Login QR scan with a cloud password", () => {
 
   it("replaces the stale countdown with the refresh notice once it hits zero", async () => {
     const onstate = vi.fn<(next: UiState) => void>();
+    // The tick fires a poll: answer it honestly so the component never sees
+    // an undefined state while the countdown is being asserted.
+    const check = deferredInvoke<UiState>("check_qr");
     render(Login, {
       props: {
         state: {
@@ -78,6 +81,9 @@ describe("Login QR scan with a cloud password", () => {
     await settle();
 
     await vi.advanceTimersByTimeAsync(2000);
+    expect(callsOf("check_qr")).toHaveLength(1);
+    check.resolve(qrState());
+    await settle();
 
     expect(document.body.textContent).toContain("Обновляем код…");
     expect(document.body.textContent).not.toContain("Код обновится через 0 с");

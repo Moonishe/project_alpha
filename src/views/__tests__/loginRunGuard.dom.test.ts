@@ -21,14 +21,6 @@ function qrState(): QrState {
   };
 }
 
-const me = {
-  id: 42,
-  name: "Алёна",
-  username: "alena",
-  phone: "+7 900 000 00 00",
-  photoId: null,
-};
-
 beforeEach(() => {
   vi.useFakeTimers();
 });
@@ -39,32 +31,32 @@ afterEach(() => {
 });
 
 describe("Login command guard after leaving the screen", () => {
-  it("drops a pending backToPhone answer once the QR scan signed the user in", async () => {
+  it("does not let an in-flight poll override the command the user waits for", async () => {
     const check = deferredInvoke<UiState>("check_qr");
     const back = deferredInvoke<UiState>("back_to_phone");
     const onstate = vi.fn<(next: UiState) => void>();
-    const view = render(Login, { props: { state: qrState(), onstate } });
+    render(Login, { props: { state: qrState(), onstate } });
     await settle();
 
-    // The user asks for the phone form; the backend has not answered yet.
+    // A poll is already in flight when the user asks for the phone form.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(callsOf("check_qr")).toHaveLength(1);
     await fireEvent.click(screen.getByRole("button", { name: "Войти по номеру" }));
     await settle();
     expect(callsOf("back_to_phone")).toHaveLength(1);
 
-    // Meanwhile the scan completes: App navigates to Main and unmounts Login.
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(callsOf("check_qr")).toHaveLength(1);
-    check.resolve({ stage: "ready", me });
+    // The poll answers first. Applying it would bump the generation and make
+    // run() drop the command's own (valid) answer, so it must be ignored.
+    check.resolve(qrState());
     await settle();
-    expect(onstate).toHaveBeenCalledWith({ stage: "ready", me });
-    view.unmount();
-    await settle();
+    expect(onstate).not.toHaveBeenCalled();
+    expect(screen.getByRole("img", { name: "QR-код для входа в Telegram" })).toBeTruthy();
 
-    // The stale answer must not pull the signed-in user back to the form.
+    // The command's answer is still applied normally.
     back.resolve({ stage: "needPhone" });
     await settle();
     expect(onstate).toHaveBeenCalledTimes(1);
-    expect(onstate).not.toHaveBeenCalledWith({ stage: "needPhone" });
+    expect(onstate).toHaveBeenCalledWith({ stage: "needPhone" });
   });
 
   it("drops a pending backToPhone answer after the component is destroyed", async () => {
