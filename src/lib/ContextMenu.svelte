@@ -107,8 +107,10 @@
   onblur={closeMenu}
   onresize={closeMenu}
 />
-<!-- `capture`: scrolling anywhere, in any pane, dismisses the menu. -->
-<svelte:document onpointerdowncapture={(event) => !box?.contains(event.target as Node) && closeMenu()} onscrollcapture={closeMenu} />
+<!-- `capture`: a USER scroll (wheel/touch) dismisses the menu. Not the `scroll`
+     event: the chat writes scrollTop programmatically (windowing anchor, auto-pin,
+     incoming messages), which fired `scroll` and instantly closed the menu. -->
+<svelte:document onpointerdowncapture={(event) => !box?.contains(event.target as Node) && closeMenu()} onwheelcapture={closeMenu} ontouchmovecapture={closeMenu} />
 
 {#if contextMenu.items.length > 0 || contextMenu.strip}
   <div class="menu" role="menu" tabindex="-1" bind:this={box} style:left="{left}px" style:top="{top}px" onkeydown={handleKeydown}>

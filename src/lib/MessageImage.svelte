@@ -236,18 +236,22 @@
   bind:this={box}
   style:aspect-ratio={cover ? undefined : `${message.imageW || 320} / ${message.imageH || 240}`}
   style:width={cover ? undefined : `${width}px`}
-  disabled={wanted && !failed && (!onopen || (!src && !playable))}
+  disabled={wanted && !failed && !onopen && !src && !playable}
   onclick={() => {
     if (failed) {
-      // A failed download was terminal before: reconnecting no longer helps.
-      // Retry in place instead of requiring the whole chat to remount.
-      failed = false;
-      src = null;
-      originalSrc = null;
-      asked = true;
-      retry += 1;
+      // A failed preview no longer blocks opening: a playable file opens in the
+      // viewer (which fetches it itself); a photo retries its thumbnail in place.
+      if (playable && onopen) {
+        onopen(originalSrc ?? src ?? "");
+      } else {
+        failed = false;
+        src = null;
+        originalSrc = null;
+        asked = true;
+        retry += 1;
+      }
     } else if (!wanted) asked = true;
-    else if (src || playable) onopen?.(originalSrc ?? src ?? "");
+    else if (onopen) onopen(originalSrc ?? src ?? "");
   }}
 >
   {#if loops && loopSrc}
