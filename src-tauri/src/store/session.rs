@@ -223,28 +223,82 @@ impl SqliteSession {
     }
 
     fn store_peers(&self, peers: &[PeerInfo]) -> Result<()> {
+        // Phase 1 — cache lock ONLY, never conn. Drop peers whose merge would
+        // not change a persistent column. The cache holds write-through MERGED
+        // entries, so its `hash`/`subtype` match the DB row: a no-op merge here
+        // is a no-op write in phase 2. The cache guard is released before conn
+        // is locked, preserving the strict conn→cache order (no cache→conn
+        // nesting anywhere).
+        let dirty: Vec<PeerInfo> = {
+            let cache = self.cache()?;
+            peers
+                .iter()
+                .filter(|peer| {
+                    let peer = *peer;
+                    let Some(id) = peer.id().bot_api_dialog_id() else {
+                        // No numeric id (self-user sentinel): keep the original
+                        // path so phase 2 resolves it exactly as before.
+                        return true;
+                    };
+                    match cache.peers.get(&id) {
+                        // Absent from the cache: must resolve and write through.
+                        None => true,
+                        Some(existing) => {
+                            // self_id must always track a self peer, even when
+                            // the row itself would not change.
+                            if matches!(peer, PeerInfo::User { is_self: Some(true), .. })
+                                && cache.self_id != Some(id)
+                            {
+                                return true;
+                            }
+                            let mut probe = existing.clone();
+                            probe.extend_info(peer);
+                            !persistent_eq(&probe, existing)
+                        }
+                    }
+                })
+                .cloned()
+                .collect()
+        };
+        if dirty.is_empty() {
+            return Ok(());
+        }
+
+        // Phase 2 — conn→cache, exactly as before. A parallel store_peers must
+        // not commit a newer merge and then have this older one overwrite the
+        // cache, so the conn guard stays held through the write-through update.
         let mut conn = self.conn()?;
-        let mut merged_list = Vec::with_capacity(peers.len());
+        let mut merged_list = Vec::with_capacity(dirty.len());
         {
             let tx = conn.transaction()?;
-            for peer in peers {
+            for peer in &dirty {
                 // Fields already known must survive an update that lacks them.
-                let merged = match read_peer(&tx, peer.id())? {
-                    Some(mut existing) => {
-                        existing.extend_info(peer);
-                        existing
+                let existing = read_peer(&tx, peer.id())?;
+                let merged = match &existing {
+                    Some(existing) => {
+                        let mut merged = existing.clone();
+                        merged.extend_info(peer);
+                        merged
                     }
                     None => peer.clone(),
                 };
-                write_peer(&tx, &merged)?;
+                // `hash` + `subtype` are the only columns besides peer_id, so
+                // when the merge leaves them equal to the stored row the
+                // INSERT OR REPLACE would be a no-op: skip the write. Any doubt
+                // counts as a change (never skip a real access_hash update).
+                let changed = match &existing {
+                    Some(before) => !persistent_eq(&merged, before),
+                    None => true,
+                };
+                if changed {
+                    write_peer(&tx, &merged)?;
+                }
                 merged_list.push(merged);
             }
             tx.commit()?;
         }
-        // Write-through UNDER the conn guard: a parallel store_peers must
-        // not commit a newer merge and then have this older one overwrite
-        // the cache. (No path holds cache→conn nested, so this order is
-        // deadlock-free.)
+        // Write-through UNDER the conn guard (conn→cache). self_id is refreshed
+        // for every self peer even when its write was skipped above.
         let mut cache = self.cache()?;
         for info in merged_list {
             if let Some(id) = info.id().bot_api_dialog_id() {
@@ -480,6 +534,15 @@ fn subtype_of(peer: &PeerInfo) -> Option<u8> {
             ChannelKind::Community => COMMUNITY,
         }),
     }
+}
+
+/// Whether two peer infos agree on every persistent column of `peer_info`
+/// (`hash` = the access hash, and `subtype`). `peer_id` is the row key and is
+/// assumed equal. `extend_info` is an or-assign over auth/bot/is_self/kind, and
+/// those map onto exactly these two columns, so equality here means a
+/// `write_peer` would not change the stored row.
+fn persistent_eq(a: &PeerInfo, b: &PeerInfo) -> bool {
+    a.auth().map(PeerAuth::hash) == b.auth().map(PeerAuth::hash) && subtype_of(a) == subtype_of(b)
 }
 
 fn channel_kind(subtype: u8) -> Option<ChannelKind> {
@@ -997,6 +1060,178 @@ mod tests {
             assert_eq!(session.load(4, &key_b), Some((99, 0)));
             assert_eq!(session.load(2, &key_b), Some((42, 3)));
         });
+    }
+
+    /// Counts every `write_peer` (INSERT OR REPLACE fires AFTER INSERT) so a
+    /// no-op `cache_peers` can be proven to issue zero writes.
+    fn install_peer_write_counter(session: &SqliteSession) {
+        session.conn().unwrap().execute_batch(
+            "CREATE TABLE peer_write_log (n INTEGER);
+             INSERT INTO peer_write_log VALUES (0);
+             CREATE TRIGGER count_peer_writes AFTER INSERT ON peer_info
+             BEGIN
+                 UPDATE peer_write_log SET n = n + 1;
+             END;",
+        )
+        .unwrap();
+    }
+
+    fn peer_write_count(session: &SqliteSession) -> i64 {
+        session
+            .conn()
+            .unwrap()
+            .query_row("SELECT n FROM peer_write_log", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn repeated_cache_peers_issues_no_database_writes() {
+        block_on(async {
+            let session = SqliteSession::load(store::open(":memory:").unwrap()).unwrap();
+            install_peer_write_counter(&session);
+            let peers = vec![
+                PeerInfo::User {
+                    id: 1,
+                    auth: Some(PeerAuth::from_hash(10)),
+                    bot: Some(false),
+                    is_self: Some(false),
+                },
+                PeerInfo::Channel {
+                    id: 2,
+                    auth: Some(PeerAuth::from_hash(20)),
+                    kind: Some(ChannelKind::Megagroup),
+                },
+            ];
+            session.cache_peers(peers.clone()).await.unwrap();
+            assert_eq!(peer_write_count(&session), 2, "first store writes both peers");
+
+            // Identical peers: phase 1 finds them clean and returns before any
+            // conn lock or transaction.
+            session.cache_peers(peers.clone()).await.unwrap();
+            assert_eq!(peer_write_count(&session), 2, "repeated store writes nothing");
+
+            // A partial update carrying no new persistent field is also clean.
+            session
+                .cache_peers(vec![
+                    PeerInfo::User { id: 1, auth: None, bot: None, is_self: None },
+                    PeerInfo::Channel { id: 2, auth: None, kind: None },
+                ])
+                .await
+                .unwrap();
+            assert_eq!(peer_write_count(&session), 2, "no-op partial merge writes nothing");
+            // The known access hashes survived in the cache.
+            assert_eq!(
+                session.peer(user(1)).await.unwrap().unwrap().auth(),
+                Some(PeerAuth::from_hash(10))
+            );
+        });
+    }
+
+    #[test]
+    fn partial_merge_with_a_new_auth_hash_is_written() {
+        block_on(async {
+            let session = SqliteSession::load(store::open(":memory:").unwrap()).unwrap();
+            install_peer_write_counter(&session);
+            session
+                .cache_peer(PeerInfo::User {
+                    id: 1,
+                    auth: Some(PeerAuth::from_hash(10)),
+                    bot: None,
+                    is_self: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(peer_write_count(&session), 1);
+
+            // Same peer, new access hash: must be written, not skipped.
+            session
+                .cache_peer(PeerInfo::User {
+                    id: 1,
+                    auth: Some(PeerAuth::from_hash(99)),
+                    bot: None,
+                    is_self: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(peer_write_count(&session), 2, "a changed hash forces a write");
+            assert_eq!(
+                session.peer(user(1)).await.unwrap(),
+                Some(PeerInfo::User {
+                    id: 1,
+                    auth: Some(PeerAuth::from_hash(99)),
+                    bot: None,
+                    is_self: None,
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn self_id_is_refreshed_even_when_the_write_is_skipped() {
+        block_on(async {
+            let session = SqliteSession::load(store::open(":memory:").unwrap()).unwrap();
+            let me = PeerInfo::User {
+                id: 7,
+                auth: Some(PeerAuth::from_hash(70)),
+                bot: Some(false),
+                is_self: Some(true),
+            };
+            session.cache_peer(me.clone()).await.unwrap();
+            assert_eq!(session.cache().unwrap().self_id, Some(7));
+
+            // Force the stale state the guard defends against: the self peer is
+            // cached and its row is unchanged, but self_id was lost.
+            session.cache().unwrap().self_id = None;
+            install_peer_write_counter(&session);
+            session.cache_peer(me.clone()).await.unwrap();
+            assert_eq!(session.cache().unwrap().self_id, Some(7), "self_id is restored");
+            assert_eq!(peer_write_count(&session), 0, "the unchanged row is not rewritten");
+            assert_eq!(session.peer(PeerId::self_user()).await.unwrap(), Some(me));
+        });
+    }
+
+    #[test]
+    fn concurrent_stores_keep_the_cache_consistent_with_the_database() {
+        use std::sync::Arc;
+        let session = Arc::new(SqliteSession::load(store::open(":memory:").unwrap()).unwrap());
+        // Seed a known value so a stale cache overwrite would be detectable.
+        session
+            .store_peers(&[PeerInfo::User {
+                id: 1,
+                auth: Some(PeerAuth::from_hash(5)),
+                bot: None,
+                is_self: None,
+            }])
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for hash in [11i64, 22, 33, 44] {
+            let session = Arc::clone(&session);
+            handles.push(std::thread::spawn(move || {
+                session
+                    .store_peers(&[PeerInfo::User {
+                        id: 1,
+                        auth: Some(PeerAuth::from_hash(hash)),
+                        bot: None,
+                        is_self: None,
+                    }])
+                    .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        // The conn guard is held through the cache update, so the last writer
+        // to commit is also the last to fill the cache: memory must match the
+        // DB exactly (no stale overwrite, no deadlock).
+        let db_auth = read_peer(&session.conn().unwrap(), user(1))
+            .unwrap()
+            .unwrap()
+            .auth();
+        let cache_auth = session.peer_cached(user(1)).unwrap().unwrap().auth();
+        assert_eq!(cache_auth, db_auth, "cache must not diverge from the committed row");
+        assert_ne!(cache_auth, Some(PeerAuth::from_hash(5)), "a concurrent store won");
     }
 
     #[test]
