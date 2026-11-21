@@ -59,8 +59,18 @@ pub(crate) fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Op
         return Some(target);
     }
     std::fs::create_dir_all(target.parent()?).ok()?;
-    // A partial copy must never be served as a preserved attachment. Unique
-    // per attempt so two concurrent preserves of the same id cannot collide.
+    // Cache files are write-once immutable (unique partial + rename), so the
+    // preserved copy can share the source's bytes instead of duplicating them:
+    // a hard link is O(1), costs no extra disk space, and is atomic per call.
+    // On NTFS removing the cache original later leaves this link's data alive
+    // in deleted_media/, which is exactly the anti-delete guarantee.
+    if std::fs::hard_link(&source, &target).is_ok() {
+        return Some(target);
+    }
+    // Fallback when linking fails (cross-device, an unsupported filesystem, or
+    // the target appeared in a concurrent race): the original copy+rename. A
+    // partial copy must never be served as a preserved attachment. Unique per
+    // attempt so two concurrent preserves of the same id cannot collide.
     let partial = media::unique_partial(&target);
     if std::fs::copy(&source, &partial).is_err() || std::fs::rename(&partial, &target).is_err() {
         let _ = std::fs::remove_file(&partial);
@@ -534,6 +544,44 @@ mod tests {
         let preserved = preserve_from_cache(&dir, 8, 4).expect("the full file is preserved");
         assert_eq!(preserved, target_path(&dir, 8, 4, "mp4"));
         assert_eq!(std::fs::read(&preserved).unwrap(), b"full video");
+    }
+
+    /// Anti-delete survival: the preserved file must outlive the cache original.
+    /// Cache files are write-once immutable, so `preserve_from_cache` hard-links
+    /// them when the filesystem allows; removing the source then leaves the
+    /// link (and its bytes) intact in `deleted_media/`. The copy fallback
+    /// survives the same removal, so this holds on every filesystem.
+    #[test]
+    fn preserved_link_survives_source_removal() {
+        let dir = temp_cache("link-survive");
+        let source = dir.join("files").join("7_5.mp4");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let bytes = b"immutable cached media bytes";
+        std::fs::write(&source, bytes).unwrap();
+
+        let preserved = preserve_from_cache(&dir, 7, 5).expect("the cached file is preserved");
+        assert_eq!(preserved, target_path(&dir, 7, 5, "mp4"));
+        assert_eq!(std::fs::read(&preserved).unwrap(), bytes);
+
+        // Where the platform exposes the inode, prove the bytes are shared by a
+        // hard link rather than duplicated by the copy fallback.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&source).unwrap().ino(),
+                std::fs::metadata(&preserved).unwrap().ino(),
+                "preserve must hard-link the immutable cache file, not copy it"
+            );
+        }
+
+        // The cache trimmer removes the original; the preserved file must keep
+        // the bytes alive (on NTFS a hard link holds the data after remove_file).
+        std::fs::remove_file(&source).unwrap();
+        assert!(preserved.is_file(), "the preserved file survives the source removal");
+        assert_eq!(std::fs::read(&preserved).unwrap(), bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

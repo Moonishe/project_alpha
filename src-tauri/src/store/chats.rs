@@ -1160,6 +1160,31 @@ pub fn sync_history_page_bounded(
     sync_history_page_inner(conn, save, peer_id, before_id, limit, rows, Some(snapshot_upper))
 }
 
+/// The edit-detection snapshot of one cached message: only the columns the
+/// revision capture compares and archives (`text`, `entities`, `date`), read
+/// by primary key through a cached statement. Entities decode exactly like
+/// [`map_message_row`] (malformed JSON falls back to empty), so the edit noise
+/// filter is identical to the full-row lookup this replaces — without paying
+/// for the other 25 columns and their reactions/web/poll JSON parses.
+fn revision_snapshot(
+    conn: &Connection,
+    peer_id: i64,
+    id: i32,
+) -> rusqlite::Result<Option<(String, Vec<Entity>, i64)>> {
+    conn.prepare_cached("SELECT text, entities, date FROM messages WHERE peer_id = ?1 AND id = ?2")?
+        .query_row(params![peer_id, id], |row| {
+            let text: String = row.get(0)?;
+            let entities_json: String = row.get(1)?;
+            let date: i64 = row.get(2)?;
+            Ok((
+                text,
+                serde_json::from_str(&entities_json).unwrap_or_default(),
+                date,
+            ))
+        })
+        .optional()
+}
+
 fn sync_history_page_inner(
     conn: &mut Connection,
     save: bool,
@@ -1192,15 +1217,18 @@ fn sync_history_page_inner(
     // the live CaptureRevision path. Everything runs in this outer tx.
     let saved_at = unix_now();
     for row in rows {
-        if let Some(old) = get_message_checked(&tx, row.peer_id, row.id)? {
-            if old.text != row.text || old.entities != row.entities {
+        // Only text/entities/date are needed to detect and archive an edit, so
+        // read just those by primary key instead of decoding the full 28-column
+        // row (and its reactions/web/poll JSON). The noise filter is unchanged.
+        if let Some((text, entities, date)) = revision_snapshot(&tx, row.peer_id, row.id)? {
+            if text != row.text || entities != row.entities {
                 save_revision(
                     &tx,
                     row.peer_id,
                     row.id,
-                    &old.text,
-                    &to_json(&old.entities),
-                    old.date,
+                    &text,
+                    &to_json(&entities),
+                    date,
                     saved_at,
                 )?;
             }

@@ -300,17 +300,14 @@ impl Resampler {
 /// Streams one input, of any container symphonia probes, to the OGG/Opus
 /// voice format. Returns `VOICE_CONVERT_FAILED` for anything it cannot
 /// transcode; the UI maps that to a generic "voice unavailable".
-pub fn convert(input: &[u8]) -> Result<ConvertedVoice, UiError> {
+pub fn convert(input: Vec<u8>) -> Result<ConvertedVoice, UiError> {
     convert_inner(input).map_err(|message| UiError::new("VOICE_CONVERT_FAILED", message))
 }
 
-fn convert_inner(input: &[u8]) -> Result<ConvertedVoice, String> {
-    // Symphonia's stream type owns a 'static source, so the input is taken
-    // by value; this one copy is the whole cost of opening it.
-    let mss = MediaSourceStream::new(
-        Box::new(Cursor::new(input.to_vec())),
-        Default::default(),
-    );
+fn convert_inner(input: Vec<u8>) -> Result<ConvertedVoice, String> {
+    // Symphonia's stream type owns a 'static source. Taking the input by value
+    // moves the caller's buffer straight into the cursor — no second copy.
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(input)), Default::default());
     let mut hint = Hint::new();
     // Recordings arrive as audio/webm; the mkv demuxer only probes in when
     // hinted (its EBML marker is shared by formats nobody would send).
@@ -523,7 +520,7 @@ mod tests {
                 0.5 * (std::f32::consts::TAU * 440.0 * t).sin()
             }
         });
-        let out = convert(&stream).expect("converts the generated stream");
+        let out = convert(stream).expect("converts the generated stream");
         assert_eq!(out.waveform.len(), 100);
         // The silent head stays silent (margin around the mid boundary for
         // codec delay/ringing).
@@ -622,7 +619,7 @@ mod tests {
 
     #[test]
     fn convert_roundtrips_a_generated_stream() {
-        let out = convert(&generated_voice()).expect("converts the generated stream");
+        let out = convert(generated_voice()).expect("converts the generated stream");
         assert_eq!(out.duration, 2);
         assert!(out.ogg.starts_with(b"OggS"), "output is not an OGG stream");
         assert_eq!(out.waveform.len(), 100);
@@ -633,7 +630,7 @@ mod tests {
         // 2 s exactly on a frame boundary: the last page granule must be the
         // real sample count + pre-skip, NOT inflated by an extra 20 ms silent
         // frame (the old finish() always appended one → granule 2.02 s).
-        let out = convert(&generated_voice()).expect("converts the generated stream");
+        let out = convert(generated_voice()).expect("converts the generated stream");
         let mut reader = ogg::PacketReader::new(Cursor::new(out.ogg));
         let mut pre_skip = 0u64;
         let mut last_granule = 0u64;
