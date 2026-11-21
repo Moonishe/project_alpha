@@ -6,14 +6,61 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 import { forgetMediaUrls } from "../../lib/ipc";
+import { settings } from "../../lib/settings.svelte";
 import { click, mountChat, query, settle } from "../../lib/test-setup/chat";
 import { makeMessage } from "../../lib/test-setup/fixtures";
 import { callsOf, stubCommand } from "../../lib/test-setup/tauri";
+
+// MessageImage only learns that a bubble scrolled near the viewport through an
+// IntersectionObserver, and the global stub is inert: install a controllable
+// one and fire its near/far callbacks on demand (same pattern as
+// src/lib/__tests__/messageImage.dom.test.ts).
+type IO = {
+  cb: IntersectionObserverCallback;
+  opts: IntersectionObserverInit;
+  targets: Element[];
+};
+const ios: IO[] = [];
+class TestIO {
+  cb: IntersectionObserverCallback;
+  opts: IntersectionObserverInit;
+  targets: Element[] = [];
+  constructor(cb: IntersectionObserverCallback, opts: IntersectionObserverInit = {}) {
+    this.cb = cb;
+    this.opts = opts;
+    ios.push(this);
+  }
+  observe(el: Element) {
+    this.targets.push(el);
+  }
+  unobserve() {}
+  disconnect() {
+    this.targets = [];
+  }
+  takeRecords() {
+    return [];
+  }
+}
+function fire(rootMargin: string, isIntersecting: boolean) {
+  for (const io of ios) {
+    if (io.opts.rootMargin === rootMargin && io.targets.length) {
+      io.cb(
+        io.targets.map((target) => ({ target, isIntersecting }) as IntersectionObserverEntry),
+        io as unknown as IntersectionObserver,
+      );
+    }
+  }
+}
 
 // The URL cache is module-level and keyed by slot:peerId:messageId; every
 // test here reuses slot 111 / message 1, so clear it like clearCache does.
 beforeEach(() => {
   forgetMediaUrls();
+  ios.length = 0;
+  vi.stubGlobal("IntersectionObserver", TestIO);
+  // Pictures load by themselves (the default); a previous test switching
+  // autoload off must not make the inline bubble wait for a click.
+  settings.autoloadImages = true;
 });
 
 /** A TTL/burn row the backend preserved: no thumbnail dims, not playable. */
@@ -31,7 +78,7 @@ function preservedMedia(overrides: Parameters<typeof makeMessage>[1] = {}) {
 }
 
 describe("preserved media without dimensions opens from the UI (N-10)", () => {
-  it("opens a preserved photo through deleted_media_path, not a download", async () => {
+  it("opens a preserved photo inline through deleted_media_path, not a download", async () => {
     stubCommand("deleted_media_path", () => "C:/kept/photo.jpg");
     mountChat({
       slot: "111",
@@ -39,10 +86,21 @@ describe("preserved media without dimensions opens from the UI (N-10)", () => {
     });
     await settle();
 
-    const open = query('.message[data-key="1"] button.file-icon') as HTMLButtonElement;
+    // No thumbnail dimensions: the row must still be an inline picture bubble
+    // (MessageImage), not the "Сохранено · показать в папке" file card.
+    expect(query('.message[data-key="1"] button.file-icon')).toBeNull();
+    const open = query('.message[data-key="1"] button.image') as HTMLButtonElement;
     expect(open).not.toBeNull();
-    expect(open.disabled).toBe(false);
-    expect(open.getAttribute("aria-label")).toContain("Открыть");
+    // The preserved thumbnail has not been read yet, so the bubble waits.
+    expect(open.disabled).toBe(true);
+
+    // Scrolling the bubble near the viewport is what makes MessageImage load
+    // the preserved copy (the inert global stub never fires by itself).
+    fire("400px", true);
+    await vi.waitFor(() => expect(open.disabled).toBe(false));
+    expect(query('.message[data-key="1"] button.image img')?.getAttribute("src")).toBe(
+      "C:/kept/photo.jpg",
+    );
 
     open.click();
     await settle();
@@ -53,6 +111,7 @@ describe("preserved media without dimensions opens from the UI (N-10)", () => {
     expect(callsOf("message_file")).toHaveLength(0);
     expect(callsOf("save_file")).toHaveLength(0);
     expect(query(".viewer img")?.getAttribute("src")).toBe("C:/kept/photo.jpg");
+    expect(query(".viewer-state.error")).toBeNull();
   });
 
   it("plays a preserved video the WebView flagged as unplayable", async () => {
@@ -70,15 +129,66 @@ describe("preserved media without dimensions opens from the UI (N-10)", () => {
     });
     await settle();
 
-    click('.message[data-key="1"] button.file-icon');
+    // Playable media needs no poster fetch, so the inline bubble is clickable
+    // straight away and no file card is drawn.
+    expect(query('.message[data-key="1"] button.file-icon')).toBeNull();
+    const open = query('.message[data-key="1"] button.image') as HTMLButtonElement;
+    expect(open).not.toBeNull();
+    expect(open.disabled).toBe(false);
+
+    open.click();
     await settle();
 
     expect(callsOf("deleted_media_path")).toHaveLength(1);
     expect(callsOf("message_file")).toHaveLength(0);
+    expect(callsOf("save_file")).toHaveLength(0);
     const video = query(".viewer video");
     expect(video).not.toBeNull();
     expect(video?.getAttribute("src")).toBe("C:/kept/clip.mp4");
     // The local copy is offered for playback instead of the format refusal.
+    expect(query(".viewer-state.error")).toBeNull();
+  });
+
+  it("renders a live TTL photo inline instead of the file card", async () => {
+    stubCommand("message_image", () => "asset://ttl.jpg");
+    mountChat({
+      slot: "111",
+      cached: [
+        makeMessage(1, {
+          text: "",
+          kind: "photo",
+          ephemeral: true,
+          deleted: false,
+          deletedAt: null,
+          imageW: 0,
+          imageH: 0,
+          mediaPath: null,
+        }),
+      ],
+    });
+    await settle();
+
+    // No dimensions and nothing preserved: only the ephemeral flag can put the
+    // picture inline; the file card must not appear.
+    expect(query('.message[data-key="1"] button.file-icon')).toBeNull();
+    const open = query('.message[data-key="1"] button.image') as HTMLButtonElement;
+    expect(open).not.toBeNull();
+
+    fire("400px", true);
+    await vi.waitFor(() => expect(open.disabled).toBe(false));
+    expect(query('.message[data-key="1"] button.image img')?.getAttribute("src")).toBe(
+      "asset://ttl.jpg",
+    );
+
+    open.click();
+    await settle();
+
+    // A live TTL picture is not preserved locally: it opens from its thumbnail
+    // and never touches the deleted-media store or the save command.
+    expect(callsOf("deleted_media_path")).toHaveLength(0);
+    expect(callsOf("message_file")).toHaveLength(0);
+    expect(callsOf("save_file")).toHaveLength(0);
+    expect(query(".viewer img")?.getAttribute("src")).toBe("asset://ttl.jpg");
     expect(query(".viewer-state.error")).toBeNull();
   });
 

@@ -295,6 +295,22 @@
     return message.imageW > 0 && message.imageH > 0;
   }
 
+  /** Visual media that renders inline (MessageImage) instead of a file card.
+   *  Normal media carries dims; TTL/ephemeral media has none (describe gates
+   *  it) but still plays — a preserved copy locally, live TTL once save_ttl
+   *  lifts the download gate. Without this every self-destructing photo /
+   *  video / round fell into the "Сохранено · показать в папке" card. */
+  function inlineMedia(message: Message): boolean {
+    if (hasImage(message)) return true;
+    const visual =
+      message.kind === "photo" ||
+      message.kind === "video" ||
+      message.kind === "round" ||
+      message.kind === "gif";
+    if (!visual) return false;
+    return (message.deleted && !!message.mediaPath) || !!message.ephemeral;
+  }
+
   /** Has a bubble to join to a run (stickers and service lines do not). */
   function bubbled(message: Message): boolean {
     return message.kind !== "service" && !(message.kind === "sticker" && hasImage(message));
@@ -413,15 +429,34 @@
   $effect(() => {
     rowObserver = new ResizeObserver((entries) => {
       let changed = false;
+      // T10 scroll-anchor: windowing spacers use estimated heights until a row
+      // is first measured. When a row ABOVE the viewport grows (72 → real), the
+      // content below it shifts down; without compensation the view jumps toward
+      // newer messages while the user scrolls up. Anchor by the summed delta of
+      // the rows that sit above the current scroll position.
+      let deltaAbove = 0;
+      const top = scroller ? scroller.scrollTop : 0;
+      const idxByKey = new Map<number, number>();
+      const cum: number[] = [0];
+      items.forEach((it, i) => {
+        idxByKey.set(it.key, i);
+        cum.push(cum[i] + rowH(it.key));
+      });
       for (const entry of entries) {
         const key = Number((entry.target as HTMLElement).dataset.key);
         const h = entry.contentRect.height;
-        if (Number.isFinite(key) && h > 0 && rowHeights.get(key) !== h) {
+        const prev = rowHeights.get(key) ?? EST_ROW_H;
+        if (Number.isFinite(key) && h > 0 && prev !== h) {
+          const idx = idxByKey.get(key);
+          if (idx !== undefined && cum[idx] < top) deltaAbove += h - prev;
           rowHeights.set(key, h);
           changed = true;
         }
       }
-      if (changed) rowHeights = new Map(rowHeights);
+      if (changed) {
+        rowHeights = new Map(rowHeights);
+        if (deltaAbove !== 0 && scroller) scroller.scrollTop = top + deltaAbove;
+      }
     });
     return () => rowObserver?.disconnect();
   });
@@ -2063,7 +2098,7 @@
 
         {#if message.kind === "service"}
           <p class="note service" class:deleted={itemDeleted}>
-            <span>{message.text || kindLabel(message.kind)}{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}</span>
+            <span>{message.text || kindLabel(message.kind)}{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}</span>
           </p>
         {:else if message.kind === "sticker" && hasImage(message)}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -2079,7 +2114,7 @@
             class:out={item.out}
           >
             <MessageImage {message} />
-            <span class="meta">{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{formatTime(message.date)}{@render ticks(message)}</span>
+            <span class="meta">{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{formatTime(message.date)}{@render ticks(message)}</span>
           </div>
         {:else if message.kind === "poll" && message.poll}
           {@const poll = message.poll}
@@ -2172,12 +2207,12 @@
               <span class="poll-total">Проголосовало: {formatCount(poll.totalVoters)}</span>
             {/if}
             <span class="meta"
-              >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+              >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
             >
           </div>
         {:else}
-          {@const pictures = item.parts.filter(hasImage)}
-          {@const files = item.parts.filter((part) => !hasImage(part) && part.kind !== "text")}
+          {@const pictures = item.parts.filter(inlineMedia)}
+          {@const files = item.parts.filter((part) => !inlineMedia(part) && part.kind !== "text")}
           {@const reacts = shownReactions(item.parts.find((part) => part.reactions.length > 0)?.reactions ?? [])}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <div
@@ -2343,16 +2378,16 @@
                       {/each}
                     </div>
                     <span class="meta"
-                      >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+                      >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
                     >
                   </div>
                 {:else}<span class="meta"
-                  >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+                  >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
                 >{/if}
               </div>
             {:else}
               <span class="meta"
-                >{#if itemDeleted}<span class="deleted-chip">удалено</span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+                >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
               >
             {/if}
           </div>
@@ -2674,12 +2709,14 @@
   }
 
   .deleted-chip {
+    display: inline-flex;
+    align-items: center;
     margin-right: 5px;
-    padding: 1px 4px;
-    border: 1px solid currentColor;
-    border-radius: 4px;
-    font-size: 10px;
-    line-height: 1;
+    color: var(--text-dim);
+    vertical-align: -2px;
+  }
+  .deleted-chip svg {
+    display: block;
   }
 
   /* TTL chip: tinted accent so it reads differently from the grey "удалено". */
@@ -2736,6 +2773,10 @@
   .messages {
     height: 100%;
     overflow-y: auto;
+    /* The windowing ResizeObserver compensates scrollTop itself when a row
+       above the viewport is measured. Disable Chromium's native scroll
+       anchoring so the two do not both shift the view (double compensation). */
+    overflow-anchor: none;
   }
 
   /* On a wide window the conversation stays a readable column in the

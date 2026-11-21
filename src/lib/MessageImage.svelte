@@ -234,7 +234,7 @@
   class:cover
   class:round={message.kind === "round"}
   bind:this={box}
-  style:aspect-ratio={cover ? undefined : `${message.imageW} / ${message.imageH}`}
+  style:aspect-ratio={cover ? undefined : `${message.imageW || 320} / ${message.imageH || 240}`}
   style:width={cover ? undefined : `${width}px`}
   disabled={wanted && !failed && (!onopen || (!src && !playable))}
   onclick={() => {
