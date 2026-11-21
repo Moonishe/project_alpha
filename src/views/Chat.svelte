@@ -572,6 +572,20 @@
     viewer = null;
   }
 
+  // Closing / switching the viewer cancels the previous full-file download so
+  // its permit returns immediately (the backend also bounds it by timeout).
+  let lastViewerFile: { peer: number; id: number } | null = null;
+  $effect(() => {
+    const cur = viewer?.message
+      ? { peer: viewer.message.peerId, id: viewer.message.id }
+      : null;
+    const prev = lastViewerFile;
+    if (prev && (!cur || cur.id !== prev.id || cur.peer !== prev.peer)) {
+      void api.cancelDownload(prev.peer, prev.id, accountSlot);
+    }
+    lastViewerFile = cur;
+  });
+
   async function view(message: Message, thumbnail: string) {
     // One sound at a time: opening the fullscreen viewer silences the inline
     // voice player and round video note.
