@@ -64,8 +64,16 @@
   // another account on top of existing ones. Only in the second case does
   // "Отменить" make sense — it drops the pending slot and returns to the
   // account that was active before "Добавить аккаунт".
+  //
+  // Only a stage change refetches the list: QR polling replaces the whole
+  // state object every couple of seconds with the same stage, and those
+  // ticks must not hammer accounts_list.
+  let accountsStage: UiState["stage"] | null = null;
   $effect(() => {
-    if (ui === null || ui.stage === "needKeys" || ui.stage === "ready") return;
+    const stage = ui?.stage ?? null;
+    if (stage === accountsStage) return;
+    accountsStage = stage;
+    if (stage === null || stage === "needKeys" || stage === "ready") return;
     api.accountsList().then(
       (list) => (hasAccounts = list.length > 0),
       () => {},

@@ -13,6 +13,9 @@
   let password = $state("");
   let busy = $state(false);
   let error = $state("");
+  /** Connection hint from the QR poller. Kept apart from run()'s errors so a
+   * recovered poll can clear it without touching a command's message. */
+  let pollError = $state("");
   /** Telegram rejected the API keys themselves: offer to re-enter them. */
   let keysRejected = $state(false);
   /** Changing API keys erases every local account — confirm before doing it. */
@@ -66,7 +69,8 @@
       if (failure === "WRONG_STAGE" || failure === "PHONE_CODE_EXPIRED") {
         api.getState().then(
           (next) => {
-            if (alive && gen === uiGen) applyState(next);
+            // Never let the resync override a command that is still in flight.
+            if (alive && gen === uiGen && !busy) applyState(next);
           },
           () => {},
         );
@@ -91,7 +95,9 @@
     if (stage === lastStage) return;
     lastStage = stage;
     error = "";
+    pollError = "";
     keysRejected = false;
+    code = "";
     password = "";
   });
 
@@ -115,7 +121,11 @@
     secondsLeft = left();
     const timer = setInterval(() => {
       secondsLeft = left();
-      if (qrCheckBusy) return;
+      // A user command is in flight: the backend has already committed to its
+      // answer, so a poll sent now would only race that answer. `busy` is read
+      // inside the timer callback, not in the effect body, so it is not
+      // tracked as a dependency.
+      if (qrCheckBusy || busy) return;
       qrCheckBusy = true;
       api
         .checkQr()
@@ -125,6 +135,10 @@
             // must not drag the UI back to needQr.
             if (!live) return;
             failures = 0;
+            // The connection is back: the poll hint expires on its own.
+            pollError = "";
+            // The command's answer is authoritative; just drop this poll.
+            if (busy) return;
             applyState(next);
           },
           () => {
@@ -133,7 +147,7 @@
             // A dead connection otherwise freezes the countdown at 0 s with
             // no hint why the QR stops following the clock.
             if (failures >= 3) {
-              error = "Нет связи с Telegram — код не обновляется. Проверьте сеть или прокси.";
+              pollError = "Нет связи с Telegram — код не обновляется. Проверьте сеть или прокси.";
             }
           },
         )
@@ -229,7 +243,13 @@
     </form>
   {/if}
 
-  <p class="error" role="alert">{error}</p>
+  {#if error}
+    <p class="error" role="alert">{error}</p>
+  {/if}
+
+  {#if pollError}
+    <p class="error" role="alert">{pollError}</p>
+  {/if}
 
   {#if keysRejected}
     <p class="dim">

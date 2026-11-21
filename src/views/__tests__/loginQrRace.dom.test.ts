@@ -49,4 +49,26 @@ describe("Login QR polling after leaving the QR screen", () => {
     expect(view.container.querySelector("input[type=tel]")).not.toBeNull();
     expect(view.container.textContent).not.toContain("Код обновится");
   });
+
+  it("drops a check_qr answer that arrives after the component is destroyed", async () => {
+    const state: UiState = {
+      stage: "needQr",
+      token: "<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+      expires: Math.floor(Date.now() / 1000) + 60,
+    };
+    const check = deferredInvoke<UiState>("check_qr");
+    const onstate = vi.fn<(next: UiState) => void>();
+    const view = render(Login, { props: { state, onstate } });
+    await settle();
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(callsOf("check_qr")).toHaveLength(1);
+
+    view.unmount();
+    await settle();
+
+    check.resolve(state);
+    await settle();
+    expect(onstate).not.toHaveBeenCalled();
+  });
 });
