@@ -90,3 +90,24 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# Local forks of grammers-mtproto and grammers-mtsender (both 0.12.0) that add
+# server-salt persistence to speed up reconnects with a reused auth_key:
+#   * grammers-mtproto: `Encrypted` exposes `current_salt()` / `time_offset()`.
+#   * grammers-mtsender: `connect_with_auth_and_salt` seeds them on reconnect and
+#     `SenderPool` persists them through the optional `ConnectionParams::salt_store`.
+# grammers-session is NOT forked: the app's `store::session::SqliteSession`
+# implements the new `SaltStore` trait directly. Minimal diffs live in
+# vendor/grammers-mtproto and vendor/grammers-mtsender (copied from the 0.12.0
+# registry sources). Remove this section to fall back to upstream behavior.
+[patch.crates-io]
+grammers-mtproto = { path = "vendor/grammers-mtproto" }
+grammers-mtsender = { path = "vendor/grammers-mtsender" }
+# The vendored grammers-mtproto fork is a workspace member so its unit tests
+# (including the salt self-healing tests) run under `cargo test --lib`.
+# grammers-mtsender stays a plain path patch: its integration-test dev-deps
+# (e.g. socks5-server) are not needed here and not vendored.
+[workspace]
+members = ["vendor/grammers-mtproto"]
+# Run the fork's unit tests (salt self-healing) under the same `cargo test --lib`.
+default-members = [".", "vendor/grammers-mtproto"]
