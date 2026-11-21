@@ -273,6 +273,8 @@
     loading: boolean;
     error: string;
   } | null>(null);
+  /** Local message-info card opened from the context menu. */
+  let messageInfo = $state<Message | null>(null);
 
   let scroller = $state<HTMLDivElement>();
   let content = $state<HTMLDivElement>();
@@ -1350,6 +1352,7 @@
       action: () => onforward(item.parts.map((part) => part.id)),
     });
     items.push({ label: "Выделить", icon: "select", action: () => toggleSelect(item) });
+    items.push({ label: "Информация", icon: "info", action: () => (messageInfo = first) });
     items.push({ label: "Удалить", icon: "delete", danger: true, action: () => askDelete(item) });
     const burnable = item.parts.filter(
       (part) => part.ephemeral && (part.outgoing || dialog.kind !== "channel"),
@@ -2127,6 +2130,9 @@
     } else if (revisionsOverlay) {
       event.stopImmediatePropagation();
       revisionsOverlay = null;
+    } else if (messageInfo) {
+      event.stopImmediatePropagation();
+      messageInfo = null;
     } else if (foreignLayerOpen()) {
       // A menu, Confirm, picker, recorder… closes itself with this key.
       return;
@@ -2838,6 +2844,34 @@
           {/each}
         </div>
       {/if}
+    </div>
+  </div>
+{/if}
+
+{#if messageInfo}
+  <div class="revisions" role="dialog" aria-label="Информация о сообщении">
+    <button class="revisions-backdrop" aria-label="Закрыть" onclick={() => (messageInfo = null)}></button>
+    <div class="revisions-box">
+      <div class="revisions-head">
+        <h2>Информация</h2>
+        <button class="ghost" onclick={() => (messageInfo = null)}>Закрыть</button>
+      </div>
+      <div class="msg-info">
+        <div class="msg-info-row"><span>Отправитель</span><b>{messageInfo.senderName || (messageInfo.outgoing ? "Вы" : "—")}</b></div>
+        <div class="msg-info-row"><span>Дата</span><b>{formatDay(messageInfo.date)} · {formatTime(messageInfo.date)}</b></div>
+        <div class="msg-info-row"><span>ID</span><b>{messageInfo.id}</b></div>
+        <div class="msg-info-row"><span>Тип</span><b>{kindLabel(messageInfo.kind)}</b></div>
+        {#if messageInfo.fileSize > 0}
+          <div class="msg-info-row"><span>Размер</span><b>{formatFileSize(messageInfo.fileSize)}</b></div>
+        {/if}
+        {#if messageInfo.duration > 0}
+          <div class="msg-info-row"><span>Длительность</span><b>{formatDuration(messageInfo.duration)}</b></div>
+        {/if}
+        <div class="msg-info-row"><span>Изменено</span><b>{messageInfo.edited ? "да" : "нет"}</b></div>
+        {#if messageInfo.fwdName}
+          <div class="msg-info-row"><span>Переслано от</span><b>{messageInfo.fwdName}</b></div>
+        {/if}
+      </div>
     </div>
   </div>
 {/if}
@@ -4281,6 +4315,26 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+
+  .msg-info {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .msg-info-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+    font-size: 13px;
+  }
+  .msg-info-row span {
+    color: var(--text-dim);
+  }
+  .msg-info-row b {
+    font-weight: 600;
+    text-align: right;
+    word-break: break-word;
   }
 
   .revision {

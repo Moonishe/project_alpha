@@ -538,7 +538,9 @@
       infoId = null;
       setDock(true);
     } else {
-      setDock(!(dockWanted && active.kind !== "saved"));
+      // On wide screens the header opens the info column; it is closed only by
+      // the panel's own ✕, so clicking the header never hides the info.
+      setDock(true);
       if (active.kind === "saved") infoId = active.id;
     }
   }
