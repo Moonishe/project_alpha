@@ -1267,6 +1267,12 @@ fn trim_live_messages_except(
     if requested.is_empty() {
         return trim_live_messages(conn, peer_id, cap);
     }
+    // Fast path BEFORE building marks / counting exempt rows: when ALL live
+    // rows fit the cap, live-minus-exempt <= cap-exempt = other_cap, so the
+    // impl below would delete nothing. The early exit is conservative.
+    if live_message_count(conn, peer_id)? <= cap as i64 {
+        return Ok(());
+    }
     let ids: Vec<String> = requested.iter().map(|row| row.id.to_string()).collect();
     let marks = ids.join(",");
     let exempt_live: i64 = conn.query_row(
@@ -1287,7 +1293,20 @@ fn trim_live_messages_except(
 /// Anti-delete rows are NEVER touched: their text and preserved media exist
 /// only here.
 pub fn trim_live_messages(conn: &Connection, peer_id: i64, cap: usize) -> rusqlite::Result<()> {
+    // Fast path: the whole live set already fits the budget, so there is
+    // nothing to trim. Skips the OFFSET cap-1 threshold scan and the DELETE.
+    if live_message_count(conn, peer_id)? <= cap as i64 {
+        return Ok(());
+    }
     trim_live_messages_impl(conn, peer_id, cap, "")
+}
+
+/// Number of LIVE rows in one chat's cache. Static SQL, so it is safe to
+/// keep in the statement cache. Anti-delete rows (deleted = 1) never count
+/// toward the live budget.
+fn live_message_count(conn: &Connection, peer_id: i64) -> rusqlite::Result<i64> {
+    conn.prepare_cached("SELECT count(*) FROM messages WHERE peer_id = ?1 AND deleted = 0")?
+        .query_row([peer_id], |row| row.get(0))
 }
 
 fn trim_live_messages_impl(
@@ -1301,19 +1320,31 @@ fn trim_live_messages_impl(
     } else {
         format!(" AND id NOT IN ({excluded_marks})")
     };
+    // A dynamic NOT IN list is unique per history page: caching it would
+    // evict hot static statements from the 64-slot cache. Only the static
+    // (empty-excluded) SQL is safe to cache.
+    let cacheable = excluded_marks.is_empty();
     if cap == 0 {
-        conn.prepare_cached(&format!(
+        let sql = format!(
             "DELETE FROM messages WHERE peer_id = ?1 AND deleted = 0{excluded}"
-        ))?
-        .execute([peer_id])?;
+        );
+        if cacheable {
+            conn.prepare_cached(&sql)?.execute([peer_id])?;
+        } else {
+            conn.prepare(&sql)?.execute([peer_id])?;
+        }
         return Ok(());
     }
-    conn.prepare_cached(&format!(
+    let sql = format!(
         "DELETE FROM messages WHERE peer_id = ?1 AND deleted = 0{excluded}
          AND id < (SELECT id FROM messages WHERE peer_id = ?1 AND deleted = 0{excluded}
                    ORDER BY id DESC LIMIT 1 OFFSET ?2)"
-    ))?
-    .execute(params![peer_id, (cap - 1) as i64])?;
+    );
+    if cacheable {
+        conn.prepare_cached(&sql)?.execute(params![peer_id, (cap - 1) as i64])?;
+    } else {
+        conn.prepare(&sql)?.execute(params![peer_id, (cap - 1) as i64])?;
+    }
     Ok(())
 }
 
@@ -3011,6 +3042,52 @@ mod tests {
 
         assert_eq!(ids(&load_messages(&conn, 7, None, 10).unwrap()), [1]);
         assert!(get_message(&conn, 7, 1).unwrap().deleted);
+    }
+
+    #[test]
+    fn trim_fast_path_spares_rows_and_exempt_span() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let live_ids = |conn: &Connection| -> Vec<i32> {
+            conn.prepare("SELECT id FROM messages WHERE peer_id = 7 AND deleted = 0 ORDER BY id")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let cap = 5;
+
+        // Below the cap: the fast path deletes nothing and the anti-delete
+        // row (id 1) stays intact. Both entry points take the early exit.
+        save_messages(&mut conn, &(1..=3).map(message).collect::<Vec<_>>()).unwrap();
+        mark_messages_deleted(&mut conn, None, &[1]).unwrap();
+        trim_live_messages(&conn, 7, cap).unwrap();
+        trim_live_messages_except(&conn, 7, cap, &[message(2)]).unwrap();
+        assert_eq!(live_ids(&conn), [2, 3], "live < cap: nothing trimmed");
+        assert!(get_message(&conn, 7, 1).unwrap().deleted, "anti-delete row survives");
+
+        // Exactly at the cap: still a no-op (count == cap takes the fast path).
+        save_messages(&mut conn, &(4..=6).map(message).collect::<Vec<_>>()).unwrap();
+        trim_live_messages(&conn, 7, cap).unwrap();
+        assert_eq!(live_ids(&conn), [2, 3, 4, 5, 6], "live == cap: nothing trimmed");
+
+        // Above the cap: exactly the oldest live rows beyond the cap go.
+        save_messages(&mut conn, &[message(7), message(8)]).unwrap();
+        trim_live_messages(&conn, 7, cap).unwrap();
+        assert_eq!(live_ids(&conn), [4, 5, 6, 7, 8], "only the 2 oldest live rows are dropped");
+        assert!(get_message(&conn, 7, 1).unwrap().deleted, "anti-delete row still survives");
+        assert!(get_message(&conn, 7, 2).is_none(), "trimmed live row is gone");
+        assert!(get_message(&conn, 7, 3).is_none(), "trimmed live row is gone");
+
+        // The exempt span is never evicted even when it holds the OLDEST
+        // live ids: the budget shrinks by the exempt count and the other
+        // rows absorb the trim instead.
+        save_messages(&mut conn, &[message(9), message(10), message(11)]).unwrap();
+        trim_live_messages_except(&conn, 7, cap, &[message(4), message(5)]).unwrap();
+        assert_eq!(live_ids(&conn), [4, 5, 9, 10, 11], "exempt oldest span and newest others stay");
+        assert!(get_message(&conn, 7, 6).is_none(), "non-exempt oldest rows are trimmed");
+        assert!(get_message(&conn, 7, 1).unwrap().deleted, "anti-delete row untouched throughout");
     }
 
     #[test]
