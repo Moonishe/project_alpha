@@ -216,6 +216,16 @@ struct Inner {
     /// inside the scratch account tree makes `adopt`'s rename fail with
     /// access denied.
     qr_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    /// The slot whose QR the live poll task watches. The generation is global
+    /// (one poller at a time), so exporting for a different slot retires this
+    /// one's stale QR — otherwise cancelling an add would leave the previous
+    /// account showing a code nobody polls anymore.
+    qr_slot: Option<String>,
+    /// When each slot last exported a QR token. Throttles the AUTOMATIC
+    /// re-export on expiry: with the local clock ahead of the server (skew)
+    /// every 2 s check would otherwise churn a fresh token faster than the
+    /// user can scan it. An explicit `qr_refresh` bypasses the throttle.
+    qr_exported_at: HashMap<String, std::time::Instant>,
 }
 
 /// What the chat commands need; cheap to clone out of the lock so network
@@ -402,6 +412,17 @@ struct TestNet {
     /// offline machine or a revoked key), so a test can prove the local erase
     /// still proceeds.
     sign_out_err: Option<UiError>,
+    /// QR-scan password probe override: `Some(Some(token))` = the account has
+    /// 2FA (finish_qr_login asks for the password), `Some(None)` = the scan
+    /// already authorized the session (finish straight to Ready). Consumed
+    /// once; `None` leaves the real `account.getPassword` round-trip.
+    password: Option<Option<PasswordToken>>,
+    /// Consumed once: forces the next password probe to fail, so a test can
+    /// prove a confirmed scan is kept (not re-exported) across a network blip.
+    password_err: Option<UiError>,
+    /// Consumed once: forces the next QR token export to fail, so tests exercise
+    /// the export/phone-fallback path deterministically without reaching Telegram.
+    export_err: Option<UiError>,
 }
 
 /// The old name of the manager, kept so the command wrappers (and their
@@ -728,22 +749,91 @@ fn qr_svg(token: &str) -> Result<String, UiError> {
         .build())
 }
 
+/// Interactive login round-trips run while the manager lock is held, and
+/// grammers puts no timeout on connect/RPC: a proxy that accepts TCP but never
+/// finishes the SOCKS handshake would freeze every command queued behind the
+/// lock (the QR is the automatic first screen, so it hangs "by itself"). Bound
+/// each such call and surface a timeout as a retryable network error instead.
+const LOGIN_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Minimum gap between AUTOMATIC QR re-exports of one slot. Bounds the churn
+/// when the local clock runs ahead of the server's `expires` (a dead CMOS
+/// battery or a dual-boot timezone offset): without it every 2 s check would
+/// replace the token before the user can scan it. A manual refresh ignores it.
+const MIN_QR_EXPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+async fn with_login_timeout<F, T>(fut: F) -> Result<T, UiError>
+where
+    F: std::future::Future<Output = Result<T, InvocationError>>,
+{
+    match tokio::time::timeout(LOGIN_RPC_TIMEOUT, fut).await {
+        Ok(result) => result.map_err(UiError::from),
+        Err(_) => Err(UiError::new(
+            "NETWORK",
+            "Telegram did not respond in time; check the network or proxy",
+        )),
+    }
+}
+
+/// The QR poll loop's decision for one `auth.importLoginToken` result. Pure so
+/// the table is unit-testable without a network seam; the loop itself owns the
+/// sleep / generation / session side effects.
+enum PollStep {
+    /// Scan confirmed — `Success`, or 2FA's `SESSION_PASSWORD_NEEDED` (the
+    /// session holds an auth key; `current_for` asks for the password).
+    Confirmed,
+    /// The account lives on another DC: poll the migrated token there.
+    Migrate { dc_id: i32, token: Vec<u8> },
+    /// Token expired/replaced or key unregistered: stop, the window re-exports.
+    Stop,
+    /// Not scanned yet, or a transient network/flood error: retry next tick.
+    Retry,
+}
+
+fn poll_step(result: Result<tl::enums::auth::LoginToken, InvocationError>) -> PollStep {
+    match result {
+        Ok(tl::enums::auth::LoginToken::Success(_)) => PollStep::Confirmed,
+        Ok(tl::enums::auth::LoginToken::MigrateTo(migrate)) => PollStep::Migrate {
+            dc_id: migrate.dc_id,
+            token: migrate.token,
+        },
+        // The scan was confirmed but the account has a cloud password (2FA):
+        // Telegram answers with SESSION_PASSWORD_NEEDED rather than Success.
+        // Matched by name, before the generic 400/401 stops below.
+        Err(InvocationError::Rpc(err)) if err.name == "SESSION_PASSWORD_NEEDED" => {
+            PollStep::Confirmed
+        }
+        Err(InvocationError::Rpc(err)) if err.code == 400 => PollStep::Stop,
+        Err(InvocationError::Rpc(err)) if err.code == 401 => PollStep::Stop,
+        // The connection was torn down (sign-out, forgotten account): the pool
+        // runner is gone, so every later poll would just fail and sleep forever.
+        Err(InvocationError::Dropped(_)) => PollStep::Stop,
+        // Ok(Token) = not scanned yet; Io/timeout/flood = transient.
+        _ => PollStep::Retry,
+    }
+}
+
 /// Watches for the QR scan: polls `auth.importLoginToken` and, once Telegram
-/// confirms it (directly or after a DC migration), flips `scanned`. The login
-/// itself is finished by `current_for` when the window next asks, so this
-/// loop owns no locks and cannot deadlock anything. A token Telegram refuses
-/// for good (expired or replaced by `qr_refresh`) ends the loop: nobody is
-/// waiting on the flag anymore. So does a generation bump — the manager's
-/// only handle on this task, which owns no locks it could be cancelled
-/// through.
+/// confirms it (directly or after a DC migration), flips `scanned`. A scan of
+/// an account with a cloud password (2FA) is confirmed with the RPC error
+/// `SESSION_PASSWORD_NEEDED` instead of `Success` — that also flips `scanned`,
+/// and `current_for` then asks for the password. The login itself is finished
+/// by `current_for` when the window next asks, so this loop owns no locks and
+/// cannot deadlock anything. A token Telegram refuses for good (expired or
+/// replaced by `qr_refresh`) ends the loop: nobody is waiting on the flag
+/// anymore. So does a generation bump — the manager's only handle on this
+/// task, which owns no locks it could be cancelled through.
 async fn qr_poll_loop(
     client: Client,
-    token: Vec<u8>,
+    mut token: Vec<u8>,
     session: Arc<SqliteSession>,
     scanned: Arc<std::sync::atomic::AtomicBool>,
     qr_generation: Arc<std::sync::atomic::AtomicU64>,
     generation: u64,
 ) {
+    // Bound DC redirects so a misbehaving server cannot loop the poller forever
+    // (mirrors the export-side limit in `start_qr_login`).
+    let mut migrations = 0;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         // A newer login replaced this one (fresh export, phone fallback,
@@ -754,40 +844,33 @@ async fn qr_poll_loop(
         if generation != qr_generation.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        match client
+        // `invoke` dials the session's home DC, so after a migration below the
+        // next poll already targets the new DC with the migrated token.
+        let result = client
             .invoke(&tl::functions::auth::ImportLoginToken { token: token.clone() })
-            .await
-        {
-            Ok(tl::enums::auth::LoginToken::Success(_)) => break,
-            Ok(tl::enums::auth::LoginToken::MigrateTo(migrate)) => {
-                // The account lives on another DC: import the token there
-                // (`invoke_in_dc` generates the new DC's auth key first).
-                if let Ok(tl::enums::auth::LoginToken::Success(_)) = client
-                    .invoke_in_dc(
-                        migrate.dc_id,
-                        &tl::functions::auth::ImportLoginToken {
-                            token: migrate.token,
-                        },
-                    )
-                    .await
-                {
-                    // The phone flow sets the home DC inside grammers'
-                    // sign-in helpers; the raw QR path must do it by hand
-                    // or every later call hits the export DC and 401s.
-                    let _ = session.set_home_dc_id(migrate.dc_id).await;
-                    break;
+            .await;
+        match poll_step(result) {
+            PollStep::Confirmed => break,
+            PollStep::Migrate { dc_id, token: migrated } => {
+                if migrations >= 2 {
+                    return;
                 }
+                migrations += 1;
+                // The account lives on another DC: point the session at it and
+                // poll the MIGRATED token there. A transient failure on the new
+                // DC must not fall back to the old token/DC — that one is
+                // already migrated and answers 400, which would kill the poller
+                // and lose a confirmed scan. Check the generation before writing
+                // the session so a concurrent reconnect cannot race the home DC.
+                if generation != qr_generation.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let _ = session.set_home_dc_id(dc_id).await;
+                token = migrated;
+                continue;
             }
-            // The token expired or was replaced: stop polling, the window
-            // refreshes the QR through `qr_refresh`.
-            Err(InvocationError::Rpc(err)) if err.code == 400 => return,
-            Err(InvocationError::Rpc(err)) if err.name == "AUTH_KEY_UNREGISTERED" => return,
-            // The connection was torn down (sign-out, forgotten account):
-            // the pool runner is gone, so this request never completes and
-            // every later poll would just wake up, fail and sleep again —
-            // forever.
-            Err(InvocationError::Dropped(_)) => return,
-            _ => continue,
+            PollStep::Stop => return,
+            PollStep::Retry => continue,
         }
     }
     // The login may have been replaced while the import was in flight (a
@@ -860,6 +943,8 @@ impl Accounts {
                 unread_checked: None,
                 lazy: std::collections::HashSet::new(),
                 qr_task: None,
+                qr_slot: None,
+                qr_exported_at: HashMap::new(),
             }),
             app: OnceLock::new(),
             window_channel: std::sync::Mutex::new(None),
@@ -1184,6 +1269,20 @@ impl Accounts {
                 self.qr_generation
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let was_scanned = scanned.load(std::sync::atomic::Ordering::Relaxed);
+                // Abort+await the poller (not just the generation bump) so it
+                // stops polling and releases its client/session before the
+                // rebuild. The bump alone leaves it alive up to 3 s, racing the
+                // fresh SqliteSession instance disconnect loads on the same file
+                // (a late home-DC write could be lost, dropping a confirmed
+                // scan). Closing the pool rename-safe is disconnect's own job.
+                // Only abort if this slot OWNS the poller: a kept confirmed scan
+                // on another slot must not steal the active poller.
+                if inner.qr_slot.as_deref() == Some(slot.as_str()) {
+                    if let Some(task) = inner.qr_task.take() {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                }
                 self.disconnect(&mut inner, &slot).await;
                 if let Some(account) = inner.accounts.get_mut(&slot) {
                     account.login = if was_scanned {
@@ -1473,8 +1572,13 @@ impl Accounts {
         // Login commands address the pending login when one exists; with
         // none they drive the first account (or the first run's fresh one).
         let slot = self.login_slot(&mut inner);
+        // A scan/sign-in may have finished while this command queued: don't
+        // reset an already-authorized account to a fresh code request.
+        if Self::slot_login_settled(&inner, &slot) {
+            return self.state_locked(&mut inner).await;
+        }
         let client = self.connect(&mut inner, &slot)?.client.clone();
-        let token = client.request_login_code(&phone, &api_hash).await?;
+        let token = with_login_timeout(client.request_login_code(&phone, &api_hash)).await?;
         let account = self.ensure_account(&mut inner, &slot);
         account.login = Login::CodeSent {
             token,
@@ -1495,7 +1599,27 @@ impl Accounts {
         };
         let client = self.connect(&mut inner, &slot)?.client.clone();
 
-        match client.sign_in(&token, code.trim()).await {
+        // Bound the RPC: it runs under the manager lock and grammers has no
+        // timeout, so a silent proxy must not freeze every queued command.
+        let result = match tokio::time::timeout(
+            LOGIN_RPC_TIMEOUT,
+            client.sign_in(&token, code.trim()),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                // Timed out: keep the code screen so the user can retry. If the
+                // attempt never reached Telegram the code is still valid; if the
+                // server already consumed it, the retry surfaces PHONE_CODE_EXPIRED.
+                self.ensure_account(&mut inner, &slot).login = Login::CodeSent { token, phone };
+                return Err(UiError::new(
+                    "NETWORK",
+                    "Telegram did not respond in time; check the network or proxy",
+                ));
+            }
+        };
+        match result {
             Ok(_) => self.ready(&mut inner, &slot).await,
             Err(SignInError::PasswordRequired(password_token)) => {
                 let hint = password_token.hint().map(str::to_owned);
@@ -1525,20 +1649,66 @@ impl Accounts {
         };
         let client = self.connect(&mut inner, &slot)?.client.clone();
 
-        match client.check_password(token, password).await {
+        // Bound the RPC: it runs under the manager lock and grammers has no
+        // timeout, so a silent proxy must not freeze the whole app.
+        let result = match tokio::time::timeout(
+            LOGIN_RPC_TIMEOUT,
+            client.check_password(token, password),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                self.restore_password_screen(&mut inner, &slot, &client).await;
+                return Err(UiError::new(
+                    "NETWORK",
+                    "Telegram did not respond in time; check the network or proxy",
+                ));
+            }
+        };
+        match result {
             Ok(_) => self.ready(&mut inner, &slot).await,
             Err(SignInError::InvalidPassword(token)) => {
                 self.ensure_account(&mut inner, &slot).login = Login::PasswordNeeded(token);
                 Err(UiError::new("PASSWORD_INVALID", "invalid password"))
             }
-            // The token is consumed by the attempt, so the login starts over.
-            Err(err) => Err(err.into()),
+            // The attempt consumed the SRP token. On a recoverable error (a
+            // network blip, not a wrong password) re-fetch the password info and
+            // keep the password screen, so the user is not bounced back to a
+            // fresh QR / phone form. If that probe fails too, the login starts
+            // over from the next state().
+            Err(err) => {
+                self.restore_password_screen(&mut inner, &slot, &client).await;
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Best-effort: after a consumed password token failed recoverably, put the
+    /// password screen back with fresh SRP parameters. A failure here leaves the
+    /// login Idle (the next state() re-drives it) rather than masking the error.
+    async fn restore_password_screen(&self, inner: &mut Inner, slot: &str, client: &Client) {
+        // The attempt may have authorized the session even though its response
+        // was lost (a timeout after checkPassword was accepted). Don't put a
+        // password screen on an already-authorized key: leave the login Idle so
+        // the next state() resolves straight to Ready.
+        if matches!(self.probe_authorized(client).await, Ok(true)) {
+            return;
+        }
+        if let Ok(Some(token)) = self.probe_password(client).await {
+            self.ensure_account(inner, slot).login = Login::PasswordNeeded(token);
         }
     }
 
     pub async fn back_to_phone(&self) -> Result<UiState, UiError> {
         let mut inner = self.inner.lock().await;
         let slot = self.login_slot(&mut inner);
+        // A scan may have finished while this command queued on the lock: the
+        // slot is now an authorized account, not a login. Return its Ready
+        // state instead of dragging it back to the phone form.
+        if Self::slot_login_settled(&inner, &slot) {
+            return self.state_locked(&mut inner).await;
+        }
         // `Phone`, not `Idle`: an `Idle` account falls through `current_for`
         // into a fresh QR export, bouncing the user straight back to the QR
         // screen they just left.
@@ -1566,6 +1736,12 @@ impl Accounts {
             return Ok(UiState::NeedKeys);
         }
         let slot = self.login_slot(&mut inner);
+        // A scan may have finished while this command queued on the lock: the
+        // slot is already authorized. Return Ready rather than export a QR
+        // (which would answer Success and trap the user on the phone form).
+        if Self::slot_login_settled(&inner, &slot) {
+            return self.state_locked(&mut inner).await;
+        }
         // `Idle`, not `Phone`: an Idle account exports a fresh QR instead of
         // returning the phone form. The export's generation bump retires any
         // poller left from an earlier QR.
@@ -2033,7 +2209,7 @@ impl Accounts {
                 return Ok(value);
             }
         }
-        client.is_authorized().await.map_err(UiError::from)
+        with_login_timeout(client.is_authorized()).await
     }
 
     /// The account directories on disk, pending logins excluded.
@@ -2052,6 +2228,48 @@ impl Accounts {
             })
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect()
+    }
+
+    /// True when a login command (back_to_phone / request_code / login_qr) must
+    /// NOT reset `slot` to a fresh login form. The command can queue on the
+    /// manager lock while a QR scan finishes; once it runs the slot may already
+    /// hold a resolved identity, or a confirmed scan still being finished
+    /// (`Qr{scanned:true}`, possibly with 2FA pending and `me=None`). Resetting
+    /// either would trap the account behind the phone form until restart.
+    fn slot_login_settled(inner: &Inner, slot: &str) -> bool {
+        let Some(account) = inner.accounts.get(slot) else {
+            return false;
+        };
+        if account
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.me.as_ref())
+            .is_some()
+        {
+            return true;
+        }
+        matches!(&account.login, Login::Qr { scanned, .. } if scanned.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Records `slot` as the QR poller's owner and retires any OTHER slot's
+    /// stale QR to Idle. The generation is global, so exporting for a new slot
+    /// kills the previous poller; without this the previous account would keep
+    /// showing a QR nobody watches (e.g. after cancelling an "add account").
+    /// A CONFIRMED scan (scanned=true) is kept: `finish_qr_login` completes it
+    /// without the poller, and dropping it would force a second scan (with 2FA
+    /// pending the session is not authorized yet, so it cannot self-recover).
+    fn retire_other_qr(inner: &mut Inner, slot: &str) {
+        if let Some(previous_slot) = inner.qr_slot.take() {
+            if previous_slot != slot {
+                if let Some(account) = inner.accounts.get_mut(&previous_slot) {
+                    if matches!(&account.login, Login::Qr { scanned, .. } if !scanned.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        account.login = Login::Idle;
+                    }
+                }
+            }
+        }
+        inner.qr_slot = Some(slot.to_owned());
     }
 
     /// The slot the login commands drive: a pending login when one exists,
@@ -2172,14 +2390,17 @@ impl Accounts {
                 expires,
             } => {
                 if scanned.load(std::sync::atomic::Ordering::Relaxed) {
-                    // The scan is confirmed: finish the login the same way the
-                    // code flow does. `ready` adopts the account under its real
-                    // user id and starts the update task; on a network hiccup it
-                    // errs, and the next `state` retries (the flag stays set).
-                    // Box::pin: `ready` resolves back through `current_for`, and
-                    // the indirection breaks the async recursion.
-                    self.ensure_account(inner, slot).login = Login::Idle;
-                    return Box::pin(self.ready(inner, slot)).await;
+                    // The scan is confirmed (the import succeeded, or Telegram
+                    // asked for the cloud password). Finish through the
+                    // password-aware path: `finish_qr_login` asks for the 2FA
+                    // password when the account has one, otherwise adopts the
+                    // account like the code flow. The Qr state is KEPT until
+                    // that completes — on a network hiccup the next `state`
+                    // retries the same confirmed scan instead of re-exporting a
+                    // fresh QR (or, with 2FA pending, bouncing to the phone
+                    // form). Box::pin breaks the async recursion back through
+                    // `current_for`.
+                    return Box::pin(self.finish_qr_login(inner, slot)).await;
                 }
                 // An expired token is rejected server-side, so returning the
                 // stale QR would dead-end the login: fall through to a fresh
@@ -2196,6 +2417,21 @@ impl Accounts {
                         token: svg.clone(),
                         expires: *expires,
                     });
+                }
+                // Expired by the LOCAL clock. Throttle the automatic re-export:
+                // when the clock runs ahead of the server (skew) every check
+                // would otherwise churn a fresh token faster than it can be
+                // scanned. Keep the current QR until the interval passes; a
+                // manual qr_refresh bypasses this. Clone out first so the match
+                // borrow of `login` ends before `inner` is touched again.
+                let svg = svg.clone();
+                let expires = *expires;
+                if inner
+                    .qr_exported_at
+                    .get(slot)
+                    .is_some_and(|at| at.elapsed() < MIN_QR_EXPORT_INTERVAL)
+                {
+                    return Ok(UiState::NeedQr { token: svg, expires });
                 }
                 self.ensure_account(inner, slot).login = Login::Idle;
             }
@@ -2311,17 +2547,26 @@ impl Accounts {
         client: &Client,
         session: &Arc<SqliteSession>,
     ) -> Result<UiState, UiError> {
+        #[cfg(test)]
+        {
+            let mut net = self
+                .test_net
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(err) = net.export_err.take() {
+                return Err(err);
+            }
+        }
         let (api_id, api_hash) = {
             let keys = inner.keys.as_ref().unwrap();
             (keys.api_id, keys.api_hash.clone())
         };
-        let mut token = client
-            .invoke(&tl::functions::auth::ExportLoginToken {
-                api_id,
-                api_hash,
-                except_ids: Vec::new(),
-            })
-            .await?;
+        let mut token = with_login_timeout(client.invoke(&tl::functions::auth::ExportLoginToken {
+            api_id,
+            api_hash,
+            except_ids: Vec::new(),
+        }))
+        .await?;
         // An export may itself land on another DC. Import there first and
         // point the session at it; the returned token is what the QR shows.
         // Migration is bounded so an unexpected server loop cannot hang login.
@@ -2333,21 +2578,24 @@ impl Accounts {
                     if migrations >= 2 {
                         return Err(UiError::new("QR_MIGRATION_FAILED", "too many DC redirects"));
                     }
-                    token = client
-                        .invoke_in_dc(
-                            migrate.dc_id,
-                            &tl::functions::auth::ImportLoginToken {
-                                token: migrate.token,
-                            },
-                        )
-                        .await?;
+                    token = with_login_timeout(client.invoke_in_dc(
+                        migrate.dc_id,
+                        &tl::functions::auth::ImportLoginToken {
+                            token: migrate.token,
+                        },
+                    ))
+                    .await?;
                     // Raw QR login does not pass through grammers' phone
                     // helpers, which normally set the home DC for us.
                     let _ = session.set_home_dc_id(migrate.dc_id).await;
                     migrations += 1;
                 }
+                // Success means the session is ALREADY authorized (e.g. a scan
+                // completed during a re-export). Finish the login instead of
+                // trapping the user on the phone form, from which every QR
+                // attempt would just export Success again.
                 tl::enums::auth::LoginToken::Success(_) => {
-                    return Ok(UiState::NeedPhone);
+                    return Box::pin(self.ready(inner, slot)).await;
                 }
             }
         };
@@ -2355,6 +2603,17 @@ impl Accounts {
         // official apps' scanner recognizes.
         let url = format!("tg://login?token={}", base64_url_encode(&login.token));
         let svg = qr_svg(&url)?;
+        // `expires == 0` (unknown) must not become a never-expiring dead QR:
+        // give it a local TTL so the countdown and the re-export still work.
+        let expires = if login.expires == 0 {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            (now + 30).min(i64::from(i32::MAX)) as i32
+        } else {
+            login.expires
+        };
         // The poll task only flips a flag when the scan is confirmed; the
         // login itself is finished by `current_for` on the next window ask,
         // so the poller needs no access to the manager. The session goes
@@ -2372,6 +2631,14 @@ impl Accounts {
             previous.abort();
             let _ = previous.await;
         }
+        // One poller lives at a time (the generation is global). If a DIFFERENT
+        // slot still shows a QR, its poller was just retired — drop that stale
+        // QR to Idle so its next state() re-exports a fresh, watched code
+        // instead of showing a QR nobody polls (e.g. after cancelling an add).
+        Self::retire_other_qr(inner, slot);
+        inner
+            .qr_exported_at
+            .insert(slot.to_owned(), std::time::Instant::now());
         inner.qr_task = Some(spawn_logged("qr-poll", qr_poll_loop(
             client.clone(),
             login.token.clone(),
@@ -2383,21 +2650,28 @@ impl Accounts {
         self.ensure_account(inner, slot).login = Login::Qr {
             svg: svg.clone(),
             scanned: Arc::clone(&scanned),
-            expires: login.expires,
+            expires,
         };
         Ok(UiState::NeedQr {
             token: svg.clone(),
-            expires: login.expires,
+            expires,
         })
     }
 
     /// `qr_refresh`: the old token is about to expire (or the user clicked
-    /// "update"); export a new one on the same connection.
+    /// "update"); export a new one on the same connection. A confirmed scan is
+    /// resolved instead (password/Ready): re-exporting would discard it.
     pub async fn qr_refresh(&self) -> Result<UiState, UiError> {
         let mut inner = self.inner.lock().await;
         let slot = self.login_slot(&mut inner);
-        if !matches!(self.ensure_account(&mut inner, &slot).login, Login::Qr { .. }) {
-            return Err(wrong_stage());
+        let scanned = match &self.ensure_account(&mut inner, &slot).login {
+            Login::Qr { scanned, .. } => Some(scanned.load(std::sync::atomic::Ordering::Relaxed)),
+            _ => None,
+        };
+        match scanned {
+            None => return Err(wrong_stage()),
+            Some(true) => return self.state_locked(&mut inner).await,
+            Some(false) => {}
         }
         // The handles are cloned out of the connection before the call: it
         // holds a borrow of `inner` that the call needs back.
@@ -2414,6 +2688,102 @@ impl Accounts {
         self.state_locked(&mut inner).await
     }
 
+    /// Finishes a confirmed QR scan. Telegram requires the account's cloud
+    /// password (2FA) before the session is authorized — the import answered
+    /// `SESSION_PASSWORD_NEEDED` — so ask for it exactly like the phone flow
+    /// (`account.getPassword` works on the registered-but-unauthorized key).
+    /// Without a password the scan already authorized the session: adopt it.
+    /// A failed password probe leaves `Login::Qr { scanned: true }` untouched so
+    /// the next `check_qr` retries. The no-password path clears the login before
+    /// `ready` (otherwise a numeric re-login slot, where `adopt` skips the
+    /// rename, would re-enter this arm forever) and restores the confirmed scan
+    /// if `ready` fails transiently, so it is retried rather than re-exported.
+    async fn finish_qr_login(
+        &self,
+        inner: &mut Inner,
+        slot: &str,
+    ) -> Result<UiState, UiError> {
+        // Probe with a SHORT-LIVED client clone: drop it before `ready` so the
+        // stored connection is the only pool handle adopt has to close.
+        let password = {
+            let client = self.connect(inner, slot)?.client.clone();
+            self.probe_password(&client).await?
+        };
+        match password {
+            Some(token) => {
+                let hint = token.hint().map(str::to_owned);
+                self.ensure_account(inner, slot).login = Login::PasswordNeeded(token);
+                Ok(UiState::NeedPassword { hint })
+            }
+            None => {
+                // Capture the confirmed scan, then clear it: `ready` resolves
+                // back through `current_for`, and a numeric slot (re-login of a
+                // revoked session) is adopted in place — `adopt` skips the
+                // rename/disconnect there, so a lingering Qr{scanned} would loop
+                // finish_qr_login → ready → current_for forever under the lock.
+                let qr = match &self.ensure_account(inner, slot).login {
+                    Login::Qr { svg, scanned, expires } => {
+                        Some((svg.clone(), Arc::clone(scanned), *expires))
+                    }
+                    _ => None,
+                };
+                self.ensure_account(inner, slot).login = Login::Idle;
+                match Box::pin(self.ready(inner, slot)).await {
+                    Ok(state) => Ok(state),
+                    Err(err) => {
+                        // ready failed (e.g. a fetch_me network blip): put the
+                        // confirmed scan back so the next check retries it
+                        // instead of re-exporting a QR or bouncing to the phone
+                        // form. Only if the slot still exists and is still Idle
+                        // (a successful adopt may have renamed it away).
+                        if let Some((svg, scanned, expires)) = qr {
+                            if let Some(account) = inner.accounts.get_mut(slot) {
+                                if matches!(account.login, Login::Idle) {
+                                    account.login = Login::Qr { svg, scanned, expires };
+                                }
+                            }
+                        }
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the account still needs its cloud password after a QR scan.
+    /// `Some(token)` carries the SRP parameters for `check_password`; `None`
+    /// means the session is already authorized. `has_password` without a
+    /// `current_algo` (e.g. a pending password reset) is not a login step.
+    async fn probe_password(&self, client: &Client) -> Result<Option<PasswordToken>, UiError> {
+        #[cfg(test)]
+        {
+            let mut net = self
+                .test_net
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(err) = net.password_err.take() {
+                return Err(err);
+            }
+            if let Some(result) = net.password.take() {
+                return Ok(result);
+            }
+        }
+        let tl::enums::account::Password::Password(password) =
+            with_login_timeout(client.invoke(&tl::functions::account::GetPassword {})).await?;
+        // Require the full SRP parameter set: `check_password` unwraps
+        // current_algo/srp_b/srp_id and panics on a malformed reply. A password
+        // flag without them (pending reset, stripped 2FA) is not a login step.
+        if password.has_password
+            && password.current_algo.is_some()
+            && password.srp_b.is_some()
+            && password.srp_id.is_some()
+        {
+            Ok(Some(PasswordToken::new(password)))
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn fetch_me(&self, client: &Client) -> Result<Me, UiError> {
         #[cfg(test)]
         {
@@ -2428,7 +2798,7 @@ impl Accounts {
                 return Ok(me.clone());
             }
         }
-        let user = client.get_me().await?;
+        let user = with_login_timeout(client.get_me()).await?;
         Ok(Me {
             id: user.id().bare_id().unwrap_or_default(),
             name: user.full_name(),
@@ -2480,6 +2850,11 @@ impl Accounts {
             if let Some(task) = inner.qr_task.take() {
                 task.abort();
                 let _ = task.await;
+            }
+            // The scratch slot is renamed away: drop its QR bookkeeping.
+            inner.qr_exported_at.remove(slot);
+            if inner.qr_slot.as_deref() == Some(slot) {
+                inner.qr_slot = None;
             }
             // Windows refuses to rename a directory whose database is open:
             // stop the pool task first and drop the Db, then rename.
@@ -2912,6 +3287,12 @@ impl Accounts {
         if let Some(task) = inner.qr_task.take() {
             task.abort();
             let _ = task.await;
+        }
+        // Drop the slot's QR bookkeeping so the maps do not accumulate keys for
+        // accounts that no longer exist.
+        inner.qr_exported_at.remove(slot);
+        if inner.qr_slot.as_deref() == Some(slot) {
+            inner.qr_slot = None;
         }
         // A-C3: quiesce BEFORE erasing. Bumping the lifecycle generation makes
         // every in-flight Handle (downloads, detached media copies, picture
@@ -5344,6 +5725,486 @@ mod tests {
         let conn = account.connection.as_ref().expect("the pool is rebuilt");
         assert_eq!(conn.proxy_url.as_deref(), Some("socks5://10.0.0.2:1080"));
         drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A minimal `account.Password` for the QR password-probe seam. The SRP
+    /// fields are placeholders: these tests exercise the screen transition, not
+    /// `check_password`'s crypto (which needs real server parameters).
+    fn test_password_token(hint: Option<&str>) -> PasswordToken {
+        PasswordToken::new(tl::types::account::Password {
+            has_recovery: false,
+            has_secure_values: false,
+            has_password: true,
+            current_algo: Some(tl::enums::PasswordKdfAlgo::Unknown),
+            srp_b: None,
+            srp_id: None,
+            hint: hint.map(str::to_owned),
+            email_unconfirmed_pattern: None,
+            new_algo: tl::enums::PasswordKdfAlgo::Unknown,
+            new_secure_algo: tl::enums::SecurePasswordKdfAlgo::Unknown,
+            secure_random: Vec::new(),
+            pending_reset_date: None,
+            login_email_pattern: None,
+        })
+    }
+
+    /// The user's headline bug: scanning a QR for an account with 2FA must ask
+    /// for the cloud password (like Telegram), not hang on the QR or bounce to
+    /// the phone form. The poller confirms the scan via SESSION_PASSWORD_NEEDED;
+    /// `finish_qr_login` then fetches the password parameters.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qr_scan_with_2fa_asks_for_cloud_password() {
+        let dir = tree("qr-2fa");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "0");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            inner.active = "0".to_owned();
+            inner.accounts.get_mut("0").unwrap().login = Login::Qr {
+                svg: "<svg/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                expires: 0,
+            };
+        }
+        tg.test_net.lock().unwrap().password = Some(Some(test_password_token(Some("cloud hint"))));
+
+        let state = tg.state().await.unwrap();
+        assert!(matches!(&state, UiState::NeedPassword { hint } if hint.as_deref() == Some("cloud hint")));
+        {
+            let inner = tg.inner.lock().await;
+            assert!(matches!(inner.accounts.get("0").unwrap().login, Login::PasswordNeeded(_)));
+        }
+        // A second check stays on the password screen — no QR re-export.
+        let state2 = tg.state().await.unwrap();
+        assert!(matches!(state2, UiState::NeedPassword { .. }));
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A QR scan of an account WITHOUT 2FA finishes straight to Ready (the
+    /// password probe returns None), adopting the scratch slot under its id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qr_scan_without_2fa_finishes_ready() {
+        let dir = tree("qr-ready");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "0");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            inner.active = "0".to_owned();
+            inner.accounts.get_mut("0").unwrap().login = Login::Qr {
+                svg: "<svg/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                expires: 0,
+            };
+        }
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.password = Some(None);
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 88, name: "QR User".into(), ..Default::default() });
+        }
+        let state = tg.state().await.unwrap();
+        assert!(matches!(&state, UiState::Ready { me } if me.id == 88));
+        let inner = tg.inner.lock().await;
+        assert_eq!(inner.active, "88");
+        assert!(inner.accounts.contains_key("88"));
+        assert!(!inner.accounts.contains_key("0"));
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A transient password-probe error must KEEP the confirmed scan (Login::Qr
+    /// with scanned=true) so the next check retries — not drop to Idle, which
+    /// would re-export a QR (or, with 2FA pending, bounce to the phone form).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qr_scan_password_probe_error_keeps_scan_for_retry() {
+        let dir = tree("qr-retry");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "0");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            inner.active = "0".to_owned();
+            inner.accounts.get_mut("0").unwrap().login = Login::Qr {
+                svg: "<svg/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                expires: 0,
+            };
+        }
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.password_err = Some(UiError::new("NETWORK", "transient getPassword failure"));
+            net.password = Some(None);
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 88, ..Default::default() });
+        }
+        // First check: the probe fails, but the confirmed scan is kept.
+        assert!(tg.state().await.is_err());
+        {
+            let inner = tg.inner.lock().await;
+            match &inner.accounts.get("0").unwrap().login {
+                Login::Qr { scanned, .. } => {
+                    assert!(scanned.load(std::sync::atomic::Ordering::Relaxed));
+                }
+                _ => panic!("the confirmed scan must survive a transient probe error"),
+            }
+        }
+        // Second check: the probe recovers → Ready, no second scan required.
+        let state = tg.state().await.unwrap();
+        assert!(matches!(&state, UiState::Ready { me } if me.id == 88));
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scan that finished while back_to_phone queued on the lock must not drag
+    /// the now-authorized account back to the phone form (it stuck until restart).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn back_to_phone_on_ready_account_returns_ready() {
+        let dir = tree("qr-back-guard");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "77");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "77");
+            let conn = tg.connect(&mut inner, "77").unwrap();
+            conn.me = Some(Me { id: 77, name: "Ready".into(), ..Default::default() });
+            inner.active = "77".to_owned();
+        }
+        let state = tg.back_to_phone().await.unwrap();
+        assert!(matches!(&state, UiState::Ready { me } if me.id == 77));
+        let inner = tg.inner.lock().await;
+        assert!(
+            matches!(inner.accounts.get("77").unwrap().login, Login::Idle),
+            "a Ready account must not be reset to the phone form"
+        );
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Same guard for login_qr: a finished account returns Ready, not a fresh QR
+    /// export (which would answer Success and trap the user on the phone form).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn login_qr_on_ready_account_returns_ready() {
+        let dir = tree("qr-login-guard");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "77");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "77");
+            let conn = tg.connect(&mut inner, "77").unwrap();
+            conn.me = Some(Me { id: 77, name: "Ready".into(), ..Default::default() });
+            inner.active = "77".to_owned();
+        }
+        let state = tg.login_qr().await.unwrap();
+        assert!(matches!(&state, UiState::Ready { me } if me.id == 77));
+        let inner = tg.inner.lock().await;
+        assert!(matches!(inner.accounts.get("77").unwrap().login, Login::Idle));
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With the local clock ahead of the server (skew) an "expired" QR must not
+    /// be re-exported on every 2 s check: within the throttle interval the same
+    /// QR is kept (scannable), instead of churning a token faster than a scan.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expired_qr_reexport_is_throttled() {
+        let dir = tree("qr-throttle");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "0");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            inner.active = "0".to_owned();
+            inner.accounts.get_mut("0").unwrap().login = Login::Qr {
+                svg: "<svg/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                expires: 1, // long past by the local clock
+            };
+            inner.qr_exported_at.insert("0".to_owned(), std::time::Instant::now());
+        }
+        let state = tg.state().await.unwrap();
+        assert!(matches!(&state, UiState::NeedQr { token, expires } if token == "<svg/>" && *expires == 1));
+        let inner = tg.inner.lock().await;
+        assert!(
+            matches!(inner.accounts.get("0").unwrap().login, Login::Qr { .. }),
+            "the throttle must keep the QR, not drop to Idle and re-export"
+        );
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Exporting a QR for a new slot retires the previous slot's stale QR (its
+    /// poller is gone — the generation is global), so cancelling an add does not
+    /// leave the old account showing a code nobody watches.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retire_other_qr_drops_stale_qr_of_previous_slot() {
+        let dir = tree("qr-retire");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "111");
+            tg.ensure_account(&mut inner, "pending-1");
+            inner.accounts.get_mut("111").unwrap().login = Login::Qr {
+                svg: "<a/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                expires: 0,
+            };
+            inner.qr_slot = Some("111".to_owned());
+
+            Telegram::retire_other_qr(&mut inner, "pending-1");
+            assert!(matches!(inner.accounts.get("111").unwrap().login, Login::Idle));
+            assert_eq!(inner.qr_slot.as_deref(), Some("pending-1"));
+
+            // Re-exporting for the SAME slot keeps its QR.
+            inner.accounts.get_mut("pending-1").unwrap().login = Login::Qr {
+                svg: "<b/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                expires: 0,
+            };
+            Telegram::retire_other_qr(&mut inner, "pending-1");
+            assert!(matches!(inner.accounts.get("pending-1").unwrap().login, Login::Qr { .. }));
+        }
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The poller's decision table, unit-tested without a network seam. A
+    /// confirmed scan (Success OR 2FA's SESSION_PASSWORD_NEEDED) flips scanned;
+    /// a migration switches DC/token; dead tokens/keys stop; transient errors
+    /// retry. SESSION_PASSWORD_NEEDED must be Confirmed, not Stop/Retry — that
+    /// fall-through was the "no cloud password after QR" bug.
+    #[test]
+    fn poll_step_decision_table() {
+        use grammers_client::sender::RpcError;
+        let rpc = |code: i32, name: &str| {
+            InvocationError::Rpc(RpcError {
+                code,
+                name: name.to_owned(),
+                value: None,
+                caused_by: None,
+            })
+        };
+        let success = tl::enums::auth::LoginToken::Success(tl::types::auth::LoginTokenSuccess {
+            authorization: tl::enums::auth::Authorization::Authorization(
+                tl::types::auth::Authorization {
+                    setup_password_required: false,
+                    otherwise_relogin_days: None,
+                    tmp_sessions: None,
+                    future_auth_token: None,
+                    user: tl::enums::User::Empty(tl::types::UserEmpty { id: 0 }),
+                },
+            ),
+        });
+        assert!(matches!(poll_step(Ok(success)), PollStep::Confirmed));
+        assert!(matches!(
+            poll_step(Ok(tl::enums::auth::LoginToken::MigrateTo(
+                tl::types::auth::LoginTokenMigrateTo { dc_id: 4, token: vec![9] }
+            ))),
+            PollStep::Migrate { dc_id: 4, .. }
+        ));
+        assert!(matches!(
+            poll_step(Ok(tl::enums::auth::LoginToken::Token(tl::types::auth::LoginToken {
+                expires: 99,
+                token: vec![1],
+            }))),
+            PollStep::Retry
+        ));
+        // 2FA: the scan is confirmed even though the import "failed" (by name,
+        // regardless of the 400/401 code Telegram uses).
+        assert!(matches!(poll_step(Err(rpc(400, "SESSION_PASSWORD_NEEDED"))), PollStep::Confirmed));
+        assert!(matches!(poll_step(Err(rpc(401, "SESSION_PASSWORD_NEEDED"))), PollStep::Confirmed));
+        // Dead token / unregistered key / torn-down pool: stop.
+        assert!(matches!(poll_step(Err(rpc(400, "AUTH_TOKEN_EXPIRED"))), PollStep::Stop));
+        assert!(matches!(poll_step(Err(rpc(401, "AUTH_KEY_UNREGISTERED"))), PollStep::Stop));
+        assert!(matches!(poll_step(Err(InvocationError::Dropped("pool gone"))), PollStep::Stop));
+        // Transient: flood / network / unknown DC → retry.
+        assert!(matches!(poll_step(Err(rpc(420, "FLOOD_WAIT"))), PollStep::Retry));
+        assert!(matches!(
+            poll_step(Err(InvocationError::Io(std::io::Error::new(std::io::ErrorKind::Other, "blip")))),
+            PollStep::Retry
+        ));
+        assert!(matches!(poll_step(Err(InvocationError::InvalidDc)), PollStep::Retry));
+    }
+
+    /// R1 regression: a numeric re-login slot (revoked session) is adopted in
+    /// place — `adopt` skips the rename when slot==final_slot, so a lingering
+    /// Qr{scanned} would loop finish_qr_login→ready→current_for forever under the
+    /// lock. The no-password path clears the login first; this must terminate.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qr_scan_numeric_slot_finishes_ready_without_loop() {
+        let dir = tree("qr-numeric");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "88");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "88");
+            inner.active = "88".to_owned();
+            inner.accounts.get_mut("88").unwrap().login = Login::Qr {
+                svg: "<svg/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                expires: 0,
+            };
+        }
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.password = Some(None);
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 88, name: "Re-login".into(), ..Default::default() });
+        }
+        let state = tg.state().await.unwrap();
+        assert!(matches!(&state, UiState::Ready { me } if me.id == 88));
+        let inner = tg.inner.lock().await;
+        assert!(matches!(inner.accounts.get("88").unwrap().login, Login::Idle));
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R2: retiring another slot's QR must KEEP a confirmed scan (scanned=true):
+    /// finish_qr_login completes it without the poller, and dropping it would
+    /// force a second scan (with 2FA pending it cannot self-recover).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retire_other_qr_keeps_confirmed_scan() {
+        let dir = tree("qr-retire-scanned");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "111");
+            tg.ensure_account(&mut inner, "pending-1");
+            inner.accounts.get_mut("111").unwrap().login = Login::Qr {
+                svg: "<a/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                expires: 0,
+            };
+            inner.qr_slot = Some("111".to_owned());
+            Telegram::retire_other_qr(&mut inner, "pending-1");
+            assert!(matches!(
+                &inner.accounts.get("111").unwrap().login,
+                Login::Qr { scanned, .. } if scanned.load(std::sync::atomic::Ordering::Relaxed)
+            ));
+        }
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R3: back_to_phone on a slot with a confirmed scan but me=None (2FA
+    /// pending, finish in flight) must yield to the password screen, not reset
+    /// the account to the phone form.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn back_to_phone_on_confirmed_scan_yields() {
+        let dir = tree("qr-back-scanned");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "0");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            inner.active = "0".to_owned();
+            inner.accounts.get_mut("0").unwrap().login = Login::Qr {
+                svg: "<svg/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                expires: 0,
+            };
+        }
+        tg.test_net.lock().unwrap().password = Some(Some(test_password_token(Some("hint"))));
+        let state = tg.back_to_phone().await.unwrap();
+        assert!(matches!(&state, UiState::NeedPassword { .. }));
+        let inner = tg.inner.lock().await;
+        assert!(matches!(inner.accounts.get("0").unwrap().login, Login::PasswordNeeded(_)));
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Once the throttle interval passes, an expired QR is dropped and a
+    /// re-export attempted (offline it falls back to the phone form). Proves the
+    /// throttle does not permanently freeze a genuinely expired token.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expired_qr_reexport_after_interval() {
+        let dir = tree("qr-throttle-release");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            inner.active = "0".to_owned();
+            inner.accounts.get_mut("0").unwrap().login = Login::Qr {
+                svg: "<old/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                expires: 1,
+            };
+            inner.qr_exported_at.insert(
+                "0".to_owned(),
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(16))
+                    .expect("machine uptime exceeds the throttle interval"),
+            );
+        }
+        // Force the re-export to fail so the phone fallback is deterministic
+        // (the machine may be online; a real export would return a fresh QR).
+        tg.test_net.lock().unwrap().export_err = Some(UiError::new("NETWORK", "offline (test)"));
+        let state = tg.state().await.unwrap();
+        assert!(matches!(state, UiState::NeedPhone));
+        let inner = tg.inner.lock().await;
+        assert!(
+            matches!(inner.accounts.get("0").unwrap().login, Login::Idle),
+            "the stale QR must be dropped for re-export once the interval passes"
+        );
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B3: refreshing a QR whose scan is already confirmed must resolve the
+    /// login (password/Ready), not export a fresh token that discards the scan.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qr_refresh_on_confirmed_scan_resolves_without_export() {
+        let dir = tree("qr-refresh-scanned");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "0");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            inner.active = "0".to_owned();
+            inner.accounts.get_mut("0").unwrap().login = Login::Qr {
+                svg: "<svg/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                expires: 0,
+            };
+        }
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.password = Some(Some(test_password_token(Some("hint"))));
+            net.export_err = Some(UiError::new("NETWORK", "must not export on a confirmed scan"));
+        }
+        let state = tg.qr_refresh().await.unwrap();
+        assert!(matches!(&state, UiState::NeedPassword { .. }));
+        // The export seam was never consumed: no fresh token was exported.
+        assert!(tg.test_net.lock().unwrap().export_err.is_some());
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
     }
