@@ -382,7 +382,13 @@ where
         refresh,
     )
     .await?;
-    commit_image(path, &bytes, expected_size(&used_source))
+    // The commit (mkdir + write + rename) is sync disk I/O: run it on the
+    // blocking pool. `bytes` is already owned, so it moves in without a copy.
+    let path = path.to_path_buf();
+    let expected = expected_size(&used_source);
+    tauri::async_runtime::spawn_blocking(move || commit_image(&path, &bytes, expected))
+        .await
+        .map_err(UiError::internal)?
 }
 
 /// Downloads `source` to `path`. The file appears under its final name only

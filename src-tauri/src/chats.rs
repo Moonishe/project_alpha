@@ -657,7 +657,7 @@ pub async fn message_file(
             let client = download_client.clone();
             let partial = download_partial.clone();
             let cancel = std::sync::Arc::clone(&download_cancel);
-            async move { download_to(&client, &media, &partial, progress, Some(&cancel)).await }
+            async move { download_to(&client, &media, &partial, progress, Some(cancel)).await }
         },
         move |_| {
             let client = refresh_client.clone();
@@ -963,39 +963,107 @@ impl Drop for DownloadRegistration<'_> {
     }
 }
 
+/// One positional OS write: `seek_write` on Windows, `write_at` on Unix.
+/// Both take `&self`, so parallel workers share one `Arc<File>` with no
+/// mutex and no shared cursor.
+#[cfg(windows)]
+fn positional_write(file: &std::fs::File, buf: &[u8], at: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_write(buf, at)
+}
+
+#[cfg(unix)]
+fn positional_write(file: &std::fs::File, buf: &[u8], at: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.write_at(buf, at)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn positional_write(file: &std::fs::File, buf: &[u8], at: u64) -> std::io::Result<usize> {
+    let _ = (file, buf, at);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "positional writes need Windows or Unix",
+    ))
+}
+
+/// Writes the whole `chunk` at `offset`. The OS may accept fewer bytes than
+/// offered: complete the write in a loop instead of leaving a silent short
+/// write (a zero-filled hole in the preallocated file, C11).
+fn write_chunk_at(file: &std::fs::File, chunk: &[u8], offset: u64) -> std::io::Result<()> {
+    let mut written = 0usize;
+    while written < chunk.len() {
+        let n = positional_write(file, &chunk[written..], offset + written as u64)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "the chunk write stopped before the end",
+            ));
+        }
+        written += n;
+    }
+    Ok(())
+}
+
+/// Runs one chunk write on the blocking pool: a slow disk must not park the
+/// async workers that also serve updates and IPC. The cancel token is
+/// re-checked INSIDE the closure, so a viewer closed while the task sat in
+/// the queue aborts before any bytes reach the disk.
+async fn write_chunk(
+    file: std::sync::Arc<std::fs::File>,
+    cancel: Option<std::sync::Arc<crate::download::CancelToken>>,
+    chunk: Vec<u8>,
+    offset: u64,
+) -> Result<(), UiError> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), UiError> {
+        if let Some(token) = &cancel {
+            token.check()?;
+        }
+        write_chunk_at(&file, &chunk, offset)?;
+        Ok(())
+    })
+    .await
+    .map_err(UiError::internal)?
+}
+
 /// Downloads `media` to `path`, several 512 KB chunks at a time (as
 /// official clients do: one request after another is slow on a far data
 /// centre), reporting the bytes received so far. Memory stays at a few chunks.
 /// Every chunk wait is bounded (`FILE_CHUNK_TIMEOUT`) so a dead connection
 /// errors out and returns the caller's permit; `cancel` (the viewer's token)
 /// is checked between chunks and also wakes a parked chunk request at once.
+/// All disk I/O (create, preallocate, chunk writes) runs on the blocking pool.
 pub(crate) async fn download_to(
     client: &grammers_client::Client,
     media: &grammers_client::media::Media,
     path: &std::path::Path,
     progress: impl Fn(u64),
-    cancel: Option<&crate::download::CancelToken>,
+    cancel: Option<std::sync::Arc<crate::download::CancelToken>>,
 ) -> Result<(), UiError> {
-    use std::io::{Seek, SeekFrom, Write};
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
     /// grammers' chunk size for `iter_download`.
     const CHUNK: u64 = 512 * 1024;
 
     let known_size = media.size().map(|size| size as u64);
-    let file = std::fs::File::create(path)?;
     let Some(size) = known_size.filter(|size| *size > CHUNK) else {
-        // Small or of unknown size: one request after another is fine.
-        let mut file = std::io::BufWriter::new(file);
+        // Small or of unknown size: one request after another is fine. Each
+        // chunk still lands via the blocking pool, at its sequential offset.
+        let file = {
+            let path = path.to_path_buf();
+            tauri::async_runtime::spawn_blocking(move || std::fs::File::create(&path))
+                .await
+                .map_err(UiError::internal)??
+        };
+        let file = std::sync::Arc::new(file);
         let mut download = client.iter_download(media);
-        let mut done = 0;
+        let mut done = 0u64;
         loop {
-            if let Some(token) = cancel {
+            if let Some(token) = &cancel {
                 token.check()?;
             }
             let Some(chunk) = crate::download::guarded_chunk(
-                cancel,
+                cancel.as_deref(),
                 crate::download::FILE_CHUNK_TIMEOUT,
                 async { download.next().await.map_err(UiError::from) },
             )
@@ -1003,11 +1071,11 @@ pub(crate) async fn download_to(
             else {
                 break;
             };
-            file.write_all(&chunk)?;
-            done += chunk.len() as u64;
+            let len = chunk.len() as u64;
+            write_chunk(std::sync::Arc::clone(&file), cancel.clone(), chunk, done).await?;
+            done += len;
             progress(done);
         }
-        file.flush()?;
         // A known-size file that ended short is corrupt, not complete (C11).
         if let Some(expected) = known_size {
             if done != expected {
@@ -1017,8 +1085,20 @@ pub(crate) async fn download_to(
         return Ok(());
     };
 
-    file.set_len(size)?;
-    let file = Mutex::new(file);
+    // Create and preallocate off the async workers too: set_len on a big file
+    // is sync disk I/O.
+    let file = {
+        let path = path.to_path_buf();
+        tauri::async_runtime::spawn_blocking(move || {
+            let file = std::fs::File::create(&path)?;
+            file.set_len(size)?;
+            Ok::<_, std::io::Error>(file)
+        })
+        .await
+        .map_err(UiError::internal)??
+    };
+    // Positional writes take &self: the four workers share one handle, no mutex.
+    let file = std::sync::Arc::new(file);
     let parts = size.div_ceil(CHUNK) as i32;
     let next = AtomicI32::new(0);
     let done = AtomicU64::new(0);
@@ -1028,7 +1108,7 @@ pub(crate) async fn download_to(
     // authorization there, as it does for whole files.
     let worker = || async {
         loop {
-            if let Some(token) = cancel {
+            if let Some(token) = &cancel {
                 token.check()?;
             }
             let index = next.fetch_add(1, Ordering::Relaxed);
@@ -1036,7 +1116,7 @@ pub(crate) async fn download_to(
                 return Ok::<(), UiError>(());
             }
             let chunk = crate::download::guarded_chunk(
-                cancel,
+                cancel.as_deref(),
                 crate::download::FILE_CHUNK_TIMEOUT,
                 async {
                     client
@@ -1058,12 +1138,15 @@ pub(crate) async fn download_to(
             if chunk.len() as u64 != expected {
                 return Err(UiError::new("MEDIA_INCOMPLETE", "the download returned a short chunk"));
             }
-            {
-                let mut file = file.lock().map_err(|_| UiError::new("STORAGE", "file lock"))?;
-                file.seek(SeekFrom::Start(u64::from(index as u32) * CHUNK))?;
-                file.write_all(&chunk)?;
-            }
-            let total = done.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
+            let len = chunk.len() as u64;
+            write_chunk(
+                std::sync::Arc::clone(&file),
+                cancel.clone(),
+                chunk,
+                u64::from(index as u32) * CHUNK,
+            )
+            .await?;
+            let total = done.fetch_add(len, Ordering::Relaxed) + len;
             progress(total);
         }
     };
@@ -1179,22 +1262,30 @@ pub async fn save_file(
                 "self-destructing media cannot be saved",
             ));
         }
-        std::fs::create_dir_all(&dir)?;
-        let name = source
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let (path, partial) = reserve_path(&dir, &name)?;
-        let copied = (|| {
-            std::fs::copy(&source, &partial)?;
-            std::fs::rename(&partial, &path)
-        })();
-        if copied.is_err() {
-            let _ = std::fs::remove_file(&partial);
-            let _ = std::fs::remove_file(&path);
-        }
-        copied?;
+        // mkdir, name reservation, copy and rename are sync disk I/O: run the
+        // whole export on the blocking pool, keeping the reserve+rename
+        // atomicity and the cleanup exactly as before.
+        let path = tauri::async_runtime::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            let name = source
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let (path, partial) = reserve_path(&dir, &name)?;
+            let copied = (|| {
+                std::fs::copy(&source, &partial)?;
+                std::fs::rename(&partial, &path)
+            })();
+            if copied.is_err() {
+                let _ = std::fs::remove_file(&partial);
+                let _ = std::fs::remove_file(&path);
+            }
+            copied?;
+            Ok::<_, UiError>(path)
+        })
+        .await
+        .map_err(UiError::internal)??;
         return Ok(path_string(path));
     }
     let peer = resolve_peer(&handles, peer_id).await?;
@@ -1233,8 +1324,14 @@ pub async fn save_file(
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
-    std::fs::create_dir_all(&dir)?;
-    let (path, partial) = reserve_path(&dir, &name)?;
+    // mkdir + atomic name reservation are sync fs ops; keep them off the
+    // async workers (the download itself already writes via the blocking pool).
+    let (path, partial) = tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir)?;
+        reserve_path(&dir, &name)
+    })
+    .await
+    .map_err(UiError::internal)??;
     let download_client = handles.client.clone();
     let refresh_client = handles.client.clone();
     let download_partial = partial.clone();
@@ -1279,11 +1376,23 @@ pub async fn save_file(
         let _ = std::fs::remove_file(&path);
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
-    if let Err(err) = std::fs::rename(&partial, &path) {
-        let _ = std::fs::remove_file(&partial);
-        let _ = std::fs::remove_file(&path);
-        return Err(err.into());
-    }
+    // The publish rename is the last sync fs op; keep it (and its cleanup)
+    // on the blocking pool. The final name still appears only on success.
+    let renamed = {
+        let partial = partial.clone();
+        let path = path.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let result = std::fs::rename(&partial, &path);
+            if result.is_err() {
+                let _ = std::fs::remove_file(&partial);
+                let _ = std::fs::remove_file(&path);
+            }
+            result
+        })
+        .await
+        .map_err(UiError::internal)?
+    };
+    renamed?;
     Ok(path_string(path))
 }
 
@@ -2241,11 +2350,14 @@ mod save_tests {
 
 #[cfg(test)]
 mod download_tests {
-    use super::expected_chunk_len;
+    use super::{expected_chunk_len, write_chunk};
+    use crate::download::CancelToken;
+    use std::sync::Arc;
+
+    const CHUNK: u64 = 512 * 1024;
 
     #[test]
     fn parallel_chunks_require_exact_lengths() {
-        const CHUNK: u64 = 512 * 1024;
         // 1.5 chunks: the final part is a half-chunk remainder.
         let size = CHUNK + CHUNK / 2;
         let parts = size.div_ceil(CHUNK) as i32;
@@ -2255,6 +2367,75 @@ mod download_tests {
         let size = 2 * CHUNK;
         let parts = size.div_ceil(CHUNK) as i32;
         assert_eq!(expected_chunk_len(size, 1, parts, CHUNK), CHUNK);
+    }
+
+    /// The blocking-write closures share the token across threads.
+    #[test]
+    fn cancel_token_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<CancelToken>();
+    }
+
+    fn temp_download_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("oxigram-download-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Workers write through one Arc<File> with positional writes: the
+    /// preallocated file must end up byte-exact, remainder included, even
+    /// when the chunks land out of order.
+    #[tokio::test]
+    async fn positional_writes_fill_the_preallocated_file() {
+        let dir = temp_download_dir("positional");
+        let path = dir.join("big.part");
+        let size = 2 * CHUNK + CHUNK / 2;
+        let parts = size.div_ceil(CHUNK) as i32;
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(size).unwrap();
+        let file = Arc::new(file);
+
+        let write = |index: i32| {
+            let file = Arc::clone(&file);
+            let len = expected_chunk_len(size, index, parts, CHUNK) as usize;
+            let byte = 0xA0u8 + index as u8;
+            async move {
+                write_chunk(file, None, vec![byte; len], u64::from(index as u32) * CHUNK).await
+            }
+        };
+        // The final remainder goes first: write order must not matter.
+        tokio::try_join!(write(2), write(0), write(1)).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len() as u64, size);
+        assert!(bytes[..CHUNK as usize].iter().all(|&b| b == 0xA0), "chunk 0");
+        assert!(bytes[CHUNK as usize..2 * CHUNK as usize].iter().all(|&b| b == 0xA1), "chunk 1");
+        assert!(bytes[2 * CHUNK as usize..].iter().all(|&b| b == 0xA2), "the remainder");
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A token flipped before the blocking write runs must abort it: the
+    /// preallocated bytes stay untouched (the caller removes the partial).
+    #[tokio::test]
+    async fn cancelled_write_touches_no_bytes() {
+        let dir = temp_download_dir("cancel-write");
+        let path = dir.join("big.part");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(CHUNK).unwrap();
+        let file = Arc::new(file);
+        let token = Arc::new(CancelToken::new());
+        token.cancel();
+        let err = write_chunk(Arc::clone(&file), Some(token), vec![0xFF; CHUNK as usize], 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "CANCELLED");
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.iter().all(|&b| b == 0), "a cancelled write must not reach the disk");
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
