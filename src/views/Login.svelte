@@ -168,14 +168,14 @@
     else run(() => api.submitPassword(password));
   }
 
-  function focus(node: HTMLInputElement) {
+  function focus(node: HTMLElement) {
     node.focus();
   }
 </script>
 
 <Card {title}>
   {#if login.stage === "needQr"}
-    <div class="qr" role="img" aria-label="QR-код для входа в Telegram">
+    <div class="qr" role="img" aria-label="QR-код для входа в Telegram" tabindex="-1" use:focus>
       <!-- The backend renders the SVG; it is our own output, not user input. -->
       {@html login.token}
     </div>
@@ -185,7 +185,9 @@
     </p>
     {#if login.expires > 0}
       <p class="dim">
-        {secondsLeft === 0 ? "Обновляем код…" : `Код обновится через ${secondsLeft} с`}
+        {secondsLeft === 0
+          ? "Код истёк — обновится автоматически…"
+          : `Код обновится через ${secondsLeft} с`}
       </p>
     {/if}
     <div class="links">
