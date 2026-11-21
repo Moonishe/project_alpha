@@ -44,6 +44,7 @@
   import CustomEmoji from "../lib/CustomEmoji.svelte";
   import { settings as prefs } from "../lib/settings.svelte";
   import MessageImage from "../lib/MessageImage.svelte";
+  import RoundVideo from "../lib/RoundVideo.svelte";
   import Progress from "../lib/Progress.svelte";
   import SendFiles from "../lib/SendFiles.svelte";
   import RichText from "../lib/RichText.svelte";
@@ -206,11 +207,27 @@
   /** Attachment kinds that are a file one can keep. */
   const SAVABLE = new Set(["photo", "video", "gif", "round", "voice", "audio", "document", "sticker"]);
   /** Audio players that were started, by message ID. */
-  let audio = $state<Record<number, { src: string; loading: boolean; error: string; position: number }>>({});
+  let audio = $state<
+    Record<
+      number,
+      { src: string; loading: boolean; error: string; position: number; duration: number; playing: boolean }
+    >
+  >({});
   /** Only one <audio> element is mounted at a time; switching unmounts the
    * previous player and frees its buffer (the cached src string stays). */
   let activeAudioId = $state<number | null>(null);
   let audioEl = $state<HTMLAudioElement>();
+  /** The round video note currently playing (only one at a time). */
+  let roundActive = $state<number | null>(null);
+
+  // Pause the voice player when the window is hidden (rounds pause themselves).
+  $effect(() => {
+    const update = () => {
+      if (document.visibilityState !== "visible") audioEl?.pause();
+    };
+    document.addEventListener("visibilitychange", update);
+    return () => document.removeEventListener("visibilitychange", update);
+  });
 
   /** Quick reactions offered in the message menu. */
   const QUICK = ["👍", "❤", "🔥", "😂", "😮", "😢", "🙏"];
@@ -304,6 +321,8 @@
    *  lifts the download gate. Without this every self-destructing photo /
    *  video / round fell into the "Сохранено · показать в папке" card. */
   function inlineMedia(message: Message): boolean {
+    // A video note is always a round player, even without thumbnail dims.
+    if (message.kind === "round") return true;
     if (hasImage(message)) return true;
     const visual =
       message.kind === "photo" ||
@@ -554,6 +573,10 @@
   }
 
   async function view(message: Message, thumbnail: string) {
+    // One sound at a time: opening the fullscreen viewer silences the inline
+    // voice player and round video note.
+    stopAudio();
+    roundActive = null;
     const video = message.kind === "video" || message.kind === "gif" || message.kind === "round";
     // A preserved copy opens even without thumbnail dims and when the WebView
     // flagged the format unplayable (N-10): the file is local, not on Telegram.
@@ -599,13 +622,19 @@
     }
   }
 
-  async function play(message: Message) {
+  async function play(message: Message, startAt?: number) {
     const current = audio[message.id];
     if (current?.loading) return;
+    // Switching players pauses the previous one (its element unmounts).
+    if (activeAudioId !== null && activeAudioId !== message.id && audio[activeAudioId]) {
+      audio[activeAudioId].playing = false;
+    }
     if (current?.src) {
       // Re-activate the cached player: its element unmounted when another
       // message took over the single shared player.
       activeAudioId = message.id;
+      audio[message.id].position = startAt ?? current.position;
+      audio[message.id].playing = true;
       return;
     }
     if (current?.error) {
@@ -613,16 +642,68 @@
       delete next[message.id];
       audio = next; // A failed URL must not suppress an explicit Retry click.
     }
-    audio[message.id] = { src: "", loading: true, error: "", position: 0 };
+    audio[message.id] = {
+      src: "",
+      loading: true,
+      error: "",
+      position: startAt ?? 0,
+      duration: message.duration,
+      playing: false,
+    };
     activeAudioId = message.id;
     try {
-      const src = message.deleted && message.mediaPath
-        ? await deletedMediaUrl(message.peerId, message.id, accountSlot)
-        : await messageFileUrl(message.peerId, message.id, undefined, accountSlot);
-      audio[message.id] = { src, loading: false, error: "", position: 0 };
+      const src =
+        message.deleted && message.mediaPath
+          ? await deletedMediaUrl(message.peerId, message.id, accountSlot)
+          : await messageFileUrl(message.peerId, message.id, undefined, accountSlot);
+      audio[message.id] = {
+        src,
+        loading: false,
+        error: "",
+        // A seek issued while the file was loading must survive the load.
+        position: audio[message.id]?.position ?? startAt ?? 0,
+        duration: message.duration,
+        playing: true,
+      };
     } catch (err) {
-      audio[message.id] = { src: "", loading: false, error: describeError(err), position: 0 };
+      audio[message.id] = {
+        src: "",
+        loading: false,
+        error: describeError(err),
+        position: startAt ?? 0,
+        duration: message.duration,
+        playing: false,
+      };
     }
+  }
+
+  /** Play/pause the shared player for a voice/audio message. */
+  function toggleSound(file: Message) {
+    const player = audio[file.id];
+    if (activeAudioId === file.id && audioEl && player?.src) {
+      if (audioEl.paused) audioEl.play().catch(() => {});
+      else audioEl.pause();
+    } else {
+      void play(file);
+    }
+  }
+
+  /** Scrub to a position; loads the file first if this player is not active. */
+  function seekSound(file: Message, seconds: number) {
+    const player = audio[file.id];
+    if (player) player.position = seconds;
+    if (activeAudioId === file.id && audioEl && player?.src) {
+      audioEl.currentTime = seconds;
+    } else {
+      void play(file, seconds);
+    }
+  }
+
+  /** Silence the voice player when a round video starts (one sound at a time). */
+  function stopAudio() {
+    if (activeAudioId !== null && audio[activeAudioId]) audio[activeAudioId].playing = false;
+    audioEl?.pause();
+    activeAudioId = null;
   }
 
   async function save(message: Message) {
@@ -2301,6 +2382,7 @@
             class:out={item.out}
             class:media={pictures.length > 0}
             class:media-only={pictures.length > 0 && !item.text && files.length === 0}
+            class:round-bubble={pictures.length === 1 && pictures[0].kind === "round" && !item.text && files.length === 0}
             class:joined={item.joined}
             class:tail={item.tail}
           >
@@ -2319,7 +2401,17 @@
 
             {@render fwdHeader(message)}
 
-            {#if pictures.length === 1}
+            {#if pictures.length === 1 && pictures[0].kind === "round"}
+              <RoundVideo
+                message={pictures[0]}
+                active={roundActive === pictures[0].id}
+                onstart={() => {
+                  stopAudio();
+                  roundActive = pictures[0].id;
+                }}
+                onopen={(m) => view(m, "")}
+              />
+            {:else if pictures.length === 1}
               <div class="single">
                 <MessageImage message={pictures[0]} onopen={(src) => view(pictures[0], src)} />
               </div>
@@ -2343,22 +2435,70 @@
               {@const saving = saves[file.id]}
               {@const savable = SAVABLE.has(file.kind)}
               <div class="file">
-                {#if sound && player?.src && activeAudioId === file.id}
-                  <!-- svelte-ignore a11y_media_has_caption -->
-                  <audio
-                    bind:this={audioEl}
-                    src={player.src}
-                    controls
-                    autoplay
-                    ontimeupdate={() => {
-                      if (audioEl && activeAudioId === file.id) audio[file.id].position = audioEl.currentTime;
-                    }}
-                    onloadedmetadata={() => {
-                      // Restore the position lost when this message's player
-                      // was unmounted by another message taking over.
-                      if (audioEl && activeAudioId === file.id && audioEl.currentTime === 0) audioEl.currentTime = player.position;
-                    }}
-                  ></audio>
+                {#if sound}
+                  {@const total = player?.duration || file.duration}
+                  {@const progress = total > 0 ? Math.min(1, (player?.position ?? 0) / total) : 0}
+                  {#if player?.src && activeAudioId === file.id}
+                    <!-- svelte-ignore a11y_media_has_caption -->
+                    <audio
+                      bind:this={audioEl}
+                      src={player.src}
+                      autoplay
+                      ontimeupdate={() => {
+                        if (audioEl && activeAudioId === file.id) audio[file.id].position = audioEl.currentTime;
+                      }}
+                      onloadedmetadata={() => {
+                        if (audioEl && activeAudioId === file.id) {
+                          audio[file.id].duration = audioEl.duration || file.duration;
+                          // Restore the position lost when this player was
+                          // unmounted by another message taking over.
+                          if (audioEl.currentTime === 0) audioEl.currentTime = player.position;
+                        }
+                      }}
+                      onplay={() => { if (audio[file.id]) audio[file.id].playing = true; }}
+                      onpause={() => { if (audio[file.id]) audio[file.id].playing = false; }}
+                      onended={() => {
+                        if (audio[file.id]) { audio[file.id].playing = false; audio[file.id].position = 0; }
+                        if (audioEl) audioEl.currentTime = 0;
+                      }}
+                    ></audio>
+                  {/if}
+                  <button
+                    class="voice-play"
+                    aria-label={player?.playing ? "Пауза" : "Воспроизвести"}
+                    disabled={player?.loading}
+                    onclick={() => toggleSound(file)}
+                  >
+                    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+                      {#if player?.loading}
+                        <circle class="spin" cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.5" stroke-dasharray="30 60" />
+                      {:else if player?.playing}
+                        <path fill="currentColor" d="M7 5h4v14H7zM13 5h4v14h-4z" />
+                      {:else}
+                        <path fill="currentColor" d="M8 5v14l11-7L8 5z" />
+                      {/if}
+                    </svg>
+                  </button>
+                  <div class="voice-main">
+                    <div class="voice-track">
+                      <span class="voice-fill" style:width="{progress * 100}%"></span>
+                      <input
+                        class="voice-seek"
+                        type="range"
+                        min="0"
+                        max={Math.max(1, total)}
+                        step="0.05"
+                        value={player?.position ?? 0}
+                        disabled={total <= 0}
+                        aria-label="Перемотка"
+                        oninput={(e) => seekSound(file, Number(e.currentTarget.value))}
+                      />
+                    </div>
+                    <span class="voice-time">
+                      {#if player?.error}{player.error}
+                      {:else}{formatDuration(player?.position ?? 0)} / {formatDuration(total)}{/if}
+                    </span>
+                  </div>
                 {:else}
                 <button
                   class="file-icon"
@@ -2954,6 +3094,15 @@
     padding: 3px;
   }
 
+  /* A lone video note is a bare circle, not a square bubble. */
+  .message.round-bubble {
+    background: transparent;
+    padding: 0;
+    border-radius: 0;
+    width: min-content;
+    max-width: none;
+  }
+
   .sender {
     color: var(--accent);
     font-size: 13px;
@@ -3184,10 +3333,63 @@
     opacity: 1;
   }
 
+  /* The shared <audio> is hidden; the custom voice player drives it. */
   audio {
-    width: 260px;
-    max-width: 100%;
-    height: 40px;
+    position: absolute;
+    width: 0;
+    height: 0;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .voice-play {
+    flex: none;
+    width: 42px;
+    height: 42px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #fff;
+  }
+  .voice-play:disabled {
+    opacity: 0.7;
+  }
+
+  .voice-main {
+    flex: 1;
+    min-width: 150px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .voice-track {
+    position: relative;
+    height: 4px;
+    border-radius: 2px;
+    background: rgb(127 127 127 / 0.35);
+  }
+  .voice-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+  .voice-seek {
+    position: absolute;
+    inset: -8px 0;
+    width: 100%;
+    height: calc(100% + 16px);
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .voice-time {
+    font-size: 11.5px;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
   }
 
   .file-body {
