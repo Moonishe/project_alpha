@@ -341,6 +341,11 @@ pub struct Accounts {
     /// spawn and quit once the live counter moves past it: they own no locks,
     /// so this counter is the only handle anyone has on them.
     qr_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Set by the QR poller when Telegram rejects the token for good (expired /
+    /// replaced) while the local clock still thinks it is valid (clock-behind
+    /// skew). `current_for` then re-exports instead of showing a dead QR until
+    /// the local expiry. Reset on every fresh export; one poller lives at a time.
+    qr_dead: Arc<std::sync::atomic::AtomicBool>,
     /// One trailing unread sweep may be pending at a time (see
     /// `schedule_unread_retry`): the last change of a burst must reach the
     /// tray even when no further event arrives to trigger a sweep.
@@ -417,6 +422,10 @@ struct TestNet {
     /// already authorized the session (finish straight to Ready). Consumed
     /// once; `None` leaves the real `account.getPassword` round-trip.
     password: Option<Option<PasswordToken>>,
+    /// Consumed once: a raw `account.Password` run through the REAL validation
+    /// guard (`password_token_from`), so tests exercise the SRP/KDF checks
+    /// rather than bypassing them with a ready-made token.
+    password_raw: Option<tl::types::account::Password>,
     /// Consumed once: forces the next password probe to fail, so a test can
     /// prove a confirmed scan is kept (not re-exported) across a network blip.
     password_err: Option<UiError>,
@@ -829,6 +838,7 @@ async fn qr_poll_loop(
     session: Arc<SqliteSession>,
     scanned: Arc<std::sync::atomic::AtomicBool>,
     qr_generation: Arc<std::sync::atomic::AtomicU64>,
+    qr_dead: Arc<std::sync::atomic::AtomicBool>,
     generation: u64,
 ) {
     // Bound DC redirects so a misbehaving server cannot loop the poller forever
@@ -853,6 +863,9 @@ async fn qr_poll_loop(
             PollStep::Confirmed => break,
             PollStep::Migrate { dc_id, token: migrated } => {
                 if migrations >= 2 {
+                    if generation == qr_generation.load(std::sync::atomic::Ordering::Relaxed) {
+                        qr_dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     return;
                 }
                 migrations += 1;
@@ -869,7 +882,16 @@ async fn qr_poll_loop(
                 token = migrated;
                 continue;
             }
-            PollStep::Stop => return,
+            PollStep::Stop => {
+                // The token is dead server-side. Signal it so `current_for`
+                // re-exports even when the local clock still thinks it is valid
+                // (clock-behind skew), instead of showing a dead QR until the
+                // local expiry. Only for the login still watched.
+                if generation == qr_generation.load(std::sync::atomic::Ordering::Relaxed) {
+                    qr_dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                return;
+            }
             PollStep::Retry => continue,
         }
     }
@@ -955,6 +977,7 @@ impl Accounts {
             image_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             settings,
             qr_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            qr_dead: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unread_trailing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             offline_pending: std::sync::Mutex::new(HashMap::new()),
             connect_retrying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -1092,9 +1115,30 @@ impl Accounts {
         }
         let prepared = {
             let mut inner = self.inner.lock().await;
-            let account = self.ensure_account(&mut inner, slot);
-            if account.connection.is_some() {
-                return;
+            let dead_half_build = {
+                let account = self.ensure_account(&mut inner, slot);
+                match &account.connection {
+                    Some(connection) => {
+                        let mid_login = !matches!(account.login, Login::Idle);
+                        // A live account (identity or running update task) or a
+                        // login in progress owns its connection: leave it alone.
+                        if connection.me.is_some()
+                            || connection.update_task.is_some()
+                            || mid_login
+                        {
+                            return;
+                        }
+                        // A dead half-build: current_for's fetch_me failed and
+                        // left me=None with no update task. Drop it so this retry
+                        // rebuilds instead of returning early and stranding the
+                        // account offline (the scheduled retry was a no-op).
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if dead_half_build {
+                self.disconnect(&mut inner, slot).await;
             }
             match self.connect(&mut inner, slot) {
                 Ok(connection) => Some((
@@ -1621,10 +1665,28 @@ impl Accounts {
         };
         match result {
             Ok(_) => self.ready(&mut inner, &slot).await,
-            Err(SignInError::PasswordRequired(password_token)) => {
-                let hint = password_token.hint().map(str::to_owned);
-                self.ensure_account(&mut inner, &slot).login = Login::PasswordNeeded(password_token);
-                Ok(UiState::NeedPassword { hint })
+            Err(SignInError::PasswordRequired(_)) => {
+                // grammers hands back an UNVALIDATED password token (its own
+                // GetPassword does not check the KDF/SRP params, which can panic
+                // check_password). Re-fetch through our guard so the phone flow
+                // gets the same validation as the QR flow. The clone is scoped
+                // to this arm (no ready/adopt here), so it never blocks a rename.
+                let client = self.connect(&mut inner, &slot)?.client.clone();
+                match self.probe_password(&client).await {
+                    Ok(Some(token)) => {
+                        let hint = token.hint().map(str::to_owned);
+                        self.ensure_account(&mut inner, &slot).login = Login::PasswordNeeded(token);
+                        Ok(UiState::NeedPassword { hint })
+                    }
+                    // 2FA is required but no usable SRP parameters came back
+                    // (pending reset / malformed reply): a password screen would
+                    // panic on submit. Surface a retryable error instead.
+                    Ok(None) => Err(UiError::new(
+                        "PASSWORD_UNAVAILABLE",
+                        "cloud password parameters are unavailable; try again",
+                    )),
+                    Err(err) => Err(err),
+                }
             }
             Err(err) => {
                 let err = UiError::from(err);
@@ -1647,19 +1709,19 @@ impl Accounts {
         else {
             return Err(wrong_stage());
         };
-        let client = self.connect(&mut inner, &slot)?.client.clone();
-
-        // Bound the RPC: it runs under the manager lock and grammers has no
-        // timeout, so a silent proxy must not freeze the whole app.
-        let result = match tokio::time::timeout(
-            LOGIN_RPC_TIMEOUT,
-            client.check_password(token, password),
-        )
-        .await
-        {
+        // Run the RPC with a SHORT-LIVED client clone, dropped before any
+        // `ready`/adopt: a held pool handle blocks the Windows scratch rename.
+        let attempt = {
+            let client = self.connect(&mut inner, &slot)?.client.clone();
+            tokio::time::timeout(LOGIN_RPC_TIMEOUT, client.check_password(token, password)).await
+        };
+        let result = match attempt {
             Ok(result) => result,
             Err(_) => {
-                self.restore_password_screen(&mut inner, &slot, &client).await;
+                // Timed out: the password may have been accepted (response lost).
+                if self.recover_password_attempt(&mut inner, &slot).await {
+                    return self.ready(&mut inner, &slot).await;
+                }
                 return Err(UiError::new(
                     "NETWORK",
                     "Telegram did not respond in time; check the network or proxy",
@@ -1672,32 +1734,38 @@ impl Accounts {
                 self.ensure_account(&mut inner, &slot).login = Login::PasswordNeeded(token);
                 Err(UiError::new("PASSWORD_INVALID", "invalid password"))
             }
-            // The attempt consumed the SRP token. On a recoverable error (a
-            // network blip, not a wrong password) re-fetch the password info and
-            // keep the password screen, so the user is not bounced back to a
-            // fresh QR / phone form. If that probe fails too, the login starts
-            // over from the next state().
+            // The attempt consumed the SRP token. It may still have authorized
+            // the session (response lost): finish to Ready. Otherwise re-fetch
+            // the password info and keep the password screen so the user is not
+            // bounced back to a fresh QR / phone form.
             Err(err) => {
-                self.restore_password_screen(&mut inner, &slot, &client).await;
+                if self.recover_password_attempt(&mut inner, &slot).await {
+                    return self.ready(&mut inner, &slot).await;
+                }
                 Err(err.into())
             }
         }
     }
 
-    /// Best-effort: after a consumed password token failed recoverably, put the
-    /// password screen back with fresh SRP parameters. A failure here leaves the
-    /// login Idle (the next state() re-drives it) rather than masking the error.
-    async fn restore_password_screen(&self, inner: &mut Inner, slot: &str, client: &Client) {
-        // The attempt may have authorized the session even though its response
-        // was lost (a timeout after checkPassword was accepted). Don't put a
-        // password screen on an already-authorized key: leave the login Idle so
-        // the next state() resolves straight to Ready.
-        if matches!(self.probe_authorized(client).await, Ok(true)) {
-            return;
+    /// After a consumed password token failed recoverably (or timed out), check
+    /// whether the attempt actually authorized the session (its response was
+    /// lost). Returns true so the caller finishes to Ready instead of asking for
+    /// a password on an authorized key. Otherwise restores the password screen
+    /// with fresh SRP parameters and returns false (a probe failure leaves the
+    /// login Idle, re-driven by the next state()). The client clone is scoped to
+    /// this call so it never outlives into the caller's `ready`/adopt rename.
+    async fn recover_password_attempt(&self, inner: &mut Inner, slot: &str) -> bool {
+        let client = match self.connect(inner, slot) {
+            Ok(connection) => connection.client.clone(),
+            Err(_) => return false,
+        };
+        if matches!(self.probe_authorized(&client).await, Ok(true)) {
+            return true;
         }
-        if let Ok(Some(token)) = self.probe_password(client).await {
+        if let Ok(Some(token)) = self.probe_password(&client).await {
             self.ensure_account(inner, slot).login = Login::PasswordNeeded(token);
         }
+        false
     }
 
     pub async fn back_to_phone(&self) -> Result<UiState, UiError> {
@@ -2412,7 +2480,12 @@ impl Accounts {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(i64::MAX);
-                if *expires == 0 || i64::from(*expires) > now {
+                // The poller may have reported the token dead server-side while
+                // the local clock still thinks it is valid (clock-behind skew):
+                // treat that as expired too, so the QR is re-exported instead of
+                // shown dead until the local expiry.
+                let dead = self.qr_dead.load(std::sync::atomic::Ordering::Relaxed);
+                if !dead && (*expires == 0 || i64::from(*expires) > now) {
                     return Ok(UiState::NeedQr {
                         token: svg.clone(),
                         expires: *expires,
@@ -2639,12 +2712,15 @@ impl Accounts {
         inner
             .qr_exported_at
             .insert(slot.to_owned(), std::time::Instant::now());
+        // A fresh token is alive: clear any dead signal from the previous one.
+        self.qr_dead.store(false, std::sync::atomic::Ordering::Relaxed);
         inner.qr_task = Some(spawn_logged("qr-poll", qr_poll_loop(
             client.clone(),
             login.token.clone(),
             Arc::clone(session),
             Arc::clone(&scanned),
             Arc::clone(&self.qr_generation),
+            Arc::clone(&self.qr_dead),
             generation,
         )));
         self.ensure_account(inner, slot).login = Login::Qr {
@@ -2705,9 +2781,19 @@ impl Accounts {
     ) -> Result<UiState, UiError> {
         // Probe with a SHORT-LIVED client clone: drop it before `ready` so the
         // stored connection is the only pool handle adopt has to close.
-        let password = {
+        let (password, authorized) = {
             let client = self.connect(inner, slot)?.client.clone();
-            self.probe_password(&client).await?
+            let password = self.probe_password(&client).await?;
+            // Only when there is no password step: a None probe on an
+            // unauthorized session (pending reset, stripped 2FA, malformed
+            // reply) must re-export, not retry `finish` forever (B1). An Err
+            // here propagates and keeps Qr{scanned} for a retry, like above.
+            let authorized = if password.is_none() {
+                Some(self.probe_authorized(&client).await?)
+            } else {
+                None
+            };
+            (password, authorized)
         };
         match password {
             Some(token) => {
@@ -2716,6 +2802,17 @@ impl Accounts {
                 Ok(UiState::NeedPassword { hint })
             }
             None => {
+                if authorized == Some(false) {
+                    // The scan did not authorize the session and there is no
+                    // password to enter: drop the confirmed scan and re-resolve
+                    // (a fresh, throttled QR export or the phone fallback).
+                    // Retrying `finish` would loop forever under the lock with
+                    // no non-destructive escape (every login command yields to
+                    // the confirmed scan).
+                    self.ensure_account(inner, slot).login = Login::Idle;
+                    return Box::pin(self.current_for(inner, slot)).await;
+                }
+                // authorized == Some(true): the scan authorized the session.
                 // Capture the confirmed scan, then clear it: `ready` resolves
                 // back through `current_for`, and a numeric slot (re-login of a
                 // revoked session) is adopted in place — `adopt` skips the
@@ -2764,23 +2861,41 @@ impl Accounts {
             if let Some(err) = net.password_err.take() {
                 return Err(err);
             }
+            if let Some(raw) = net.password_raw.take() {
+                return Ok(Self::password_token_from(raw));
+            }
             if let Some(result) = net.password.take() {
                 return Ok(result);
             }
         }
         let tl::enums::account::Password::Password(password) =
             with_login_timeout(client.invoke(&tl::functions::account::GetPassword {})).await?;
-        // Require the full SRP parameter set: `check_password` unwraps
-        // current_algo/srp_b/srp_id and panics on a malformed reply. A password
-        // flag without them (pending reset, stripped 2FA) is not a login step.
+        Ok(Self::password_token_from(password))
+    }
+
+    /// Validates the SRP parameter set before handing it to `check_password`,
+    /// which unwraps current_algo/srp_b/srp_id and panics on a malformed reply
+    /// (`extract_password_parameters` panics on the Unknown KDF variant,
+    /// `check_p_and_g` on g outside 2..=7, `pad_to_256` on over-long bytes).
+    /// Accept only the concrete ModPow algo with sane parameters; a password
+    /// flag without them (pending reset, stripped 2FA, future KDF, malformed
+    /// reply) is not a login step. Real Telegram always sends a 256-byte safe
+    /// prime p, g in 2..=7 and 256-byte srp_b/secure_random.
+    fn password_token_from(password: tl::types::account::Password) -> Option<PasswordToken> {
+        let algo = match &password.current_algo {
+            Some(tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(a)) => a,
+            _ => return None,
+        };
         if password.has_password
-            && password.current_algo.is_some()
-            && password.srp_b.is_some()
+            && password.srp_b.as_ref().is_some_and(|b| b.len() <= 256)
             && password.srp_id.is_some()
+            && (2..=7).contains(&algo.g)
+            && algo.p.len() == 256
+            && password.secure_random.len() <= 256
         {
-            Ok(Some(PasswordToken::new(password)))
+            Some(PasswordToken::new(password))
         } else {
-            Ok(None)
+            None
         }
     }
 
@@ -6205,6 +6320,277 @@ mod tests {
         assert!(matches!(&state, UiState::NeedPassword { .. }));
         // The export seam was never consumed: no fresh token was exported.
         assert!(tg.test_net.lock().unwrap().export_err.is_some());
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B1: a confirmed scan whose password probe returns None on an UNAUTHORIZED
+    /// session (pending reset / stripped 2FA / malformed reply) must drop the
+    /// scan and re-export, not retry finish_qr_login forever under the lock
+    /// (every login command yields to the confirmed scan, so there was no
+    /// non-destructive escape). Offline the re-export falls back to NeedPhone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qr_scan_unauthorized_no_password_reexports_not_loops() {
+        let dir = tree("qr-b1");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "0");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            inner.active = "0".to_owned();
+            inner.accounts.get_mut("0").unwrap().login = Login::Qr {
+                svg: "<svg/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                expires: 0,
+            };
+        }
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.password = Some(None);
+            net.authorized = Some(false);
+            net.export_err = Some(UiError::new("NETWORK", "offline (test)"));
+        }
+        let state = tg.state().await.unwrap();
+        assert!(matches!(state, UiState::NeedPhone));
+        let inner = tg.inner.lock().await;
+        assert!(
+            matches!(inner.accounts.get("0").unwrap().login, Login::Idle),
+            "the dead confirmed scan must be dropped, not retried forever"
+        );
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A1: after current_for's fetch_me fails on an authorized session it leaves
+    /// a dead half-build (me=None, no update task). The scheduled retry
+    /// (connect_slot) must rebuild it, not return early and strand the account
+    /// offline until a user action.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_slot_rebuilds_dead_half_build_after_fetch_me_failure() {
+        let dir = tree("a1-retry");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "77");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "77");
+            inner.active = "77".to_owned();
+        }
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me_err = Some(UiError::new("NETWORK", "transient get_me failure"));
+            net.me = Some(Me { id: 77, name: "X".into(), ..Default::default() });
+        }
+        // state(): probe ok, fetch_me fails → Err, leaving a dead half-build.
+        assert!(tg.state().await.is_err());
+        {
+            let inner = tg.inner.lock().await;
+            let conn = inner.accounts.get("77").unwrap().connection.as_ref().unwrap();
+            assert!(conn.me.is_none(), "fetch_me failure leaves me=None");
+        }
+        // The retry rebuilds the half-build and recovers the identity.
+        tg.connect_slot("77").await;
+        let inner = tg.inner.lock().await;
+        let conn = inner.accounts.get("77").unwrap().connection.as_ref().unwrap();
+        assert!(conn.me.as_ref().is_some_and(|me| me.id == 77));
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A3: when the poller reports the token dead server-side but the local
+    /// clock still thinks it is valid (clock-behind skew), current_for must
+    /// re-export instead of showing a dead QR until the local expiry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dead_qr_token_reexports_despite_local_clock() {
+        let dir = tree("qr-dead");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "0");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        let future = (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600) as i32;
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            inner.active = "0".to_owned();
+            inner.accounts.get_mut("0").unwrap().login = Login::Qr {
+                svg: "<dead/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                expires: future, // locally still valid
+            };
+            inner.qr_exported_at.insert(
+                "0".to_owned(),
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(16))
+                    .expect("uptime exceeds the throttle interval"),
+            );
+        }
+        tg.qr_dead.store(true, std::sync::atomic::Ordering::Relaxed);
+        tg.test_net.lock().unwrap().export_err = Some(UiError::new("NETWORK", "offline (test)"));
+        let state = tg.state().await.unwrap();
+        assert!(matches!(state, UiState::NeedPhone));
+        let inner = tg.inner.lock().await;
+        assert!(
+            matches!(inner.accounts.get("0").unwrap().login, Login::Idle),
+            "the dead QR must be dropped for re-export despite the local clock"
+        );
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T2: back_to_phone from the QR-originated password screen resets only the
+    /// login step to Phone; the QR-imported auth key survives so the phone flow
+    /// reuses it (no wipe, no second scan).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn back_to_phone_on_password_needed_keeps_auth_key() {
+        let dir = tree("qr-back-pwd");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "0");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            inner.active = "0".to_owned();
+            inner.accounts.get_mut("0").unwrap().login =
+                Login::PasswordNeeded(test_password_token(Some("h")));
+        }
+        let state = tg.back_to_phone().await.unwrap();
+        assert!(matches!(state, UiState::NeedPhone));
+        {
+            let inner = tg.inner.lock().await;
+            assert!(matches!(inner.accounts.get("0").unwrap().login, Login::Phone));
+        }
+        let mut inner = tg.inner.lock().await;
+        let conn = tg.connect(&mut inner, "0").unwrap();
+        assert!(conn.session.has_auth_key(), "the QR-imported key must survive");
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T3: the SRP/KDF validation guard rejects anything check_password would
+    /// panic on (Unknown KDF, missing srp_b/srp_id, no password flag, pending
+    /// reset, g outside 2..=7, non-256-byte p, over-long srp_b/secure_random)
+    /// and accepts only the full sane ModPow parameter set.
+    #[test]
+    fn password_token_from_rejects_malformed_srp() {
+        let modpow = |g: i32, p: Vec<u8>| {
+            tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(
+                tl::types::PasswordKdfAlgoSha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow {
+                    salt1: vec![1],
+                    salt2: vec![2],
+                    g,
+                    p,
+                },
+            )
+        };
+        let base = tl::types::account::Password {
+            has_recovery: false,
+            has_secure_values: false,
+            has_password: true,
+            current_algo: Some(modpow(3, vec![0; 256])),
+            srp_b: Some(vec![5; 256]),
+            srp_id: Some(7),
+            hint: None,
+            email_unconfirmed_pattern: None,
+            new_algo: tl::enums::PasswordKdfAlgo::Unknown,
+            new_secure_algo: tl::enums::SecurePasswordKdfAlgo::Unknown,
+            secure_random: vec![0; 256],
+            pending_reset_date: None,
+            login_email_pattern: None,
+        };
+        assert!(Telegram::password_token_from(base.clone()).is_some());
+        let mut unknown = base.clone();
+        unknown.current_algo = Some(tl::enums::PasswordKdfAlgo::Unknown);
+        assert!(Telegram::password_token_from(unknown).is_none());
+        let mut no_b = base.clone();
+        no_b.srp_b = None;
+        assert!(Telegram::password_token_from(no_b).is_none());
+        let mut no_id = base.clone();
+        no_id.srp_id = None;
+        assert!(Telegram::password_token_from(no_id).is_none());
+        let mut no_flag = base.clone();
+        no_flag.has_password = false;
+        assert!(Telegram::password_token_from(no_flag).is_none());
+        let mut no_algo = base.clone();
+        no_algo.current_algo = None;
+        assert!(Telegram::password_token_from(no_algo).is_none());
+        // g outside 2..=7 → check_p_and_g would panic.
+        let mut bad_g = base.clone();
+        bad_g.current_algo = Some(modpow(1, vec![0; 256]));
+        assert!(Telegram::password_token_from(bad_g).is_none());
+        let mut bad_g2 = base.clone();
+        bad_g2.current_algo = Some(modpow(8, vec![0; 256]));
+        assert!(Telegram::password_token_from(bad_g2).is_none());
+        // p not 256 bytes → unguarded re-fetch / check_p_and_g.
+        let mut bad_p = base.clone();
+        bad_p.current_algo = Some(modpow(3, vec![0; 255]));
+        assert!(Telegram::password_token_from(bad_p).is_none());
+        // srp_b / secure_random over 256 bytes → pad_to_256 overflow.
+        let mut long_b = base.clone();
+        long_b.srp_b = Some(vec![0; 257]);
+        assert!(Telegram::password_token_from(long_b).is_none());
+        let mut long_r = base;
+        long_r.secure_random = vec![0; 257];
+        assert!(Telegram::password_token_from(long_r).is_none());
+    }
+
+    /// S2 integration: a malformed raw GetPassword reply (Unknown KDF) flows
+    /// through probe_password's REAL guard → None → finish_qr_login re-exports
+    /// (offline fallback), instead of handing check_password a panic token.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qr_scan_malformed_password_raw_reexports() {
+        let dir = tree("qr-raw-malformed");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "0");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            inner.active = "0".to_owned();
+            inner.accounts.get_mut("0").unwrap().login = Login::Qr {
+                svg: "<svg/>".into(),
+                scanned: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                expires: 0,
+            };
+        }
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.password_raw = Some(tl::types::account::Password {
+                has_recovery: false,
+                has_secure_values: false,
+                has_password: true,
+                current_algo: Some(tl::enums::PasswordKdfAlgo::Unknown),
+                srp_b: None,
+                srp_id: None,
+                hint: None,
+                email_unconfirmed_pattern: None,
+                new_algo: tl::enums::PasswordKdfAlgo::Unknown,
+                new_secure_algo: tl::enums::SecurePasswordKdfAlgo::Unknown,
+                secure_random: Vec::new(),
+                pending_reset_date: None,
+                login_email_pattern: None,
+            });
+            net.authorized = Some(false);
+            net.export_err = Some(UiError::new("NETWORK", "offline (test)"));
+        }
+        let state = tg.state().await.unwrap();
+        assert!(matches!(state, UiState::NeedPhone));
+        let inner = tg.inner.lock().await;
+        assert!(matches!(inner.accounts.get("0").unwrap().login, Login::Idle));
+        drop(inner);
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
     }
