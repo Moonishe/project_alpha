@@ -2599,11 +2599,50 @@ impl Accounts {
         let session = Arc::clone(&connection.session);
         match self.start_qr_login(inner, slot, &client, &session).await {
             Ok(state) => Ok(state),
+            Err(err) if err.code == "SESSION_PASSWORD_NEEDED" => {
+                // The session's auth key requires the cloud password (2FA)
+                // BEFORE a QR token can be exported — Telegram answers
+                // exportLoginToken (or the migration import) with
+                // SESSION_PASSWORD_NEEDED. Show the password screen instead of
+                // falling back to the phone form (which hid the password field).
+                tracing::info!("QR login requires the cloud password; showing the password screen");
+                self.qr_password_step(inner, slot, &client).await
+            }
             Err(err) => {
                 // Keep the phone fallback for the automatic first screen, but
                 // leave a trace: a silent failure looks like a dead button.
                 tracing::warn!("QR export failed ({err:?}); falling back to the phone form");
                 Ok(UiState::NeedPhone)
+            }
+        }
+    }
+
+    /// The session's auth key requires the cloud password (2FA), surfaced by
+    /// `exportLoginToken`/`importLoginToken` answering `SESSION_PASSWORD_NEEDED`.
+    /// Fetch the SRP parameters and show the password screen; `submit_password`
+    /// (`check_password`) then completes the authorization. No `ready`/adopt here,
+    /// so the caller's client clone never outlives into a Windows rename.
+    async fn qr_password_step(
+        &self,
+        inner: &mut Inner,
+        slot: &str,
+        client: &Client,
+    ) -> Result<UiState, UiError> {
+        match self.probe_password(client).await? {
+            Some(token) => {
+                let hint = token.hint().map(str::to_owned);
+                self.ensure_account(inner, slot).login = Login::PasswordNeeded(token);
+                Ok(UiState::NeedPassword { hint })
+            }
+            None => {
+                // 2FA is required but no usable SRP parameters came back (pending
+                // reset / malformed reply): a password screen would panic on
+                // submit. The next state() re-resolves (Ready if the key turns
+                // out authorized, else the login retries).
+                Err(UiError::new(
+                    "PASSWORD_UNAVAILABLE",
+                    "cloud password parameters are unavailable; try again",
+                ))
             }
         }
     }
@@ -2620,26 +2659,48 @@ impl Accounts {
         client: &Client,
         session: &Arc<SqliteSession>,
     ) -> Result<UiState, UiError> {
-        #[cfg(test)]
-        {
-            let mut net = self
-                .test_net
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(err) = net.export_err.take() {
-                return Err(err);
-            }
-        }
         let (api_id, api_hash) = {
             let keys = inner.keys.as_ref().unwrap();
             (keys.api_id, keys.api_hash.clone())
         };
-        let mut token = with_login_timeout(client.invoke(&tl::functions::auth::ExportLoginToken {
-            api_id,
-            api_hash,
-            except_ids: Vec::new(),
-        }))
-        .await?;
+        // A test may force the export outcome; otherwise export for real.
+        let forced = {
+            #[cfg(test)]
+            {
+                self.test_net
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .export_err
+                    .take()
+            }
+            #[cfg(not(test))]
+            {
+                None::<UiError>
+            }
+        };
+        let export = match forced {
+            Some(err) => Err(err),
+            None => {
+                with_login_timeout(client.invoke(&tl::functions::auth::ExportLoginToken {
+                    api_id,
+                    api_hash,
+                    except_ids: Vec::new(),
+                }))
+                .await
+            }
+        };
+        let mut token = match export {
+            Ok(token) => token,
+            // 2FA: the session's key needs the cloud password BEFORE a token can
+            // be exported (Telegram answers exportLoginToken with
+            // SESSION_PASSWORD_NEEDED). Show the password screen for every caller
+            // (state / login_qr / qr_refresh), not a phone fallback or bare error.
+            Err(err) if err.code == "SESSION_PASSWORD_NEEDED" => {
+                tracing::info!("QR export requires the cloud password; showing the password screen");
+                return self.qr_password_step(inner, slot, client).await;
+            }
+            Err(err) => return Err(err),
+        };
         // An export may itself land on another DC. Import there first and
         // point the session at it; the returned token is what the QR shows.
         // Migration is bounded so an unexpected server loop cannot hang login.
@@ -6590,6 +6651,69 @@ mod tests {
         assert!(matches!(state, UiState::NeedPhone));
         let inner = tg.inner.lock().await;
         assert!(matches!(inner.accounts.get("0").unwrap().login, Login::Idle));
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// THE live bug: Telegram answers auth.exportLoginToken itself with
+    /// SESSION_PASSWORD_NEEDED for a 2FA account. The export error used to be
+    /// swallowed into a phone-form fallback, so the cloud-password field never
+    /// appeared. Now it must show the password screen (via account.getPassword).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qr_export_session_password_needed_shows_password_screen() {
+        let dir = tree("qr-export-2fa");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "0");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            inner.active = "0".to_owned();
+        }
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(false);
+            net.export_err = Some(UiError::new(
+                "SESSION_PASSWORD_NEEDED",
+                "rpc error 401: SESSION_PASSWORD_NEEDED caused by auth.exportLoginToken",
+            ));
+            net.password = Some(Some(test_password_token(Some("cloud hint"))));
+        }
+        let state = tg.state().await.unwrap();
+        assert!(matches!(&state, UiState::NeedPassword { hint } if hint.as_deref() == Some("cloud hint")));
+        let inner = tg.inner.lock().await;
+        assert!(matches!(inner.accounts.get("0").unwrap().login, Login::PasswordNeeded(_)));
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Same export-SESSION_PASSWORD_NEEDED handling via the explicit login_qr
+    /// button (not just the automatic state() path).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn login_qr_export_session_password_needed_shows_password() {
+        let dir = tree("qr-loginqr-2fa");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let home = account_dir(&dir.join("data"), "0");
+        std::fs::create_dir_all(&home).unwrap();
+        seed_auth_db(&home);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "0");
+            inner.active = "0".to_owned();
+            inner.accounts.get_mut("0").unwrap().login = Login::Phone;
+        }
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.export_err = Some(UiError::new("SESSION_PASSWORD_NEEDED", "401"));
+            net.password = Some(Some(test_password_token(Some("h"))));
+        }
+        let state = tg.login_qr().await.unwrap();
+        assert!(matches!(&state, UiState::NeedPassword { .. }));
+        let inner = tg.inner.lock().await;
+        assert!(matches!(inner.accounts.get("0").unwrap().login, Login::PasswordNeeded(_)));
         drop(inner);
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
