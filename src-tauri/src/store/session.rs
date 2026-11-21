@@ -94,7 +94,7 @@ type Result<T> = std::result::Result<T, SessionError>;
 /// The peer cache is write-through and the DB resolves any miss, so it can be
 /// bounded: a long-lived tray session in busy groups otherwise accumulates
 /// every user it ever sees (tens of MB per account, never freed).
-const PEER_CACHE_CAP: usize = 20_000;
+const PEER_CACHE_CAP: usize = 4_000;
 
 struct Cache {
     home_dc: i32,
@@ -619,6 +619,23 @@ mod tests {
             cache.peers.contains_key(&(super::PEER_CACHE_CAP as i64)),
             "the newest peer is kept"
         );
+    }
+
+    #[test]
+    fn evicted_peer_still_resolves_from_the_database() {
+        block_on(async {
+            let session = SqliteSession::load(store::open(":memory:").unwrap()).unwrap();
+            // One more than the cap so the oldest peer (id 1) is FIFO-evicted
+            // from memory while every peer stays written through to SQLite.
+            let peers: Vec<PeerInfo> = (1..=(super::PEER_CACHE_CAP as i64 + 1))
+                .map(|id| PeerInfo::User { id, auth: None, bot: None, is_self: None })
+                .collect();
+            session.cache_peers(peers).await.unwrap();
+            // The evicted peer is gone from the in-memory cache, but a lookup
+            // transparently re-resolves it from the indexed database read.
+            let found = session.peer(user(1)).await.unwrap();
+            assert!(matches!(found, Some(PeerInfo::User { id: 1, .. })));
+        });
     }
 
     fn channel(id: i64) -> PeerId {

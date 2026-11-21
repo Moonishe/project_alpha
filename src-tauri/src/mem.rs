@@ -25,32 +25,76 @@ const TITLE_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
 /// never on every title tick.
 const TREE_REWALK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Keeps "Oxigram — 64 МБ ОЗУ" in the main window's title. A plain thread
-/// that sleeps between samples; it skips the work while the window is
-/// minimized or closed to the tray.
-pub fn show_in_title<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
+/// Wakes the title task out of its tray pause. Signalled whenever the window
+/// is shown or restored (see `lib.rs` window events and `tray::show_main`).
+/// The task re-checks visibility on every iteration, so a wake only shortens
+/// the latency of leaving the pause — it is never the sole source of truth.
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Signals the title task that the window may have become visible. Cheap and
+/// idempotent: with no parked waiter `notify_waiters` is a no-op, so calling it
+/// on every resize/restore costs nothing and cannot leak a stale permit.
+pub fn wake() {
+    WAKE.notify_waiters();
+}
+
+/// Whether the main window exists, is visible and is not minimized. Errors are
+/// treated conservatively (missing/unqueryable window => not visible) so the
+/// task pauses rather than spinning on a window it cannot inspect.
+fn window_visible<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
     use tauri::Manager;
-    std::thread::spawn(move || {
+    app.get_webview_window("main")
+        .map(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(true))
+        .unwrap_or(false)
+}
+
+/// Parks the task with NO timer until a wake signal arrives — zero wakeups
+/// while the window is hidden, minimized or destroyed. The waiter is registered
+/// (`enable`) before the final visibility re-check, so a signal that lands
+/// between the check and the await cannot be lost; if the window appeared in
+/// that gap the re-check skips the await entirely.
+async fn pause_until_wake<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let notified = WAKE.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if !window_visible(app) {
+        notified.await;
+    }
+}
+
+/// Keeps "Oxigram — 64 МБ ОЗУ" in the main window's title. A Tokio task (no
+/// dedicated OS thread / stack) that ticks every `TITLE_EVERY` while the window
+/// is on screen and parks on `WAKE` — without any timer — while it is not.
+pub fn show_in_title<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
+    tauri::async_runtime::spawn(async move {
+        use tauri::Manager;
         let mut shown = String::new();
         // Cached pid list of the process tree, stamped with the moment it
         // was last built from a full snapshot (see `usage_cached`).
         let mut tree: Option<(std::time::Instant, Vec<u32>)> = None;
         loop {
-            std::thread::sleep(TITLE_EVERY);
             let Some(window) = app.get_webview_window("main") else {
                 shown.clear();
+                pause_until_wake(&app).await;
                 continue;
             };
             if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
+                shown.clear();
+                pause_until_wake(&app).await;
                 continue;
             }
-            let Some(info) = usage_cached(&mut tree) else { continue };
-            let unread = UNREAD.load(std::sync::atomic::Ordering::Relaxed);
-            let count = if unread > 0 { format!(" ({unread})") } else { String::new() };
-            let title = format!("Oxigram{count} — {} МБ ОЗУ", info.bytes / (1024 * 1024));
-            if title != shown && window.set_title(&title).is_ok() {
-                shown = title;
+            if let Some(info) = usage_cached(&mut tree) {
+                let unread = UNREAD.load(std::sync::atomic::Ordering::Relaxed);
+                let count = if unread > 0 { format!(" ({unread})") } else { String::new() };
+                let title = format!("Oxigram{count} — {} МБ ОЗУ", info.bytes / (1024 * 1024));
+                if title != shown && window.set_title(&title).is_ok() {
+                    shown = title;
+                }
             }
+            // Visible: sample on the fixed cadence. Visibility is re-checked at
+            // the top of every iteration, so hiding the window is noticed within
+            // one tick even without a signal.
+            tokio::time::sleep(TITLE_EVERY).await;
         }
     });
 }
@@ -63,20 +107,31 @@ pub fn usage() -> Option<MemInfo> {
     imp::usage()
 }
 
-/// Measures the process tree for the title loop, reusing the cached pid
-/// list unless it went stale. The per-pid memory counters are still read
+/// One pass over a known tree: which pids are still alive, plus the sum of
+/// their memory counters. Folding the liveness probe and the measurement into
+/// a single pass means one process handle (Windows) / one /proc visit (Linux)
+/// per pid per tick instead of two.
+struct TreeProbe {
+    alive: HashSet<u32>,
+    memory: Option<MemInfo>,
+}
+
+/// Measures the process tree for the title loop, reusing the cached pid list
+/// unless it went stale. The combined probe still reads the per-pid counters
 /// fresh every tick — only the snapshot + walk are cached.
 fn usage_cached(cached: &mut Option<(std::time::Instant, Vec<u32>)>) -> Option<MemInfo> {
-    let stale = match cached {
-        // Cheap per-pid liveness probe only: a full snapshot here is
-        // exactly the per-tick cost this cache exists to avoid.
-        Some((built, pids)) => needs_resnapshot(built.elapsed(), pids, &imp::liveness(pids)),
-        None => true,
-    };
-    if stale {
-        *cached = Some((std::time::Instant::now(), imp::build_tree()?));
+    if let Some((built, pids)) = cached {
+        let probe = imp::probe(pids);
+        if !needs_resnapshot(built.elapsed(), pids, &probe.alive) {
+            return probe.memory;
+        }
     }
-    imp::measure_tree(&cached.as_ref().expect("built or reused above").1)
+    // Stale (aged out or a cached process died) or first run: rebuild from a
+    // full snapshot and probe the fresh tree.
+    let pids = imp::build_tree()?;
+    let probe = imp::probe(&pids);
+    *cached = Some((std::time::Instant::now(), pids));
+    probe.memory
 }
 
 /// Pure decision for `usage_cached`: the cached tree must be rebuilt from a
@@ -117,7 +172,7 @@ mod imp {
     use std::collections::HashSet;
     use std::mem::{size_of, zeroed};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
@@ -127,10 +182,10 @@ mod imp {
     };
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-    use super::{MemInfo, descendants};
+    use super::{MemInfo, TreeProbe, descendants};
 
     pub fn usage() -> Option<MemInfo> {
-        measure_tree(&build_tree()?)
+        probe(&build_tree()?).memory
     }
 
     /// The process tree from a full system snapshot: root + descendants.
@@ -138,40 +193,36 @@ mod imp {
         Some(descendants(std::process::id(), &snapshot()?))
     }
 
-    /// Cheap liveness probe for the cached tree: one OpenProcess per cached
-    /// pid instead of the full ToolHelp snapshot the cache exists to avoid.
-    pub fn liveness(pids: &[u32]) -> HashSet<u32> {
-        pids.iter()
-            .copied()
-            .filter(|&pid| {
-                // SAFETY: plain Win32 calls; the probe handle is closed
-                // before returning.
-                unsafe {
-                    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                    if handle.is_null() {
-                        false
-                    } else {
-                        CloseHandle(handle);
-                        true
-                    }
-                }
-            })
-            .collect()
-    }
-
-    /// Sum of the per-pid memory counters over an already known tree.
-    pub fn measure_tree(pids: &[u32]) -> Option<MemInfo> {
+    /// Liveness + memory in ONE OpenProcess pass per pid. A null handle means
+    /// the pid is dead (excluded from the sum and from `alive`, so the caller
+    /// rebuilds the tree this tick). A valid handle is reused for the memory
+    /// query and closed exactly once.
+    pub fn probe(pids: &[u32]) -> TreeProbe {
+        let mut alive = HashSet::new();
         let mut info = MemInfo {
             bytes: 0,
             processes: 0,
         };
-        for pid in pids {
-            if let Some(bytes) = private_working_set(*pid) {
-                info.bytes += bytes;
-                info.processes += 1;
+        for &pid in pids {
+            // SAFETY: plain Win32 calls; each opened handle is closed before
+            // the next iteration, and the counters structs are zeroed/sized.
+            unsafe {
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if handle.is_null() {
+                    continue;
+                }
+                alive.insert(pid);
+                if let Some(bytes) = working_set(handle) {
+                    info.bytes += bytes;
+                    info.processes += 1;
+                }
+                CloseHandle(handle);
             }
         }
-        (info.processes > 0).then_some(info)
+        TreeProbe {
+            alive,
+            memory: (info.processes > 0).then_some(info),
+        }
     }
 
     fn snapshot() -> Option<Vec<(u32, u32)>> {
@@ -196,28 +247,22 @@ mod imp {
         }
     }
 
-    fn private_working_set(pid: u32) -> Option<u64> {
+    /// Reads the private working set on an ALREADY-OPEN handle (no open/close
+    /// here — the caller owns the handle). EX2 first, basic struct fallback for
+    /// Windows builds older than 10 22H2.
+    fn working_set(handle: HANDLE) -> Option<u64> {
         // SAFETY: the counters structs are zeroed, sized via `cb`, and outlive
-        // the calls; the process handle is closed before returning.
+        // the calls; `handle` is a live process handle owned by the caller.
         unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() {
-                return None;
-            }
-
             let mut ex2: PROCESS_MEMORY_COUNTERS_EX2 = zeroed();
             ex2.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
-            let bytes = if K32GetProcessMemoryInfo(handle, (&raw mut ex2).cast(), ex2.cb) != 0 {
-                Some(ex2.PrivateWorkingSetSize as u64)
-            } else {
-                // Windows builds older than 10 22H2 only know the short struct.
-                let mut basic: PROCESS_MEMORY_COUNTERS = zeroed();
-                basic.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-                (K32GetProcessMemoryInfo(handle, &mut basic, basic.cb) != 0)
-                    .then_some(basic.WorkingSetSize as u64)
-            };
-            CloseHandle(handle);
-            bytes
+            if K32GetProcessMemoryInfo(handle, (&raw mut ex2).cast(), ex2.cb) != 0 {
+                return Some(ex2.PrivateWorkingSetSize as u64);
+            }
+            let mut basic: PROCESS_MEMORY_COUNTERS = zeroed();
+            basic.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            (K32GetProcessMemoryInfo(handle, &mut basic, basic.cb) != 0)
+                .then_some(basic.WorkingSetSize as u64)
         }
     }
 }
@@ -227,10 +272,10 @@ mod imp {
     use std::collections::HashSet;
     use std::fs;
 
-    use super::{MemInfo, descendants};
+    use super::{MemInfo, TreeProbe, descendants};
 
     pub fn usage() -> Option<MemInfo> {
-        measure_tree(&build_tree()?)
+        probe(&build_tree()?).memory
     }
 
     /// The process tree from a full system snapshot: root + descendants.
@@ -238,28 +283,30 @@ mod imp {
         Some(descendants(std::process::id(), &snapshot()?))
     }
 
-    /// Cheap liveness probe for the cached tree: a /proc entry disappears
-    /// the moment the process dies.
-    pub fn liveness(pids: &[u32]) -> HashSet<u32> {
-        pids.iter()
-            .copied()
-            .filter(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
-            .collect()
-    }
-
-    /// Sum of the per-pid memory counters over an already known tree.
-    pub fn measure_tree(pids: &[u32]) -> Option<MemInfo> {
+    /// Liveness + memory in one /proc pass per pid: a vanished /proc entry
+    /// means the pid is dead; otherwise its PSS is read in the same visit.
+    /// (Two short reads — existence then Pss — but a single logical pass, no
+    /// separate liveness sweep.)
+    pub fn probe(pids: &[u32]) -> TreeProbe {
+        let mut alive = HashSet::new();
         let mut info = MemInfo {
             bytes: 0,
             processes: 0,
         };
-        for pid in pids {
-            if let Some(bytes) = proportional_set_size(*pid) {
+        for &pid in pids {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                continue;
+            }
+            alive.insert(pid);
+            if let Some(bytes) = proportional_set_size(pid) {
                 info.bytes += bytes;
                 info.processes += 1;
             }
         }
-        (info.processes > 0).then_some(info)
+        TreeProbe {
+            alive,
+            memory: (info.processes > 0).then_some(info),
+        }
     }
 
     fn snapshot() -> Option<Vec<(u32, u32)>> {
@@ -302,7 +349,7 @@ mod imp {
 mod imp {
     use std::collections::HashSet;
 
-    use super::MemInfo;
+    use super::{MemInfo, TreeProbe};
 
     pub fn usage() -> Option<MemInfo> {
         None
@@ -314,12 +361,11 @@ mod imp {
         None
     }
 
-    pub fn liveness(_pids: &[u32]) -> HashSet<u32> {
-        HashSet::new()
-    }
-
-    pub fn measure_tree(_pids: &[u32]) -> Option<MemInfo> {
-        None
+    pub fn probe(_pids: &[u32]) -> TreeProbe {
+        TreeProbe {
+            alive: HashSet::new(),
+            memory: None,
+        }
     }
 }
 
@@ -355,5 +401,21 @@ mod tests {
         let info = usage().expect("memory usage is available on this platform");
         assert!(info.processes >= 1);
         assert!(info.bytes > 0);
+    }
+
+    /// The combined probe must agree with itself: this process is alive, its
+    /// memory is counted, and no more processes are counted than are alive.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn probe_reports_alive_and_memory_in_one_pass() {
+        let tree = imp::build_tree().expect("process tree is available on this platform");
+        let probe = imp::probe(&tree);
+        assert!(probe.alive.contains(&std::process::id()));
+        let info = probe.memory.expect("at least this process is measurable");
+        assert!(info.processes >= 1);
+        assert!(info.bytes > 0);
+        assert!(info.processes as usize <= probe.alive.len());
+        // A fresh, fully-alive tree must not demand a resnapshot.
+        assert!(!needs_resnapshot(std::time::Duration::ZERO, &tree, &probe.alive));
     }
 }
