@@ -160,7 +160,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Resized(_) => webview::on_resized(window),
-            tauri::WindowEvent::Destroyed => webview::on_destroyed(),
+            tauri::WindowEvent::Destroyed => webview::on_destroyed(window),
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
