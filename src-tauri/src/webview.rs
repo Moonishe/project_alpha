@@ -4,6 +4,10 @@
 //! target: it trims caches and pages out what it can, which on a typical chat
 //! list frees most of the renderer's working set. Restoring the window brings
 //! it back to normal. Other platforms have no such switch and do nothing.
+//!
+//! RAM wave 1 adds host-side passes on the same minimize/tray transitions:
+//! SQLite releases its clean cache pages, and Windows is asked to trim the
+//! Rust process's own working set — cold pages fault back in on access.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -20,6 +24,7 @@ pub fn on_destroyed<R: Runtime>(window: &Window<R>) {
     // RAM wave 1: the window is gone (closed to tray) — release SQLite's clean
     // cache pages too, not just the WebView's.
     shrink_sqlite_caches(window.app_handle());
+    trim_host_working_set();
 }
 
 pub fn on_resized<R: Runtime>(window: &Window<R>) {
@@ -34,6 +39,7 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
         // RAM wave 1: nobody is looking — release SQLite's clean cache pages on
         // every account database, alongside the WebView's low-memory target.
         shrink_sqlite_caches(window.app_handle());
+        trim_host_working_set();
     }
 }
 
@@ -95,3 +101,25 @@ fn set_low_memory<R: Runtime>(webview: &tauri::WebviewWindow<R>, low: bool) {
 
 #[cfg(not(windows))]
 fn set_low_memory<R: Runtime>(_webview: &tauri::WebviewWindow<R>, _low: bool) {}
+
+/// RAM wave 1: asks Windows to page out the Rust host process's cold pages
+/// while the window is minimized or closed to the tray. Both working-set
+/// limits at (SIZE_T)-1 is the standard "trim the working set to zero" hint;
+/// the OS faults pages back in transparently when they are touched again.
+/// Best-effort: a failed trim just leaves the pages resident.
+#[cfg(windows)]
+fn trim_host_working_set() {
+    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: plain Win32 call on the current-process pseudo-handle, which
+    // needs no closing; no pointers are passed.
+    let trimmed =
+        unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0) };
+    if trimmed == 0 {
+        tracing::debug!("working-set trim failed; pages stay resident");
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_host_working_set() {}
