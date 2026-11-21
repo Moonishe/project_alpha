@@ -2992,12 +2992,18 @@ impl Accounts {
             self.fetch_me(&connection.client).await?
         };
         let final_slot = me.id.to_string();
-        self.adopt(inner, slot, me).await?;
-        // The adopt dropped the old connection; resolving the state for the
-        // final slot reconnects from the renamed path (one is_authorized
-        // round-trip, which the fresh session passes) and starts its
-        // update task.
-        self.current_for(inner, &final_slot).await
+        let me = self.adopt(inner, slot, me).await?;
+        // adopt dropped the old connection (the Windows rename needs the DB
+        // closed) and already wrote the account file, resolved active/lazy and
+        // refreshed unread. The session is authorized — sign_in/check_password
+        // and fetch_me just succeeded on this very key — and `me` is in hand, so
+        // reconnect and hand the identity over directly. This is the authorized
+        // tail of `current_for` minus its redundant is_authorized + get_me
+        // round-trips, each of which costs a bad-salt retry on the fresh pool.
+        let connection = self.connect(inner, &final_slot)?;
+        connection.me = Some(me.clone());
+        self.start_updates(inner, &final_slot);
+        Ok(UiState::Ready { me })
     }
 
     /// A finished login: the account's directory moves from its scratch
@@ -5993,6 +5999,11 @@ mod tests {
         assert_eq!(inner.active, "88");
         assert!(inner.accounts.contains_key("88"));
         assert!(!inner.accounts.contains_key("0"));
+        // The ready shortcut hands over the identity and starts exactly one
+        // update task on the rebuilt pool (no redundant probe/get_me).
+        let conn = inner.accounts.get("88").unwrap().connection.as_ref().unwrap();
+        assert!(conn.me.as_ref().is_some_and(|me| me.id == 88));
+        assert!(conn.update_task.is_some());
         drop(inner);
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
@@ -6253,6 +6264,9 @@ mod tests {
         assert!(matches!(&state, UiState::Ready { me } if me.id == 88));
         let inner = tg.inner.lock().await;
         assert!(matches!(inner.accounts.get("88").unwrap().login, Login::Idle));
+        let conn = inner.accounts.get("88").unwrap().connection.as_ref().unwrap();
+        assert!(conn.me.as_ref().is_some_and(|me| me.id == 88));
+        assert!(conn.update_task.is_some());
         drop(inner);
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
