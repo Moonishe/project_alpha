@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, onDestroy } from "svelte";
+  import { tick, flushSync, onDestroy } from "svelte";
   import { allowedLinkHref } from "../lib/richText";
   import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
@@ -29,6 +29,7 @@
     kindLabel,
     markupLoss,
     messageFileUrl,
+    messageImageUrl,
     type AccountJob,
     type AppSettings,
     type ChatUiEvent,
@@ -133,8 +134,10 @@
   }
   /** Start fetching older messages this close to the top, in pixels. */
   const LOAD_MARGIN = 300;
-  /** Closer than this to the end counts as "at the bottom". */
-  const BOTTOM_MARGIN = 80;
+  /** Closer than this to the end counts as "at the bottom". Small: a wide margin
+   *  re-pins the view on every content resize while the user scrolls near the
+   *  end, trapping them at the bottom. */
+  const BOTTOM_MARGIN = 8;
   const URL_PATTERN = /(https?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]])/g;
 
   // Oldest first, the order they are drawn in.
@@ -425,37 +428,50 @@
     }
   });
 
+  /** Border-box height of a measured row. contentRect.height is the content-box
+   *  (excludes the bubble padding/margin), which drifted the windowing model. */
+  function measured(entry: ResizeObserverEntry): number {
+    const size = entry.borderBoxSize?.[0]?.blockSize;
+    return size ?? (entry.target as HTMLElement).offsetHeight;
+  }
+
+  /** The first row whose bottom is below the scroller's top edge — the scroll
+   *  anchor. It stays mounted across a window flush (start moves only above it,
+   *  end only below it). */
+  function firstVisibleRow(): HTMLElement | null {
+    if (!content || !scroller) return null;
+    const top = scroller.getBoundingClientRect().top;
+    for (const el of content.querySelectorAll<HTMLElement>("[data-row-key]")) {
+      if (el.getBoundingClientRect().bottom > top) return el;
+    }
+    return null;
+  }
+
   let rowObserver: ResizeObserver | null = null;
   $effect(() => {
     rowObserver = new ResizeObserver((entries) => {
+      // Anchor to a real DOM row, not the height model: the model drifts
+      // (unmeasured day pills, estimates) and Svelte flushes the spacer update in
+      // a microtask AFTER this callback. Capture the anchor's screen position,
+      // flush synchronously, then restore it — the visible content stays put no
+      // matter which rows changed height, above or below the viewport.
+      const anchor = firstVisibleRow();
+      const anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
       let changed = false;
-      // T10 scroll-anchor: windowing spacers use estimated heights until a row
-      // is first measured. When a row ABOVE the viewport grows (72 → real), the
-      // content below it shifts down; without compensation the view jumps toward
-      // newer messages while the user scrolls up. Anchor by the summed delta of
-      // the rows that sit above the current scroll position.
-      let deltaAbove = 0;
-      const top = scroller ? scroller.scrollTop : 0;
-      const idxByKey = new Map<number, number>();
-      const cum: number[] = [0];
-      items.forEach((it, i) => {
-        idxByKey.set(it.key, i);
-        cum.push(cum[i] + rowH(it.key));
-      });
       for (const entry of entries) {
-        const key = Number((entry.target as HTMLElement).dataset.key);
-        const h = entry.contentRect.height;
+        const key = Number((entry.target as HTMLElement).dataset.rowKey);
+        const h = measured(entry);
         const prev = rowHeights.get(key) ?? EST_ROW_H;
-        if (Number.isFinite(key) && h > 0 && prev !== h) {
-          const idx = idxByKey.get(key);
-          if (idx !== undefined && cum[idx] < top) deltaAbove += h - prev;
+        if (Number.isFinite(key) && h > 0 && Math.abs(h - prev) > 0.5) {
           rowHeights.set(key, h);
           changed = true;
         }
       }
-      if (changed) {
-        rowHeights = new Map(rowHeights);
-        if (deltaAbove !== 0 && scroller) scroller.scrollTop = top + deltaAbove;
+      if (!changed) return;
+      rowHeights = new Map(rowHeights);
+      flushSync();
+      if (anchor?.isConnected && scroller) {
+        scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
       }
     });
     return () => rowObserver?.disconnect();
@@ -477,7 +493,7 @@
           observedRows.delete(el);
         }
       }
-      box.querySelectorAll<HTMLElement>("[data-key]").forEach((el) => {
+      box.querySelectorAll<HTMLElement>("[data-row-key]").forEach((el) => {
         if (!observedRows.has(el)) {
           observedRows.add(el);
           obs.observe(el);
@@ -512,29 +528,64 @@
   $effect(() => {
     if (!content) return;
     const observer = new ResizeObserver(() => {
-      if (atBottom && scroller) scroller.scrollTop = scroller.scrollHeight;
+      if (!atBottom || !scroller) return;
+      // A window shift / row measurement also resizes the content. Only re-pin
+      // when the live geometry still says we are at the end; otherwise this is
+      // not "stuck to the bottom" and pinning would trap the user there.
+      if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > BOTTOM_MARGIN) {
+        atBottom = false;
+        return;
+      }
+      scroller.scrollTop = scroller.scrollHeight;
     });
     observer.observe(content);
     return () => observer.disconnect();
   });
 
   /** Opens a picture or video full-window, fetching the real file behind the thumbnail. */
+  let viewerOpenedAt = 0;
+  /** Backdrop close guard: the loading ring is pointer-events:none, so a click
+   *  on it fell through to the backdrop and closed the viewer; a double-click's
+   *  second click landed on the just-opened overlay. Ignore those. */
+  function closeViewer(event: MouseEvent) {
+    if (viewer?.loading || event.detail > 1) return;
+    if (performance.now() - viewerOpenedAt < 300) return;
+    viewer = null;
+  }
+
   async function view(message: Message, thumbnail: string) {
     const video = message.kind === "video" || message.kind === "gif" || message.kind === "round";
     // A preserved copy opens even without thumbnail dims and when the WebView
     // flagged the format unplayable (N-10): the file is local, not on Telegram.
     const preserved = message.deleted && !!message.mediaPath;
+    // A photo opens on its thumbnail instantly; the full original is fetched
+    // only on Save. Downloading it here left the viewer on a spinner (and hogged
+    // a download slot), which read as "the message does not open".
+    const needsFile = video || preserved;
     const opened: Viewer = {
       video,
       src: thumbnail,
-      loading: message.playable || preserved,
+      loading: needsFile,
       error: video && !message.playable && !preserved ? "Этот формат видео пока не воспроизводится." : "",
       size: message.fileSize,
       message,
     };
     viewer = opened;
+    viewerOpenedAt = performance.now();
     viewerBytes = 0;
-    if (!message.playable && !preserved) return;
+    if (!needsFile || (!message.playable && !preserved)) {
+      // Photo: the thumbnail shows instantly; if it has not loaded yet, fetch it
+      // (not the full original) so the viewer is never an empty box.
+      if (!video && !thumbnail) {
+        try {
+          const url = await messageImageUrl(message.peerId, message.id, accountSlot);
+          if (viewer === opened) viewer = { ...opened, src: url };
+        } catch {
+          /* leave it; Save still fetches the original */
+        }
+      }
+      return;
+    }
     try {
       const src = preserved
         ? await deletedMediaUrl(message.peerId, message.id, accountSlot)
@@ -1422,11 +1473,33 @@
           // any live row that arrived while this page was in flight.
           const present = new Set(messages.map((message) => message.id));
           const scroll = scroller;
+          const anchor = firstVisibleRow();
+          const anchorKey = anchor ? Number(anchor.dataset.rowKey) : -1;
+          const anchorOffset = anchor
+            ? anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top
+            : 0;
           const before = scroll.scrollHeight - scroll.scrollTop;
           messages = [...older.filter((message) => !present.has(message.id)), ...messages];
           await tick();
           if (!jobLive(job)) return;
-          scroll.scrollTop = scroll.scrollHeight - before;
+          // Re-base the render window onto the anchored row (prepending older
+          // rows shifts its document offset) and restore its screen position,
+          // so the visible rows stay mounted and the view does not jump.
+          const anchorIndex = items.findIndex((it) => it.key === anchorKey);
+          let restored = false;
+          if (anchorIndex >= 0) {
+            let offset = 0;
+            for (let i = 0; i < anchorIndex; i++) offset += rowH(items[i].key);
+            winTop = Math.max(0, offset + anchorOffset);
+            flushSync();
+            const el = content?.querySelector<HTMLElement>(`[data-row-key="${anchorKey}"]`);
+            if (el) {
+              scroll.scrollTop +=
+                el.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchorOffset;
+              restored = true;
+            }
+          }
+          if (!restored) scroll.scrollTop = scroll.scrollHeight - before;
         }
       } finally {
         olderRequest = null;
@@ -2089,6 +2162,7 @@
         {@const itemDeleted = item.parts.some((part) => part.deleted)}
         {@const itemEphemeral = item.parts.some((part) => part.ephemeral)}
         {@const previous = items[index - 1]?.first}
+        <div class="row" data-row-key={item.key}>
         {#if !previous || dayKey(previous.date) !== dayKey(message.date)}
           <p class="day"><span>{formatDay(message.date)}</span></p>
         {/if}
@@ -2392,6 +2466,7 @@
             {/if}
           </div>
         {/if}
+        </div>
       {/each}
       <div style:height="{windowed.bottomPad}px" aria-hidden="true"></div>
 
@@ -2650,7 +2725,7 @@
     {#if viewer.error}
       <p class="viewer-state error">{viewer.error}</p>
     {/if}
-    <button class="viewer-backdrop" onclick={() => (viewer = null)} aria-label="Закрыть"></button>
+    <button class="viewer-backdrop" onclick={closeViewer} aria-label="Закрыть"></button>
   </div>
 {/if}
 
@@ -2820,6 +2895,14 @@
     font-weight: 500;
   }
 
+  /* Measured row wrapper: day pill + unread divider + bubble. The windowing
+     ResizeObserver measures this (border-box) so the height model includes the
+     pills and margins the bubble alone misses. */
+  .row {
+    display: flex;
+    flex-direction: column;
+  }
+
   .message {
     position: relative;
     align-self: flex-start;
@@ -2831,10 +2914,6 @@
     padding: 6px 11px 6px;
     border-radius: 18px;
     background: var(--bubble-in);
-    /* Off-screen bubbles skip layout and paint; the size is a placeholder
-       until the browser has measured the real one. */
-    content-visibility: auto;
-    contain-intrinsic-size: auto 44px;
   }
 
   .message:focus-visible,

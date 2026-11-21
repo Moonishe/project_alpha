@@ -91,15 +91,17 @@ describe("preserved media without dimensions opens from the UI (N-10)", () => {
     expect(query('.message[data-key="1"] button.file-icon')).toBeNull();
     const open = query('.message[data-key="1"] button.image') as HTMLButtonElement;
     expect(open).not.toBeNull();
-    // The preserved thumbnail has not been read yet, so the bubble waits.
-    expect(open.disabled).toBe(true);
+    // The bubble is clickable immediately (it opens the viewer); the preserved
+    // thumbnail loads when the row scrolls near the viewport.
+    expect(open.disabled).toBe(false);
 
     // Scrolling the bubble near the viewport is what makes MessageImage load
     // the preserved copy (the inert global stub never fires by itself).
     fire("400px", true);
-    await vi.waitFor(() => expect(open.disabled).toBe(false));
-    expect(query('.message[data-key="1"] button.image img')?.getAttribute("src")).toBe(
-      "C:/kept/photo.jpg",
+    await vi.waitFor(() =>
+      expect(query('.message[data-key="1"] button.image img')?.getAttribute("src")).toBe(
+        "C:/kept/photo.jpg",
+      ),
     );
 
     open.click();
@@ -175,9 +177,10 @@ describe("preserved media without dimensions opens from the UI (N-10)", () => {
     expect(open).not.toBeNull();
 
     fire("400px", true);
-    await vi.waitFor(() => expect(open.disabled).toBe(false));
-    expect(query('.message[data-key="1"] button.image img')?.getAttribute("src")).toBe(
-      "asset://ttl.jpg",
+    await vi.waitFor(() =>
+      expect(query('.message[data-key="1"] button.image img')?.getAttribute("src")).toBe(
+        "asset://ttl.jpg",
+      ),
     );
 
     open.click();
