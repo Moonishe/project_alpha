@@ -74,6 +74,25 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+/// RAM wave 1 (live pass): releases SQLite's clean page-cache pages on the
+/// given LIVE connections. `PRAGMA shrink_memory` is per-connection, so the
+/// disk-side maintenance passes (short-lived connections) cannot trim the
+/// caches the accounts actually query through — this helper does. Best-effort
+/// and panic-free: a poisoned mutex or a failed pragma is logged at debug and
+/// skipped. Callers clone the `Db` handles out of the manager lock and release
+/// it BEFORE this runs (lock order inner -> Db, never inverted).
+pub fn shrink_dbs(dbs: &[Db]) {
+    for db in dbs {
+        let Ok(conn) = db.lock() else {
+            tracing::debug!("shrink_dbs: connection mutex poisoned, skipped");
+            continue;
+        };
+        if let Err(err) = conn.execute_batch("PRAGMA shrink_memory") {
+            tracing::debug!("shrink_dbs: shrink_memory failed: {err}");
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Health {
     Healthy,
@@ -664,6 +683,37 @@ mod tests {
             .optional()
             .unwrap();
         assert_eq!(mmap.unwrap_or(0), 0, "mmap must stay off");
+    }
+
+    /// RAM wave 1 (live pass): shrink_dbs runs PRAGMA shrink_memory on the
+    /// LIVE connections themselves — an :memory: one and a file-backed one —
+    /// and both stay fully writable afterwards. An empty slice is a no-op.
+    #[test]
+    fn shrink_dbs_shrinks_live_connections_and_keeps_them_writable() {
+        shrink_dbs(&[]);
+        let mem = open(":memory:").unwrap();
+        let dir = std::env::temp_dir().join(format!("oxigram-shrink-dbs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = open(dir.join("oxigram.db")).unwrap();
+        // Put a few pages into both caches so the shrink has something to do.
+        for db in [&mem, &file] {
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO dc_home (dc_id) VALUES (1)", []).unwrap();
+        }
+        shrink_dbs(&[mem.clone(), file.clone()]);
+        // The very same live connections must still accept writes afterwards.
+        mem.lock()
+            .unwrap()
+            .execute("INSERT INTO dc_home (dc_id) VALUES (2)", [])
+            .unwrap();
+        file.lock()
+            .unwrap()
+            .execute("INSERT INTO dc_home (dc_id) VALUES (3)", [])
+            .unwrap();
+        drop(mem);
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

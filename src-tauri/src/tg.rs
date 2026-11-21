@@ -3986,9 +3986,33 @@ impl Accounts {
     /// database when the window minimizes or goes to the tray (webview.rs).
     /// Lock-free and best-effort: like `checkpoint_caches`, slots come from disk
     /// and each gets its own short-lived maintenance connection, so a busy
-    /// account never stalls the caller. Never takes the manager lock.
+    /// account never stalls the caller. Never takes the manager lock. Covers
+    /// the lazy (disk-only) slots; the LIVE connections are trimmed by
+    /// `shrink_live_caches` — shrink_memory is per-connection.
     pub fn shrink_memory(&self) {
         shrink_caches(&self.data_dir);
+    }
+
+    /// RAM wave 1 (live pass): `PRAGMA shrink_memory` is per-connection, so the
+    /// maintenance passes above only trim their own short-lived connections —
+    /// the live accounts' page caches (up to 1 MiB each) would stay untouched.
+    /// This clones the live `Db` handles out of the manager lock (the `Handles`
+    /// pattern: cheap to clone, see `active_cache_dir`), RELEASES the lock, and
+    /// only then locks each database on the blocking pool. Lock order stays
+    /// inner -> Db with no inversion: inner is dropped before any Db lock, and
+    /// a concurrent switch/logout simply means a cloned handle shrinks a
+    /// connection that is being retired — harmless. Lazy accounts
+    /// (`connection == None`) are covered by the disk-side passes instead.
+    pub async fn shrink_live_caches(&self) {
+        let dbs: Vec<Db> = {
+            let inner = self.inner.lock().await;
+            inner
+                .accounts
+                .values()
+                .filter_map(|account| account.connection.as_ref().map(|conn| conn.db.clone()))
+                .collect()
+        };
+        let _ = tauri::async_runtime::spawn_blocking(move || store::shrink_dbs(&dbs)).await;
     }
 
     /// One account's media tree by its slot — the media commands use the
@@ -4032,6 +4056,9 @@ impl Accounts {
         // and best-effort, off the async worker like the media walk above.
         let data = self.data_dir.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || compact_caches(&data)).await;
+        // The maintenance pass above shrinks only its own short-lived
+        // connections; trim the live accounts' page caches too.
+        self.shrink_live_caches().await;
         self.cache_size().await
     }
 }
@@ -5926,6 +5953,57 @@ mod tests {
             .execute("INSERT INTO dc_home VALUES (2)", [])
             .unwrap();
         drop(db);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RAM wave 1 (live pass): shrink_live_caches must trim the LIVE accounts'
+    /// own connections — the maintenance passes only shrink their short-lived
+    /// ones. Two live accounts plus one connection-less (lazy) slot: the pass
+    /// clones the Db handles out of the manager lock, releases it, and every
+    /// live database stays writable afterwards.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shrink_live_caches_trims_live_connections_and_spares_lazy() {
+        let dir = tree("ram-live-shrink");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        let live_dbs: Vec<Db> = {
+            let mut inner = tg.inner.lock().await;
+            for (slot, id) in [("111", 111i64), ("222", 222i64)] {
+                tg.ensure_account(&mut inner, slot);
+                tg.connect(&mut inner, slot).unwrap().me = Some(Me {
+                    id,
+                    ..Default::default()
+                });
+            }
+            // A lazy slot: an account entry with NO live connection.
+            tg.ensure_account(&mut inner, "333");
+            inner
+                .accounts
+                .values()
+                .filter_map(|a| a.connection.as_ref().map(|c| c.db.clone()))
+                .collect()
+        };
+        assert_eq!(live_dbs.len(), 2, "only the two live accounts hold a Db");
+        // Put a page into each live cache so the shrink has something to do.
+        for db in &live_dbs {
+            db.lock()
+                .unwrap()
+                .execute("INSERT INTO dc_home (dc_id) VALUES (1)", [])
+                .unwrap();
+        }
+
+        tg.shrink_live_caches().await;
+
+        // The manager lock was released: a plain checkout still works, and
+        // both live databases accept writes after the shrink.
+        assert_eq!(tg.handles_for("111").await.unwrap().slot, "111");
+        for (i, db) in live_dbs.iter().enumerate() {
+            db.lock()
+                .unwrap()
+                .execute("INSERT INTO dc_home (dc_id) VALUES (?1)", [2 + i as i64])
+                .unwrap();
+        }
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
     }

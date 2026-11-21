@@ -108,20 +108,29 @@ pub fn run() {
             // starting now is never raced.
             tauri::async_runtime::spawn_blocking(move || media::sweep_stale_partials(&cache_media_root));
             // WAL hygiene: checkpoint every account's cache every 5 minutes
-            // so the -wal sidecars stay bounded on long-running sessions.
+            // so the -wal sidecars stay bounded on long-running sessions, then
+            // trim the LIVE connections' page caches (shrink_memory is
+            // per-connection; the checkpoint pass only shrinks its own).
             let handle = app.handle().clone();
             tg::spawn_logged("wal-checkpoint", async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
                 loop {
                     interval.tick().await;
-                    let handle = handle.clone();
+                    let checkpoint_handle = handle.clone();
                     let _ = tauri::async_runtime::spawn_blocking(move || {
                         use tauri::Manager;
-                        if let Some(tg) = handle.try_state::<tg::Telegram>() {
+                        if let Some(tg) = checkpoint_handle.try_state::<tg::Telegram>() {
                             tg.checkpoint_caches();
                         }
                     })
                     .await;
+                    // RAM wave 1: the checkpoint above ran on short-lived
+                    // maintenance connections; release the live accounts'
+                    // page-cache pages too (idle/tray RAM). Async: the manager
+                    // lock is a tokio mutex, cloned out before any Db lock.
+                    if let Some(tg) = handle.try_state::<tg::Telegram>() {
+                        tg.shrink_live_caches().await;
+                    }
                 }
             });
             // E1: lazy (inactive) accounts hold no live connection, so their
