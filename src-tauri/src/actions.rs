@@ -889,7 +889,7 @@ async fn copy_resend_one(
     let path = copy_temp_path(i64::from(raw.id), ext);
     let downloaded = match &media {
         MediaCopy::Photo(inner) | MediaCopy::Document { media: inner, .. } => {
-            crate::chats::download_to(&handles.client, inner, &path, |_| {}).await
+            crate::chats::download_to(&handles.client, inner, &path, |_| {}, None).await
         }
     };
     if let Err(err) = downloaded {

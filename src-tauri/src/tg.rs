@@ -47,9 +47,17 @@ const DB_FILE: &str = "oxigram.db";
 const ACCOUNT_FILE: &str = "account.json";
 const ACCOUNTS_DIR: &str = "accounts";
 const PENDING_PREFIX: &str = "pending-";
-/// Thumbnails and avatars are small; a few at a time keeps scrolling smooth
-/// without tripping flood limits.
-const PARALLEL_DOWNLOADS: usize = 4;
+/// Thumbnails, avatars and emoji are small and latency-critical: scrolling a
+/// photo chat must never queue behind a full-file download. Their own wider
+/// pool keeps them moving even while every file permit is busy.
+const PARALLEL_THUMBS: usize = 6;
+/// Full files (viewer, save, anti-delete preserve) are big and long: two at a
+/// time bound the chunk pumps without letting one burst starve the app.
+const PARALLEL_FILES: usize = 2;
+/// "Save all" of an album fires one save per item (up to 10). Those run in
+/// their OWN single-slot pool so a batch export can never occupy every full
+/// file permit and block the viewer.
+const PARALLEL_ALBUM_SAVES: usize = 1;
 /// The unread total is recomputed at most this often: a burst of events
 /// costs one sweep over the accounts' databases, not one per message.
 const UNREAD_EVERY: Duration = Duration::from_secs(1);
@@ -321,8 +329,16 @@ pub struct Accounts {
     >,
     /// Monotonic ID of every new full-resync generation.
     pub dialog_generation: std::sync::atomic::AtomicU64,
-    /// Downloaded thumbnails and avatars.
-    pub downloads: Arc<Semaphore>,
+    /// Thumbnail/avatar/emoji downloads: a wide pool, independent of files.
+    pub thumb_downloads: Arc<Semaphore>,
+    /// Full-file downloads (viewer, save, anti-delete preserve).
+    pub file_downloads: Arc<Semaphore>,
+    /// Album "save all" exports: one at a time, apart from `file_downloads`.
+    pub album_saves: Arc<Semaphore>,
+    /// In-flight viewer downloads by (slot, peer, message): the cancel command
+    /// flips the token and `download_to` notices between chunks (or mid-chunk).
+    download_cancels:
+        std::sync::Mutex<HashMap<(String, i64, i32), Arc<crate::download::CancelToken>>>,
     /// Files uploaded for an album and not sent yet, by (account slot, token).
     pub uploads: std::sync::Mutex<
         std::collections::HashMap<(String, String), grammers_client::media::Uploaded>,
@@ -972,7 +988,10 @@ impl Accounts {
             window_channel: std::sync::Mutex::new(None),
             dialog_cursor: std::sync::Mutex::new(std::collections::HashMap::new()),
             dialog_generation: std::sync::atomic::AtomicU64::new(0),
-            downloads: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
+            thumb_downloads: Arc::new(Semaphore::new(PARALLEL_THUMBS)),
+            file_downloads: Arc::new(Semaphore::new(PARALLEL_FILES)),
+            album_saves: Arc::new(Semaphore::new(PARALLEL_ALBUM_SAVES)),
+            download_cancels: std::sync::Mutex::new(HashMap::new()),
             uploads: Default::default(),
             image_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             settings,
@@ -2207,6 +2226,81 @@ impl Accounts {
         self.lifecycle_gen(slot) == generation
     }
 
+    /// Registers (or replaces) the cancel token of one viewer download. A
+    /// re-request of the same file gets a FRESH token: the previous attempt
+    /// keeps its own and still finishes or times out, while `cancel_download`
+    /// always names the latest attempt.
+    pub fn register_download(
+        &self,
+        slot: &str,
+        peer_id: i64,
+        message_id: i32,
+    ) -> Arc<crate::download::CancelToken> {
+        let token = Arc::new(crate::download::CancelToken::new());
+        self.download_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((slot.to_owned(), peer_id, message_id), Arc::clone(&token));
+        token
+    }
+
+    /// Drops the registry entry when a download ends, but only if it still
+    /// names THIS attempt: a newer registration must survive the old one's
+    /// cleanup (the same ptr_eq rule as the dialog cursors).
+    pub fn finish_download(
+        &self,
+        slot: &str,
+        peer_id: i64,
+        message_id: i32,
+        token: &Arc<crate::download::CancelToken>,
+    ) {
+        let mut cancels = self
+            .download_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (slot.to_owned(), peer_id, message_id);
+        if cancels.get(&key).is_some_and(|current| Arc::ptr_eq(current, token)) {
+            cancels.remove(&key);
+        }
+    }
+
+    /// Cancels the latest in-flight download of one file (viewer closed or
+    /// switched away). Returns whether anything was actually running.
+    pub fn cancel_download(&self, slot: &str, peer_id: i64, message_id: i32) -> bool {
+        let cancels = self
+            .download_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match cancels.get(&(slot.to_owned(), peer_id, message_id)) {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Cancels every in-flight download of a slot (logout/forget): the tasks
+    /// still hold permits until they notice, and noticing must not wait out
+    /// the chunk timeout on an account that is already gone.
+    pub fn cancel_slot_downloads(&self, slot: &str) {
+        let cancels = self
+            .download_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for ((owner, _, _), token) in cancels.iter() {
+            if owner == slot {
+                token.cancel();
+            }
+        }
+    }
+
+    /// The active slot's name ("" when nobody is signed in). The cancel
+    /// command must work without a live connection, so this never errors.
+    pub async fn active_slot_name(&self) -> String {
+        self.inner.lock().await.active.clone()
+    }
+
     /// The next per-connection sequence value (monotonic across all slots).
     fn next_connection_seq(&self) -> u64 {
         self.connection_seq
@@ -2238,7 +2332,9 @@ impl Accounts {
     /// picture batches and offline packets cannot outlive the account (A-C3).
     /// Removing a picture batch drops its waiters' senders, so callers error
     /// out instead of hanging on a fetch that will never be delivered.
+    /// In-flight viewer downloads of the slot are cancelled too.
     fn purge_slot_queues(&self, slot: &str) {
+        self.cancel_slot_downloads(slot);
         self.uploads
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3208,7 +3304,7 @@ impl Accounts {
             Arc::clone(&account.ui),
             Arc::clone(&self.settings),
             media_dir(&self.cache_dir, slot),
-            Arc::clone(&self.downloads),
+            Arc::clone(&self.file_downloads),
             Arc::clone(&connection.online),
         );
         connection.update_task = Some(spawn_logged("update-run", async move {
@@ -3770,14 +3866,21 @@ impl Accounts {
     ) -> Result<Option<grammers_client::message::Message>, UiError> {
         if self.app.get().is_none() {
             // No app (tests): direct single fetch.
-            let peer = crate::chats::resolve_peer(handles, peer_id).await?;
-            return Ok(handles
-                .client
-                .get_messages_by_id(peer, &[message_id])
-                .await?
-                .into_iter()
-                .next()
-                .flatten());
+            return crate::download::timed(
+                "message metadata",
+                crate::download::METADATA_TIMEOUT,
+                async {
+                    let peer = crate::chats::resolve_peer(handles, peer_id).await?;
+                    Ok(handles
+                        .client
+                        .get_messages_by_id(peer, &[message_id])
+                        .await?
+                        .into_iter()
+                        .next()
+                        .flatten())
+                },
+            )
+            .await;
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         // The slot rides with the Handles: two accounts in the same chat
@@ -3805,12 +3908,17 @@ impl Accounts {
                 else {
                     return;
                 };
-                let result: Result<Vec<Option<grammers_client::message::Message>>, UiError> = async {
-                    let peer = crate::chats::resolve_peer(&handles, peer_id).await?;
-                    let ids: Vec<i32> = batch.iter().map(|(id, _)| *id).collect();
-                    Ok(handles.client.get_messages_by_id(peer, &ids).await?)
-                }
-                .await;
+                let result: Result<Vec<Option<grammers_client::message::Message>>, UiError> =
+                    crate::download::timed(
+                        "message metadata",
+                        crate::download::METADATA_TIMEOUT,
+                        async {
+                            let peer = crate::chats::resolve_peer(&handles, peer_id).await?;
+                            let ids: Vec<i32> = batch.iter().map(|(id, _)| *id).collect();
+                            Ok(handles.client.get_messages_by_id(peer, &ids).await?)
+                        },
+                    )
+                    .await;
                 // Key by id: the response order is not guaranteed.
                 let by_id = result.map(|messages| {
                     messages
@@ -3822,8 +3930,19 @@ impl Accounts {
                 deliver_picture_batch(batch, by_id);
             });
         }
-        rx.await
-            .map_err(|_| UiError::internal("picture batch was dropped"))?
+        // The batch task bounds its own RPC; this outer bound also covers a
+        // collector that never runs (runtime shutdown, panicked spawn).
+        crate::download::timed(
+            "message metadata",
+            crate::download::METADATA_TIMEOUT + Duration::from_secs(5),
+            async move {
+                match rx.await {
+                    Ok(result) => result,
+                    Err(_) => Err(UiError::internal("picture batch was dropped")),
+                }
+            },
+        )
+        .await
     }
 
     /// Recomputes the unread total now (UI actions and the update task call

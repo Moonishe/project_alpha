@@ -2,6 +2,7 @@ mod actions;
 mod chats;
 mod commands;
 mod config;
+mod download;
 mod error;
 mod markup;
 mod media;
@@ -189,6 +190,7 @@ pub fn run() {
             commands::avatar,
             commands::custom_emoji,
             commands::message_file,
+            commands::cancel_download,
             commands::deleted_media_path,
             commands::save_file,
             commands::peer_info,

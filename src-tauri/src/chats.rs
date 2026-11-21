@@ -486,7 +486,7 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
         .fetch_message_coalesced(&handles, peer_id, message_id)
         .await?
         .ok_or_else(no_picture)?;
-    let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
+    let _permit = tg.thumb_downloads.acquire().await.map_err(UiError::internal)?;
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
@@ -495,7 +495,12 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
     let allow_ttl = allow_ephemeral_download(&tg.settings.get());
     let source = media::describe_with(&message, allow_ttl).image.ok_or_else(no_picture)?;
     let path = dir.join(format!("{peer_id}_{message_id}.{}", source.ext));
-    media::fetch(&handles.client, &source, &path).await?;
+    crate::download::timed(
+        "thumbnail",
+        crate::download::THUMB_TIMEOUT,
+        media::fetch(&handles.client, &source, &path),
+    )
+    .await?;
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         let _ = std::fs::remove_file(&path);
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
@@ -517,11 +522,16 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
     }
 
     let peer = resolve_peer(&handles, peer_id).await?;
-    let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
+    let _permit = tg.thumb_downloads.acquire().await.map_err(UiError::internal)?;
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
-    media::fetch(&handles.client, &media::avatar(peer, photo), &path).await?;
+    crate::download::timed(
+        "avatar",
+        crate::download::THUMB_TIMEOUT,
+        media::fetch(&handles.client, &media::avatar(peer, photo), &path),
+    )
+    .await?;
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         let _ = std::fs::remove_file(&path);
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
@@ -541,13 +551,20 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
         return Ok(path_string(path));
     }
 
-    let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
-    let documents = handles
-        .client
-        .invoke(&tl::functions::messages::GetCustomEmojiDocuments {
-            document_id: vec![document_id],
-        })
-        .await?;
+    let _permit = tg.thumb_downloads.acquire().await.map_err(UiError::internal)?;
+    let documents = crate::download::timed(
+        "emoji metadata",
+        crate::download::METADATA_TIMEOUT,
+        async {
+            Ok(handles
+                .client
+                .invoke(&tl::functions::messages::GetCustomEmojiDocuments {
+                    document_id: vec![document_id],
+                })
+                .await?)
+        },
+    )
+    .await?;
     let source = documents
         .iter()
         .find_map(|document| match document {
@@ -558,7 +575,12 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
-    media::fetch(&handles.client, &source, &path).await?;
+    crate::download::timed(
+        "emoji",
+        crate::download::THUMB_TIMEOUT,
+        media::fetch(&handles.client, &source, &path),
+    )
+    .await?;
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         let _ = std::fs::remove_file(&path);
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
@@ -590,26 +612,33 @@ pub async fn message_file(
     }
 
     let peer = resolve_peer(&handles, peer_id).await?;
-    let message = handles
-        .client
-        .get_messages_by_id(peer, &[message_id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or_else(no_picture)?;
+    let message = crate::download::timed("message metadata", crate::download::METADATA_TIMEOUT, async {
+        Ok(handles.client.get_messages_by_id(peer, &[message_id]).await?)
+    })
+    .await?
+    .into_iter()
+    .next()
+    .flatten()
+    .ok_or_else(no_picture)?;
     // Lift the TTL gate when the user opted into keeping self-destructing media.
     let allow_ttl = allow_ephemeral_download(&tg.settings.get());
     let ext = media::describe_with(&message, allow_ttl).file_ext.ok_or_else(no_picture)?;
     let media = message.media().ok_or_else(no_picture)?;
 
-    // Full-file downloads share the thumbnail semaphore so opening many videos
-    // at once cannot stack unbounded 4-worker chunk pumps.
-    let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
+    // Full files have their OWN small pool: a burst of open videos can neither
+    // stack unbounded chunk pumps nor starve thumbnails (separate semaphore).
+    // The cancel token is registered before the permit wait so closing the
+    // viewer while queued still aborts the download.
+    let cancel = tg.register_download(&handles.slot, peer_id, message_id);
+    let _registration = DownloadRegistration { tg, slot: &handles.slot, peer_id, message_id, token: &cancel };
+    cancel.check()?;
+    let _permit = tg.file_downloads.acquire().await.map_err(UiError::internal)?;
     // A logout during the fetch must not let this task recreate the erased tree.
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
+    // Cancelled while queued for a permit: bail before touching the disk.
+    cancel.check()?;
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
     // Download under another name so an interrupted file is never played.
@@ -620,13 +649,15 @@ pub async fn message_file(
     let download_partial = partial.clone();
     let progress = &progress;
     let expected_ext = ext;
+    let download_cancel = std::sync::Arc::clone(&cancel);
     download_with_recovery(
         media,
         &partial,
         move |media| {
             let client = download_client.clone();
             let partial = download_partial.clone();
-            async move { download_to(&client, &media, &partial, progress).await }
+            let cancel = std::sync::Arc::clone(&download_cancel);
+            async move { download_to(&client, &media, &partial, progress, Some(&cancel)).await }
         },
         move |_| {
             let client = refresh_client.clone();
@@ -692,14 +723,14 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
     // must never land on whichever account happens to be active at RPC time.
     let handles = tg.handles_for(slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
-    let message = handles
-        .client
-        .get_messages_by_id(peer, &[message_id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or_else(|| UiError::new("MEDIA_EMPTY", "the message is not available"))?;
+    let message = crate::download::timed("message metadata", crate::download::METADATA_TIMEOUT, async {
+        Ok(handles.client.get_messages_by_id(peer, &[message_id]).await?)
+    })
+    .await?
+    .into_iter()
+    .next()
+    .flatten()
+    .ok_or_else(|| UiError::new("MEDIA_EMPTY", "the message is not available"))?;
     let media = message
         .media()
         .ok_or_else(|| UiError::new("MEDIA_NOT_EPHEMERAL", "the message has no media"))?;
@@ -736,7 +767,7 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let partial = media::unique_partial(&target);
-                let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
+                let _permit = tg.file_downloads.acquire().await.map_err(UiError::internal)?;
                 let download_client = handles.client.clone();
                 let refresh_client = handles.client.clone();
                 let download_partial = partial.clone();
@@ -747,7 +778,7 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
                     move |media| {
                         let client = download_client.clone();
                         let partial = download_partial.clone();
-                        async move { download_to(&client, &media, &partial, |_| {}).await }
+                        async move { download_to(&client, &media, &partial, |_| {}, None).await }
                     },
                     move |_| {
                         let client = refresh_client.clone();
@@ -915,14 +946,35 @@ fn expected_chunk_len(size: u64, index: i32, parts: i32, chunk: u64) -> u64 {
     }
 }
 
+/// Removes a viewer download's cancel token when the command ends (success,
+/// error, cancel, or a dropped future on webview reload). Only the latest
+/// registration of the same file is removed — see `Accounts::finish_download`.
+struct DownloadRegistration<'a> {
+    tg: &'a Telegram,
+    slot: &'a str,
+    peer_id: i64,
+    message_id: i32,
+    token: &'a std::sync::Arc<crate::download::CancelToken>,
+}
+
+impl Drop for DownloadRegistration<'_> {
+    fn drop(&mut self) {
+        self.tg.finish_download(self.slot, self.peer_id, self.message_id, self.token);
+    }
+}
+
 /// Downloads `media` to `path`, several 512 KB chunks at a time (as
 /// official clients do: one request after another is slow on a far data
 /// centre), reporting the bytes received so far. Memory stays at a few chunks.
+/// Every chunk wait is bounded (`FILE_CHUNK_TIMEOUT`) so a dead connection
+/// errors out and returns the caller's permit; `cancel` (the viewer's token)
+/// is checked between chunks and also wakes a parked chunk request at once.
 pub(crate) async fn download_to(
     client: &grammers_client::Client,
     media: &grammers_client::media::Media,
     path: &std::path::Path,
     progress: impl Fn(u64),
+    cancel: Option<&crate::download::CancelToken>,
 ) -> Result<(), UiError> {
     use std::io::{Seek, SeekFrom, Write};
     use std::sync::Mutex;
@@ -938,7 +990,19 @@ pub(crate) async fn download_to(
         let mut file = std::io::BufWriter::new(file);
         let mut download = client.iter_download(media);
         let mut done = 0;
-        while let Some(chunk) = download.next().await? {
+        loop {
+            if let Some(token) = cancel {
+                token.check()?;
+            }
+            let Some(chunk) = crate::download::guarded_chunk(
+                cancel,
+                crate::download::FILE_CHUNK_TIMEOUT,
+                async { download.next().await.map_err(UiError::from) },
+            )
+            .await?
+            else {
+                break;
+            };
             file.write_all(&chunk)?;
             done += chunk.len() as u64;
             progress(done);
@@ -964,18 +1028,29 @@ pub(crate) async fn download_to(
     // authorization there, as it does for whole files.
     let worker = || async {
         loop {
+            if let Some(token) = cancel {
+                token.check()?;
+            }
             let index = next.fetch_add(1, Ordering::Relaxed);
             if index >= parts {
                 return Ok::<(), UiError>(());
             }
-            let chunk = client
-                .iter_download(media)
-                .skip_chunks(index)
-                .next()
-                .await?
-                // An early end is an error, not a zero-filled hole: a silent
-                // short write would corrupt the cached (or preserved) file.
-                .ok_or_else(|| UiError::new("MEDIA_EMPTY", "the download ended early"))?;
+            let chunk = crate::download::guarded_chunk(
+                cancel,
+                crate::download::FILE_CHUNK_TIMEOUT,
+                async {
+                    client
+                        .iter_download(media)
+                        .skip_chunks(index)
+                        .next()
+                        .await
+                        .map_err(UiError::from)
+                },
+            )
+            .await?
+            // An early end is an error, not a zero-filled hole: a silent
+            // short write would corrupt the cached (or preserved) file.
+            .ok_or_else(|| UiError::new("MEDIA_EMPTY", "the download ended early"))?;
             // grammers ends a download on any short chunk; a non-final short
             // chunk (or a wrong final remainder) would leave a zero-filled hole
             // in the preallocated file. Reject it instead of caching corruption.
@@ -1030,12 +1105,13 @@ async fn refetched_media(
     peer: PeerRef,
     message_id: i32,
 ) -> Result<Option<(grammers_client::media::Media, Option<&'static str>, bool)>, UiError> {
-    let message = client
-        .get_messages_by_id(peer, &[message_id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten();
+    let message = crate::download::timed("message metadata", crate::download::METADATA_TIMEOUT, async {
+        Ok(client.get_messages_by_id(peer, &[message_id]).await?)
+    })
+    .await?
+    .into_iter()
+    .next()
+    .flatten();
     let Some(message) = message else {
         return Ok(None);
     };
@@ -1071,6 +1147,16 @@ fn local_attachment(db: &Db, cache_dir: &Path, peer_id: i64, message_id: i32) ->
         }
     }
     None
+}
+
+/// The cached row's album id, if any: "save all" of an album must route its
+/// per-item saves into the batch pool even when the file is not cached yet.
+fn cached_grouped_id(db: &Db, peer_id: i64, message_id: i32) -> Option<String> {
+    db.lock().ok()?.query_row(
+        "SELECT grouped_id FROM messages WHERE peer_id = ?1 AND id = ?2",
+        rusqlite::params![peer_id, message_id],
+        |row| row.get::<_, Option<String>>(0),
+    ).ok()?
 }
 
 /// Copies the attachment of a message into `dir` under its own name (made
@@ -1112,14 +1198,14 @@ pub async fn save_file(
         return Ok(path_string(path));
     }
     let peer = resolve_peer(&handles, peer_id).await?;
-    let message = handles
-        .client
-        .get_messages_by_id(peer, &[message_id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or_else(no_file)?;
+    let message = crate::download::timed("message metadata", crate::download::METADATA_TIMEOUT, async {
+        Ok(handles.client.get_messages_by_id(peer, &[message_id]).await?)
+    })
+    .await?
+    .into_iter()
+    .next()
+    .flatten()
+    .ok_or_else(no_file)?;
     let media = message.media().ok_or_else(no_file)?;
     // TTL media is only blocked when the user has NOT opted into keeping it.
     let allow_ttl = allow_ephemeral_download(&tg.settings.get());
@@ -1133,7 +1219,17 @@ pub async fn save_file(
     let name = file_name(&info.file_name, info.kind, info.file_ext, message_id);
     let expected_ext = info.file_ext;
 
-    let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
+    // Album "save all" fires one save per item; those run in their own pool
+    // so a ten-photo export cannot occupy every full-file permit (the viewer
+    // would starve). The cached row answers offline; the fetched message is
+    // the fallback for a row that was never cached.
+    let is_album = cached_grouped_id(&handles.db, peer_id, message_id).is_some()
+        || message.grouped_id().is_some();
+    let _permit = if is_album {
+        tg.album_saves.acquire().await.map_err(UiError::internal)?
+    } else {
+        tg.file_downloads.acquire().await.map_err(UiError::internal)?
+    };
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
@@ -1148,7 +1244,7 @@ pub async fn save_file(
         move |media| {
             let client = download_client.clone();
             let partial = download_partial.clone();
-            async move { download_to(&client, &media, &partial, |_| {}).await }
+            async move { download_to(&client, &media, &partial, |_| {}, None).await }
         },
         move |_| {
             let client = refresh_client.clone();
@@ -2494,5 +2590,74 @@ mod recovery_tests {
         assert_eq!(refreshes.get(), 1);
         assert!(!partial.exists());
         cleanup(&partial);
+    }
+}
+
+#[cfg(test)]
+mod download_pool_tests {
+    use super::cached_grouped_id;
+    use crate::tg::Telegram;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("oxigram-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The lag fix: thumbnails must never queue behind full files, and an
+    /// album "save all" must never occupy the whole full-file pool.
+    #[test]
+    fn permit_pools_are_split_by_media_class() {
+        let dir = temp_dir("pools");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        assert_eq!(tg.thumb_downloads.available_permits(), 6);
+        assert_eq!(tg.file_downloads.available_permits(), 2);
+        assert_eq!(tg.album_saves.available_permits(), 1);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn album_membership_comes_from_the_cached_row() {
+        let dir = temp_dir("album-row");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::store::open(dir.join("oxigram.db")).unwrap();
+        db.lock().unwrap().execute(
+            "INSERT INTO messages(peer_id,id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,grouped_id,reactions,entities,duration,ephemeral) VALUES(1,2,'',0,'','photo',0,0,0,0,'x.jpg',1,1,'777','[]','[]',0,0)",
+            [],
+        ).unwrap();
+        db.lock().unwrap().execute(
+            "INSERT INTO messages(peer_id,id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,reactions,entities,duration,ephemeral) VALUES(1,3,'',0,'','photo',0,0,0,0,'y.jpg',1,1,'[]','[]',0,0)",
+            [],
+        ).unwrap();
+        assert_eq!(cached_grouped_id(&db, 1, 2).as_deref(), Some("777"));
+        assert!(cached_grouped_id(&db, 1, 3).is_none(), "a plain message is not an album item");
+        assert!(cached_grouped_id(&db, 9, 9).is_none(), "a missing row is not an album item");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_registry_tracks_the_latest_attempt() {
+        let dir = temp_dir("cancel-registry");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let first = tg.register_download("111", 1, 2);
+        assert!(tg.cancel_download("111", 1, 2));
+        assert!(first.is_cancelled());
+        // A re-request replaces the token; the old attempt's cleanup must not
+        // remove the new registration.
+        let second = tg.register_download("111", 1, 2);
+        tg.finish_download("111", 1, 2, &first);
+        assert!(!second.is_cancelled());
+        assert!(tg.cancel_download("111", 1, 2));
+        assert!(second.is_cancelled());
+        tg.finish_download("111", 1, 2, &second);
+        assert!(!tg.cancel_download("111", 1, 2), "a finished download leaves no entry");
+        // Logout/forget cancels everything the slot still has in flight.
+        let other = tg.register_download("222", 5, 6);
+        tg.cancel_slot_downloads("222");
+        assert!(other.is_cancelled());
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
