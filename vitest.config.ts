@@ -1,11 +1,12 @@
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { defineConfig } from "vitest/config";
+import { adguardFilterPlugin } from "./vite-plugin-adguard-filter.js";
 
 // Two projects keep the existing pure-logic tests on the fast node
 // environment while Svelte component tests get a DOM. DOM tests opt in by
 // the `.dom.test.ts` suffix (and are the only files that load the setup).
 export default defineConfig({
-  plugins: [svelte()],
+  plugins: [adguardFilterPlugin(), svelte()],
   // Tests run through Vite's SSR transform; Svelte ships its DOM runtime
   // behind the `browser` condition only.
   resolve: {
