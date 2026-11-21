@@ -422,6 +422,50 @@ impl SqliteSession {
     }
 }
 
+/// Writes one update-state advance inside an EXISTING transaction, so the
+/// watermark commits — or rolls back — atomically with the batch's cache work
+/// (`updates::run`). Same SQL as `store_update_state`, but on the caller's
+/// transaction and through `prepare_cached` (every statement is static).
+/// `store_update_state` is unchanged and still owns its own transaction for
+/// the other callers (the `Session` trait impl).
+pub fn write_update_state_in_tx(
+    tx: &rusqlite::Transaction,
+    state: &UpdateState,
+) -> rusqlite::Result<()> {
+    match state {
+        UpdateState::All(state) => {
+            tx.prepare_cached("DELETE FROM update_state")?.execute([])?;
+            tx.prepare_cached("INSERT INTO update_state VALUES (?1, ?2, ?3, ?4)")?
+                .execute(params![state.pts, state.qts, state.date, state.seq])?;
+            tx.prepare_cached("DELETE FROM channel_state")?.execute([])?;
+            for channel in &state.channels {
+                tx.prepare_cached("INSERT INTO channel_state VALUES (?1, ?2)")?
+                    .execute(params![channel.id, channel.pts])?;
+            }
+        }
+        UpdateState::Primary { pts, date, seq } => {
+            let updated = tx
+                .prepare_cached("UPDATE update_state SET pts = ?1, date = ?2, seq = ?3")?
+                .execute(params![pts, date, seq])?;
+            if updated == 0 {
+                tx.prepare_cached("INSERT INTO update_state VALUES (?1, 0, ?2, ?3)")?
+                    .execute(params![pts, date, seq])?;
+            }
+        }
+        UpdateState::Secondary { qts } => {
+            let updated = tx.prepare_cached("UPDATE update_state SET qts = ?1")?.execute([qts])?;
+            if updated == 0 {
+                tx.prepare_cached("INSERT INTO update_state VALUES (0, ?1, 0, 0)")?.execute([qts])?;
+            }
+        }
+        UpdateState::Channel { id, pts } => {
+            tx.prepare_cached("INSERT OR REPLACE INTO channel_state VALUES (?1, ?2)")?
+                .execute(params![id, pts])?;
+        }
+    }
+    Ok(())
+}
+
 fn read_cache(conn: &Connection) -> Result<Cache> {
     let home_dc = conn
         .query_row("SELECT dc_id FROM dc_home LIMIT 1", [], |row| row.get(0))
@@ -1261,5 +1305,51 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    /// The shared-transaction helper must persist EXACTLY what the
+    /// owning-transaction `store_update_state` persists, for every variant.
+    #[test]
+    fn write_update_state_in_tx_matches_store_update_state() {
+        use grammers_session::types::{ChannelState, UpdatesState};
+        let sequence = || {
+            vec![
+                UpdateState::All(UpdatesState {
+                    pts: 1,
+                    qts: 2,
+                    date: 3,
+                    seq: 4,
+                    channels: vec![
+                        ChannelState { id: 5, pts: 6 },
+                        ChannelState { id: 7, pts: 8 },
+                    ],
+                }),
+                UpdateState::Primary { pts: 2, date: 4, seq: 5 },
+                UpdateState::Secondary { qts: 3 },
+                UpdateState::Channel { id: 7, pts: 9 },
+            ]
+        };
+        // Reference: each write owns its own transaction.
+        let ref_session = SqliteSession::load(store::open(":memory:").unwrap()).unwrap();
+        for state in sequence() {
+            ref_session.store_update_state(state).unwrap();
+        }
+        // Shared path: every write rides ONE transaction.
+        let db = store::open(":memory:").unwrap();
+        {
+            let mut conn = db.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for state in sequence() {
+                write_update_state_in_tx(&tx, &state).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let session = SqliteSession::load(db).unwrap();
+        block_on(async {
+            assert_eq!(
+                session.updates_state().await.unwrap(),
+                ref_session.updates_state().await.unwrap()
+            );
+        });
     }
 }
