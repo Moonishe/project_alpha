@@ -4,6 +4,11 @@
 // raw percent-encoding, userinfo and ports.
 
 import { fetch as httpFetch } from "@tauri-apps/plugin-http";
+// Build-time stripped (vite-plugin-adguard-filter.js): `!` comments and blank
+// lines are removed from this ?raw import, keeping only the rules and the
+// `! TimeUpdated:` header, so the full ~184 KB raw text never reaches runtime.
+// The binding stays alive for resetTrackingFilter()'s re-parse (take-once
+// null-out is forbidden); parseFilter() keeps no extra copy after it returns.
 import bundledText from "./assets/adguard_url_tracking.txt?raw";
 
 const FILTER_URL = "https://filters.adtidy.org/extension/ublock/filters/17.txt";
