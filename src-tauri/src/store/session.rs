@@ -165,6 +165,7 @@ impl SqliteSession {
             "BEGIN;
              DELETE FROM dc_home;
              DELETE FROM dc_option;
+             DELETE FROM dc_salt;
              DELETE FROM peer_info;
              DELETE FROM update_state;
              DELETE FROM channel_state;
@@ -543,6 +544,44 @@ impl Session for SqliteSession {
     }
 }
 
+/// Persists the server salt + time offset bound to each DC's authorization key
+/// so a reconnect skips the bad-salt round trip (see the vendored
+/// `grammers-mtsender` `SaltStore`). Storage is keyed by `(dc_id, auth_key)`:
+/// `load` compares the stored key, so a fresh key never inherits an old salt,
+/// and `store` overwrites the single per-DC row. Every error is swallowed (best-effort):
+/// persistence is an optimization, and a missing/stale salt only costs one
+/// self-healing `bad_server_salt` cycle, never correctness.
+impl grammers_client::sender::SaltStore for SqliteSession {
+    fn load(&self, dc_id: i32, auth_key: &[u8; 256]) -> Option<(i64, i32)> {
+        let conn = self.conn().ok()?;
+        let (stored_key, salt, time_offset) = conn
+            .query_row(
+                "SELECT auth_key, salt, time_offset FROM dc_salt WHERE dc_id = ?1",
+                [dc_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i32>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()??;
+        (stored_key.as_slice() == auth_key.as_slice()).then_some((salt, time_offset))
+    }
+
+    fn store(&self, dc_id: i32, auth_key: &[u8; 256], salt: i64, time_offset: i32) {
+        if let Ok(conn) = self.conn() {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO dc_salt (dc_id, auth_key, salt, time_offset)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![dc_id, auth_key.as_slice(), salt, time_offset],
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,5 +947,67 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 0, "the failed DC-option transaction rolls back");
         assert!(!session.has_auth_key());
+    }
+
+    #[test]
+    fn salt_persists_and_is_keyed_by_auth_key() {
+        use grammers_client::sender::SaltStore;
+        block_on(async {
+            let session = SqliteSession::load(store::open(":memory:").unwrap()).unwrap();
+            let key_a = [1u8; 256];
+            let key_b = [2u8; 256];
+
+            // Nothing persisted yet.
+            assert_eq!(session.load(2, &key_a), None);
+
+            // Persist after a successful exchange; load returns it verbatim.
+            session.store(2, &key_a, 0x1122_3344_5566_7788, -7);
+            assert_eq!(session.load(2, &key_a), Some((0x1122_3344_5566_7788, -7)));
+
+            // A different auth_key must NOT inherit the salt (invalidation on
+            // key change): the stored key is compared on load.
+            assert_eq!(session.load(2, &key_b), None);
+
+            // A new key for the same DC overwrites the row, dropping the old
+            // key's salt for good.
+            session.store(2, &key_b, 42, 3);
+            assert_eq!(session.load(2, &key_b), Some((42, 3)));
+            assert_eq!(session.load(2, &key_a), None);
+
+            // DCs are independent.
+            assert_eq!(session.load(4, &key_b), None);
+            session.store(4, &key_b, 99, 0);
+            assert_eq!(session.load(4, &key_b), Some((99, 0)));
+            assert_eq!(session.load(2, &key_b), Some((42, 3)));
+        });
+    }
+
+    #[test]
+    fn salt_survives_reopen_and_wipe_clears_it() {
+        use grammers_client::sender::SaltStore;
+        let path = std::env::temp_dir().join(format!("oxigram-salt-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let key = [7u8; 256];
+
+        block_on(async {
+            let session = SqliteSession::load(store::open(&path).unwrap()).unwrap();
+            session.store(2, &key, 0xdead_beef, 12);
+        });
+
+        // A fresh session over the same file reuses the persisted salt.
+        let session = SqliteSession::load(store::open(&path).unwrap()).unwrap();
+        assert_eq!(session.load(2, &key), Some((0xdead_beef, 12)));
+
+        // wipe (logout) erases the salt along with the auth tables.
+        session.wipe().unwrap();
+        assert_eq!(session.load(2, &key), None);
+        drop(session);
+
+        let session = SqliteSession::load(store::open(&path).unwrap()).unwrap();
+        assert_eq!(session.load(2, &key), None);
+        drop(session);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }

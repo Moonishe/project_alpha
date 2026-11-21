@@ -25,7 +25,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use grammers_client::client::{DialogIter, LoginToken, PasswordToken};
-use grammers_client::sender::{AutoSleep, ConnectionParams, SenderPool};
+use grammers_client::sender::{AutoSleep, ConnectionParams, SaltStore, SenderPool};
 use grammers_client::{Client, InvocationError, SignInError};
 use grammers_session::{Session, updates::UpdatesLike};
 use grammers_client::tl;
@@ -3458,6 +3458,11 @@ impl Accounts {
                     io_errors_as_flood_of: Some(Duration::from_secs(1)),
                 }),
                 proxy_url: proxy_url.clone(),
+                // Reuse the server salt proven by a previous connection with
+                // this account's auth_key, skipping the bad-salt round trip on
+                // reconnect. The session persists it after each successful
+                // exchange; a stale value self-heals in one cycle.
+                salt_store: Some(Arc::clone(&session) as Arc<dyn SaltStore>),
                 ..Default::default()
             };
             let SenderPool {

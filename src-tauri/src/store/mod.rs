@@ -14,7 +14,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 24;
+const SCHEMA_VERSION: i64 = 25;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -585,6 +585,21 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
                 SELECT peer_id FROM dialogs WHERE ghost_read = 1;
              INSERT OR IGNORE INTO local_pins
                 SELECT peer_id, local_pin_order FROM dialogs WHERE local_pin_order > 0;",
+        )?;
+    }
+    if version < 25 {
+        // Server-salt persistence: the salt and time offset proven by a
+        // connection are bound to its auth_key, so a reconnect can reuse them
+        // and skip the bad-salt round trip. One row per DC; the stored auth_key
+        // is compared on load, so a new key never inherits an old key's salt.
+        // Best-effort cache: losing it only costs one self-healing cycle.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS dc_salt (
+                dc_id INTEGER NOT NULL,
+                auth_key BLOB NOT NULL,
+                salt INTEGER NOT NULL,
+                time_offset INTEGER NOT NULL,
+                PRIMARY KEY (dc_id));",
         )?;
     }
     // The TTL column landed in the fresh-create schema mid-fork WITHOUT a
