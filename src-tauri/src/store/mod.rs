@@ -62,6 +62,12 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     // Negative means KiB: cap the page cache at 1 MiB.
     conn.pragma_update(None, "cache_size", -1024)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
+    // RAM wave 1: scratch pages (sorts, transient indexes) stay in memory
+    // instead of churning temp files, and a checkpointed WAL is truncated back
+    // to at most 4 MiB instead of keeping its high-water mark forever. mmap
+    // stays at its default 0: mapping the file would pin pages in RAM.
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "journal_size_limit", 4194304)?;
     // The hot statement set outgrew rusqlite's default 16-entry cache;
     // a bigger cache avoids LRU churn and re-preparation on every call.
     conn.set_prepared_statement_cache_capacity(64);
@@ -634,6 +640,30 @@ mod tests {
             .pragma_query_value(None, "cache_size", |row| row.get(0))
             .unwrap();
         assert_eq!(cache, -1024);
+    }
+
+    /// RAM wave 1: connect keeps scratch pages in memory and bounds the WAL;
+    /// mmap must stay disabled (default 0).
+    #[test]
+    fn connect_bounds_wal_and_temp_store_without_mmap() {
+        let db = open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        let temp_store: i64 = conn
+            .pragma_query_value(None, "temp_store", |row| row.get(0))
+            .unwrap();
+        assert_eq!(temp_store, 2, "temp_store must be MEMORY");
+        let limit: i64 = conn
+            .pragma_query_value(None, "journal_size_limit", |row| row.get(0))
+            .unwrap();
+        assert_eq!(limit, 4 * 1024 * 1024);
+        // mmap must stay off. Builds compiled without mmap return no rows for
+        // the pragma; that is "off" too. Anything else must be zero.
+        use rusqlite::OptionalExtension;
+        let mmap: Option<i64> = conn
+            .pragma_query_value(None, "mmap_size", |row| row.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(mmap.unwrap_or(0), 0, "mmap must stay off");
     }
 
     #[test]

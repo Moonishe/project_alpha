@@ -15,8 +15,11 @@ static LOW: AtomicBool = AtomicBool::new(false);
 
 /// A destroyed window takes its WebView with it, and the next one starts at the
 /// normal level, so the flag must not stay set.
-pub fn on_destroyed() {
+pub fn on_destroyed<R: Runtime>(window: &Window<R>) {
     LOW.store(false, Ordering::Relaxed);
+    // RAM wave 1: the window is gone (closed to tray) — release SQLite's clean
+    // cache pages too, not just the WebView's.
+    shrink_sqlite_caches(window.app_handle());
 }
 
 pub fn on_resized<R: Runtime>(window: &Window<R>) {
@@ -27,6 +30,24 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
     if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
         set_low_memory(&webview, minimized);
     }
+    if minimized {
+        // RAM wave 1: nobody is looking — release SQLite's clean cache pages on
+        // every account database, alongside the WebView's low-memory target.
+        shrink_sqlite_caches(window.app_handle());
+    }
+}
+
+/// RAM wave 1: asks every account database to release clean SQLite cache pages
+/// when the window minimizes or is destroyed to the tray. Runs on the blocking
+/// pool so the UI thread never waits on disk; the pass itself takes no manager
+/// lock (see `Telegram::shrink_memory`) and is best-effort.
+fn shrink_sqlite_caches<R: Runtime>(app: &tauri::AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(tg) = app.try_state::<crate::tg::Telegram>() {
+            tg.shrink_memory();
+        }
+    });
 }
 
 #[cfg(windows)]

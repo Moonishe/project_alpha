@@ -2378,20 +2378,7 @@ impl Accounts {
 
     /// The account directories on disk, pending logins excluded.
     fn known_slots(&self) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(self.data_dir.join(ACCOUNTS_DIR)) else {
-            return Vec::new();
-        };
-        entries
-            .filter_map(Result::ok)
-            .filter(|entry| entry.path().is_dir())
-            .filter(|entry| {
-                !entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(PENDING_PREFIX))
-            })
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .collect()
+        account_slots(&self.data_dir)
     }
 
     /// True when a login command (back_to_phone / request_code / login_qr) must
@@ -3967,18 +3954,9 @@ impl Accounts {
     pub fn checkpoint_caches(&self) {
         for slot in self.known_slots() {
             let path = account_dir(&self.data_dir, &slot).join(DB_FILE);
-            // B7: a checkpoint needs a WRITE connection — the old read-only
-            // `open_light` made `wal_checkpoint` a silent no-op (SQLITE_READONLY),
-            // so the WAL grew without bound. No CREATE: a missing file is skipped,
-            // never created; no journal-mode change and no migrations, this is a
-            // maintenance pass over an existing database.
-            let Ok(conn) = rusqlite::Connection::open_with_flags(
-                &path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-            ) else {
+            let Some(conn) = maintenance_conn(&path) else {
                 continue;
             };
-            let _ = conn.busy_timeout(Duration::from_secs(5));
             // wal_checkpoint returns (busy, log, checkpointed); a non-zero busy
             // means another connection held the WAL — log it and move on, the
             // next pass checkpoints whatever is free now.
@@ -3996,7 +3974,21 @@ impl Accounts {
                 }
                 Err(err) => tracing::debug!("checkpoint: slot {slot} failed: {err}"),
             }
+            // RAM wave 1: release the clean pages this pass pulled into the
+            // maintenance connection's cache. Best-effort, never fatal.
+            if let Err(err) = conn.execute_batch("PRAGMA shrink_memory") {
+                tracing::debug!("checkpoint: shrink_memory slot {slot}: {err}");
+            }
         }
+    }
+
+    /// RAM wave 1: releases SQLite's clean page-cache pages on every account
+    /// database when the window minimizes or goes to the tray (webview.rs).
+    /// Lock-free and best-effort: like `checkpoint_caches`, slots come from disk
+    /// and each gets its own short-lived maintenance connection, so a busy
+    /// account never stalls the caller. Never takes the manager lock.
+    pub fn shrink_memory(&self) {
+        shrink_caches(&self.data_dir);
     }
 
     /// One account's media tree by its slot — the media commands use the
@@ -4035,8 +4027,114 @@ impl Accounts {
     pub async fn clear_cache(&self) -> u64 {
         let dir = self.active_cache_dir().await;
         let _ = tauri::async_runtime::spawn_blocking(move || clear_cache_tree(&dir)).await;
+        // RAM wave 1: the database side of clearing the cache — truncate the
+        // WAL, drop unreferenced peer_info, release clean cache pages. Lock-free
+        // and best-effort, off the async worker like the media walk above.
+        let data = self.data_dir.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || compact_caches(&data)).await;
         self.cache_size().await
     }
+}
+
+/// The account directories on disk, pending logins excluded. Free-standing so
+/// the maintenance passes below run without the manager lock — or a Telegram.
+fn account_slots(data_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(data_dir.join(ACCOUNTS_DIR)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| {
+            !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(PENDING_PREFIX))
+        })
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
+}
+
+/// B7: a maintenance pass needs a WRITE connection — a read-only handle makes
+/// `wal_checkpoint` a silent no-op (SQLITE_READONLY). No CREATE: a missing file
+/// is skipped, never created; no journal-mode change and no migrations, this is
+/// a maintenance pass over an existing database. The caller never holds the
+/// manager lock: slots come from disk, exactly like `checkpoint_caches`.
+fn maintenance_conn(path: &Path) -> Option<rusqlite::Connection> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    Some(conn)
+}
+
+/// RAM wave 1: releases SQLite's clean page-cache pages on every account
+/// database. Best-effort — a busy or missing database is skipped and logged at
+/// debug, never an error. Takes no manager lock (see `maintenance_conn`).
+fn shrink_caches(data_dir: &Path) {
+    for slot in account_slots(data_dir) {
+        let path = account_dir(data_dir, &slot).join(DB_FILE);
+        let Some(conn) = maintenance_conn(&path) else {
+            continue;
+        };
+        if let Err(err) = conn.execute_batch("PRAGMA shrink_memory") {
+            tracing::debug!("shrink_memory: slot {slot}: {err}");
+        }
+    }
+}
+
+/// RAM wave 1, the database side of `clear_cache`: truncate every account's
+/// WAL back to its journal_size_limit, drop peer_info rows nothing references,
+/// and release clean cache pages. Same lock-free maintenance path as
+/// `checkpoint_caches`; every step is best-effort and logged at debug.
+fn compact_caches(data_dir: &Path) {
+    for slot in account_slots(data_dir) {
+        let path = account_dir(data_dir, &slot).join(DB_FILE);
+        let Some(conn) = maintenance_conn(&path) else {
+            continue;
+        };
+        // TRUNCATE blocks writers only briefly (busy_timeout applies); a busy
+        // database returns non-zero and is left for the next pass.
+        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        }) {
+            Ok((busy, _log, _checkpointed)) => {
+                if busy != 0 {
+                    tracing::debug!("compact: WAL busy for slot {slot}, will retry next pass");
+                }
+            }
+            Err(err) => tracing::debug!("compact: checkpoint slot {slot}: {err}"),
+        }
+        if let Err(err) = prune_unused_peer_info(&conn) {
+            tracing::debug!("compact: peer_info slot {slot}: {err}");
+        }
+        if let Err(err) = conn.execute_batch("PRAGMA shrink_memory") {
+            tracing::debug!("compact: shrink_memory slot {slot}: {err}");
+        }
+    }
+}
+
+/// RAM wave 1: drops `peer_info` rows nothing local references. Conservative by
+/// construction — the self peer (subtype bit 1, needed to recover the account
+/// identity offline, see `self_id_from_peer_info`) and every peer present in
+/// `dialogs` or `messages` are NEVER deleted; a NULL subtype is kept too (it
+/// cannot be proven non-self). A dropped row only loses a cached access hash,
+/// which grammers re-caches from the next server payload. SQL only: anti-delete
+/// files under `deleted_media` are never touched.
+fn prune_unused_peer_info(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM peer_info
+         WHERE (subtype & 1) = 0
+           AND peer_id NOT IN (SELECT peer_id FROM dialogs)
+           AND peer_id NOT IN (SELECT peer_id FROM messages)",
+        [],
+    )
 }
 
 /// Total bytes of a directory tree; unreadable entries count as zero.
@@ -5797,6 +5895,82 @@ mod tests {
             "the WAL must shrink after a real checkpoint: before={before} after={after}"
         );
         drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RAM wave 1: PRAGMA shrink_memory is valid on any connection (including
+    /// :memory:), and the lock-free pass over the account databases never
+    /// panics — an empty data dir, a slot without a database, and a live
+    /// database are all handled best-effort.
+    #[test]
+    fn shrink_memory_pass_is_best_effort() {
+        let mem = rusqlite::Connection::open_in_memory().unwrap();
+        mem.execute_batch("PRAGMA shrink_memory").unwrap();
+
+        let dir = tree("ram-shrink");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        // No accounts at all: a no-op, not an error.
+        tg.shrink_memory();
+        // A slot directory without a database is skipped, never created.
+        std::fs::create_dir_all(account_dir(&data, "111")).unwrap();
+        tg.shrink_memory();
+        assert!(!account_dir(&data, "111").join(DB_FILE).exists());
+        // A real database survives the pass and stays writable.
+        let home = account_dir(&data, "222");
+        std::fs::create_dir_all(&home).unwrap();
+        let db = store::open(home.join(DB_FILE)).unwrap();
+        tg.shrink_memory();
+        db.lock()
+            .unwrap()
+            .execute("INSERT INTO dc_home VALUES (2)", [])
+            .unwrap();
+        drop(db);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RAM wave 1: peer_info cleanup is conservative — the self peer, a peer
+    /// with a cached dialog and a peer with cached messages all survive; only a
+    /// peer nothing references is dropped (a NULL subtype is kept too).
+    #[test]
+    fn peer_info_cleanup_spares_self_dialogs_and_messages() {
+        let dir = tree("ram-peer-prune");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let db = store::open(home.join(DB_FILE)).unwrap();
+        let mut conn = db.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO peer_info VALUES (100, 1, 1);    -- self (USER_SELF bit)
+             INSERT INTO peer_info VALUES (200, 2, 0);    -- has a dialog
+             INSERT INTO peer_info VALUES (300, 3, 0);    -- has messages
+             INSERT INTO peer_info VALUES (400, 4, 0);    -- orphan: nothing references it
+             INSERT INTO peer_info VALUES (500, 5, NULL); -- unknown subtype: kept",
+        )
+        .unwrap();
+        cache::save_dialogs(&mut conn, 0, &[dialog_row(200, 0, false)], false).unwrap();
+        conn.execute(
+            "INSERT INTO messages (peer_id, id, sender_name, date, text, kind, outgoing,
+                 edited, image_w, image_h, file_name, file_size, playable, reactions,
+                 entities, duration, ephemeral)
+             VALUES (300, 1, '', 0, 'hi', 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0, 0)",
+            [],
+        )
+        .unwrap();
+
+        let removed = prune_unused_peer_info(&conn).unwrap();
+        assert_eq!(removed, 1, "only the orphan peer goes");
+        let mut kept: Vec<i64> = conn
+            .prepare("SELECT peer_id FROM peer_info ORDER BY peer_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        kept.sort_unstable();
+        assert_eq!(kept, vec![100, 200, 300, 500]);
+        drop(conn);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
