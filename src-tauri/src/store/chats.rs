@@ -807,6 +807,13 @@ fn decode_reactions(text: &str) -> Vec<Reaction> {
     serde_json::from_str(text).unwrap_or_default()
 }
 
+fn decode_entities(raw: &str) -> Vec<Entity> {
+    if raw.is_empty() || raw == "[]" {
+        return Vec::new();
+    }
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
 /// The chat's muted flag and title in one query: the notification path
 /// needs both for every incoming message, and two round-trips would double
 /// the time the shared cache connection stays locked. `None`s mean "not in
@@ -1192,7 +1199,9 @@ pub fn sync_history_page_bounded(
 /// [`map_message_row`] (malformed JSON falls back to empty), so the edit noise
 /// filter is identical to the full-row lookup this replaces — without paying
 /// for the other 25 columns and their reactions/web/poll JSON parses.
-fn revision_snapshot(
+/// `pub(crate)`: the live edit path (`updates::replay_cache_op`) shares it so
+/// the noise filter cannot drift between history sync and live edits.
+pub(crate) fn revision_snapshot(
     conn: &Connection,
     peer_id: i64,
     id: i32,
@@ -1202,11 +1211,7 @@ fn revision_snapshot(
             let text: String = row.get(0)?;
             let entities_json: String = row.get(1)?;
             let date: i64 = row.get(2)?;
-            Ok((
-                text,
-                serde_json::from_str(&entities_json).unwrap_or_default(),
-                date,
-            ))
+            Ok((text, decode_entities(&entities_json), date))
         })
         .optional()
 }
@@ -1603,7 +1608,7 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         grouped_id: row.get(14)?,
         reactions: decode_reactions(&row.get::<_, String>(15)?),
         reply_to_id: row.get(16)?,
-        entities: serde_json::from_str(&row.get::<_, String>(17)?).unwrap_or_default(),
+        entities: decode_entities(&row.get::<_, String>(17)?),
         web: row
             .get::<_, Option<String>>(18)?
             .and_then(|text| serde_json::from_str(&text).ok()),
@@ -1743,7 +1748,7 @@ pub fn load_revisions(
     stmt.query_map(params![peer_id, message_id], |row| {
         Ok(Revision {
             text: row.get(0)?,
-            entities: serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or_default(),
+            entities: decode_entities(&row.get::<_, String>(1)?),
             date: row.get(2)?,
             saved_at: row.get(3)?,
         })
@@ -2828,6 +2833,22 @@ mod tests {
         let row = get_message(&conn, 7, 1).unwrap();
         assert_eq!(row.poll, Some(updated));
         assert!(row.deleted, "set_poll must not touch the anti-delete flag");
+    }
+
+    /// The entities decoder must match the inline
+    /// `serde_json::from_str(..).unwrap_or_default()` it replaced on every
+    /// input shape: only a well-formed array decodes to elements.
+    #[test]
+    fn decode_entities_matches_the_serde_fallback() {
+        assert!(decode_entities("").is_empty());
+        assert!(decode_entities("[]").is_empty());
+        assert!(decode_entities("  ").is_empty(), "whitespace is not a value");
+        assert!(decode_entities("null").is_empty(), "null is not a Vec");
+        assert!(decode_entities("{oops").is_empty(), "malformed JSON falls back to empty");
+        assert_eq!(
+            decode_entities(r#"[{"kind":"bold","offset":0,"length":2}]"#),
+            vec![Entity { kind: "bold".into(), offset: 0, length: 2, target: None }]
+        );
     }
 
     #[test]

@@ -550,10 +550,33 @@ export interface UrlCleanerImpl {
 }
 
 class UrlCleaner implements UrlCleanerImpl {
-  constructor(private readonly rules: AdGuardRule[]) {}
+  // Rules are bucketed once in the constructor: an exact-host rule is only
+  // ever consulted for its own host or a subdomain of it, so clean() visits a
+  // few buckets instead of scanning every rule of the list. Everything else
+  // (any, full-URL regex, wildcard hosts) stays global and is always tried.
+  private readonly exactByHost = new Map<string, AdGuardRule[]>();
+  private readonly globalRules: AdGuardRule[] = [];
+  private readonly totalRules: number;
+
+  constructor(rules: AdGuardRule[]) {
+    this.totalRules = rules.length;
+    for (const rule of rules) {
+      const matcher = rule.urlMatcher;
+      if (matcher.kind === "host" && matcher.hostRegex === null) {
+        // parseUrlPattern already lower-cases the host; normalize again so a
+        // hand-built rule cannot create a second bucket for the same host.
+        const key = matcher.host.toLowerCase();
+        const bucket = this.exactByHost.get(key);
+        if (bucket === undefined) this.exactByHost.set(key, [rule]);
+        else bucket.push(rule);
+      } else {
+        this.globalRules.push(rule);
+      }
+    }
+  }
 
   get ruleCount(): number {
-    return this.rules.length;
+    return this.totalRules;
   }
 
   // Arrow field: `.clean` is passed around as a bare callback (cleanTextUrls).
@@ -570,7 +593,24 @@ class UrlCleaner implements UrlCleanerImpl {
 
     const host = parsed.host.toLowerCase();
     const pathAndQuery = parsed.pathAndQuery;
-    const applicable = this.rules.filter((r) => ruleMatchesUrl(r, host, pathAndQuery, url));
+    const applicable: AdGuardRule[] = [];
+    // A bucket only narrows the candidates: domain include/exclude and the
+    // path regex still have to pass for every rule, as before.
+    const consider = (rule: AdGuardRule): void => {
+      if (ruleMatchesUrl(rule, host, pathAndQuery, url)) applicable.push(rule);
+    };
+    for (const rule of this.globalRules) consider(rule);
+    // `||example.com^` also covers sub.example.com, so walk the host and each
+    // dot suffix (sub.example.com → example.com → com).
+    let dot = host.indexOf(".");
+    let suffix = host;
+    for (;;) {
+      const bucket = this.exactByHost.get(suffix);
+      if (bucket !== undefined) for (const rule of bucket) consider(rule);
+      if (dot < 0) break;
+      suffix = suffix.slice(dot + 1);
+      dot = suffix.indexOf(".");
+    }
     if (applicable.length === 0) return url;
     if (applicable.some((r) => r.exception && r.paramMatcher.kind === "all")) return url;
 

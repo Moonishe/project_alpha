@@ -53,7 +53,8 @@ pub fn run() {
             Some(vec![tray::MINIMIZED_ARG]),
         ))
         .setup(|app| {
-            // Structured logging: stderr for the dev console plus a
+            // Structured logging: stderr for the dev console (debug builds
+            // only — a release run has no console to print to) plus a
             // daily-rotated file in the OS log directory, so tray-only
             // installs leave a trace too. RUST_LOG overrides the level.
             let log_dir = app.path().app_log_dir()?;
@@ -65,9 +66,11 @@ pub fn run() {
             use tracing_subscriber::util::SubscriberInitExt;
             let filter = tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+            let stderr_layer = cfg!(debug_assertions)
+                .then(|| tracing_subscriber::fmt::layer().with_writer(std::io::stderr));
             tracing_subscriber::registry()
                 .with(filter)
-                .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+                .with(stderr_layer)
                 .with(
                     tracing_subscriber::fmt::layer()
                         .with_ansi(false)
@@ -114,6 +117,10 @@ pub fn run() {
             let handle = app.handle().clone();
             tg::spawn_logged("wal-checkpoint", async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // Consume the immediate first tick: the first pass runs after
+                // 5 minutes, not at startup.
+                interval.tick().await;
                 loop {
                     interval.tick().await;
                     let checkpoint_handle = handle.clone();
@@ -140,6 +147,7 @@ pub fn run() {
             let handle = app.handle().clone();
             tg::spawn_logged("lazy-unread-sweep", async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
                     let handle = handle.clone();

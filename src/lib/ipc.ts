@@ -283,23 +283,34 @@ export type Folder = {
   exclude: number[];
 };
 
+/** A compiled folder membership test: Telegram's rule order (exclude → include
+ * → archived/muted/read → kind) with O(1) lookups, so the badge pass and the
+ * visible list share one matcher per folder. */
+export function folderMatcher(folder: Folder): (dialog: Dialog) => boolean {
+  const exclude = new Set(folder.exclude);
+  const include = new Set(folder.include);
+  return (dialog: Dialog): boolean => {
+    if (exclude.has(dialog.id)) return false;
+    if (include.has(dialog.id)) return true;
+    if (folder.excludeArchived && dialog.archived) return false;
+    if (folder.excludeMuted && dialog.muted) return false;
+    if (folder.excludeRead && dialog.unread === 0) return false;
+    switch (dialog.kind) {
+      case "user":
+        return dialog.bot ? folder.bots : dialog.contact ? folder.contacts : folder.nonContacts;
+      case "group":
+        return folder.groups;
+      case "channel":
+        return folder.channels;
+      default:
+        return false;
+    }
+  };
+}
+
 /** Whether a chat belongs in a folder, by Telegram's rules. */
 export function inFolder(dialog: Dialog, folder: Folder): boolean {
-  if (folder.exclude.includes(dialog.id)) return false;
-  if (folder.include.includes(dialog.id)) return true;
-  if (folder.excludeArchived && dialog.archived) return false;
-  if (folder.excludeMuted && dialog.muted) return false;
-  if (folder.excludeRead && dialog.unread === 0) return false;
-  switch (dialog.kind) {
-    case "user":
-      return dialog.bot ? folder.bots : dialog.contact ? folder.contacts : folder.nonContacts;
-    case "group":
-      return folder.groups;
-    case "channel":
-      return folder.channels;
-    default:
-      return false;
-  }
+  return folderMatcher(folder)(dialog);
 }
 
 /** A message found by the global search, with its chat. */

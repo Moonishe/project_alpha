@@ -6,8 +6,8 @@ vi.mock("@tauri-apps/api/core", async () => {
   return mock.tauriCoreMock();
 });
 
-import type { Folder, FoundMessage } from "../lib/ipc";
-import { makeMessage, makePeer } from "../lib/test-setup/fixtures";
+import type { Dialog, Folder, FoundMessage } from "../lib/ipc";
+import { makeDialog, makeMessage, makePeer } from "../lib/test-setup/fixtures";
 import { callsOf, deferredInvoke } from "../lib/test-setup/tauri";
 import DialogList from "./DialogList.svelte";
 
@@ -29,13 +29,15 @@ function makeFolder(id: number): Folder {
   };
 }
 
-function mountList(options: { compact?: boolean; slot?: string; folders?: Folder[] } = {}) {
+function mountList(
+  options: { compact?: boolean; slot?: string; folders?: Folder[]; dialogs?: Dialog[] } = {},
+) {
   const target = document.createElement("div");
   document.body.append(target);
   const component = mount(DialogList, {
     target,
     props: {
-      dialogs: [],
+      dialogs: options.dialogs ?? [],
       activeId: null,
       now: 1_700_000_000,
       loading: false,
@@ -84,6 +86,15 @@ function buttonNamed(target: HTMLElement, name: string): HTMLButtonElement {
   );
   if (!button) throw new Error(`button ${name} is not rendered`);
   return button as HTMLButtonElement;
+}
+
+/** Tabs carry a badge, so an exact-text lookup would miss: match the prefix. */
+function tabNamed(target: HTMLElement, name: string): HTMLButtonElement {
+  const tab = [...target.querySelectorAll<HTMLButtonElement>("button.tab")].find((candidate) =>
+    candidate.textContent?.trim().startsWith(name),
+  );
+  if (!tab) throw new Error(`tab ${name} is not rendered`);
+  return tab;
 }
 
 beforeEach(() => {
@@ -182,6 +193,32 @@ describe("DialogList account folder preference", () => {
 
     expect(localStorage.getItem("123:folder")).toBe("12");
     expect(localStorage.getItem("oxigram.folder")).toBeNull();
+    view.unmount();
+  });
+});
+
+describe("DialogList folder filtering", () => {
+  it("shows only the chats of the selected folder, badge and rows agreeing", () => {
+    const dialogs = [
+      makeDialog({ id: 1, title: "Contact", unread: 2 }),
+      makeDialog({ id: 2, title: "Stranger", contact: false }),
+      makeDialog({ id: 3, title: "Group", kind: "group" }),
+    ];
+    const onlyContacts = {
+      ...makeFolder(12),
+      nonContacts: false,
+      groups: false,
+      channels: false,
+      bots: false,
+    };
+    const view = mountList({ slot: "123", folders: [onlyContacts], dialogs });
+    tabNamed(view.target, "Folder 12").click();
+    flushSync();
+
+    const rows = [...view.target.querySelectorAll(".dialog .title")].map((node) => node.textContent);
+    expect(rows).toEqual(["Contact"]);
+    // The badge counts through the same matcher, so it cannot disagree.
+    expect(view.target.querySelector(".tab-badge")?.textContent).toBe("1");
     view.unmount();
   });
 });
