@@ -292,6 +292,366 @@ fn deliver_picture_batch<T: Clone>(
     }
 }
 
+
+/// Request-size limits: `GetMessagesByIDs` takes at most 100 ids per call,
+/// `GetCustomEmojiDocuments` at most 200.
+const MESSAGE_ID_CHUNK: usize = 100;
+const EMOJI_ID_CHUNK: usize = 200;
+/// The emoji collection window: one round-trip serves every emoji requested in
+/// this span, so opening an emoji panel costs one invoke instead of one each.
+const EMOJI_BATCH_WINDOW: Duration = Duration::from_millis(50);
+
+/// De-duplicated ids in first-seen order, cut into request-sized chunks.
+/// Duplicates in one coalescing window are retries of the same id, not separate
+/// consumers, so they must cost one lookup, not one per waiter.
+fn unique_chunks<T: Copy + Eq + std::hash::Hash>(
+    ids: impl IntoIterator<Item = T>,
+    limit: usize,
+) -> Vec<Vec<T>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    for id in ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        current.push(id);
+        if current.len() == limit {
+            chunks.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Key of one single-flight media path. The slot and its lifecycle generation
+/// ride along: a logout/adopt bumps the generation, so work started for the old
+/// session is never joined (or its result reused) by the next one.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum MediaKey {
+    Avatar {
+        slot: String,
+        generation: u64,
+        peer_id: i64,
+        photo_id: i64,
+    },
+    MessageImage {
+        slot: String,
+        generation: u64,
+        peer_id: i64,
+        message_id: i32,
+    },
+    CustomEmoji {
+        slot: String,
+        generation: u64,
+        document_id: i64,
+    },
+}
+
+impl MediaKey {
+    fn slot(&self) -> &str {
+        match self {
+            Self::Avatar { slot, .. }
+            | Self::MessageImage { slot, .. }
+            | Self::CustomEmoji { slot, .. } => slot,
+        }
+    }
+}
+
+/// Custom-emoji document requests waiting for the 50 ms / 200-id collector, by
+/// (slot, lifecycle generation). The first caller starts the timer; the rest
+/// join it, and ONE `GetCustomEmojiDocuments` serves the whole batch.
+struct EmojiBatch {
+    handles: Handles,
+    ids: Vec<i64>,
+    waiters: Vec<(
+        i64,
+        tokio::sync::oneshot::Sender<Result<crate::media::ImageSource, UiError>>,
+    )>,
+}
+
+/// Key of one shared full-file download.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FileKey {
+    slot: String,
+    generation: u64,
+    peer_id: i64,
+    message_id: i32,
+}
+
+/// One in-flight full-file download shared by every caller that asked for the
+/// same message. `active` counts the callers that still want the file: the
+/// shared cancel token is flipped ONLY when the last one leaves, so closing one
+/// viewer never aborts a download another viewer is still waiting for.
+pub(crate) struct FileFlight {
+    active: std::sync::atomic::AtomicUsize,
+    cancel: Arc<crate::download::CancelToken>,
+    result: std::sync::Mutex<Option<Result<String, UiError>>>,
+    notify: tokio::sync::Notify,
+    progress: tokio::sync::broadcast::Sender<u64>,
+    /// Per-caller interest tokens, oldest first. `cancel_download` withdraws
+    /// the oldest caller (a stale request) and leaves newer ones running.
+    callers: std::sync::Mutex<Vec<Arc<crate::download::CancelToken>>>,
+}
+
+impl FileFlight {
+    fn new() -> Self {
+        Self {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            cancel: Arc::new(crate::download::CancelToken::new()),
+            result: std::sync::Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+            // Small buffer: progress ticks are decorations, so a lagging waiter
+            // skips ticks instead of stalling the download.
+            progress: tokio::sync::broadcast::channel(16).0,
+            callers: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn publish(&self, result: Result<String, UiError>) {
+        let mut slot = self
+            .result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_none() {
+            *slot = Some(result);
+            drop(slot);
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn result(&self) -> Option<Result<String, UiError>> {
+        self.result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Withdraws ONE caller without touching the shared download: others keep
+    /// it alive. The token that actually stops the transfer is flipped by
+    /// `FileCall::abandon` when the LAST interest is gone.
+    fn cancel_one(&self) -> bool {
+        let token = self
+            .callers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .first()
+            .map(Arc::clone);
+        match token {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// One caller's membership in a shared file download. Dropping it (viewer
+/// closed, webview reload, early error) gives up this caller's interest; the
+/// download is cancelled only when nobody is interested anymore.
+pub(crate) struct FileCall<'a> {
+    tg: &'a Accounts,
+    key: FileKey,
+    flight: Arc<FileFlight>,
+    /// This caller's own interest token. Cancelling it withdraws THIS caller
+    /// without affecting the shared transfer.
+    token: Arc<crate::download::CancelToken>,
+    leader: bool,
+    joined: bool,
+    published: bool,
+}
+
+impl FileCall<'_> {
+    pub(crate) fn is_leader(&self) -> bool {
+        self.leader
+    }
+
+    /// The token the actual transfer watches: flipped by the last `abandon`.
+    pub(crate) fn shared_cancel(&self) -> Arc<crate::download::CancelToken> {
+        Arc::clone(&self.flight.cancel)
+    }
+
+    /// Byte-progress fan-out: the leader reports here, waiters replay it.
+    pub(crate) fn progress_sender(&self) -> tokio::sync::broadcast::Sender<u64> {
+        self.flight.progress.clone()
+    }
+
+    fn abandon(&mut self) {
+        if !self.joined {
+            return;
+        }
+        self.joined = false;
+        self.flight
+            .callers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|token| !Arc::ptr_eq(token, &self.token));
+        if self
+            .flight
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            // Last interest gone: THIS is the real cancellation.
+            self.flight.cancel.cancel();
+        }
+    }
+
+    /// Runs the shared work. The leader's own cancellation withdraws it from
+    /// `active` first: when another caller remains, the transfer keeps going
+    /// and only this caller gets `CANCELLED`.
+    pub(crate) async fn run_leader<F, Fut>(&mut self, work: F) -> Result<String, UiError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<String, UiError>>,
+    {
+        let token = Arc::clone(&self.token);
+        let mut work = std::pin::pin!(work());
+        let mut cancelled = false;
+        let result = tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                self.abandon();
+                cancelled = true;
+                work.as_mut().await
+            }
+            result = work.as_mut() => result,
+        };
+        self.flight.publish(result.clone());
+        self.published = true;
+        self.tg.remove_file_flight(&self.key, &self.flight);
+        if cancelled {
+            Err(crate::download::cancelled_error())
+        } else {
+            result
+        }
+    }
+
+    /// Waits for the shared outcome, replaying the leader's progress. Like the
+    /// leader, a withdrawn caller returns `CANCELLED` without stopping the
+    /// transfer for the others.
+    pub(crate) async fn wait(&self, mut progress: impl FnMut(u64)) -> Result<String, UiError> {
+        let mut ticks = self.flight.progress.subscribe();
+        let mut ticks_open = true;
+        loop {
+            let notified = self.flight.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(result) = self.flight.result() {
+                return result;
+            }
+            tokio::select! {
+                biased;
+                () = self.token.cancelled() => return Err(crate::download::cancelled_error()),
+                event = ticks.recv(), if ticks_open => match event {
+                    Ok(bytes) => progress(bytes),
+                    // Skipped ticks are decoration; keep listening.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => ticks_open = false,
+                },
+                () = notified => {}
+            }
+        }
+    }
+}
+
+impl Drop for FileCall<'_> {
+    fn drop(&mut self) {
+        if self.leader && !self.published {
+            // The leader vanished (aborted task, panic, early return): give the
+            // waiters an error rather than leaving them parked on a flight
+            // nobody owns anymore.
+            self.flight
+                .publish(Err(UiError::internal("the download leader was dropped")));
+            self.tg.remove_file_flight(&self.key, &self.flight);
+        }
+        self.abandon();
+    }
+}
+
+/// Removes a media flight from the registry when its leader ends. If the leader
+/// is dropped mid-work (webview reload), the waiters get an error instead of
+/// hanging on a result that will never come.
+struct MediaFlightLeader<'a> {
+    tg: &'a Accounts,
+    key: MediaKey,
+    flight: Arc<crate::download::SharedFlight<String>>,
+    done: bool,
+}
+
+impl MediaFlightLeader<'_> {
+    fn finish(&mut self, result: Result<String, UiError>) {
+        self.flight.complete(result);
+        self.done = true;
+        self.tg.remove_media_flight(&self.key, &self.flight);
+    }
+}
+
+impl Drop for MediaFlightLeader<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.flight.complete(Err(UiError::internal(
+                "the media fetch leader was dropped",
+            )));
+            self.tg.remove_media_flight(&self.key, &self.flight);
+        }
+    }
+}
+
+/// Serves one custom-emoji document batch: deduplicated ids, at most
+/// `EMOJI_ID_CHUNK` per `GetCustomEmojiDocuments` call (never under a thumbnail
+/// permit), then every waiter by its id. A failed call errors every waiter with
+/// the same code instead of leaving one hanging.
+async fn run_emoji_batch(batch: EmojiBatch) {
+    let ids = unique_chunks(batch.ids.iter().copied(), EMOJI_ID_CHUNK);
+    let result: Result<HashMap<i64, crate::media::ImageSource>, UiError> =
+        crate::download::timed(
+            "emoji metadata",
+            crate::download::METADATA_TIMEOUT,
+            async {
+                let mut by_id = HashMap::new();
+                for chunk in ids {
+                    let documents = batch
+                        .handles
+                        .client
+                        .invoke(&tl::functions::messages::GetCustomEmojiDocuments {
+                            document_id: chunk,
+                        })
+                        .await?;
+                    for document in documents {
+                        if let tl::enums::Document::Document(document) = document {
+                            if let Some(source) = crate::media::custom_emoji(&document) {
+                                by_id.insert(document.id, source);
+                            }
+                        }
+                    }
+                }
+                Ok(by_id)
+            },
+        )
+        .await;
+    match result {
+        Ok(by_id) => {
+            for (id, tx) in batch.waiters {
+                let _ = tx.send(
+                    by_id
+                        .get(&id)
+                        .cloned()
+                        .ok_or_else(|| UiError::new("MEDIA_EMPTY", "the emoji is not available")),
+                );
+            }
+        }
+        Err(err) => {
+            for (_, tx) in batch.waiters {
+                let _ = tx.send(Err(UiError::new(&err.code, &err.message)));
+            }
+        }
+    }
+}
+
 /// Where the paged dialog list currently stands.
 pub struct DialogCursor {
     pub iter: DialogIter,
@@ -349,6 +709,18 @@ pub struct Accounts {
     /// mid-window account switch cannot redirect the fetch to another
     /// account — and two accounts in the same chat never share a batch.
     image_batches: Arc<std::sync::Mutex<HashMap<(String, i64), (Handles, Vec<(i32, PictureWaiter)>)>>>,
+    /// Single-flight results for avatar/message-image/custom-emoji work, by
+    /// (slot, lifecycle generation, key): concurrent requests for one picture
+    /// share ONE fetch instead of each spending a round-trip.
+    media_flights:
+        std::sync::Mutex<HashMap<MediaKey, Arc<crate::download::SharedFlight<String>>>>,
+    /// Custom-emoji documents waiting for the 50 ms / 200-id collector, by
+    /// (slot, lifecycle generation).
+    emoji_batches: Arc<std::sync::Mutex<HashMap<(String, u64), EmojiBatch>>>,
+    /// In-flight shared full-file downloads by (slot, lifecycle, peer, message).
+    /// Callers join one and leave independently; the transfer stops only when
+    /// the last one leaves (see `FileFlight`).
+    file_flights: std::sync::Mutex<HashMap<FileKey, Arc<FileFlight>>>,
     /// Privacy switches (ghost mode, anti-delete); shared with the background
     /// update tasks, hence the `Arc`.
     pub settings: Arc<Settings>,
@@ -994,6 +1366,9 @@ impl Accounts {
             download_cancels: std::sync::Mutex::new(HashMap::new()),
             uploads: Default::default(),
             image_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            media_flights: std::sync::Mutex::new(HashMap::new()),
+            emoji_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            file_flights: std::sync::Mutex::new(HashMap::new()),
             settings,
             qr_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             qr_dead: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2266,7 +2641,15 @@ impl Accounts {
 
     /// Cancels the latest in-flight download of one file (viewer closed or
     /// switched away). Returns whether anything was actually running.
+    ///
+    /// A shared download has several interested callers: only the oldest one
+    /// (the stale request) is withdrawn here. It is the transfer's own token
+    /// that flips when the LAST caller leaves, so closing one viewer never
+    /// aborts a download another viewer is still waiting for.
     pub fn cancel_download(&self, slot: &str, peer_id: i64, message_id: i32) -> bool {
+        if let Some(flight) = self.file_flight_for(slot, peer_id, message_id) {
+            return flight.cancel_one();
+        }
         let cancels = self
             .download_cancels
             .lock()
@@ -2284,6 +2667,29 @@ impl Accounts {
     /// still hold permits until they notice, and noticing must not wait out
     /// the chunk timeout on an account that is already gone.
     pub fn cancel_slot_downloads(&self, slot: &str) {
+        let flights: Vec<Arc<FileFlight>> = {
+            let flights = self
+                .file_flights
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            flights
+                .iter()
+                .filter(|(key, _)| key.slot == slot)
+                .map(|(_, flight)| Arc::clone(flight))
+                .collect()
+        };
+        for flight in flights {
+            // The account is gone: the transfer and every waiter stop now.
+            flight.cancel.cancel();
+            for token in flight
+                .callers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+            {
+                token.cancel();
+            }
+        }
         let cancels = self
             .download_cancels
             .lock()
@@ -2343,6 +2749,20 @@ impl Accounts {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|(owner, _), _| owner.as_str() != slot);
+        // Single-flight registries: an erased account must not leave waiters
+        // (or cached results) that the next account could join.
+        self.media_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|key, _| key.slot() != slot);
+        self.emoji_batches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(owner, _), _| owner.as_str() != slot);
+        self.file_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|key, _| key.slot.as_str() != slot);
         self.offline_pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3900,26 +4320,34 @@ impl Accounts {
                 else {
                     return;
                 };
-                let result: Result<Vec<Option<grammers_client::message::Message>>, UiError> =
-                    crate::download::timed(
-                        "message metadata",
-                        crate::download::METADATA_TIMEOUT,
-                        async {
-                            let peer = crate::chats::resolve_peer(&handles, peer_id).await?;
-                            let ids: Vec<i32> = batch.iter().map(|(id, _)| *id).collect();
-                            Ok(handles.client.get_messages_by_id(peer, &ids).await?)
-                        },
-                    )
-                    .await;
-                // Key by id: the response order is not guaranteed.
-                let by_id = result.map(|messages| {
-                    messages
-                        .into_iter()
-                        .flatten()
-                        .map(|message| (message.id(), message))
-                        .collect::<HashMap<i32, _>>()
-                });
-                deliver_picture_batch(batch, by_id);
+                // Duplicate ids in one window are retries, and one call takes
+                // at most 100 ids: dedupe, then chunk. Key by id afterwards —
+                // the response order is not guaranteed.
+                let result = crate::download::timed(
+                    "message metadata",
+                    crate::download::METADATA_TIMEOUT,
+                    async {
+                        let peer = crate::chats::resolve_peer(&handles, peer_id).await?;
+                        let ids = unique_chunks(
+                            batch.iter().map(|(id, _)| *id),
+                            MESSAGE_ID_CHUNK,
+                        );
+                        let mut by_id = HashMap::new();
+                        for chunk in ids {
+                            let messages =
+                                handles.client.get_messages_by_id(peer, &chunk).await?;
+                            by_id.extend(
+                                messages
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|message| (message.id(), message)),
+                            );
+                        }
+                        Ok(by_id)
+                    },
+                )
+                .await;
+                deliver_picture_batch(batch, result);
             });
         }
         // The batch task bounds its own RPC; this outer bound also covers a
@@ -3935,6 +4363,211 @@ impl Accounts {
             },
         )
         .await
+    }
+
+    /// Single-flight for the picture/avatar/emoji paths: concurrent requests for
+    /// the same (slot, generation, key) wait on ONE leader instead of each
+    /// spending its own round-trip. The leader's result is cloned to every
+    /// waiter; a dropped leader errors them instead of leaving them hanging.
+    pub(crate) async fn media_flight<F, Fut>(
+        &self,
+        key: MediaKey,
+        work: F,
+    ) -> Result<String, UiError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<String, UiError>>,
+    {
+        let (flight, leader) = {
+            let mut flights = self
+                .media_flights
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match flights.get(&key) {
+                Some(flight) => (Arc::clone(flight), false),
+                None => {
+                    let flight = Arc::new(crate::download::SharedFlight::new());
+                    flights.insert(key.clone(), Arc::clone(&flight));
+                    (flight, true)
+                }
+            }
+        };
+        if !leader {
+            return flight.wait().await;
+        }
+        let mut guard = MediaFlightLeader {
+            tg: self,
+            key,
+            flight,
+            done: false,
+        };
+        let result = work().await;
+        guard.finish(result.clone());
+        result
+    }
+
+    /// Drops a finished media flight, but only if it still names THIS leader:
+    /// a newer flight for the same key must survive the old one's cleanup.
+    fn remove_media_flight(
+        &self,
+        key: &MediaKey,
+        flight: &Arc<crate::download::SharedFlight<String>>,
+    ) {
+        let mut flights = self
+            .media_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if flights
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, flight))
+        {
+            flights.remove(key);
+        }
+    }
+
+    /// One batched `GetCustomEmojiDocuments` lookup. Ids collected within the
+    /// 50 ms window (at most 200) cost ONE invoke, and it runs outside the
+    /// thumbnail pool: batching must never hold a permit pictures need.
+    pub(crate) async fn emoji_document(
+        &self,
+        handles: &Handles,
+        document_id: i64,
+    ) -> Result<crate::media::ImageSource, UiError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let key = (handles.slot.clone(), handles.generation);
+        let mut flush = None;
+        let first = {
+            let mut batches = self
+                .emoji_batches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let batch = batches.entry(key.clone()).or_insert_with(|| EmojiBatch {
+                handles: handles.clone(),
+                ids: Vec::new(),
+                waiters: Vec::new(),
+            });
+            batch.ids.push(document_id);
+            batch.waiters.push((document_id, tx));
+            let first = batch.ids.len() == 1;
+            let full = batch.ids.len() >= EMOJI_ID_CHUNK;
+            if full {
+                // A full window flushes at once instead of waiting out the timer.
+                flush = batches.remove(&key);
+            }
+            first
+        };
+        if first && flush.is_none() {
+            let batches = Arc::clone(&self.emoji_batches);
+            spawn_logged("emoji-batch", async move {
+                tokio::time::sleep(EMOJI_BATCH_WINDOW).await;
+                let Some(batch) = batches
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&key)
+                else {
+                    return;
+                };
+                run_emoji_batch(batch).await;
+            });
+        }
+        if let Some(batch) = flush {
+            spawn_logged("emoji-batch", async move {
+                run_emoji_batch(batch).await;
+            });
+        }
+        // The batch task bounds its own RPC; this outer bound also covers a
+        // collector that never runs (runtime shutdown, panicked spawn).
+        crate::download::timed(
+            "emoji metadata",
+            crate::download::METADATA_TIMEOUT + Duration::from_secs(5),
+            async move {
+                match rx.await {
+                    Ok(result) => result,
+                    Err(_) => Err(UiError::internal("the emoji batch was dropped")),
+                }
+            },
+        )
+        .await
+    }
+
+    /// Joins (or starts) the one shared download of a message file. The key
+    /// carries the lifecycle generation: a logout/switch never reuses another
+    /// account's in-flight download.
+    pub(crate) fn join_file_flight<'a>(
+        &'a self,
+        slot: &str,
+        generation: u64,
+        peer_id: i64,
+        message_id: i32,
+    ) -> FileCall<'a> {
+        let key = FileKey {
+            slot: slot.to_owned(),
+            generation,
+            peer_id,
+            message_id,
+        };
+        let (flight, leader) = {
+            let mut flights = self
+                .file_flights
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match flights.get(&key) {
+                Some(flight) => (Arc::clone(flight), false),
+                None => {
+                    let flight = Arc::new(FileFlight::new());
+                    flights.insert(key.clone(), Arc::clone(&flight));
+                    (flight, true)
+                }
+            }
+        };
+        flight
+            .active
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let token = Arc::new(crate::download::CancelToken::new());
+        flight
+            .callers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Arc::clone(&token));
+        FileCall {
+            tg: self,
+            key,
+            flight,
+            token,
+            leader,
+            joined: true,
+            published: false,
+        }
+    }
+
+    /// Drops a finished flight, but only if it still names THIS download: a
+    /// newer flight for the same key must survive the old one's cleanup.
+    fn remove_file_flight(&self, key: &FileKey, flight: &Arc<FileFlight>) {
+        let mut flights = self
+            .file_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if flights
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, flight))
+        {
+            flights.remove(key);
+        }
+    }
+
+    /// The live shared download of one message, whatever its lifecycle
+    /// generation: the cancel command names no generation.
+    fn file_flight_for(&self, slot: &str, peer_id: i64, message_id: i32) -> Option<Arc<FileFlight>> {
+        let flights = self
+            .file_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        flights
+            .iter()
+            .find(|(key, _)| {
+                key.slot == slot && key.peer_id == peer_id && key.message_id == message_id
+            })
+            .map(|(_, flight)| Arc::clone(flight))
     }
 
     /// Recomputes the unread total now (UI actions and the update task call
@@ -4363,6 +4996,186 @@ mod tests {
             assert_eq!(err.message, "no such peer");
         }
     }
+
+    /// Wave 4.1: ids in one coalesced window are deduplicated and chunked —
+    /// `GetMessagesByIDs` caps at 100 ids, and duplicates (retries) must not
+    /// spend extra ids or extra requests.
+    #[test]
+    fn coalesced_ids_are_deduped_and_chunked() {
+        let unique: Vec<i32> = (0..250).collect();
+        let chunks = unique_chunks(unique, MESSAGE_ID_CHUNK);
+        assert_eq!(chunks.len(), 3, "250 ids need three requests");
+        assert_eq!(chunks[0].len(), 100);
+        assert_eq!(chunks[1].len(), 100);
+        assert_eq!(chunks[2].len(), 50);
+        assert_eq!(
+            unique_chunks(vec![7, 7, 8, 7, 9], MESSAGE_ID_CHUNK),
+            vec![vec![7, 8, 9]],
+            "duplicates collapse to their first appearance"
+        );
+        assert!(
+            unique_chunks(Vec::<i32>::new(), MESSAGE_ID_CHUNK).is_empty(),
+            "an empty window costs no request"
+        );
+    }
+
+    /// Two concurrent requests for one picture share ONE fetch; a different
+    /// lifecycle generation gets its own (the account changed underneath).
+    #[tokio::test]
+    async fn media_flight_runs_one_fetch_per_key_and_generation() {
+        async fn counted_work(
+            runs: &std::sync::atomic::AtomicUsize,
+        ) -> Result<String, UiError> {
+            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok("messages/1_2.jpg".to_owned())
+        }
+
+        let dir = tree("media-flight");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let key = MediaKey::MessageImage {
+            slot: "111".to_owned(),
+            generation: 0,
+            peer_id: 1,
+            message_id: 2,
+        };
+        let (first, second) = tokio::join!(
+            tg.media_flight(key.clone(), || counted_work(&runs)),
+            tg.media_flight(key, || counted_work(&runs)),
+        );
+        assert_eq!(first.unwrap(), "messages/1_2.jpg");
+        assert_eq!(second.unwrap(), "messages/1_2.jpg");
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one leader serves both callers"
+        );
+        let next = tg
+            .media_flight(
+                MediaKey::MessageImage {
+                    slot: "111".to_owned(),
+                    generation: 1,
+                    peer_id: 1,
+                    message_id: 2,
+                },
+                || counted_work(&runs),
+            )
+            .await;
+        assert_eq!(next.unwrap(), "messages/1_2.jpg");
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a new lifecycle generation never joins the old flight"
+        );
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wave 4.1 trap: two callers wait for one file and the first closes its
+    /// viewer. `active_callers` must keep the transfer alive for the second
+    /// caller — only the last interest left may cancel the token.
+    #[tokio::test]
+    async fn file_flight_keeps_downloading_when_the_first_caller_cancels() {
+        let dir = tree("file-flight-first-cancel");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+
+        let mut first = tg.join_file_flight("111", 0, 7, 9);
+        assert!(first.is_leader(), "the first caller leads the shared download");
+        let second = tg.join_file_flight("111", 0, 7, 9);
+        assert!(!second.is_leader(), "the second caller joins the same download");
+
+        let shared = first.shared_cancel();
+        let transfer = {
+            let shared = Arc::clone(&shared);
+            first.run_leader(|| async move {
+                // A real transfer watches the shared token between chunks.
+                tokio::select! {
+                    biased;
+                    () = shared.cancelled() => Err(crate::download::cancelled_error()),
+                    _ = tokio::time::sleep(Duration::from_millis(60)) => {
+                        Ok("files/7_9.mp4".to_owned())
+                    }
+                }
+            })
+        };
+        let waiter = second.wait(|_| {});
+        let canceller = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(tg.cancel_download("111", 7, 9), "one caller is withdrawn");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(
+                !shared.is_cancelled(),
+                "one caller left: the shared download must keep running"
+            );
+        };
+        let (leader, follower, ()) = tokio::join!(transfer, waiter, canceller);
+        assert_eq!(
+            leader.unwrap_err().code,
+            "CANCELLED",
+            "the withdrawn caller gets CANCELLED"
+        );
+        assert_eq!(
+            follower.unwrap(),
+            "files/7_9.mp4",
+            "the second caller still gets the file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The other half of the same rule: when the LAST caller leaves, the shared
+    /// token is flipped and the transfer stops instead of running to completion.
+    #[tokio::test]
+    async fn file_flight_cancels_the_transfer_when_the_last_caller_leaves() {
+        let dir = tree("file-flight-last-cancel");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+
+        let mut only = tg.join_file_flight("222", 0, 3, 4);
+        assert!(only.is_leader());
+        let shared = only.shared_cancel();
+        let transfer = {
+            let shared = Arc::clone(&shared);
+            only.run_leader(|| async move {
+                tokio::select! {
+                    biased;
+                    () = shared.cancelled() => Err(crate::download::cancelled_error()),
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                        Ok("files/3_4.mp4".to_owned())
+                    }
+                }
+            })
+        };
+        let canceller = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(tg.cancel_download("222", 3, 4));
+        };
+        let (leader, ()) = tokio::join!(transfer, canceller);
+        assert_eq!(leader.unwrap_err().code, "CANCELLED");
+        assert!(
+            shared.is_cancelled(),
+            "the last caller leaving cancels the actual transfer"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The lifecycle generation is part of the key: a logout/switch can never
+    /// make a new account wait on (or reuse) the old account's download.
+    #[test]
+    fn file_flights_do_not_cross_lifecycle_generations() {
+        let dir = tree("file-flight-generation");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let old = tg.join_file_flight("111", 0, 1, 2);
+        let new = tg.join_file_flight("111", 1, 1, 2);
+        assert!(old.is_leader());
+        assert!(
+            new.is_leader(),
+            "a new generation starts its own download"
+        );
+        // `tg` is declared first, so it outlives the FileCalls borrowed from it.
+        drop((old, new));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     /// Clearing the cache evicts re-fetchable media but never the preserved
     /// attachments of deleted messages — those cannot be downloaded again.
