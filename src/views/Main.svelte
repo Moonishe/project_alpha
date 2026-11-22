@@ -1059,9 +1059,15 @@
       if (dialog && event.maxId > dialog.readOutbox) {
         listDirty = patchIn(list, event.peerId, { readOutbox: event.maxId }) || listDirty;
       }
+      // The open chat needs the live event too: its read watermark and the
+      // "прочитано …" line are its own state, not derived from the dialog prop
+      // (a chat opened from search starts as a stub with readOutbox 0).
+      chatEvents.push(event);
     } else if (event.type === "readInbox") {
       // Read on another device: the badge drops to the server's remaining count.
       listDirty = patchIn(list, event.peerId, { unread: event.stillUnread }) || listDirty;
+      // Same for the open chat's "new messages below" counter.
+      chatEvents.push(event);
     } else if (event.type === "typing") {
       ontyping(event.peerId, event.userId, event.action);
     } else if (event.type === "presence") {

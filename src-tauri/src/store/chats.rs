@@ -852,6 +852,15 @@ pub fn set_read_outbox(conn: &Connection, peer_id: i64, max_id: i32) -> rusqlite
     Ok(())
 }
 
+/// The cached "read by the other side" watermark of one dialog; `None` when
+/// the chat has no cached row (it was never listed on this device). Read by
+/// `chats::history` before refreshing the value from the server.
+pub(crate) fn dialog_read_outbox(conn: &Connection, peer_id: i64) -> rusqlite::Result<Option<i32>> {
+    conn.prepare_cached("SELECT read_outbox FROM dialogs WHERE peer_id = ?1")?
+        .query_row([peer_id], |row| row.get(0))
+        .optional()
+}
+
 /// The shared row mapping of the dialog queries (presence is live-only, so
 /// rows loaded from disk never carry it).
 fn map_dialog_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DialogRow> {
@@ -1731,6 +1740,70 @@ pub fn save_revision(
                  ORDER BY saved_at DESC, rowid DESC LIMIT 100)",
         )?
         .execute(params![peer_id, message_id])?;
+        Ok(())
+    })
+}
+
+/// Records an own edit the server has already accepted: archives the previous
+/// version (the same noise filter as the live `CaptureRevision` path) and
+/// overwrites `text`/`entities` in ONE transaction, so "Edit history" is
+/// complete the moment the command returns — without waiting for the echo
+/// update and its 30 ms batch window.
+///
+/// Idempotent against that echo: a row already holding `new_text`/
+/// `new_entities` means the live update got there first, so nothing is
+/// archived and nothing is written. `date` is the message's own (send) date at
+/// that version; an edit never changes it, so the snapshot's `date` is reused
+/// and `saved_at` alone marks when the edit was observed locally.
+///
+/// Known limitation: if the server normalizes the echo's `entities` (drops a
+/// form this account does not support), the live path's `CaptureRevision` sees
+/// a snapshot differing from the echo in entities only and archives the
+/// just-written version once more — a phantom intermediate revision (v1, v2,
+/// v2'). Rare, and nothing is lost: the phantom holds exactly what was sent,
+/// so a costly deduplication is not worth it.
+pub(crate) fn apply_own_edit(
+    conn: &Connection,
+    peer_id: i64,
+    message_id: i32,
+    new_text: &str,
+    new_entities: &[Entity],
+) -> rusqlite::Result<()> {
+    atomic_write(conn, |conn| {
+        let Some((old_text, old_entities, old_date)) = revision_snapshot(conn, peer_id, message_id)?
+        else {
+            // The row is not cached yet: the echo update will insert it and
+            // capture the revision itself.
+            return Ok(());
+        };
+        if old_text == new_text && old_entities.as_slice() == new_entities {
+            return Ok(());
+        }
+        save_revision(
+            conn,
+            peer_id,
+            message_id,
+            &old_text,
+            &to_json(&old_entities),
+            old_date,
+            unix_now(),
+        )?;
+        conn.prepare_cached(
+            "UPDATE messages SET text = ?3, entities = ?4, edited = 1
+             WHERE peer_id = ?1 AND id = ?2",
+        )?
+        .execute(params![peer_id, message_id, new_text, to_json(new_entities)])?;
+        // The edited message may be the dialog's cached preview: refresh it in
+        // the same transaction so the chat list does not lag one echo behind.
+        // This mirrors the live path's edit branch (updates.rs
+        // `update_dialog_previews`): the same `last_id <=` guard, and an edit
+        // changes neither the send date (reused from the snapshot) nor the
+        // outgoing flag (an own edit is always outgoing).
+        conn.prepare_cached(
+            "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = 1, last_id = ?4
+             WHERE peer_id = ?1 AND last_id <= ?4",
+        )?
+        .execute(params![peer_id, new_text, old_date, message_id])?;
         Ok(())
     })
 }
@@ -3027,6 +3100,199 @@ mod tests {
         assert_eq!(ids(&load_messages(&conn, 7, None, 10).unwrap()), [2, 1]);
         assert_eq!(get_message(&conn, 7, 2).unwrap().text, "v1");
         assert!(load_revisions(&conn, 7, 2).unwrap().is_empty(), "the archived row rolls back too");
+    }
+
+    #[test]
+    fn dialog_read_outbox_reads_the_cached_value() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        assert_eq!(dialog_read_outbox(&conn, 1).unwrap(), None, "no cached dialog, no value");
+        save_dialogs(&mut conn, 0, &[dialog(1, "a")], false).unwrap();
+        assert_eq!(dialog_read_outbox(&conn, 1).unwrap(), Some(0));
+        set_read_outbox(&conn, 1, 5).unwrap();
+        assert_eq!(dialog_read_outbox(&conn, 1).unwrap(), Some(5));
+        set_read_outbox(&conn, 1, 3).unwrap();
+        assert_eq!(
+            dialog_read_outbox(&conn, 1).unwrap(),
+            Some(5),
+            "set_read_outbox keeps the MAX: the watermark never goes back"
+        );
+        assert_eq!(dialog_read_outbox(&conn, 2).unwrap(), None, "another peer is unaffected");
+    }
+
+    #[test]
+    fn own_edit_archives_the_previous_version_and_writes_the_row() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let old_entities = vec![Entity { kind: "bold".into(), offset: 0, length: 2, target: None }];
+        let new_entities = vec![Entity { kind: "italic".into(), offset: 0, length: 2, target: None }];
+        save_messages(
+            &mut conn,
+            &[MessageRow { text: "v1".into(), entities: old_entities.clone(), ..message(1) }],
+        )
+        .unwrap();
+
+        apply_own_edit(&conn, 7, 1, "v2", &new_entities).unwrap();
+
+        let revisions = load_revisions(&conn, 7, 1).unwrap();
+        assert_eq!(revisions.len(), 1, "the accepted edit archives exactly one version");
+        assert_eq!(revisions[0].text, "v1");
+        assert_eq!(revisions[0].entities, old_entities);
+        assert_eq!(
+            revisions[0].date,
+            message(1).date,
+            "a revision keeps the message's send date, not the save time"
+        );
+        let row = get_message(&conn, 7, 1).unwrap();
+        assert_eq!(row.text, "v2");
+        assert_eq!(row.entities, new_entities);
+        assert!(row.edited, "a text edit always carries edit_date on the server");
+    }
+
+    #[test]
+    fn own_edit_twice_archives_once() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[MessageRow { text: "v1".into(), ..message(1) }]).unwrap();
+
+        apply_own_edit(&conn, 7, 1, "v2", &[]).unwrap();
+        // The echo update (or a repeated call) sees v2 already there.
+        apply_own_edit(&conn, 7, 1, "v2", &[]).unwrap();
+
+        let revisions = load_revisions(&conn, 7, 1).unwrap();
+        assert_eq!(revisions.len(), 1);
+        assert_eq!(revisions[0].text, "v1");
+    }
+
+    #[test]
+    fn own_edit_after_the_live_update_is_a_no_op() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[MessageRow { text: "v1".into(), ..message(1) }]).unwrap();
+        // The live path first: history sync archives v1 and upserts v2.
+        sync_history_page(
+            &mut conn,
+            false,
+            7,
+            None,
+            1,
+            &[MessageRow { text: "v2".into(), edited: true, ..message(1) }],
+        )
+        .unwrap();
+
+        apply_own_edit(&conn, 7, 1, "v2", &[]).unwrap();
+
+        let revisions = load_revisions(&conn, 7, 1).unwrap();
+        assert_eq!(revisions.len(), 1, "the noisy duplicate must not archive v2");
+        assert_eq!(revisions[0].text, "v1");
+    }
+
+    #[test]
+    fn own_edit_then_the_echo_update_archives_once() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[MessageRow { text: "v1".into(), ..message(1) }]).unwrap();
+
+        // The command path first: the accepted edit is written without
+        // waiting for the echo (v1 archived, v2 in the row).
+        apply_own_edit(&conn, 7, 1, "v2", &[]).unwrap();
+        // Then the echo update arrives (here as a history page) and must
+        // recognize its own payload: no second archive, no duplicate row.
+        sync_history_page(
+            &mut conn,
+            false,
+            7,
+            None,
+            1,
+            &[MessageRow { text: "v2".into(), edited: true, ..message(1) }],
+        )
+        .unwrap();
+
+        let revisions = load_revisions(&conn, 7, 1).unwrap();
+        assert_eq!(revisions.len(), 1, "the echo must not archive v2 again");
+        assert_eq!(revisions[0].text, "v1");
+        assert_eq!(get_message(&conn, 7, 1).unwrap().text, "v2");
+    }
+
+    #[test]
+    fn own_edit_without_a_cached_row_is_a_no_op() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        apply_own_edit(&conn, 7, 1, "v2", &[]).unwrap();
+        assert!(load_revisions(&conn, 7, 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn own_edit_entity_only_change_archives() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[MessageRow { text: "same".into(), ..message(1) }]).unwrap();
+        let entities = vec![Entity { kind: "bold".into(), offset: 0, length: 4, target: None }];
+
+        apply_own_edit(&conn, 7, 1, "same", &entities).unwrap();
+
+        assert_eq!(load_revisions(&conn, 7, 1).unwrap().len(), 1);
+        assert_eq!(get_message(&conn, 7, 1).unwrap().entities, entities);
+    }
+
+    #[test]
+    fn own_edit_failure_rolls_back_the_revision() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[MessageRow { text: "v1".into(), ..message(1) }]).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_own_edit BEFORE UPDATE OF text ON messages
+             WHEN NEW.id = 1 AND NEW.text = 'v2'
+             BEGIN SELECT RAISE(ABORT, 'own edit failpoint'); END;",
+        )
+        .unwrap();
+
+        let result = apply_own_edit(&conn, 7, 1, "v2", &[]);
+        assert!(result.is_err(), "the injected write failure must escape");
+        assert!(
+            load_revisions(&conn, 7, 1).unwrap().is_empty(),
+            "the archived version rolls back with the row"
+        );
+        assert_eq!(get_message(&conn, 7, 1).unwrap().text, "v1");
+    }
+
+    #[test]
+    fn own_edit_refreshes_the_dialog_preview_of_the_last_message() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(
+            &mut conn,
+            0,
+            &[DialogRow { last_text: "v1".into(), last_id: 1, ..dialog(7, "c") }],
+            false,
+        )
+        .unwrap();
+        save_messages(&mut conn, &[MessageRow { text: "v1".into(), ..message(1) }]).unwrap();
+
+        apply_own_edit(&conn, 7, 1, "v2", &[]).unwrap();
+
+        let row = &load_dialogs(&conn).unwrap()[0];
+        assert_eq!(row.last_text, "v2", "the preview follows the last message right away");
+        assert!(row.last_outgoing, "an own edit is always outgoing");
+    }
+
+    #[test]
+    fn own_edit_of_an_older_message_leaves_the_preview_alone() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(
+            &mut conn,
+            0,
+            &[DialogRow { last_text: "later".into(), last_id: 5, ..dialog(7, "c") }],
+            false,
+        )
+        .unwrap();
+        save_messages(&mut conn, &[MessageRow { text: "v1".into(), ..message(1) }]).unwrap();
+
+        apply_own_edit(&conn, 7, 1, "v2", &[]).unwrap();
+
+        let row = &load_dialogs(&conn).unwrap()[0];
+        assert_eq!(row.last_text, "later", "an older edit cannot displace a newer preview");
     }
 
     #[test]

@@ -8,12 +8,14 @@ use grammers_session::types::{PeerKind, PeerRef};
 use crate::chats::{self, resolve_peer, with_db};
 use crate::error::UiError;
 use crate::store::chats::{self as cache, MessageRow};
-use crate::tg::Telegram;
+use crate::tg::{ReactionStateCache, Telegram};
 
 /// Telegram's fixed ID of the Archive folder.
 const ARCHIVE_FOLDER: i32 = 1;
 
-fn dialog_peer(peer: &PeerRef) -> tl::enums::InputDialogPeer {
+/// The dialog-addressed form of a peer. `pub(crate)`: `chats::server_read_outbox`
+/// asks for one dialog's read watermark with the same construction.
+pub(crate) fn dialog_peer(peer: &PeerRef) -> tl::enums::InputDialogPeer {
     tl::types::InputDialogPeer { peer: peer.into() }.into()
 }
 
@@ -516,8 +518,9 @@ pub async fn react(tg: &Telegram, slot: Option<&str>, peer_id: i64, message_id: 
     // Telegram names its reactions without the "emoji presentation" mark
     // that keyboards and pickers add (the red heart is the usual victim).
     let emoji = emoji.replace('\u{fe0f}', "");
-    // A custom emoji already under the message can be added by anyone; it
-    // is named "custom:<document ID>" (see `chats::reactions`).
+    // Custom reactions are sent as-is; the server decides whether this account
+    // may use them (Premium). They are named "custom:<document ID>" (see
+    // `chats::reactions`) and the picker never offers them.
     if emoji == "paid" {
         return Err(UiError::new("REACTION_INVALID", "paid reactions are not sent"));
     }
@@ -536,39 +539,96 @@ pub async fn react(tg: &Telegram, slot: Option<&str>, peer_id: i64, message_id: 
     Ok(())
 }
 
-/// Maps a chat's `available_reactions` to the picker allowlist. `None` means
-/// any emoji goes: that is ChatReactionsAll, OR the field being absent —
+/// Maps a chat's `available_reactions` to the picker allowlist, minus what
+/// this account cannot send. `None` means "no filter applied": ChatReactionsAll
+/// for a premium account (or an unknown one), or the field being absent —
 /// Telegram always sends an explicit ChatReactionsNone when reactions are
 /// disabled, so an absent flag means "no restriction", not "off" (treating it
 /// as off wrongly hid the picker for legacy basic groups). `Some(empty)` is
-/// only an explicit ChatReactionsNone; `Some(list)` is an admin-chosen set.
-fn reaction_allowlist(available: Option<tl::enums::ChatReactions>) -> Option<Vec<String>> {
+/// only an explicit ChatReactionsNone; `Some(list)` is what the account may
+/// offer.
+///
+/// `account` is the cached capability state. `None` means it could not be
+/// fetched: the list is then returned exactly as the chat defines it (the
+/// pre-cache behavior), so a failed RPC never empties or widens anything.
+/// The returned strings are the server's own emoticon spellings (not
+/// normalized): the window compares a picker choice with the message pills'
+/// emoticons to decide toggle-off, so both sides must carry the same form.
+fn reaction_allowlist(
+    available: Option<tl::enums::ChatReactions>,
+    account: Option<&ReactionStateCache>,
+) -> Option<Vec<String>> {
     use tl::enums::ChatReactions;
     match available {
-        Some(ChatReactions::All(_)) => None,
         Some(ChatReactions::Some(some)) => Some(
             some.reactions
                 .into_iter()
                 .filter_map(|reaction| match reaction {
-                    tl::enums::Reaction::Emoji(emoji) => Some(emoji.emoticon),
+                    tl::enums::Reaction::Emoji(emoji) => {
+                        // Drop only emojis the server explicitly flags as
+                        // Premium, and only for a free account (the match
+                        // itself is normalized, see `ReactionStateCache`).
+                        // An emoji the server list does not mention stays:
+                        // the chat's admins chose it, and hiding it could
+                        // remove a reaction that works. The RAW emoticon goes
+                        // out: the window toggles a reaction by comparing a
+                        // picker choice with the message pills' own emoticon
+                        // strings.
+                        let premium_only = account.is_some_and(|state| {
+                            !state.premium && state.premium_only(&emoji.emoticon)
+                        });
+                        (!premium_only).then(|| emoji.emoticon)
+                    }
                     _ => None,
                 })
                 .collect(),
         ),
+        // Any-emoji chats (All, an absent field, and private chats, which use
+        // the same semantics): a free account gets precisely the server's
+        // non-premium set, a premium account keeps the unrestricted `None`.
+        Some(ChatReactions::All(_)) | None => unrestricted_allowlist(account),
         Some(ChatReactions::None) => Some(Vec::new()),
-        None => None,
     }
 }
 
+/// `Some(free emojis)` for a free account, `None` (anything goes) otherwise.
+/// The window draws its usual QUICK row from this list first, so the common
+/// reactions stay exactly where they were. The strings are the server's own
+/// emoticon spellings, the same form the message pills carry.
+fn unrestricted_allowlist(account: Option<&ReactionStateCache>) -> Option<Vec<String>> {
+    let state = account.filter(|state| !state.premium)?;
+    let mut free: Vec<String> = state
+        .free_map
+        .iter()
+        // Same guard as `react`: "paid" is a separate TL constructor, never an
+        // emoticon — a server list carrying the string would otherwise draw a
+        // dead "paid" button in the reaction strip.
+        .filter(|(raw, premium)| !**premium && raw.as_str() != "paid")
+        .map(|(raw, _)| raw.clone())
+        .collect();
+    if free.is_empty() {
+        // An empty server list is not a reason to hide every reaction: keep
+        // the pre-cache "any emoji" answer instead of an empty picker.
+        return None;
+    }
+    // HashMap order is random per process; the picker must not shuffle
+    // between openings.
+    free.sort_unstable();
+    Some(free)
+}
+
 /// The reactions a chat allows: `None` when any emoji goes, otherwise the
-/// list its admins chose (empty when reactions are switched off).
+/// list its admins chose (empty when reactions are switched off), already
+/// filtered down to what this account can actually send.
 pub async fn allowed_reactions(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Result<Option<Vec<String>>, UiError> {
     use tl::enums::ChatFull;
 
     let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let available = match peer.id.kind() {
-        PeerKind::User => return Ok(None),
+        // A private chat allows every standard reaction; only the account's
+        // own Premium limit applies, which the cache below provides.
+        PeerKind::User => None,
         PeerKind::Chat => {
             let request = tl::functions::messages::GetFullChat {
                 chat_id: peer.id.bare_id().unwrap_or_default(),
@@ -592,7 +652,14 @@ pub async fn allowed_reactions(tg: &Telegram, slot: Option<&str>, peer_id: i64) 
             }
         }
     };
-    Ok(reaction_allowlist(available))
+    // Reactions switched off in the chat need no account state: this keeps the
+    // ChatReactionsNone answer free of extra round-trips. Everything else
+    // consults the per-slot cache, which asks the server at most once per TTL.
+    let account = match available {
+        Some(tl::enums::ChatReactions::None) => None,
+        _ => tg.reaction_state(&handles).await,
+    };
+    Ok(reaction_allowlist(available, account.as_ref()))
 }
 
 pub async fn edit_message(
@@ -613,14 +680,31 @@ pub async fn edit_message(
     }
     let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
+    // The cache form of the entities is needed for the write below; the TL
+    // entities travel in the InputMessage.
+    let cached_entities = chats::entities(&entities);
     let message = grammers_client::message::InputMessage::new()
-        .text(plain)
+        .text(plain.clone())
         .fmt_entities(entities);
     handles.client.edit_message(peer, message_id, message).await?;
     // Editing reveals online just like sending (the reference classifies
     // messages.editMessage as an online request) — close the window.
     if tg.settings.get().ghost_online {
         tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
+    }
+    // The echo `updateEditMessage` reaches the cache only with the next batch
+    // (network + the 30 ms window), while the window opens "Edit history" the
+    // moment the command returns. Record the accepted version now; the live
+    // copy sees the same text/entities and archives nothing extra.
+    if let Err(err) = with_db(&handles.db, |conn| {
+        cache::apply_own_edit(conn, peer_id, message_id, &plain, &cached_entities)
+    }) {
+        // The edit is already accepted. Returning this error would invite a
+        // blind retry; the update stream repairs the cache.
+        tracing::warn!(
+            "own edit cache sync failed; update stream will repair it: {}",
+            err.message
+        );
     }
     Ok(())
 }
@@ -2932,10 +3016,181 @@ mod tests {
         use grammers_client::tl::enums::ChatReactions;
         // An absent available_reactions flag means "no restriction" (full
         // picker), not "off": Telegram signals disabled with an explicit
-        // ChatReactionsNone, never by omitting the field.
-        assert_eq!(reaction_allowlist(None), None);
+        // ChatReactionsNone, never by omitting the field. With the account
+        // state unknown the list is returned as the chat defines it.
+        assert_eq!(reaction_allowlist(None, None), None);
         // Explicit chatReactionsNone => reactions switched off => empty picker.
-        assert_eq!(reaction_allowlist(Some(ChatReactions::None)), Some(Vec::new()));
+        assert_eq!(reaction_allowlist(Some(ChatReactions::None), None), Some(Vec::new()));
+    }
+
+    /// A cached capability state for the pure filter tests; `pairs` are
+    /// (emoji, requires Premium) exactly as the server lists them.
+    fn reaction_account(premium: bool, pairs: &[(&str, bool)]) -> super::ReactionStateCache {
+        super::ReactionStateCache {
+            premium,
+            free_map: pairs
+                .iter()
+                .map(|(emoji, premium)| ((*emoji).to_owned(), *premium))
+                .collect(),
+            hash: 0,
+            fetched_at: std::time::Instant::now(),
+        }
+    }
+
+    /// A chat-admin set of plain emoji reactions.
+    fn chat_reactions_some(emojis: &[&str]) -> grammers_client::tl::enums::ChatReactions {
+        use grammers_client::tl::{enums, types};
+        enums::ChatReactions::Some(types::ChatReactionsSome {
+            reactions: emojis
+                .iter()
+                .map(|emoji| {
+                    enums::Reaction::Emoji(types::ReactionEmoji {
+                        emoticon: (*emoji).to_owned(),
+                    })
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn reaction_allowlist_drops_premium_emojis_for_a_free_account() {
+        let account = reaction_account(false, &[("👍", false), ("🍾", true), ("😂", false)]);
+        assert_eq!(
+            reaction_allowlist(
+                Some(chat_reactions_some(&["👍", "🍾", "😂"])),
+                Some(&account)
+            ),
+            Some(vec!["👍".to_owned(), "😂".to_owned()]),
+            "the admin's order survives; only the premium emoji goes"
+        );
+    }
+
+    #[test]
+    fn reaction_allowlist_keeps_premium_emojis_for_a_premium_account() {
+        let account = reaction_account(true, &[("👍", false), ("🍾", true), ("😂", false)]);
+        assert_eq!(
+            reaction_allowlist(
+                Some(chat_reactions_some(&["👍", "🍾", "😂"])),
+                Some(&account)
+            ),
+            Some(vec!["👍".to_owned(), "🍾".to_owned(), "😂".to_owned()])
+        );
+    }
+
+    #[test]
+    fn reaction_allowlist_keeps_emojis_the_server_does_not_list() {
+        // The server list is a hint about Premium, not an authority on what a
+        // chat's admins chose: an unknown emoji stays.
+        let account = reaction_account(false, &[("👍", false)]);
+        assert_eq!(
+            reaction_allowlist(Some(chat_reactions_some(&["🫠"])), Some(&account)),
+            Some(vec!["🫠".to_owned()])
+        );
+    }
+
+    #[test]
+    fn reaction_allowlist_matches_the_presentation_mark_across_spellings() {
+        // The chat's copy carries U+FE0F and the server's map does not (or
+        // the reverse): the normalized comparison still matches, so the
+        // premium emoji is dropped instead of slipping through.
+        let account = reaction_account(false, &[("\u{1F37E}", true)]);
+        assert_eq!(
+            reaction_allowlist(
+                Some(chat_reactions_some(&["\u{1F37E}\u{fe0f}"])),
+                Some(&account)
+            ),
+            Some(Vec::new())
+        );
+        let account = reaction_account(false, &[("\u{2764}\u{fe0f}", true)]);
+        assert_eq!(
+            reaction_allowlist(Some(chat_reactions_some(&["\u{2764}"])), Some(&account)),
+            Some(Vec::new())
+        );
+        // But the picker keeps the server's OWN spelling: the window toggles
+        // a reaction off by string-comparing a picker choice with the message
+        // pills' emoticons, so normalizing here would break the heart case.
+        let account = reaction_account(false, &[("\u{2764}\u{fe0f}", false)]);
+        assert_eq!(
+            reaction_allowlist(Some(chat_reactions_some(&["\u{2764}\u{fe0f}"])), Some(&account)),
+            Some(vec!["\u{2764}\u{fe0f}".to_owned()])
+        );
+    }
+
+    #[test]
+    fn reaction_allowlist_filters_custom_reactions_out() {
+        use grammers_client::tl::{enums, types};
+        let account = reaction_account(true, &[("👍", false)]);
+        let available = enums::ChatReactions::Some(types::ChatReactionsSome {
+            reactions: vec![
+                enums::Reaction::CustomEmoji(types::ReactionCustomEmoji { document_id: 5 }),
+                enums::Reaction::Emoji(types::ReactionEmoji {
+                    emoticon: "👍".to_owned(),
+                }),
+            ],
+        });
+        assert_eq!(
+            reaction_allowlist(Some(available), Some(&account)),
+            Some(vec!["👍".to_owned()])
+        );
+    }
+
+    #[test]
+    fn reaction_allowlist_falls_back_when_the_account_state_is_unknown() {
+        // The RPC failed: today's behavior, never an empty picker.
+        assert_eq!(
+            reaction_allowlist(Some(chat_reactions_some(&["🍾", "👍"])), None),
+            Some(vec!["🍾".to_owned(), "👍".to_owned()])
+        );
+    }
+
+    #[test]
+    fn reaction_allowlist_none_means_off() {
+        let account = reaction_account(true, &[("👍", false)]);
+        assert_eq!(
+            reaction_allowlist(
+                Some(grammers_client::tl::enums::ChatReactions::None),
+                Some(&account)
+            ),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn reaction_allowlist_offers_only_free_reactions_in_unrestricted_chats() {
+        use grammers_client::tl::{enums, types};
+        let free = reaction_account(false, &[("👍", false), ("🍾", true), ("😂", false)]);
+        // An absent field and ChatReactionsAll mean the same thing: any
+        // standard emoji. A free account gets the server's free set (sorted,
+        // so the picker cannot shuffle between launches); the premium one
+        // stays unrestricted.
+        assert_eq!(
+            reaction_allowlist(None, Some(&free)),
+            Some(vec!["👍".to_owned(), "😂".to_owned()])
+        );
+        let all = enums::ChatReactions::All(types::ChatReactionsAll { allow_custom: false });
+        assert_eq!(
+            reaction_allowlist(Some(all), Some(&free)),
+            Some(vec!["👍".to_owned(), "😂".to_owned()])
+        );
+        let premium = reaction_account(true, &[("👍", false), ("🍾", true)]);
+        assert_eq!(reaction_allowlist(None, Some(&premium)), None);
+        // Unknown state: unrestricted, exactly as before the cache.
+        assert_eq!(reaction_allowlist(None, None), None);
+        // An empty server list must not empty the picker.
+        let empty = reaction_account(false, &[]);
+        assert_eq!(reaction_allowlist(None, Some(&empty)), None);
+        // The unrestricted list carries the server's own spelling too — the
+        // same raw strings the message pills compare against.
+        let marked = reaction_account(false, &[("\u{2764}\u{fe0f}", false)]);
+        assert_eq!(
+            reaction_allowlist(None, Some(&marked)),
+            Some(vec!["\u{2764}\u{fe0f}".to_owned()])
+        );
+        // "paid" is a separate TL constructor, never a real emoticon: a
+        // hypothetical entry in the free map must not reach the strip
+        // (symmetric with the `react` guard).
+        let paid = reaction_account(false, &[("paid", false), ("👍", false)]);
+        assert_eq!(reaction_allowlist(None, Some(&paid)), Some(vec!["👍".to_owned()]));
     }
 
     #[test]
