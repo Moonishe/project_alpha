@@ -480,32 +480,51 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
         }
     }
 
-    // Coalesced per peer: a chat full of photos shares one round-trip.
-    // Refetching the message also yields a fresh file reference.
-    let message = tg
-        .fetch_message_coalesced(&handles, peer_id, message_id)
-        .await?
-        .ok_or_else(no_picture)?;
-    let _permit = tg.thumb_downloads.acquire().await.map_err(UiError::internal)?;
-    if !tg.slot_is_current(&handles.slot, handles.generation) {
-        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
-    }
-    // TTL media has no `image` source by default; when the user opted into
-    // keeping it, lift the TTL gate so the picture is fetched like any other.
-    let allow_ttl = allow_ephemeral_download(&tg.settings.get());
-    let source = media::describe_with(&message, allow_ttl).image.ok_or_else(no_picture)?;
-    let path = dir.join(format!("{peer_id}_{message_id}.{}", source.ext));
-    crate::download::timed(
-        "thumbnail",
-        crate::download::THUMB_TIMEOUT,
-        media::fetch(&handles.client, &source, &path),
-    )
-    .await?;
-    if !tg.slot_is_current(&handles.slot, handles.generation) {
-        let _ = std::fs::remove_file(&path);
-        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
-    }
-    Ok(path_string(path))
+    // One shared fetch per (slot, lifecycle, message): concurrent requests for
+    // the same picture wait on the leader instead of downloading it twice.
+    let key = crate::tg::MediaKey::MessageImage {
+        slot: handles.slot.clone(),
+        generation: handles.generation,
+        peer_id,
+        message_id,
+    };
+    tg.media_flight(key, || async move {
+        // A flight that finished between the cache check above and the registry
+        // lookup already produced the file; do not fetch it again.
+        for ext in ["jpg", "webp"] {
+            let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
+            if path.is_file() {
+                return Ok(path_string(path));
+            }
+        }
+        // Coalesced per peer: a chat full of photos shares one round-trip.
+        // Refetching the message also yields a fresh file reference.
+        let message = tg
+            .fetch_message_coalesced(&handles, peer_id, message_id)
+            .await?
+            .ok_or_else(no_picture)?;
+        let _permit = tg.thumb_downloads.acquire().await.map_err(UiError::internal)?;
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+        }
+        // TTL media has no `image` source by default; when the user opted into
+        // keeping it, lift the TTL gate so the picture is fetched like any other.
+        let allow_ttl = allow_ephemeral_download(&tg.settings.get());
+        let source = media::describe_with(&message, allow_ttl).image.ok_or_else(no_picture)?;
+        let path = dir.join(format!("{peer_id}_{message_id}.{}", source.ext));
+        crate::download::timed(
+            "thumbnail",
+            crate::download::THUMB_TIMEOUT,
+            media::fetch(&handles.client, &source, &path),
+        )
+        .await?;
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            let _ = std::fs::remove_file(&path);
+            return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+        }
+        Ok(path_string(path))
+    })
+    .await
 }
 
 /// Path of a chat's profile photo, downloading it on first use. A new photo
@@ -521,22 +540,35 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
         return Ok(path_string(path));
     }
 
-    let peer = resolve_peer(&handles, peer_id).await?;
-    let _permit = tg.thumb_downloads.acquire().await.map_err(UiError::internal)?;
-    if !tg.slot_is_current(&handles.slot, handles.generation) {
-        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
-    }
-    crate::download::timed(
-        "avatar",
-        crate::download::THUMB_TIMEOUT,
-        media::fetch(&handles.client, &media::avatar(peer, photo), &path),
-    )
-    .await?;
-    if !tg.slot_is_current(&handles.slot, handles.generation) {
-        let _ = std::fs::remove_file(&path);
-        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
-    }
-    Ok(path_string(path))
+    let key = crate::tg::MediaKey::Avatar {
+        slot: handles.slot.clone(),
+        generation: handles.generation,
+        peer_id,
+        photo_id: photo,
+    };
+    tg.media_flight(key, || async move {
+        // A flight that finished since the cache check already wrote the file.
+        if path.is_file() {
+            return Ok(path_string(path));
+        }
+        let peer = resolve_peer(&handles, peer_id).await?;
+        let _permit = tg.thumb_downloads.acquire().await.map_err(UiError::internal)?;
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+        }
+        crate::download::timed(
+            "avatar",
+            crate::download::THUMB_TIMEOUT,
+            media::fetch(&handles.client, &media::avatar(peer, photo), &path),
+        )
+        .await?;
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            let _ = std::fs::remove_file(&path);
+            return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+        }
+        Ok(path_string(path))
+    })
+    .await
 }
 
 /// Path of a custom emoji's picture, downloading it on first use.
@@ -551,41 +583,37 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
         return Ok(path_string(path));
     }
 
-    let _permit = tg.thumb_downloads.acquire().await.map_err(UiError::internal)?;
-    let documents = crate::download::timed(
-        "emoji metadata",
-        crate::download::METADATA_TIMEOUT,
-        async {
-            Ok(handles
-                .client
-                .invoke(&tl::functions::messages::GetCustomEmojiDocuments {
-                    document_id: vec![document_id],
-                })
-                .await?)
-        },
-    )
-    .await?;
-    let source = documents
-        .iter()
-        .find_map(|document| match document {
-            tl::enums::Document::Document(document) => media::custom_emoji(document),
-            tl::enums::Document::Empty(_) => None,
-        })
-        .ok_or_else(no_picture)?;
-    if !tg.slot_is_current(&handles.slot, handles.generation) {
-        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
-    }
-    crate::download::timed(
-        "emoji",
-        crate::download::THUMB_TIMEOUT,
-        media::fetch(&handles.client, &source, &path),
-    )
-    .await?;
-    if !tg.slot_is_current(&handles.slot, handles.generation) {
-        let _ = std::fs::remove_file(&path);
-        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
-    }
-    Ok(path_string(path))
+    let key = crate::tg::MediaKey::CustomEmoji {
+        slot: handles.slot.clone(),
+        generation: handles.generation,
+        document_id,
+    };
+    tg.media_flight(key, || async move {
+        // A flight that finished since the cache check already wrote the file.
+        if path.is_file() {
+            return Ok(path_string(path));
+        }
+        // Batched (50 ms window, up to 200 ids per call) and OUTSIDE the
+        // thumbnail pool: one invoke serves a whole emoji keyboard instead of
+        // one per emoji, and batching never holds a permit pictures need.
+        let source = tg.emoji_document(&handles, document_id).await?;
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+        }
+        let _permit = tg.thumb_downloads.acquire().await.map_err(UiError::internal)?;
+        crate::download::timed(
+            "emoji",
+            crate::download::THUMB_TIMEOUT,
+            media::fetch(&handles.client, &source, &path),
+        )
+        .await?;
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            let _ = std::fs::remove_file(&path);
+            return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+        }
+        Ok(path_string(path))
+    })
+    .await
 }
 
 /// Path of the full file behind a message (video, audio, original photo),
@@ -611,98 +639,124 @@ pub async fn message_file(
         }
     }
 
-    let peer = resolve_peer(&handles, peer_id).await?;
-    let message = crate::download::timed("message metadata", crate::download::METADATA_TIMEOUT, async {
-        Ok(handles.client.get_messages_by_id(peer, &[message_id]).await?)
-    })
-    .await?
-    .into_iter()
-    .next()
-    .flatten()
-    .ok_or_else(no_picture)?;
-    // Lift the TTL gate when the user opted into keeping self-destructing media.
-    let allow_ttl = allow_ephemeral_download(&tg.settings.get());
-    let ext = media::describe_with(&message, allow_ttl).file_ext.ok_or_else(no_picture)?;
-    let media = message.media().ok_or_else(no_picture)?;
-
-    // Full files have their OWN small pool: a burst of open videos can neither
-    // stack unbounded chunk pumps nor starve thumbnails (separate semaphore).
-    // The cancel token is registered before the permit wait so closing the
-    // viewer while queued still aborts the download.
-    let cancel = tg.register_download(&handles.slot, peer_id, message_id);
-    let _registration = DownloadRegistration { tg, slot: &handles.slot, peer_id, message_id, token: &cancel };
-    cancel.check()?;
-    let _permit = tg.file_downloads.acquire().await.map_err(UiError::internal)?;
-    // A logout during the fetch must not let this task recreate the erased tree.
-    if !tg.slot_is_current(&handles.slot, handles.generation) {
-        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    // One shared transfer per (slot, lifecycle, message): a re-opened viewer or
+    // a retry joins the leader instead of starting a second download. The
+    // caller's own cancel token exists before the permit wait, so closing the
+    // viewer while queued still aborts — but only the last caller leaving
+    // cancels the actual transfer (`active_callers`).
+    let mut call = tg.join_file_flight(&handles.slot, handles.generation, peer_id, message_id);
+    if !call.is_leader() {
+        // The follower replays the leader's byte progress while it waits.
+        return call.wait(progress).await;
     }
-    // Cancelled while queued for a permit: bail before touching the disk.
-    cancel.check()?;
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
-    // Download under another name so an interrupted file is never played.
-    // Unique per attempt: two concurrent fetches of the same id cannot collide.
-    let partial = media::unique_partial(&path);
-    let download_client = handles.client.clone();
-    let refresh_client = handles.client.clone();
-    let download_partial = partial.clone();
-    let progress = &progress;
-    let expected_ext = ext;
-    let download_cancel = std::sync::Arc::clone(&cancel);
-    download_with_recovery(
-        media,
-        &partial,
-        move |media| {
-            let client = download_client.clone();
-            let partial = download_partial.clone();
-            let cancel = std::sync::Arc::clone(&download_cancel);
-            async move { download_to(&client, &media, &partial, progress, Some(cancel)).await }
-        },
-        move |_| {
-            let client = refresh_client.clone();
-            async move {
-                let Some((media, fresh_ext, ephemeral)) =
-                    refetched_media(&client, peer, message_id).await?
-                else {
-                    return Ok(None);
-                };
-                // TTL policy and the cache path's extension are fixed at the
-                // first fetch; a changed message must not bypass them (C-5).
-                if ephemeral && !allow_ttl {
-                    return Ok(None);
-                }
-                if fresh_ext != Some(expected_ext) {
-                    return Ok(None);
-                }
-                Ok(Some(media))
+    let shared_cancel = call.shared_cancel();
+    let progress_tx = call.progress_sender();
+    call.run_leader(|| async move {
+        // A flight that finished between the cache check above and the registry
+        // lookup already produced the file; do not fetch it again.
+        for ext in ["mp4", "webm", "ogg", "mp3", "m4a", "jpg"] {
+            let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
+            if path.is_file() {
+                touch(&path);
+                return Ok(path_string(path));
             }
-        },
-    )
-    .await?;
-    // A logout during the download must not publish the file into a tree the
-    // erase already removed (or is about to).
-    if !tg.slot_is_current(&handles.slot, handles.generation) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
-    }
-    std::fs::rename(&partial, &path)?;
-    // The eviction walk stats every file in `files/`; that must not run on
-    // the async worker right after each download, so it goes to the
-    // blocking pool (fire and forget: a missed trim is caught by the next).
-    let keep = path.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        // Single-flight + debounce: skip if a walk is already running; the next
-        // download's trim catches up, so concurrent downloads don't stack walks.
-        // Recover a poisoned lock so one panic cannot disable eviction forever.
-        let _guard = match TRIM_RUNNING.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+        }
+
+        let peer = resolve_peer(&handles, peer_id).await?;
+        let message = crate::download::timed("message metadata", crate::download::METADATA_TIMEOUT, async {
+            Ok(handles.client.get_messages_by_id(peer, &[message_id]).await?)
+        })
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or_else(no_picture)?;
+        // Lift the TTL gate when the user opted into keeping self-destructing media.
+        let allow_ttl = allow_ephemeral_download(&tg.settings.get());
+        let ext = media::describe_with(&message, allow_ttl).file_ext.ok_or_else(no_picture)?;
+        let media = message.media().ok_or_else(no_picture)?;
+
+        // Full files have their OWN small pool: a burst of open videos can neither
+        // stack unbounded chunk pumps nor starve thumbnails (separate semaphore).
+        shared_cancel.check()?;
+        let _permit = tg.file_downloads.acquire().await.map_err(UiError::internal)?;
+        // A logout during the fetch must not let this task recreate the erased tree.
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+        }
+        // Cancelled while queued for a permit: bail before touching the disk.
+        shared_cancel.check()?;
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
+        // Download under another name so an interrupted file is never played.
+        // Unique per attempt: two concurrent fetches of the same id cannot collide.
+        let partial = media::unique_partial(&path);
+        let download_client = handles.client.clone();
+        let refresh_client = handles.client.clone();
+        let download_partial = partial.clone();
+        let sink = |bytes: u64| {
+            // Followers replay the leader's progress (a no-op without any).
+            let _ = progress_tx.send(bytes);
+            progress(bytes);
         };
-        trim_cache(&dir, FILE_CACHE_LIMIT, &keep);
-    });
-    Ok(path_string(path))
+        let sink = &sink;
+        let expected_ext = ext;
+        let download_cancel = std::sync::Arc::clone(&shared_cancel);
+        download_with_recovery(
+            media,
+            &partial,
+            move |media| {
+                let client = download_client.clone();
+                let partial = download_partial.clone();
+                let cancel = std::sync::Arc::clone(&download_cancel);
+                async move { download_to(&client, &media, &partial, sink, Some(cancel)).await }
+            },
+            move |_| {
+                let client = refresh_client.clone();
+                async move {
+                    let Some((media, fresh_ext, ephemeral)) =
+                        refetched_media(&client, peer, message_id).await?
+                    else {
+                        return Ok(None);
+                    };
+                    // TTL policy and the cache path's extension are fixed at the
+                    // first fetch; a changed message must not bypass them (C-5).
+                    if ephemeral && !allow_ttl {
+                        return Ok(None);
+                    }
+                    if fresh_ext != Some(expected_ext) {
+                        return Ok(None);
+                    }
+                    Ok(Some(media))
+                }
+            },
+        )
+        .await?;
+        // A logout during the download must not publish the file into a tree the
+        // erase already removed (or is about to).
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            let _ = std::fs::remove_file(&partial);
+            return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+        }
+        std::fs::rename(&partial, &path)?;
+        // The eviction walk stats every file in `files/`; that must not run on
+        // the async worker right after each download, so it goes to the
+        // blocking pool (fire and forget: a missed trim is caught by the next).
+        let keep = path.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            // Single-flight + debounce: skip if a walk is already running; the next
+            // download's trim catches up, so concurrent downloads don't stack walks.
+            // Recover a poisoned lock so one panic cannot disable eviction forever.
+            let _guard = match TRIM_RUNNING.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            trim_cache(&dir, FILE_CACHE_LIMIT, &keep);
+        });
+        Ok(path_string(path))
+    })
+    .await
 }
 
 /// Manually destroys a self-destructing message ("burn"). With `save_ttl`
@@ -943,23 +997,6 @@ fn expected_chunk_len(size: u64, index: i32, parts: i32, chunk: u64) -> u64 {
         size - u64::from(index as u32) * chunk
     } else {
         chunk
-    }
-}
-
-/// Removes a viewer download's cancel token when the command ends (success,
-/// error, cancel, or a dropped future on webview reload). Only the latest
-/// registration of the same file is removed — see `Accounts::finish_download`.
-struct DownloadRegistration<'a> {
-    tg: &'a Telegram,
-    slot: &'a str,
-    peer_id: i64,
-    message_id: i32,
-    token: &'a std::sync::Arc<crate::download::CancelToken>,
-}
-
-impl Drop for DownloadRegistration<'_> {
-    fn drop(&mut self) {
-        self.tg.finish_download(self.slot, self.peer_id, self.message_id, self.token);
     }
 }
 
@@ -1328,14 +1365,12 @@ pub async fn save_file(
         return Ok(path_string(path));
     }
     let peer = resolve_peer(&handles, peer_id).await?;
-    let message = crate::download::timed("message metadata", crate::download::METADATA_TIMEOUT, async {
-        Ok(handles.client.get_messages_by_id(peer, &[message_id]).await?)
-    })
-    .await?
-    .into_iter()
-    .next()
-    .flatten()
-    .ok_or_else(no_file)?;
+    // Coalesced, deduplicated and chunked per peer: a ten-item "save all"
+    // shares one round-trip with the album's picture requests.
+    let message = tg
+        .fetch_message_coalesced(&handles, peer_id, message_id)
+        .await?
+        .ok_or_else(no_file)?;
     let media = message.media().ok_or_else(no_file)?;
     // TTL media is only blocked when the user has NOT opted into keeping it.
     let allow_ttl = allow_ephemeral_download(&tg.settings.get());

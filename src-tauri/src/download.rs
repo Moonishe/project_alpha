@@ -81,6 +81,62 @@ impl CancelToken {
     }
 }
 
+/// One in-flight operation shared by every caller that asked for the same key:
+/// the leader publishes a single outcome and each waiter clones it. Errors
+/// clone too, so a failed fetch errors EVERY waiter instead of leaving one
+/// hanging on a sender that will never fire.
+pub(crate) struct SharedFlight<V> {
+    result: std::sync::Mutex<Option<Result<V, UiError>>>,
+    notify: Notify,
+}
+
+impl<V: Clone> SharedFlight<V> {
+    pub(crate) fn new() -> Self {
+        Self {
+            result: std::sync::Mutex::new(None),
+            notify: Notify::new(),
+        }
+    }
+
+    /// Publishes the outcome once. A late leader (or a drop guard) must not
+    /// overwrite the first result a waiter may already have observed.
+    pub(crate) fn complete(&self, result: Result<V, UiError>) {
+        let mut slot = self
+            .result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_none() {
+            *slot = Some(result);
+            drop(slot);
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// The published outcome, if the leader already finished.
+    pub(crate) fn result(&self) -> Option<Result<V, UiError>> {
+        self.result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Waits for the leader's outcome. The waiter is registered BEFORE the
+    /// result is re-checked, so a `complete()` racing this call cannot be
+    /// missed: either the check sees it or `notify_waiters` wakes the
+    /// registered future.
+    pub(crate) async fn wait(&self) -> Result<V, UiError> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(result) = self.result() {
+                return result;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// `wait_cancelled(None)` never resolves: downloads without a viewer
 /// (preserve, save) still get the timeout, just no explicit cancel.
 pub(crate) async fn wait_cancelled(cancel: Option<&CancelToken>) {
