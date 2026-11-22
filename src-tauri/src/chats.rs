@@ -753,6 +753,14 @@ pub async fn message_file(
                 Err(std::sync::TryLockError::WouldBlock) => return,
             };
             trim_cache(&dir, FILE_CACHE_LIMIT, &keep);
+            // RAM wave 4.2: bound the thumbnail caches on the same pass. Only
+            // these four dirs are ever trimmed; `deleted_media/` is never
+            // enumerated here, so the anti-delete copies cannot be evicted.
+            if let Some(root) = dir.parent() {
+                trim_cache(&root.join("messages"), MESSAGE_CACHE_LIMIT, &keep);
+                trim_cache(&root.join("avatars"), AVATAR_CACHE_LIMIT, &keep);
+                trim_cache(&root.join("emoji"), EMOJI_CACHE_LIMIT, &keep);
+            }
         });
         Ok(path_string(path))
     })
@@ -927,11 +935,28 @@ pub async fn deleted_media_path(
 
 /// Videos and audio kept for replay; beyond this the oldest go first.
 const FILE_CACHE_LIMIT: u64 = 500 * 1024 * 1024;
+/// Thumbnail caches, bounded on the same eviction pass as `files/` so a chat
+/// full of pictures cannot grow without limit. `deleted_media/` is a sibling
+/// directory that is never enumerated, so anti-delete copies stay untouched.
+const MESSAGE_CACHE_LIMIT: u64 = 300 * 1024 * 1024;
+const AVATAR_CACHE_LIMIT: u64 = 50 * 1024 * 1024;
+const EMOJI_CACHE_LIMIT: u64 = 50 * 1024 * 1024;
 
 /// Refreshes a cached file's modification time (best effort: a locked or
 /// vanished file just keeps its old mtime). Opens the file for writing
 /// without truncating — the content is untouched, only the timestamp moves.
+/// A hit younger than a day is left alone: the mtime only orders LRU
+/// eviction, so re-touching every hot read is wasted I/O.
 fn touch(path: &std::path::Path) {
+    const TOUCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let recent = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < TOUCH_INTERVAL);
+    if recent {
+        return;
+    }
     let _ = std::fs::File::options()
         .write(true)
         .open(path)
@@ -2600,6 +2625,40 @@ mod cache_tests {
         assert!(refreshed > ancient, "the hit must refresh the mtime");
         assert!(refreshed >= before_touch, "the refreshed mtime is fresh");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn touch_skips_a_hit_younger_than_a_day() {
+        let dir = std::env::temp_dir().join(format!("oxigram-touch-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fresh");
+        std::fs::write(&path, [0u8; 10]).unwrap();
+        let before = path.metadata().unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        super::touch(&path);
+        let after = path.metadata().unwrap().modified().unwrap();
+        assert_eq!(before, after, "a young hit must not pay an fs write to bump its mtime");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn thumbnail_trim_never_reaches_deleted_media() {
+        // The 4.2 limits are applied to the thumbnail dirs only; `deleted_media/`
+        // is a sibling that is never enumerated, so anti-delete copies survive.
+        let root = std::env::temp_dir().join(format!("oxigram-trim-thumbs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let messages = root.join("messages");
+        let deleted = root.join("deleted_media").join("7");
+        std::fs::create_dir_all(&messages).unwrap();
+        std::fs::create_dir_all(&deleted).unwrap();
+        std::fs::write(messages.join("1_2.jpg"), [0u8; 10]).unwrap();
+        std::fs::write(deleted.join("5.mp4"), b"preserved").unwrap();
+        // A 1-byte limit evicts every non-kept thumbnail in messages/.
+        trim_cache(&messages, 1, &root.join("keep"));
+        assert!(!messages.join("1_2.jpg").exists(), "the thumbnail over the limit is evicted");
+        assert!(deleted.join("5.mp4").exists(), "deleted_media is never trimmed");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
