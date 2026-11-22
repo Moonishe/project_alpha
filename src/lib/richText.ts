@@ -57,6 +57,9 @@ function trimAutoUrl(raw: string): string {
 }
 
 export function autoLinkEntities(source: string): Entity[] {
+  // URL_PATTERN cannot match without "://": skip the iterator and its
+  // allocations for the ordinary message.
+  if (!source.includes("://")) return [];
   const out: Entity[] = [];
   for (const match of source.matchAll(URL_PATTERN)) {
     const url = trimAutoUrl(match[0]);

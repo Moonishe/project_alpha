@@ -178,6 +178,61 @@ describe("UrlCleaner", () => {
   });
 });
 
+describe("UrlCleaner host index", () => {
+  it("finds an exact-host rule for the host itself and for its subdomains", () => {
+    const cleaner = parseFilter("||example.com^$removeparam=x");
+    expect(cleaner.clean("https://example.com/?x=1")).toBe("https://example.com/");
+    expect(cleaner.clean("https://sub.example.com/?x=1")).toBe("https://sub.example.com/");
+  });
+
+  it("still tries a wildcard-host rule against every host", () => {
+    const cleaner = parseFilter("||*.example.com^$removeparam=utm_source");
+    expect(cleaner.clean("https://a.b.example.com/p?utm_source=x&id=1")).toBe(
+      "https://a.b.example.com/p?id=1",
+    );
+    expect(cleaner.clean("https://example.com/p?utm_source=x")).toBe(
+      "https://example.com/p?utm_source=x",
+    );
+  });
+
+  it("matches a rule host regardless of case", () => {
+    const cleaner = parseFilter("||Example.COM^$removeparam=utm_source");
+    expect(cleaner.clean("https://EXAMPLE.com/p?utm_source=x&id=1")).toBe(
+      "https://EXAMPLE.com/p?id=1",
+    );
+  });
+
+  it("applies the path pattern of an exact-host rule", () => {
+    const cleaner = parseFilter("||example.com/p^$removeparam=utm_source");
+    expect(cleaner.clean("https://example.com/p?utm_source=x")).toBe("https://example.com/p");
+    expect(cleaner.clean("https://example.com/q?utm_source=x")).toBe(
+      "https://example.com/q?utm_source=x",
+    );
+  });
+
+  it("reaches an exception rule from a subdomain bucket", () => {
+    // The global rule would strip utm_source everywhere; only the suffix walk
+    // that reaches the example.com bucket can find the exception.
+    const cleaner = parseFilter("*$removeparam=utm_source\n@@||example.com^$removeparam");
+    expect(cleaner.clean("https://sub.example.com/?utm_source=x")).toBe(
+      "https://sub.example.com/?utm_source=x",
+    );
+    expect(cleaner.clean("https://other.org/?utm_source=x")).toBe("https://other.org/");
+  });
+
+  it("walks every dot level of a nested subdomain", () => {
+    const cleaner = parseFilter("||example.com^$removeparam=x");
+    expect(cleaner.clean("https://a.b.example.com/?x=1")).toBe("https://a.b.example.com/");
+  });
+
+  it("counts bucketed and global rules together", () => {
+    const cleaner = parseFilter(
+      ["||example.com^$removeparam=x", "*$removeparam=/^y/", "||*.z^$removeparam=q"].join("\n"),
+    );
+    expect(cleaner.ruleCount).toBe(3);
+  });
+});
+
 describe("cleanTextUrls", () => {
   const clean = parseFilter("||example.com^$removeparam=utm_source").clean;
 

@@ -1,12 +1,31 @@
 <script module lang="ts">
+  import { dialogTitle, folderMatcher, type Dialog, type Folder } from "../lib/ipc";
+
   export function folderPreferenceKey(slot: string | undefined): string | null {
     return slot ? `${slot}:folder` : null;
+  }
+
+  /** Lower-cased titles, computed once per Dialog object: a search keystroke
+   * must not re-lower every title of the list. A patched dialog is a new
+   * object, so its entry simply falls out of the WeakMap; nothing leaks.
+   * INVARIANT: dialogs are immutable rows — every update path replaces the
+   * object (dialogBatch.patchIn/liftIn, loadPage's IPC rows). Assigning a
+   * title in place would leave this cache stale. */
+  const lowerTitleCache = new WeakMap<Dialog, string>();
+
+  function lowerTitle(d: Dialog): string {
+    let lower = lowerTitleCache.get(d);
+    if (lower === undefined) {
+      lower = dialogTitle(d).toLocaleLowerCase();
+      lowerTitleCache.set(d, lower);
+    }
+    return lower;
   }
 </script>
 
 <script lang="ts">
   import { tick } from "svelte";
-  import { dialogTitle, formatCount, formatListDate, isOnline, previewText, type Dialog, typingText, type TypingState, api, kindLabel, type FoundMessage, type FoundChat, inFolder, type Folder, describeError } from "../lib/ipc";
+  import { formatCount, formatListDate, isOnline, previewText, typingText, type TypingState, api, kindLabel, type FoundMessage, type FoundChat, describeError } from "../lib/ipc";
   import { openMenu } from "../lib/menu.svelte";
   import VirtualList from "../lib/VirtualList.svelte";
   import Avatar from "../lib/Avatar.svelte";
@@ -251,30 +270,9 @@
     // dialogSummary's single pass over dialogs.
     const { unreadDialogs } = dialogSummary;
     for (const f of folders) {
-      // inFolder takes arrays, so the membership rules are inlined here with
-      // Sets: one O(1) lookup per dialog instead of scanning include/exclude
-      // arrays on every badge rebuild. The rule order matches inFolder
-      // exactly (exclude → include → archived/muted/read → kind) — badges
-      // must agree with what the folder tab actually shows.
-      const exclude = new Set(f.exclude);
-      const include = new Set(f.include);
-      const belongs = (d: Dialog): boolean => {
-        if (exclude.has(d.id)) return false;
-        if (include.has(d.id)) return true;
-        if (f.excludeArchived && d.archived) return false;
-        if (f.excludeMuted && d.muted) return false;
-        if (f.excludeRead && d.unread === 0) return false;
-        switch (d.kind) {
-          case "user":
-            return d.bot ? f.bots : d.contact ? f.contacts : f.nonContacts;
-          case "group":
-            return f.groups;
-          case "channel":
-            return f.channels;
-          default:
-            return false;
-        }
-      };
+      // The same matcher as the list below: a badge can never disagree with
+      // the rows it counts.
+      const belongs = folderMatcher(f);
       let count = 0;
       for (const d of unreadDialogs) if (belongs(d)) count += 1;
       badges[f.id] = count;
@@ -293,13 +291,17 @@
     return () => strip.removeEventListener("wheel", onwheel);
   }
 
+  /** Compiled once per selected folder, shared by the list filter. Null while
+   * "Все чаты" is active. */
+  const activeFolderMatcher = $derived(folder ? folderMatcher(folder) : null);
+
   const shown = $derived.by(() => {
     const needle = query.trim().toLocaleLowerCase();
     // Searching looks through every chat, archived or not.
     if (needle) {
-      return dialogs.filter((dialog) => dialogTitle(dialog).toLocaleLowerCase().includes(needle));
+      return dialogs.filter((dialog) => lowerTitle(dialog).includes(needle));
     }
-    if (folder && !showArchive) return dialogs.filter((dialog) => inFolder(dialog, folder));
+    if (activeFolderMatcher && !showArchive) return dialogs.filter(activeFolderMatcher);
     return dialogs.filter((dialog) => dialog.archived === showArchive);
   });
 

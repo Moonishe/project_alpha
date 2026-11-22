@@ -48,6 +48,27 @@ afterEach(() => {
   cleanup();
 });
 
+describe("Main presence events", () => {
+  it("applies presence to a listed chat and ignores an unknown peer", async () => {
+    const view = mountMain();
+    await settle();
+    const channel = eventChannel();
+    const at = Math.floor(Date.now() / 1000) + 60;
+
+    emit(channel, [
+      { account: "42", event: { type: "presence", peerId: 7, presence: { kind: "online", at } } },
+    ]);
+    expect(document.querySelector(".dialog .online")).not.toBeNull();
+
+    // patchIn reports "no such chat" itself: no row appears and no publish.
+    emit(channel, [
+      { account: "42", event: { type: "presence", peerId: 999, presence: { kind: "online", at } } },
+    ]);
+    expect(document.querySelectorAll(".dialog").length).toBe(2);
+    view.unmount();
+  });
+});
+
 describe("Main after unmount", () => {
   it("drops a connection batch instead of loading dialogs for a dead view", async () => {
     const view = mountMain();

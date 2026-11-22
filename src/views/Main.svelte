@@ -194,7 +194,11 @@
 
   function ontyping(peerId: number, userId: number, action: TypingAction) {
     clearTimeout(typingTimers.get(peerId));
+    typingTimers.delete(peerId);
     if (action === "cancel") {
+      // Only a real entry needs the copy: cancels arrive for every message,
+      // most of them from chats that never reported typing.
+      if (!(peerId in typing)) return;
       const { [peerId]: _, ...rest } = typing;
       typing = rest;
       return;
@@ -204,6 +208,7 @@
     typingTimers.set(
       peerId,
       setTimeout(() => {
+        typingTimers.delete(peerId);
         const { [peerId]: _, ...rest } = typing;
         typing = rest;
       }, 6000),
@@ -793,6 +798,10 @@
     activeId = null;
     dialogs = [];
     folders = [];
+    // The timers belong to the account being left: a callback must not fire
+    // into the state the next account is about to build.
+    for (const timer of typingTimers.values()) clearTimeout(timer);
+    typingTimers.clear();
     typing = {};
     pendingDelete = null;
     forwarding = null;
@@ -1056,9 +1065,8 @@
     } else if (event.type === "typing") {
       ontyping(event.peerId, event.userId, event.action);
     } else if (event.type === "presence") {
-      if (list.some((d) => d.id === event.peerId)) {
-        listDirty = patchIn(list, event.peerId, { presence: event.presence }) || listDirty;
-      }
+      // patchIn reports whether the chat is in the list; nothing to guard.
+      listDirty = patchIn(list, event.peerId, { presence: event.presence }) || listDirty;
     } else {
       if (event.type === "message") {
         showLatestIn(list, event.message, event);

@@ -1315,19 +1315,31 @@ fn replay_cache_op(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result
             // already reflects every earlier op of this batch. Only a real
             // text/entities change is an edit worth keeping (the server
             // also re-sends rows for link-preview refreshes and the like).
-            if let Some(old) = cache::get_message(conn, peer_id, message_id) {
-                if old.text != new_text || old.entities != new_entities {
+            // The `?` is deliberate: like every other arm, a read error
+            // aborts the batch (the watermark stays put, catch-up replays
+            // it) instead of silently dropping the edit from history.
+            if let Some((old_text, old_entities, old_date)) =
+                cache::revision_snapshot(conn, peer_id, message_id)?
+            {
+                if old_text != new_text || old_entities != new_entities {
                     let saved_at = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
+                    // Fast path mirroring chats::to_json: the stored form of
+                    // "no entities" is literally "[]", no serializer needed.
+                    let old_entities_json = if old_entities.is_empty() {
+                        "[]".to_owned()
+                    } else {
+                        serde_json::to_string(&old_entities).unwrap_or_else(|_| "[]".to_owned())
+                    };
                     cache::save_revision(
                         conn,
                         peer_id,
                         message_id,
-                        &old.text,
-                        &serde_json::to_string(&old.entities).unwrap_or_else(|_| "[]".to_owned()),
-                        old.date,
+                        &old_text,
+                        &old_entities_json,
+                        old_date,
                         saved_at,
                     )?;
                 }
@@ -1626,6 +1638,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cache::load_revisions(&conn, 7, 1).unwrap().len(), 2);
+    }
+
+    /// Non-empty entities survive the archive, and a change of ONLY entities
+    /// (same text) counts as a real edit: the noise filter looks at both.
+    #[test]
+    fn revision_capture_archives_non_empty_entities_and_entities_only_edits() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        let bold = cache::Entity { kind: "bold".into(), offset: 0, length: 2, target: None };
+        let italic = cache::Entity { kind: "italic".into(), offset: 0, length: 2, target: None };
+
+        replay(
+            &conn,
+            CacheOp::Save(vec![MessageRow { entities: vec![bold.clone()], ..row(1, "v1") }]),
+        )
+        .unwrap();
+        replay(
+            &conn,
+            CacheOp::CaptureRevision {
+                peer_id: 7,
+                message_id: 1,
+                new_text: "v1".into(),
+                new_entities: vec![italic],
+            },
+        )
+        .unwrap();
+
+        let revs = cache::load_revisions(&conn, 7, 1).unwrap();
+        assert_eq!(revs.len(), 1, "entities-only change is a real edit");
+        assert_eq!(revs[0].text, "v1");
+        assert_eq!(revs[0].entities, vec![bold], "non-empty entities survive the archive");
     }
 
     fn poll_payload() -> cache::PollData {
