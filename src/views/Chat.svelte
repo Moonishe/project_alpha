@@ -940,7 +940,13 @@
       // element and onscroll() re-windows around the live scrollTop.
       winTop = Math.max(0, layout.cum[targetIndex]);
       flushSync();
-      if (!jobLive(job) || revealState !== state) return;
+      if (!jobLive(job) || revealState !== state) {
+        // The reveal was superseded while the re-window flushed: put the
+        // window back where the user actually is, or the aborted jump would
+        // leave the list rendered around a target nobody asked to see.
+        winTop = scroller?.scrollTop ?? winTop;
+        return;
+      }
       const found = scrollLoadedMessage(id);
       onscroll();
       if (found) {

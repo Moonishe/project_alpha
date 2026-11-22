@@ -25,8 +25,10 @@ export function offWindowStrippedIds<
 >(messages: readonly T[], bounds: WindowBounds, margin: number): number[] {
   const { firstId, lastId } = bounds;
   // Index of the window's edges within the loaded array. -1 when an edge id is
-  // not loaded (the caller always passes ids from this array, so this is only a
-  // safe fallback): the keep-range then collapses and off-window rows release.
+  // not loaded — the caller always passes ids from this array, so this is a
+  // prod-unreachable fallback. With -1 the computed keep-range is not a valid
+  // window: margin 0 releases every row, while margin > 0 shifts the range to
+  // [-1 - margin, -1 + margin] and keeps only the first `margin` rows.
   const firstIndex = messages.findIndex((message) => message.id === firstId);
   const lastIndex = messages.findIndex((message) => message.id === lastId);
   const ids: number[] = [];

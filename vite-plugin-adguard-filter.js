@@ -20,9 +20,11 @@ export function stripFilterComments(text) {
   const kept = [];
   for (const line of text.split(/\r\n|\n|\r/)) {
     if (line.trim() === "") continue;
-    if (line.startsWith("!")) {
-      // The TimeUpdated header is the one significant `!` line; keep it verbatim.
-      if (/^!\s*TimeUpdated:/.test(line)) kept.push(line);
+    if (line.trim().startsWith("!")) {
+      // The TimeUpdated header is the one significant `!` line; keep it
+      // verbatim. Anchoring the regex at the trimmed start makes leading
+      // whitespace before the header harmless.
+      if (/^!\s*TimeUpdated:/.test(line.trim())) kept.push(line);
       continue;
     }
     kept.push(line);

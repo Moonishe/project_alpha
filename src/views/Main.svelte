@@ -785,6 +785,10 @@
     pendingDepth = 0;
     loading = false;
     done = false;
+    // Picture URLs and sizes belong to the previous account's files: drop the
+    // media/avatar caches (and revoke their object URLs) before anything from
+    // the new account is fetched under the same keys.
+    forgetMediaUrls();
     closeOverlays();
     activeId = null;
     dialogs = [];

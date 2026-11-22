@@ -157,6 +157,12 @@ beforeEach(async () => {
     configurable: true,
     get: () => "visible",
   });
+  // The viewport module caches page visibility in a module singleton. A test
+  // that hides the page leaves that cache false for every later test unless a
+  // visibilitychange is dispatched after the getter is reset (order-dependence
+  // trap). Harmless when the module has not been imported: it initialises from
+  // the getter and starts visible anyway.
+  document.dispatchEvent(new Event("visibilitychange"));
   if (typeof document.hasFocus === "function") {
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
   } else {
