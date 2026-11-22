@@ -4088,12 +4088,26 @@ fn account_slots(data_dir: &Path) -> Vec<String> {
 /// a maintenance pass over an existing database. The caller never holds the
 /// manager lock: slots come from disk, exactly like `checkpoint_caches`.
 fn maintenance_conn(path: &Path) -> Option<rusqlite::Connection> {
-    let conn = rusqlite::Connection::open_with_flags(
+    let conn = match rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )
-    .ok()?;
+    ) {
+        Ok(conn) => conn,
+        Err(err) => {
+            // A missing database is the ordinary lazy case (the account was
+            // never opened); any other failure is worth a debug line instead
+            // of vanishing silently. The pass is best-effort either way.
+            if path.exists() {
+                tracing::debug!("maintenance: cannot open {}: {err}", path.display());
+            }
+            return None;
+        }
+    };
     let _ = conn.busy_timeout(Duration::from_secs(5));
+    // RAM wave 1: the same WAL bound as the live connections (see
+    // store::connect), so a checkpoint through this short-lived handle
+    // truncates the sidecar to 4 MiB instead of its old high-water mark.
+    let _ = conn.pragma_update(None, "journal_size_limit", 4194304);
     Some(conn)
 }
 
@@ -4156,10 +4170,13 @@ fn compact_caches(data_dir: &Path) {
 /// files under `deleted_media` are never touched.
 fn prune_unused_peer_info(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
     conn.execute(
+        // NOT EXISTS probes the (peer_id, id) PRIMARY KEY per candidate row
+        // instead of materializing the messages index and deduplicating a
+        // NOT IN set.
         "DELETE FROM peer_info
          WHERE (subtype & 1) = 0
            AND peer_id NOT IN (SELECT peer_id FROM dialogs)
-           AND peer_id NOT IN (SELECT peer_id FROM messages)",
+           AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.peer_id = peer_info.peer_id)",
         [],
     )
 }
@@ -6049,6 +6066,30 @@ mod tests {
         assert_eq!(kept, vec![100, 200, 300, 500]);
         drop(conn);
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RAM wave 1: the short-lived maintenance handle carries the same 4 MiB
+    /// WAL bound as the live connections, and a missing database is skipped
+    /// (never created).
+    #[test]
+    fn maintenance_conn_sets_the_wal_bound_and_skips_missing_files() {
+        let dir = tree("ram-maintenance-conn");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join(DB_FILE);
+        drop(store::open(&path).unwrap());
+
+        let conn = maintenance_conn(&path).expect("an existing database opens");
+        let limit: i64 = conn
+            .pragma_query_value(None, "journal_size_limit", |row| row.get(0))
+            .unwrap();
+        assert_eq!(limit, 4 * 1024 * 1024, "the maintenance WAL bound matches the live one");
+        drop(conn);
+
+        let missing = home.join("missing.db");
+        assert!(maintenance_conn(&missing).is_none());
+        assert!(!missing.exists(), "the maintenance pass never creates a database");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

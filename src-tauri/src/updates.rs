@@ -527,36 +527,45 @@ fn coalesce_ops(ops: Vec<CacheOp>) -> Vec<CacheOp> {
     }
     // Pass 2 — adjacent coalescing (bumps sum; disjoint-id Saves merge).
     let mut merged: Vec<CacheOp> = Vec::with_capacity(deduped.len());
+    // Keys of the TRAILING Save op's accumulated rows, kept in step as Saves
+    // merge so a run of N Saves stays O(total rows) instead of rebuilding a
+    // HashSet of every accumulated row per comparison.
+    let mut save_keys: std::collections::HashSet<(i64, i32)> =
+        std::collections::HashSet::new();
     for op in deduped {
-        match &op {
+        match op {
             CacheOp::BumpUnread { peer_id, delta } => {
+                save_keys.clear();
                 if let Some(CacheOp::BumpUnread { peer_id: prev, delta: sum }) = merged.last_mut() {
-                    if prev == peer_id {
+                    if *prev == peer_id {
                         *sum += delta;
                         continue;
                     }
                 }
+                merged.push(CacheOp::BumpUnread { peer_id, delta });
             }
             CacheOp::Save(rows) => {
-                if let Some(CacheOp::Save(prev_rows)) = merged.last_mut() {
-                    if save_keys_disjoint(prev_rows, rows) {
-                        prev_rows.extend(rows.iter().cloned());
-                        continue;
+                let merge = matches!(merged.last(), Some(CacheOp::Save(_)))
+                    && rows.iter().all(|row| !save_keys.contains(&(row.peer_id, row.id)));
+                if merge {
+                    save_keys.extend(rows.iter().map(|row| (row.peer_id, row.id)));
+                    if let Some(CacheOp::Save(prev_rows)) = merged.last_mut() {
+                        // Move, not clone: the merged payload owns its rows.
+                        prev_rows.extend(rows);
                     }
+                    continue;
                 }
+                save_keys.clear();
+                save_keys.extend(rows.iter().map(|row| (row.peer_id, row.id)));
+                merged.push(CacheOp::Save(rows));
             }
-            _ => {}
+            other => {
+                save_keys.clear();
+                merged.push(other);
+            }
         }
-        merged.push(op);
     }
     merged
-}
-
-/// Whether two Save payloads touch no common `(peer_id, id)` row key.
-fn save_keys_disjoint(a: &[MessageRow], b: &[MessageRow]) -> bool {
-    let keys: std::collections::HashSet<(i64, i32)> =
-        a.iter().map(|row| (row.peer_id, row.id)).collect();
-    b.iter().all(|row| !keys.contains(&(row.peer_id, row.id)))
 }
 
 /// Collapses transient presence/typing indicators to their LAST value within
@@ -2173,10 +2182,52 @@ mod tests {
         let read_outbox: i32 = conn
             .query_row("SELECT read_outbox FROM dialogs WHERE peer_id = 7", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(read_outbox, 0, "the first ReadOutbox rolls back with the failing op");
+        // The two pushes coalesce into ONE ReadOutbox carrying MAX=2; this
+        // asserts that the single coalesced op rolled back as well.
+        assert_eq!(read_outbox, 0, "the coalesced ReadOutbox (MAX=2) rolls back too");
         assert_eq!(cache::read_receipts(&conn, 7, 10).unwrap().len(), 0);
         let pts: i64 = conn.query_row("SELECT pts FROM update_state", [], |r| r.get(0)).unwrap();
         assert_eq!(pts, 1, "the watermark rolls back to the last durable value, not 99");
+    }
+
+    /// (b2) The reverse direction: every cache op replays first, then the
+    /// watermark write itself fails. The ops must roll back with it, so the
+    /// durable pts stays put and catch_up replays the batch.
+    #[test]
+    fn failing_watermark_write_rolls_back_the_batch_ops() {
+        let db = store::open(":memory:").unwrap();
+        {
+            let mut conn = db.lock().unwrap();
+            cache::save_dialogs(&mut conn, 0, &[dialog(7, 0)], false).unwrap();
+            let tx = conn.transaction().unwrap();
+            write_update_state_in_tx(&tx, &UpdateState::Primary { pts: 1, date: 1, seq: 1 })
+                .unwrap();
+            tx.commit().unwrap();
+            // Failpoint on the watermark WRITE: by the time it fires, both ops
+            // below have already been replayed inside the same transaction.
+            conn.execute_batch(
+                "CREATE TRIGGER fail_watermark BEFORE UPDATE ON update_state
+                 BEGIN SELECT RAISE(ABORT, 'watermark failpoint'); END;",
+            )
+            .unwrap();
+        }
+        let mut conn = db.lock().unwrap();
+        let ops = vec![
+            CacheOp::ReadOutbox { peer_id: 7, max_id: 5 },
+            CacheOp::BumpUnread { peer_id: 7, delta: 3 },
+        ];
+        let states = vec![UpdateState::Primary { pts: 99, date: 99, seq: 99 }];
+        let mut events = Vec::new();
+        assert!(!commit_batch(&mut conn, ops, &states, &mut events));
+        let (read_outbox, unread): (i32, i32) = conn
+            .query_row("SELECT read_outbox, unread FROM dialogs WHERE peer_id = 7", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(read_outbox, 0, "the replayed ReadOutbox rolls back with the watermark");
+        assert_eq!(unread, 0, "the replayed BumpUnread rolls back with the watermark");
+        let pts: i64 = conn.query_row("SELECT pts FROM update_state", [], |row| row.get(0)).unwrap();
+        assert_eq!(pts, 1, "the rejected watermark write leaves the durable pts untouched");
     }
 
     /// (c) Presence/Typing dedup keeps the LAST value per peer (Typing per
