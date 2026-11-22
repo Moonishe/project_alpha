@@ -805,6 +805,18 @@
    * once per chat mount; a cache miss stays a placeholder. */
   let quoteRows = $state.raw(new Map<number, Message>());
   const quoteRequested = new Set<number>();
+  /** Quote rows resolved since the last flush; one microtask glues them into
+   * a single Map rebuild instead of one clone per answer. */
+  const quotePending = new Map<number, Message>();
+  let quoteFlushQueued = false;
+  function flushQuoteRows() {
+    quoteFlushQueued = false;
+    if (quotePending.size === 0) return;
+    const next = new Map(quoteRows);
+    for (const [id, row] of quotePending) next.set(id, row);
+    quotePending.clear();
+    quoteRows = next;
+  }
   $effect(() => {
     const missing: number[] = [];
     for (const message of messages) {
@@ -820,7 +832,11 @@
           if (!row || !jobLive(job)) return;
           // Only the snippet is needed; drop the fat base64 placeholder so the
           // cache does not defeat the off-window RAM lightening.
-          quoteRows = new Map(quoteRows).set(id, { ...row, stripped: null });
+          quotePending.set(id, { ...row, stripped: null });
+          if (!quoteFlushQueued) {
+            quoteFlushQueued = true;
+            queueMicrotask(flushQuoteRows);
+          }
         },
         () => {
           // A cache miss keeps the «Сообщение» fallback; nothing to report.
@@ -1503,7 +1519,9 @@
       );
     }
     try {
-      const prefs = await api.getSettings();
+      // Live settings arrive as a prop; the null snapshot (tests, Main still
+      // loading) pays one IPC round-trip for the same fields.
+      const prefs = appSettings ?? (await api.getSettings());
       if (!jobLive(job)) return;
       saveDeleted = prefs.saveDeleted;
       saveTtl = prefs.saveTtl;
