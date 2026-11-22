@@ -288,7 +288,9 @@ fn deliver_picture_batch<T: Clone>(
         }
         Err(err) => {
             for (_, tx) in batch {
-                let _ = tx.send(Err(UiError::new(&err.code, &err.message)));
+                // Clone the whole error: `UiError::new` dropped the flood-wait
+                // hint a FLOOD_WAIT batch failure must carry to the UI.
+                let _ = tx.send(Err(err.clone()));
             }
         }
     }
@@ -654,7 +656,9 @@ async fn run_emoji_batch(batch: EmojiBatch) {
         }
         Err(err) => {
             for (_, tx) in batch.waiters {
-                let _ = tx.send(Err(UiError::new(&err.code, &err.message)));
+                // Same clone-not-new rule as the picture batch: keep
+                // `wait_seconds` for flood waits.
+                let _ = tx.send(Err(err.clone()));
             }
         }
     }
@@ -4469,7 +4473,10 @@ impl Accounts {
             }
             first
         };
-        if first && flush.is_none() {
+        // `first ⇒ len == 1 < EMOJI_ID_CHUNK`, so a first caller can never
+        // have triggered the immediate full-window flush: `first` alone is the
+        // whole condition.
+        if first {
             let batches = Arc::clone(&self.emoji_batches);
             spawn_logged("emoji-batch", async move {
                 tokio::time::sleep(EMOJI_BATCH_WINDOW).await;
@@ -4759,9 +4766,9 @@ fn maintenance_conn(path: &Path) -> Option<rusqlite::Connection> {
         }
     };
     let _ = conn.busy_timeout(Duration::from_secs(5));
-    // RAM wave 1: the same WAL bound as the live connections (see
-    // store::connect), so a checkpoint through this short-lived handle
-    // truncates the sidecar to 4 MiB instead of its old high-water mark.
+    // Uniformity with store::connect: a TRUNCATE checkpoint below zeroes the
+    // sidecar anyway, so this bound only governs NON-truncating autocheckpoint
+    // passes through this short-lived handle.
     let _ = conn.pragma_update(None, "journal_size_limit", 4194304);
     Some(conn)
 }

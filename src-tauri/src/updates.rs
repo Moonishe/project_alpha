@@ -2365,4 +2365,22 @@ mod tests {
             .unwrap();
         assert_eq!(read_outbox, 9, "the max wins even though 4 arrived last");
     }
+
+    /// Three adjacent disjoint Saves accumulate their keys: C merges only when
+    /// it does not overlap the keys of the FIRST two. A regression that reset
+    /// the key set after each merge would merge C into B here.
+    #[test]
+    fn save_coalescing_accumulates_every_merged_key() {
+        let ops = vec![
+            CacheOp::Save(vec![row(1, "a")]),
+            CacheOp::Save(vec![row(2, "b")]),
+            // C overlaps A's key (slot 1) but not B's: with an accumulating key
+            // set it stays separate; with a reset one it would merge.
+            CacheOp::Save(vec![row(1, "a2")]),
+        ];
+        let merged = coalesce_ops(ops);
+        assert_eq!(merged.len(), 2, "A+B merge; C overlaps A's key set and stays separate");
+        assert!(matches!(&merged[0], CacheOp::Save(rows) if rows.len() == 2));
+        assert!(matches!(&merged[1], CacheOp::Save(rows) if rows.len() == 1));
+    }
 }

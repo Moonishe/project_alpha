@@ -237,12 +237,11 @@ impl SqliteSession {
         // committed row; it can lag the DB for the short window where another
         // writer has committed but has not yet filled the cache (the conn guard
         // is held through that fill). Dropping a peer that merges clean against
-        // the lagging cache is still safe: writes only merge (or-assign), never
-        // remove, so the DB row already contains everything the cache holds and
-        // adding it again changes nothing. The clean drop merely refuses to add
-        // redundant information; it never deletes any. The cache guard is
-        // released before conn is locked, preserving the strict conn→cache
-        // order (no cache→conn nesting anywhere).
+        // the lagging cache skips a write that would only restate the cached
+        // values: it never removes a column value, and under a lagging cache it
+        // even avoids clobbering a newer value another writer committed. The
+        // cache guard is released before conn is locked, preserving the strict
+        // conn→cache order (no cache→conn nesting anywhere).
         let dirty: Vec<PeerInfo> = {
             let cache = self.cache()?;
             let mut folded: Vec<PeerInfo> = Vec::with_capacity(peers.len());

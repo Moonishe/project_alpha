@@ -3124,9 +3124,9 @@ mod tests {
         save_messages(&mut conn, &(4..=6).map(message).collect::<Vec<_>>()).unwrap();
         trim_live_messages(&conn, 7, cap).unwrap();
         assert_eq!(live_ids(&conn), [2, 3, 4, 5, 6], "live == cap: nothing trimmed");
-        // The _except entry point has the same at-cap fast path: with a
-        // non-empty requested set, computing other_cap (cap - exempt) would
-        // otherwise delete a row the plain trim keeps.
+        // The _except entry point takes the same at-cap fast path: with live
+        // rows exactly at the cap the plain trim deletes nothing, so this one
+        // must not either (with or without an exempt span).
         trim_live_messages_except(&conn, 7, cap, &[message(5)]).unwrap();
         assert_eq!(live_ids(&conn), [2, 3, 4, 5, 6], "live == cap: _except trims nothing");
 
