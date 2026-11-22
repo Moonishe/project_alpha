@@ -1286,6 +1286,13 @@ fn sync_history_page_inner(
 /// (deleted = 1) are exempt — they can never be fetched again.
 const LIVE_MESSAGE_CAP: usize = 5000;
 
+/// Whether `count` LIVE rows fit `cap`. A plain `cap as i64` wraps a cap beyond
+/// `i64::MAX` into a negative bound (and `cap - 1` wraps the threshold too);
+/// `try_from` treats such a cap as unbounded, so the fast path trims nothing.
+fn live_count_fits(count: i64, cap: usize) -> bool {
+    i64::try_from(cap).map_or(true, |cap| count <= cap)
+}
+
 fn trim_live_messages_except(
     conn: &Connection,
     peer_id: i64,
@@ -1298,7 +1305,7 @@ fn trim_live_messages_except(
     // Fast path BEFORE building marks / counting exempt rows: when ALL live
     // rows fit the cap, live-minus-exempt <= cap-exempt = other_cap, so the
     // impl below would delete nothing. The early exit is conservative.
-    if live_message_count(conn, peer_id)? <= cap as i64 {
+    if live_count_fits(live_message_count(conn, peer_id)?, cap) {
         return Ok(());
     }
     let ids: Vec<String> = requested.iter().map(|row| row.id.to_string()).collect();
@@ -1323,7 +1330,7 @@ fn trim_live_messages_except(
 pub fn trim_live_messages(conn: &Connection, peer_id: i64, cap: usize) -> rusqlite::Result<()> {
     // Fast path: the whole live set already fits the budget, so there is
     // nothing to trim. Skips the OFFSET cap-1 threshold scan and the DELETE.
-    if live_message_count(conn, peer_id)? <= cap as i64 {
+    if live_count_fits(live_message_count(conn, peer_id)?, cap) {
         return Ok(());
     }
     trim_live_messages_impl(conn, peer_id, cap, "")
@@ -3099,6 +3106,11 @@ mod tests {
         save_messages(&mut conn, &(4..=6).map(message).collect::<Vec<_>>()).unwrap();
         trim_live_messages(&conn, 7, cap).unwrap();
         assert_eq!(live_ids(&conn), [2, 3, 4, 5, 6], "live == cap: nothing trimmed");
+        // The _except entry point has the same at-cap fast path: with a
+        // non-empty requested set, computing other_cap (cap - exempt) would
+        // otherwise delete a row the plain trim keeps.
+        trim_live_messages_except(&conn, 7, cap, &[message(5)]).unwrap();
+        assert_eq!(live_ids(&conn), [2, 3, 4, 5, 6], "live == cap: _except trims nothing");
 
         // Above the cap: exactly the oldest live rows beyond the cap go.
         save_messages(&mut conn, &[message(7), message(8)]).unwrap();
@@ -3116,6 +3128,23 @@ mod tests {
         assert_eq!(live_ids(&conn), [4, 5, 9, 10, 11], "exempt oldest span and newest others stay");
         assert!(get_message(&conn, 7, 6).is_none(), "non-exempt oldest rows are trimmed");
         assert!(get_message(&conn, 7, 1).unwrap().deleted, "anti-delete row untouched throughout");
+    }
+
+    /// A cap beyond `i64::MAX` must not wrap negative: on 64-bit the count
+    /// always fits, so the fast path keeps the whole live set.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_cap_beyond_i64_never_trims() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_messages(&mut conn, &[message(1), message(2)]).unwrap();
+
+        trim_live_messages(&conn, 7, usize::MAX).unwrap();
+        trim_live_messages_except(&conn, 7, usize::MAX, &[message(2)]).unwrap();
+
+        let mut remaining = ids(&load_messages(&conn, 7, None, 10).unwrap());
+        remaining.sort_unstable();
+        assert_eq!(remaining, [1, 2], "an unbounded cap keeps every live row");
     }
 
     #[test]

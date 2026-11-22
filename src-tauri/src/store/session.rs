@@ -223,15 +223,48 @@ impl SqliteSession {
     }
 
     fn store_peers(&self, peers: &[PeerInfo]) -> Result<()> {
-        // Phase 1 — cache lock ONLY, never conn. Drop peers whose merge would
-        // not change a persistent column. The cache holds write-through MERGED
-        // entries, so its `hash`/`subtype` match the DB row: a no-op merge here
-        // is a no-op write in phase 2. The cache guard is released before conn
-        // is locked, preserving the strict conn→cache order (no cache→conn
-        // nesting anywhere).
+        // Phase 1 — cache lock ONLY, never conn. First fold intra-batch
+        // duplicates per numeric id, then drop peers whose merge would not
+        // change a persistent column.
+        //
+        // Folding FIRST keeps the filter honest: the batch is judged against
+        // the cache as a whole, with last-Some-wins per field exactly like the
+        // sequential phase-2 merge. Filtering each copy separately could mark
+        // the first copy dirty and the last one clean, writing a value BASE's
+        // sequential merge would never have left behind.
+        //
+        // The cache holds write-through MERGED entries and normally matches the
+        // committed row; it can lag the DB for the short window where another
+        // writer has committed but has not yet filled the cache (the conn guard
+        // is held through that fill). Dropping a peer that merges clean against
+        // the lagging cache is still safe: writes only merge (or-assign), never
+        // remove, so the DB row already contains everything the cache holds and
+        // adding it again changes nothing. The clean drop merely refuses to add
+        // redundant information; it never deletes any. The cache guard is
+        // released before conn is locked, preserving the strict conn→cache
+        // order (no cache→conn nesting anywhere).
         let dirty: Vec<PeerInfo> = {
             let cache = self.cache()?;
-            peers
+            let mut folded: Vec<PeerInfo> = Vec::with_capacity(peers.len());
+            let mut slots: HashMap<i64, usize> = HashMap::new();
+            for peer in peers {
+                let Some(id) = peer.id().bot_api_dialog_id() else {
+                    // No numeric key to fold on (self-user sentinel): keep
+                    // every copy on the original path.
+                    folded.push(peer.clone());
+                    continue;
+                };
+                match slots.get(&id) {
+                    Some(&at) => {
+                        folded[at].extend_info(peer);
+                    }
+                    None => {
+                        slots.insert(id, folded.len());
+                        folded.push(peer.clone());
+                    }
+                }
+            }
+            folded
                 .iter()
                 .filter(|peer| {
                     let peer = *peer;
@@ -1273,9 +1306,70 @@ mod tests {
             .unwrap()
             .unwrap()
             .auth();
-        let cache_auth = session.peer_cached(user(1)).unwrap().unwrap().auth();
+        // Read the in-memory cache DIRECTLY: peer_cached falls through to the
+        // DB on a miss, which would mask a stale or empty cache.
+        let cache_auth = session
+            .cache()
+            .unwrap()
+            .peers
+            .get(&1)
+            .cloned()
+            .expect("the concurrent stores filled the peer cache")
+            .auth();
         assert_eq!(cache_auth, db_auth, "cache must not diverge from the committed row");
         assert_ne!(cache_auth, Some(PeerAuth::from_hash(5)), "a concurrent store won");
+    }
+
+    /// Intra-batch duplicates fold per id BEFORE the dirty filter, with
+    /// last-Some-wins exactly like the sequential phase-2 merge.
+    #[test]
+    fn intra_batch_duplicates_fold_before_the_dirty_filter() {
+        block_on(async {
+            let session = SqliteSession::load(store::open(":memory:").unwrap()).unwrap();
+            let seeded = PeerInfo::User {
+                id: 1,
+                auth: Some(PeerAuth::from_hash(5)),
+                bot: None,
+                is_self: None,
+            };
+            session.cache_peer(seeded.clone()).await.unwrap();
+            install_peer_write_counter(&session);
+
+            // The last copy restores the known hash: the folded batch is clean,
+            // so nothing is written and the cache keeps the seeded value.
+            session
+                .cache_peers(vec![
+                    PeerInfo::User { id: 1, auth: Some(PeerAuth::from_hash(11)), bot: None, is_self: None },
+                    seeded,
+                ])
+                .await
+                .unwrap();
+            assert_eq!(peer_write_count(&session), 0, "the folded batch is a no-op");
+            assert_eq!(
+                session.cache().unwrap().peers.get(&1).cloned().unwrap().auth(),
+                Some(PeerAuth::from_hash(5)),
+                "the last copy wins inside the batch"
+            );
+
+            // Complementary copies write ONCE with every field merged.
+            session
+                .cache_peers(vec![
+                    PeerInfo::User { id: 1, auth: None, bot: Some(true), is_self: None },
+                    PeerInfo::User { id: 1, auth: Some(PeerAuth::from_hash(21)), bot: None, is_self: None },
+                ])
+                .await
+                .unwrap();
+            assert_eq!(peer_write_count(&session), 1, "one folded write, not one per copy");
+            assert_eq!(
+                session.peer(user(1)).await.unwrap(),
+                Some(PeerInfo::User {
+                    id: 1,
+                    auth: Some(PeerAuth::from_hash(21)),
+                    bot: Some(true),
+                    is_self: None,
+                })
+            );
+        });
     }
 
     #[test]
@@ -1351,5 +1445,58 @@ mod tests {
                 ref_session.updates_state().await.unwrap()
             );
         });
+    }
+
+    /// Per-variant parity on a FRESH database each time. `Primary`/`Secondary`
+    /// hit the `UPDATE ... ; updated == 0` INSERT fallback because an empty
+    /// `update_state` has no row; `All` and `Channel` must match as well.
+    #[test]
+    fn write_update_state_in_tx_matches_store_update_state_per_variant() {
+        use grammers_session::types::{ChannelState, UpdatesState};
+        let variants: Vec<fn() -> UpdateState> = vec![
+            || {
+                UpdateState::All(UpdatesState {
+                    pts: 1,
+                    qts: 2,
+                    date: 3,
+                    seq: 4,
+                    channels: vec![ChannelState { id: 5, pts: 6 }],
+                })
+            },
+            || UpdateState::Primary { pts: 7, date: 8, seq: 9 },
+            || UpdateState::Secondary { qts: 10 },
+            || UpdateState::Channel { id: 11, pts: 12 },
+        ];
+        for (index, make) in variants.into_iter().enumerate() {
+            let ref_session = SqliteSession::load(store::open(":memory:").unwrap()).unwrap();
+            ref_session.store_update_state(make()).unwrap();
+
+            let db = store::open(":memory:").unwrap();
+            {
+                let mut conn = db.lock().unwrap();
+                let tx = conn.transaction().unwrap();
+                write_update_state_in_tx(&tx, &make()).unwrap();
+                tx.commit().unwrap();
+            }
+            let session = SqliteSession::load(db).unwrap();
+            let reference = block_on(async { ref_session.updates_state().await.unwrap() });
+            let shared = block_on(async { session.updates_state().await.unwrap() });
+            assert_eq!(shared, reference, "variant {index} must persist identically");
+        }
+
+        // Explicit INSERT-fallback check: Secondary over an EMPTY update_state
+        // reports updated == 0 and inserts the all-zero row carrying its qts.
+        let db = store::open(":memory:").unwrap();
+        {
+            let mut conn = db.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            write_update_state_in_tx(&tx, &UpdateState::Secondary { qts: 42 }).unwrap();
+            tx.commit().unwrap();
+        }
+        let session = SqliteSession::load(db).unwrap();
+        assert_eq!(
+            block_on(async { session.updates_state().await.unwrap() }),
+            UpdatesState { pts: 0, qts: 42, date: 0, seq: 0, channels: Vec::new() }
+        );
     }
 }
