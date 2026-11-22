@@ -258,9 +258,9 @@
     <!-- svelte-ignore a11y_media_has_caption -->
     <video bind:this={video} src={loopSrc} muted loop playsinline preload="auto" poster={src ?? undefined}></video>
   {:else if src}
-    <img {src} alt="" draggable="false" />
+    <img {src} alt="" draggable="false" decoding="async" />
   {:else if placeholder}
-    <img src={placeholder} alt="" draggable="false" />
+    <img src={placeholder} alt="" draggable="false" decoding="async" />
   {:else if failed}
     <span class="state">Не удалось загрузить</span>
   {:else if !wanted}

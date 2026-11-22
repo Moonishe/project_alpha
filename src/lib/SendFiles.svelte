@@ -154,7 +154,7 @@
     {#each files as file, index (index)}
       <div class="item" class:photo={!!previews[index] && asPhoto}>
         {#if previews[index]}
-          <img src={previews[index]} alt="" />
+          <img src={previews[index]} alt="" decoding="async" />
         {:else}
           <span class="icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="22" height="22"

@@ -234,6 +234,9 @@
   /** Unread chats per folder, for the tab badges. */
   const folderUnread = $derived.by(() => {
     const badges: Record<number, number> = {};
+    // Badges only ever count unread, unmuted chats: filter once up front
+    // instead of re-testing every dialog inside every folder.
+    const unreadDialogs = dialogs.filter((d) => d.unread > 0 && !d.muted);
     for (const f of folders) {
       // inFolder takes arrays, so the membership rules are inlined here with
       // Sets: one O(1) lookup per dialog instead of scanning include/exclude
@@ -260,7 +263,7 @@
         }
       };
       let count = 0;
-      for (const d of dialogs) if (d.unread > 0 && !d.muted && belongs(d)) count += 1;
+      for (const d of unreadDialogs) if (belongs(d)) count += 1;
       badges[f.id] = count;
     }
     return badges;

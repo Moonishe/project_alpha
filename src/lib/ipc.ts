@@ -366,12 +366,12 @@ export function presenceText(presence: Presence | null | undefined, now: number)
   }
   const seen = new Date(presence.at * 1000);
   const today = new Date(now * 1000);
-  const time = seen.toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" });
+  const time = timeFormatWithoutSeconds.format(seen);
   const yesterday = new Date(today);
   yesterday.setDate(today.getDate() - 1);
   if (seen.toDateString() === today.toDateString()) return `был(а) в ${time}`;
   if (seen.toDateString() === yesterday.toDateString()) return `был(а) вчера в ${time}`;
-  return `был(а) ${seen.toLocaleDateString("ru", { day: "2-digit", month: "2-digit", year: "2-digit" })}`;
+  return `был(а) ${shortDayFormat.format(seen)}`;
 }
 
 function plural(n: number, one: string, few: string, many: string): string {
