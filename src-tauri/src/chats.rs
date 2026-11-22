@@ -1184,10 +1184,16 @@ where
     // Attempt N's chunk writes run on the blocking pool and can still be in
     // flight when the attempt fails. Attempt N+1 truncates the SAME partial
     // (File::create), so those orphaned writes would land in the new file.
-    // Unlink the partial before every retry: the queued writes then target the
-    // orphaned file object, never the fresh partial. (Best-effort: a handle
-    // still open on Windows can refuse the unlink; File::create's truncate
-    // stays the second line of defence.)
+    // Before every retry: unlink the partial (the queued writes then target the
+    // orphaned inode/file object, never the fresh file) and immediately reserve
+    // the name again with `create_new`. The re-reservation is what keeps C18
+    // whole: unlinking alone would free the `.oxipart` name reserved by
+    // `reserve_path`, letting a concurrent save of the same name take the same
+    // final path and delete the winner's file on failure. Both steps are
+    // best-effort: std opens on Windows default to FILE_SHARE_DELETE, so the
+    // unlink usually succeeds; if a handle without it still blocks the unlink,
+    // `create_new` fails too and the name stays occupied by the old handle.
+    // `download_to`'s File::create then truncates this reserved placeholder.
     let first_attempt = std::sync::atomic::AtomicBool::new(true);
     let attempt = |source: S| {
         let retry = !first_attempt.swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -1196,6 +1202,10 @@ where
         async move {
             if retry {
                 let _ = std::fs::remove_file(&partial);
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&partial);
             }
             download.await
         }
@@ -2771,11 +2781,12 @@ mod recovery_tests {
         cleanup(&partial);
     }
 
-    /// Retry hardening: the failed attempt's partial is unlinked before the
-    /// next attempt starts, so an orphaned write from attempt N cannot land in
-    /// the file attempt N+1 creates.
+    /// Retry hardening: the failed attempt's partial is unlinked and the name
+    /// is immediately re-reserved with `create_new` (C18), so attempt N+1
+    /// starts from an empty reserved placeholder — never from attempt N's
+    /// bytes — while the `.oxipart` name stays owned by this download.
     #[tokio::test]
-    async fn a_retry_starts_from_a_clean_partial() {
+    async fn a_retry_re_reserves_a_clean_partial() {
         let partial = partial_file("retry-clean");
         let attempts = Cell::new(0);
         download_with_recovery(
@@ -2786,9 +2797,12 @@ mod recovery_tests {
                 let partial = partial.clone();
                 async move {
                     if source == "fresh" {
-                        assert!(
-                            !partial.exists(),
-                            "attempt N+1 must not inherit the failed attempt's partial"
+                        let len = std::fs::metadata(&partial)
+                            .expect("the retry re-reserves the partial name")
+                            .len();
+                        assert_eq!(
+                            len, 0,
+                            "the re-reserved partial is empty: no bytes of attempt N survive"
                         );
                         std::fs::write(&partial, b"retry bytes").unwrap();
                         Ok(())
@@ -2803,7 +2817,11 @@ mod recovery_tests {
         .await
         .expect("the refreshed retry succeeds");
         assert_eq!(attempts.get(), 2, "one initial attempt plus one retry");
-        assert_eq!(std::fs::read(&partial).unwrap(), b"retry bytes");
+        assert_eq!(
+            std::fs::read(&partial).unwrap(),
+            b"retry bytes",
+            "only the retry's bytes land: attempt N's orphaned bytes never reach the new file"
+        );
         cleanup(&partial);
     }
 
