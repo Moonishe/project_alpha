@@ -445,7 +445,9 @@ impl FileFlight {
             .callers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .last()
+            .iter()
+            .rev()
+            .find(|token| !token.is_cancelled())
             .map(Arc::clone);
         match token {
             Some(token) => {
@@ -4530,6 +4532,7 @@ impl Accounts {
             peer_id,
             message_id,
         };
+        let token = Arc::new(crate::download::CancelToken::new());
         let (flight, leader) = {
             let mut flights = self
                 .file_flights
@@ -4544,24 +4547,24 @@ impl Accounts {
             {
                 flights.remove(&key);
             }
-            match flights.get(&key) {
+            let (flight, leader) = match flights.get(&key) {
                 Some(flight) => (Arc::clone(flight), false),
                 None => {
                     let flight = Arc::new(FileFlight::new());
                     flights.insert(key.clone(), Arc::clone(&flight));
                     (flight, true)
                 }
-            }
+            };
+            flight
+                .active
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            flight
+                .callers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(Arc::clone(&token));
+            (flight, leader)
         };
-        flight
-            .active
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let token = Arc::new(crate::download::CancelToken::new());
-        flight
-            .callers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(Arc::clone(&token));
         FileCall {
             tg: self,
             key,
@@ -4655,6 +4658,7 @@ impl Accounts {
     /// account never stalls the caller. Never takes the manager lock. Covers
     /// the lazy (disk-only) slots; the LIVE connections are trimmed by
     /// `shrink_live_caches` — shrink_memory is per-connection.
+    #[cfg(test)]
     pub fn shrink_memory(&self) {
         shrink_caches(&self.data_dir);
     }
@@ -4780,6 +4784,7 @@ fn maintenance_conn(path: &Path) -> Option<rusqlite::Connection> {
 /// RAM wave 1: releases SQLite's clean page-cache pages on every account
 /// database. Best-effort — a busy or missing database is skipped and logged at
 /// debug, never an error. Takes no manager lock (see `maintenance_conn`).
+#[cfg(test)]
 fn shrink_caches(data_dir: &Path) {
     for slot in account_slots(data_dir) {
         let path = account_dir(data_dir, &slot).join(DB_FILE);
@@ -5228,6 +5233,32 @@ mod tests {
             "a reopened file must start a fresh download, not join a cancelled one"
         );
         drop(again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two rapid `cancel_one()` calls before the newest caller's `abandon()`
+    /// runs must withdraw the earlier active caller instead of cancelling the
+    /// same token twice, and a third call must return `false`.
+    #[test]
+    fn file_flight_rapid_cancel_one_withdraws_earlier_active_caller() {
+        let dir = tree("file-flight-rapid-cancel");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+
+        let first = tg.join_file_flight("111", 0, 7, 9);
+        let second = tg.join_file_flight("111", 0, 7, 9);
+        assert!(!first.token.is_cancelled());
+        assert!(!second.token.is_cancelled());
+
+        assert!(tg.cancel_download("111", 7, 9), "first cancel withdraws newest caller");
+        assert!(second.token.is_cancelled());
+        assert!(!first.token.is_cancelled());
+
+        assert!(tg.cancel_download("111", 7, 9), "second cancel withdraws earlier caller");
+        assert!(first.token.is_cancelled());
+
+        assert!(!tg.cancel_download("111", 7, 9), "third cancel finds no active callers");
+
+        drop((first, second));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

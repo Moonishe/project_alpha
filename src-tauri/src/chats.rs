@@ -177,7 +177,7 @@ pub async fn load_dialogs(
     // A full reconcile is valid only after the server iterator is exhausted.
     if let Err(err) = with_db(&db, |conn| {
         cache::save_dialogs_generation_page(conn, start, &rows, cursor.preserve_removed, cursor.unlimited_pins)?;
-        if cursor.unlimited_pins {
+        if cursor.unlimited_pins && !(done && start == 0) {
             // The window replaces its list with this page: reflect the
             // preserved DB pin state, or local pins vanish from the UI on
             // every full resync even though the store kept them.
@@ -474,7 +474,8 @@ pub async fn mark_read(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Resul
 /// frame), downloading it on first use.
 pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, message_id: i32) -> Result<String, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
-    let dir = tg.cache_dir_for(&handles.slot).join("messages");
+    let cache_root = tg.cache_dir_for(&handles.slot);
+    let dir = cache_root.join("messages");
     // The format is only known once the message is fetched, so look for both.
     for ext in ["jpg", "webp"] {
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
@@ -529,6 +530,7 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
             let _ = std::fs::remove_file(&path);
             return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
         }
+        maybe_trim_thumbnails(cache_root, path.clone());
         Ok(path_string(path))
     })
     .await
@@ -539,8 +541,8 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
 pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &str) -> Result<String, UiError> {
     let photo: i64 = photo_id.parse().map_err(|_| no_picture())?;
     let handles = crate::actions::handles_for_action(tg, slot).await?;
-    let path = tg
-        .cache_dir_for(&handles.slot)
+    let cache_root = tg.cache_dir_for(&handles.slot);
+    let path = cache_root
         .join("avatars")
         .join(format!("{peer_id}_{photo}.jpg"));
     if path.is_file() {
@@ -577,6 +579,7 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
             let _ = std::fs::remove_file(&path);
             return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
         }
+        maybe_trim_thumbnails(cache_root, path.clone());
         Ok(path_string(path))
     })
     .await
@@ -586,8 +589,8 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
 pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result<String, UiError> {
     let document_id: i64 = id.parse().map_err(|_| no_picture())?;
     let handles = crate::actions::handles_for_action(tg, slot).await?;
-    let path = tg
-        .cache_dir_for(&handles.slot)
+    let cache_root = tg.cache_dir_for(&handles.slot);
+    let path = cache_root
         .join("emoji")
         .join(format!("{document_id}.webp"));
     if path.is_file() {
@@ -626,6 +629,7 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
             let _ = std::fs::remove_file(&path);
             return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
         }
+        maybe_trim_thumbnails(cache_root, path.clone());
         Ok(path_string(path))
     })
     .await
@@ -986,6 +990,27 @@ const STALE_PART_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 
 /// that arrives mid-walk skips its trim (the next one catches up — a missed
 /// trim is harmless, the cache converges), so rapid downloads don't stack walks.
 static TRIM_RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Debounced thumbnail cache trimmer: runs every 64 newly written thumbnails
+/// (not on cache hits) on the blocking pool under `TRIM_RUNNING` so `messages/`,
+/// `avatars/`, and `emoji/` stay bounded without touching `deleted_media/`.
+fn maybe_trim_thumbnails(cache_root: std::path::PathBuf, keep: std::path::PathBuf) {
+    static THUMB_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let count = THUMB_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !count.is_multiple_of(64) {
+        return;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = match TRIM_RUNNING.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        trim_cache(&cache_root.join("messages"), MESSAGE_CACHE_LIMIT, &keep);
+        trim_cache(&cache_root.join("avatars"), AVATAR_CACHE_LIMIT, &keep);
+        trim_cache(&cache_root.join("emoji"), EMOJI_CACHE_LIMIT, &keep);
+    });
+}
 
 /// Deletes the least recently written files in `dir` until it holds at most
 /// `limit` bytes. `keep` (the file just fetched) is never deleted. In-flight

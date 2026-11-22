@@ -383,7 +383,7 @@
   // row once mounted; unmeasured rows use an estimate until they render.
   const EST_ROW_H = 72;
   const OVERSCAN_PX = 1200;
-  let rowHeights = $state(new Map<number, number>());
+  let rowHeights = $state.raw(new Map<number, number>());
   let winTop = $state(0);
   let winHeight = $state(800);
   const rowH = (key: number) => rowHeights.get(key) ?? EST_ROW_H;
@@ -850,6 +850,7 @@
   function forgetQuoteRows(ids: Iterable<number>) {
     let next: Map<number, Message> | null = null;
     for (const id of ids) {
+      quotePending.delete(id);
       if (!quoteRows.has(id)) continue;
       if (!next) next = new Map(quoteRows);
       next.delete(id);

@@ -43,24 +43,13 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
     }
 }
 
-/// RAM wave 1: asks every account database to release clean SQLite cache pages
-/// when the window minimizes or is destroyed to the tray. Two complementary
-/// passes, both best-effort and off the UI thread:
-/// - the disk-side maintenance pass (`Telegram::shrink_memory`) covers the lazy
-///   slots on the blocking pool and takes no manager lock;
-/// - the live pass (`Telegram::shrink_live_caches`) trims the connected
-///   accounts' OWN page caches — shrink_memory is per-connection, so the
-///   maintenance pass cannot reach them. Window events are synchronous while
-///   the manager lock is a tokio mutex, so the live pass runs in a spawned
-///   async task (which briefly clones the Db handles out of the lock, releases
-///   it, and only then locks each database on the blocking pool).
+/// RAM wave 1: asks every live account database to release clean SQLite cache
+/// pages when the window minimizes or is destroyed to the tray. Best-effort and
+/// off the UI thread: window events are synchronous while the manager lock is a
+/// tokio mutex, so this runs in a spawned async task (which briefly clones the
+/// Db handles out of the lock, releases it, and only then locks each database
+/// on the blocking pool).
 fn shrink_sqlite_caches<R: Runtime>(app: &tauri::AppHandle<R>) {
-    let disk_app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if let Some(tg) = disk_app.try_state::<crate::tg::Telegram>() {
-            tg.shrink_memory();
-        }
-    });
     let live_app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Some(tg) = live_app.try_state::<crate::tg::Telegram>() {
