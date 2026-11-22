@@ -685,11 +685,11 @@
         <!-- svelte-ignore a11y_media_has_caption -->
         <video src={full} controls autoplay></video>
       {:else if full && !viewerVideo}
-        <img src={full} alt="" />
+        <img src={full} alt="" decoding="async" />
       {:else if viewer.playable && !viewerError}
         <Progress done={viewerBytes} total={viewer.fileSize} size={84} />
       {:else if thumb}
-        <img src={thumb} alt="" />
+        <img src={thumb} alt="" decoding="async" />
       {:else}
         <Progress size={84} />
       {/if}
@@ -951,6 +951,10 @@
     padding: 8px 16px;
     min-width: 0;
     text-align: left;
+    /* Offscreen rows skip paint like .cell; auto remembers the rendered
+       height (56px is only the first estimate) so scrolling stays stable. */
+    content-visibility: auto;
+    contain-intrinsic-size: auto 56px;
   }
 
   button.item {

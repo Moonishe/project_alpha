@@ -18,7 +18,7 @@
 </script>
 
 {#if src}
-  <img {src} alt="" width={size} height={size} draggable="false" />
+  <img {src} alt="" width={size} height={size} draggable="false" decoding="async" />
 {:else}
   ✨
 {/if}

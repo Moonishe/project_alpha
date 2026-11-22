@@ -2908,7 +2908,7 @@
       <!-- svelte-ignore a11y_media_has_caption -->
       <video src={viewer.src} controls autoplay></video>
     {:else if viewer.src}
-      <img src={viewer.src} alt="" draggable="false" />
+      <img src={viewer.src} alt="" draggable="false" decoding="async" />
     {/if}
     {#if viewer.error}
       <p class="viewer-state error">{viewer.error}</p>

@@ -51,7 +51,7 @@
 
 <span class="avatar" style:width="{size}px" style:height="{size}px" style:background={color}>
   {#if src}
-    <img {src} alt="" draggable="false" />
+    <img {src} alt="" draggable="false" decoding="async" />
   {:else if saved}
     <svg viewBox="0 0 24 24" width={size * 0.5} height={size * 0.5} aria-hidden="true">
       <path fill="#fff" d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z" />

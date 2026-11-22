@@ -173,7 +173,7 @@
     ></video>
   {:else if poster}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-    <img src={poster} alt="" draggable="false" onclick={toggle} />
+    <img src={poster} alt="" draggable="false" decoding="async" onclick={toggle} />
   {:else}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div class="round-empty" onclick={toggle}></div>
