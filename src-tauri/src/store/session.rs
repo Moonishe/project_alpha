@@ -771,6 +771,16 @@ mod tests {
                 .map(|id| PeerInfo::User { id, auth: None, bot: None, is_self: None })
                 .collect();
             session.cache_peers(peers).await.unwrap();
+            // Proof that the next lookup really takes the database path: the
+            // evicted id is absent from memory BEFORE the call (a lookup that
+            // hit the cache would prove nothing).
+            {
+                let cache = session.cache().unwrap();
+                assert!(
+                    !cache.peers.contains_key(&1),
+                    "the oldest peer must be evicted from the in-memory cache"
+                );
+            }
             // The evicted peer is gone from the in-memory cache, but a lookup
             // transparently re-resolves it from the indexed database read.
             let found = session.peer(user(1)).await.unwrap();

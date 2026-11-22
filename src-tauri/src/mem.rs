@@ -54,10 +54,17 @@ fn window_visible<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
 /// between the check and the await cannot be lost; if the window appeared in
 /// that gap the re-check skips the await entirely.
 async fn pause_until_wake<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    let notified = WAKE.notified();
+    pause_on(&WAKE, || window_visible(app)).await;
+}
+
+/// The runtime-free core of `pause_until_wake`: parks on `notify` unless
+/// `visible` reports the window back already. Split out so tests can pin the
+/// enable-before-check ordering and the no-timer park without a Tauri app.
+async fn pause_on(notify: &tokio::sync::Notify, visible: impl Fn() -> bool) {
+    let notified = notify.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
-    if !window_visible(app) {
+    if !visible() {
         notified.await;
     }
 }
@@ -120,18 +127,34 @@ struct TreeProbe {
 /// unless it went stale. The combined probe still reads the per-pid counters
 /// fresh every tick — only the snapshot + walk are cached.
 fn usage_cached(cached: &mut Option<(std::time::Instant, Vec<u32>)>) -> Option<MemInfo> {
+    usage_cached_with(cached, imp::probe, imp::build_tree)
+}
+
+/// `usage_cached` over injected probe/build steps, so tests can pin which tree
+/// each tick measures without a real process snapshot.
+fn usage_cached_with(
+    cached: &mut Option<(std::time::Instant, Vec<u32>)>,
+    probe: impl Fn(&[u32]) -> TreeProbe,
+    build: impl Fn() -> Option<Vec<u32>>,
+) -> Option<MemInfo> {
     if let Some((built, pids)) = cached {
-        let probe = imp::probe(pids);
-        if !needs_resnapshot(built.elapsed(), pids, &probe.alive) {
-            return probe.memory;
+        // Aged out: a fresh snapshot is due whatever liveness says, so skip the
+        // old tree's probe entirely — its memory figure is about to be
+        // discarded and only its liveness mattered. An old tree is therefore
+        // never measured on the rebuild tick.
+        if built.elapsed() < TREE_REWALK_EVERY {
+            let probed = probe(pids);
+            if !needs_resnapshot(built.elapsed(), pids, &probed.alive) {
+                return probed.memory;
+            }
         }
     }
     // Stale (aged out or a cached process died) or first run: rebuild from a
     // full snapshot and probe the fresh tree.
-    let pids = imp::build_tree()?;
-    let probe = imp::probe(&pids);
+    let pids = build()?;
+    let probed = probe(&pids);
     *cached = Some((std::time::Instant::now(), pids));
-    probe.memory
+    probed.memory
 }
 
 /// Pure decision for `usage_cached`: the cached tree must be rebuilt from a
@@ -393,6 +416,94 @@ mod tests {
         // A cached process died: rebuild at once, without waiting 30 s.
         let alive: HashSet<u32> = [1, 3].into_iter().collect();
         assert!(needs_resnapshot(std::time::Duration::from_secs(1), &known, &alive));
+    }
+
+    /// An aged-out tree is never measured: the rebuild is due regardless, so
+    /// only the fresh tree reaches the probe and supplies the figure.
+    #[test]
+    fn rebuild_tick_skips_the_aged_tree_probe() {
+        use std::cell::RefCell;
+
+        let fresh = vec![std::process::id()];
+        let aged = std::time::Instant::now()
+            .checked_sub(TREE_REWALK_EVERY)
+            .expect("the clock can express 30 s ago");
+        let mut cached = Some((aged, vec![10u32, 11]));
+        let probed: RefCell<Vec<Vec<u32>>> = RefCell::new(Vec::new());
+        let info = usage_cached_with(
+            &mut cached,
+            |pids| {
+                probed.borrow_mut().push(pids.to_vec());
+                TreeProbe {
+                    alive: pids.iter().copied().collect(),
+                    memory: Some(MemInfo { bytes: 42, processes: 1 }),
+                }
+            },
+            || Some(fresh.clone()),
+        );
+        assert_eq!(
+            probed.into_inner(),
+            vec![fresh],
+            "only the fresh tree is probed on a rebuild tick"
+        );
+        assert_eq!(info.expect("the fresh probe supplies the figure").bytes, 42);
+        assert_eq!(cached.expect("the fresh tree replaces the aged one").1, vec![std::process::id()]);
+    }
+
+    /// `pause_on` must park with no timer until a wake, and the wake must leave
+    /// the park.
+    #[tokio::test]
+    async fn pause_on_parks_without_a_timer_until_woken() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let woken = Arc::new(AtomicBool::new(false));
+        let (task_notify, task_woken) = (Arc::clone(&notify), Arc::clone(&woken));
+        let task = tokio::spawn(async move {
+            pause_on(&task_notify, || false).await;
+            task_woken.store(true, Ordering::SeqCst);
+        });
+        // No timer may finish it: only a wake does.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!woken.load(Ordering::SeqCst), "the park must not time out");
+        notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("a wake leaves the park")
+            .unwrap();
+        assert!(woken.load(Ordering::SeqCst));
+    }
+
+    /// A wake that arrives between `enable` and the visibility re-check is not
+    /// lost: the closure fires the signal and reports "not visible", and the
+    /// parked await must return at once.
+    #[tokio::test]
+    async fn pause_on_keeps_a_wake_that_lands_during_the_recheck() {
+        use std::time::Duration;
+
+        let notify = tokio::sync::Notify::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            pause_on(&notify, || {
+                notify.notify_waiters();
+                false
+            }),
+        )
+        .await
+        .expect("the re-check signal must wake the already-enabled waiter");
+    }
+
+    /// Visible already: no signal is needed, so the call returns immediately.
+    #[tokio::test]
+    async fn pause_on_does_not_park_when_visible() {
+        use std::time::Duration;
+
+        let notify = tokio::sync::Notify::new();
+        tokio::time::timeout(Duration::from_secs(1), pause_on(&notify, || true))
+            .await
+            .expect("a visible window skips the await");
     }
 
     #[cfg(any(windows, target_os = "linux"))]

@@ -106,9 +106,11 @@ fn set_low_memory<R: Runtime>(_webview: &tauri::WebviewWindow<R>, _low: bool) {}
 /// while the window is minimized or closed to the tray. Both working-set
 /// limits at (SIZE_T)-1 is the standard "trim the working set to zero" hint;
 /// the OS faults pages back in transparently when they are touched again.
-/// Best-effort: a failed trim just leaves the pages resident.
+/// Best-effort: a failed trim just leaves the pages resident. Returns whether
+/// the call was accepted, so the smoke test can pin the Win32 contract.
 #[cfg(windows)]
-fn trim_host_working_set() {
+fn trim_host_working_set() -> bool {
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -117,9 +119,28 @@ fn trim_host_working_set() {
     let trimmed =
         unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0) };
     if trimmed == 0 {
-        tracing::debug!("working-set trim failed; pages stay resident");
+        // GetLastError is only meaningful right after the failed call.
+        let code = unsafe { GetLastError() };
+        tracing::debug!("working-set trim failed (error {code}); pages stay resident");
     }
+    trimmed != 0
 }
 
 #[cfg(not(windows))]
 fn trim_host_working_set() {}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::trim_host_working_set;
+
+    /// Smoke: the current process is a valid target for the trim hint, so the
+    /// call must be accepted (a non-zero BOOL). The figure itself is not
+    /// asserted — the OS may trim lazily.
+    #[test]
+    fn trim_host_working_set_succeeds_for_this_process() {
+        assert!(
+            trim_host_working_set(),
+            "SetProcessWorkingSetSizeEx must accept the current process pseudo-handle"
+        );
+    }
+}

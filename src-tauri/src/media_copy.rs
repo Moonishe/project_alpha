@@ -584,6 +584,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Windows counterpart of the inode check above: the preserved file must
+    /// share its data with the cache original through an NTFS hard link.
+    /// `GetFileInformationByHandle` proves it — the two names expose the same
+    /// volume/file index and the file has more than one link. The copy fallback
+    /// would keep the index distinct (nNumberOfLinks stays 1).
+    #[cfg(windows)]
+    #[test]
+    fn preserved_file_is_a_hard_link_on_windows() {
+        use std::mem::zeroed;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+
+        fn info(path: &Path) -> BY_HANDLE_FILE_INFORMATION {
+            let file = std::fs::File::open(path).unwrap();
+            // SAFETY: the handle is open for the duration of the call and the
+            // out-struct is a properly sized, zeroed BY_HANDLE_FILE_INFORMATION.
+            unsafe {
+                let mut out: BY_HANDLE_FILE_INFORMATION = zeroed();
+                let ok = GetFileInformationByHandle(file.as_raw_handle() as _, &mut out);
+                assert_ne!(ok, 0, "GetFileInformationByHandle failed for {}", path.display());
+                out
+            }
+        }
+
+        let dir = temp_cache("win-hardlink");
+        let source = dir.join("files").join("7_5.mp4");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"immutable cached media bytes").unwrap();
+
+        // The temp volume must support hard links (NTFS). On FAT/exFAT the
+        // preserve path falls back to the copy by design, so there is nothing
+        // to assert about linking there — say so instead of failing.
+        let probe = dir.join("probe.link");
+        if std::fs::hard_link(&source, &probe).is_err() {
+            eprintln!(
+                "skip: {} does not support hard links; preserve falls back to copy",
+                dir.display()
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        std::fs::remove_file(&probe).unwrap();
+
+        let preserved = preserve_from_cache(&dir, 7, 5).expect("the cached file is preserved");
+        let original = info(&source);
+        let link = info(&preserved);
+        assert_eq!(original.dwVolumeSerialNumber, link.dwVolumeSerialNumber);
+        assert_eq!(original.nFileIndexHigh, link.nFileIndexHigh);
+        assert_eq!(original.nFileIndexLow, link.nFileIndexLow);
+        assert!(
+            link.nNumberOfLinks > 1,
+            "preserve must hard-link the cache file, not copy it ({} link(s))",
+            link.nNumberOfLinks
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn batched_candidate_lookup_filters_a_mixed_batch() {
         let db = store::open(":memory:").unwrap();
