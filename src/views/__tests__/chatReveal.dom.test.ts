@@ -1,0 +1,77 @@
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/core", async () => {
+  const mock = await import("../../lib/test-setup/tauri");
+  return mock.tauriCoreMock();
+});
+
+import { click, maybeMessageElement, mountChat, query, settle } from "../../lib/test-setup/chat";
+import { makeMessage } from "../../lib/test-setup/fixtures";
+
+// happy-dom has no layout: scrollIntoView is an inert stub and scrollTop stays
+// 0, so after revealMessage's onscroll() the window snaps back to the top. The
+// target row is therefore mounted only TRANSIENTLY (winTop = layout.cum[index]
+// → flushSync). Capture the element scrollLoadedMessage scrolls to: it can only
+// exist in the DOM if the re-window mounted it, which proves winTop was set.
+function captureScrollTargets(): HTMLElement[] {
+  const captured: HTMLElement[] = [];
+  vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: HTMLElement) {
+    captured.push(this);
+  });
+  return captured;
+}
+
+describe("Chat reveal without full-list mount (T3.2)", () => {
+  it("re-windows to mount a quote target that is outside the current window", async () => {
+    const many = Array.from({ length: 120 }, (_, i) => makeMessage(i + 1, { text: `m${i}` }));
+    // An early, in-window holder quotes a deep target (id 100, index 99).
+    many[1] = makeMessage(2, { text: "holder", replyToId: 100 });
+    mountChat({ slot: "111", cached: many });
+    await settle();
+
+    // The deep target is not mounted by the bounded initial window.
+    expect(maybeMessageElement(100)).toBeNull();
+    expect(maybeMessageElement(2)).not.toBeNull();
+
+    const captured = captureScrollTargets();
+    click('.message[data-key="2"] .quote');
+    await settle();
+
+    const target = captured.find((el) => el.getAttribute("data-key") === "100");
+    expect(target).toBeDefined();
+    // scrollLoadedMessage flashed the mounted row: the reveal succeeded.
+    expect(target?.classList.contains("flash")).toBe(true);
+    expect(query(".reveal-state")).toBeNull();
+  });
+
+  it("resolves a quote to the 2nd album photo by parts, not the row key", async () => {
+    const many = Array.from({ length: 120 }, (_, i) => makeMessage(i + 1, { text: `m${i}` }));
+    // ids 100/101/102 form one album row keyed by the FIRST part (100).
+    for (const id of [100, 101, 102]) {
+      many[id - 1] = makeMessage(id, {
+        text: "",
+        kind: "photo",
+        groupedId: "album-1",
+        imageW: 800,
+        imageH: 600,
+      });
+    }
+    // The holder quotes the SECOND part (101): it.key !== 101, only parts match.
+    many[1] = makeMessage(2, { text: "holder", replyToId: 101 });
+    mountChat({ slot: "111", cached: many });
+    await settle();
+
+    // The album row (key 100) is deep and unmounted initially.
+    expect(query('.message[data-key="100"]')).toBeNull();
+
+    const captured = captureScrollTargets();
+    click('.message[data-key="2"] .quote');
+    await settle();
+
+    // targetIndex matched parts.some(p => p.id === 101) → the album row key 100.
+    const target = captured.find((el) => el.getAttribute("data-key") === "100");
+    expect(target).toBeDefined();
+    expect(target?.classList.contains("flash")).toBe(true);
+    expect(query(".reveal-state")).toBeNull();
+  });
+});
