@@ -497,6 +497,12 @@ impl FileCall<'_> {
         {
             // Last interest gone: THIS is the real cancellation.
             self.flight.cancel.cancel();
+            // A doomed flight must leave the registry at once: a fresh request
+            // for the same key (viewer closed and reopened) must start its own
+            // download instead of joining this cancelled one and inheriting its
+            // CANCELLED. Existing waiters hold their own Arc and still observe
+            // the published outcome.
+            self.tg.remove_file_flight(&self.key, &self.flight);
         }
     }
 
@@ -2604,7 +2610,10 @@ impl Accounts {
     /// Registers (or replaces) the cancel token of one viewer download. A
     /// re-request of the same file gets a FRESH token: the previous attempt
     /// keeps its own and still finishes or times out, while `cancel_download`
-    /// always names the latest attempt.
+    /// always names the latest attempt. Test-only since 4.1: the live path is
+    /// the per-caller token inside `FileFlight`; the registry survives for the
+    /// cancel-registry unit test and as the legacy fallback shape.
+    #[cfg(test)]
     pub fn register_download(
         &self,
         slot: &str,
@@ -2621,7 +2630,9 @@ impl Accounts {
 
     /// Drops the registry entry when a download ends, but only if it still
     /// names THIS attempt: a newer registration must survive the old one's
-    /// cleanup (the same ptr_eq rule as the dialog cursors).
+    /// cleanup (the same ptr_eq rule as the dialog cursors). Test-only since
+    /// 4.1, matching `register_download`.
+    #[cfg(test)]
     pub fn finish_download(
         &self,
         slot: &str,
@@ -4511,6 +4522,15 @@ impl Accounts {
                 .file_flights
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A cancelled flight is doomed even before the leader observes the
+            // shared token; a new request must start a fresh transfer instead
+            // of joining it and inheriting its CANCELLED result.
+            if flights
+                .get(&key)
+                .is_some_and(|flight| flight.cancel.is_cancelled())
+            {
+                flights.remove(&key);
+            }
             match flights.get(&key) {
                 Some(flight) => (Arc::clone(flight), false),
                 None => {
@@ -5173,6 +5193,27 @@ mod tests {
         );
         // `tg` is declared first, so it outlives the FileCalls borrowed from it.
         drop((old, new));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fresh request after the last caller left must NOT join the doomed,
+    /// cancelled flight: it starts its own download (closing and reopening the
+    /// viewer could otherwise inherit the old CANCELLED silently).
+    #[test]
+    fn a_cancelled_flight_is_not_joined_by_a_fresh_request() {
+        let dir = tree("file-flight-reopen");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let first = tg.join_file_flight("111", 0, 5, 6);
+        assert!(first.is_leader(), "the first caller leads");
+        // Dropping the only call is the last interest leaving: the shared
+        // token flips and the registry entry is evicted with it.
+        drop(first);
+        let again = tg.join_file_flight("111", 0, 5, 6);
+        assert!(
+            again.is_leader(),
+            "a reopened file must start a fresh download, not join a cancelled one"
+        );
+        drop(again);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
