@@ -793,7 +793,14 @@ pub async fn cached_message(
 ) -> Result<Option<crate::store::chats::MessageRow>, UiError> {
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
     chats::with_db(&handles.db, |conn| {
-        crate::store::chats::get_message_checked(conn, peer_id, message_id)
+        let mut row = crate::store::chats::get_message_checked(conn, peer_id, message_id)?;
+        // A reply quote draws only the snippet: drop the fat base64 placeholder
+        // before the row is serialized into the IPC payload. The message list
+        // (cached_history) keeps its stripped placeholder.
+        if let Some(row) = row.as_mut() {
+            row.stripped = None;
+        }
+        Ok(row)
     })
 }
 
