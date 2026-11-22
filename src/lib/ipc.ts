@@ -897,6 +897,8 @@ export function videoInfo(file: File): Promise<string> {
 
 const MESSAGES: Record<string, string> = {
   REACTION_INVALID: "В этом чате такая реакция недоступна.",
+  REACTIONS_TOO_MANY: "Слишком много разных реакций на это сообщение.",
+  PREMIUM_ACCOUNT_REQUIRED: "Для этой реакции нужен Telegram Premium.",
   KEYS_INVALID: "Проверьте ключи: api_id — число, api_hash — 32 символа (0–9, a–f).",
   API_ID_INVALID: "Telegram не принял эти api_id / api_hash. Проверьте их и введите заново.",
   API_ID_PUBLISHED_FLOOD: "Этот api_id ограничен Telegram. Нужен другой ключ.",

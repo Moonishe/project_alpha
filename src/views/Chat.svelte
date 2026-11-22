@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, flushSync, onDestroy } from "svelte";
   import { allowedLinkHref } from "../lib/richText";
+  import { EST_ROW_H, OVERSCAN_PX } from "../lib/windowing";
   import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
     api,
@@ -11,6 +12,7 @@
     describeError,
     deletedMediaUrl,
     dialogTitle,
+    errorCode,
     formatDay,
     formatCount,
     formatDuration,
@@ -168,6 +170,9 @@
   });
   /** AyuMode spy: when the other side last read our messages here. */
   let readAt = $state<number | null>(null);
+  /** Live watermark of OUR messages read by the other side. The dialog prop
+   *  can lag: a chat opened from search starts as a stub with readOutbox 0. */
+  let readBox = $state(0);
   let loading = $state(true);
   let loadingOlder = $state(false);
   /** The server has nothing older than what is shown. */
@@ -381,8 +386,6 @@
   // depth. Only items intersecting the viewport (+overscan) are mounted; the
   // rest are represented by measured-height spacers. Heights are measured per
   // row once mounted; unmeasured rows use an estimate until they render.
-  const EST_ROW_H = 72;
-  const OVERSCAN_PX = 1200;
   let rowHeights = $state.raw(new Map<number, number>());
   let winTop = $state(0);
   let winHeight = $state(800);
@@ -998,6 +1001,11 @@
     const job = startAccountJob(accountSlot);
     if (!jobLive(job)) return;
     const old = target.reactions;
+    // Both sides carry the server's own emoticon form (pills via chats::reactions,
+    // picker via allowed_reactions), so character-wise equality is exact —
+    // U+FE0F never differs between them (the FE0F spelling does not occur in
+    // the server's reaction dictionaries today; `react` strips it on send
+    // anyway, see actions.rs).
     const next = old.some((r) => r.mine && r.emoji === emoji) ? "" : emoji;
     const version = (reactionVersions.get(target.id) ?? 0) + 1;
     reactionVersions.set(target.id, version);
@@ -1015,7 +1023,23 @@
     api.react(peerId, target.id, next, accountSlot).catch((err) => {
       if (!jobLive(job) || reactionVersions.get(target.id) !== version) return;
       set(old);
-      error = describeError(err);
+      // A rejected reaction is a small, recoverable miss (a premium-only or
+      // custom pill, a chat that forbids it): a red banner used to stay under
+      // the composer until the next send. Other failures keep the banner.
+      const code = errorCode(err);
+      if (
+        code === "PREMIUM_ACCOUNT_REQUIRED" ||
+        code === "REACTIONS_TOO_MANY" ||
+        code === "REACTION_INVALID"
+      ) {
+        // These codes describe limits on ADDING a reaction. A failed removal
+        // (next === "", usually "already gone") is already undone by the
+        // rollback above, so it stays quiet instead of showing an unrelated
+        // "too many reactions" toast for an un-react action.
+        if (next) showToast(describeError(err));
+      } else {
+        error = describeError(err);
+      }
     });
   }
 
@@ -1135,6 +1159,10 @@
   /** While selecting, a click anywhere on a bubble toggles it instead. */
   function selectClick(event: MouseEvent, item: Item) {
     if (!selecting) return;
+    // The "изменено" badge opens the revisions panel in any mode. This runs on
+    // the capture phase, BEFORE the button's own handler, so stopPropagation
+    // inside that handler could not have prevented the toggle.
+    if ((event.target as Element | null)?.closest(".edited-btn")) return;
     event.preventDefault();
     event.stopPropagation();
     toggleSelect(item);
@@ -1261,6 +1289,10 @@
 
   /** Opens the archived previous versions of an edited message. */
   async function openRevisions(message: Message) {
+    // A second click on the same badge must not restart message_revisions
+    // while it is still loading: the first result would be dropped by
+    // identity below. Another message intentionally restarts the overlay.
+    if (revisionsOverlay?.loading && revisionsOverlay.messageId === message.id) return;
     const job = { messageId: message.id, items: [] as Revision[], loading: true, error: "" };
     revisionsOverlay = job;
     try {
@@ -1447,6 +1479,52 @@
     unseen = 0;
   }
 
+  /** First index of the row that carries `id` (albums: any part, as in
+   *  revealMessage), or -1 when it is not in the loaded page. */
+  function rowIndexOf(id: number): number {
+    return items.findIndex((item) => item.key === id || item.parts.some((part) => part.id === id));
+  }
+
+  /** The id of the first unread incoming row of `rows` (oldest first): the
+   *  last `unread` incoming rows are the unread ones, so the anchor is their
+   *  oldest — the message the divider is drawn before. */
+  function unreadAnchorId(rows: Message[], unread: number): number | null {
+    if (unread <= 0) return null;
+    const incoming = rows.filter((message) => !message.outgoing);
+    if (incoming.length === 0) return null;
+    return incoming[Math.max(0, incoming.length - unread)].id;
+  }
+
+  /** Re-bases the render window on the unread divider and scrolls there
+   *  WITHOUT requiring the row to be mounted: the divider usually sits far
+   *  above the current window, where querySelector finds nothing. The model
+   *  offset mounts it first, then the real element position refines it. */
+  async function scrollToUnread(job: AccountJob) {
+    await tick();
+    if (destroyed || !jobLive(job) || !scroller) return;
+    const index = unreadFrom === null ? -1 : rowIndexOf(unreadFrom);
+    if (index < 0) return; // Not in the loaded page: keep the current position.
+    const offset = Math.max(0, layout.cum[index] - 12);
+    winTop = offset;
+    flushSync();
+    if (!jobLive(job) || !scroller) return;
+    // The row is mounted now. Its measured position also includes the day pill
+    // above the divider and the real row heights (the model estimates rows it
+    // has never measured), so prefer it when there is one.
+    // Invariant: offsetTop reads against the divider's offsetParent —
+    // .scroll-area (position: relative), not the scroller — and that only
+    // matches scrollTop while .messages keeps no margin/border/position of
+    // its own. happy-dom reports offsetTop = 0, hence the measured > 0 guard:
+    // without a real measurement the model offset (cum[index] - 12) is kept.
+    const divider = content?.querySelector<HTMLElement>(".unread-divider");
+    const measured = divider ? divider.offsetTop - 12 : 0;
+    scroller.scrollTop = divider && measured > 0 ? measured : offset;
+    winTop = scroller.scrollTop;
+    winHeight = scroller.clientHeight || winHeight;
+    atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < BOTTOM_MARGIN;
+    if (atBottom) unseen = 0;
+  }
+
   // An account switch unmounts this chat; in-flight async work must not keep
   // calling the API under the NEW active account (a cross-account read/send).
   let destroyed = false;
@@ -1524,10 +1602,15 @@
       },
       () => {},
     );
-    if (dialog.kind === "user" && jobLive(job)) {
+    // Ticks are drawn in user and group chats; chat_receipts is a local
+    // mirror of the readOutbox events, so a stub dialog (opened from search)
+    // can seed the watermark without waiting for a live event.
+    if ((dialog.kind === "user" || dialog.kind === "group") && jobLive(job)) {
       api.chatReceipts(peerId, 1, accountSlot).then(
         (list) => {
-          if (jobLive(job)) readAt = list[0]?.at ?? null;
+          if (!jobLive(job)) return;
+          readAt = list[0]?.at ?? null;
+          readBox = Math.max(readBox, list[0]?.maxId ?? 0);
         },
         () => {},
       );
@@ -1553,7 +1636,12 @@
       const cached = await api.cachedHistory(peerId, null, PAGE, accountSlot);
       if (!jobLive(job)) return;
       messages = cached.reverse();
-      await scrollToBottom(job);
+      // With unread messages the first painted frame must already sit on the
+      // divider: jumping to the bottom here made the view hop once the fresh
+      // page landed (and left the divider row outside the render window).
+      unreadFrom = unreadAnchorId(messages, dialog.unread);
+      if (unreadFrom !== null) await scrollToUnread(job);
+      else await scrollToBottom(job);
       if (!jobLive(job)) return;
     } catch {
       // The cache is only a head start; the network load below reports errors.
@@ -1568,20 +1656,15 @@
       headRefreshPending = false;
       reachedStart = fresh.length < PAGE;
       // With unread messages, start at the first of them, as Telegram does.
-      const incoming = fresh.filter((message) => !message.outgoing);
-      if (dialog.unread > 0 && incoming.length > 0) {
-        unreadFrom = incoming[Math.max(0, incoming.length - dialog.unread)].id;
-      }
-      if (unreadFrom !== null && dialog.unread < incoming.length + 1) {
-        await tick();
-        if (!jobLive(job)) return;
-        const divider = content?.querySelector<HTMLElement>(".unread-divider");
-        if (divider && scroller) {
-          scroller.scrollTop = divider.offsetTop - 12;
-          atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < BOTTOM_MARGIN;
-        } else {
-          await scrollToBottom(job);
-        }
+      unreadFrom = unreadAnchorId(messages, dialog.unread);
+      if (unreadFrom !== null) {
+        // unread >= one page: the true first unread is older than the loaded
+        // page. scrollToUnread keeps the current (cache) position then; the
+        // old guard `dialog.unread < incoming.length + 1` jumped to the bottom.
+        // Compromise: unread rows above the anchor stay undivided/unmarked
+        // until loadOlder pulls them in; shifting the anchor under the cursor
+        // would be more confusing (pinned by the chatOpen test, unread = 41).
+        await scrollToUnread(job);
       } else {
         await scrollToBottom(job);
       }
@@ -1942,7 +2025,14 @@
     let read = false;
     for (const event of events) {
       if (event.type === "readOutbox" && event.peerId === peerId) {
-        readAt = Math.floor(Date.now() / 1000);
+        readBox = Math.max(readBox, event.maxId);
+        // "Прочитано только что" is claimed only when nothing is known yet:
+        // not during the initial load (getPeerDialogs replays ReadOutbox for
+        // every chat), and not over a receipts/historic timestamp — a "read
+        // yesterday" line beats stamping a long-known read with the live
+        // moment. Also guards the reconnect-prefetch path (Main.prefetch →
+        // history head → ReadOutbox) that arrives with loading === false.
+        if (readAt === null && !loading) readAt = Math.floor(Date.now() / 1000);
       } else if (event.type === "readInbox" && event.peerId === peerId) {
         unseen = event.stillUnread;
       } else if (event.type === "upload") {
@@ -2144,7 +2234,7 @@
 
 {#snippet ticks(message: Message)}
   {#if message.outgoing && (dialog.kind === "user" || dialog.kind === "group")}
-    {@const read = message.id <= dialog.readOutbox}
+    {@const read = message.id <= Math.max(dialog.readOutbox, readBox)}
     <svg
       class="ticks"
       class:read
@@ -2157,6 +2247,20 @@
       {#if read}<path d="M8 10l6.5-8" />{/if}
     </svg>
   {/if}
+{/snippet}
+
+{#snippet editedMark(message: Message)}
+  {#if message.edited}<button
+      class="edited-btn"
+      type="button"
+      title="История правок"
+      aria-label="История правок"
+      onclick={(event) => {
+        // The row toggles selection on the capture phase: keep the click here.
+        event.stopPropagation();
+        openRevisions(message);
+      }}>изменено</button
+    > · {/if}
 {/snippet}
 
 {#snippet fwdHeader(message: Message)}
@@ -2443,7 +2547,7 @@
               <span class="poll-total">Проголосовало: {formatCount(poll.totalVoters)}</span>
             {/if}
             <span class="meta"
-              >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+              >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{@render editedMark(message)}{formatTime(message.date)}{@render ticks(message)}</span
             >
           </div>
         {:else}
@@ -2673,16 +2777,16 @@
                       {/each}
                     </div>
                     <span class="meta"
-                      >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+                      >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{@render editedMark(message)}{formatTime(message.date)}{@render ticks(message)}</span
                     >
                   </div>
                 {:else}<span class="meta"
-                  >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+                  >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{@render editedMark(message)}{formatTime(message.date)}{@render ticks(message)}</span
                 >{/if}
               </div>
             {:else}
               <span class="meta"
-                >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{message.edited ? "изменено · " : ""}{formatTime(message.date)}{@render ticks(message)}</span
+                >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{@render editedMark(message)}{formatTime(message.date)}{@render ticks(message)}</span
               >
             {/if}
           </div>
@@ -2886,7 +2990,7 @@
       {:else if revisionsOverlay.error}
         <p class="revisions-note error">{revisionsOverlay.error}</p>
       {:else if revisionsOverlay.items.length === 0}
-        <p class="revisions-note">Сохранённых версий пока нет — история пополняется при новых правках.</p>
+        <p class="revisions-note">Сохранённых версий нет. Правки, сделанные до того, как сообщение попало в локальный кэш, не сохраняются — новые правки появятся здесь.</p>
       {:else}
         <div class="revisions-list">
           {#each revisionsOverlay.items as revision, index (index)}
@@ -2980,10 +3084,14 @@
 
 <style>
   .chat {
+    /* Painted once on the window-sized box: the pinned bar and the search
+       bar shrink the scroll area, and a background on it would re-anchor the
+       pattern and re-scale the gradients on every show/hide. */
     position: relative;
     height: 100%;
     display: flex;
     flex-direction: column;
+    background: var(--chat-bg);
   }
 
   header.hidden {
@@ -3087,11 +3195,12 @@
   }
 
   .scroll-area {
+    /* The background lives on .chat (window-sized): this box resizes when the
+       pinned bar or the search bar appears. relative is still needed — it is
+       the offsetParent of .to-bottom. */
     position: relative;
     flex: 1;
     min-height: 0;
-    /* Static, painted once: soft gradients in the --bg family. */
-    background: var(--chat-bg);
   }
 
   .messages {
@@ -3716,6 +3825,27 @@
   .body > .meta {
     float: right;
     margin: 7px 0 -3px 10px;
+  }
+
+  /* The badge is the second way into the revisions panel (the context menu
+     stays): "изменено" used to be dead text. The global button chrome is
+     reset so the badge reads as text and the meta line does not shift. */
+  .meta .edited-btn {
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    font-weight: inherit;
+    line-height: inherit;
+    text-decoration: underline dotted;
+    cursor: pointer;
+  }
+
+  .meta .edited-btn:hover {
+    /* No color swap: --text on the light outgoing bubble fails AA. */
+    text-decoration-style: solid;
   }
 
   /* A picture without text: the time is a small pill over its corner. */

@@ -299,10 +299,27 @@ pub async fn history(
     if let Some(before_id) = before_id {
         iter = iter.offset_id(before_id);
     }
-    let mut rows = Vec::with_capacity(limit);
-    while let Some(message) = iter.next().await? {
-        rows.push(message_row(&message, peer_id));
-    }
+    let page = async {
+        let mut rows = Vec::with_capacity(limit);
+        while let Some(message) = iter.next().await? {
+            rows.push(message_row(&message, peer_id));
+        }
+        Ok::<Vec<MessageRow>, UiError>(rows)
+    };
+    // The head page is also when the ✓✓ can be repaired: a chat opened from
+    // search or a link has a stub dialog with `readOutbox: 0` in the window.
+    // `getPeerDialogs` is read-only (it marks nothing read, so the ghost model
+    // is untouched) and rides along the page fetch — opening a chat gains no
+    // round-trip. Older pages never ask: the watermark is one absolute value.
+    // Channels (and saved) draw no ticks, so the watermark is of no use to
+    // them and the request is skipped entirely (`should_sync_read_outbox`).
+    let sync_outbox = before_id.is_none() && should_sync_read_outbox(peer.id.kind());
+    let (rows, server_outbox) = if sync_outbox {
+        let (page, outbox) = tokio::join!(page, server_read_outbox(&handles, &peer));
+        (page?, outbox)
+    } else {
+        (page.await?, None)
+    };
 
     let save = tg.settings.get().save_deleted;
     let rows = with_db(&handles.db, |conn| {
@@ -310,7 +327,72 @@ pub async fn history(
         // read after commit could race a live update and return a different span.
         cache::sync_history_page_bounded(conn, save, peer_id, before_id, limit, &rows, snapshot_upper)
     })?;
+    if let Some(server) = server_outbox {
+        publish_read_outbox(&handles.db, &handles.ui, peer_id, server);
+    }
     Ok(rows)
+}
+
+/// Whether the ✓✓ watermark is worth a `getPeerDialogs` round-trip on the
+/// head page: ticks are drawn only for users and basic groups (Chat.svelte
+/// gates them on `kind === "user" || "group"`), so broadcast channels and
+/// saved messages — which also carry `read_outbox_max_id` in their dialog —
+/// get no RPC and no event.
+fn should_sync_read_outbox(kind: PeerKind) -> bool {
+    matches!(kind, PeerKind::User | PeerKind::Chat)
+}
+
+/// Fresh `read_outbox_max_id` of one dialog. `None` when the peer has no
+/// server dialog (a locally kept removed chat) or the request failed: this is
+/// an overlay on `history`, so its failure must never break the page.
+async fn server_read_outbox(handles: &Handles, peer: &PeerRef) -> Option<i32> {
+    let request = tl::functions::messages::GetPeerDialogs {
+        peers: vec![crate::actions::dialog_peer(peer)],
+    };
+    let found = match handles.client.invoke(&request).await.ok()? {
+        tl::enums::messages::PeerDialogs::Dialogs(found) => found,
+    };
+    found.dialogs.into_iter().find_map(|dialog| match dialog {
+        tl::enums::Dialog::Dialog(dialog) => Some(dialog.read_outbox_max_id),
+        _ => None,
+    })
+}
+
+/// Only a strictly newer value is news for the window: a stale answer from
+/// the server must never roll the ✓✓ back.
+fn read_outbox_is_new(server: i32, cached: Option<i32>) -> bool {
+    server > cached.unwrap_or(0)
+}
+
+/// Writes a fresh watermark into the cache and tells the window through the
+/// EXISTING `readOutbox` event (the same one `updateReadHistoryOutbox` uses).
+/// The event goes out even when the peer has no cached dialog row — a chat
+/// opened from search may live only as a window stub; `set_read_outbox` then
+/// updates zero rows, which is not an error. A cache failure publishes
+/// nothing: the next resync repairs the row.
+///
+/// Read, write and event are three separate grabs, not one atomic step: a live
+/// `updateReadHistoryOutbox` with a bigger maxId can slip in between and this
+/// (smaller) event still goes out last. That is harmless on both sides — the
+/// database takes the maximum on write (`set_read_outbox`) and the window only
+/// acts on a strictly newer value — so the event may repeat or lag the row,
+/// never roll it back. Two racing head-opens of one chat merely duplicate the
+/// event.
+fn publish_read_outbox(db: &Db, ui: &crate::updates::UiSink, peer_id: i64, server: i32) {
+    let cached = match with_db(db, |conn| cache::dialog_read_outbox(conn, peer_id)) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+    if !read_outbox_is_new(server, cached) {
+        return;
+    }
+    if with_db(db, |conn| cache::set_read_outbox(conn, peer_id, server)).is_err() {
+        return;
+    }
+    ui.send(vec![crate::updates::UiEvent::ReadOutbox {
+        peer_id,
+        max_id: server,
+    }]);
 }
 
 /// One page of a chat's shared media of one kind ("media" = photos and
@@ -2125,7 +2207,9 @@ pub async fn folders(tg: &Telegram, slot: Option<&str>, self_id: i64) -> Result<
 }
 
 /// Formatting spans the window knows how to draw; the rest are dropped.
-fn entities(list: &[tl::enums::MessageEntity]) -> Vec<cache::Entity> {
+/// `pub(crate)`: `actions::edit_message` caches an accepted own edit before
+/// the echo update arrives, and must serialize entities exactly like history.
+pub(crate) fn entities(list: &[tl::enums::MessageEntity]) -> Vec<cache::Entity> {
     use tl::enums::MessageEntity as E;
     let span = |kind: &str, offset: i32, length: i32, target: Option<String>| cache::Entity {
         kind: kind.to_owned(),
@@ -3112,5 +3196,88 @@ mod download_pool_tests {
         assert!(other.is_cancelled());
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod read_outbox_tests {
+    use super::{publish_read_outbox, read_outbox_is_new, should_sync_read_outbox};
+    use crate::store::chats::{self as cache, DialogRow};
+    use crate::updates::UiSink;
+    use grammers_session::types::PeerKind;
+
+    fn listed_dialog(peer_id: i64) -> DialogRow {
+        DialogRow {
+            id: peer_id,
+            kind: "user".into(),
+            title: "Ann".into(),
+            last_text: "hi".into(),
+            last_date: 100,
+            last_id: 0,
+            last_outgoing: false,
+            unread: 0,
+            pinned: false,
+            local_pin_order: 0,
+            archived: false,
+            photo_id: None,
+            read_outbox: 0,
+            unread_reactions: 0,
+            muted: false,
+            contact: false,
+            bot: false,
+            presence: None,
+        }
+    }
+
+    #[test]
+    fn outbox_is_synced_only_where_ticks_are_drawn() {
+        assert!(should_sync_read_outbox(PeerKind::User));
+        assert!(should_sync_read_outbox(PeerKind::Chat));
+        assert!(
+            !should_sync_read_outbox(PeerKind::Channel),
+            "broadcast channels draw no ticks"
+        );
+    }
+
+    #[test]
+    fn read_outbox_publishes_only_newer_values() {
+        assert!(!read_outbox_is_new(0, None), "0 is the stub's own value");
+        assert!(read_outbox_is_new(5, None));
+        assert!(!read_outbox_is_new(5, Some(5)), "equal is not news");
+        assert!(
+            !read_outbox_is_new(5, Some(7)),
+            "a stale answer must not roll the check marks back"
+        );
+        assert!(read_outbox_is_new(7, Some(5)));
+    }
+
+    #[test]
+    fn read_outbox_publish_updates_the_cache_once() {
+        let db = crate::store::open(":memory:").unwrap();
+        {
+            let mut conn = db.lock().unwrap();
+            cache::save_dialogs(&mut conn, 0, &[listed_dialog(1)], false).unwrap();
+        }
+        // No window is attached: `UiSink::send` is a no-op, so what this test
+        // pins is the decision plus the write (delivery is the sink's own
+        // business).
+        let ui = UiSink::with_account("0", "");
+        publish_read_outbox(&db, &ui, 1, 7);
+        assert_eq!(cache::dialog_read_outbox(&db.lock().unwrap(), 1).unwrap(), Some(7));
+        // A repeat, or a stale server answer, changes nothing.
+        publish_read_outbox(&db, &ui, 1, 7);
+        publish_read_outbox(&db, &ui, 1, 3);
+        assert_eq!(cache::dialog_read_outbox(&db.lock().unwrap(), 1).unwrap(), Some(7));
+    }
+
+    #[test]
+    fn read_outbox_publish_accepts_a_chat_with_no_cached_row() {
+        let db = crate::store::open(":memory:").unwrap();
+        let ui = UiSink::with_account("0", "");
+        // A chat opened from search may exist only as a window stub: the
+        // UPDATE touches zero rows (not an error) and the event still goes
+        // out to fix that stub.
+        publish_read_outbox(&db, &ui, 9, 4);
+        assert_eq!(cache::dialog_read_outbox(&db.lock().unwrap(), 9).unwrap(), None);
     }
 }

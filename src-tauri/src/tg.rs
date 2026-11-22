@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use grammers_client::client::{DialogIter, LoginToken, PasswordToken};
 use grammers_client::sender::{AutoSleep, ConnectionParams, SaltStore, SenderPool};
@@ -61,6 +61,12 @@ const PARALLEL_ALBUM_SAVES: usize = 1;
 /// The unread total is recomputed at most this often: a burst of events
 /// costs one sweep over the accounts' databases, not one per message.
 const UNREAD_EVERY: Duration = Duration::from_secs(1);
+/// How long an account's reaction capabilities (its Premium flag and the
+/// server's emoji -> premium map) are trusted before the server is asked
+/// again. Reactions change rarely, and the picker is loaded on every chat
+/// open; without the TTL a free account's chat opening would cost two extra
+/// round-trips every time, with it only once per slot per window.
+const REACTION_STATE_TTL: Duration = Duration::from_secs(20 * 60);
 
 #[derive(Clone, Serialize, Default, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -685,6 +691,71 @@ pub struct DialogCursor {
     pub unlimited_pins: bool,
 }
 
+/// What one account may send as a reaction, as last fetched from the server.
+/// Deliberately a couple of kilobytes: the emoji -> Premium map and the list
+/// hash only, never the TL documents (`availableReaction` carries five per
+/// entry, most of them animations) — the memory budget does not allow keeping
+/// those around for a picker filter.
+#[derive(Clone)]
+pub(crate) struct ReactionStateCache {
+    /// The account itself: `User.premium`.
+    pub premium: bool,
+    /// The server's `availableReaction.reaction` emoticon, exactly as the
+    /// server spells it -> its `premium` flag; `true` means "requires
+    /// Premium". Only reactions the server currently offers (`!inactive`)
+    /// are listed. Keys stay raw because the picker hands the window the
+    /// server's own strings (the window toggles a reaction by comparing a
+    /// picker choice with the message pills' raw emoticons); comparisons go
+    /// through [`reaction_key`].
+    pub free_map: HashMap<String, bool>,
+    /// `messages.availableReactions.hash` of the list above, sent back so an
+    /// unchanged list answers `NotModified` instead of the whole document.
+    pub hash: i32,
+    /// When the server answered; drives [`ReactionStateCache::is_fresh`].
+    pub fetched_at: Instant,
+}
+
+impl ReactionStateCache {
+    /// Whether the entry can answer without a round-trip.
+    fn is_fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.fetched_at) < REACTION_STATE_TTL
+    }
+
+    /// Whether the server flags `emoticon` as Premium-only. Both sides are
+    /// matched through [`reaction_key`], so a presentation mark on either the
+    /// chat's copy or the server's spelling cannot hide a match.
+    pub(crate) fn premium_only(&self, emoticon: &str) -> bool {
+        let key = reaction_key(emoticon);
+        self.free_map
+            .iter()
+            .any(|(raw, premium)| *premium && reaction_key(raw) == key)
+    }
+}
+
+/// Telegram stores and compares reaction emoji without the "emoji
+/// presentation" mark (U+FE0F) that keyboards and pickers add; the red heart
+/// is the usual victim. INTERNAL comparisons only (the Premium map lookups)
+/// go through this, so a mark on either side cannot hide a match; the picker
+/// itself keeps the server's own spelling.
+pub(crate) fn reaction_key(emoji: &str) -> String {
+    emoji.replace('\u{fe0f}', "")
+}
+
+/// The emoticon -> requires-Premium map from `messages.availableReactions`,
+/// keyed by the server's own emoticon spelling (see [`ReactionStateCache`]).
+/// Inactive entries are dropped: the server no longer offers them at all.
+/// The documents are discarded here, at the boundary.
+fn reaction_premium_map(list: Vec<tl::enums::AvailableReaction>) -> HashMap<String, bool> {
+    list.into_iter()
+        .filter_map(|reaction| match reaction {
+            tl::enums::AvailableReaction::Reaction(reaction) if !reaction.inactive => {
+                Some((reaction.reaction, reaction.premium))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub struct Accounts {
     config_dir: PathBuf,
     data_dir: PathBuf,
@@ -705,6 +776,12 @@ pub struct Accounts {
     pub dialog_cursor: std::sync::Mutex<
         std::collections::HashMap<String, Arc<tokio::sync::Mutex<DialogCursor>>>,
     >,
+    /// Per-account reaction capabilities for the picker filter, keyed by
+    /// (slot, lifecycle generation): a re-login that reuses a slot name can
+    /// never serve the previous account's Premium flag or emoji list. Bounded
+    /// by the account set; entries die with their slot's lifecycle bump
+    /// (logout and adopt alike).
+    reaction_state: std::sync::Mutex<HashMap<(String, u64), ReactionStateCache>>,
     /// Monotonic ID of every new full-resync generation.
     pub dialog_generation: std::sync::atomic::AtomicU64,
     /// Thumbnail/avatar/emoji downloads: a wide pool, independent of files.
@@ -1377,6 +1454,7 @@ impl Accounts {
             app: OnceLock::new(),
             window_channel: std::sync::Mutex::new(None),
             dialog_cursor: std::sync::Mutex::new(std::collections::HashMap::new()),
+            reaction_state: std::sync::Mutex::new(HashMap::new()),
             dialog_generation: std::sync::atomic::AtomicU64::new(0),
             thumb_downloads: Arc::new(Semaphore::new(PARALLEL_THUMBS)),
             file_downloads: Arc::new(Semaphore::new(PARALLEL_FILES)),
@@ -1885,6 +1963,84 @@ impl Accounts {
             self_id: me.id,
             generation: self.lifecycle_gen(slot),
         })
+    }
+
+    /// The account's reaction capabilities — its Premium flag and the server's
+    /// emoji -> premium map — for the picker filter in `actions`.
+    ///
+    /// Both requests are read-only (`users.getUsers` with `InputUserSelf` and
+    /// `messages.getAvailableReactions`); neither marks anything read, so
+    /// `ghost_read` is untouched, and neither is a writing action, so no
+    /// offline packet is involved. They run in parallel and only on a cache
+    /// miss: a fresh entry answers without touching the network. `None` means
+    /// the state is unknown (an RPC failed, or the answer did not identify the
+    /// account): callers then behave exactly as before this cache existed.
+    ///
+    /// `users.getUsers` rather than `Client::get_me`: the latter panics when
+    /// the response does not hold exactly one user, and a picker filter must
+    /// degrade to "unfiltered", never crash.
+    ///
+    /// A TTL miss is deliberately NOT single-flighted (contrast
+    /// `media_flight`): two parallel opens of cold chats both pay the pair of
+    /// RPCs — at most once per 20 minutes per account — and the duplicate is
+    /// harmless: both insert an identical state under the same
+    /// generation-gated key. A second flight registry for this window would
+    /// add a lock, leader-drop handling and cleanup paths to a cache that is
+    /// already bounded and idempotent.
+    pub(crate) async fn reaction_state(&self, handles: &Handles) -> Option<ReactionStateCache> {
+        let key = (handles.slot.clone(), handles.generation);
+        let entry = {
+            let cache = self
+                .reaction_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.get(&key).cloned()
+        };
+        if let Some(state) = &entry {
+            if state.is_fresh(Instant::now()) {
+                return Some(state.clone());
+            }
+        }
+        // An expired entry still names a hash the server can answer with
+        // NotModified, which keeps a periodic refresh cheap.
+        let hash = entry.as_ref().map_or(0, |state| state.hash);
+        let users = tl::functions::users::GetUsers {
+            id: vec![tl::enums::InputUser::UserSelf],
+        };
+        let list = tl::functions::messages::GetAvailableReactions { hash };
+        let (users, list) = tokio::join!(
+            handles.client.invoke(&users),
+            handles.client.invoke(&list)
+        );
+        let premium = users.ok()?.into_iter().find_map(|user| match user {
+            tl::enums::User::User(user) if user.is_self => Some(user.premium),
+            _ => None,
+        })?;
+        let (free_map, hash) = match list.ok()? {
+            tl::enums::messages::AvailableReactions::Reactions(list) => {
+                let hash = list.hash;
+                (reaction_premium_map(list.reactions), hash)
+            }
+            // Our hash asked "is it still this list?" — yes, keep the map.
+            tl::enums::messages::AvailableReactions::NotModified => {
+                (entry.as_ref()?.free_map.clone(), entry.as_ref()?.hash)
+            }
+        };
+        let state = ReactionStateCache {
+            premium,
+            free_map,
+            hash,
+            fetched_at: Instant::now(),
+        };
+        // Never resurrect an entry for a slot that was logged out or adopted
+        // while the RPCs were in flight.
+        if self.lifecycle_gen(&handles.slot) == handles.generation {
+            self.reaction_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(key, state.clone());
+        }
+        Some(state)
     }
 
     /// One delayed retry per slot after a transient connect failure (a
@@ -2564,12 +2720,25 @@ impl Accounts {
 
     /// Retires every Handle/long-task captured for `slot` before this point:
     /// called on forget/logout and when an adopt moves the account away.
+    ///
+    /// The retired generation's cached reaction capabilities die with it: at
+    /// bump time EVERY entry for the slot names a generation that no longer
+    /// exists (no entry can already carry the new one), so a slot-wide retain
+    /// is exact and the map cannot outgrow the set of live slots. The insert
+    /// in `reaction_state` re-checks `lifecycle_gen`, so an RPC still in
+    /// flight cannot resurrect an entry for the retired generation.
     fn bump_lifecycle(&self, slot: &str) {
-        let mut map = self
-            .slot_lifecycle
+        {
+            let mut map = self
+                .slot_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *map.entry(slot.to_owned()).or_insert(0) += 1;
+        }
+        self.reaction_state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *map.entry(slot.to_owned()).or_insert(0) += 1;
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(cached_slot, _), _| cached_slot != slot);
     }
 
     /// Marks a logout/revoke in flight so a concurrent `reconnect_all` does
@@ -8474,5 +8643,79 @@ mod tests {
         assert!(!link.exists(), "the junction itself is unlinked");
         assert!(!deleted.join("9.part").exists(), "real orphans are still swept");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reaction_key_strips_the_presentation_mark() {
+        assert_eq!(reaction_key("❤\u{fe0f}"), "❤");
+        assert_eq!(reaction_key("❤"), "❤");
+        assert_eq!(reaction_key("👍"), "👍", "a mark-less emoji is unchanged");
+        assert_eq!(reaction_key("🍾\u{fe0f}\u{fe0f}"), "🍾", "every occurrence goes");
+    }
+
+    /// The cache-hit decision: inside the TTL the entry answers with no
+    /// network, at the boundary it is stale again.
+    #[test]
+    fn reaction_state_is_fresh_only_within_the_ttl() {
+        let fetched_at = Instant::now();
+        let state = ReactionStateCache {
+            premium: false,
+            free_map: HashMap::new(),
+            hash: 0,
+            fetched_at,
+        };
+        assert!(state.is_fresh(fetched_at));
+        assert!(state.is_fresh(fetched_at + REACTION_STATE_TTL - Duration::from_secs(1)));
+        assert!(!state.is_fresh(fetched_at + REACTION_STATE_TTL));
+        assert!(!state.is_fresh(fetched_at + REACTION_STATE_TTL + Duration::from_secs(1)));
+    }
+
+    /// A lifecycle bump retires the slot's cached reaction capabilities too:
+    /// a re-login (adopt) bumps without touching the map anywhere else, so a
+    /// forgotten cleanup would keep the previous generation's entry alive
+    /// until the slot's next logout.
+    #[test]
+    fn bump_lifecycle_drops_the_slot_reaction_state() {
+        let dir = tree("reaction-state-bump");
+        let accounts = Accounts::new(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache").join("media"),
+        );
+        let state = |premium: bool| ReactionStateCache {
+            premium,
+            free_map: HashMap::from([("\u{1f44d}".to_owned(), false)]),
+            hash: 7,
+            fetched_at: Instant::now(),
+        };
+        accounts
+            .reaction_state
+            .lock()
+            .unwrap()
+            .insert(("111".to_owned(), 3), state(false));
+        accounts
+            .reaction_state
+            .lock()
+            .unwrap()
+            .insert(("222".to_owned(), 0), state(true));
+
+        accounts.bump_lifecycle("111");
+
+        assert!(
+            !accounts
+                .reaction_state
+                .lock()
+                .unwrap()
+                .contains_key(&("111".to_owned(), 3)),
+            "the bumped slot's entry is gone, whatever its generation"
+        );
+        assert!(
+            accounts
+                .reaction_state
+                .lock()
+                .unwrap()
+                .contains_key(&("222".to_owned(), 0)),
+            "another account's capabilities are untouched"
+        );
     }
 }
