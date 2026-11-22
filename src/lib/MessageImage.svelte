@@ -4,6 +4,7 @@
   import { settings } from "./settings.svelte";
   import { strippedBytes, strippedToJpegUrl } from "./stripped";
   import { skipsPosterFetch } from "./mediaPoster";
+  import { observeInViewport, pageVisible } from "./viewport.svelte";
 
   let {
     message,
@@ -58,17 +59,6 @@
   let loopSrc = $state<string | null>(null);
   let video = $state<HTMLVideoElement>();
   let visible = $state(false);
-  let pageVisible = $state(true);
-
-  // IntersectionObserver alone keeps reporting "visible" while the window is
-  // hidden, so looping media would keep decoding off-screen. Follow the page
-  // visibility too and pause everything when the window is hidden.
-  $effect(() => {
-    const update = () => (pageVisible = document.visibilityState === "visible");
-    update();
-    document.addEventListener("visibilitychange", update);
-    return () => document.removeEventListener("visibilitychange", update);
-  });
 
   $effect(() => {
     if (!loops) {
@@ -78,6 +68,7 @@
       return;
     }
     if (!box) return;
+    const el = box;
     const { peerId, id } = message;
     let current = true;
     let pending = false;
@@ -97,34 +88,26 @@
         },
       );
     };
-    const near = new IntersectionObserver(
-      (entries) => {
-        visible = entries.some((entry) => entry.isIntersecting);
-        if (visible) load();
-      },
-      { rootMargin: "100px" },
-    );
+    const stopNear = observeInViewport(el, "100px", (entry) => {
+      visible = entry.isIntersecting;
+      if (visible) load();
+    });
     // A paused <video> still holds its decoded buffer, so release it once the
     // bubble is well off-screen (hysteresis: load at 100px, release at 300px).
     // The poster stays; re-entering the near margin reloads the loop.
-    const far = new IntersectionObserver(
-      (entries) => {
-        if (!entries.some((entry) => entry.isIntersecting)) loopSrc = null;
-      },
-      { rootMargin: "300px" },
-    );
-    near.observe(box);
-    far.observe(box);
+    const stopFar = observeInViewport(el, "300px", (entry) => {
+      if (!entry.isIntersecting) loopSrc = null;
+    });
     return () => {
       current = false;
-      near.disconnect();
-      far.disconnect();
+      stopNear();
+      stopFar();
     };
   });
 
   $effect(() => {
     if (!video) return;
-    if (loops && visible && pageVisible) video.play().catch(() => {});
+    if (loops && visible && pageVisible()) video.play().catch(() => {});
     else video.pause();
   });
 
@@ -139,6 +122,7 @@
   // the disk cache (hysteresis: load at 400px, release at 800px).
   $effect(() => {
     if (!box || !wanted) return;
+    const el = box;
     const generation = retry;
     const { peerId, id } = message;
     let current = true;
@@ -181,25 +165,17 @@
       src = null;
       originalSrc = null;
     };
-    const near = new IntersectionObserver(
-      (entries) => {
-        nearState = entries.some((entry) => entry.isIntersecting);
-        if (nearState) load();
-      },
-      { rootMargin: "400px" },
-    );
-    const far = new IntersectionObserver(
-      (entries) => {
-        if (!entries.some((entry) => entry.isIntersecting)) release();
-      },
-      { rootMargin: "800px" },
-    );
-    near.observe(box);
-    far.observe(box);
+    const stopNear = observeInViewport(el, "400px", (entry) => {
+      nearState = entry.isIntersecting;
+      if (nearState) load();
+    });
+    const stopFar = observeInViewport(el, "800px", (entry) => {
+      if (!entry.isIntersecting) release();
+    });
     return () => {
       current = false;
-      near.disconnect();
-      far.disconnect();
+      stopNear();
+      stopFar();
     };
   });
 

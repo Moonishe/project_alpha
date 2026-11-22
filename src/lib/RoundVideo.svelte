@@ -8,6 +8,7 @@
     type Message,
   } from "./ipc";
   import { skipsPosterFetch } from "./mediaPoster";
+  import { observeInViewport, pageVisible } from "./viewport.svelte";
 
   let {
     message,
@@ -41,6 +42,7 @@
   // is not worth fetching just to draw a poster (the viewer loads it on play).
   $effect(() => {
     if (!box || skipsPosterFetch(message)) return;
+    const el = box;
     let current = true;
     const load = () => {
       if (poster) return;
@@ -52,16 +54,12 @@
         () => {},
       );
     };
-    const near = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) load();
-      },
-      { rootMargin: "400px" },
-    );
-    near.observe(box);
+    const stopNear = observeInViewport(el, "400px", (entry) => {
+      if (entry.isIntersecting) load();
+    });
     return () => {
       current = false;
-      near.disconnect();
+      stopNear();
     };
   });
 
@@ -69,30 +67,25 @@
   // every decoded video; the poster stays and re-entry reloads on play.
   $effect(() => {
     if (!box) return;
-    const far = new IntersectionObserver(
-      (entries) => {
-        if (!entries.some((e) => e.isIntersecting)) {
-          video?.pause();
-          src = null;
-          playing = false;
-        }
-      },
-      { rootMargin: "600px" },
-    );
-    far.observe(box);
-    return () => far.disconnect();
+    const el = box;
+    const stopFar = observeInViewport(el, "600px", (entry) => {
+      if (!entry.isIntersecting) {
+        video?.pause();
+        src = null;
+        playing = false;
+      }
+    });
+    return stopFar;
   });
 
   // Only one round plays at a time: a different active round pauses this one.
   $effect(() => {
     if (!active && playing) video?.pause();
   });
+  // IntersectionObserver alone keeps reporting "visible" while the window is
+  // hidden, so pause the file when the shared page visibility says otherwise.
   $effect(() => {
-    const update = () => {
-      if (document.visibilityState !== "visible") video?.pause();
-    };
-    document.addEventListener("visibilitychange", update);
-    return () => document.removeEventListener("visibilitychange", update);
+    if (!pageVisible()) video?.pause();
   });
   onDestroy(() => video?.pause());
 
