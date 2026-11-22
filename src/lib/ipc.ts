@@ -1078,8 +1078,45 @@ type ProgressEntry = { version: number; listeners: Set<(bytes: number) => void> 
 const fileProgress = new Map<string, ProgressEntry>();
 let fileProgressVersion = 0;
 
+// Avatar blobs are shared: every mounted Avatar with the same (assetUrl,
+// targetW) holds one reference to a single decoded blob. A plain LRU is not
+// enough here — evicting a blob an <img> still shows blanked the avatar in the
+// chat header whenever a DialogList row unmounted — so entries with live
+// references are never evicted.
+const AVATAR_CACHE_LIMIT = 128;
+
+type AvatarCacheEntry = {
+  /** Resolved object/asset URL; null while the downscale is in flight. */
+  url: string | null;
+  promise: Promise<string>;
+  /** Mounted Avatars (and the acquire that has not returned yet). */
+  refs: number;
+};
+
+const avatarCache = new Map<string, AvatarCacheEntry>();
+
+function revokeBlobUrl(url: string | null): void {
+  if (url !== null && url.startsWith("blob:")) URL.revokeObjectURL(url);
+}
+
+/** Trims the least recently acquired unreferenced entries above the limit. */
+function evictAvatars(): void {
+  if (avatarCache.size <= AVATAR_CACHE_LIMIT) return;
+  for (const [key, entry] of avatarCache) {
+    if (avatarCache.size <= AVATAR_CACHE_LIMIT) break;
+    if (entry.refs > 0) continue;
+    avatarCache.delete(key);
+    revokeBlobUrl(entry.url);
+  }
+}
+
 /** Forgets fetched picture URLs, after the cache on disk was cleared. */
 export function forgetMediaUrls() {
+  // Sized avatar blobs belong to the previous account's picture files: revoke
+  // them outright and drop the refcounts. A decode still in flight revokes its
+  // own blob when it lands (it is no longer the cache's entry by then).
+  for (const entry of avatarCache.values()) revokeBlobUrl(entry.url);
+  avatarCache.clear();
   imageUrls.clear();
   // Old Channel closures compare the entry identity/version before notifying;
   // a new download of the same key can never reuse the old listener set.
@@ -1134,6 +1171,75 @@ export async function sizedImageUrl(assetUrl: string, widthPx: number): Promise<
   } catch {
     return assetUrl;
   }
+}
+
+export type SizedAvatar = {
+  /** The shared, already downscaled URL. */
+  url: string;
+  /** Drops this holder's reference; idempotent. */
+  release: () => void;
+};
+
+/** One release closure per acquire, so a double cleanup cannot underflow refs. */
+function avatarHandle(entry: AvatarCacheEntry, url: string): SizedAvatar {
+  let released = false;
+  return {
+    url,
+    release: () => {
+      if (released) return;
+      released = true;
+      if (entry.refs > 0) entry.refs -= 1;
+      if (entry.refs === 0) evictAvatars();
+    },
+  };
+}
+
+/**
+ * Returns an avatar decoded at `targetW` pixels wide, shared by every caller
+ * with the same (assetUrl, targetW). The first caller fetches and re-encodes;
+ * the rest wait for the same promise.
+ *
+ * release() only drops a reference: the blob stays in the LRU so scrolling
+ * back reuses it, and is revoked when the cache evicts it (never while
+ * refs > 0) or forgetMediaUrls() clears the cache.
+ */
+export async function acquireSizedAvatar(assetUrl: string, targetW: number): Promise<SizedAvatar> {
+  const key = `${assetUrl}|${Math.round(targetW)}`;
+  const existing = avatarCache.get(key);
+  if (existing) {
+    // Refresh the LRU position: the oldest unreferenced entry goes first.
+    avatarCache.delete(key);
+    avatarCache.set(key, existing);
+    existing.refs += 1;
+    return avatarHandle(existing, await existing.promise);
+  }
+
+  let settle!: (url: string) => void;
+  const promise = new Promise<string>((resolve) => (settle = resolve));
+  const created: AvatarCacheEntry = { url: null, promise, refs: 1 };
+  avatarCache.set(key, created);
+  evictAvatars();
+  // refs is already 1, so eviction can never pick this in-flight decode.
+  void (async () => {
+    let url = assetUrl;
+    try {
+      url = await sizedImageUrl(assetUrl, targetW);
+    } catch {
+      // sizedImageUrl falls back to assetUrl itself; keep the raw URL if a
+      // browser API threw outside its guard.
+    }
+    if (avatarCache.get(key) !== created) {
+      // forgetMediaUrls() (account switch) dropped this entry mid-decode.
+      // Nobody may reuse the blob, so revoke it and hand waiting holders the
+      // never-revoked asset URL instead of a dead object URL.
+      revokeBlobUrl(url);
+      settle(assetUrl);
+      return;
+    }
+    created.url = url;
+    settle(url);
+  })();
+  return avatarHandle(created, await created.promise);
 }
 
 function cachedUrl(key: string, load: () => Promise<string>): Promise<string> {

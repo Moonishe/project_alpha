@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { avatarUrl, sizedImageUrl } from "./ipc";
+  import { acquireSizedAvatar, avatarUrl } from "./ipc";
   import { settings } from "./settings.svelte";
 
   let {
@@ -22,26 +22,32 @@
   let src = $state<string | null>(null);
 
   // Rows are virtualized, so being mounted means being on screen: the photo
-  // is requested only for chats the user actually sees.
+  // is requested only for chats the user actually sees. The sized blob is
+  // shared (refcounted) with every other Avatar showing the same photo, so
+  // unmounting this one must only release its reference, never revoke the
+  // blob while the chat header still displays it.
   $effect(() => {
     src = null;
     if (saved || !photoId || !settings.avatars) return;
     let current = true;
-    let objectUrl: string | null = null;
+    let release: (() => void) | null = null;
     const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 1;
     avatarUrl(peerId, photoId)
-      .then((url) => sizedImageUrl(url, size * dpr))
-      .then((url) => {
+      .then((url) => acquireSizedAvatar(url, size * dpr))
+      .then((avatar) => {
         if (!current) {
-          if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+          // The effect died while the shared blob was being resolved: drop the
+          // reference immediately, or it would keep the entry alive forever.
+          avatar.release();
           return;
         }
-        objectUrl = url.startsWith("blob:") ? url : null;
-        src = url;
+        release = avatar.release;
+        src = avatar.url;
       }, () => {});
     return () => {
       current = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      release?.();
+      release = null;
     };
   });
 
