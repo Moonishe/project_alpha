@@ -191,7 +191,9 @@ struct Connection {
     /// The proxy this pool was built with (`None` = direct). A SenderPool fixes
     /// its ConnectionParams at creation, so this snapshot lets `reconnect_all`
     /// tell a mid-login connection that still dials the OLD proxy and must be
-    /// rebuilt (B2).
+    /// rebuilt (B2). Read by the reconnect tests; production distinguishes a
+    /// stale proxy through `connection_is_current`.
+    #[allow(dead_code)]
     proxy_url: Option<String>,
 }
 

@@ -322,6 +322,7 @@ fn park_removed_rows(conn: &Connection) -> rusqlite::Result<()> {
 /// `done` flag on `save_dialogs` because one call of it stores exactly one
 /// page and never sees the end of the server's list — only the caller knows
 /// `done`, and only after the last page is saved is the live count final.
+#[cfg(test)]
 pub fn finalize_removed_positions(
     conn: &mut Connection,
     live_count: usize,
@@ -367,6 +368,7 @@ pub fn finalize_removed_positions(
 /// named-column upsert. Survivors are parked in a reserved position range
 /// and moved to the list's tail by `finalize_removed_positions` once the
 /// resync has seen its last page.
+#[cfg(test)]
 pub fn save_dialogs(
     conn: &mut Connection,
     start: usize,
@@ -389,12 +391,13 @@ fn dialog_at_position(conn: &Connection, position: i64) -> rusqlite::Result<Opti
 }
 
 fn first_free_dialog_position(conn: &Connection) -> rusqlite::Result<i64> {
-    for position in 0.. {
-        if dialog_at_position(conn, position)?.is_none() {
-            return Ok(position);
-        }
-    }
-    unreachable!("SQLite cannot fill every non-negative i64 position")
+    // One indexed MAX probe below the parked-removed range instead of walking
+    // position 0,1,2...: the highest live position + 1 is free by definition.
+    conn.query_row(
+        "SELECT COALESCE(MAX(position) + 1, 0) FROM dialogs WHERE position < ?1",
+        [REMOVED_POSITION_BASE],
+        |row| row.get(0),
+    )
 }
 
 /// Writes one server row without REPLACE's double-UNIQUE delete semantics.
@@ -480,6 +483,7 @@ fn save_dialog_row(conn: &Connection, position: i64, row: &DialogRow, refresh_li
 /// preservation pattern — the peer-keyed upsert resets rows to the default 0).
 /// Stores one server page for a completed/in-flight resync generation.
 /// `start == 0` performs the legacy full reset (old API, covered by its tests).
+#[cfg(test)]
 pub fn save_dialogs_with_pins(
     conn: &mut Connection,
     start: usize,
@@ -538,11 +542,18 @@ fn save_dialogs_with_pins_impl(
          WHERE peer_id IN (SELECT peer_id FROM ghost_read_peers)",
         [],
     )?;
-    if unlimited_pins {
-        // The local order is the ONLY pin truth in this mode: drop every
-        // server-provided flag, then restore the durable local pins (removed
-        // chats stay unpinned — their side rows were cleared when removed).
+    if unlimited_pins && start == 0 {
+        // Only the first page clears server-pinned flags. A later page must not
+        // reset again: its rows upsert the server's pinned value, and the
+        // restore below is the only thing that puts the local pin back — doing
+        // a reset+restore race per page was never needed, since the restore is
+        // a global UPDATE over the final row set.
         tx.execute("UPDATE dialogs SET pinned = 0 WHERE pinned = 1", [])?;
+    }
+    if unlimited_pins {
+        // Re-applied after EVERY page: rows just upserted carry the server's
+        // pinned value, and in this mode the durable local pins are the only
+        // truth. Removed chats stay unpinned (their side rows were cleared).
         tx.execute(
             "UPDATE dialogs SET pinned = 1,
                 local_pin_order = (SELECT pin_order FROM local_pins WHERE local_pins.peer_id = dialogs.peer_id)
@@ -590,14 +601,18 @@ pub fn reconcile_dialog_generation(
 
     // Rebuild positions from the actual final sets, not from cursor.loaded:
     // duplicate/moved rows and removed rows cannot collide or leave gaps.
-    let mut stmt = tx.prepare("SELECT peer_id, removed FROM dialogs ORDER BY position, peer_id")?;
-    let rows: Vec<(i64, bool)> = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    let rows: Vec<(i64, bool)> = {
+        let mut stmt = tx.prepare("SELECT peer_id, removed FROM dialogs ORDER BY position, peer_id")?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    // The position update is prepared ONCE outside both loops (a cached
+    // statement re-prepared per row churned the statement cache).
+    let mut set_position =
+        tx.prepare_cached("UPDATE dialogs SET position = ?2 WHERE peer_id = ?1")?;
     for (index, (peer_id, _)) in rows.iter().enumerate() {
         // Stage far above both normal and reserved positions before compacting.
-        tx.prepare_cached("UPDATE dialogs SET position = ?2 WHERE peer_id = ?1")?
-            .execute(params![peer_id, 2_000_000_000_i64 + index as i64])?;
+        set_position.execute(params![peer_id, 2_000_000_000_i64 + index as i64])?;
     }
     // Removed rows must land ABOVE every live position. Using the running live
     // count collides when a removed row sorts before/between live rows (a later
@@ -606,8 +621,8 @@ pub fn reconcile_dialog_generation(
     let total_live = rows.iter().filter(|(_, is_removed)| !*is_removed).count() as i64;
     let mut live = 0_i64;
     let mut removed = 0_i64;
-    for (peer_id, is_removed) in rows {
-        let position = if is_removed {
+    for (peer_id, is_removed) in &rows {
+        let position = if *is_removed {
             let position = total_live + removed;
             removed += 1;
             position
@@ -616,9 +631,9 @@ pub fn reconcile_dialog_generation(
             live += 1;
             position
         };
-        tx.prepare_cached("UPDATE dialogs SET position = ?2 WHERE peer_id = ?1")?
-            .execute(params![peer_id, position])?;
+        set_position.execute(params![peer_id, position])?;
     }
+    drop(set_position);
     if unlimited_pins {
         tx.execute("UPDATE dialogs SET pinned = 0", [])?;
         tx.execute(
@@ -628,7 +643,6 @@ pub fn reconcile_dialog_generation(
             [],
         )?;
     }
-    drop(stmt);
     tx.commit()
 }
 
@@ -993,6 +1007,7 @@ pub fn last_seen_checked(conn: &Connection, peer_id: i64) -> rusqlite::Result<Op
 
 /// Legacy IPC wrapper; migrate its caller to `last_seen_checked` so storage
 /// failures are not serialized as an empty history.
+#[cfg(test)]
 pub fn last_seen(conn: &Connection, peer_id: i64) -> Option<LastSeen> {
     last_seen_checked(conn, peer_id).ok().flatten()
 }
@@ -1133,6 +1148,7 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
 /// here; rows already flagged (or holding preserved media) stay as local
 /// records. With `save = true` (anti-delete) every removed row is flagged
 /// instead, so the user still sees what was removed.
+#[cfg(test)]
 pub fn sync_history_page(
     conn: &mut Connection,
     save: bool,
@@ -1635,6 +1651,7 @@ pub fn set_poll(conn: &Connection, peer_id: i64, id: i32, poll: &PollData) -> ru
 /// poll (updateMessagePoll's peer/msg_id are optional). The v23 partial
 /// index messages_by_poll serves the lookup; `peer_id` narrows it when the
 /// update does carry a peer.
+#[cfg(test)]
 pub fn poll_message_checked(
     conn: &Connection,
     poll_id: i64,
@@ -1657,6 +1674,7 @@ pub fn poll_message_checked(
 
 /// Legacy lookup for source compatibility; use `poll_message_checked` where
 /// a malformed cache must not look like an unknown poll.
+#[cfg(test)]
 pub fn poll_message(conn: &Connection, poll_id: i64, peer_id: Option<i64>) -> Option<(i64, i32)> {
     poll_message_checked(conn, poll_id, peer_id).ok().flatten()
 }
