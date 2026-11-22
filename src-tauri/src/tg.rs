@@ -396,7 +396,9 @@ pub(crate) struct FileFlight {
     notify: tokio::sync::Notify,
     progress: tokio::sync::broadcast::Sender<u64>,
     /// Per-caller interest tokens, oldest first. `cancel_download` withdraws
-    /// the oldest caller (a stale request) and leaves newer ones running.
+    /// the NEWEST caller: the fullscreen viewer that closes joined after the
+    /// inline player that may still be waiting, so its own token is the one to
+    /// drop (BASE cancelled the latest attempt the same way).
     callers: std::sync::Mutex<Vec<Arc<crate::download::CancelToken>>>,
 }
 
@@ -434,14 +436,16 @@ impl FileFlight {
     }
 
     /// Withdraws ONE caller without touching the shared download: others keep
-    /// it alive. The token that actually stops the transfer is flipped by
-    /// `FileCall::abandon` when the LAST interest is gone.
+    /// it alive. The newest caller goes first: `cancel_download` is sent by the
+    /// closing fullscreen viewer, which joined after any inline player still
+    /// waiting for the same file. The token that actually stops the transfer is
+    /// flipped by `FileCall::abandon` when the LAST interest is gone.
     fn cancel_one(&self) -> bool {
         let token = self
             .callers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .first()
+            .last()
             .map(Arc::clone);
         match token {
             Some(token) => {
@@ -2659,10 +2663,10 @@ impl Accounts {
     /// Cancels the latest in-flight download of one file (viewer closed or
     /// switched away). Returns whether anything was actually running.
     ///
-    /// A shared download has several interested callers: only the oldest one
-    /// (the stale request) is withdrawn here. It is the transfer's own token
-    /// that flips when the LAST caller leaves, so closing one viewer never
-    /// aborts a download another viewer is still waiting for.
+    /// A shared download has several interested callers: only the newest one
+    /// (the viewer that just closed) is withdrawn here. It is the transfer's
+    /// own token that flips when the LAST caller leaves, so closing one viewer
+    /// never aborts a download another viewer is still waiting for.
     pub fn cancel_download(&self, slot: &str, peer_id: i64, message_id: i32) -> bool {
         if let Some(flight) = self.file_flight_for(slot, peer_id, message_id) {
             return flight.cancel_one();
@@ -5101,12 +5105,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Wave 4.1 trap: two callers wait for one file and the first closes its
-    /// viewer. `active_callers` must keep the transfer alive for the second
-    /// caller — only the last interest left may cancel the token.
+    /// Wave 4.1 trap: two callers wait for one file and the SECOND (the closing
+    /// fullscreen viewer) cancels. `cancel_download` withdraws the newest
+    /// caller — the one that joined last and is closing — so the inline player
+    /// that started the transfer still gets the file.
     #[tokio::test]
-    async fn file_flight_keeps_downloading_when_the_first_caller_cancels() {
-        let dir = tree("file-flight-first-cancel");
+    async fn file_flight_withdraws_the_newest_caller_and_keeps_the_transfer() {
+        let dir = tree("file-flight-newest-cancel");
         let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
         let mut first = tg.join_file_flight("111", 0, 7, 9);
@@ -5140,14 +5145,14 @@ mod tests {
         };
         let (leader, follower, ()) = tokio::join!(transfer, waiter, canceller);
         assert_eq!(
-            leader.unwrap_err().code,
-            "CANCELLED",
-            "the withdrawn caller gets CANCELLED"
+            leader.unwrap(),
+            "files/7_9.mp4",
+            "the earlier inline caller keeps its download"
         );
         assert_eq!(
-            follower.unwrap(),
-            "files/7_9.mp4",
-            "the second caller still gets the file"
+            follower.unwrap_err().code,
+            "CANCELLED",
+            "the newest caller (the closing viewer) is the one withdrawn"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
