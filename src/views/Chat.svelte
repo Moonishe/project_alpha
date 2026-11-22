@@ -386,29 +386,41 @@
   let rowHeights = $state(new Map<number, number>());
   let winTop = $state(0);
   let winHeight = $state(800);
-  // Reveal/search-jump temporarily renders the full list so the target row is
-  // mounted and scrollable; normal browsing stays windowed.
-  let revealFull = $state(false);
   const rowH = (key: number) => rowHeights.get(key) ?? EST_ROW_H;
-  const windowed = $derived.by(() => {
-    if (revealFull) return { start: 0, end: items.length, topPad: 0, bottomPad: 0, list: items };
-    const cum: number[] = [0];
-    for (const it of items) cum.push(cum[cum.length - 1] + rowH(it.key));
-    const total = cum[cum.length - 1];
-    const lo = Math.max(0, winTop - OVERSCAN_PX);
-    const hi = winTop + winHeight + OVERSCAN_PX;
-    let start = 0;
-    while (start < items.length && cum[start + 1] < lo) start++;
-    let end = start;
-    while (end < items.length && cum[end] < hi) end++;
-    return {
-      start,
-      end,
-      topPad: cum[start],
-      bottomPad: Math.max(0, total - cum[end]),
-      list: items.slice(start, end),
-    };
+  // Prefix-sum of row heights. Depends ONLY on items/rowHeights — never on
+  // winTop/winHeight — so scrolling does not rebuild it (T3.2).
+  const layout = $derived.by(() => {
+    const cum = new Float64Array(items.length + 1);
+    for (let i = 0; i < items.length; i++) cum[i + 1] = cum[i] + rowH(items[i].key);
+    return { cum, total: cum[items.length] };
   });
+  /** First index i with cum[i] >= value (cum.length when none). cum is
+   *  non-decreasing, so this is a binary search — O(log N) per scroll tick. */
+  function lowerBound(cum: Float64Array, value: number): number {
+    let lo = 0;
+    let hi = cum.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cum[mid] < value) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+  // Primitive window edges: Svelte 5 skips the windowed/#each recompute while
+  // these numbers are unchanged, so a scroll inside the window stays cheap.
+  const winStart = $derived(
+    Math.min(items.length, Math.max(0, lowerBound(layout.cum, Math.max(0, winTop - OVERSCAN_PX)) - 1)),
+  );
+  const winEnd = $derived(
+    Math.min(items.length, Math.max(winStart, lowerBound(layout.cum, winTop + winHeight + OVERSCAN_PX))),
+  );
+  const windowed = $derived.by(() => ({
+    start: winStart,
+    end: winEnd,
+    topPad: layout.cum[winStart],
+    bottomPad: Math.max(0, layout.total - layout.cum[winEnd]),
+    list: items.slice(winStart, winEnd),
+  }));
 
   // --- RAM: release the stripped placeholder off-window --------------------
   // The base64 `stripped` JPEG is the fattest per-row payload. Rows outside the
@@ -469,7 +481,11 @@
   }
 
   let rowObserver: ResizeObserver | null = null;
-  $effect(() => {
+  // Created lazily on the first observeRow action: Svelte runs actions before
+  // the parent's $effect, so an effect-created observer would not exist yet
+  // when the first row asks to be observed (T3.2).
+  function ensureRowObserver(): ResizeObserver {
+    if (rowObserver) return rowObserver;
     rowObserver = new ResizeObserver((entries) => {
       // Anchor to a real DOM row, not the height model: the model drifts
       // (unmeasured day pills, estimates) and Svelte flushes the spacer update in
@@ -495,33 +511,24 @@
         scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
       }
     });
-    return () => rowObserver?.disconnect();
+    return rowObserver;
+  }
+  onDestroy(() => {
+    rowObserver?.disconnect();
+    rowObserver = null;
   });
-  // Observe the rows currently mounted in the window (after DOM update), and
-  // unobserve rows that left the window so the observer does not retain their
-  // detached DOM subtrees (which would defeat the bounded-memory goal).
-  const observedRows = new Set<Element>();
-  $effect(() => {
-    void windowed.start;
-    void windowed.end;
-    const obs = rowObserver;
-    const box = content;
-    if (!obs || !box) return;
-    void tick().then(() => {
-      for (const el of [...observedRows]) {
-        if (!box.contains(el)) {
-          obs.unobserve(el);
-          observedRows.delete(el);
-        }
-      }
-      box.querySelectorAll<HTMLElement>("[data-row-key]").forEach((el) => {
-        if (!observedRows.has(el)) {
-          observedRows.add(el);
-          obs.observe(el);
-        }
-      });
-    });
-  });
+  // use:observeRow on every row replaces the querySelectorAll observe/unobserve
+  // effect: the action observes the row when it mounts and unobserves it on
+  // destroy, so the observer never retains a detached DOM subtree.
+  function observeRow(el: HTMLElement) {
+    const obs = ensureRowObserver();
+    obs.observe(el);
+    return {
+      destroy() {
+        obs.unobserve(el);
+      },
+    };
+  }
 
   /** Splits text into plain runs and links. */
   /** t.me links open the chat here; anything else goes to the browser. */
@@ -894,9 +901,9 @@
     const target = items.find((item) => item.parts.some((part) => part.id === id));
     const element = target && content?.querySelector<HTMLElement>(`[data-key="${target.key}"]`);
     if (!element) return false;
-    // Instant (not smooth): revealFull re-windows around the post-scroll
+    // Instant (not smooth): revealMessage re-windows around the post-scroll
     // scrollTop synchronously; a smooth animation would land against the
-    // full-height layout and then be re-windowed around the pre-scroll position.
+    // model-height layout and then be re-windowed around the pre-scroll position.
     element.scrollIntoView({ block: "center", behavior: "auto" });
     element.classList.add("flash");
     setTimeout(() => element.classList.remove("flash"), 1300);
@@ -919,16 +926,23 @@
         }
       }
       if (!jobLive(job) || revealState !== state) return;
-      // Mount the full list so the target row exists and can be scrolled to.
-      revealFull = true;
-      await tick();
-      if (!jobLive(job) || revealState !== state) {
-        revealFull = false;
+      // The target can be the 2nd+ photo of an album: the row key is the first
+      // part's id, so match any part, not only the key (T3.2).
+      const targetIndex = items.findIndex(
+        (it) => it.key === id || it.parts.some((part) => part.id === id),
+      );
+      if (targetIndex < 0) {
+        revealState = { ...state, loading: false, error: "Сообщение не найдено в доступной истории." };
         return;
       }
+      // Re-window around the target's model offset so its row mounts without
+      // rendering the whole history; scrollLoadedMessage centres the real
+      // element and onscroll() re-windows around the live scrollTop.
+      winTop = Math.max(0, layout.cum[targetIndex]);
+      flushSync();
+      if (!jobLive(job) || revealState !== state) return;
       const found = scrollLoadedMessage(id);
       onscroll();
-      revealFull = false;
       if (found) {
         revealState = null;
       } else {
@@ -2263,7 +2277,7 @@
         {@const itemDeleted = item.parts.some((part) => part.deleted)}
         {@const itemEphemeral = item.parts.some((part) => part.ephemeral)}
         {@const previous = items[index - 1]?.first}
-        <div class="row" data-row-key={item.key}>
+        <div class="row" data-row-key={item.key} use:observeRow>
         {#if !previous || dayKey(previous.date) !== dayKey(message.date)}
           <p class="day"><span>{formatDay(message.date)}</span></p>
         {/if}
