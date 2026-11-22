@@ -216,4 +216,38 @@ describe("shared sized avatars", () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledTimes(2);
     expect(URL.revokeObjectURL).toHaveBeenCalledWith(second.url);
   });
+
+  it("hands a second caller joining an in-flight acquire the assetUrl if forgetMediaUrls() runs before resolution", async () => {
+    let resolveBitmap!: (value: {
+      width: number;
+      height: number;
+      close: ReturnType<typeof vi.fn>;
+    }) => void;
+    bitmapMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveBitmap = resolve;
+        }),
+    );
+
+    const firstPending = acquireSizedAvatar("asset://slow-shared.jpg", 42);
+    await vi.waitFor(() => expect(bitmapMock).toHaveBeenCalledTimes(1));
+
+    const secondPending = acquireSizedAvatar("asset://slow-shared.jpg", 42);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    forgetMediaUrls();
+
+    const close = vi.fn();
+    resolveBitmap({ width: 800, height: 600, close });
+
+    const [first, second] = await Promise.all([firstPending, secondPending]);
+    expect(first.url).toBe("asset://slow-shared.jpg");
+    expect(second.url).toBe("asset://slow-shared.jpg");
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:mock-1");
+
+    first.release();
+    second.release();
+  });
 });

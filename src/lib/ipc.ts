@@ -1211,7 +1211,9 @@ export async function acquireSizedAvatar(assetUrl: string, targetW: number): Pro
     avatarCache.delete(key);
     avatarCache.set(key, existing);
     existing.refs += 1;
-    return avatarHandle(existing, await existing.promise);
+    const url = await existing.promise;
+    if (avatarCache.get(key) !== existing) return avatarHandle(existing, assetUrl);
+    return avatarHandle(existing, url);
   }
 
   let settle!: (url: string) => void;

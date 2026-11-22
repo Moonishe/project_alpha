@@ -90,7 +90,17 @@ pub fn show_in_title<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
                 pause_until_wake(&app).await;
                 continue;
             }
-            if let Some(info) = usage_cached(&mut tree) {
+            let (next_tree, info) = match tauri::async_runtime::spawn_blocking(move || {
+                let info = usage_cached(&mut tree);
+                (tree, info)
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => (None, None),
+            };
+            tree = next_tree;
+            if let Some(info) = info {
                 let unread = UNREAD.load(std::sync::atomic::Ordering::Relaxed);
                 let count = if unread > 0 { format!(" ({unread})") } else { String::new() };
                 let title = format!("Oxigram{count} — {} МБ ОЗУ", info.bytes / (1024 * 1024));
