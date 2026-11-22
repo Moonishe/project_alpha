@@ -991,9 +991,19 @@ fn positional_write(file: &std::fs::File, buf: &[u8], at: u64) -> std::io::Resul
 /// offered: complete the write in a loop instead of leaving a silent short
 /// write (a zero-filled hole in the preallocated file, C11).
 fn write_chunk_at(file: &std::fs::File, chunk: &[u8], offset: u64) -> std::io::Result<()> {
+    write_all_at(|buf, at| positional_write(file, buf, at), chunk, offset)
+}
+
+/// The positional short-write loop over an injected write step: every accepted
+/// prefix advances the offset, and a zero-byte acceptance is a hard error
+/// (never a silent hole). Split out so a mock can return partial writes.
+fn write_all_at<W>(mut write: W, chunk: &[u8], offset: u64) -> std::io::Result<()>
+where
+    W: FnMut(&[u8], u64) -> std::io::Result<usize>,
+{
     let mut written = 0usize;
     while written < chunk.len() {
-        let n = positional_write(file, &chunk[written..], offset + written as u64)?;
+        let n = write(&chunk[written..], offset + written as u64)?;
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
@@ -1171,7 +1181,26 @@ where
     DFut: std::future::Future<Output = Result<(), UiError>>,
     RFut: std::future::Future<Output = Result<Option<S>, UiError>>,
 {
-    let result = media::with_fresh_reference(source, download, refresh).await;
+    // Attempt N's chunk writes run on the blocking pool and can still be in
+    // flight when the attempt fails. Attempt N+1 truncates the SAME partial
+    // (File::create), so those orphaned writes would land in the new file.
+    // Unlink the partial before every retry: the queued writes then target the
+    // orphaned file object, never the fresh partial. (Best-effort: a handle
+    // still open on Windows can refuse the unlink; File::create's truncate
+    // stays the second line of defence.)
+    let first_attempt = std::sync::atomic::AtomicBool::new(true);
+    let attempt = |source: S| {
+        let retry = !first_attempt.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let partial = partial.to_path_buf();
+        let download = download(source);
+        async move {
+            if retry {
+                let _ = std::fs::remove_file(&partial);
+            }
+            download.await
+        }
+    };
+    let result = media::with_fresh_reference(source, attempt, refresh).await;
     if result.is_err() {
         let _ = std::fs::remove_file(partial);
     }
@@ -2350,7 +2379,7 @@ mod save_tests {
 
 #[cfg(test)]
 mod download_tests {
-    use super::{expected_chunk_len, write_chunk};
+    use super::{expected_chunk_len, write_all_at, write_chunk};
     use crate::download::CancelToken;
     use std::sync::Arc;
 
@@ -2376,10 +2405,21 @@ mod download_tests {
         assert_send_sync::<CancelToken>();
     }
 
+    /// A fresh directory per test, uniquely named: a panicked earlier run
+    /// cannot leave files (or a colliding name) for this one, and parallel
+    /// tests in the same process never share a path.
     fn temp_download_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("oxigram-download-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.subsec_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "oxigram-download-{name}-{}-{nanos}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -2415,6 +2455,37 @@ mod download_tests {
         assert!(bytes[2 * CHUNK as usize..].iter().all(|&b| b == 0xA2), "the remainder");
         drop(file);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A short positional write is completed, not treated as success: every
+    /// accepted prefix advances the offset until the whole chunk is on disk;
+    /// a zero-byte acceptance is a WriteZero error (never a silent hole).
+    #[test]
+    fn short_writes_are_retried_until_the_chunk_is_complete() {
+        let chunk: Vec<u8> = (0..10).map(|i| i as u8).collect();
+        let offset = 2u64;
+        let mut disk = vec![0u8; offset as usize + chunk.len()];
+        let mut calls = 0;
+        write_all_at(
+            |buf: &[u8], at: u64| {
+                calls += 1;
+                // The mock device accepts at most three bytes per call.
+                let n = buf.len().min(3);
+                let at = at as usize;
+                disk[at..at + n].copy_from_slice(&buf[..n]);
+                Ok(n)
+            },
+            &chunk,
+            offset,
+        )
+        .unwrap();
+        assert!(calls > 1, "a short write must be resumed, not dropped");
+        assert_eq!(&disk[..offset as usize], &[0, 0], "bytes before the offset stay untouched");
+        assert_eq!(&disk[offset as usize..], chunk.as_slice(), "the chunk is complete");
+
+        let err = write_all_at(|_: &[u8], _: u64| Ok(0usize), &chunk, 0)
+            .expect_err("no progress can never complete the chunk");
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
     }
 
     /// A token flipped before the blocking write runs must abort it: the
@@ -2674,11 +2745,16 @@ mod recovery_tests {
             &partial,
             |source| {
                 attempts.set(attempts.get() + 1);
-                std::future::ready(if source == "fresh" {
-                    Ok(())
-                } else {
-                    Err(expired_reference())
-                })
+                let partial = partial.clone();
+                async move {
+                    if source == "fresh" {
+                        std::fs::write(&partial, b"fresh bytes")
+                            .expect("the successful retry writes the partial");
+                        Ok(())
+                    } else {
+                        Err(expired_reference())
+                    }
+                }
             },
             |source| {
                 assert_eq!(source, "stale", "refresh re-fetches for the stale source");
@@ -2691,6 +2767,43 @@ mod recovery_tests {
         assert_eq!(attempts.get(), 2, "one initial attempt plus one retry");
         assert_eq!(refreshes.get(), 1);
         assert!(partial.is_file(), "a successful download keeps its file");
+        assert_eq!(std::fs::read(&partial).unwrap(), b"fresh bytes");
+        cleanup(&partial);
+    }
+
+    /// Retry hardening: the failed attempt's partial is unlinked before the
+    /// next attempt starts, so an orphaned write from attempt N cannot land in
+    /// the file attempt N+1 creates.
+    #[tokio::test]
+    async fn a_retry_starts_from_a_clean_partial() {
+        let partial = partial_file("retry-clean");
+        let attempts = Cell::new(0);
+        download_with_recovery(
+            "stale",
+            &partial,
+            |source| {
+                attempts.set(attempts.get() + 1);
+                let partial = partial.clone();
+                async move {
+                    if source == "fresh" {
+                        assert!(
+                            !partial.exists(),
+                            "attempt N+1 must not inherit the failed attempt's partial"
+                        );
+                        std::fs::write(&partial, b"retry bytes").unwrap();
+                        Ok(())
+                    } else {
+                        std::fs::write(&partial, b"attempt one bytes").unwrap();
+                        Err(expired_reference())
+                    }
+                }
+            },
+            |_| std::future::ready(Ok::<Option<&str>, UiError>(Some("fresh"))),
+        )
+        .await
+        .expect("the refreshed retry succeeds");
+        assert_eq!(attempts.get(), 2, "one initial attempt plus one retry");
+        assert_eq!(std::fs::read(&partial).unwrap(), b"retry bytes");
         cleanup(&partial);
     }
 
