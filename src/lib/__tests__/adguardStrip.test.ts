@@ -1,5 +1,11 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import bundled from "../assets/adguard_url_tracking.txt?raw";
+// Read the SOURCE asset directly: a `?raw` import is already stripped by the
+// build plugin under vitest, so only the raw file can prove byte-identity.
+const bundled = readFileSync(
+  new URL("../assets/adguard_url_tracking.txt", import.meta.url),
+  "utf-8",
+);
 // The build plugin is plain JavaScript with no ambient types; the strip
 // function itself is what these tests pin.
 // @ts-ignore -- untyped .js build plugin

@@ -479,6 +479,8 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
     for ext in ["jpg", "webp"] {
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
         if path.is_file() {
+            // A hit is a use: the thumbnail dirs are LRU-trimmed by mtime.
+            touch(&path);
             return Ok(path_string(path));
         }
     }
@@ -497,6 +499,8 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
         for ext in ["jpg", "webp"] {
             let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
             if path.is_file() {
+                // This hit is a use too: keep it fresh in the mtime LRU.
+                touch(&path);
                 return Ok(path_string(path));
             }
         }
@@ -540,6 +544,8 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
         .join("avatars")
         .join(format!("{peer_id}_{photo}.jpg"));
     if path.is_file() {
+        // A hit is a use: the thumbnail dirs are LRU-trimmed by mtime.
+        touch(&path);
         return Ok(path_string(path));
     }
 
@@ -552,6 +558,8 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
     tg.media_flight(key, || async move {
         // A flight that finished since the cache check already wrote the file.
         if path.is_file() {
+            // Keep the served avatar fresh in the mtime LRU.
+            touch(&path);
             return Ok(path_string(path));
         }
         let peer = resolve_peer(&handles, peer_id).await?;
@@ -583,6 +591,8 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
         .join("emoji")
         .join(format!("{document_id}.webp"));
     if path.is_file() {
+        // A hit is a use: the thumbnail dirs are LRU-trimmed by mtime.
+        touch(&path);
         return Ok(path_string(path));
     }
 
@@ -594,6 +604,8 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
     tg.media_flight(key, || async move {
         // A flight that finished since the cache check already wrote the file.
         if path.is_file() {
+            // Keep the served emoji fresh in the mtime LRU.
+            touch(&path);
             return Ok(path_string(path));
         }
         // Batched (50 ms window, up to 200 ids per call) and OUTSIDE the

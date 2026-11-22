@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("@tauri-apps/api/core", async () => {
+  const mock = await import("../test-setup/tauri");
+  return mock.tauriCoreMock();
+});
+
 import { sizedImageUrl } from "../ipc";
 
 // Direct unit test of the "no re-encode needed" bypass: when the decoded
@@ -42,7 +47,6 @@ describe("sizedImageUrl asset bypass", () => {
 
   it("returns the asset URL when the bitmap is already smaller than the target", async () => {
     stubImage(320);
-    vi.spyOn(document, "createElement");
 
     await expect(sizedImageUrl("asset://small.jpg", 512)).resolves.toBe("asset://small.jpg");
 

@@ -124,8 +124,9 @@ struct TreeProbe {
 }
 
 /// Measures the process tree for the title loop, reusing the cached pid list
-/// unless it went stale. The combined probe still reads the per-pid counters
-/// fresh every tick — only the snapshot + walk are cached.
+/// unless it went stale. While the cached tree is reused the per-pid counters
+/// are read fresh every tick; an aged-out tree is replaced from a new snapshot
+/// without probing its old pids at all.
 fn usage_cached(cached: &mut Option<(std::time::Instant, Vec<u32>)>) -> Option<MemInfo> {
     usage_cached_with(cached, imp::probe, imp::build_tree)
 }

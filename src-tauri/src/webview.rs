@@ -127,7 +127,9 @@ fn trim_host_working_set() -> bool {
 }
 
 #[cfg(not(windows))]
-fn trim_host_working_set() {}
+fn trim_host_working_set() -> bool {
+    false
+}
 
 #[cfg(all(test, windows))]
 mod tests {
