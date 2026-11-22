@@ -114,6 +114,7 @@ fn health(conn: &Connection) -> rusqlite::Result<Health> {
 
 /// Kept for the existing lightweight assertions; `open` itself uses `health`
 /// so a transient error cannot be collapsed into `false` and trigger repair.
+#[cfg(test)]
 fn is_healthy(conn: &Connection) -> bool {
     health(conn).is_ok_and(|result| result == Health::Healthy)
 }

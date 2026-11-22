@@ -214,7 +214,10 @@ pub async fn load_dialogs(
                     }
                 }
             }
-            if cursor.unlimited_pins {
+            // At start == 0 the rows were just re-read from the DB, whose pins
+            // `reconcile_dialog_generation` already reset and restored: a second
+            // overlay would only clone the map again.
+            if cursor.unlimited_pins && start != 0 {
                 cache::overlay_local_pins(conn, &mut rows)?;
             }
             Ok(())
@@ -1583,6 +1586,7 @@ fn cap_file_name(name: &str, max: usize) -> String {
 }
 
 /// `name`, or `name (1)`, `name (2)`… if a file of that name already exists.
+#[cfg(test)]
 fn unique_path(dir: &std::path::Path, name: &str) -> PathBuf {
     let first = dir.join(name);
     if !first.exists() {
