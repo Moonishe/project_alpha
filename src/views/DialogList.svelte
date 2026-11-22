@@ -153,7 +153,17 @@
     closeCompactSearch();
   }
 
-  const archivedCount = $derived(dialogs.filter((dialog) => dialog.archived).length);
+  const dialogSummary = $derived.by(() => {
+    let archivedCount = 0;
+    const unreadDialogs: Dialog[] = [];
+    const trackUnread = folders.length > 0;
+    for (const d of dialogs) {
+      if (d.archived) archivedCount += 1;
+      if (trackUnread && d.unread > 0 && !d.muted) unreadDialogs.push(d);
+    }
+    return { archivedCount, unreadDialogs };
+  });
+  const archivedCount = $derived(dialogSummary.archivedCount);
   // Local titles match immediately. Remote message search has an explicit
   // lifecycle so a transport failure can never masquerade as zero results.
   type SearchState = "idle" | "loading" | "results" | "empty" | "error";
@@ -237,9 +247,9 @@
     // No tabs, no badges: skip the dialog scan entirely (the empty object is
     // the same result the loop below would produce).
     if (folders.length === 0) return badges;
-    // Badges only ever count unread, unmuted chats: filter once up front
-    // instead of re-testing every dialog inside every folder.
-    const unreadDialogs = dialogs.filter((d) => d.unread > 0 && !d.muted);
+    // Badges only ever count unread, unmuted chats, pre-filtered in
+    // dialogSummary's single pass over dialogs.
+    const { unreadDialogs } = dialogSummary;
     for (const f of folders) {
       // inFolder takes arrays, so the membership rules are inlined here with
       // Sets: one O(1) lookup per dialog instead of scanning include/exclude

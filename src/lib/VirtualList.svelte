@@ -1,5 +1,5 @@
 <script lang="ts" generics="T">
-  import type { Snippet } from "svelte";
+  import { onDestroy, type Snippet } from "svelte";
 
   // Fixed-height rows: only the rows in view (plus a small margin) exist in
   // the DOM, so the list costs the same with 50 items or 50 000.
@@ -41,12 +41,28 @@
   $effect(() => {
     if (height > 0 && last >= items.length - OVERSCAN) onend?.();
   });
+
+  let scrollRaf = 0;
+  function scheduleScroll() {
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      if (viewport) scrollTop = viewport.scrollTop;
+    });
+  }
+
+  onDestroy(() => {
+    if (scrollRaf) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
+    }
+  });
 </script>
 
 <div
   class="viewport"
   bind:this={viewport}
-  onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
+  onscroll={scheduleScroll}
 >
   <div class="spacer" style:height="{items.length * rowHeight}px">
     <div class="rows" style:transform="translateY({first * rowHeight}px)">

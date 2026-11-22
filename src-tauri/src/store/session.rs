@@ -693,30 +693,32 @@ impl Session for SqliteSession {
 impl grammers_client::sender::SaltStore for SqliteSession {
     fn load(&self, dc_id: i32, auth_key: &[u8; 256]) -> Option<(i64, i32)> {
         let conn = self.conn().ok()?;
-        let (stored_key, salt, time_offset) = conn
-            .query_row(
-                "SELECT auth_key, salt, time_offset FROM dc_salt WHERE dc_id = ?1",
-                [dc_id],
-                |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i32>(2)?,
-                    ))
-                },
-            )
+        let mut stmt = conn
+            .prepare_cached("SELECT auth_key, salt, time_offset FROM dc_salt WHERE dc_id = ?1")
+            .ok()?;
+        let (stored_key, salt, time_offset) = stmt
+            .query_row([dc_id], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i32>(2)?,
+                ))
+            })
             .optional()
             .ok()??;
         (stored_key.as_slice() == auth_key.as_slice()).then_some((salt, time_offset))
     }
 
     fn store(&self, dc_id: i32, auth_key: &[u8; 256], salt: i64, time_offset: i32) {
-        if let Ok(conn) = self.conn() {
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO dc_salt (dc_id, auth_key, salt, time_offset)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![dc_id, auth_key.as_slice(), salt, time_offset],
-            );
+        let conn = match self.db.try_lock() {
+            Ok(conn) => conn,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        if let Ok(mut stmt) = conn.prepare_cached(
+            "INSERT OR REPLACE INTO dc_salt (dc_id, auth_key, salt, time_offset) VALUES (?1, ?2, ?3, ?4)",
+        ) {
+            let _ = stmt.execute(params![dc_id, auth_key.as_slice(), salt, time_offset]);
         }
     }
 }
@@ -1507,5 +1509,28 @@ mod tests {
             block_on(async { session.updates_state().await.unwrap() }),
             UpdatesState { pts: 0, qts: 42, date: 0, seq: 0, channels: Vec::new() }
         );
+    }
+
+    #[test]
+    fn salt_store_skips_when_db_locked_and_roundtrips_when_unlocked() {
+        use grammers_client::sender::SaltStore;
+
+        let db = store::open(":memory:").unwrap();
+        let session = SqliteSession::load(db.clone()).unwrap();
+        let auth_key = [0xAB_u8; 256];
+
+        // (a) While another guard holds the DB mutex, store() returns immediately
+        // without blocking or deadlocking.
+        {
+            let _guard = db.lock().unwrap();
+            session.store(2, &auth_key, 123_456_789, -5);
+        }
+        assert_eq!(session.load(2, &auth_key), None);
+
+        // (b) When unlocked, store() persists and load() reads it back.
+        session.store(2, &auth_key, 123_456_789, -5);
+        assert_eq!(session.load(2, &auth_key), Some((123_456_789, -5)));
+        // A different auth_key for the same DC does not inherit the old salt.
+        assert_eq!(session.load(2, &[0xCD_u8; 256]), None);
     }
 }
