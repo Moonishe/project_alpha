@@ -10,7 +10,8 @@
  * Test compatibility: the suites swap `globalThis.IntersectionObserver` for a
  * controllable stub whose `unobserve()` is a no-op but whose `disconnect()` is
  * observable. Buckets are therefore keyed by the constructor instance that
- * created them plus the margin, and an empty bucket is `disconnect()`ed and
+ * created them plus the margin — in a WeakMap, so a replaced constructor's
+ * bucket map does not outlive it — and an empty bucket is `disconnect()`ed and
  * dropped instead of being reused.
  */
 
@@ -20,10 +21,12 @@ type EntryCallback = (entry: IntersectionObserverEntry) => void;
 interface Bucket {
   io: IntersectionObserver;
   subscribers: Map<Element, Set<EntryCallback>>;
+  /** Set while a sweep is pending in the current microtask (throttle). */
+  reapPending: boolean;
 }
 
 /** Buckets keyed first by the observer constructor, then by rootMargin. */
-const pools = new Map<typeof IntersectionObserver, Map<string, Bucket>>();
+const pools = new WeakMap<typeof IntersectionObserver, Map<string, Bucket>>();
 
 let visibleState = $state(true);
 
@@ -48,8 +51,19 @@ export function pageVisible(): boolean {
  * Svelte effects normally clean up on unmount, but a wiped DOM (tests, or a
  * container removed abruptly) strands entries; reaping them here keeps their
  * dead observer from being reused when a new element subscribes.
+ *
+ * A subscription sweep is throttled to one per microtask per bucket: a flush
+ * that mounts hundreds of rows used to rescan every earlier subscriber on each
+ * `observeInViewport` call (O(n²)). The flag resets in a microtask, so the next
+ * task re-checks; production cleanup always runs via Svelte, and reap is only
+ * the safety net for a DOM wiped without it.
  */
 function reapDetached(bucket: Bucket): void {
+  if (bucket.reapPending) return;
+  bucket.reapPending = true;
+  queueMicrotask(() => {
+    bucket.reapPending = false;
+  });
   for (const el of [...bucket.subscribers.keys()]) {
     if (!el.isConnected) {
       bucket.io.unobserve(el);
@@ -94,24 +108,34 @@ export function observeInViewport(
   if (!bucket) {
     const subscribers = new Map<Element, Set<EntryCallback>>();
     const io = new ctor((entries) => {
+      // Per-entry fan-out preserves batch order. A subscriber runs once per
+      // entry whose target it registered; for the one-entry-per-target batches
+      // browsers deliver this is equivalent to the old `entries.some(target)`
+      // gate. If the same target ever appeared twice in one batch, the
+      // subscriber would run twice (each run sees only its own entry, i.e.
+      // last-wins) instead of once with an ORed result — harmless for the
+      // near/far set-state callbacks here.
       for (const entry of entries) {
         const callbacks = subscribers.get(entry.target);
         if (!callbacks) continue;
         for (const callback of callbacks) callback(entry);
       }
     }, { rootMargin });
-    bucket = { io, subscribers };
+    bucket = { io, subscribers, reapPending: false };
     byMargin.set(rootMargin, bucket);
   }
 
   const active = bucket;
   let callbacks = active.subscribers.get(el);
+  const firstForElement = callbacks === undefined;
   if (!callbacks) {
     callbacks = new Set();
     active.subscribers.set(el, callbacks);
-    active.io.observe(el);
   }
+  // Register before observing: a synchronous test observer may deliver an
+  // entry from observe() itself, and the callback must already be reachable.
   callbacks.add(cb);
+  if (firstForElement) active.io.observe(el);
 
   let subscribed = true;
   return () => {
@@ -127,6 +151,5 @@ export function observeInViewport(
     active.io.disconnect();
     const bucketMap = pools.get(ctor);
     if (bucketMap?.get(rootMargin) === active) bucketMap.delete(rootMargin);
-    if (bucketMap && bucketMap.size === 0) pools.delete(ctor);
   };
 }

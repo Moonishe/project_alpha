@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", async () => {
   const mock = await import("../../lib/test-setup/tauri");
@@ -7,6 +7,11 @@ vi.mock("@tauri-apps/api/core", async () => {
 
 import { click, maybeMessageElement, mountChat, query, settle } from "../../lib/test-setup/chat";
 import { makeMessage } from "../../lib/test-setup/fixtures";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 // happy-dom has no layout: scrollIntoView is an inert stub and scrollTop stays
 // 0, so after revealMessage's onscroll() the window snaps back to the top. The
@@ -73,5 +78,45 @@ describe("Chat reveal without full-list mount (T3.2)", () => {
     expect(target).toBeDefined();
     expect(target?.classList.contains("flash")).toBe(true);
     expect(query(".reveal-state")).toBeNull();
+  });
+
+  it("observes every mounted row once and disconnects both observers on unmount", async () => {
+    class CountingResizeObserver {
+      static observed = 0;
+      static unobserved = 0;
+      static disconnected = 0;
+      private targets = new Set<Element>();
+      constructor(_callback: ResizeObserverCallback) {}
+      observe(el: Element) {
+        CountingResizeObserver.observed += 1;
+        this.targets.add(el);
+      }
+      unobserve(el: Element) {
+        CountingResizeObserver.unobserved += 1;
+        this.targets.delete(el);
+      }
+      disconnect() {
+        CountingResizeObserver.disconnected += 1;
+        this.targets.clear();
+      }
+    }
+    // The per-row measuring observer and the bottom-pin observer are the only
+    // ResizeObservers Chat creates; both must release their targets on teardown
+    // (the windowing observer's lifecycle guardrail).
+    vi.stubGlobal("ResizeObserver", CountingResizeObserver);
+    const chat = mountChat({
+      slot: "111",
+      cached: [makeMessage(1), makeMessage(2), makeMessage(3)],
+    });
+    await settle();
+
+    const rows = document.querySelectorAll(".row[data-row-key]").length;
+    expect(rows).toBe(3);
+    // One observe per measured row, plus the content observer.
+    expect(CountingResizeObserver.observed).toBe(rows + 1);
+
+    chat.unmount();
+    expect(CountingResizeObserver.unobserved).toBe(rows);
+    expect(CountingResizeObserver.disconnected).toBe(2);
   });
 });

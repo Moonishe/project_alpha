@@ -234,6 +234,9 @@
   /** Unread chats per folder, for the tab badges. */
   const folderUnread = $derived.by(() => {
     const badges: Record<number, number> = {};
+    // No tabs, no badges: skip the dialog scan entirely (the empty object is
+    // the same result the loop below would produce).
+    if (folders.length === 0) return badges;
     // Badges only ever count unread, unmuted chats: filter once up front
     // instead of re-testing every dialog inside every folder.
     const unreadDialogs = dialogs.filter((d) => d.unread > 0 && !d.muted);

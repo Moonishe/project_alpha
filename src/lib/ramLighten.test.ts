@@ -65,4 +65,22 @@ describe("off-window stripped release", () => {
       100, 100001, 900000,
     ]);
   });
+
+  it("falls back safely when a bounds id is not in the loaded array", () => {
+    const list = rows(6);
+    // Prod-unreachable: the caller passes ids from this array. With -1 the
+    // keep-range is invalid; margin 0 releases every row...
+    expect(offWindowStrippedIds(list, { firstId: 999, lastId: 999 }, 0)).toEqual([
+      1, 2, 3, 4, 5, 6,
+    ]);
+    // ...while margin 2 shifts the range to [-3, 1] and keeps the first two.
+    expect(offWindowStrippedIds(list, { firstId: 999, lastId: 999 }, 2)).toEqual([
+      3, 4, 5, 6,
+    ]);
+    // Half-known bounds (first edge present, last edge missing) shift the same
+    // way: firstIndex 2, lastIndex -1, margin 1 → keep-range [1, 0] is empty.
+    expect(offWindowStrippedIds(list, { firstId: 3, lastId: 999 }, 1)).toEqual([
+      1, 2, 3, 4, 5, 6,
+    ]);
+  });
 });
