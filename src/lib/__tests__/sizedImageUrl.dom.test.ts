@@ -74,4 +74,33 @@ describe("sizedImageUrl asset bypass", () => {
     expect(URL.createObjectURL).toHaveBeenCalledTimes(1);
     expect(closeMock).toHaveBeenCalledTimes(1);
   });
+
+  it("uses OffscreenCanvas without document.createElement('canvas') when available", async () => {
+    stubImage(800);
+    const drawImageMock = vi.fn();
+    const convertToBlobMock = vi.fn(
+      async ({ type }: { type: string }) => new Blob(["px"], { type }),
+    );
+    class OffscreenCanvasStub {
+      width: number;
+      height: number;
+      constructor(width: number, height: number) {
+        this.width = width;
+        this.height = height;
+      }
+      getContext(contextId: string) {
+        return contextId === "2d" ? { drawImage: drawImageMock } : null;
+      }
+      convertToBlob = convertToBlobMock;
+    }
+    vi.stubGlobal("OffscreenCanvas", OffscreenCanvasStub);
+    const createElementSpy = vi.spyOn(document, "createElement");
+
+    await expect(sizedImageUrl("asset://big.jpg", 64)).resolves.toBe("blob:mock-1");
+    expect(createElementSpy.mock.calls.some(([tag]) => tag === "canvas")).toBe(false);
+    expect(drawImageMock).toHaveBeenCalledTimes(1);
+    expect(convertToBlobMock).toHaveBeenCalledWith({ type: "image/jpeg", quality: 0.85 });
+    expect(closeMock).toHaveBeenCalledTimes(1);
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(1);
+  });
 });

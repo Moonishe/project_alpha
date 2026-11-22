@@ -481,7 +481,7 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
         if path.is_file() {
             // A hit is a use: the thumbnail dirs are LRU-trimmed by mtime.
-            touch(&path);
+            spawn_touch(path.clone());
             return Ok(path_string(path));
         }
     }
@@ -501,7 +501,7 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
             let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
             if path.is_file() {
                 // This hit is a use too: keep it fresh in the mtime LRU.
-                touch(&path);
+                spawn_touch(path.clone());
                 return Ok(path_string(path));
             }
         }
@@ -547,7 +547,7 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
         .join(format!("{peer_id}_{photo}.jpg"));
     if path.is_file() {
         // A hit is a use: the thumbnail dirs are LRU-trimmed by mtime.
-        touch(&path);
+        spawn_touch(path.clone());
         return Ok(path_string(path));
     }
 
@@ -561,7 +561,7 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
         // A flight that finished since the cache check already wrote the file.
         if path.is_file() {
             // Keep the served avatar fresh in the mtime LRU.
-            touch(&path);
+            spawn_touch(path.clone());
             return Ok(path_string(path));
         }
         let peer = resolve_peer(&handles, peer_id).await?;
@@ -595,7 +595,7 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
         .join(format!("{document_id}.webp"));
     if path.is_file() {
         // A hit is a use: the thumbnail dirs are LRU-trimmed by mtime.
-        touch(&path);
+        spawn_touch(path.clone());
         return Ok(path_string(path));
     }
 
@@ -608,7 +608,7 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
         // A flight that finished since the cache check already wrote the file.
         if path.is_file() {
             // Keep the served emoji fresh in the mtime LRU.
-            touch(&path);
+            spawn_touch(path.clone());
             return Ok(path_string(path));
         }
         // Batched (50 ms window, up to 200 ids per call) and OUTSIDE the
@@ -653,7 +653,7 @@ pub async fn message_file(
         if path.is_file() {
             // A hit is a use: `trim_cache` evicts by mtime, so reads must
             // refresh it or the most-played files are evicted first.
-            touch(&path);
+            spawn_touch(path.clone());
             return Ok(path_string(path));
         }
     }
@@ -676,7 +676,7 @@ pub async fn message_file(
         for ext in ["mp4", "webm", "ogg", "mp3", "m4a", "jpg"] {
             let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
             if path.is_file() {
-                touch(&path);
+                spawn_touch(path.clone());
                 return Ok(path_string(path));
             }
         }
@@ -980,6 +980,12 @@ fn touch(path: &std::path::Path) {
         .write(true)
         .open(path)
         .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+}
+
+/// Offloads `touch()` onto Tokio's blocking pool so async cache-hit paths never
+/// stall async workers on synchronous filesystem metadata/open/utimes syscalls.
+fn spawn_touch(path: std::path::PathBuf) {
+    tauri::async_runtime::spawn_blocking(move || touch(&path));
 }
 
 /// An abandoned partial download older than this is reclaimed; a fresher one

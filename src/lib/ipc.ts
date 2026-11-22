@@ -1150,19 +1150,31 @@ export async function sizedImageUrl(assetUrl: string, widthPx: number): Promise<
     // Downscale only: never upscale past the source, or a high-DPI target would
     // grow the bitmap beyond the ≤800px thumbnail (a net memory increase).
     const scale = Math.min(1, widthPx / bitmap.width);
+    const targetW = Math.max(1, Math.round(bitmap.width * scale));
+    const targetH = Math.max(1, Math.round(bitmap.height * scale));
+    // Preserve alpha for stickers/transparent sources (JPEG would blacken it).
+    const mime =
+      blob.type === "image/webp" || blob.type === "image/png" ? "image/png" : "image/jpeg";
+    if (typeof OffscreenCanvas === "function") {
+      const off = new OffscreenCanvas(targetW, targetH);
+      const offCtx = off.getContext("2d");
+      if (offCtx) {
+        offCtx.drawImage(bitmap, 0, 0, targetW, targetH);
+        bitmap.close();
+        const out = await off.convertToBlob({ type: mime, quality: 0.85 });
+        return out && out.size > 0 ? URL.createObjectURL(out) : assetUrl;
+      }
+    }
     const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    canvas.width = targetW;
+    canvas.height = targetH;
     const ctx = canvas.getContext("2d");
     if (!ctx) {
       bitmap.close();
       return assetUrl;
     }
-    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
     bitmap.close();
-    // Preserve alpha for stickers/transparent sources (JPEG would blacken it).
-    const mime =
-      blob.type === "image/webp" || blob.type === "image/png" ? "image/png" : "image/jpeg";
     return await new Promise<string>((resolve) => {
       canvas.toBlob((out) => {
         resolve(out ? URL.createObjectURL(out) : assetUrl);

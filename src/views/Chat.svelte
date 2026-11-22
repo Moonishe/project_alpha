@@ -505,7 +505,16 @@
         }
       }
       if (!changed) return;
-      rowHeights = new Map(rowHeights);
+      if (rowHeights.size > items.length + 200) {
+        const liveKeys = new Set(items.map((it) => it.key));
+        const pruned = new Map<number, number>();
+        for (const [k, v] of rowHeights) {
+          if (liveKeys.has(k)) pruned.set(k, v);
+        }
+        rowHeights = pruned;
+      } else {
+        rowHeights = new Map(rowHeights);
+      }
       flushSync();
       if (anchor?.isConnected && scroller) {
         scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
@@ -516,6 +525,10 @@
   onDestroy(() => {
     rowObserver?.disconnect();
     rowObserver = null;
+    if (scrollRaf) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
+    }
   });
   // use:observeRow on every row replaces the querySelectorAll observe/unobserve
   // effect: the action observes the row when it mounts and unobserves it on
@@ -1659,6 +1672,15 @@
     }
   }
 
+  let scrollRaf = 0;
+  function scheduleScroll() {
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      onscroll();
+    });
+  }
+
   function append(message: Message) {
     if (messages.some((existing) => existing.id === message.id)) return false;
     messages = [...messages, message];
@@ -2287,7 +2309,7 @@
   {/if}
 
   <div class="scroll-area">
-    <div class="messages" bind:this={scroller} {onscroll}>
+    <div class="messages" bind:this={scroller} onscroll={scheduleScroll}>
       <div class="content" bind:this={content}>
       {#if loadingOlder}
         <p class="note">Загрузка…</p>

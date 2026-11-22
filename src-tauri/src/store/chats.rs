@@ -574,15 +574,24 @@ pub fn reconcile_dialog_generation(
     unlimited_pins: bool,
 ) -> rusqlite::Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let seen_json = serde_json::to_string(&seen.iter().collect::<Vec<_>>())
-        .unwrap_or_else(|_| "[]".to_owned());
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _seen_dialogs (peer_id INTEGER PRIMARY KEY) WITHOUT ROWID;
+         DELETE FROM _seen_dialogs;",
+    )?;
+    {
+        let mut insert_seen =
+            tx.prepare_cached("INSERT INTO _seen_dialogs (peer_id) VALUES (?1)")?;
+        for &peer_id in seen {
+            insert_seen.execute([peer_id])?;
+        }
+    }
     if preserve_removed {
         // Only chats missing from the COMPLETE server list become kept-removed.
         tx.execute(
             "UPDATE dialogs SET removed = 1, archived = 1, unread = 0,
                 unread_reactions = 0, pinned = 0, local_pin_order = 0
-             WHERE removed = 0 AND peer_id NOT IN (SELECT value FROM json_each(?1))",
-            [seen_json.clone()],
+             WHERE removed = 0 AND peer_id NOT IN (SELECT peer_id FROM _seen_dialogs)",
+            [],
         )?;
         for table in ["local_pins", "ghost_read_peers"] {
             tx.execute(
@@ -593,11 +602,12 @@ pub fn reconcile_dialog_generation(
     } else {
         // With retention off, a completed full sync is allowed to purge both
         // the dialog and its stale ghost/pin metadata — but only at the end.
-        tx.execute("DELETE FROM dialogs WHERE peer_id NOT IN (SELECT value FROM json_each(?1))", [seen_json.clone()])?;
+        tx.execute("DELETE FROM dialogs WHERE peer_id NOT IN (SELECT peer_id FROM _seen_dialogs)", [])?;
         for table in ["local_pins", "ghost_read_peers"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE peer_id NOT IN (SELECT value FROM json_each(?1))"), [seen_json.clone()])?;
+            tx.execute(&format!("DELETE FROM {table} WHERE peer_id NOT IN (SELECT peer_id FROM _seen_dialogs)"), [])?;
         }
     }
+    tx.execute("DELETE FROM _seen_dialogs", [])?;
 
     // Rebuild positions from the actual final sets, not from cursor.loaded:
     // duplicate/moved rows and removed rows cannot collide or leave gaps.
