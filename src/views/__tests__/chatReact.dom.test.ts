@@ -6,7 +6,8 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 import { toastState } from "../../lib/notify.svelte";
-import { click, mountChat, settle } from "../../lib/test-setup/chat";
+import { contextMenu } from "../../lib/menu.svelte";
+import { click, messageElement, mountChat, settle } from "../../lib/test-setup/chat";
 import { makeMessage } from "../../lib/test-setup/fixtures";
 import { lastCallOf, stubCommand } from "../../lib/test-setup/tauri";
 
@@ -66,13 +67,27 @@ describe("Chat reaction errors", () => {
   });
 
   it("still sends a plain quick emoji unchanged (QUICK is not premium-gated)", async () => {
-    mountWithPill("😂");
+    mountWithPill("😁");
     await settle();
 
     click('.message[data-key="1"] .reaction');
     await settle();
 
-    expect(lastCallOf("react")?.args[0]).toMatchObject({ emoji: "😂", messageId: 1, peerId: 7 });
+    expect(lastCallOf("react")?.args[0]).toMatchObject({ emoji: "😁", messageId: 1, peerId: 7 });
     expect(document.querySelector(".chat .error")).toBeNull();
+  });
+
+  it("shows free standard reactions 😁 and 😱 (not 😂/😮) in the context menu strip by default", async () => {
+    mountWithPill("👍");
+    await settle();
+
+    messageElement(1).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    await settle();
+
+    const emojis = contextMenu.strip?.emojis ?? [];
+    expect(emojis).toContain("😁");
+    expect(emojis).toContain("😱");
+    expect(emojis).not.toContain("😂");
+    expect(emojis).not.toContain("😮");
   });
 });

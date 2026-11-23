@@ -48,4 +48,6 @@ type _ReadReceipt = Assert<Eq<ipc.ReadReceipt, gen.ReadReceipt>>;
 type _LastSeen = Assert<Eq<ipc.LastSeen, gen.LastSeen>>;
 type _Revision = Assert<Eq<ipc.Revision, gen.Revision>>;
 type _ForwardResult = Assert<Eq<ipc.ForwardResult, gen.ForwardResult>>;
+type _EditedText = Assert<Eq<ipc.EditedText, gen.EditedText>>;
+type _ReadOutboxSource = Assert<Eq<ipc.ReadOutboxSource, gen.ReadOutboxSource>>;
 type _UiError = Assert<Eq<ipc.UiError, gen.UiError>>;

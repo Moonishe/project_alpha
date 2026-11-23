@@ -98,27 +98,187 @@ describe("toMarkup interval serialization", () => {
     ).toBe("**__😀__**");
   });
 
-  // Characterization of the backend contract (src-tauri/src/markup.rs parses
-  // only the six marks above): these entities cannot be typed back, so the
-  // draft keeps their text but loses the formatting / hidden target.
-  it("cannot represent underline or a hidden link target", () => {
-    expect(toMarkup("under", [{ kind: "underline", offset: 0, length: 5 }])).toBe("under");
+  // Round-trips against the backend contract (src-tauri/src/markup.rs): the
+  // `++` underline mark and the `[текст](target)` link form parse back into
+  // the same entities, so an edit draft keeps them.
+  it("serializes underline with ++ markers", () => {
+    expect(toMarkup("under", [{ kind: "underline", offset: 0, length: 5 }])).toBe("++under++");
+    expect(
+      toMarkup("b u i", [
+        { kind: "bold", offset: 0, length: 1 },
+        { kind: "underline", offset: 2, length: 1 },
+        { kind: "italic", offset: 4, length: 1 },
+      ]),
+    ).toBe("**b** ++u++ __i__");
+  });
+
+  it("serializes a textUrl as [текст](target) and keeps it opaque inside code", () => {
     expect(
       toMarkup("link", [{ kind: "textUrl", offset: 0, length: 4, target: "https://example.com" }]),
-    ).toBe("link");
+    ).toBe("[link](https://example.com)");
+    // Inside code/pre the markers would be literal text, so the hidden target
+    // cannot be typed back — the span is dropped and the text stays verbatim.
+    expect(
+      toMarkup("see link", [
+        { kind: "code", offset: 4, length: 4 },
+        { kind: "textUrl", offset: 4, length: 4, target: "https://example.com" },
+      ]),
+    ).toBe("see `link`");
+  });
+
+  // The backend parser reads the target up to the first ")" and accepts only
+  // http/https/tg/mailto/tel (markup.rs valid_url): anything else would turn
+  // back into literal bracketed text on save — worse than dropping the span.
+  it("serializes only targets the parser accepts; others stay verbatim with a loss warning", () => {
+    // A foreign scheme (Telegram can deliver any) would not parse as a link.
+    expect(toMarkup("l", [{ kind: "textUrl", offset: 0, length: 1, target: "viber://x" }])).toBe("l");
+    expect(markupLoss([{ kind: "textUrl", offset: 0, length: 1, target: "viber://x" }])).toContain("textUrl");
+    // A ")" inside the target would truncate the link at that character.
+    expect(
+      toMarkup("l", [{ kind: "textUrl", offset: 0, length: 1, target: "https://a(b)" }]),
+    ).toBe("l");
+    expect(markupLoss([{ kind: "textUrl", offset: 0, length: 1, target: "https://a(b)" }])).toContain("textUrl");
+    // Whitespace is rejected by the parser too.
+    expect(
+      toMarkup("l", [{ kind: "textUrl", offset: 0, length: 1, target: "https://a b" }]),
+    ).toBe("l");
+    // A valid target round-trips and is not a loss.
+    expect(
+      toMarkup("l", [{ kind: "textUrl", offset: 0, length: 1, target: "https://example.com/a(b" }]),
+    ).toBe("[l](https://example.com/a(b)");
+    expect(markupLoss([{ kind: "textUrl", offset: 0, length: 1, target: "https://example.com/a(b" }])).toEqual([]);
+  });
+
+  it("keeps a link inside a longer bold span in plain and quoted drafts", () => {
+    const text = "😀 see here now";
+    const entities = spans(
+      { kind: "bold", offset: 3, length: 12 },
+      { kind: "textUrl", offset: 7, length: 4, target: "https://example.com" },
+    );
+    const draft = "😀 **see [here](https://example.com) now**";
+    expect(toMarkup(text, entities)).toBe(draft);
+    const quoted = [{ kind: "quote", offset: 0, length: text.length }, ...entities];
+    expect(toMarkup(text, quoted)).toBe("> " + draft);
+    expect(markupLoss(quoted, text)).toEqual([]);
+  });
+
+  it("escapes literal brackets and backslashes inside stored link labels", () => {
+    const target = "https://example.com";
+    const text = "outside [abc] issue [urgent] and \\";
+    const label = "issue [urgent] and \\";
+    const entities = spans(
+      { kind: "textUrl", offset: text.length - label.length, length: label.length, target },
+    );
+    expect(toMarkup(text, entities)).toBe("outside [abc] [issue \\[urgent\\] and \\\\](https://example.com)");
+    expect(markupLoss(entities, text)).toEqual([]);
+  });
+
+  it("serializes a representable quote as > line prefixes", () => {
+    // A single-line quote round-trips: `> текст` parses back into the same
+    // blockquote (markup.rs quote_lines_merge_into_one_blockquote).
+    expect(toMarkup("quoted", [{ kind: "quote", offset: 0, length: 6 }])).toBe("> quoted");
+    // A quote covering several lines prefixes every line; the plaintext
+    // newlines between the lines stay (the parser strips only the `> `).
+    expect(toMarkup("one\ntwo", [{ kind: "quote", offset: 0, length: 7 }])).toBe("> one\n> two");
+    // A quote that starts mid-text prefixes the lines it covers and leaves
+    // the earlier text verbatim.
+    expect(toMarkup("a\nb\nc", [{ kind: "quote", offset: 2, length: 3 }])).toBe("a\n> b\n> c");
+    // Bold nested inside the quote survives as markers inside the quoted line.
+    expect(toMarkup("q bold", [
+      { kind: "quote", offset: 0, length: 6 },
+      { kind: "bold", offset: 2, length: 4 },
+    ])).toBe("> q **bold**");
+    expect(markupLoss([{ kind: "quote", offset: 0, length: 6 }], "quoted")).toEqual([]);
+  });
+
+  it("keeps a literal opening bracket at the start of a quote", () => {
+    const text = "[note";
+    const entities = spans({ kind: "quote", offset: 0, length: text.length });
+    expect(toMarkup(text, entities)).toBe("> [note");
+    expect(markupLoss(entities, text)).toEqual([]);
+  });
+
+  it("shifts each endpoint of a bold span across quote lines independently", () => {
+    const text = "😀 bold\nmore!";
+    const entities = spans(
+      { kind: "quote", offset: 0, length: text.length },
+      { kind: "bold", offset: 3, length: 9 },
+    );
+    expect(toMarkup(text, entities)).toBe("> 😀 **bold\n> more**!");
+    expect(markupLoss(entities, text)).toEqual([]);
+  });
+
+  it("keeps marks at quote line boundaries and around quoted links", () => {
+    const text = "top\n😀 x\nlink\nend";
+    const entities = spans(
+      { kind: "italic", offset: 0, length: 3 },
+      { kind: "quote", offset: 4, length: 9 },
+      { kind: "bold", offset: 4, length: 5 },
+      { kind: "bold", offset: 9, length: 4 },
+      { kind: "textUrl", offset: 9, length: 4, target: "https://example.com" },
+      { kind: "strike", offset: 14, length: 3 },
+    );
+    expect(toMarkup(text, entities)).toBe(
+      "__top__\n> **😀 x\n> **[**link**](https://example.com)\n~~end~~",
+    );
+    expect(markupLoss(entities, text)).toEqual([]);
+  });
+
+  it("keeps quote blocks separate when an unquoted line separates them", () => {
+    const text = "a\nmiddle\nb";
+    const entities = spans(
+      { kind: "quote", offset: 9, length: 1 },
+      { kind: "quote", offset: 0, length: 1 },
+    );
+    expect(toMarkup(text, entities)).toBe("> a\nmiddle\n> b");
+    expect(markupLoss(entities, text)).toEqual([]);
+  });
+
+  it("warns when a quote covers an empty line or part of a line", () => {
+    expect(toMarkup("a\n\nb", [{ kind: "quote", offset: 0, length: 4 }])).toBe("a\n\nb");
+    expect(markupLoss([{ kind: "quote", offset: 0, length: 4 }], "a\n\nb")).toEqual(["quote"]);
+
+    for (const offset of [0, 2]) {
+      const entities = spans({ kind: "quote", offset, length: 1 });
+      expect(toMarkup("a b", entities)).toBe("a b");
+      expect(markupLoss(entities, "a b")).toEqual(["quote"]);
+    }
+  });
+
+  it("warns when trimming the draft would leave a bare quote prefix", () => {
+    const text = "a\n  \n";
+    const entities = spans({ kind: "quote", offset: 0, length: 4 });
+    expect(toMarkup(text, entities)).toBe(text);
+    expect(markupLoss(entities, text)).toEqual(["quote"]);
+  });
+
+  it("warns when adjacent quote entities would merge", () => {
+    const entities = spans(
+      { kind: "quote", offset: 0, length: 1 },
+      { kind: "quote", offset: 2, length: 1 },
+    );
+    expect(toMarkup("a\nb", entities)).toBe("a\nb");
+    expect(markupLoss(entities, "a\nb")).toEqual(["quote"]);
+  });
+
+  it("warns when opaque markup would swallow a quote prefix", () => {
+    const entities = spans(
+      { kind: "quote", offset: 0, length: 3 },
+      { kind: "pre", offset: 0, length: 3 },
+    );
+    expect(toMarkup("a\nb", entities)).toBe("```x\na\nb```");
+    expect(markupLoss(entities, "a\nb")).toEqual(["quote"]);
   });
 });
 
 describe("markupLoss: what an edit draft cannot keep", () => {
-  it("flags formatting and hidden targets the typing markup cannot represent", () => {
+  it("flags quote formatting and hidden mention IDs the typing markup cannot represent", () => {
     expect(
       markupLoss([
-        { kind: "underline", offset: 0, length: 1 },
         { kind: "quote", offset: 0, length: 1 },
-        { kind: "textUrl", offset: 0, length: 1, target: "https://example.com" },
         { kind: "mentionName", offset: 0, length: 1, target: "42" },
       ]),
-    ).toEqual(["underline", "quote", "textUrl", "mentionName"]);
+    ).toEqual(["quote", "mentionName"]);
   });
 
   it("ignores marks the backend parses and links Telegram re-derives from text", () => {
@@ -143,15 +303,36 @@ describe("markupLoss: what an edit draft cannot keep", () => {
   it("deduplicates repeated kinds and keeps a stable order", () => {
     expect(
       markupLoss([
-        { kind: "textUrl", offset: 0, length: 1, target: "https://a.example" },
-        { kind: "underline", offset: 0, length: 1 },
-        { kind: "textUrl", offset: 1, length: 1, target: "https://b.example" },
+        { kind: "quote", offset: 0, length: 1 },
+        { kind: "mentionName", offset: 0, length: 1, target: "42" },
+        { kind: "quote", offset: 1, length: 1 },
       ]),
-    ).toEqual(["underline", "textUrl"]);
+    ).toEqual(["quote", "mentionName"]);
   });
 
   it("returns nothing for an empty entity list", () => {
     expect(markupLoss([])).toEqual([]);
+  });
+
+  it("flags textUrl when it overlaps a code or pre span", () => {
+    expect(
+      markupLoss([
+        { kind: "code", offset: 0, length: 2 },
+        { kind: "textUrl", offset: 0, length: 2, target: "https://example.com" },
+      ]),
+    ).toContain("textUrl");
+    expect(
+      markupLoss([
+        { kind: "textUrl", offset: 0, length: 3, target: "https://example.com" },
+        { kind: "code", offset: 1, length: 1 },
+      ]),
+    ).toContain("textUrl");
+    expect(
+      markupLoss([
+        { kind: "textUrl", offset: 0, length: 2, target: "https://example.com" },
+        { kind: "code", offset: 3, length: 2 },
+      ]),
+    ).toEqual([]);
   });
 });
 

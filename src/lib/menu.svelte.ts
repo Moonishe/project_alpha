@@ -4,6 +4,12 @@ export type MenuItem = {
   danger?: boolean;
   /** Key into the icon set of ContextMenu. */
   icon?: string;
+  /** Optional keyboard shortcut hint shown right-aligned. */
+  shortcut?: string;
+  /** Render a separator line immediately before this item. */
+  separator?: boolean;
+  /** Disable the item (unclickable, skipped by keyboard navigation). */
+  disabled?: boolean;
 };
 
 /** A row of quick reactions shown at the top of the menu. */

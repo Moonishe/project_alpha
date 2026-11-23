@@ -176,30 +176,97 @@ export function canonicalMessageLink(
 const MARKS: Record<string, string> = {
   bold: "**",
   italic: "__",
+  underline: "++",
   strike: "~~",
   spoiler: "||",
   code: "`",
   pre: "```",
 };
 
+/** The opener/closer a span emits. A textUrl uses the link form
+ * `[текст](target)`; every other kind wraps itself in one marker. */
+function spanMarks(span: Entity): [string, string] {
+  if (span.kind === "textUrl") return ["[", `](${span.target})`];
+  return [MARKS[span.kind], MARKS[span.kind]];
+}
+
+/** Schemes the backend parser (src-tauri/src/markup.rs valid_url) accepts for
+ * the `[текст](target)` link form; everything else stays literal text. */
+const TEXT_URL_SCHEMES = new Set(["http", "https", "tg", "mailto", "tel"]);
+
+/** Whether a textUrl target survives an edit round-trip. Mirrors valid_url:
+ * scheme from the allowlist (case-insensitive, `:` before the first `/`),
+ * ≤2048 UTF-16 units — and no `)` or whitespace, because the parser reads the
+ * target up to the first `)` and rejects spaces, so such links would either
+ * point at a truncated address or turn back into literal bracketed text. */
+export function textUrlTargetOk(target: string): boolean {
+  const colon = target.indexOf(":");
+  const slash = target.indexOf("/");
+  if (colon < 1) return false;
+  if (slash >= 0 && colon > slash) return false;
+  const scheme = target.slice(0, colon).toLowerCase();
+  if (!TEXT_URL_SCHEMES.has(scheme)) return false;
+  if (target.length > 2048) return false;
+  return !/[\s)]/.test(target);
+}
+
+/** Escapes the literal characters the backend recognizes in a link label. */
+export function escapeLinkLabel(text: string): string {
+  return text.replace(/[\\[\]]/g, "\\$&");
+}
+
+type Span = Entity & { end: number; order: number };
+
 /**
  * Puts the typing markers back around formatted spans, so editing a
  * message keeps its formatting (the backend parses them again on send).
  */
 export function toMarkup(text: string, entities: Entity[]): string {
-  type Span = Entity & { end: number; order: number };
-  const spans: Span[] = entities.flatMap((entity, order) => {
+  const keep: Span[] = [];
+  for (const [order, entity] of entities.entries()) {
     const end = entity.offset + entity.length;
-    if (!MARKS[entity.kind] || entity.length <= 0 || entity.offset < 0 || end > text.length) return [];
-    return [{ ...entity, end, order }];
-  });
-  if (spans.length === 0) return text;
+    const representable =
+      MARKS[entity.kind] ||
+      (entity.kind === "textUrl" && !!entity.target && textUrlTargetOk(entity.target));
+    if (!representable || entity.length <= 0 || entity.offset < 0 || end > text.length) continue;
+    keep.push({ ...entity, end, order });
+  }
+  const prefixes = quotePrefixes(text, entities);
+  if (!prefixes?.length) return markupSpans(text, keep);
 
+  let body = "";
+  let from = 0;
+  for (const start of prefixes) {
+    body += text.slice(from, start) + QUOTE_PREFIX;
+    from = start;
+  }
+  body += text.slice(from);
+
+  // Move each UTF-16 edge independently. At a line start the prefix comes
+  // before both openers and closers, so the parser keeps the quote group open.
+  const shift = (edge: number) =>
+    edge + QUOTE_PREFIX.length * prefixes.filter((start) => start <= edge).length;
+  return markupSpans(body, keep.map((span) => ({
+    ...span,
+    offset: shift(span.offset),
+    end: shift(span.end),
+  })));
+}
+
+/** The interval sweep over already-prepared spans (offsets/ends refer to
+ * `text`); the shared core of the quote-prefixed and plain serializations. */
+function markupSpans(text: string, spans: Span[]): string {
   // Telegram entities form intervals, while the typing markup is a stack.
   // Sweep every interval edge and close/reopen only the part of the stack
   // whose nesting changes. Crossing spans are therefore split at the crossing
   // edge instead of producing crossed, unparseable closers.
-  spans.sort((a, b) => a.offset - b.offset || b.end - a.end || a.order - b.order);
+  // Keep a link outside coincident inline marks so the label holds its styling.
+  spans.sort((a, b) =>
+    a.offset - b.offset ||
+    b.end - a.end ||
+    Number(b.kind === "textUrl") - Number(a.kind === "textUrl") ||
+    a.order - b.order,
+  );
   const cuts = new Set<number>([0, text.length]);
   for (const span of spans) {
     cuts.add(span.offset);
@@ -214,13 +281,16 @@ export function toMarkup(text: string, entities: Entity[]): string {
     if (at === end) continue;
     let desired = spans.filter((span) => span.offset <= at && span.end >= end);
     // The backend treats code/pre as opaque: markers inside them are literal
-    // text, so no other entity can be opened inside an opaque span.
+    // text, so no other entity can be opened inside an opaque span. A textUrl
+    // link form is equally opaque-unfriendly — it cannot be typed back inside
+    // code/pre, so the span is dropped and its text stays verbatim.
     const opaque = desired.find((span) => span.kind === "code" || span.kind === "pre");
     if (opaque) {
       const outer = desired.filter((span) =>
         span !== opaque &&
         span.kind !== "code" &&
         span.kind !== "pre" &&
+        span.kind !== "textUrl" &&
         span.offset <= opaque.offset &&
         span.end >= opaque.end
       );
@@ -232,8 +302,8 @@ export function toMarkup(text: string, entities: Entity[]): string {
 
     let common = 0;
     while (common < open.length && common < desired.length && open[common] === desired[common]) common++;
-    for (let j = open.length - 1; j >= common; j--) out += MARKS[open[j].kind];
-    for (let j = common; j < desired.length; j++) out += MARKS[desired[j].kind];
+    for (let j = open.length - 1; j >= common; j--) out += spanMarks(open[j])[1];
+    for (let j = common; j < desired.length; j++) out += spanMarks(desired[j])[0];
     const last = desired[desired.length - 1];
     if (last?.kind === "pre" && last.offset === at) {
       const firstLine = text.slice(last.offset, last.end).split("\n", 1)[0];
@@ -241,27 +311,106 @@ export function toMarkup(text: string, entities: Entity[]): string {
       // keeps language-less pre content byte-identical after that strip.
       if (firstLine && !firstLine.includes(" ")) out += "x\n";
     }
-    out += text.slice(at, end);
+    const slice = text.slice(at, end);
+    out += desired.some((span) => span.kind === "textUrl") ? escapeLinkLabel(slice) : slice;
     open = desired;
   }
-  for (let j = open.length - 1; j >= 0; j--) out += MARKS[open[j].kind];
+  for (let j = open.length - 1; j >= 0; j--) out += spanMarks(open[j])[1];
   return out;
 }
 
 /** Entity kinds whose information an edit draft cannot carry. The backend
- * parser (src-tauri/src/markup.rs) knows only the six MARKS above, and
- * `edit_message` accepts text alone — no entities — so underline/quote
- * formatting, a textUrl's hidden address and a mentionName's user ID are
- * lost when the edit is saved. Auto-detected kinds (url, mention, hashtag,
- * email, phone, command) are NOT listed: their text survives verbatim and
- * Telegram re-derives them from it, exactly as for `send_message`. */
-const MARKUP_LOSS = ["underline", "quote", "textUrl", "mentionName"];
+ * parser (src-tauri/src/markup.rs) knows the MARKS above, the
+ * `[текст](target)` link form and `> ` quote prefixes, and `edit_message`
+ * accepts text alone — no entities — so a mentionName's user ID is always
+ * lost, and a quote is lost when its lines cannot all carry the `> `
+ * prefix (a covered empty line, a partial-text span). Auto-detected kinds
+ * (url, mention, hashtag, email, phone, command) are NOT listed: their text
+ * survives verbatim and Telegram re-derives them from it, exactly as for
+ * `send_message`. */
+const MARKUP_LOSS = ["quote", "mentionName"];
+
+const QUOTE_PREFIX = "> ";
+
+/** The line starts whose prefixes round-trip through the Rust parser, or
+ * null if the draft cannot preserve the quote entities. */
+function quotePrefixes(text: string, entities: Entity[]): number[] | null {
+  const quotes = entities.filter((entity) => entity.kind === "quote")
+    .sort((a, b) => a.offset - b.offset);
+  if (!quotes.length) return [];
+  const prefixes: number[] = [];
+  const trimmedEnd = text.trimEnd().length;
+  let previousEnd: number | undefined;
+  for (const { offset, length } of quotes) {
+    const end = offset + length;
+    if (
+      offset < 0 ||
+      length <= 0 ||
+      end > text.length ||
+      (offset > 0 && text[offset - 1] !== "\n") ||
+      (end < text.length && text[end] !== "\n") ||
+      (previousEnd !== undefined && offset <= previousEnd + 1) // Adjacent entities would merge.
+    ) return null;
+
+    let start = offset;
+    for (const line of text.slice(offset, end).split("\n")) {
+      // An empty line or a trailing whitespace-only line leaves a bare `>`
+      // after the draft is trimmed for sending.
+      if (!line.length || start >= trimmedEnd) return null;
+      prefixes.push(start);
+      start += line.length + 1;
+    }
+    previousEnd = end;
+  }
+  // The parser reads code and pre in one step, so a prefix inside either
+  // would become literal text and a swallowed line break would extend a quote.
+  const opaque = entities.some(({ kind, offset, length }) => {
+    const end = offset + length;
+    if ((kind !== "code" && kind !== "pre") || offset < 0 || length <= 0 || end > text.length) return false;
+    return prefixes.some((start) => offset < start && start <= end) ||
+      quotes.some((quote) => {
+        const boundary = quote.offset + quote.length;
+        return offset <= boundary && boundary < end;
+      });
+  });
+  return opaque ? null : prefixes;
+}
 
 /** The lossy kinds present in `entities`, deduplicated, in a stable order.
- * Empty when editing keeps everything; the UI warns before dropping them. */
-export function markupLoss(entities: Entity[]): string[] {
+ * Empty when editing keeps everything; the UI warns before dropping them.
+ * A textUrl joins when its target cannot survive the round-trip
+ * (textUrlTargetOk) or overlaps a code/pre span; quotes use the same check
+ * as toMarkup. */
+export function markupLoss(entities: Entity[], text = ""): string[] {
   const present = new Set(entities.map((entity) => entity.kind));
-  return MARKUP_LOSS.filter((kind) => present.has(kind));
+  const loss = MARKUP_LOSS.filter(
+    (kind) =>
+      present.has(kind) && (kind !== "quote" || quotePrefixes(text, entities) === null),
+  );
+  const opaque = entities.filter(
+    ({ kind, offset, length }) =>
+      (kind === "code" || kind === "pre") &&
+      offset >= 0 &&
+      length > 0 &&
+      (text === "" || offset + length <= text.length),
+  );
+  if (
+    !loss.includes("textUrl") &&
+    entities.some(
+      (entity) =>
+        entity.kind === "textUrl" &&
+        (!(entity.target && textUrlTargetOk(entity.target)) ||
+          (entity.offset >= 0 &&
+            entity.length > 0 &&
+            (text === "" || entity.offset + entity.length <= text.length) &&
+            opaque.some(
+              (o) => o.offset < entity.offset + entity.length && entity.offset < o.offset + o.length,
+            ))),
+    )
+  ) {
+    loss.push("textUrl");
+  }
+  return loss;
 }
 
 export type WebPreview = { url: string; site: string; title: string; description: string };
@@ -591,13 +740,15 @@ export type UiEventEnvelope = {
   event: UiEvent;
 };
 
+export type ReadOutboxSource = "snapshot" | "live";
+
 /** Mirrors `UiEvent` in src-tauri/src/updates.rs. */
 export type UiEvent =
   | { type: "message"; message: Message; peer: PeerSummary }
   | { type: "edited"; message: Message }
   | { type: "deleted"; peerId: number | null; ids: number[] }
   | { type: "connection"; online: boolean }
-  | { type: "readOutbox"; peerId: number; maxId: number }
+  | { type: "readOutbox"; peerId: number; maxId: number; source: ReadOutboxSource }
   | { type: "readInbox"; peerId: number; stillUnread: number }
   | { type: "presence"; peerId: number; presence: Presence }
   | { type: "reactions"; peerId: number; id: number; reactions: Reaction[] }
@@ -668,6 +819,8 @@ async function stageFile(file: File, token: string, slot: string): Promise<void>
 /** Result of `forward_messages`: the rows that landed plus how many selected
  * messages could not be reproduced (non-zero only on the noforwards copy path;
  * a normal forward may return an empty/short echo without skipping anything). */
+export type EditedText = { text: string; entities: Entity[] };
+
 export type ForwardResult = { rows: Message[]; skipped: number };
 
 export const api = {
@@ -709,7 +862,7 @@ export const api = {
   react: (peerId: number, messageId: number, emoji: string, slot: string) =>
     invoke<void>("react", { slot, peerId, messageId, emoji }),
   editMessage: (peerId: number, messageId: number, text: string, slot: string) =>
-    invoke<void>("edit_message", { slot, peerId, messageId, text }),
+    invoke<EditedText | void>("edit_message", { slot, peerId, messageId, text }),
   deleteMessages: (peerId: number, ids: number[], forEveryone: boolean, slot: string) =>
     invoke<void>("delete_messages", { slot, peerId, ids, forEveryone }),
   pinMessage: (peerId: number, messageId: number, pinned: boolean, slot: string) =>
