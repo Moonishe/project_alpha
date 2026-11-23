@@ -19,7 +19,7 @@ const MAX_THUMB_SIDE: i32 = 800;
 const STICKER_SIDE: i32 = 512;
 
 #[derive(Clone)]
-enum ImageRefresh {
+pub(crate) enum ImageRefresh {
     Message { message: Message, allow_ephemeral: bool },
     CustomEmoji(i64),
 }
@@ -91,7 +91,15 @@ pub fn describe_with(message: &Message, allow_ephemeral: bool) -> MediaInfo {
     }
     match message.media() {
         // A link preview is still an ordinary text message.
-        None | Some(Media::WebPage(_)) => MediaInfo::plain("text"),
+        Some(Media::WebPage(_)) => MediaInfo::plain("text"),
+        None => match &message.raw {
+            tl::enums::Message::Message(raw) => raw
+                .media
+                .as_ref()
+                .map(describe_raw_media)
+                .unwrap_or_else(|| MediaInfo::plain("text")),
+            _ => MediaInfo::plain("text"),
+        },
         Some(Media::Photo(photo)) => {
             let gated = photo.raw.ttl_seconds.is_some() && !allow_ephemeral;
             MediaInfo {
@@ -131,6 +139,132 @@ pub fn describe_with(message: &Message, allow_ephemeral: bool) -> MediaInfo {
         Some(Media::Geo(_) | Media::GeoLive(_) | Media::Venue(_)) => MediaInfo::plain("location"),
         Some(Media::Dice(_)) => MediaInfo::plain("dice"),
         Some(_) => MediaInfo::plain("media"),
+    }
+}
+
+fn format_invoice_amount(amount: i64, currency: &str) -> String {
+    let upper = currency.trim().to_ascii_uppercase();
+    let sign = if amount < 0 { "-" } else { "" };
+    let abs = amount.unsigned_abs();
+    match upper.as_str() {
+        "XTR" | "JPY" | "KRW" | "VND" | "CLP" | "ISK" | "UGX" | "PYG" | "RWF"
+        | "BIF" | "DJF" | "GNF" | "KMF" | "MGA" | "VUV" | "XAF" | "XOF" | "XPF" => {
+            format!("{amount}")
+        }
+        "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => {
+            format!("{sign}{}.{:03}", abs / 1000, abs % 1000)
+        }
+        _ => format!("{sign}{}.{:02}", abs / 100, abs % 100),
+    }
+}
+
+pub(crate) fn describe_raw_media(media: &tl::enums::MessageMedia) -> MediaInfo {
+    match media {
+        tl::enums::MessageMedia::PaidMedia(paid) => MediaInfo {
+            file_name: format!(
+                "Платный контент · {} ⭐ ({} медиа)",
+                paid.stars_amount,
+                paid.extended_media.len()
+            ),
+            ..MediaInfo::plain("paid_media")
+        },
+        tl::enums::MessageMedia::Story(story) => MediaInfo {
+            file_name: if story.via_mention {
+                "Упоминание в истории"
+            } else {
+                "История"
+            }
+            .to_owned(),
+            ..MediaInfo::plain("story")
+        },
+        tl::enums::MessageMedia::Giveaway(g) => {
+            let prize = if let Some(desc) = g
+                .prize_description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                desc.to_owned()
+            } else if let Some(stars) = g.stars {
+                format!("{stars} ⭐")
+            } else if let Some(months) = g.months {
+                format!("{months} мес. Premium")
+            } else {
+                "приз".to_owned()
+            };
+            MediaInfo {
+                file_name: format!("Розыгрыш · {} × {prize}", g.quantity),
+                ..MediaInfo::plain("giveaway")
+            }
+        }
+        tl::enums::MessageMedia::GiveawayResults(gr) => MediaInfo {
+            file_name: format!("Итоги розыгрыша · {} победителей", gr.winners_count),
+            ..MediaInfo::plain("giveaway_results")
+        },
+        tl::enums::MessageMedia::ToDo(todo) => {
+            let tl::enums::TodoList::List(list) = &todo.todo;
+            let tl::enums::TextWithEntities::Entities(title) = &list.title;
+            let completed_ids: std::collections::HashSet<i32> = todo
+                .completions
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|tl::enums::TodoCompletion::Completion(c)| c.id)
+                .collect();
+            let mut lines = Vec::with_capacity(1 + list.list.len().min(6));
+            if !title.text.is_empty() {
+                lines.push(title.text.clone());
+            }
+            for tl::enums::TodoItem::Item(item) in list.list.iter().take(6) {
+                let tl::enums::TextWithEntities::Entities(item_title) = &item.title;
+                let mark = if completed_ids.contains(&item.id) { "☑" } else { "☐" };
+                lines.push(format!("{mark} {}", item_title.text));
+            }
+            MediaInfo {
+                file_name: lines.join("\n"),
+                ..MediaInfo::plain("todo")
+            }
+        }
+        tl::enums::MessageMedia::Game(g) => {
+            let tl::enums::Game::Game(game) = &g.game;
+            MediaInfo {
+                file_name: game.title.clone(),
+                ..MediaInfo::plain("game")
+            }
+        }
+        tl::enums::MessageMedia::Invoice(inv) => {
+            let formatted_amount = format_invoice_amount(inv.total_amount, &inv.currency);
+            let title = inv.title.trim();
+            let file_name = if title.is_empty() {
+                format!("Счёт · {formatted_amount} {}", inv.currency)
+            } else {
+                format!("{title} · {formatted_amount} {}", inv.currency)
+            };
+            MediaInfo {
+                file_name,
+                ..MediaInfo::plain("invoice")
+            }
+        }
+        tl::enums::MessageMedia::VideoStream(vs) => MediaInfo {
+            file_name: if vs.rtmp_stream {
+                "Прямая трансляция (RTMP)"
+            } else {
+                "Прямая трансляция"
+            }
+            .to_owned(),
+            ..MediaInfo::plain("video_stream")
+        },
+        tl::enums::MessageMedia::Widget(_) => MediaInfo {
+            file_name: "Виджет Telegram".to_owned(),
+            ..MediaInfo::plain("widget")
+        },
+        tl::enums::MessageMedia::Unsupported => MediaInfo {
+            file_name: "Неподдерживаемое вложение".to_owned(),
+            ..MediaInfo::plain("unsupported")
+        },
+        tl::enums::MessageMedia::Empty | tl::enums::MessageMedia::WebPage(_) | _ => {
+            MediaInfo::plain("text")
+        }
     }
 }
 
@@ -547,7 +681,7 @@ fn commit_image(path: &Path, bytes: &[u8], expected_size: Option<usize>) -> Resu
     result
 }
 
-fn photo_image(
+pub(crate) fn photo_image(
     media: &tl::types::MessageMediaPhoto,
     refresh: Option<ImageRefresh>,
 ) -> Option<ImageSource> {
@@ -574,7 +708,7 @@ fn photo_image(
     })
 }
 
-fn document_info_with(
+pub(crate) fn document_info_with(
     media: &tl::types::MessageMediaDocument,
     allow_ephemeral: bool,
     refresh: Option<ImageRefresh>,
@@ -1077,5 +1211,247 @@ mod tests {
         let source = photo_image(&media, None).expect("TTL photo source after the caller allowed it");
         assert_eq!((source.width, source.height, source.ext), (320, 240, "jpg"));
         assert_eq!(source.expected_size, Some(7_680));
+    }
+
+    #[test]
+    fn describe_raw_media_covers_all_ten_special_variants() {
+        let paid = describe_raw_media(&tl::enums::MessageMedia::PaidMedia(
+            tl::types::MessageMediaPaidMedia {
+                stars_amount: 25,
+                extended_media: vec![],
+            },
+        ));
+        assert_eq!(paid.kind, "paid_media");
+        assert!(paid.file_name.contains("25 ⭐"));
+
+        let story = describe_raw_media(&tl::enums::MessageMedia::Story(
+            Box::new(tl::types::MessageMediaStory {
+                via_mention: true,
+                peer: tl::types::PeerUser { user_id: 1 }.into(),
+                id: 1,
+                story: None,
+            }),
+        ));
+        assert_eq!(story.kind, "story");
+        assert_eq!(story.file_name, "Упоминание в истории");
+
+        let giveaway = describe_raw_media(&tl::enums::MessageMedia::Giveaway(
+            tl::types::MessageMediaGiveaway {
+                only_new_subscribers: false,
+                winners_are_visible: true,
+                channels: vec![1],
+                countries_iso2: None,
+                prize_description: Some("Premium".into()),
+                quantity: 3,
+                months: Some(6),
+                stars: None,
+                until_date: 1_700_000_000,
+            },
+        ));
+        assert_eq!(giveaway.kind, "giveaway");
+        assert!(giveaway.file_name.contains("3") && giveaway.file_name.contains("Premium"));
+
+        let results = describe_raw_media(&tl::enums::MessageMedia::GiveawayResults(
+            tl::types::MessageMediaGiveawayResults {
+                only_new_subscribers: false,
+                refunded: false,
+                channel_id: 1,
+                additional_peers_count: None,
+                launch_msg_id: 1,
+                winners_count: 5,
+                unclaimed_count: 0,
+                winners: vec![1],
+                months: None,
+                stars: None,
+                prize_description: None,
+                until_date: 1_700_000_000,
+            },
+        ));
+        assert_eq!(results.kind, "giveaway_results");
+        assert!(results.file_name.contains("5 победителей"));
+
+        let todo = describe_raw_media(&tl::enums::MessageMedia::ToDo(
+            tl::types::MessageMediaToDo {
+                todo: tl::types::TodoList {
+                    others_can_append: false,
+                    others_can_complete: true,
+                    title: tl::types::TextWithEntities {
+                        text: "Список".into(),
+                        entities: vec![],
+                    }
+                    .into(),
+                    list: vec![
+                        tl::types::TodoItem {
+                            id: 1,
+                            title: tl::types::TextWithEntities {
+                                text: "First".into(),
+                                entities: vec![],
+                            }
+                            .into(),
+                        }
+                        .into(),
+                        tl::types::TodoItem {
+                            id: 2,
+                            title: tl::types::TextWithEntities {
+                                text: "Second".into(),
+                                entities: vec![],
+                            }
+                            .into(),
+                        }
+                        .into(),
+                    ],
+                }
+                .into(),
+                completions: Some(vec![tl::types::TodoCompletion {
+                    id: 1,
+                    completed_by: tl::types::PeerUser { user_id: 7 }.into(),
+                    date: 100,
+                }
+                .into()]),
+            },
+        ));
+        assert_eq!(todo.kind, "todo");
+        assert_eq!(todo.file_name, "Список\n☑ First\n☐ Second");
+
+        let game = describe_raw_media(&tl::enums::MessageMedia::Game(
+            tl::types::MessageMediaGame {
+                game: tl::types::Game {
+                    id: 1,
+                    access_hash: 2,
+                    short_name: "g".into(),
+                    title: "Chess".into(),
+                    description: String::new(),
+                    photo: tl::enums::Photo::Empty(tl::types::PhotoEmpty { id: 0 }),
+                    document: None,
+                }
+                .into(),
+            },
+        ));
+        assert_eq!(game.kind, "game");
+        assert_eq!(game.file_name, "Chess");
+
+        let invoice = describe_raw_media(&tl::enums::MessageMedia::Invoice(
+            Box::new(tl::types::MessageMediaInvoice {
+                shipping_address_requested: false,
+                test: false,
+                title: "Order".into(),
+                description: String::new(),
+                photo: None,
+                receipt_msg_id: None,
+                currency: "USD".into(),
+                total_amount: 500,
+                start_param: String::new(),
+                extended_media: None,
+            }),
+        ));
+        assert_eq!(invoice.kind, "invoice");
+        assert_eq!(invoice.file_name, "Order · 5.00 USD");
+
+        let xtr_invoice = describe_raw_media(&tl::enums::MessageMedia::Invoice(
+            Box::new(tl::types::MessageMediaInvoice {
+                shipping_address_requested: false,
+                test: false,
+                title: "Stars".into(),
+                description: String::new(),
+                photo: None,
+                receipt_msg_id: None,
+                currency: "XTR".into(),
+                total_amount: 100,
+                start_param: String::new(),
+                extended_media: None,
+            }),
+        ));
+        assert_eq!(xtr_invoice.file_name, "Stars · 100 XTR");
+
+        let empty_title_invoice = describe_raw_media(&tl::enums::MessageMedia::Invoice(
+            Box::new(tl::types::MessageMediaInvoice {
+                shipping_address_requested: false,
+                test: false,
+                title: "  ".into(),
+                description: String::new(),
+                photo: None,
+                receipt_msg_id: None,
+                currency: "USD".into(),
+                total_amount: 500,
+                start_param: String::new(),
+                extended_media: None,
+            }),
+        ));
+        assert_eq!(empty_title_invoice.file_name, "Счёт · 5.00 USD");
+
+        let kwd_invoice = describe_raw_media(&tl::enums::MessageMedia::Invoice(
+            Box::new(tl::types::MessageMediaInvoice {
+                shipping_address_requested: false,
+                test: false,
+                title: "Dinar".into(),
+                description: String::new(),
+                photo: None,
+                receipt_msg_id: None,
+                currency: "kwd".into(),
+                total_amount: 1500,
+                start_param: String::new(),
+                extended_media: None,
+            }),
+        ));
+        assert_eq!(kwd_invoice.file_name, "Dinar · 1.500 kwd");
+
+        let giveaway_empty_desc = describe_raw_media(&tl::enums::MessageMedia::Giveaway(
+            tl::types::MessageMediaGiveaway {
+                only_new_subscribers: false,
+                winners_are_visible: false,
+                countries_iso2: None,
+                prize_description: Some("".into()),
+                channels: vec![1],
+                quantity: 2,
+                months: Some(3),
+                stars: None,
+                until_date: 0,
+            },
+        ));
+        assert_eq!(giveaway_empty_desc.kind, "giveaway");
+        assert_eq!(giveaway_empty_desc.file_name, "Розыгрыш · 2 × 3 мес. Premium");
+
+        let giveaway_stars_fallback = describe_raw_media(&tl::enums::MessageMedia::Giveaway(
+            tl::types::MessageMediaGiveaway {
+                only_new_subscribers: false,
+                winners_are_visible: false,
+                countries_iso2: None,
+                prize_description: Some("   ".into()),
+                channels: vec![1],
+                quantity: 1,
+                months: None,
+                stars: Some(500),
+                until_date: 0,
+            },
+        ));
+        assert_eq!(giveaway_stars_fallback.file_name, "Розыгрыш · 1 × 500 ⭐");
+
+        let stream = describe_raw_media(&tl::enums::MessageMedia::VideoStream(
+            tl::types::MessageMediaVideoStream {
+                rtmp_stream: true,
+                call: tl::types::InputGroupCall { id: 1, access_hash: 2 }.into(),
+            },
+        ));
+        assert_eq!(stream.kind, "video_stream");
+        assert_eq!(stream.file_name, "Прямая трансляция (RTMP)");
+
+        let widget = describe_raw_media(&tl::enums::MessageMedia::Widget(
+            tl::types::MessageMediaWidget {
+                is_copy: false,
+                can_query: false,
+                background_query: false,
+                width: 100,
+                height: 100,
+                payload: vec![],
+                public_data: None,
+                public_data_hash: None,
+                chat_data: None,
+                widget_id: None,
+            },
+        ));
+        assert_eq!(widget.kind, "widget");
+
+        let unsupported = describe_raw_media(&tl::enums::MessageMedia::Unsupported);
+        assert_eq!(unsupported.kind, "unsupported");
     }
 }

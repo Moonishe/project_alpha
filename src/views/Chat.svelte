@@ -39,7 +39,10 @@
     type ChatUiEvent,
     type Dialog,
     type DraftUpdate,
+    type LastSeen,
     type Message,
+    type MessageReactionEntry,
+    type ReadParticipant,
     type Revision,
     type TypingAction,
     typingText,
@@ -48,8 +51,9 @@
   import CustomEmoji from "../lib/CustomEmoji.svelte";
   import { settings as prefs } from "../lib/settings.svelte";
   import MessageImage from "../lib/MessageImage.svelte";
+  import MediaViewer, { type ViewerState } from "../lib/MediaViewer.svelte";
+  import CommentsPanel from "../lib/CommentsPanel.svelte";
   import RoundVideo from "../lib/RoundVideo.svelte";
-  import Progress from "../lib/Progress.svelte";
   import SendFiles from "../lib/SendFiles.svelte";
   import RichText from "../lib/RichText.svelte";
   import EmojiPicker from "../lib/EmojiPicker.svelte";
@@ -195,25 +199,37 @@
   /** Messages that arrived while the user was reading older ones. */
   let unseen = $state(0);
   /** The full-window viewer for a photo or a video. */
-  type Viewer = {
-    video: boolean;
-    /** What is shown right now: the thumbnail first, then the full file. */
-    src: string;
-    /** The full file is still downloading. */
-    loading: boolean;
-    error: string;
-    size: number;
-    message: Message;
-  };
+  type Viewer = ViewerState;
   // Raw: `view` compares it by identity to drop the result of a viewer
   // that was closed meanwhile, which a deep proxy would break.
   let viewer = $state.raw<Viewer | null>(null);
   /** Bytes of the viewed file downloaded so far. */
   let viewerBytes = $state(0);
+  const viewerMedia = $derived(
+    messages.filter(
+      (m) => m.kind === "photo" || m.kind === "video" || m.kind === "gif" || m.kind === "round",
+    ),
+  );
+  const viewerIndex = $derived(
+    viewer?.message ? viewerMedia.findIndex((m) => m.id === viewer!.message.id) : -1,
+  );
   /** Files being saved or saved to Downloads, by message ID. */
   let saves = $state<Record<number, { path: string; busy: boolean; error: string }>>({});
   /** Attachment kinds that are a file one can keep. */
   const SAVABLE = new Set(["photo", "video", "gif", "round", "voice", "audio", "document", "sticker"]);
+  /** Special message kinds rendered as informative cards instead of broken file downloads. */
+  const SPECIAL_MEDIA = new Set([
+    "paid_media",
+    "story",
+    "giveaway",
+    "giveaway_results",
+    "todo",
+    "game",
+    "invoice",
+    "video_stream",
+    "widget",
+    "unsupported",
+  ]);
   /** Audio players that were started, by message ID. */
   let audio = $state<
     Record<
@@ -282,7 +298,22 @@
     error: string;
   } | null>(null);
   /** Local message-info card opened from the context menu. */
-  let messageInfo = $state<Message | null>(null);
+  type MessageInfoState = {
+    message: Message;
+    readAt: number | null;
+    lastSeen: LastSeen | null;
+    participants: ReadParticipant[];
+    reactions: MessageReactionEntry[];
+    loadingExtra: boolean;
+  };
+  let messageInfo = $state.raw<MessageInfoState | null>(null);
+  let infoSeq = 0;
+  function closeMessageInfo() {
+    infoSeq += 1;
+    messageInfo = null;
+  }
+  /** Active channel post comments panel. */
+  let commentsPost = $state.raw<Message | null>(null);
 
   let scroller = $state<HTMLDivElement>();
   let content = $state<HTMLDivElement>();
@@ -592,15 +623,116 @@
     return () => observer.disconnect();
   });
 
-  /** Opens a picture or video full-window, fetching the real file behind the thumbnail. */
-  let viewerOpenedAt = 0;
-  /** Backdrop close guard: the loading ring is pointer-events:none, so a click
-   *  on it fell through to the backdrop and closed the viewer; a double-click's
-   *  second click landed on the just-opened overlay. Ignore those. */
-  function closeViewer(event: MouseEvent) {
-    if (viewer?.loading || event.detail > 1) return;
-    if (performance.now() - viewerOpenedAt < 300) return;
-    viewer = null;
+  const senderNameById = $derived.by(() => {
+    const map = new Map<number, string>();
+    for (const m of messages) {
+      if (m.senderId != null && m.senderName && !map.has(m.senderId)) {
+        map.set(m.senderId, m.senderName);
+      }
+    }
+    return map;
+  });
+
+  /** Resolves a peer's display title and photoId from already-loaded chat state (zero RPC). */
+  function peerProfile(id: number): { title: string; photoId: string | null } {
+    if (dialog.id === id) {
+      return { title: dialogTitle(dialog), photoId: dialog.photoId };
+    }
+    const name = senderNameById.get(id);
+    if (name) {
+      return { title: name, photoId: null };
+    }
+    return { title: `Пользователь ${id}`, photoId: null };
+  }
+
+  /** Opens the extended message-info card and lazily fetches read/reaction details. */
+  async function openMessageInfo(msg: Message) {
+    const job = startAccountJob(accountSlot);
+    const seq = ++infoSeq;
+    messageInfo = {
+      message: msg,
+      readAt: null,
+      lastSeen: null,
+      participants: [],
+      reactions: [],
+      loadingExtra: true,
+    };
+
+    const tasks: Promise<void>[] = [];
+    let readAt: number | null = null;
+    let lastSeen: LastSeen | null = null;
+    let participants: ReadParticipant[] = [];
+    let reactions: MessageReactionEntry[] = [];
+
+    if (msg.outgoing && dialog.kind === "user") {
+      if (msg.id <= Math.max(dialog.readOutbox, readBox)) {
+        tasks.push(
+          api
+            .messageReadAt(peerId, msg.id, accountSlot)
+            .then((at) => {
+              readAt = at;
+            })
+            .catch(() => {}),
+        );
+      } else if (dialog.presence?.kind === "online") {
+        lastSeen = { kind: "online", at: dialog.presence.at };
+      } else if (dialog.presence && dialog.presence.at > 0 && dialog.presence.kind !== "hidden") {
+        lastSeen = { kind: dialog.presence.kind, at: dialog.presence.at };
+      } else {
+        tasks.push(
+          api
+            .contactLastSeen(peerId, accountSlot)
+            .then((seen) => {
+              lastSeen = seen;
+            })
+            .catch(() => {}),
+        );
+      }
+    } else if (msg.outgoing && dialog.kind === "group") {
+      tasks.push(
+        api
+          .messageReadParticipants(peerId, msg.id, accountSlot)
+          .then((list) => {
+            participants = list;
+          })
+          .catch(() => {}),
+      );
+    }
+
+    if (msg.reactions.length > 0) {
+      tasks.push(
+        api
+          .messageReactionsList(peerId, msg.id, accountSlot)
+          .then((list) => {
+            reactions = list;
+          })
+          .catch(() => {
+            reactions = msg.reactions.flatMap((r) =>
+              (r.recent ?? []).map((p) => {
+                const prof = peerProfile(p.peerId);
+                return {
+                  peerId: p.peerId,
+                  name: prof.title,
+                  photoId: prof.photoId,
+                  emoji: r.emoji,
+                  date: p.date,
+                };
+              }),
+            );
+          }),
+      );
+    }
+
+    await Promise.all(tasks);
+    if (!jobLive(job) || infoSeq !== seq || !messageInfo) return;
+    messageInfo = {
+      message: msg,
+      readAt,
+      lastSeen,
+      participants,
+      reactions,
+      loadingExtra: false,
+    };
   }
 
   // Closing / switching the viewer cancels the previous full-file download so
@@ -630,16 +762,16 @@
     // only on Save. Downloading it here left the viewer on a spinner (and hogged
     // a download slot), which read as "the message does not open".
     const needsFile = video || preserved;
+    const loadingImage = !video && !preserved && !thumbnail;
     const opened: Viewer = {
       video,
       src: thumbnail,
-      loading: needsFile,
+      loading: needsFile || loadingImage,
       error: video && !message.playable && !preserved ? "Этот формат видео пока не воспроизводится." : "",
       size: message.fileSize,
       message,
     };
     viewer = opened;
-    viewerOpenedAt = performance.now();
     viewerBytes = 0;
     if (!needsFile || (!message.playable && !preserved)) {
       // Photo: the thumbnail shows instantly; if it has not loaded yet, fetch it
@@ -647,9 +779,9 @@
       if (!video && !thumbnail) {
         try {
           const url = await messageImageUrl(message.peerId, message.id, accountSlot);
-          if (viewer === opened) viewer = { ...opened, src: url };
-        } catch {
-          /* leave it; Save still fetches the original */
+          if (viewer === opened) viewer = { ...opened, src: url, loading: false };
+        } catch (err) {
+          if (viewer === opened) viewer = { ...opened, loading: false, error: describeError(err) };
         }
       }
       return;
@@ -1580,7 +1712,7 @@
       action: () => onforward(item.parts.map((part) => part.id)),
     });
     items.push({ label: "Выделить", icon: "select", action: () => toggleSelect(item) });
-    items.push({ label: "Информация", icon: "info", action: () => (messageInfo = first) });
+    items.push({ label: "Информация", icon: "info", action: () => void openMessageInfo(first) });
     items.push({ label: "Удалить", icon: "delete", danger: true, action: () => askDelete(item) });
     const burnable = item.parts.filter(
       (part) => part.ephemeral && (part.outgoing || dialog.kind !== "channel"),
@@ -2792,7 +2924,7 @@
       revisionsOverlay = null;
     } else if (messageInfo) {
       event.stopImmediatePropagation();
-      messageInfo = null;
+      closeMessageInfo();
     } else if (linkModal) {
       event.stopImmediatePropagation();
       linkModal = null;
@@ -3073,6 +3205,7 @@
           {@const pictures = item.parts.filter(inlineMedia)}
           {@const files = item.parts.filter((part) => !inlineMedia(part) && part.kind !== "text")}
           {@const reacts = shownReactions(item.parts.find((part) => part.reactions.length > 0)?.reactions ?? [])}
+          {@const invertText = !!message.invertMedia && (pictures.length > 0 || item.parts.some((p) => p.web))}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <div
             class="message"
@@ -3103,6 +3236,20 @@
             {/if}
 
             {@render fwdHeader(message)}
+
+            {#if invertText && item.parts.some((p) => p.text)}
+              <div class="body inverted-text">
+                {#each item.parts.filter((part) => part.text) as textPart, captionIndex (textPart.id)}
+                  <span class="text">{#if captionIndex > 0}{"\n"}{/if}<RichText
+                      text={textPart.text}
+                      entities={textPart.entities}
+                      onlink={openLink}
+                      onmention={(username) => onopenchat({ username })}
+                      onmentionid={(id) => onopenchat({ id })}
+                    /></span
+                  >{/each}
+              </div>
+            {/if}
 
             {#if pictures.length === 1 && pictures[0].kind === "round"}
               <RoundVideo
@@ -3137,6 +3284,14 @@
               {@const player = audio[file.id]}
               {@const saving = saves[file.id]}
               {@const savable = SAVABLE.has(file.kind)}
+              {#if SPECIAL_MEDIA.has(file.kind)}
+                <div class="special-media">
+                  <span class="special-badge">{kindLabel(file.kind)}</span>
+                  {#if file.fileName}
+                    <span class="special-text">{file.fileName}</span>
+                  {/if}
+                </div>
+              {:else}
               <div class="file">
                 {#if sound}
                   {@const total = player?.duration || file.duration}
@@ -3258,19 +3413,24 @@
                 </span>
                 {/if}
               </div>
+              {/if}
             {/each}
 
-            {#if item.text || files.length > 0 || pictures.length === 0 || reacts.length > 0}
+            {#if (item.text && !invertText) || files.length > 0 || pictures.length === 0 || reacts.length > 0 || item.parts.some((p) => p.web)}
               <div class="body">
-                {#each item.parts.filter((part) => part.text) as textPart, captionIndex (textPart.id)}
-                  <span class="text">{#if captionIndex > 0}{"\n"}{/if}<RichText
-                      text={textPart.text}
-                      entities={textPart.entities}
-                      onlink={openLink}
-                      onmention={(username) => onopenchat({ username })}
-                      onmentionid={(id) => onopenchat({ id })}
-                    /></span
-                  >{/each}{#if item.parts.find((part) => part.web)?.web}{@const web = item.parts.find((part) => part.web)!.web!}<button
+                {#if !invertText}
+                  {#each item.parts.filter((part) => part.text) as textPart, captionIndex (textPart.id)}
+                    <span class="text">{#if captionIndex > 0}{"\n"}{/if}<RichText
+                        text={textPart.text}
+                        entities={textPart.entities}
+                        onlink={openLink}
+                        onmention={(username) => onopenchat({ username })}
+                        onmentionid={(id) => onopenchat({ id })}
+                      /></span
+                    >{/each}
+                {/if}{#if !item.text && files.length === 0 && pictures.length === 0 && !item.parts.some((p) => p.web)}<span
+                    class="text muted-kind">{kindLabel(message.kind) ?? "Сообщение без текста"}</span
+                  >{/if}{#if item.parts.find((part) => part.web)?.web}{@const web = item.parts.find((part) => part.web)!.web!}<button
                     class="web"
                     onclick={() => openLink(web.url)}
                     >{#if web.site}<span class="web-site">{web.site}</span>{/if}{#if web.title}<span class="web-title"
@@ -3280,9 +3440,14 @@
                   <div class="foot">
                     <div class="reactions">
                       {#each reacts as reaction, at (`${at}:${reaction.emoji}`)}
+                        {@const recent = reaction.recent ?? []}
+                        {@const tip = recent.length > 0
+                          ? recent.map((r) => `${peerProfile(r.peerId).title} (${formatTime(r.date)})`).join(", ")
+                          : undefined}
                         <button
                           class="reaction"
                           class:mine={reaction.mine}
+                          title={tip}
                           disabled={reaction.emoji === "" || reaction.emoji === PAID}
                           onclick={() => {
                             const target = item.parts.find((part) => part.reactions.length > 0);
@@ -3290,7 +3455,15 @@
                           }}
                           >{#if reaction.emoji.startsWith(CUSTOM)}<CustomEmoji
                               id={reaction.emoji.slice(CUSTOM.length)}
-                            />{:else if reaction.emoji === PAID}⭐{:else}{reaction.emoji || "✨"}{/if}{#if reaction.count > 1}<b>{formatCount(reaction.count)}</b>{/if}</button
+                            />{:else if reaction.emoji === PAID}⭐{:else}{reaction.emoji || "✨"}{/if}{#if recent.length > 0}<span
+                              class="react-avatars"
+                              >{#each recent.slice(0, 3) as r (r.peerId)}{@const prof = peerProfile(r.peerId)}<Avatar
+                                  peerId={r.peerId}
+                                  photoId={prof.photoId}
+                                  title={prof.title}
+                                  size={18}
+                                />{/each}</span
+                            >{/if}{#if reaction.count > 1}<b>{formatCount(reaction.count)}</b>{/if}</button
                         >
                       {/each}
                     </div>
@@ -3306,6 +3479,20 @@
               <span class="meta"
                 >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{@render editedMark(message)}{formatTime(message.date)}{@render ticks(message)}</span
               >
+            {/if}
+
+            {#if dialog.kind === "channel" && message.comments}
+              <button
+                type="button"
+                class="comments-btn"
+                onclick={(event) => {
+                  event.stopPropagation();
+                  commentsPost = message;
+                }}
+              >
+                <span>💬 {(message.repliesCount ?? 0) > 0 ? `${formatCount(message.repliesCount!)} комментариев` : "Оставить комментарий"}</span>
+                <span class="comments-chevron" aria-hidden="true">›</span>
+              </button>
             {/if}
           </div>
         {/if}
@@ -3533,27 +3720,88 @@
 {/if}
 
 {#if messageInfo}
+  {@const infoMsg = messageInfo.message}
   <div class="revisions" role="dialog" aria-label="Информация о сообщении">
-    <button class="revisions-backdrop" aria-label="Закрыть" onclick={() => (messageInfo = null)}></button>
+    <button class="revisions-backdrop" aria-label="Закрыть" onclick={closeMessageInfo}></button>
     <div class="revisions-box">
       <div class="revisions-head">
         <h2>Информация</h2>
-        <button class="ghost" onclick={() => (messageInfo = null)}>Закрыть</button>
+        <button class="ghost" onclick={closeMessageInfo}>Закрыть</button>
       </div>
       <div class="msg-info">
-        <div class="msg-info-row"><span>Отправитель</span><b>{messageInfo.senderName || (messageInfo.outgoing ? "Вы" : "—")}</b></div>
-        <div class="msg-info-row"><span>Дата</span><b>{formatDay(messageInfo.date)} · {formatTime(messageInfo.date)}</b></div>
-        <div class="msg-info-row"><span>ID</span><b>{messageInfo.id}</b></div>
-        <div class="msg-info-row"><span>Тип</span><b>{kindLabel(messageInfo.kind)}</b></div>
-        {#if messageInfo.fileSize > 0}
-          <div class="msg-info-row"><span>Размер</span><b>{formatFileSize(messageInfo.fileSize)}</b></div>
+        <div class="msg-info-row"><span>Отправитель</span><b>{infoMsg.senderName || (infoMsg.outgoing ? "Вы" : "—")}</b></div>
+        <div class="msg-info-row"><span>Отправлено</span><b>{formatDay(infoMsg.date)} · {formatTime(infoMsg.date)}</b></div>
+        <div class="msg-info-row"><span>Изменено</span><b>{infoMsg.edited ? "да" : "нет"}</b></div>
+        <div class="msg-info-row"><span>ID</span><b>{infoMsg.id}</b></div>
+        <div class="msg-info-row"><span>Тип</span><b>{kindLabel(infoMsg.kind) ?? "Текст"}</b></div>
+        {#if infoMsg.fwdName}
+          <div class="msg-info-row"><span>Переслано от</span><b>{infoMsg.fwdName}</b></div>
         {/if}
-        {#if messageInfo.duration > 0}
-          <div class="msg-info-row"><span>Длительность</span><b>{formatDuration(messageInfo.duration)}</b></div>
+        {#if infoMsg.outgoing && dialog.kind === "user"}
+          <div class="msg-info-row">
+            <span>Статус прочтения</span>
+            <b>
+              {#if messageInfo.readAt != null}
+                Прочитано {formatDay(messageInfo.readAt)} · {formatTime(messageInfo.readAt)}
+              {:else if infoMsg.id <= Math.max(dialog.readOutbox, readBox)}
+                Прочитано
+              {:else if messageInfo.lastSeen?.kind === "online"}
+                Не прочитано (сейчас в сети)
+              {:else if messageInfo.lastSeen && messageInfo.lastSeen.at > infoMsg.date}
+                Не прочитано (хотя был(а) в сети в {formatTime(messageInfo.lastSeen.at)})
+              {:else}
+                Не прочитано
+              {/if}
+            </b>
+          </div>
         {/if}
-        <div class="msg-info-row"><span>Изменено</span><b>{messageInfo.edited ? "да" : "нет"}</b></div>
-        {#if messageInfo.fwdName}
-          <div class="msg-info-row"><span>Переслано от</span><b>{messageInfo.fwdName}</b></div>
+        {#if infoMsg.fileName || infoMsg.imageW > 0 || infoMsg.fileSize > 0 || infoMsg.duration > 0 || infoMsg.mediaPath}
+          <div class="msg-info-section">
+            <div class="msg-info-title">Медиа</div>
+            {#if infoMsg.fileName}
+              <div class="msg-info-row"><span>Файл</span><b>{infoMsg.fileName}</b></div>
+            {/if}
+            {#if infoMsg.imageW > 0 && infoMsg.imageH > 0}
+              <div class="msg-info-row"><span>Разрешение</span><b>{infoMsg.imageW} × {infoMsg.imageH}</b></div>
+            {/if}
+            {#if infoMsg.fileSize > 0}
+              <div class="msg-info-row"><span>Размер</span><b>{formatFileSize(infoMsg.fileSize)}</b></div>
+            {/if}
+            {#if infoMsg.duration > 0}
+              <div class="msg-info-row"><span>Длительность</span><b>{formatDuration(infoMsg.duration)}</b></div>
+            {/if}
+            {#if infoMsg.mediaPath}
+              <div class="msg-info-row"><span>Сохранено локально</span><b>{infoMsg.mediaPath}</b></div>
+            {/if}
+          </div>
+        {/if}
+        {#if infoMsg.outgoing && dialog.kind === "group" && messageInfo.participants.length > 0}
+          <div class="msg-info-section">
+            <div class="msg-info-title">Прочитали ({messageInfo.participants.length})</div>
+            {#each messageInfo.participants as p (p.userId)}
+              <div class="msg-info-item">
+                <span class="msg-info-item-main">
+                  <Avatar peerId={p.userId} photoId={p.photoId} title={p.name} size={20} />
+                  <span>{p.name}</span>
+                </span>
+                <span class="msg-info-item-time">{formatDay(p.date)} · {formatTime(p.date)}</span>
+              </div>
+            {/each}
+          </div>
+        {/if}
+        {#if messageInfo.reactions.length > 0}
+          <div class="msg-info-section">
+            <div class="msg-info-title">Реакции ({messageInfo.reactions.length})</div>
+            {#each messageInfo.reactions as r (`${r.peerId}:${r.emoji}:${r.date}`)}
+              <div class="msg-info-item">
+                <span class="msg-info-item-main">
+                  <span>{r.emoji || "✨"}</span>
+                  <span>{r.name || peerProfile(r.peerId).title}</span>
+                </span>
+                <span class="msg-info-item-time">{formatTime(r.date)}</span>
+              </div>
+            {/each}
+          </div>
         {/if}
       </div>
     </div>
@@ -3634,44 +3882,54 @@
 {/if}
 
 {#if viewer}
-  <div class="viewer" role="dialog" aria-label="Просмотр" tabindex="-1" oncontextmenu={viewerMenu}>
-    <button class="viewer-close" onclick={() => (viewer = null)} aria-label="Закрыть">✕</button>
-    {#if viewer.message && SAVABLE.has(viewer.message.kind)}
-      {@const saving = saves[viewer.message.id]}
-      <button
-        class="viewer-save"
-        disabled={saving?.busy}
-        onclick={() => viewer && save(viewer.message)}
-      >
-        {saving?.busy
-          ? "Сохранение…"
-          : saving?.path
-            ? "Показать в папке"
-            : saving?.error
-              ? saving.error
-              : "Сохранить"}
-      </button>
-    {/if}
-    <!-- While the original downloads only a progress ring shows: a blurry
-         preview stretched to full size looks broken. -->
-    {#if viewer.loading}
-      <div class="viewer-loading">
-        <Progress done={viewerBytes} total={viewer.size} size={84} />
-        {#if viewer.size > 0}
-          <span>{formatFileSize(viewerBytes)} из {formatFileSize(viewer.size)}</span>
-        {/if}
-      </div>
-    {:else if viewer.video && !viewer.error}
-      <!-- svelte-ignore a11y_media_has_caption -->
-      <video src={viewer.src} controls autoplay></video>
-    {:else if viewer.src}
-      <img src={viewer.src} alt="" draggable="false" decoding="async" />
-    {/if}
-    {#if viewer.error}
-      <p class="viewer-state error">{viewer.error}</p>
-    {/if}
-    <button class="viewer-backdrop" onclick={closeViewer} aria-label="Закрыть"></button>
-  </div>
+  <MediaViewer
+    {viewer}
+    bytes={viewerBytes}
+    saveState={viewer.message ? saves[viewer.message.id] : undefined}
+    canSave={!!viewer.message && SAVABLE.has(viewer.message.kind)}
+    hasPrev={viewerIndex > 0}
+    hasNext={viewerIndex >= 0 && viewerIndex < viewerMedia.length - 1}
+    onclose={() => (viewer = null)}
+    onsave={() => viewer && save(viewer.message)}
+    onprev={() => viewerIndex > 0 && view(viewerMedia[viewerIndex - 1], "")}
+    onnext={() => viewerIndex >= 0 && viewerIndex < viewerMedia.length - 1 && view(viewerMedia[viewerIndex + 1], "")}
+    oncontextmenu={viewerMenu}
+  />
+{/if}
+
+{#if commentsPost}
+  {@const post = commentsPost}
+  <CommentsPanel
+    {post}
+    loadThread={async () => {
+      const info = await api.getDiscussionMessage(peerId, post.id, accountSlot);
+      const replies = await api.getReplies(info.discussionPeerId, info.topMsgId, null, 30, accountSlot);
+      return {
+        discussionPeerId: info.discussionPeerId,
+        topMsgId: info.topMsgId,
+        replies,
+        hasMore: replies.length >= 30,
+      };
+    }}
+    loadMore={(discussionPeerId, topMsgId, beforeId) =>
+      api.getReplies(discussionPeerId, topMsgId, beforeId, 30, accountSlot)}
+    sendComment={async (discussionPeerId, topMsgId, text, replyToId) => {
+      const sent = await api.sendMessage(discussionPeerId, text, replyToId ?? topMsgId, accountSlot);
+      if (!destroyed && dialog.id === peerId) {
+        messages = messages.map((m) =>
+          m.id === post.id ? { ...m, repliesCount: (m.repliesCount ?? 0) + 1 } : m,
+        );
+        if (commentsPost?.id === post.id) {
+          commentsPost = { ...commentsPost, repliesCount: (commentsPost.repliesCount ?? 0) + 1 };
+        }
+      }
+      return sent;
+    }}
+    onclose={() => (commentsPost = null)}
+    onlink={openLink}
+    onmention={(username) => onopenchat({ username })}
+    onmentionid={(id) => onopenchat({ id })}
+  />
 {/if}
 
 <style>
@@ -4390,6 +4648,20 @@
     font-weight: 600;
   }
 
+  .react-avatars {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .react-avatars :global(.avatar) {
+    margin-left: -4px;
+    border: 1.5px solid var(--bg-raised);
+  }
+
+  .react-avatars :global(.avatar:first-child) {
+    margin-left: 0;
+  }
+
   .reaction.mine {
     background: var(--accent);
     color: var(--accent-text);
@@ -4983,74 +5255,6 @@
     border-radius: 50%;
   }
 
-  .viewer {
-    position: fixed;
-    inset: 0;
-    z-index: 20;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-    padding: 28px;
-  }
-
-  .viewer-backdrop {
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    border: none;
-    border-radius: 0;
-    background: rgb(0 0 0 / 88%);
-    cursor: zoom-out;
-  }
-
-  .viewer img,
-  .viewer video {
-    max-width: 100%;
-    min-height: 0;
-    max-height: 100%;
-    border-radius: 6px;
-  }
-
-  .viewer-state {
-    flex: none;
-    margin: 0;
-    padding: 4px 12px;
-    border-radius: 12px;
-    background: rgb(0 0 0 / 60%);
-    color: #fff;
-    font-size: 13px;
-  }
-
-  .viewer-loading {
-    position: relative;
-    z-index: 1;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 12px;
-    color: rgb(255 255 255 / 75%);
-    font-size: 13px;
-    pointer-events: none;
-  }
-
-  .viewer-save {
-    position: absolute;
-    top: 14px;
-    right: 64px;
-    z-index: 2;
-    padding: 7px 14px;
-    border-radius: 18px;
-    background: rgb(255 255 255 / 12%);
-    color: #fff;
-    font-weight: 500;
-  }
-
-  .viewer-save:hover {
-    background: rgb(255 255 255 / 20%);
-  }
-
   .spin {
     transform-origin: center;
     animation: spin 0.9s linear infinite;
@@ -5064,19 +5268,6 @@
 
   .small {
     font-size: inherit;
-  }
-
-  .viewer-close {
-    position: absolute;
-    top: 12px;
-    right: 12px;
-    width: 38px;
-    height: 38px;
-    padding: 0;
-    border-radius: 50%;
-    background: rgb(255 255 255 / 12%);
-    color: #fff;
-    font-weight: 400;
   }
 
   /* Edit-history overlay: the Confirm modal pattern (backdrop + raised box). */
@@ -5139,6 +5330,7 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    overflow-y: auto;
   }
   .msg-info-row {
     display: flex;
@@ -5153,6 +5345,95 @@
     font-weight: 600;
     text-align: right;
     word-break: break-word;
+  }
+  .msg-info-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 4px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .msg-info-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-dim);
+  }
+  .msg-info-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 13px;
+  }
+  .msg-info-item-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .msg-info-item-time {
+    color: var(--text-dim);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .special-media {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 4px 0;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgb(255 255 255 / 7%);
+    border: 1px solid var(--border);
+  }
+  .special-badge {
+    align-self: flex-start;
+    padding: 2px 8px;
+    border-radius: 8px;
+    background: var(--accent);
+    color: var(--accent-text);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .special-text {
+    font-size: 13px;
+    white-space: pre-line;
+    word-break: break-word;
+  }
+  .muted-kind {
+    color: var(--text-dim);
+    font-style: italic;
+  }
+  .inverted-text {
+    padding-bottom: 4px;
+  }
+  .comments-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    margin-top: 6px;
+    padding: 7px 10px;
+    border: none;
+    border-top: 1px solid var(--border);
+    border-radius: 0 0 10px 10px;
+    background: transparent;
+    color: var(--accent);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+  }
+  .comments-btn:hover {
+    background: rgb(255 255 255 / 6%);
+  }
+  .comments-chevron {
+    font-size: 16px;
+    line-height: 1;
   }
 
   .revision {

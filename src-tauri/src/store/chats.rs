@@ -131,6 +131,15 @@ pub struct MessageRow {
     // Optional on the wire: old rows predate the field; null when absent.
     #[ts(optional = nullable)]
     pub poll: Option<PollData>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub comments: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub replies_count: i32,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub invert_media: bool,
 }
 
 /// One answer of a poll, with its live result counters.
@@ -200,6 +209,15 @@ pub struct WebPreview {
     pub description: String,
 }
 
+/// One recent reactor on a message, when Telegram provides `recent_reactions`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReactionPeer {
+    pub peer_id: i64,
+    pub date: i64,
+}
+
 /// One reaction under a message, as Telegram counts it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -210,6 +228,9 @@ pub struct Reaction {
     pub count: i32,
     /// The user's own reaction.
     pub mine: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub recent: Vec<ReactionPeer>,
 }
 
 /// Both tables are caches, so a layout change simply recreates them and the
@@ -257,6 +278,9 @@ pub const SCHEMA: &str = "
         web TEXT,
         duration INTEGER NOT NULL,
         ephemeral INTEGER NOT NULL,
+        comments INTEGER NOT NULL DEFAULT 0,
+        replies_count INTEGER NOT NULL DEFAULT 0,
+        invert_media INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (peer_id, id)) WITHOUT ROWID;";
 
 /// First position of the range where removed rows are parked during a full
@@ -1098,9 +1122,9 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
                 peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions,
                 reply_to_id, entities, web, duration, ephemeral, deleted, deleted_at, media_path, stripped,
-                fwd_name, fwd_date, poll_json, poll_id)
+                fwd_name, fwd_date, poll_json, poll_id, comments, replies_count, invert_media)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
              ON CONFLICT(peer_id, id) DO UPDATE SET
                 sender_id = excluded.sender_id,
                 sender_name = excluded.sender_name,
@@ -1128,7 +1152,10 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
                 fwd_name = COALESCE(NULLIF(excluded.fwd_name, ''), messages.fwd_name),
                 fwd_date = CASE WHEN excluded.fwd_date = 0 THEN messages.fwd_date ELSE excluded.fwd_date END,
                 poll_json = COALESCE(excluded.poll_json, messages.poll_json),
-                poll_id = COALESCE(excluded.poll_id, messages.poll_id)",
+                poll_id = COALESCE(excluded.poll_id, messages.poll_id),
+                comments = excluded.comments,
+                replies_count = excluded.replies_count,
+                invert_media = excluded.invert_media",
         )?;
     for row in rows {
         stmt.execute(params![
@@ -1161,6 +1188,9 @@ pub fn save_messages_inner(conn: &Connection, rows: &[MessageRow]) -> rusqlite::
             row.fwd_date,
             row.poll.as_ref().map(|poll| serde_json::to_string(poll).unwrap_or_default()),
             row.poll.as_ref().map(|poll| poll.poll_id),
+            row.comments,
+            row.replies_count,
+            row.invert_media,
         ])?;
     }
     Ok(())
@@ -1585,7 +1615,8 @@ pub fn load_messages(
     let mut stmt = conn.prepare_cached(
         "SELECT id, peer_id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions, reply_to_id, entities, web, duration,
-                ephemeral, deleted, deleted_at, media_path, stripped, fwd_name, fwd_date, poll_json
+                ephemeral, deleted, deleted_at, media_path, stripped, fwd_name, fwd_date, poll_json,
+                comments, replies_count, invert_media
          FROM messages WHERE peer_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
     )?;
     stmt.query_map(
@@ -1632,6 +1663,9 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         poll: row
             .get::<_, Option<String>>(27)?
             .and_then(|text| serde_json::from_str(&text).ok()),
+        comments: row.get(28)?,
+        replies_count: row.get(29)?,
+        invert_media: row.get(30)?,
     })
 }
 
@@ -1641,11 +1675,19 @@ pub fn get_message_checked(conn: &Connection, peer_id: i64, id: i32) -> rusqlite
     conn.prepare_cached(
         "SELECT id, peer_id, sender_id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions, reply_to_id, entities, web, duration,
-                ephemeral, deleted, deleted_at, media_path, stripped, fwd_name, fwd_date, poll_json
+                ephemeral, deleted, deleted_at, media_path, stripped, fwd_name, fwd_date, poll_json,
+                comments, replies_count, invert_media
          FROM messages WHERE peer_id = ?1 AND id = ?2",
     )?
     .query_row(params![peer_id, id], map_message_row)
     .optional()
+}
+
+pub fn message_read_at(conn: &Connection, peer_id: i64, message_id: i64) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached(
+        "SELECT MIN(at) FROM read_receipts WHERE peer_id = ?1 AND max_id >= ?2",
+    )?
+    .query_row(params![peer_id, message_id], |row| row.get(0))
 }
 
 /// Legacy update-engine wrapper. New storage callers should use the checked
@@ -2092,6 +2134,9 @@ mod tests {
             fwd_name: String::new(),
             fwd_date: 0,
             poll: None,
+            comments: false,
+            replies_count: 0,
+            invert_media: false,
         }
     }
 
@@ -3704,5 +3749,36 @@ mod tests {
             .query_row("SELECT count(*) FROM ghost_read_peers", [], |row| row.get(0))
             .unwrap();
         assert_eq!(ghosts, 0);
+    }
+
+    #[test]
+    fn message_read_at_and_v26_fields_roundtrip() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let row = MessageRow {
+            comments: true,
+            replies_count: 17,
+            invert_media: true,
+            reactions: vec![Reaction {
+                emoji: "👍".into(),
+                count: 2,
+                mine: true,
+                recent: vec![ReactionPeer { peer_id: 42, date: 1_700_000_123 }],
+            }],
+            ..message(10)
+        };
+        save_messages(&mut conn, &[row.clone()]).unwrap();
+        let loaded = get_message(&conn, 7, 10).unwrap();
+        assert!(loaded.comments);
+        assert_eq!(loaded.replies_count, 17);
+        assert!(loaded.invert_media);
+        assert_eq!(loaded.reactions[0].recent, vec![ReactionPeer { peer_id: 42, date: 1_700_000_123 }]);
+
+        assert_eq!(message_read_at(&conn, 7, 10).unwrap(), None);
+        log_read_receipt(&conn, 7, 10, 500).unwrap();
+        log_read_receipt(&conn, 7, 12, 600).unwrap();
+        assert_eq!(message_read_at(&conn, 7, 10).unwrap(), Some(500));
+        assert_eq!(message_read_at(&conn, 7, 11).unwrap(), Some(600));
+        assert_eq!(message_read_at(&conn, 7, 13).unwrap(), None);
     }
 }

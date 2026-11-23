@@ -468,12 +468,30 @@ export type FoundMessage = { message: Message; peer: PeerSummary };
 /** A chat found by @username. */
 export type FoundChat = { id: number; kind: Dialog["kind"]; title: string; photoId: string | null };
 
+export type ReactionPeer = { peerId: number; date: number };
+
 export type Reaction = {
   /** "" for a custom (premium) emoji the client does not draw. */
   emoji: string;
   count: number;
   /** The user's own reaction. */
   mine: boolean;
+  recent?: ReactionPeer[];
+};
+
+export type MessageReactionEntry = {
+  peerId: number;
+  name: string;
+  photoId: string | null;
+  emoji: string;
+  date: number;
+};
+
+export type ReadParticipant = {
+  userId: number;
+  name: string;
+  photoId: string | null;
+  date: number;
 };
 
 export type Presence = {
@@ -623,6 +641,17 @@ export type Message = {
   fwdDate?: number;
   /** Poll/quiz payload when kind is "poll". */
   poll?: PollData | null;
+  comments?: boolean;
+  repliesCount?: number;
+  invertMedia?: boolean;
+};
+
+export type DiscussionInfo = {
+  discussionPeerId: number;
+  topMsgId: number;
+  readInboxMaxId: number | null;
+  unreadCount: number;
+  post: Message | null;
 };
 
 export type PeerSummary = { kind: Dialog["kind"]; title: string; photoId: string | null };
@@ -1015,6 +1044,16 @@ export const api = {
     invoke<AppSettings>("set_setting", { key, value }),
   /** Sets the Socks5 proxy (`host:port` or `socks5://host:port`; "" clears). */
   setProxy: (url: string) => invoke<AppSettings>("set_proxy", { url }),
+  messageReactionsList: (peerId: number, messageId: number, slot = currentAccountSlot) =>
+    invoke<MessageReactionEntry[]>("message_reactions_list", { slot, peerId, messageId }),
+  messageReadAt: (peerId: number, messageId: number, slot = currentAccountSlot) =>
+    invoke<number | null>("message_read_at", { slot, peerId, messageId }),
+  messageReadParticipants: (peerId: number, messageId: number, slot = currentAccountSlot) =>
+    invoke<ReadParticipant[]>("message_read_participants", { slot, peerId, messageId }),
+  getDiscussionMessage: (peerId: number, messageId: number, slot = currentAccountSlot) =>
+    invoke<DiscussionInfo>("get_discussion_message", { slot, peerId, messageId }),
+  getReplies: (peerId: number, msgId: number, offsetId: number | null, limit = 30, slot = currentAccountSlot) =>
+    invoke<Message[]>("get_replies", { slot, peerId, msgId, offsetId, limit }),
 };
 
 /**
@@ -1134,6 +1173,16 @@ const KIND_LABELS: Record<string, string> = {
   dice: "Кубик",
   service: "Служебное сообщение",
   media: "Вложение",
+  paid_media: "Платный контент",
+  story: "История",
+  giveaway: "Розыгрыш",
+  giveaway_results: "Итоги розыгрыша",
+  todo: "Список дел",
+  game: "Игра",
+  invoice: "Счёт",
+  video_stream: "Трансляция",
+  widget: "Виджет",
+  unsupported: "Вложение",
 };
 
 /** Stand-in text for content that is not rendered yet; `null` for plain text. */
