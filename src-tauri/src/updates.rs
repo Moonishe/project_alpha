@@ -47,6 +47,15 @@ pub struct UiEventEnvelope {
     pub event: UiEvent,
 }
 
+/// The read watermark can come from a dialog snapshot or the update stream.
+#[derive(Clone, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ReadOutboxSource {
+    Snapshot,
+    Live,
+}
+
 #[derive(Clone, Serialize, ts_rs::TS)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[ts(export)]
@@ -72,6 +81,7 @@ pub enum UiEvent {
     ReadOutbox {
         peer_id: i64,
         max_id: i32,
+        source: ReadOutboxSource,
     },
     /// The user read this chat on another device: the badge drops to the
     /// server's remaining unread count (a partial read must not wipe it).
@@ -809,7 +819,11 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             ops.push(CacheOp::Receipt { peer_id, max_id: i64::from(read.max_id), at });
-            Some(UiEvent::ReadOutbox { peer_id, max_id: read.max_id })
+            Some(UiEvent::ReadOutbox {
+                peer_id,
+                max_id: read.max_id,
+                source: ReadOutboxSource::Live,
+            })
         }
         U::ReadHistoryInbox(read) => {
             // The user read this chat on another device: the server knows,
@@ -836,7 +850,11 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             ops.push(CacheOp::Receipt { peer_id, max_id: i64::from(read.max_id), at });
-            Some(UiEvent::ReadOutbox { peer_id, max_id: read.max_id })
+            Some(UiEvent::ReadOutbox {
+                peer_id,
+                max_id: read.max_id,
+                source: ReadOutboxSource::Live,
+            })
         }
         U::MessageReactions(update) => {
             // Threads of forums and Saved Messages tags are not shown.
@@ -2018,6 +2036,44 @@ mod tests {
             pts: max_id,
             pts_count: 1,
         })
+    }
+
+    #[test]
+    fn read_outbox_updates_publish_live_events_and_store_receipts() {
+        let db = store::open(":memory:").unwrap();
+        let ui = UiSink::with_account("42", "");
+        let (sent, received) = std::sync::mpsc::channel();
+        ui.attach(Channel::<Vec<UiEventEnvelope>>::new(move |body| {
+            sent.send(body.deserialize::<serde_json::Value>().unwrap()).unwrap();
+            Ok(())
+        }));
+        let settings = Settings::new(std::env::temp_dir());
+        let channel_read = tl::enums::Update::ReadChannelOutbox(tl::types::UpdateReadChannelOutbox {
+            channel_id: 17,
+            max_id: 6,
+        });
+        apply_raw_updates(&db, &ui, &settings, 42, vec![raw_read_outbox(5), channel_read]);
+
+        assert_eq!(
+            received.try_recv().unwrap(),
+            serde_json::json!([
+                {
+                    "account": "42",
+                    "event": { "type": "readOutbox", "peerId": 7, "maxId": 5, "source": "live" }
+                },
+                {
+                    "account": "42",
+                    "event": { "type": "readOutbox", "peerId": -1_000_000_000_017i64, "maxId": 6, "source": "live" }
+                }
+            ])
+        );
+        let conn = db.lock().unwrap();
+        for (peer_id, max_id) in [(7, 5), (-1_000_000_000_017, 6)] {
+            let receipts = cache::read_receipts(&conn, peer_id, 2).unwrap();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].max_id, max_id);
+            assert!(receipts[0].at > 0);
+        }
     }
 
     #[test]

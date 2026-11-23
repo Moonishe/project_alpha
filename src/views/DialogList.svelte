@@ -248,6 +248,13 @@
   $effect(() => {
     folderId = loadFolder(slot);
   });
+  // The persisted or newly chosen folder may live off the strip's edge: bring
+  // its tab into view after the DOM updates (including "Все чаты" when 0).
+  $effect(() => {
+    void folderId;
+    void folders.length;
+    revealActiveTab();
+  });
   function chooseFolder(id: number) {
     folderId = id;
     showArchive = false;
@@ -290,6 +297,111 @@
     strip.addEventListener("wheel", onwheel, { passive: false });
     return () => strip.removeEventListener("wheel", onwheel);
   }
+
+  // --- Tab strip overflow affordances -------------------------------------
+  // Which side(s) still have hidden tabs: masks fade those edges and the
+  // hover arrows scroll them. Updated from a passive scroll listener plus a
+  // single ResizeObserver (tab set or strip width changing re-reads geometry);
+  // the observer is disconnected in the attach cleanup.
+  let canScrollLeft = $state(false);
+  let canScrollRight = $state(false);
+
+  function measureScroll(strip: HTMLElement) {
+    canScrollLeft = strip.scrollLeft > 0;
+    canScrollRight = strip.scrollLeft + strip.clientWidth < strip.scrollWidth;
+  }
+
+  // The attach-phase ResizeObserver only knows the tabs mounted with it; a
+  // folder created later (or a badge growth widening the strip) fires no
+  // scroll event, so the arrows would stay stale until the first real
+  // scroll. Folder changes re-read the geometry once the DOM settles.
+  $effect(() => {
+    void folders.length;
+    void folderUnread;
+    const strip = stripEl;
+    if (!strip) return;
+    measureScroll(strip);
+  });
+
+  /** Drag-to-scroll with the mouse: press + move past 4px pans the strip; a
+   *  smaller wiggle stays a click so tab selection keeps working. A pan that
+   *  ends back on the tab it started on must not also activate it. */
+  function foldersDrag(strip: HTMLElement) {
+    let anchor: { x: number; y: number; left: number } | null = null;
+    let moved = false;
+    const swallowClick = (event: MouseEvent) => {
+      event.stopImmediatePropagation();
+    };
+    const onpointerdown = (event: PointerEvent) => {
+      if (event.pointerType !== "mouse" || event.button !== 0) return;
+      anchor = { x: event.clientX, y: event.clientY, left: strip.scrollLeft };
+      moved = false;
+    };
+    const onpointermove = (event: PointerEvent) => {
+      if (!anchor) return;
+      if (!moved) {
+        if (Math.hypot(event.clientX - anchor.x, event.clientY - anchor.y) <= 4) return;
+        moved = true;
+        strip.setPointerCapture(event.pointerId);
+      }
+      event.preventDefault();
+      strip.scrollLeft = anchor.left - (event.clientX - anchor.x);
+    };
+    const onpointerup = () => {
+      if (moved) {
+        // The release over a tab replays a click; eat exactly that one (the
+        // flag is removed before the next interaction can matter).
+        strip.addEventListener("click", swallowClick, { capture: true, once: true });
+        setTimeout(() => strip.removeEventListener("click", swallowClick, { capture: true }), 0);
+      }
+      anchor = null;
+      moved = false;
+    };
+    strip.addEventListener("pointerdown", onpointerdown);
+    strip.addEventListener("pointermove", onpointermove);
+    strip.addEventListener("pointerup", onpointerup);
+    strip.addEventListener("pointercancel", onpointerup);
+    return () => {
+      strip.removeEventListener("pointerdown", onpointerdown);
+      strip.removeEventListener("pointermove", onpointermove);
+      strip.removeEventListener("pointerup", onpointerup);
+      strip.removeEventListener("pointercancel", onpointerup);
+      strip.removeEventListener("click", swallowClick, { capture: true });
+    };
+  }
+
+  function foldersChrome(strip: HTMLElement) {
+    const onscroll = () => measureScroll(strip);
+    strip.addEventListener("scroll", onscroll, { passive: true });
+    const observer = new ResizeObserver(() => measureScroll(strip));
+    observer.observe(strip);
+    for (const tab of strip.querySelectorAll<HTMLElement>(".tab")) observer.observe(tab);
+    measureScroll(strip);
+    return () => {
+      strip.removeEventListener("scroll", onscroll);
+      observer.disconnect();
+    };
+  }
+
+  /** Nudge the strip by one "page" of tabs (the arrows are a mouse affordance;
+   *  touch and wheel already scroll natively). */
+  function scrollFolders(direction: -1 | 1) {
+    const strip = stripEl;
+    if (!strip) return;
+    strip.scrollBy({ left: direction * strip.clientWidth * 0.8, behavior: "smooth" });
+  }
+
+  /** Keep the active tab visible: called after the choice settles and after a
+   *  restored (persisted) folder id lands. */
+  function revealActiveTab() {
+    const strip = stripEl;
+    if (!strip) return;
+    strip
+      .querySelector<HTMLElement>(".tab.on")
+      ?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }
+
+  let stripEl = $state<HTMLElement>();
 
   /** Compiled once per selected folder, shared by the list filter. Null while
    * "Все чаты" is active. */
@@ -584,13 +696,25 @@
   </header>
 
   {#if folders.length > 0 && !compact && !query.trim()}
-    <div class="folders" {@attach sideways}>
-      <button class="tab" class:on={folderId === 0} onclick={() => chooseFolder(0)}>Все чаты</button>
-      {#each folders as f (f.id)}
-        <button class="tab" class:on={folderId === f.id} onclick={() => chooseFolder(f.id)}>
-          {f.title}{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatCount(folderUnread[f.id])}</span>{/if}
+    <div class="folders-wrap" class:can-left={canScrollLeft} class:can-right={canScrollRight}>
+      <div class="folders" bind:this={stripEl} {@attach sideways} {@attach foldersDrag} {@attach foldersChrome}>
+        <button class="tab" class:on={folderId === 0} onclick={() => chooseFolder(0)}>Все чаты</button>
+        {#each folders as f (f.id)}
+          <button class="tab" class:on={folderId === f.id} onclick={() => chooseFolder(f.id)}>
+            {f.title}{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatCount(folderUnread[f.id])}</span>{/if}
+          </button>
+        {/each}
+      </div>
+      {#if canScrollLeft}
+        <button class="fold-nav left" onclick={() => scrollFolders(-1)} aria-label="Прокрутить влево">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m14 6-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
         </button>
-      {/each}
+      {/if}
+      {#if canScrollRight}
+        <button class="fold-nav right" onclick={() => scrollFolders(1)} aria-label="Прокрутить вправо">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m10 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+        </button>
+      {/if}
     </div>
   {/if}
 
@@ -904,6 +1028,11 @@
     color: rgb(255 255 255 / 75%);
   }
 
+  .folders-wrap {
+    position: relative;
+    flex: none;
+  }
+
   .folders {
     flex: none;
     display: flex;
@@ -912,6 +1041,60 @@
     overflow-x: auto;
     border-bottom: 1px solid var(--border);
     scrollbar-width: none;
+    /* A drag-to-scroll pan must not sweep-select the tab captions. */
+    user-select: none;
+    /* Fade the edge that still hides tabs; no mask once that side is fully
+       scrolled (canScroll* flips). `background` is fixed, not --bg: masks
+       composite with the strip's own backdrop, which is the sidebar bg. */
+  }
+
+  .folders-wrap.can-left .folders {
+    mask-image: linear-gradient(to right, transparent, #000 24px);
+  }
+
+  .folders-wrap.can-right .folders {
+    mask-image: linear-gradient(to left, transparent, #000 24px);
+  }
+
+  .folders-wrap.can-left.can-right .folders {
+    mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent);
+  }
+
+  /* Hover arrows over the masked edges; touch and wheel scroll natively. */
+  .fold-nav {
+    position: absolute;
+    top: 0;
+    bottom: 1px;
+    width: 28px;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: var(--bg);
+    color: var(--text-dim);
+    display: none;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .fold-nav.left {
+    left: 0;
+    justify-content: flex-start;
+    padding-left: 2px;
+  }
+
+  .fold-nav.right {
+    right: 0;
+    justify-content: flex-end;
+    padding-right: 2px;
+  }
+
+  .folders-wrap:hover .fold-nav,
+  .folders-wrap:focus-within .fold-nav {
+    display: flex;
+  }
+
+  .fold-nav:hover {
+    color: var(--text);
   }
 
   .tab {

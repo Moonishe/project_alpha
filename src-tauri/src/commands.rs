@@ -534,7 +534,7 @@ pub async fn edit_message(
     peer_id: i64,
     message_id: i32,
     text: String,
-) -> Done {
+) -> Result<crate::actions::EditedText, UiError> {
     actions::edit_message(&tg, slot.as_deref(), peer_id, message_id, &text).await
 }
 

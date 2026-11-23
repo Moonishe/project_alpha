@@ -662,13 +662,21 @@ pub async fn allowed_reactions(tg: &Telegram, slot: Option<&str>, peer_id: i64) 
     Ok(reaction_allowlist(available, account.as_ref()))
 }
 
+#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct EditedText {
+    pub text: String,
+    pub entities: Vec<crate::store::chats::Entity>,
+}
+
 pub async fn edit_message(
     tg: &Telegram,
     slot: Option<&str>,
     peer_id: i64,
     message_id: i32,
     text: &str,
-) -> Result<(), UiError> {
+) -> Result<EditedText, UiError> {
     // Validate what Telegram will actually receive: markup delimiters do not
     // count toward the text limit, and delimiters alone are an empty message.
     let (plain, entities) = crate::markup::parse(text.trim());
@@ -706,7 +714,10 @@ pub async fn edit_message(
             err.message
         );
     }
-    Ok(())
+    Ok(EditedText {
+        text: plain,
+        entities: cached_entities,
+    })
 }
 
 /// Deletes messages, for everyone or only for the user. In channels and

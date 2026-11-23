@@ -9,7 +9,7 @@
  * handler cancels the compose bar and stops the key before the panel's own
  * bubble handler can close it (final-accept HIGH-1). */
 const LAYERS =
-  ".menu[role=menu], .viewer, .confirm, .picker, .compose-bar, .sendbox, .select-bar, .emoji-panel, .chat-search, .recorder, .revisions, .compact-search, .panel:not(.docked)";
+  ".menu[role=menu], .viewer, .confirm, .picker, .compose-bar, .sendbox, .select-bar, .emoji-panel, .chat-search, .recorder, .revisions, .compact-search, .link-modal, .panel:not(.docked)";
 
 /** Layers foreign to Chat: it must not cancel its compose bar under them.
  * Chat's own viewer/revisions are peeled before this guard is consulted. */
@@ -19,7 +19,7 @@ const FOREIGN =
 /** Modal-like layers that swallow Ctrl+Tab / Ctrl+F entirely. `.drawer` and
  * `.modal` are Main's own menu/settings/saver/contacts surfaces. */
 const MODALS =
-  ".menu[role=menu], .viewer, .confirm, .picker, .sendbox, .emoji-panel, .recorder, .revisions, .drawer, .modal, .panel:not(.docked)";
+  ".menu[role=menu], .viewer, .confirm, .picker, .sendbox, .emoji-panel, .recorder, .revisions, .drawer, .modal, .link-modal, .panel:not(.docked)";
 
 /** Whether any layer wants Escape before the chat below it. */
 export function layerOpen(): boolean {

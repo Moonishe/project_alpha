@@ -32,6 +32,8 @@
     markupLoss,
     messageFileUrl,
     messageImageUrl,
+    textUrlTargetOk,
+    escapeLinkLabel,
     type AccountJob,
     type AppSettings,
     type ChatUiEvent,
@@ -182,6 +184,7 @@
   // boolean heuristic cannot establish recency — the id set does).
   let headRefreshPending = false;
   let liveEditedIds = new Set<number>();
+  let headScroll: { top: number; moved: boolean } | null = null;
   let error = $state("");
   // svelte-ignore state_referenced_locally
   let draft = $state(initialDraft);
@@ -235,7 +238,7 @@
   });
 
   /** Quick reactions offered in the message menu. */
-  const QUICK = ["👍", "❤", "🔥", "😂", "😮", "😢", "🙏"];
+  const QUICK = ["👍", "❤", "🔥", "😁", "😱", "😢", "🙏"];
   /** Reactions this chat allows: `null` any, a list only these; unknown at first. */
   let allowed = $state.raw<string[] | null>(null);
 
@@ -471,6 +474,15 @@
     return size ?? (entry.target as HTMLElement).offsetHeight;
   }
 
+  function recordRowHeight(row: HTMLElement, height: number): boolean {
+    const key = Number(row.dataset.rowKey);
+    if (!Number.isFinite(key) || !Number.isFinite(height) || height <= 0 || Math.abs(height - rowH(key)) <= 0.5) {
+      return false;
+    }
+    rowHeights.set(key, height);
+    return true;
+  }
+
   /** The first row whose bottom is below the scroller's top edge — the scroll
    *  anchor. It stays mounted across a window flush (start moves only above it,
    *  end only below it). */
@@ -490,7 +502,7 @@
   function ensureRowObserver(): ResizeObserver {
     if (rowObserver) return rowObserver;
     rowObserver = new ResizeObserver((entries) => {
-      // Anchor to a real DOM row, not the height model: the model drifts
+      // Anchor to a real DOM row because the height model drifts
       // (unmeasured day pills, estimates) and Svelte flushes the spacer update in
       // a microtask AFTER this callback. Capture the anchor's screen position,
       // flush synchronously, then restore it — the visible content stays put no
@@ -499,13 +511,7 @@
       const anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
       let changed = false;
       for (const entry of entries) {
-        const key = Number((entry.target as HTMLElement).dataset.rowKey);
-        const h = measured(entry);
-        const prev = rowHeights.get(key) ?? EST_ROW_H;
-        if (Number.isFinite(key) && h > 0 && Math.abs(h - prev) > 0.5) {
-          rowHeights.set(key, h);
-          changed = true;
-        }
+        if (recordRowHeight(entry.target as HTMLElement, measured(entry))) changed = true;
       }
       if (!changed) return;
       if (rowHeights.size > items.length + 200) {
@@ -520,7 +526,7 @@
       }
       flushSync();
       if (anchor?.isConnected && scroller) {
-        scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+        setScrollTop(scroller, scroller.scrollTop + anchor.getBoundingClientRect().top - anchorTop);
       }
     });
     return rowObserver;
@@ -580,7 +586,7 @@
         atBottom = false;
         return;
       }
-      scroller.scrollTop = scroller.scrollHeight;
+      setScrollTop(scroller, scroller.scrollHeight);
     });
     observer.observe(content);
     return () => observer.disconnect();
@@ -899,14 +905,14 @@
   };
   const editLossText = $derived.by(() => {
     if (!confirmEdit) return "";
-    const lost = markupLoss(confirmEdit.entities).map((kind) => LOSS_LABELS[kind] ?? kind);
+    const lost = markupLoss(confirmEdit.entities, confirmEdit.text).map((kind) => LOSS_LABELS[kind] ?? kind);
     return `Поле ввода не поддерживает это форматирование: ${lost.join(", ")}. При сохранении правки оно будет потеряно.`;
   });
 
   function startEdit(message: Message) {
     // The typing markup cannot carry every entity (see markupLoss): warn
     // first, so the loss is the user's choice rather than a silent drop.
-    if (markupLoss(message.entities).length > 0) {
+    if (markupLoss(message.entities, message.text).length > 0) {
       confirmEdit = message;
       return;
     }
@@ -995,6 +1001,7 @@
   }
 
   const reactionVersions = new Map<number, number>();
+  const editVersions = new Map<number, number>();
 
   /** Sets (or, if already chosen, removes) the own reaction; shown at once. */
   function react(target: Message, emoji: string) {
@@ -1154,10 +1161,21 @@
 
   function clearSelection() {
     selected = new Set();
+    dragAnchor = -1;
+    dragMoved = false;
+    dragPointer = null;
+    dragRange = null;
   }
 
   /** While selecting, a click anywhere on a bubble toggles it instead. */
   function selectClick(event: MouseEvent, item: Item) {
+    // A drag that just finished replays its pointerup as a click; it has
+    // already selected a range and must not toggle one row again.
+    if (suppressClick) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     if (!selecting) return;
     // The "изменено" badge opens the revisions panel in any mode. This runs on
     // the capture phase, BEFORE the button's own handler, so stopPropagation
@@ -1166,6 +1184,131 @@
     event.preventDefault();
     event.stopPropagation();
     toggleSelect(item);
+  }
+
+  // --- Drag-select (mouse only): press inside a row (or its 44px gutter),
+  // move >4px, and the rows between anchor and pointer get selected. ---
+  let dragAnchor = -1;
+  // `$state` (not a plain let): the template reads it for the `dragselect`
+  // class, which must flip the same tick the drag starts.
+  let dragMoved = $state(false);
+  let dragPointer: { x: number; y: number } | null = null;
+  let dragRange: [number, number] | null = null;
+  let dragRaf = 0;
+  let suppressClick = false;
+
+  /** The rAF body shared with the scroll handler: one slot, latest state. */
+  function dragTrack() {
+    if (!dragMoved || !dragPointer || !scroller) return;
+    const under = document.elementFromPoint(dragPointer.x, dragPointer.y);
+    const row = under?.closest("[data-row-key]") as HTMLElement | null;
+    if (!row) return;
+    const index = items.findIndex((it) => it.key === Number(row.dataset.rowKey));
+    if (index < 0) return;
+    const lo = Math.min(dragAnchor, index);
+    const hi = Math.max(dragAnchor, index);
+    if (dragRange && dragRange[0] === lo && dragRange[1] === hi) return;
+    dragRange = [lo, hi];
+    // Service rows have no message id the server would forward or delete, so
+    // they never join the range.
+    selected = new Set(
+      items
+        .slice(lo, hi + 1)
+        .filter((it) => it.first.kind !== "service")
+        .map((it) => it.key),
+    );
+  }
+
+  function dragStop(event: PointerEvent) {
+    window.removeEventListener("pointermove", dragMove);
+    window.removeEventListener("pointerup", dragStop);
+    window.removeEventListener("pointercancel", dragStop);
+    if (dragRaf) {
+      cancelAnimationFrame(dragRaf);
+      dragRaf = 0;
+    }
+    if (dragMoved) {
+      // A quick release can beat the pending frame: apply the last pointer
+      // position now, so the range under the cursor is what stays selected.
+      dragTrack();
+      // The pointerup is followed by a synthetic click on the row under the
+      // pointer; swallow exactly that one.
+      suppressClick = true;
+      setTimeout(() => (suppressClick = false), 0);
+      event.preventDefault?.();
+    }
+    dragPointer = null;
+    dragRange = null;
+    dragAnchor = -1;
+    dragMoved = false;
+  }
+
+  function dragMove(event: PointerEvent) {
+    if (!dragPointer) return;
+    const moved = Math.hypot(event.clientX - dragPointer.x, event.clientY - dragPointer.y);
+    if (dragMoved) {
+      dragPointer = { x: event.clientX, y: event.clientY };
+      if (!dragRaf) {
+        dragRaf = requestAnimationFrame(() => {
+          dragRaf = 0;
+          dragTrack();
+          onscroll();
+        });
+      }
+      return;
+    }
+    if (moved <= 4) return;
+    dragMoved = true;
+    // A drag from the gutter can begin after the browser already started a
+    // native text selection on pointerdown; drop it so the two never run at
+    // once.
+    document.getSelection()?.removeAllRanges();
+    dragPointer = { x: event.clientX, y: event.clientY };
+    if (!dragRaf) {
+      dragRaf = requestAnimationFrame(() => {
+        dragRaf = 0;
+        dragTrack();
+        onscroll();
+      });
+    }
+  }
+
+  function dragStart(event: PointerEvent) {
+    if (event.pointerType !== "mouse" || event.button !== 0) return;
+    // A drag launched from the checkbox or interactive elements must not
+    // initiate row drag-select.
+    if ((event.target as Element | null)?.closest(".row-check, a, button, input, textarea, select, video, audio")) return;
+    const row = (event.target as Element | null)?.closest("[data-row-key]") as HTMLElement | null;
+    if (!row) return;
+    const rect = row.getBoundingClientRect();
+    // In select mode the whole row is a handle; otherwise only the narrow
+    // gutter at its left edge starts a selection drag.
+    const inGutter = event.clientX - rect.left <= 44;
+    if (!selecting && !inGutter) return;
+    dragAnchor = items.findIndex((it) => it.key === Number(row.dataset.rowKey));
+    if (dragAnchor < 0) return;
+    dragPointer = { x: event.clientX, y: event.clientY };
+    dragRange = null;
+    window.addEventListener("pointermove", dragMove);
+    window.addEventListener("pointerup", dragStop, { once: true });
+    window.addEventListener("pointercancel", dragStop, { once: true });
+  }
+
+  /** Alt+Click on a link copies its address without opening it: the link may
+   *  be far down a long message and the context menu is an extra hop. */
+  function altClick(event: MouseEvent) {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const anchor = (event.target as Element | null)?.closest("a");
+    const href = anchor?.getAttribute("href") ?? null;
+    // "#" is RichText's fallback href for action links (mention/phone): there
+    // is no address to copy, so leave the click to RichText's own handler.
+    if (href === null || href === "#" || allowedLinkHref(href) === null) return;
+    event.preventDefault();
+    // Capture on the ancestor does not stop RichText's own click handler on
+    // the <a> itself; kill it so the link is copied but never opened.
+    event.stopImmediatePropagation();
+    navigator.clipboard.writeText(cleanUrlForOpen(href));
+    showToast("Ссылка скопирована");
   }
 
   function selectedIds(): number[] {
@@ -1403,7 +1546,10 @@
       items.push({
         label: "Копировать ссылку",
         icon: "link",
-        action: () => navigator.clipboard.writeText(link.url),
+        action: () => {
+          navigator.clipboard.writeText(cleanUrlForOpen(link.url));
+          showToast("Ссылка скопирована");
+        },
       });
       items.push({
         label: "Открыть ссылку",
@@ -1467,11 +1613,31 @@
     return count === 2 || count === 4 ? 2 : 3;
   }
 
+  function noteHeadScroll() {
+    if (!headScroll || !scroller || scroller.scrollTop === headScroll.top) return;
+    headScroll.top = scroller.scrollTop;
+    headScroll.moved = true;
+  }
+
+  function setScrollTop(scroll: HTMLElement, top: number) {
+    // A user scroll can happen before the browser delivers its scroll event.
+    noteHeadScroll();
+    scroll.scrollTop = top;
+    if (headScroll) headScroll.top = scroll.scrollTop;
+  }
+
+  function syncScrollWindow(scroll: HTMLElement) {
+    winTop = scroll.scrollTop;
+    winHeight = scroll.clientHeight || winHeight;
+    atBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < BOTTOM_MARGIN;
+    if (atBottom) unseen = 0;
+  }
+
   async function scrollToBottom(job?: AccountJob) {
     await tick();
     if (destroyed || (job && !jobLive(job))) return;
     if (scroller) {
-      scroller.scrollTop = scroller.scrollHeight;
+      setScrollTop(scroller, scroller.scrollHeight);
       winTop = scroller.scrollTop;
       winHeight = scroller.clientHeight || winHeight;
     }
@@ -1483,6 +1649,52 @@
    *  revealMessage), or -1 when it is not in the loaded page. */
   function rowIndexOf(id: number): number {
     return items.findIndex((item) => item.key === id || item.parts.some((part) => part.id === id));
+  }
+
+  type ViewportAnchor = { id: number; offset: number };
+
+  function captureHeadAnchor(scroll: HTMLElement, merged: Message[]): ViewportAnchor | null {
+    const top = scroll.getBoundingClientRect().top;
+    const survivingIds = new Set(merged.map((message) => message.id));
+    for (const row of content?.querySelectorAll<HTMLElement>("[data-row-key]") ?? []) {
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom <= top) continue;
+      if (rect.top >= top + scroll.clientHeight) break;
+      const item = items.find((item) => item.key === Number(row.dataset.rowKey));
+      const part = item?.parts.find((part) => survivingIds.has(part.id));
+      if (part) return { id: part.id, offset: rect.top - top };
+    }
+    return null;
+  }
+
+  function restoreHeadViewport(
+    scroll: HTMLElement,
+    anchor: ViewportAnchor | null,
+    previousTop: number,
+    job: AccountJob,
+  ) {
+    const index = anchor ? rowIndexOf(anchor.id) : -1;
+    if (anchor && index >= 0) winTop = Math.max(0, layout.cum[index] - anchor.offset);
+    flushSync();
+    if (!jobLive(job) || scroll !== scroller) return;
+
+    let top = previousTop;
+    if (anchor && index >= 0) {
+      const key = String(items[index].key);
+      const viewportTop = scroll.getBoundingClientRect().top;
+      let changed = false;
+      // Seed the model from the rendered rows before syncing winTop. A large
+      // height change above the anchor can otherwise window it out again
+      // before the ResizeObserver has a chance to measure the new page.
+      for (const row of content?.querySelectorAll<HTMLElement>("[data-row-key]") ?? []) {
+        const rect = row.getBoundingClientRect();
+        if (recordRowHeight(row, rect.height)) changed = true;
+        if (row.dataset.rowKey === key) top = scroll.scrollTop + rect.top - viewportTop - anchor.offset;
+      }
+      if (changed) rowHeights = new Map(rowHeights);
+    }
+    setScrollTop(scroll, Math.max(0, top));
+    syncScrollWindow(scroll);
   }
 
   /** The id of the first unread incoming row of `rows` (oldest first): the
@@ -1508,21 +1720,14 @@
     winTop = offset;
     flushSync();
     if (!jobLive(job) || !scroller) return;
-    // The row is mounted now. Its measured position also includes the day pill
-    // above the divider and the real row heights (the model estimates rows it
-    // has never measured), so prefer it when there is one.
-    // Invariant: offsetTop reads against the divider's offsetParent —
-    // .scroll-area (position: relative), not the scroller — and that only
-    // matches scrollTop while .messages keeps no margin/border/position of
-    // its own. happy-dom reports offsetTop = 0, hence the measured > 0 guard:
-    // without a real measurement the model offset (cum[index] - 12) is kept.
-    const divider = content?.querySelector<HTMLElement>(".unread-divider");
-    const measured = divider ? divider.offsetTop - 12 : 0;
-    scroller.scrollTop = divider && measured > 0 ? measured : offset;
-    winTop = scroller.scrollTop;
-    winHeight = scroller.clientHeight || winHeight;
-    atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < BOTTOM_MARGIN;
-    if (atBottom) unseen = 0;
+    // The divider's row may be positioned. Measure against the scroller
+    // viewport so the offset includes earlier rows and the day pill above it.
+    const divider = content?.querySelector(".unread-divider")?.getBoundingClientRect();
+    const top = divider && divider.height > 0
+      ? scroller.scrollTop + divider.top - scroller.getBoundingClientRect().top - scroller.clientTop - 12
+      : offset;
+    setScrollTop(scroller, Math.max(0, top));
+    syncScrollWindow(scroller);
   }
 
   // An account switch unmounts this chat; in-flight async work must not keep
@@ -1535,6 +1740,16 @@
     destroyed = true;
     if (draftTimer !== null) clearTimeout(draftTimer);
     draftTimer = null;
+    // A drag in flight must not keep listening on a dead chat. The two
+    // `{once}` listeners are removed too: removal without a matching add is
+    // harmless, and the pending one would otherwise survive the unmount.
+    window.removeEventListener("pointermove", dragMove);
+    window.removeEventListener("pointerup", dragStop);
+    window.removeEventListener("pointercancel", dragStop);
+    if (dragRaf) {
+      cancelAnimationFrame(dragRaf);
+      dragRaf = 0;
+    }
   });
 
   /** A switch invalidates the account epoch; unmount invalidates local work. */
@@ -1609,7 +1824,7 @@
       api.chatReceipts(peerId, 1, accountSlot).then(
         (list) => {
           if (!jobLive(job)) return;
-          readAt = list[0]?.at ?? null;
+          readAt ??= list[0]?.at ?? null;
           readBox = Math.max(readBox, list[0]?.maxId ?? 0);
         },
         () => {},
@@ -1649,21 +1864,30 @@
     if (!jobLive(job)) return;
     liveEditedIds = new Set();
     headRefreshPending = true;
+    if (scroller && messages.length > 0) headScroll = { top: scroller.scrollTop, moved: false };
     try {
       const fresh = (await api.history(peerId, null, PAGE, accountSlot)).reverse();
       if (!jobLive(job)) return;
-      messages = mergeHistoryPage(messages, fresh, liveEditedIds);
+      noteHeadScroll();
+      const scroll = headScroll?.moved ? scroller : undefined;
+      headScroll = null;
+      if (scroll) {
+        // The network can resolve before the scroll event's animation frame.
+        // Mount the rows at the live position before choosing the anchor.
+        syncScrollWindow(scroll);
+        flushSync();
+        if (!jobLive(job)) return;
+      }
+      const previousTop = scroll?.scrollTop ?? 0;
+      const merged = mergeHistoryPage(messages, fresh, liveEditedIds);
+      const anchor = scroll ? captureHeadAnchor(scroll, merged) : null;
+      messages = merged;
       headRefreshPending = false;
       reachedStart = fresh.length < PAGE;
-      // With unread messages, start at the first of them, as Telegram does.
       unreadFrom = unreadAnchorId(messages, dialog.unread);
-      if (unreadFrom !== null) {
-        // unread >= one page: the true first unread is older than the loaded
-        // page. scrollToUnread keeps the current (cache) position then; the
-        // old guard `dialog.unread < incoming.length + 1` jumped to the bottom.
-        // Compromise: unread rows above the anchor stay undivided/unmarked
-        // until loadOlder pulls them in; shifting the anchor under the cursor
-        // would be more confusing (pinned by the chatOpen test, unread = 41).
+      if (scroll) {
+        restoreHeadViewport(scroll, anchor, previousTop, job);
+      } else if (unreadFrom !== null) {
         await scrollToUnread(job);
       } else {
         await scrollToBottom(job);
@@ -1672,6 +1896,7 @@
     } catch (err) {
       if (jobLive(job)) error = describeError(err);
     } finally {
+      headScroll = null;
       if (jobLive(job)) loading = false;
     }
   }
@@ -1744,10 +1969,7 @@
 
   function onscroll() {
     if (!scroller) return;
-    winTop = scroller.scrollTop;
-    winHeight = scroller.clientHeight || winHeight;
-    atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < BOTTOM_MARGIN;
-    if (atBottom) unseen = 0;
+    syncScrollWindow(scroller);
     if (scroller.scrollTop < LOAD_MARGIN) {
       loadOlder().catch((err) => {
         if (!destroyed) error = describeError(err);
@@ -1757,10 +1979,14 @@
 
   let scrollRaf = 0;
   function scheduleScroll() {
+    noteHeadScroll();
     if (scrollRaf) return;
     scrollRaf = requestAnimationFrame(() => {
       scrollRaf = 0;
       onscroll();
+      // A wheel scroll under a stationary dragging pointer moves a different
+      // row under it; the drag range must follow without a pointermove.
+      if (dragMoved) dragTrack();
     });
   }
 
@@ -2025,14 +2251,14 @@
     let read = false;
     for (const event of events) {
       if (event.type === "readOutbox" && event.peerId === peerId) {
+        const previous = Math.max(dialog.readOutbox, readBox);
         readBox = Math.max(readBox, event.maxId);
-        // "Прочитано только что" is claimed only when nothing is known yet:
-        // not during the initial load (getPeerDialogs replays ReadOutbox for
-        // every chat), and not over a receipts/historic timestamp — a "read
-        // yesterday" line beats stamping a long-known read with the live
-        // moment. Also guards the reconnect-prefetch path (Main.prefetch →
-        // history head → ReadOutbox) that arrives with loading === false.
-        if (readAt === null && !loading) readAt = Math.floor(Date.now() / 1000);
+        // The GetPeerDialogs snapshot gives us the watermark alone. A live
+        // update records the observation time when nothing was known yet or
+        // when the other side advanced past the previously known read.
+        if (event.source === "live" && (readAt === null || event.maxId > previous)) {
+          readAt = Math.floor(Date.now() / 1000);
+        }
       } else if (event.type === "readInbox" && event.peerId === peerId) {
         unseen = event.stillUnread;
       } else if (event.type === "upload") {
@@ -2060,6 +2286,7 @@
         }
       } else if (event.type === "edited" && event.message.peerId === peerId) {
         const edited = event.message;
+        editVersions.set(edited.id, (editVersions.get(edited.id) ?? 0) + 1);
         if (headRefreshPending) liveEditedIds.add(edited.id);
         const at = next.findIndex((m) => m.id === edited.id);
         if (at >= 0) {
@@ -2164,9 +2391,18 @@
       // compare against the same serialization startEdit put in the composer:
       // an untouched draft is a no-op, not an edit (N-23).
       if (text !== toMarkup(target.text, target.entities).trim()) {
-        await api.editMessage(peerId, target.id, text, accountSlot);
+        const version = editVersions.get(target.id) ?? 0;
+        // The edited event carries the canonical server row; if subscribe failed
+        // or the event lags, apply the server-accepted parsed row from the reply.
+        const updated = await api.editMessage(peerId, target.id, text, accountSlot);
         if (!jobLive(job)) return;
-        messages = messages.map((m) => (m.id === target.id ? { ...m, text, edited: true } : m));
+        if (updated && (editVersions.get(target.id) ?? 0) === version) {
+          messages = messages.map((m) =>
+            m.id === target.id
+              ? { ...m, text: updated.text, entities: updated.entities, edited: true }
+              : m,
+          );
+        }
       }
       if (!jobLive(job)) return;
       cancelCompose();
@@ -2180,8 +2416,267 @@
     }
   }
 
+  let linkModal = $state<{ start: number; end: number; text: string; url: string; error: string } | null>(null);
+  // The URL field of the open link modal. Ctrl+K hands the keyboard here: the
+  // first keystroke types the address, not into the hidden composer.
+  let linkUrlInput = $state<HTMLInputElement>();
+
+  async function insertAtRange(start: number, end: number, text: string) {
+    draft = draft.slice(0, start) + text + draft.slice(end);
+    await tick();
+    input?.focus();
+    const caret = start + text.length;
+    input?.setSelectionRange(caret, caret);
+  }
+
+  async function wrapSelection(marker: string, start?: number, end?: number) {
+    const s = start ?? input?.selectionStart ?? draft.length;
+    const e = end ?? input?.selectionEnd ?? draft.length;
+    const selectedText = draft.slice(s, e);
+    const mLen = marker.length;
+    let nextDraft: string;
+    let nextStart: number;
+    let nextEnd: number;
+    if (s < e && selectedText.startsWith(marker) && selectedText.endsWith(marker) && e - s >= 2 * mLen) {
+      const inner = selectedText.slice(mLen, selectedText.length - mLen);
+      nextDraft = draft.slice(0, s) + inner + draft.slice(e);
+      nextStart = s;
+      nextEnd = s + inner.length;
+    } else if (s >= mLen && draft.slice(s - mLen, s) === marker && draft.slice(e, e + mLen) === marker) {
+      nextDraft = draft.slice(0, s - mLen) + selectedText + draft.slice(e + mLen);
+      nextStart = s - mLen;
+      nextEnd = e - mLen;
+    } else {
+      nextDraft = draft.slice(0, s) + marker + selectedText + marker + draft.slice(e);
+      nextStart = s + mLen;
+      nextEnd = e + mLen;
+    }
+    draft = nextDraft;
+    await tick();
+    input?.focus();
+    input?.setSelectionRange(nextStart, nextEnd);
+  }
+
+  async function quoteSelection(start?: number, end?: number) {
+    const s = start ?? input?.selectionStart ?? draft.length;
+    const e = end ?? input?.selectionEnd ?? draft.length;
+    const prevNl = draft.lastIndexOf("\n", Math.max(0, s - 1));
+    const lineStart = s === 0 ? 0 : prevNl === -1 ? 0 : prevNl + 1;
+    const nextNl = draft.indexOf("\n", e);
+    const lineEnd = nextNl === -1 ? draft.length : nextNl;
+    const block = draft.slice(lineStart, lineEnd);
+    const lines = block.split("\n");
+    const allQuoted = lines.filter((line) => line.trim()).every((line) => line.startsWith("> "));
+    const updated = lines
+      .map((line) => {
+        if (!line.trim()) return line;
+        return allQuoted ? line.slice(2) : `> ${line}`;
+      })
+      .join("\n");
+    draft = draft.slice(0, lineStart) + updated + draft.slice(lineEnd);
+    await tick();
+    input?.focus();
+    input?.setSelectionRange(lineStart, lineStart + updated.length);
+  }
+
+  function openLinkModal(start?: number, end?: number) {
+    const s = start ?? input?.selectionStart ?? draft.length;
+    const e = end ?? input?.selectionEnd ?? draft.length;
+    linkModal = {
+      start: s,
+      end: e,
+      text: draft.slice(s, e),
+      url: "",
+      error: "",
+    };
+    // The field exists only after the modal renders; focus it then. The
+    // previously focused element is the composer textarea itself, so closing
+    // (Escape/cancel/submit paths already call input?.focus()) restores it.
+    void tick().then(() => linkUrlInput?.focus());
+  }
+
+  async function submitLinkModal() {
+    if (!linkModal) return;
+    const raw = linkModal.url.trim();
+    if (!raw) {
+      linkModal.error = "Введите корректную ссылку (https://…)";
+      return;
+    }
+    const slash = raw.indexOf("/");
+    const colon = raw.indexOf(":");
+    const normalized = colon > 0 && (slash === -1 || colon < slash) ? raw : `https://${raw}`;
+    if (!textUrlTargetOk(normalized)) {
+      linkModal.error = "Введите корректную ссылку (https://…)";
+      return;
+    }
+    const label = linkModal.text.trim() || normalized;
+    const inserted = `[${escapeLinkLabel(label)}](${normalized})`;
+    const { start, end } = linkModal;
+    draft = draft.slice(0, start) + inserted + draft.slice(end);
+    linkModal = null;
+    await tick();
+    input?.focus();
+    const caret = start + inserted.length;
+    input?.setSelectionRange(caret, caret);
+  }
+
+  function composerMenu(event: MouseEvent) {
+    const editor = input;
+    const source = draft;
+    const revision = draftRevision;
+    const selStart = editor?.selectionStart ?? source.length;
+    const selEnd = editor?.selectionEnd ?? source.length;
+    const hasSel = selStart < selEnd;
+    const hasText = source.length > 0;
+    const selectionCurrent = () =>
+      jobLive(draftJob) && dialog.id === peerId && input === editor &&
+      draft === source && draftRevision === revision &&
+      editor?.selectionStart === selStart && editor.selectionEnd === selEnd;
+    const items: MenuItem[] = [
+      {
+        label: "Вырезать",
+        icon: "cut",
+        shortcut: "Ctrl+X",
+        disabled: !hasSel,
+        action: async () => {
+          if (!selectionCurrent()) return;
+          try {
+            const clipboard = navigator.clipboard;
+            if (!clipboard?.writeText) return;
+            await clipboard.writeText(source.slice(selStart, selEnd));
+          } catch {
+            return;
+          }
+          if (selectionCurrent()) await insertAtRange(selStart, selEnd, "");
+        },
+      },
+      {
+        label: "Копировать",
+        icon: "copy",
+        shortcut: "Ctrl+C",
+        disabled: !hasSel,
+        action: () => {
+          if (selectionCurrent()) navigator.clipboard?.writeText?.(source.slice(selStart, selEnd));
+        },
+      },
+      {
+        label: "Вставить",
+        icon: "paste",
+        shortcut: "Ctrl+V",
+        action: async () => {
+          if (!selectionCurrent()) return;
+          try {
+            const raw = await navigator.clipboard?.readText?.();
+            if (!raw || !selectionCurrent()) return;
+            const cleaner = getTrackingCleaner();
+            const text = stripOnPaste && cleaner ? cleanTextUrls(raw, cleaner.clean) : raw;
+            await insertAtRange(selStart, selEnd, text);
+          } catch {
+            // Clipboard read denied or unavailable.
+          }
+        },
+      },
+      {
+        label: "Вставить как обычный текст",
+        icon: "paste",
+        shortcut: "Ctrl+Shift+V",
+        action: async () => {
+          if (!selectionCurrent()) return;
+          try {
+            const raw = await navigator.clipboard?.readText?.();
+            if (!raw || !selectionCurrent()) return;
+            await insertAtRange(selStart, selEnd, raw);
+          } catch {
+            // Clipboard read denied or unavailable.
+          }
+        },
+      },
+      {
+        label: "Выделить всё",
+        icon: "selectAll",
+        shortcut: "Ctrl+A",
+        disabled: !hasText,
+        action: () => {
+          input?.focus();
+          input?.setSelectionRange(0, draft.length);
+        },
+      },
+      {
+        label: "Жирный",
+        separator: true,
+        icon: "bold",
+        shortcut: "Ctrl+B",
+        action: () => void wrapSelection("**", selStart, selEnd),
+      },
+      {
+        label: "Курсив",
+        icon: "italic",
+        shortcut: "Ctrl+I",
+        action: () => void wrapSelection("__", selStart, selEnd),
+      },
+      {
+        label: "Подчёркнутый",
+        icon: "underline",
+        shortcut: "Ctrl+U",
+        action: () => void wrapSelection("++", selStart, selEnd),
+      },
+      {
+        label: "Зачёркнутый",
+        icon: "strike",
+        shortcut: "Ctrl+Shift+X",
+        action: () => void wrapSelection("~~", selStart, selEnd),
+      },
+      {
+        label: "Моноширинный",
+        icon: "code",
+        shortcut: "Ctrl+Shift+M",
+        action: () => void wrapSelection("`", selStart, selEnd),
+      },
+      {
+        label: "Скрытый",
+        icon: "spoiler",
+        shortcut: "Ctrl+Shift+P",
+        action: () => void wrapSelection("||", selStart, selEnd),
+      },
+      {
+        label: "Цитата",
+        icon: "quote",
+        action: () => void quoteSelection(selStart, selEnd),
+      },
+      {
+        label: "Добавить ссылку",
+        icon: "link",
+        shortcut: "Ctrl+K",
+        action: () => openLinkModal(selStart, selEnd),
+      },
+    ];
+    openMenu(event, items);
+  }
+
   function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    const mod = (event.ctrlKey || event.metaKey) && !event.altKey;
+    if (mod && !event.shiftKey && event.code === "KeyB") {
+      event.preventDefault();
+      void wrapSelection("**");
+    } else if (mod && !event.shiftKey && event.code === "KeyI") {
+      event.preventDefault();
+      void wrapSelection("__");
+    } else if (mod && !event.shiftKey && event.code === "KeyU") {
+      event.preventDefault();
+      void wrapSelection("++");
+    } else if (mod && event.shiftKey && event.code === "KeyX") {
+      event.preventDefault();
+      void wrapSelection("~~");
+    } else if (mod && event.shiftKey && event.code === "KeyM") {
+      event.preventDefault();
+      void wrapSelection("`");
+    } else if (mod && event.shiftKey && event.code === "KeyP") {
+      event.preventDefault();
+      void wrapSelection("||");
+    } else if (mod && !event.shiftKey && event.code === "KeyK") {
+      event.preventDefault();
+      openLinkModal();
+    } else if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       send();
     } else if (event.key === "ArrowUp" && draft === "" && !editing && editLast()) {
@@ -2298,6 +2793,10 @@
     } else if (messageInfo) {
       event.stopImmediatePropagation();
       messageInfo = null;
+    } else if (linkModal) {
+      event.stopImmediatePropagation();
+      linkModal = null;
+      input?.focus();
     } else if (foreignLayerOpen()) {
       // A menu, Confirm, picker, recorder… closes itself with this key.
       return;
@@ -2318,6 +2817,8 @@
   class="chat"
   role="region"
   aria-label="Чат"
+  class:rowselect={selecting}
+  class:dragselect={dragMoved}
   {ondragover}
   ondragleave={(event) => {
     // Only leaving the chat itself counts, not moving between its children.
@@ -2413,7 +2914,13 @@
   {/if}
 
   <div class="scroll-area">
-    <div class="messages" bind:this={scroller} onscroll={scheduleScroll}>
+    <div
+      class="messages"
+      bind:this={scroller}
+      onscroll={scheduleScroll}
+      onclickcapture={altClick}
+      onpointerdowncapture={dragStart}
+    >
       <div class="content" bind:this={content}>
       {#if loadingOlder}
         <p class="note">Загрузка…</p>
@@ -2428,7 +2935,21 @@
         {@const itemDeleted = item.parts.some((part) => part.deleted)}
         {@const itemEphemeral = item.parts.some((part) => part.ephemeral)}
         {@const previous = items[index - 1]?.first}
-        <div class="row" data-row-key={item.key} use:observeRow>
+        <div class="row" class:selected={selected.has(item.key)} data-row-key={item.key} use:observeRow>
+        {#if (selecting || selected.has(item.key)) && item.first.kind !== "service"}
+          <button
+            class="row-check"
+            class:on={selected.has(item.key)}
+            aria-pressed={selected.has(item.key)}
+            aria-label={selected.has(item.key) ? "Снять выделение" : "Выбрать сообщение"}
+            onclick={(event) => {
+              event.stopPropagation();
+              toggleSelect(item);
+            }}
+          >
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13l4 4L19 7" /></svg>
+          </button>
+        {/if}
         {#if !previous || dayKey(previous.date) !== dayKey(message.date)}
           <p class="day"><span>{formatDay(message.date)}</span></p>
         {/if}
@@ -2446,7 +2967,6 @@
             class="sticker"
             role="article"
             data-key={item.key}
-            class:selected={selected.has(item.key)}
             class:deleted={itemDeleted}
             onclickcapture={(event) => selectClick(event, item)}
             tabindex="0"
@@ -2481,7 +3001,6 @@
             class="message poll"
             role="article"
             data-key={item.key}
-            class:selected={selected.has(item.key)}
             class:deleted={itemDeleted}
             onclickcapture={(event) => selectClick(event, item)}
             tabindex="0"
@@ -2559,7 +3078,6 @@
             class="message"
             role="article"
             data-key={item.key}
-            class:selected={selected.has(item.key)}
             class:deleted={itemDeleted}
             onclickcapture={(event) => selectClick(event, item)}
             tabindex="0"
@@ -2895,6 +3413,7 @@
     <textarea
       oninput={announceTyping}
       {onpaste}
+      oncontextmenu={composerMenu}
       bind:this={input}
       bind:value={draft}
       {onkeydown}
@@ -3041,6 +3560,79 @@
   </div>
 {/if}
 
+{#if linkModal}
+  <div class="link-modal modal" role="dialog" aria-modal="true" aria-label="Добавить ссылку">
+    <button
+      class="revisions-backdrop"
+      aria-label="Закрыть"
+      onclick={() => {
+        linkModal = null;
+        input?.focus();
+      }}
+    ></button>
+    <div class="link-modal-box">
+      <div class="revisions-head">
+        <h2>Добавить ссылку</h2>
+        <button
+          class="ghost"
+          onclick={() => {
+            linkModal = null;
+            input?.focus();
+          }}
+        >Закрыть</button>
+      </div>
+      <form
+        class="link-modal-form"
+        onsubmit={(event) => {
+          event.preventDefault();
+          void submitLinkModal();
+        }}
+      >
+        <label class="link-modal-field">
+          <span>Текст</span>
+          <input
+            type="text"
+            value={linkModal.text}
+            oninput={(event) => {
+              if (linkModal) linkModal.text = event.currentTarget.value;
+            }}
+            placeholder="Текст ссылки"
+          />
+        </label>
+        <label class="link-modal-field">
+          <span>URL</span>
+          <input
+            bind:this={linkUrlInput}
+            type="text"
+            value={linkModal.url}
+            oninput={(event) => {
+              if (linkModal) {
+                linkModal.url = event.currentTarget.value;
+                linkModal.error = "";
+              }
+            }}
+            placeholder="https://example.com"
+          />
+        </label>
+        {#if linkModal.error}
+          <p class="link-modal-error">{linkModal.error}</p>
+        {/if}
+        <div class="link-modal-actions">
+          <button
+            type="button"
+            class="ghost"
+            onclick={() => {
+              linkModal = null;
+              input?.focus();
+            }}
+          >Отмена</button>
+          <button type="submit" class="link-modal-submit">Добавить</button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
+
 {#if viewer}
   <div class="viewer" role="dialog" aria-label="Просмотр" tabindex="-1" oncontextmenu={viewerMenu}>
     <button class="viewer-close" onclick={() => (viewer = null)} aria-label="Закрыть">✕</button>
@@ -3126,12 +3718,6 @@
 
   .danger-text {
     color: var(--danger);
-  }
-
-  .message.selected,
-  .sticker.selected {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
   }
 
   .message.deleted,
@@ -3257,8 +3843,49 @@
      ResizeObserver measures this (border-box) so the height model includes the
      pills and margins the bubble alone misses. */
   .row {
+    position: relative;
     display: flex;
     flex-direction: column;
+  }
+
+  /* Selection highlight lives on the whole row (gutter included), not the
+     bubble: the drag-select range then reads as one contiguous block. */
+  .row.selected {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-radius: 10px;
+  }
+
+  /* Row-level select checkbox: floats in the gutter so it is reachable both
+     in select mode and while a row is already selected. */
+  .row-check {
+    position: absolute;
+    left: 6px;
+    top: 50%;
+    translate: 0 -50%;
+    z-index: 1;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 1.5px solid var(--border);
+    border-radius: 50%;
+    background: var(--bg-raised);
+    color: transparent;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .row-check.on {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-text);
+  }
+
+  /* Text selection fights a drag-select: while selecting (or dragging) the
+     rows must not start a native selection. */
+  .chat.rowselect .row,
+  .chat.dragselect .row {
+    user-select: none;
   }
 
   .message {
@@ -4545,5 +5172,81 @@
   .revision-text {
     overflow-wrap: anywhere;
     white-space: pre-wrap;
+  }
+
+  .link-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    display: grid;
+    place-items: center;
+    padding: 16px;
+  }
+
+  .link-modal-box {
+    position: relative;
+    width: min(400px, 100%);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 18px 20px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--bg-raised);
+    color: var(--text);
+    box-shadow: 0 12px 36px rgb(0 0 0 / 45%);
+  }
+
+  .link-modal-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .link-modal-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 13px;
+  }
+
+  .link-modal-field span {
+    color: var(--text-dim);
+  }
+
+  .link-modal-field input {
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+  }
+
+  .link-modal-field input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+  }
+
+  .link-modal-error {
+    margin: 0;
+    font-size: 12px;
+    color: var(--danger);
+  }
+
+  .link-modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 4px;
+  }
+
+  .link-modal-submit {
+    padding: 7px 14px;
+    border: none;
+    border-radius: 8px;
+    background: var(--accent);
+    color: var(--accent-text);
+    font-weight: 500;
   }
 </style>

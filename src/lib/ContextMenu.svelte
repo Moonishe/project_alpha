@@ -31,6 +31,16 @@
     mute: "M11 5 6 9H3v6h3l5 4V5zM16 9l5 6M21 9l-5 6",
     select: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8 12l3 3 5-6",
     unmute: "M11 5 6 9H3v6h3l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13",
+    cut: "M6 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM6 14a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM8 9l11 9M8 15L19 6",
+    paste: "M9 4h6v3H9zM7 6H5v14h14V6h-2",
+    selectAll: "M4 7V4h3M17 4h3v3M4 17v3h3M17 20h3v-3M8 9h8M8 12h8M8 15h5",
+    bold: "M7 5h6a3.5 3.5 0 0 1 0 7H7V5zM7 12h7a3.5 3.5 0 0 1 0 7H7v-7z",
+    italic: "M10 5h7M7 19h7M13.5 5l-3 14",
+    underline: "M7 5v6a5 5 0 0 0 10 0V5M5 19h14",
+    strike: "M5 12h14M16 7.5c0-1.9-1.8-3-4-3s-4 1.1-4 3c0 1.4 1 2.2 2.5 2.7M8 16.5c0 1.9 1.8 3 4 3s4-1.1 4-3",
+    code: "M9 8l-4 4 4 4M15 8l4 4-4 4M13 6l-2 12",
+    spoiler: "M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6zM4 4l16 16",
+    quote: "M5 7h14M5 12h14M5 17h10",
   };
 
   // Keep the menu inside the window when opened near an edge.
@@ -42,7 +52,7 @@
   });
 
   function buttons(): HTMLButtonElement[] {
-    return box ? Array.from(box.querySelectorAll<HTMLButtonElement>("button")) : [];
+    return box ? Array.from(box.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")) : [];
   }
 
   function focusButton(index: number) {
@@ -88,11 +98,20 @@
   }
 
   async function run(item: MenuItem) {
+    if (item.disabled) return;
     closeMenu();
     // Let the menu's focus-restoration cleanup finish BEFORE the action
     // mounts a Confirm: otherwise the old invoker steals its initial focus.
     await tick();
     item.action();
+  }
+
+  function enabledIndex(itemIndex: number): number {
+    let count = contextMenu.strip ? contextMenu.strip.emojis.length : 0;
+    for (let i = 0; i < itemIndex; i++) {
+      if (!contextMenu.items[i].disabled) count++;
+    }
+    return count;
   }
 
   function pick(emoji: string) {
@@ -127,7 +146,16 @@
       </div>
     {/if}
     {#each contextMenu.items as item, index}
-      <button role="menuitem" class:danger={item.danger} tabindex={active === (contextMenu.strip ? contextMenu.strip.emojis.length : 0) + index ? 0 : -1} onclick={() => run(item)}>
+      {#if item.separator}
+        <div class="sep" role="separator"></div>
+      {/if}
+      <button
+        role="menuitem"
+        class:danger={item.danger}
+        disabled={item.disabled}
+        tabindex={!item.disabled && active === enabledIndex(index) ? 0 : -1}
+        onclick={() => run(item)}
+      >
         <span class="ico" aria-hidden="true">
           {#if item.icon && ICONS[item.icon]}
             <svg viewBox="0 0 24 24" width="18" height="18">
@@ -143,6 +171,9 @@
           {/if}
         </span>
         {item.label}
+        {#if item.shortcut}
+          <span class="shortcut">{item.shortcut}</span>
+        {/if}
       </button>
     {/each}
   </div>
@@ -153,6 +184,8 @@
     position: fixed;
     z-index: 30;
     min-width: 190px;
+    max-height: calc(100vh - 8px);
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     padding: 5px;
@@ -176,6 +209,28 @@
 
   button:hover {
     background: var(--bg-hover);
+  }
+
+  button:disabled {
+    opacity: 0.42;
+    cursor: default;
+  }
+
+  button:disabled:hover {
+    background: transparent;
+  }
+
+  .sep {
+    height: 1px;
+    margin: 4px 6px;
+    background: var(--border);
+  }
+
+  .shortcut {
+    margin-left: auto;
+    padding-left: 16px;
+    font-size: 11px;
+    color: var(--text-dim);
   }
 
   button:focus-visible {

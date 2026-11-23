@@ -150,6 +150,8 @@ bot: boolean,
  */
 presence: Presence | null, };
 
+export type EditedText = { text: string, entities: Array<Entity>, };
+
 /**
  * One span of formatting or a link inside a message text.
  */
@@ -373,6 +375,11 @@ emoji: string, count: number,
 mine: boolean, };
 
 /**
+ * The read watermark can come from a dialog snapshot or the update stream.
+ */
+export type ReadOutboxSource = "snapshot" | "live";
+
+/**
  * One logged read receipt: the other side read our messages up to `max_id`.
  */
 export type ReadReceipt = { maxId: number, at: number, };
@@ -400,7 +407,7 @@ export type UiEvent = { "type": "message", message: MessageRow,
 /**
  * Enough to show a chat that is not in the list yet.
  */
-peer: PeerSummary, } | { "type": "edited", message: MessageRow, } | { "type": "deleted", peerId: number | null, ids: Array<number>, } | { "type": "connection", online: boolean, } | { "type": "readOutbox", peerId: number, maxId: number, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, };
+peer: PeerSummary, } | { "type": "edited", message: MessageRow, } | { "type": "deleted", peerId: number | null, ids: Array<number>, } | { "type": "connection", online: boolean, } | { "type": "readOutbox", peerId: number, maxId: number, source: ReadOutboxSource, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, };
 
 /**
  * One live event, tagged with the account (slot) it belongs to. The window

@@ -241,10 +241,14 @@
 
   a {
     color: var(--link);
-    text-decoration: none;
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--link) 45%, transparent);
+    text-underline-offset: 2.5px;
   }
 
   a:hover {
-    text-decoration: underline;
+    text-decoration-color: var(--link);
+    background: color-mix(in srgb, var(--link) 12%, transparent);
+    border-radius: 3px;
   }
 </style>

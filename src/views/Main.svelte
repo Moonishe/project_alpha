@@ -630,7 +630,15 @@
       // until the full generation is done. Only its canonical snapshot may
       // replace the whole list, never a lone page 1 or a retry's last page.
       const byId = new Map(dialogs.map((dialog) => [dialog.id, dialog]));
-      for (const dialog of page.dialogs) byId.set(dialog.id, dialog);
+      const pageDialogs = page.dialogs.map((dialog) => {
+        // A read event may have advanced the watermark while this page was in flight.
+        const current = byId.get(dialog.id);
+        const next = current && current.readOutbox > dialog.readOutbox
+          ? { ...dialog, readOutbox: current.readOutbox }
+          : dialog;
+        byId.set(dialog.id, next);
+        return next;
+      });
       const previousDepth = dialogs.length;
       if (page.resync_id !== resyncId) {
         // A new backend generation must REPLACE the list, even when its first
@@ -638,7 +646,7 @@
         // UPSERT new-gen rows into the old list (resync_id was ignored).
         const previous = dialogs;
         resyncId = page.resync_id;
-        dialogs = pinOrder(page.dialogs);
+        dialogs = pinOrder(pageDialogs);
         // The open chat may sit beyond page 1, or be a local stub the server
         // list does not contain. Keep its old row until the pages catch up;
         // otherwise every refresh/reconnect unmounts the Chat and jumps the
@@ -651,7 +659,7 @@
         // refresh/reconnect does not truncate the already-loaded list.
         pendingDepth = previousDepth;
       } else if (page.done && page.start === 0) {
-        dialogs = pinOrder(page.dialogs);
+        dialogs = pinOrder(pageDialogs);
       } else {
         dialogs = pinOrder([...byId.values()]);
       }
@@ -702,30 +710,34 @@
     } catch {
       // The module defaults already match the shipping settings.
     }
+    // Cached dialogs are interactive while the first network page is
+    // loading. Attach first so history can deliver their read snapshots.
+    if (destroyed) return;
+    let subscriptionError = "";
     try {
-      dialogs = pinOrder(await api.cachedDialogs(activeSlot));
+      await api.subscribe(onevents);
+    } catch (err) {
+      subscriptionError = describeError(err);
+    }
+    if (destroyed) return;
+    const startSlot = activeSlot;
+    try {
+      const cached = await api.cachedDialogs(startSlot);
+      if (destroyed || activeSlot !== startSlot) return;
+      dialogs = pinOrder(cached);
     } catch {
       // The cache is only a head start; the network load below reports errors.
     }
+    if (destroyed || activeSlot !== startSlot) return;
     await loadPage(true);
-    const startSlot = activeSlot;
-    api.folders(me.id, activeSlot).then(
+    if (destroyed || activeSlot !== startSlot) return;
+    if (subscriptionError) error = subscriptionError;
+    api.folders(me.id, startSlot).then(
       (list) => {
         if (!destroyed && activeSlot === startSlot) folders = list;
       },
       () => {},
     );
-    // A remounted view owns the subscription: an old Main finishing a slow
-    // first page must not attach after its successor did, or every live event
-    // would go to a channel whose handler already returns on `destroyed`.
-    if (destroyed) return;
-    try {
-      await api.subscribe(onevents);
-    } catch (err) {
-      if (!destroyed) error = describeError(err);
-    }
-    // The view may have been swapped out while subscribe was in flight.
-    if (destroyed) return;
     prefetch();
   }
 
@@ -1059,9 +1071,8 @@
       if (dialog && event.maxId > dialog.readOutbox) {
         listDirty = patchIn(list, event.peerId, { readOutbox: event.maxId }) || listDirty;
       }
-      // The open chat needs the live event too: its read watermark and the
-      // "прочитано …" line are its own state, not derived from the dialog prop
-      // (a chat opened from search starts as a stub with readOutbox 0).
+      // Forward both sources to Chat. A dialog opened from search can be a
+      // stub outside this list, and Chat uses the source for its read time.
       chatEvents.push(event);
     } else if (event.type === "readInbox") {
       // Read on another device: the badge drops to the server's remaining count.

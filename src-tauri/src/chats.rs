@@ -358,40 +358,26 @@ async fn server_read_outbox(handles: &Handles, peer: &PeerRef) -> Option<i32> {
     })
 }
 
-/// Only a strictly newer value is news for the window: a stale answer from
-/// the server must never roll the ✓✓ back.
-fn read_outbox_is_new(server: i32, cached: Option<i32>) -> bool {
-    server > cached.unwrap_or(0)
-}
-
-/// Writes a fresh watermark into the cache and tells the window through the
-/// EXISTING `readOutbox` event (the same one `updateReadHistoryOutbox` uses).
-/// The event goes out even when the peer has no cached dialog row — a chat
-/// opened from search may live only as a window stub; `set_read_outbox` then
-/// updates zero rows, which is not an error. A cache failure publishes
-/// nothing: the next resync repairs the row.
-///
-/// Read, write and event are three separate grabs, not one atomic step: a live
-/// `updateReadHistoryOutbox` with a bigger maxId can slip in between and this
-/// (smaller) event still goes out last. That is harmless on both sides — the
-/// database takes the maximum on write (`set_read_outbox`) and the window only
-/// acts on a strictly newer value — so the event may repeat or lag the row,
-/// never roll it back. Two racing head-opens of one chat merely duplicate the
-/// event.
+/// Publishes the latest known watermark on each successful head snapshot.
+/// A window can miss the event that advanced the cache, so even an unchanged
+/// value can repair its ticks. Use the server value for unlisted peers and
+/// the cached value when it is newer than the reply. The window also takes
+/// the max if a live update arrives after this releases the DB lock.
 fn publish_read_outbox(db: &Db, ui: &crate::updates::UiSink, peer_id: i64, server: i32) {
-    let cached = match with_db(db, |conn| cache::dialog_read_outbox(conn, peer_id)) {
-        Ok(value) => value,
-        Err(_) => return,
+    let max_id = match with_db(db, |conn| {
+        let cached = cache::dialog_read_outbox(conn, peer_id)?.unwrap_or(0);
+        if server > cached {
+            cache::set_read_outbox(conn, peer_id, server)?;
+        }
+        Ok(server.max(cached))
+    }) {
+        Ok(value) if value > 0 => value,
+        _ => return,
     };
-    if !read_outbox_is_new(server, cached) {
-        return;
-    }
-    if with_db(db, |conn| cache::set_read_outbox(conn, peer_id, server)).is_err() {
-        return;
-    }
     ui.send(vec![crate::updates::UiEvent::ReadOutbox {
         peer_id,
-        max_id: server,
+        max_id,
+        source: crate::updates::ReadOutboxSource::Snapshot,
     }]);
 }
 
@@ -3201,9 +3187,9 @@ mod download_pool_tests {
 
 #[cfg(test)]
 mod read_outbox_tests {
-    use super::{publish_read_outbox, read_outbox_is_new, should_sync_read_outbox};
+    use super::{publish_read_outbox, should_sync_read_outbox};
     use crate::store::chats::{self as cache, DialogRow};
-    use crate::updates::UiSink;
+    use crate::updates::{UiEventEnvelope, UiSink};
     use grammers_session::types::PeerKind;
 
     fn listed_dialog(peer_id: i64) -> DialogRow {
@@ -3240,34 +3226,60 @@ mod read_outbox_tests {
     }
 
     #[test]
-    fn read_outbox_publishes_only_newer_values() {
-        assert!(!read_outbox_is_new(0, None), "0 is the stub's own value");
-        assert!(read_outbox_is_new(5, None));
-        assert!(!read_outbox_is_new(5, Some(5)), "equal is not news");
-        assert!(
-            !read_outbox_is_new(5, Some(7)),
-            "a stale answer must not roll the check marks back"
-        );
-        assert!(read_outbox_is_new(7, Some(5)));
-    }
-
-    #[test]
-    fn read_outbox_publish_updates_the_cache_once() {
+    fn read_outbox_snapshot_publishes_the_new_watermark() {
         let db = crate::store::open(":memory:").unwrap();
         {
             let mut conn = db.lock().unwrap();
             cache::save_dialogs(&mut conn, 0, &[listed_dialog(1)], false).unwrap();
         }
-        // No window is attached: `UiSink::send` is a no-op, so what this test
-        // pins is the decision plus the write (delivery is the sink's own
-        // business).
-        let ui = UiSink::with_account("0", "");
+        let ui = UiSink::with_account("42", "");
+        let (sent, received) = std::sync::mpsc::channel();
+        ui.attach(tauri::ipc::Channel::<Vec<UiEventEnvelope>>::new(move |body| {
+            sent.send(body.deserialize::<serde_json::Value>().unwrap()).unwrap();
+            Ok(())
+        }));
         publish_read_outbox(&db, &ui, 1, 7);
-        assert_eq!(cache::dialog_read_outbox(&db.lock().unwrap(), 1).unwrap(), Some(7));
-        // A repeat, or a stale server answer, changes nothing.
+        let conn = db.lock().unwrap();
+        assert_eq!(cache::dialog_read_outbox(&conn, 1).unwrap(), Some(7));
+        assert!(cache::read_receipts(&conn, 1, 1).unwrap().is_empty());
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            vec![serde_json::json!([{
+                "account": "42",
+                "event": { "type": "readOutbox", "peerId": 1, "maxId": 7, "source": "snapshot" }
+            }])]
+        );
+    }
+
+    #[test]
+    fn read_outbox_snapshot_repairs_a_window_that_missed_the_first_event() {
+        let db = crate::store::open(":memory:").unwrap();
+        {
+            let mut conn = db.lock().unwrap();
+            cache::save_dialogs(&mut conn, 0, &[listed_dialog(1)], false).unwrap();
+        }
+        let ui = UiSink::with_account("42", "");
+        // History can update the cache before the window can receive events.
         publish_read_outbox(&db, &ui, 1, 7);
-        publish_read_outbox(&db, &ui, 1, 3);
-        assert_eq!(cache::dialog_read_outbox(&db.lock().unwrap(), 1).unwrap(), Some(7));
+
+        let (sent, received) = std::sync::mpsc::channel();
+        ui.attach(tauri::ipc::Channel::<Vec<UiEventEnvelope>>::new(move |body| {
+            sent.send(body.deserialize::<serde_json::Value>().unwrap()).unwrap();
+            Ok(())
+        }));
+        for snapshot in [7, 3] {
+            publish_read_outbox(&db, &ui, 1, snapshot);
+            assert_eq!(
+                received.try_recv().ok(),
+                Some(serde_json::json!([{
+                    "account": "42",
+                    "event": { "type": "readOutbox", "peerId": 1, "maxId": 7, "source": "snapshot" }
+                }]))
+            );
+        }
+        let conn = db.lock().unwrap();
+        assert_eq!(cache::dialog_read_outbox(&conn, 1).unwrap(), Some(7));
+        assert!(cache::read_receipts(&conn, 1, 1).unwrap().is_empty());
     }
 
     #[test]
