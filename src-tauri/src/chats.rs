@@ -2252,6 +2252,26 @@ fn web_preview(page: &tl::enums::WebPage) -> Option<cache::WebPreview> {
         .then_some(preview)
 }
 
+fn reaction_key(reaction: &tl::enums::Reaction) -> Option<String> {
+    match reaction {
+        tl::enums::Reaction::Emoji(emoji) => Some(emoji.emoticon.clone()),
+        // A custom emoji is named by its document; the window draws its
+        // picture when that is switched on, a sparkle otherwise.
+        tl::enums::Reaction::CustomEmoji(custom) => Some(format!("custom:{}", custom.document_id)),
+        // Telegram Stars: shown, never sent from here (they cost money).
+        tl::enums::Reaction::Paid => Some("paid".to_owned()),
+        tl::enums::Reaction::Empty => None,
+    }
+}
+
+pub(crate) fn raw_peer_dialog_id(peer: &tl::enums::Peer) -> i64 {
+    match peer {
+        tl::enums::Peer::User(u) => PeerId::user(u.user_id).map(dialog_id).unwrap_or_default(),
+        tl::enums::Peer::Chat(c) => PeerId::chat(c.chat_id).map(dialog_id).unwrap_or_default(),
+        tl::enums::Peer::Channel(c) => PeerId::channel(c.channel_id).map(dialog_id).unwrap_or_default(),
+    }
+}
+
 /// The reactions under a message, most popular first (Telegram's order).
 pub fn reactions(raw: Option<&tl::enums::MessageReactions>) -> Vec<cache::Reaction> {
     let Some(tl::enums::MessageReactions::Reactions(raw)) = raw else {
@@ -2259,14 +2279,8 @@ pub fn reactions(raw: Option<&tl::enums::MessageReactions>) -> Vec<cache::Reacti
     };
     let mut list: Vec<cache::Reaction> = Vec::new();
     for tl::enums::ReactionCount::Count(count) in &raw.results {
-        let emoji = match &count.reaction {
-            tl::enums::Reaction::Emoji(emoji) => emoji.emoticon.clone(),
-            // A custom emoji is named by its document; the window draws its
-            // picture when that is switched on, a sparkle otherwise.
-            tl::enums::Reaction::CustomEmoji(custom) => format!("custom:{}", custom.document_id),
-            // Telegram Stars: shown, never sent from here (they cost money).
-            tl::enums::Reaction::Paid => "paid".to_owned(),
-            tl::enums::Reaction::Empty => continue,
+        let Some(emoji) = reaction_key(&count.reaction) else {
+            continue;
         };
         let mine = count.chosen_order.is_some();
         // One entry per emoji: the window keys the list by it.
@@ -2275,7 +2289,28 @@ pub fn reactions(raw: Option<&tl::enums::MessageReactions>) -> Vec<cache::Reacti
                 same.count += count.count;
                 same.mine |= mine;
             }
-            None => list.push(cache::Reaction { emoji, count: count.count, mine }),
+            None => list.push(cache::Reaction {
+                emoji,
+                count: count.count,
+                mine,
+                recent: Vec::new(),
+            }),
+        }
+    }
+    if let Some(recent_list) = &raw.recent_reactions {
+        for tl::enums::MessagePeerReaction::Reaction(pr) in recent_list {
+            let Some(emoji) = reaction_key(&pr.reaction) else {
+                continue;
+            };
+            let peer_id = raw_peer_dialog_id(&pr.peer_id);
+            if let Some(entry) = list.iter_mut().find(|r| r.emoji == emoji) {
+                if entry.recent.len() < 3 && !entry.recent.iter().any(|p| p.peer_id == peer_id) {
+                    entry.recent.push(cache::ReactionPeer {
+                        peer_id,
+                        date: i64::from(pr.date),
+                    });
+                }
+            }
         }
     }
     list
@@ -2339,6 +2374,36 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         ),
         None => (String::new(), 0),
     };
+    let text = service::text(message).unwrap_or_else(|| message.text().to_owned());
+    let mut kind = info.kind.to_owned();
+    let web = match message.media() {
+        Some(grammers_client::media::Media::WebPage(page)) => web_preview(&page.raw.webpage),
+        _ => None,
+    };
+    if kind == "text"
+        && text.is_empty()
+        && web.is_none()
+        && matches!(
+            &message.raw,
+            tl::enums::Message::Message(raw)
+                if matches!(raw.media, Some(tl::enums::MessageMedia::WebPage(_)))
+        )
+    {
+        kind = "media".to_owned();
+    }
+    if kind == "text" && text.is_empty() && web.is_none() {
+        tracing::debug!(peer_id, id = message.id(), "empty text message row");
+    }
+    let (comments, replies_count, invert_media) = match &message.raw {
+        tl::enums::Message::Message(raw) => {
+            let (c, rc) = match &raw.replies {
+                Some(tl::enums::MessageReplies::Replies(r)) => (r.comments, r.replies),
+                None => (false, 0),
+            };
+            (c, rc, raw.invert_media)
+        }
+        _ => (false, 0, false),
+    };
     MessageRow {
         id: message.id(),
         peer_id,
@@ -2346,8 +2411,8 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         sender_id: message.sender_id().map(dialog_id).filter(|id| *id != 0),
         sender_name: message.sender().map(display_name).unwrap_or_default(),
         date: message.date().as_second(),
-        text: service::text(message).unwrap_or_else(|| message.text().to_owned()),
-        kind: info.kind.to_owned(),
+        text,
+        kind,
         outgoing: message.outgoing(),
         // Telegram also stamps an edit date for changes it marks hidden
         // (reactions, for one); official clients do not say "edited" then.
@@ -2365,10 +2430,7 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         } else {
             message.fmt_entities().map(|list| entities(list)).unwrap_or_default()
         },
-        web: match message.media() {
-            Some(grammers_client::media::Media::WebPage(page)) => web_preview(&page.raw.webpage),
-            _ => None,
-        },
+        web,
         reactions: match &message.raw {
             tl::enums::Message::Message(raw) => reactions(raw.reactions.as_ref()),
             _ => Vec::new(),
@@ -2385,16 +2447,7 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         // instant placeholder before the real picture downloads.
         stripped: match &message.raw {
             tl::enums::Message::Message(raw) => raw.media.as_ref().and_then(|media| match media {
-                tl::enums::MessageMedia::Photo(photo) => photo.photo.as_ref().and_then(|photo| match photo {
-                    tl::enums::Photo::Photo(photo) => photo.sizes.iter().find_map(|size| match size {
-                        tl::enums::PhotoSize::PhotoStrippedSize(stripped) => {
-                            use base64::Engine as _;
-                            Some(base64::engine::general_purpose::STANDARD.encode(&stripped.bytes))
-                        }
-                        _ => None,
-                    }),
-                    _ => None,
-                }),
+                tl::enums::MessageMedia::Photo(photo) => photo_stripped_thumb(photo),
                 _ => None,
             }),
             _ => None,
@@ -2405,6 +2458,9 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
             Some(grammers_client::media::Media::Poll(poll)) => Some(poll_data(&poll.raw, &poll.raw_results)),
             _ => None,
         },
+        comments,
+        replies_count,
+        invert_media,
     }
 }
 
@@ -2484,6 +2540,475 @@ pub fn preview(message: &Message) -> String {
         line = format!("[{}]", media::describe(message).kind);
     }
     line
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MessageReactionEntry {
+    pub peer_id: i64,
+    pub name: String,
+    pub photo_id: Option<String>,
+    pub emoji: String,
+    pub date: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReadParticipant {
+    pub user_id: i64,
+    pub name: String,
+    pub photo_id: Option<String>,
+    pub date: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DiscussionInfo {
+    pub discussion_peer_id: i64,
+    pub top_msg_id: i32,
+    pub read_inbox_max_id: Option<i32>,
+    pub unread_count: i32,
+    pub post: Option<MessageRow>,
+}
+
+fn chat_photo_id(photo: &tl::enums::ChatPhoto) -> Option<String> {
+    match photo {
+        tl::enums::ChatPhoto::Photo(p) => Some(p.photo_id.to_string()),
+        tl::enums::ChatPhoto::Empty => None,
+    }
+}
+
+fn peer_lookup_maps(
+    users: &[tl::enums::User],
+    chats: &[tl::enums::Chat],
+) -> std::collections::HashMap<i64, (String, Option<String>)> {
+    let mut map = std::collections::HashMap::with_capacity(users.len() + chats.len());
+    for user in users {
+        if let tl::enums::User::User(u) = user {
+            if let Some(pid) = PeerId::user(u.id) {
+                let first = u.first_name.as_deref().unwrap_or("");
+                let last = u.last_name.as_deref().unwrap_or("");
+                let name = match (first.is_empty(), last.is_empty()) {
+                    (false, false) => format!("{first} {last}"),
+                    (false, true) => first.to_owned(),
+                    (true, false) => last.to_owned(),
+                    (true, true) => u.username.clone().unwrap_or_else(|| format!("ID {}", u.id)),
+                };
+                let photo_id = u.photo.as_ref().and_then(|p| match p {
+                    tl::enums::UserProfilePhoto::Photo(photo) => Some(photo.photo_id.to_string()),
+                    tl::enums::UserProfilePhoto::Empty => None,
+                });
+                map.insert(dialog_id(pid), (name, photo_id));
+            }
+        }
+    }
+    for chat in chats {
+        match chat {
+            tl::enums::Chat::Chat(c) => {
+                if let Some(pid) = PeerId::chat(c.id) {
+                    map.insert(dialog_id(pid), (c.title.clone(), chat_photo_id(&c.photo)));
+                }
+            }
+            tl::enums::Chat::Channel(c) => {
+                if let Some(pid) = PeerId::channel(c.id) {
+                    map.insert(dialog_id(pid), (c.title.clone(), chat_photo_id(&c.photo)));
+                }
+            }
+            tl::enums::Chat::Forbidden(c) => {
+                if let Some(pid) = PeerId::chat(c.id) {
+                    map.insert(dialog_id(pid), (c.title.clone(), None));
+                }
+            }
+            tl::enums::Chat::ChannelForbidden(c) => {
+                if let Some(pid) = PeerId::channel(c.id) {
+                    map.insert(dialog_id(pid), (c.title.clone(), None));
+                }
+            }
+            tl::enums::Chat::Empty(_) | _ => {}
+        }
+    }
+    map
+}
+
+pub async fn message_reactions_list(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<Vec<MessageReactionEntry>, UiError> {
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let request = tl::functions::messages::GetMessageReactionsList {
+        peer: (&peer).into(),
+        id: message_id,
+        reaction: None,
+        offset: None,
+        limit: 50,
+    };
+    let tl::enums::messages::MessageReactionsList::List(list) =
+        handles.client.invoke(&request).await?;
+    let peers = peer_lookup_maps(&list.users, &list.chats);
+    let mut entries = Vec::with_capacity(list.reactions.len());
+    for tl::enums::MessagePeerReaction::Reaction(r) in list.reactions {
+        let Some(emoji) = reaction_key(&r.reaction) else {
+            continue;
+        };
+        let pid = raw_peer_dialog_id(&r.peer_id);
+        let (name, photo_id) = peers
+            .get(&pid)
+            .cloned()
+            .unwrap_or_else(|| (format!("ID {pid}"), None));
+        entries.push(MessageReactionEntry {
+            peer_id: pid,
+            name,
+            photo_id,
+            emoji,
+            date: i64::from(r.date),
+        });
+    }
+    Ok(entries)
+}
+
+pub async fn message_read_participants(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<Vec<ReadParticipant>, UiError> {
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let request = tl::functions::messages::GetMessageReadParticipants {
+        peer: (&peer).into(),
+        msg_id: message_id,
+    };
+    let raw_participants = handles.client.invoke(&request).await?;
+    let participants: Vec<(i64, i64)> = raw_participants
+        .into_iter()
+        .take(50)
+        .map(|tl::enums::ReadParticipantDate::Date(p)| (p.user_id, i64::from(p.date)))
+        .collect();
+    let mut resolved: std::collections::HashMap<i64, (String, Option<String>)> =
+        std::collections::HashMap::with_capacity(participants.len());
+    {
+        let conn = handles.db.lock().unwrap_or_else(|e| e.into_inner());
+        for &(uid, _) in &participants {
+            let entry: Option<(String, Option<String>)> = conn
+                .prepare_cached("SELECT title, photo_id FROM dialogs WHERE peer_id = ?1")
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_row([uid], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))
+                        .optional()
+                        .ok()
+                        .flatten()
+                })
+                .filter(|(title, _)| !title.is_empty());
+            if let Some(found) = entry {
+                resolved.insert(uid, found);
+            }
+        }
+        if resolved.len() < participants.len() {
+            let mut msg_senders: std::collections::HashMap<i64, String> =
+                std::collections::HashMap::new();
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT sender_id, sender_name FROM messages WHERE peer_id = ?1 AND sender_id IS NOT NULL AND sender_name != '' ORDER BY id DESC LIMIT 500",
+            ) {
+                if let Ok(rows) = stmt.query_map([peer_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    for row in rows.flatten() {
+                        msg_senders.entry(row.0).or_insert(row.1);
+                    }
+                }
+            }
+            for &(uid, _) in &participants {
+                if !resolved.contains_key(&uid) {
+                    if let Some(name) = msg_senders.remove(&uid) {
+                        resolved.insert(uid, (name, None));
+                    }
+                }
+            }
+        }
+    }
+    let mut input_users: Vec<tl::enums::InputUser> = Vec::new();
+    for &(uid, _) in &participants {
+        if resolved.contains_key(&uid) {
+            continue;
+        }
+        if let Some(pid) = PeerId::user(uid) {
+            if let Ok(Some(info)) = handles.session.peer(pid).await {
+                if let Some(auth) = info.auth() {
+                    if auth.hash() != 0 {
+                        let peer_ref = PeerRef { id: pid, auth };
+                        input_users.push((&peer_ref).into());
+                    }
+                }
+            }
+        }
+    }
+    if !input_users.is_empty() {
+        if let Ok(users) = handles
+            .client
+            .invoke(&tl::functions::users::GetUsers { id: input_users })
+            .await
+        {
+            for (uid, val) in peer_lookup_maps(&users, &[]) {
+                resolved.insert(uid, val);
+            }
+        }
+    }
+    Ok(participants
+        .into_iter()
+        .map(|(user_id, date)| {
+            let (name, photo_id) = resolved
+                .remove(&user_id)
+                .unwrap_or_else(|| (format!("ID {user_id}"), None));
+            ReadParticipant {
+                user_id,
+                name,
+                photo_id,
+                date,
+            }
+        })
+        .collect())
+}
+
+fn photo_stripped_thumb(photo: &tl::types::MessageMediaPhoto) -> Option<String> {
+    let tl::enums::Photo::Photo(photo) = photo.photo.as_ref()? else {
+        return None;
+    };
+    photo.sizes.iter().find_map(|size| match size {
+        tl::enums::PhotoSize::PhotoStrippedSize(stripped) => {
+            use base64::Engine as _;
+            Some(base64::engine::general_purpose::STANDARD.encode(&stripped.bytes))
+        }
+        _ => None,
+    })
+}
+
+fn raw_message_row(
+    raw_msg: &tl::enums::Message,
+    peer_id: i64,
+    peers: &std::collections::HashMap<i64, (String, Option<String>)>,
+) -> Option<MessageRow> {
+    let tl::enums::Message::Message(m) = raw_msg else {
+        return None;
+    };
+    let sender_id = m
+        .from_id
+        .as_ref()
+        .map(raw_peer_dialog_id)
+        .filter(|id| *id != 0)
+        .or_else(|| Some(raw_peer_dialog_id(&m.peer_id)).filter(|id| *id != 0));
+    let sender_name = sender_id
+        .and_then(|sid| peers.get(&sid).map(|(n, _)| n.clone()))
+        .unwrap_or_default();
+    let (fwd_name, fwd_date) = match &m.fwd_from {
+        Some(tl::enums::MessageFwdHeader::Header(h)) => (
+            h.from_name
+                .clone()
+                .or_else(|| h.post_author.clone())
+                .or_else(|| h.saved_from_name.clone())
+                .unwrap_or_default(),
+            i64::from(h.date),
+        ),
+        None => (String::new(), 0),
+    };
+    let reply_to_id = m.reply_to.as_ref().and_then(|r| match r {
+        tl::enums::MessageReplyHeader::Header(h) => h.reply_to_msg_id,
+        _ => None,
+    });
+    let (comments, replies_count) = match &m.replies {
+        Some(tl::enums::MessageReplies::Replies(r)) => (r.comments, r.replies),
+        None => (false, 0),
+    };
+    let web = m.media.as_ref().and_then(|med| match med {
+        tl::enums::MessageMedia::WebPage(wp) => web_preview(&wp.webpage),
+        _ => None,
+    });
+    let poll = m.media.as_ref().and_then(|med| match med {
+        tl::enums::MessageMedia::Poll(p) => {
+            let tl::enums::Poll::Poll(poll) = &p.poll;
+            let tl::enums::PollResults::Results(results) = &p.results;
+            Some(poll_data(poll, results))
+        }
+        _ => None,
+    });
+    let mut image_w = 0;
+    let mut image_h = 0;
+    let mut file_name = String::new();
+    let mut file_size = 0;
+    let mut playable = false;
+    let mut duration = 0;
+    let mut ephemeral = false;
+    let mut stripped = None;
+    let kind = match m.media.as_ref() {
+        None | Some(tl::enums::MessageMedia::Empty) => "text".to_owned(),
+        Some(tl::enums::MessageMedia::WebPage(_)) => {
+            if m.message.is_empty() && web.is_none() {
+                "media".to_owned()
+            } else {
+                "text".to_owned()
+            }
+        }
+        Some(tl::enums::MessageMedia::Photo(p)) => {
+            ephemeral = p.ttl_seconds.is_some();
+            if !ephemeral {
+                if let Some(img) = media::photo_image(p, None) {
+                    image_w = img.width;
+                    image_h = img.height;
+                }
+            }
+            stripped = photo_stripped_thumb(p);
+            "photo".to_owned()
+        }
+        Some(tl::enums::MessageMedia::Document(d)) => {
+            let info = media::document_info_with(d, false, None);
+            if let Some(img) = info.image {
+                image_w = img.width;
+                image_h = img.height;
+            }
+            file_name = info.file_name;
+            file_size = info.file_size;
+            playable = info.file_ext.is_some();
+            duration = info.duration;
+            ephemeral = d.ttl_seconds.is_some();
+            info.kind.to_owned()
+        }
+        Some(tl::enums::MessageMedia::Contact(_)) => "contact".to_owned(),
+        Some(tl::enums::MessageMedia::Poll(_)) => "poll".to_owned(),
+        Some(
+            tl::enums::MessageMedia::Geo(_)
+            | tl::enums::MessageMedia::GeoLive(_)
+            | tl::enums::MessageMedia::Venue(_),
+        ) => "location".to_owned(),
+        Some(tl::enums::MessageMedia::Dice(_)) => "dice".to_owned(),
+        Some(other) => {
+            let info = media::describe_raw_media(other);
+            file_name = info.file_name;
+            info.kind.to_owned()
+        }
+    };
+    Some(MessageRow {
+        id: m.id,
+        peer_id,
+        sender_id,
+        sender_name,
+        date: i64::from(m.date),
+        text: m.message.clone(),
+        kind,
+        outgoing: m.out,
+        edited: m.edit_date.is_some() && !m.edit_hide,
+        image_w,
+        image_h,
+        file_name,
+        file_size,
+        playable,
+        duration,
+        grouped_id: m.grouped_id.map(|g| g.to_string()),
+        reactions: reactions(m.reactions.as_ref()),
+        reply_to_id,
+        entities: m.entities.as_deref().map(entities).unwrap_or_default(),
+        web,
+        deleted: false,
+        deleted_at: None,
+        media_path: None,
+        ephemeral,
+        stripped,
+        fwd_name,
+        fwd_date,
+        poll,
+        comments,
+        replies_count,
+        invert_media: m.invert_media,
+    })
+}
+
+async fn cache_raw_peers(
+    handles: &Handles,
+    users: &[tl::enums::User],
+    chats: &[tl::enums::Chat],
+) {
+    let mut peers: Vec<grammers_session::types::PeerInfo> =
+        users.iter().cloned().map(Into::into).collect();
+    peers.extend(chats.iter().cloned().map(Into::into));
+    if !peers.is_empty() {
+        let _ = handles.session.cache_peers(peers).await;
+    }
+}
+
+pub async fn get_discussion_message(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<DiscussionInfo, UiError> {
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let request = tl::functions::messages::GetDiscussionMessage {
+        peer: (&peer).into(),
+        msg_id: message_id,
+    };
+    let tl::enums::messages::DiscussionMessage::Message(disc) =
+        handles.client.invoke(&request).await?;
+    cache_raw_peers(&handles, &disc.users, &disc.chats).await;
+    let peers = peer_lookup_maps(&disc.users, &disc.chats);
+    let (discussion_peer_id, top_msg_id, post) = disc
+        .messages
+        .iter()
+        .find_map(|msg| {
+            let tl::enums::Message::Message(m) = msg else {
+                return None;
+            };
+            let dpid = raw_peer_dialog_id(&m.peer_id);
+            let row = raw_message_row(msg, dpid, &peers);
+            Some((dpid, m.id, row))
+        })
+        .ok_or_else(|| UiError::new("not_found", "Обсуждение не найдено"))?;
+    Ok(DiscussionInfo {
+        discussion_peer_id,
+        top_msg_id,
+        read_inbox_max_id: disc.read_inbox_max_id,
+        unread_count: disc.unread_count,
+        post,
+    })
+}
+
+pub async fn get_replies(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    msg_id: i32,
+    offset_id: Option<i32>,
+    limit: i32,
+) -> Result<Vec<MessageRow>, UiError> {
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let request = tl::functions::messages::GetReplies {
+        peer: (&peer).into(),
+        msg_id,
+        offset_id: offset_id.unwrap_or(0),
+        offset_date: 0,
+        add_offset: 0,
+        limit: limit.clamp(1, 50),
+        max_id: 0,
+        min_id: 0,
+        hash: 0,
+    };
+    let (users, chats, messages) = match handles.client.invoke(&request).await? {
+        tl::enums::messages::Messages::Messages(m) => (m.users, m.chats, m.messages),
+        tl::enums::messages::Messages::Slice(m) => (m.users, m.chats, m.messages),
+        tl::enums::messages::Messages::ChannelMessages(m) => (m.users, m.chats, m.messages),
+        tl::enums::messages::Messages::NotModified(_) => return Ok(Vec::new()),
+    };
+    cache_raw_peers(&handles, &users, &chats).await;
+    let peers = peer_lookup_maps(&users, &chats);
+    Ok(messages
+        .iter()
+        .filter_map(|msg| raw_message_row(msg, peer_id, &peers))
+        .collect())
 }
 
 /// Whether a read receipt may be sent for `peer_id`: ghost mode keeps the
@@ -3291,5 +3816,268 @@ mod read_outbox_tests {
         // out to fix that stub.
         publish_read_outbox(&db, &ui, 9, 4);
         assert_eq!(cache::dialog_read_outbox(&db.lock().unwrap(), 9).unwrap(), None);
+    }
+
+    #[test]
+    fn reactions_populates_deduped_recent_peers_capped_at_three() {
+        use grammers_client::tl;
+        let mk_peer_reaction = |uid: i64, date: i32| {
+            tl::enums::MessagePeerReaction::Reaction(tl::types::MessagePeerReaction {
+                big: false,
+                unread: false,
+                my: false,
+                peer_id: tl::types::PeerUser { user_id: uid }.into(),
+                date,
+                reaction: tl::enums::Reaction::Emoji(tl::types::ReactionEmoji {
+                    emoticon: "👍".into(),
+                }),
+            })
+        };
+        let raw = tl::enums::MessageReactions::Reactions(tl::types::MessageReactions {
+            min: false,
+            can_see_list: true,
+            reactions_as_tags: false,
+            results: vec![
+                tl::enums::ReactionCount::Count(tl::types::ReactionCount {
+                    chosen_order: Some(0),
+                    reaction: tl::enums::Reaction::Emoji(tl::types::ReactionEmoji {
+                        emoticon: "👍".into(),
+                    }),
+                    count: 5,
+                }),
+                tl::enums::ReactionCount::Count(tl::types::ReactionCount {
+                    chosen_order: None,
+                    reaction: tl::enums::Reaction::Emoji(tl::types::ReactionEmoji {
+                        emoticon: "🔥".into(),
+                    }),
+                    count: 1,
+                }),
+            ],
+            recent_reactions: Some(vec![
+                mk_peer_reaction(10, 100),
+                mk_peer_reaction(10, 101), // duplicate peer_id
+                mk_peer_reaction(20, 102),
+                mk_peer_reaction(30, 103),
+                mk_peer_reaction(40, 104), // 4th unique peer -> capped at 3
+            ]),
+            top_reactors: None,
+        });
+        let parsed = super::reactions(Some(&raw));
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].recent,
+            vec![
+                cache::ReactionPeer { peer_id: 10, date: 100 },
+                cache::ReactionPeer { peer_id: 20, date: 102 },
+                cache::ReactionPeer { peer_id: 30, date: 103 },
+            ]
+        );
+        assert!(parsed[1].recent.is_empty());
+        let json = serde_json::to_string(&parsed[1]).unwrap();
+        assert!(!json.contains("recent"), "empty recent should be omitted: {json}");
+    }
+
+    #[cfg(test)]
+    fn test_raw_msg(
+        id: i32,
+        from_id: Option<grammers_client::tl::enums::Peer>,
+        peer_id: grammers_client::tl::enums::Peer,
+        text: &str,
+        media: Option<grammers_client::tl::enums::MessageMedia>,
+    ) -> grammers_client::tl::enums::Message {
+        use grammers_client::tl;
+        tl::enums::Message::Message(tl::types::Message {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            silent: false,
+            post: from_id.is_none(),
+            from_scheduled: false,
+            legacy: false,
+            edit_hide: false,
+            pinned: false,
+            noforwards: false,
+            invert_media: false,
+            offline: false,
+            video_processing_pending: false,
+            paid_suggested_post_stars: false,
+            paid_suggested_post_ton: false,
+            guestchat_via_from: None,
+            id,
+            from_id,
+            from_boosts_applied: None,
+            from_rank: None,
+            peer_id,
+            saved_peer_id: None,
+            fwd_from: None,
+            via_bot_id: None,
+            via_business_bot_id: None,
+            reply_to: None,
+            date: 100,
+            message: text.to_owned(),
+            media,
+            reply_markup: None,
+            entities: None,
+            views: None,
+            forwards: None,
+            replies: None,
+            edit_date: None,
+            post_author: None,
+            grouped_id: None,
+            reactions: None,
+            restriction_reason: None,
+            ttl_period: None,
+            quick_reply_shortcut_id: None,
+            effect: None,
+            factcheck: None,
+            report_delivery_until_date: None,
+            paid_message_stars: None,
+            suggested_post: None,
+            schedule_repeat_period: None,
+            summary_from_language: None,
+            rich_message: None,
+        })
+    }
+
+    #[test]
+    fn raw_message_row_webpage_preserves_text_kind_and_only_falls_back_when_empty() {
+        use grammers_client::tl;
+        let peers = std::collections::HashMap::new();
+        let channel_peer: tl::enums::Peer = tl::types::PeerChannel { channel_id: 777 }.into();
+        let empty_wp = tl::enums::MessageMedia::WebPage(tl::types::MessageMediaWebPage {
+            force_large_media: false,
+            force_small_media: false,
+            manual: false,
+            safe: false,
+            webpage: tl::enums::WebPage::Empty(tl::types::WebPageEmpty {
+                id: 1,
+                url: None,
+            }),
+        });
+
+        let text_with_wp = super::raw_message_row(
+            &test_raw_msg(1, None, channel_peer.clone(), "hello https://example.com", Some(empty_wp.clone())),
+            -1000000000777,
+            &peers,
+        )
+        .unwrap();
+        assert_eq!(text_with_wp.kind, "text");
+        assert_eq!(text_with_wp.sender_id, Some(-1000000000777));
+
+        let empty_with_none_wp = super::raw_message_row(
+            &test_raw_msg(1, None, channel_peer, "", Some(empty_wp)),
+            -1000000000777,
+            &peers,
+        )
+        .unwrap();
+        assert_eq!(empty_with_none_wp.kind, "media");
+    }
+
+    #[test]
+    fn raw_message_row_classifies_document_attributes() {
+        use grammers_client::tl;
+        let peers = std::collections::HashMap::new();
+        let make_doc_msg = |mime: &str, attrs: Vec<tl::enums::DocumentAttribute>| {
+            let doc = tl::types::Document {
+                id: 10,
+                access_hash: 20,
+                file_reference: vec![1],
+                date: 100,
+                mime_type: mime.to_owned(),
+                size: 4096,
+                thumbs: None,
+                video_thumbs: None,
+                dc_id: 2,
+                attributes: attrs,
+            };
+            let user_peer: tl::enums::Peer = tl::types::PeerUser { user_id: 42 }.into();
+            test_raw_msg(
+                2,
+                Some(user_peer.clone()),
+                user_peer,
+                "",
+                Some(tl::enums::MessageMedia::Document(
+                    tl::types::MessageMediaDocument {
+                        nopremium: false,
+                        spoiler: false,
+                        video: false,
+                        round: false,
+                        voice: false,
+                        document: Some(tl::enums::Document::Document(doc)),
+                        alt_documents: None,
+                        ttl_seconds: None,
+                        video_cover: None,
+                        video_timestamp: None,
+                    },
+                )),
+            )
+        };
+
+        let video_row = super::raw_message_row(
+            &make_doc_msg(
+                "video/mp4",
+                vec![tl::enums::DocumentAttribute::Video(
+                    tl::types::DocumentAttributeVideo {
+                        round_message: false,
+                        supports_streaming: true,
+                        nosound: false,
+                        preload_prefix_size: None,
+                        duration: 12.0,
+                        w: 640,
+                        h: 480,
+                        video_start_ts: None,
+                        video_codec: None,
+                    },
+                )],
+            ),
+            42,
+            &peers,
+        )
+        .unwrap();
+        assert_eq!(video_row.kind, "video");
+        assert_eq!(video_row.duration, 12);
+        assert_eq!(video_row.file_size, 4096);
+        assert!(video_row.playable);
+
+        let voice_row = super::raw_message_row(
+            &make_doc_msg(
+                "audio/ogg",
+                vec![tl::enums::DocumentAttribute::Audio(
+                    tl::types::DocumentAttributeAudio {
+                        voice: true,
+                        duration: 5,
+                        title: None,
+                        performer: None,
+                        waveform: None,
+                    },
+                )],
+            ),
+            42,
+            &peers,
+        )
+        .unwrap();
+        assert_eq!(voice_row.kind, "voice");
+        assert_eq!(voice_row.duration, 5);
+        assert!(voice_row.playable);
+
+        let sticker_row = super::raw_message_row(
+            &make_doc_msg(
+                "image/webp",
+                vec![tl::enums::DocumentAttribute::Sticker(
+                    tl::types::DocumentAttributeSticker {
+                        mask: false,
+                        alt: "🙂".into(),
+                        stickerset: tl::enums::InputStickerSet::Empty,
+                        mask_coords: None,
+                    },
+                )],
+            ),
+            42,
+            &peers,
+        )
+        .unwrap();
+        assert_eq!(sticker_row.kind, "sticker");
+        assert_eq!(sticker_row.image_w, 512);
+        assert_eq!(sticker_row.image_h, 512);
     }
 }

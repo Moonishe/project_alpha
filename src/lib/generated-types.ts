@@ -150,6 +150,8 @@ bot: boolean,
  */
 presence: Presence | null, };
 
+export type DiscussionInfo = { discussionPeerId: number, topMsgId: number, readInboxMaxId: number | null, unreadCount: number, post: MessageRow | null, };
+
 export type EditedText = { text: string, entities: Array<Entity>, };
 
 /**
@@ -208,6 +210,8 @@ export type Me = { id: number, name: string, username: string | null, phone: str
 photoId: string | null, };
 
 export type MediaCount = { kind: "photo" | "video" | "file" | "audio" | "link" | "voice" | "gif", count: number, };
+
+export type MessageReactionEntry = { peerId: number, name: string, photoId: string | null, emoji: string, date: number, };
 
 export type MessageRow = { id: number, peerId: number, senderId: number | null, senderName: string, date: number, text: string,
 /**
@@ -277,7 +281,7 @@ fwdDate?: number,
 /**
  * Poll/quiz payload when `kind` is "poll"; stored as poll_json.
  */
-poll?: PollData | null, };
+poll?: PollData | null, comments?: boolean, repliesCount?: number, invertMedia?: boolean, };
 
 /**
  * What the profile panel shows about a chat.
@@ -372,12 +376,19 @@ emoji: string, count: number,
 /**
  * The user's own reaction.
  */
-mine: boolean, };
+mine: boolean, recent?: Array<ReactionPeer>, };
+
+/**
+ * One recent reactor on a message, when Telegram provides `recent_reactions`.
+ */
+export type ReactionPeer = { peerId: number, date: number, };
 
 /**
  * The read watermark can come from a dialog snapshot or the update stream.
  */
 export type ReadOutboxSource = "snapshot" | "live";
+
+export type ReadParticipant = { userId: number, name: string, photoId: string | null, date: number, };
 
 /**
  * One logged read receipt: the other side read our messages up to `max_id`.

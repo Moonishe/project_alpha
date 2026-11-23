@@ -72,4 +72,4 @@ fwdDate?: number,
 /**
  * Poll/quiz payload when `kind` is "poll"; stored as poll_json.
  */
-poll?: PollData | null, };
+poll?: PollData | null, comments?: boolean, repliesCount?: number, invertMedia?: boolean, };

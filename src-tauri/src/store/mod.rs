@@ -14,7 +14,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 25;
+const SCHEMA_VERSION: i64 = 26;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -641,6 +641,23 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             tx.execute_batch(
                 "ALTER TABLE messages ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0;",
             )?;
+        }
+        if version < 26 {
+            if !columns.iter().any(|name| name == "comments") {
+                tx.execute_batch(
+                    "ALTER TABLE messages ADD COLUMN comments INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            if !columns.iter().any(|name| name == "replies_count") {
+                tx.execute_batch(
+                    "ALTER TABLE messages ADD COLUMN replies_count INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            if !columns.iter().any(|name| name == "invert_media") {
+                tx.execute_batch(
+                    "ALTER TABLE messages ADD COLUMN invert_media INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
         }
     }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
@@ -1515,5 +1532,58 @@ mod tests {
         );
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v25_to_v26_adds_comments_replies_count_and_invert_media_columns() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                peer_id INTEGER NOT NULL,
+                id INTEGER NOT NULL,
+                sender_id INTEGER,
+                sender_name TEXT NOT NULL,
+                date INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                outgoing INTEGER NOT NULL,
+                edited INTEGER NOT NULL,
+                image_w INTEGER NOT NULL,
+                image_h INTEGER NOT NULL,
+                file_name TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                playable INTEGER NOT NULL,
+                grouped_id TEXT,
+                reactions TEXT NOT NULL,
+                reply_to_id INTEGER,
+                entities TEXT NOT NULL,
+                web TEXT,
+                duration INTEGER NOT NULL,
+                ephemeral INTEGER NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                deleted_at INTEGER,
+                media_path TEXT,
+                stripped TEXT,
+                fwd_name TEXT NOT NULL DEFAULT '',
+                fwd_date INTEGER NOT NULL DEFAULT 0,
+                poll_json TEXT,
+                poll_id INTEGER,
+                PRIMARY KEY (peer_id, id)) WITHOUT ROWID;
+             PRAGMA user_version = 25;",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(messages)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(cols.iter().any(|c| c == "comments"));
+        assert!(cols.iter().any(|c| c == "replies_count"));
+        assert!(cols.iter().any(|c| c == "invert_media"));
     }
 }

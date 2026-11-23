@@ -1599,6 +1599,9 @@ mod tests {
             fwd_name: String::new(),
             fwd_date: 0,
             poll: None,
+            comments: false,
+            replies_count: 0,
+            invert_media: false,
         }
     }
 

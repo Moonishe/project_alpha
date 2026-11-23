@@ -1,0 +1,271 @@
+import { flushSync, mount, tick, unmount } from "svelte";
+import { describe, expect, it, vi } from "vitest";
+import CommentsPanel from "../CommentsPanel.svelte";
+import type { Message } from "../ipc";
+import { onTestCleanup } from "../test-setup/cleanup";
+import { makeMessage } from "../test-setup/fixtures";
+
+type ThreadPayload = {
+  discussionPeerId: number;
+  topMsgId: number;
+  replies: Message[];
+  hasMore: boolean;
+};
+
+function mountPanel(
+  overrides: Partial<{
+    post: Message;
+    loadThread: () => Promise<ThreadPayload>;
+    loadMore: (discussionPeerId: number, topMsgId: number, beforeId: number) => Promise<Message[]>;
+    sendComment: (
+      discussionPeerId: number,
+      topMsgId: number,
+      text: string,
+      replyToId: number | null,
+    ) => Promise<Message>;
+    onclose: () => void;
+    onlink: (url: string) => void;
+    onmention: (username: string) => void;
+    onmentionid: (id: number) => void;
+  }> = {},
+) {
+  const target = document.createElement("div");
+  document.body.append(target);
+  const post = overrides.post ?? makeMessage(500, { text: "Channel post text", senderName: "News" });
+  const loadThread =
+    overrides.loadThread ??
+    vi.fn(async () => ({
+      discussionPeerId: 9001,
+      topMsgId: 100,
+      replies: [],
+      hasMore: false,
+    }));
+  const loadMore = overrides.loadMore ?? vi.fn(async () => []);
+  const sendComment =
+    overrides.sendComment ??
+    vi.fn(async (_peerId, _topMsgId, text, replyToId) =>
+      makeMessage(999, { text, replyToId, senderName: "Me", outgoing: true }),
+    );
+  const onclose = overrides.onclose ?? vi.fn();
+  const onlink = overrides.onlink ?? vi.fn();
+  const onmention = overrides.onmention ?? vi.fn();
+  const onmentionid = overrides.onmentionid ?? vi.fn();
+
+  const component = mount(CommentsPanel, {
+    target,
+    props: {
+      post,
+      loadThread,
+      loadMore,
+      sendComment,
+      onclose,
+      onlink,
+      onmention,
+      onmentionid,
+    },
+  });
+  flushSync();
+
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    unmount(component);
+    flushSync();
+  };
+  onTestCleanup(dispose);
+
+  return {
+    target,
+    post,
+    loadThread,
+    loadMore,
+    sendComment,
+    onclose,
+    unmount: dispose,
+  };
+}
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 6; i++) {
+    await Promise.resolve();
+    await tick();
+    flushSync();
+  }
+}
+
+function press(target: Element, key: string, shiftKey = false): KeyboardEvent {
+  const event = new KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true });
+  target.dispatchEvent(event);
+  flushSync();
+  return event;
+}
+
+describe("CommentsPanel", () => {
+  it("loads initial thread, reverses to chronological order, shows post summary and comments", async () => {
+    const newest = makeMessage(12, { senderName: "Bob", senderId: 2, text: "Second reply" });
+    const oldest = makeMessage(10, { senderName: "Alice", senderId: 1, text: "First reply" });
+    const view = mountPanel({
+      post: makeMessage(500, { text: "Breaking channel post" }),
+      loadThread: vi.fn(async () => ({
+        discussionPeerId: 777,
+        topMsgId: 50,
+        replies: [newest, oldest],
+        hasMore: false,
+      })),
+    });
+
+    await settle();
+
+    expect(view.target.querySelector(".post-summary-text")?.textContent).toBe("Breaking channel post");
+    expect(view.target.querySelector(".comments-count")?.textContent).toBe("2");
+
+    const rows = [...view.target.querySelectorAll<HTMLElement>(".comment-row")];
+    expect(rows).toHaveLength(2);
+    expect(rows[0].dataset.commentId).toBe("10");
+    expect(rows[0].textContent).toContain("First reply");
+    expect(rows[1].dataset.commentId).toBe("12");
+    expect(rows[1].textContent).toContain("Second reply");
+  });
+
+  it("replies to a specific comment, sends via Enter, appends new comment, and clears draft", async () => {
+    const first = makeMessage(10, { senderName: "Alice", senderId: 1, text: "Original comment" });
+    const sendComment = vi.fn(async (_peerId: number, _topMsgId: number, text: string, replyToId: number | null) =>
+      makeMessage(15, { senderName: "Me", senderId: 99, text, replyToId, outgoing: true }),
+    );
+    const view = mountPanel({
+      loadThread: vi.fn(async () => ({
+        discussionPeerId: 777,
+        topMsgId: 50,
+        replies: [first],
+        hasMore: false,
+      })),
+      sendComment,
+    });
+
+    await settle();
+
+    const replyBtn = view.target.querySelector<HTMLButtonElement>(".reply-btn")!;
+    replyBtn.click();
+    flushSync();
+
+    expect(view.target.querySelector(".reply-chip-label")?.textContent).toBe("Ответ: Alice");
+
+    const textarea = view.target.querySelector<HTMLTextAreaElement>(".composer-input")!;
+    textarea.value = "My reply";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+
+    press(textarea, "Enter");
+    await settle();
+
+    expect(sendComment).toHaveBeenCalledWith(777, 50, "My reply", 10);
+    expect(textarea.value).toBe("");
+    expect(view.target.querySelector(".reply-chip")).toBeNull();
+
+    const rows = [...view.target.querySelectorAll<HTMLElement>(".comment-row")];
+    expect(rows).toHaveLength(2);
+    expect(rows[1].dataset.commentId).toBe("15");
+    expect(rows[1].textContent).toContain("My reply");
+  });
+
+  it("loads older comments via loadMore button and deduplicates by id", async () => {
+    const c20 = makeMessage(20, { text: "Comment 20" });
+    const c15 = makeMessage(15, { text: "Comment 15" });
+    const c10 = makeMessage(10, { text: "Comment 10" });
+    const c05 = makeMessage(5, { text: "Comment 5" });
+
+    const loadMore = vi.fn(async () => [c15, c10, c05]);
+    const view = mountPanel({
+      loadThread: vi.fn(async () => ({
+        discussionPeerId: 777,
+        topMsgId: 50,
+        replies: [c20, c15],
+        hasMore: true,
+      })),
+      loadMore,
+    });
+
+    await settle();
+
+    const loadMoreBtn = view.target.querySelector<HTMLButtonElement>(".load-more-btn")!;
+    expect(loadMoreBtn).not.toBeNull();
+    loadMoreBtn.click();
+    await settle();
+
+    expect(loadMore).toHaveBeenCalledWith(777, 50, 15);
+
+    const ids = [...view.target.querySelectorAll<HTMLElement>(".comment-row")].map((r) => r.dataset.commentId);
+    expect(ids).toEqual(["5", "10", "15", "20"]);
+  });
+
+  it("Escape cancels active replyTarget first, second Escape calls onclose", async () => {
+    const first = makeMessage(10, { senderName: "Alice", text: "Hello" });
+    const view = mountPanel({
+      loadThread: vi.fn(async () => ({
+        discussionPeerId: 777,
+        topMsgId: 50,
+        replies: [first],
+        hasMore: false,
+      })),
+    });
+
+    await settle();
+
+    const outer = vi.fn();
+    window.addEventListener("keydown", outer);
+    onTestCleanup(() => window.removeEventListener("keydown", outer));
+
+    view.target.querySelector<HTMLButtonElement>(".reply-btn")!.click();
+    flushSync();
+    expect(view.target.querySelector(".reply-chip")).not.toBeNull();
+
+    const textarea = view.target.querySelector<HTMLTextAreaElement>(".composer-input")!;
+    press(textarea, "Escape");
+    expect(view.target.querySelector(".reply-chip")).toBeNull();
+    expect(view.onclose).not.toHaveBeenCalled();
+    expect(outer).not.toHaveBeenCalled();
+
+    press(textarea, "Escape");
+    expect(view.onclose).toHaveBeenCalledTimes(1);
+    expect(outer).not.toHaveBeenCalled();
+  });
+
+  it("shows error gracefully when loadThread or sendComment rejects", async () => {
+    const failLoad = mountPanel({
+      loadThread: vi.fn(async () => {
+        throw new Error("Thread unavailable");
+      }),
+    });
+    await settle();
+
+    expect(failLoad.target.querySelector(".comments-note.error")?.textContent).toContain("Thread unavailable");
+    expect(failLoad.target.querySelector<HTMLTextAreaElement>(".composer-input")?.disabled).toBe(true);
+
+    const failSend = mountPanel({
+      loadThread: vi.fn(async () => ({
+        discussionPeerId: 777,
+        topMsgId: 50,
+        replies: [],
+        hasMore: false,
+      })),
+      sendComment: vi.fn(async () => {
+        throw new Error("Slow mode active");
+      }),
+    });
+    await settle();
+
+    expect(failSend.target.querySelector(".comments-note")?.textContent).toBe("Комментариев пока нет");
+
+    const textarea = failSend.target.querySelector<HTMLTextAreaElement>(".composer-input")!;
+    textarea.value = "Draft stays";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+
+    press(textarea, "Enter");
+    await settle();
+
+    expect(failSend.target.querySelector(".send-error")?.textContent).toContain("Slow mode active");
+    expect(textarea.value).toBe("Draft stays");
+  });
+});

@@ -528,6 +528,60 @@ pub async fn allowed_reactions(
 }
 
 #[tauri::command]
+pub async fn message_reactions_list(
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<Vec<chats::MessageReactionEntry>, UiError> {
+    chats::message_reactions_list(&tg, slot.as_deref(), peer_id, message_id).await
+}
+
+#[tauri::command]
+pub async fn message_read_at(
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i64,
+) -> Result<Option<i64>, UiError> {
+    let handles = crate::actions::handles_for_action(&tg, slot.as_deref()).await?;
+    let conn = handles.db.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(crate::store::chats::message_read_at(&conn, peer_id, message_id)?)
+}
+
+#[tauri::command]
+pub async fn message_read_participants(
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<Vec<chats::ReadParticipant>, UiError> {
+    chats::message_read_participants(&tg, slot.as_deref(), peer_id, message_id).await
+}
+
+#[tauri::command]
+pub async fn get_discussion_message(
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<chats::DiscussionInfo, UiError> {
+    chats::get_discussion_message(&tg, slot.as_deref(), peer_id, message_id).await
+}
+
+#[tauri::command]
+pub async fn get_replies(
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    msg_id: i32,
+    offset_id: Option<i32>,
+    limit: i32,
+) -> Result<Vec<crate::store::chats::MessageRow>, UiError> {
+    chats::get_replies(&tg, slot.as_deref(), peer_id, msg_id, offset_id, limit).await
+}
+
+#[tauri::command]
 pub async fn edit_message(
     tg: State<'_, Telegram>,
     slot: Option<String>,
