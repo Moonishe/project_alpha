@@ -2,14 +2,14 @@
   import { customEmojiUrl } from "./ipc";
 
   /** A custom (premium) emoji drawn as a still picture; a sparkle until it loads. */
-  let { id, size = 18 }: { id: string; size?: number } = $props();
+  let { id, size = 18, slot = undefined }: { id: string; size?: number; slot?: string } = $props();
 
   let src = $state<string | null>(null);
 
   $effect(() => {
     src = null;
     let current = true;
-    customEmojiUrl(id).then(
+    customEmojiUrl(id, slot).then(
       (url) => current && (src = url),
       () => {},
     );

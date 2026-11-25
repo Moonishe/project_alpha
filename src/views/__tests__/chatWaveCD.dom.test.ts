@@ -5,8 +5,17 @@ vi.mock("@tauri-apps/api/core", async () => {
   return mock.tauriCoreMock();
 });
 
+import { formatDay, formatTime } from "../../lib/ipc";
 import { contextMenu } from "../../lib/menu.svelte";
-import { click, messageElement, mountChat, settle } from "../../lib/test-setup/chat";
+import { settings } from "../../lib/settings.svelte";
+import {
+  click,
+  messageElement,
+  mountChat,
+  openContextMenu,
+  runMenuAction,
+  settle,
+} from "../../lib/test-setup/chat";
 import { makeMessage } from "../../lib/test-setup/fixtures";
 import { callsOf, stubCommand } from "../../lib/test-setup/tauri";
 
@@ -249,7 +258,7 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     await settle();
 
     const btn = document.querySelector<HTMLButtonElement>('.message[data-key="50"] .comments-btn');
-    expect(btn?.textContent).toContain("4 комментариев");
+    expect(btn?.textContent).toContain("4 комментария");
     btn?.click();
     await settle();
 
@@ -411,5 +420,245 @@ describe("Chat Stage 2 (Wave C & D)", () => {
 
     expect(document.querySelector(".viewer .viewer-loading")).toBeNull();
     expect(document.querySelector(".viewer .viewer-state.error")?.textContent).toContain("Image fetch failed");
+  });
+
+  it("#2 channel post context menu does not contain 'Не скрывать рекламу в этом канале'", async () => {
+    mountChat({
+      slot: "111",
+      dialog: { id: -1009, kind: "channel", title: "News Channel" },
+      cached: [
+        makeMessage(1, {
+          peerId: -1009,
+          text: "Channel announcement post",
+        }),
+      ],
+    });
+    await settle();
+
+    const items = openContextMenu(messageElement(1));
+    expect(items.some((item) => item.label === "Не скрывать рекламу в этом канале")).toBe(false);
+  });
+
+  it("Stage 1: chatWeekdayMode = 'iso' appends ISO weekday to .day divider without affecting forwards or info", async () => {
+    const prevMode = settings.chatWeekdayMode;
+    settings.chatWeekdayMode = "iso";
+    try {
+      const msgDate = 1_700_000_000;
+      const fwdDate = msgDate - 86_400;
+      const expectedIso = String(new Date(msgDate * 1000).getDay() || 7);
+
+      mountChat({
+        slot: "111",
+        now: msgDate + 60,
+        cached: [
+          makeMessage(10, {
+            date: msgDate,
+            fwdName: "Source Channel",
+            fwdDate,
+            text: "Forwarded update",
+          }),
+        ],
+      });
+      await settle();
+
+      const dayText = document.querySelector(".day span")?.textContent ?? "";
+      expect(dayText).toBe(`${formatDay(msgDate)}, ${expectedIso}`);
+
+      const fwdText = messageElement(10).querySelector(".fwd")?.textContent ?? "";
+      expect(fwdText).toBe(`Переслано от Source Channel· ${formatDay(fwdDate)} ${formatTime(fwdDate)}`);
+
+      openContextMenu(messageElement(10));
+      runMenuAction("Информация");
+      await settle();
+
+      const infoRows = [...document.querySelectorAll(".msg-info .msg-info-row")].map(
+        (row) => row.textContent ?? "",
+      );
+      const sentRow = infoRows.find((r) => r.startsWith("Отправлено"));
+      const origRow = infoRows.find((r) => r.startsWith("Дата оригинала"));
+      expect(sentRow).toBe(`Отправлено${formatDay(msgDate)} · ${formatTime(msgDate)}`);
+      expect(origRow).toBe(`Дата оригинала${formatDay(fwdDate)} · ${formatTime(fwdDate)}`);
+    } finally {
+      settings.chatWeekdayMode = prevMode;
+    }
+  });
+
+  it("Stage 2: 'Технические данные' renders details and 'Скопировать JSON' writes sanitized 64-bit string IDs", async () => {
+    const writes: string[] = [];
+    const prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async (text: string) => {
+          writes.push(text);
+        }),
+      },
+    });
+
+    try {
+      stubCommand("message_technical_details", () => ({
+        peerId: "9007199254740993",
+        messageId: 12,
+        senderId: "9007199254740995",
+        sentAt: 1_700_000_012,
+        dcId: 2,
+        mimeType: "image/webp",
+        width: 512,
+        height: 512,
+      }));
+      stubCommand("message_details_export", () => ({
+        schemaVersion: 1,
+        peerId: "9007199254740993",
+        messageId: 12,
+        senderId: "9007199254740995",
+        sentAt: 1_700_000_012,
+        text: "secret body that must be stripped",
+        mediaPath: "C:\\secret\\local.webp",
+        accessHash: "secret-hash",
+        media: {
+          mimeType: "image/webp",
+          stickerSetId: "9007199254740999",
+          dcId: 2,
+        },
+      }));
+
+      mountChat({
+        slot: "111",
+        cached: [makeMessage(12, { text: "Inspectable message" })],
+      });
+      await settle();
+
+      openContextMenu(messageElement(12));
+      runMenuAction("Информация");
+      await settle();
+
+      const techBtn = [...document.querySelectorAll<HTMLButtonElement>(".msg-info-actions button")].find(
+        (b) => b.textContent?.trim() === "Технические данные",
+      );
+      expect(techBtn).toBeDefined();
+      techBtn!.click();
+      await settle();
+
+      expect(callsOf("message_technical_details")).toHaveLength(1);
+      expect(callsOf("message_technical_details")[0].args[0]).toEqual({
+        slot: "111",
+        peerId: 7,
+        messageId: 12,
+      });
+
+      const techText = document.querySelector(".tech-details-box")?.textContent ?? "";
+      expect(techText).toContain("9007199254740993");
+      expect(techText).toContain("9007199254740995");
+      expect(techText).toContain("image/webp");
+      expect(techText).toContain("512×512");
+      expect(techText).toContain("DC 2");
+
+      const copyJsonBtn = [...document.querySelectorAll<HTMLButtonElement>(".msg-info-actions button")].find(
+        (b) => b.textContent?.trim() === "Скопировать JSON",
+      );
+      expect(copyJsonBtn).toBeDefined();
+      copyJsonBtn!.click();
+      await settle();
+
+      expect(callsOf("message_details_export")).toHaveLength(1);
+      expect(callsOf("message_details_export")[0].args[0]).toEqual({
+        slot: "111",
+        peerId: 7,
+        messageId: 12,
+      });
+      expect(writes).toHaveLength(1);
+
+      const exported = JSON.parse(writes[0]) as Record<string, unknown>;
+      expect(exported).toEqual({
+        schemaVersion: 1,
+        peerId: "9007199254740993",
+        messageId: 12,
+        senderId: "9007199254740995",
+        sentAt: 1_700_000_012,
+        media: {
+          mimeType: "image/webp",
+          stickerSetId: "9007199254740999",
+          dcId: 2,
+        },
+      });
+      expect(typeof exported.peerId).toBe("string");
+      expect(typeof exported.senderId).toBe("string");
+      expect(writes[0]).not.toContain("secret body");
+      expect(writes[0]).not.toContain("accessHash");
+      expect(writes[0]).not.toContain("mediaPath");
+    } finally {
+      if (prevClipboard) {
+        Object.defineProperty(navigator, "clipboard", prevClipboard);
+      } else {
+        delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+      }
+    }
+  });
+
+  it("Stage 3: 'Закрепить у себя' calls set_local_message_pin and pins drawer shows 'Открепить у всех' only when server === true", async () => {
+    const localPinMsg = makeMessage(1, { text: "Local pin candidate" });
+    const serverPinsPage = Array.from({ length: 20 }, (_, i) =>
+      makeMessage(201 + i, { text: `Server pin ${201 + i}` }),
+    );
+
+    mountChat({
+      slot: "111",
+      cached: [localPinMsg, makeMessage(2, { text: "Regular message" })],
+    });
+    await settle();
+
+    openContextMenu(messageElement(1));
+    runMenuAction("Закрепить у себя");
+    await settle();
+
+    expect(callsOf("set_local_message_pin")).toHaveLength(1);
+    expect(callsOf("set_local_message_pin")[0].args[0]).toEqual({
+      slot: "111",
+      peerId: 7,
+      messageId: 1,
+      pinned: true,
+    });
+    expect(callsOf("pin_message")).toHaveLength(0);
+
+    // Return a full 20-item server page without ID 1 so serverPinnedComplete is false
+    // and message 1 resolves with server === "unknown".
+    stubCommand("list_local_message_pins", () => [
+      { peerId: 7, messageId: 1, pinnedAt: 1_700_000_050, message: localPinMsg },
+    ]);
+    stubCommand("shared_media", (args: unknown[]) => {
+      const payload = args[0] as { kind?: string };
+      return payload?.kind === "pinned" ? serverPinsPage : [];
+    });
+
+    click(".pin-all");
+    await settle();
+
+    const drawer = document.querySelector(".pins-drawer");
+    expect(drawer).not.toBeNull();
+    expect(
+      callsOf("shared_media").some((c) => (c.args[0] as { kind?: string })?.kind === "pinned"),
+    ).toBe(true);
+    expect(callsOf("list_local_message_pins").length).toBeGreaterThanOrEqual(2);
+
+    const rows = [...drawer!.querySelectorAll<HTMLElement>(".pins-drawer-row")];
+    expect(rows).toHaveLength(21);
+
+    const localRow = rows.find((r) => r.textContent?.includes("Local pin candidate"));
+    expect(localRow).toBeDefined();
+    expect(localRow!.querySelector(".pin-badge.local")?.textContent).toBe("У себя");
+    expect(localRow!.querySelector(".pin-badge.server")).toBeNull();
+    const localRowButtons = [...localRow!.querySelectorAll(".pins-row-btn")].map((b) =>
+      b.textContent?.trim(),
+    );
+    expect(localRowButtons).toEqual(["Открепить у себя"]);
+    expect(localRowButtons).not.toContain("Открепить у всех");
+
+    const serverRow = rows.find((r) => r.textContent?.includes("Server pin 201"));
+    expect(serverRow).toBeDefined();
+    expect(serverRow!.querySelector(".pin-badge.server")?.textContent).toBe("Сервер");
+    const serverRowButtons = [...serverRow!.querySelectorAll(".pins-row-btn")].map((b) =>
+      b.textContent?.trim(),
+    );
+    expect(serverRowButtons).toEqual(["Открепить у всех"]);
   });
 });

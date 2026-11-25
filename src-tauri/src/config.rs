@@ -89,12 +89,14 @@ pub fn write_private_json(path: &Path, raw: &[u8]) -> io::Result<()> {
     fs::create_dir_all(parent)?;
     restrict_dir_to_owner(parent)?;
 
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temp = parent.join(format!(".{file_name}.{}.{}.tmp", std::process::id(), nonce));
+    let temp = parent.join(format!(".{file_name}.{}.{nonce}.{seq}.tmp", std::process::id()));
     let result = (|| {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);

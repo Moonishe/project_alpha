@@ -1,5 +1,32 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
+import type {
+  ApproxActivity,
+  GroupMemberRow,
+  LocalMessagePin,
+  MessageDetailsExport,
+  MessageTechnicalDetails,
+  RoundWindowCommand,
+  RoundWindowSession,
+  ScamRegistryMatch,
+  ScamRegistryStatus,
+  SessionDeviceInfo,
+  TelegramPeerWarnings,
+} from "./generated-types";
 import { secondsShown, setShowSecondsFlag } from "./showSeconds.svelte";
+
+export type {
+  ApproxActivity,
+  GroupMemberRow,
+  LocalMessagePin,
+  MessageDetailsExport,
+  MessageTechnicalDetails,
+  RoundWindowCommand,
+  RoundWindowSession,
+  ScamRegistryMatch,
+  ScamRegistryStatus,
+  SessionDeviceInfo,
+  TelegramPeerWarnings,
+};
 
 /** Identity of one UI operation at the account/epoch where it started. */
 export type AccountJob = { slot: string; epoch: number };
@@ -95,6 +122,9 @@ export type AppSettings = {
   showSeconds: boolean;
   lazyAccounts: boolean;
   proxyUrl: string;
+  deviceModel: string;
+  systemVersion: string;
+  appVersion: string;
 };
 
 /** Mirrors `DialogRow` in src-tauri/src/store/chats.rs. */
@@ -644,6 +674,49 @@ export type Message = {
   comments?: boolean;
   repliesCount?: number;
   invertMedia?: boolean;
+  forwards?: number;
+};
+
+export type RoundVideoReport = {
+  platform: string;
+  confidence: string;
+  majorBrand: string | null;
+  encoder: string | null;
+  fileName: string;
+  fileSize: number;
+  note: string;
+};
+
+export type LocalChannelRow = {
+  peerId: number;
+  accessHash: number;
+  username: string;
+  title: string;
+  photoId: number | null;
+  lastMsgId: number;
+  unreadCount: number;
+  lastText: string;
+  lastDate: number;
+  addedAt: number;
+};
+
+export type AddLocalChannelResult = {
+  channel: LocalChannelRow;
+  softWarning: boolean;
+};
+
+export type RefreshLocalChannelsResult = {
+  refreshed: number;
+  newMessages: number;
+  floodWaitSec: number | null;
+};
+
+export type ChannelStatus = {
+  joined: boolean;
+  canPost: boolean;
+  isPublic: boolean;
+  username: string | null;
+  isLocal: boolean;
 };
 
 export type DiscussionInfo = {
@@ -713,7 +786,13 @@ export function mergeHistoryPage(
       // edited=true, so the boolean heuristic alone cannot establish recency).
       // Keep the live content; take only non-text metadata from the snapshot.
       const merged = mergeEditedMessage(old, row);
-      rows.set(row.id, { ...merged, text: old.text, entities: old.entities, edited: old.edited || merged.edited });
+      rows.set(row.id, {
+        ...merged,
+        text: old.text,
+        entities: old.entities,
+        edited: old.edited || merged.edited,
+        poll: old.poll ?? merged.poll,
+      });
     } else {
       rows.set(row.id, old ? mergeEditedMessage(old, row) : row);
     }
@@ -740,6 +819,7 @@ export type PeerInfo = {
   muted: boolean;
   /** Shared content by kind; only non-zero counts. */
   media: { kind: "photo" | "video" | "file" | "audio" | "link" | "voice" | "gif"; count: number }[];
+  telegramWarnings: TelegramPeerWarnings | null;
 };
 
 export type SharedKind = "media" | "file" | "link" | "voice" | "audio";
@@ -784,7 +864,8 @@ export type UiEvent =
   | { type: "upload"; token: string; bytes: number }
   | { type: "typing"; peerId: number; userId: number; action: TypingAction }
   | { type: "pinned"; peerId: number }
-  | { type: "mediaPreserved"; peerId: number; id: number; path: string };
+  | { type: "mediaPreserved"; peerId: number; id: number; path: string }
+  | { type: "forwards"; peerId: number; id: number; forwards: number };
 
 /** Kept as an alias for callers that imported the extension type. */
 export type MediaPreservedUiEvent = { type: "mediaPreserved"; peerId: number; id: number; path: string };
@@ -873,6 +954,8 @@ export const api = {
     invoke<Message[]>("cached_history", { slot, peerId, beforeId, limit }),
   history: (peerId: number, beforeId: number | null, limit: number, slot = currentAccountSlot) =>
     invoke<Message[]>("history", { slot, peerId, beforeId, limit }),
+  prefetchHistory: (peerId: number, limit = 50, slot = currentAccountSlot) =>
+    invoke<void>("prefetch_history", { slot, peerId, limit }),
   /** `slot` binds the send to the account captured before the first await:
    * a later account switch must not retarget the RPC (N-02/N-11). */
   sendMessage: (peerId: number, text: string, replyTo: number | null, slot: string) =>
@@ -1033,10 +1116,15 @@ export const api = {
    * events reach the chat UI, the rest are dropped (unread totals are
    * computed backend-side, so nothing else needs foreign accounts yet).
    */
-  subscribe: (handler: (envelopes: UiEventEnvelope[]) => void) => {
+  subscribe: async (handler: (envelopes: UiEventEnvelope[]) => void): Promise<() => void> => {
     const onEvent = new Channel<UiEventEnvelope[]>();
-    onEvent.onmessage = handler;
-    return invoke<void>("subscribe", { onEvent });
+    let activeHandler: ((e: UiEventEnvelope[]) => void) | null = handler;
+    onEvent.onmessage = (e) => activeHandler?.(e);
+    await invoke<void>("subscribe", { onEvent });
+    return () => {
+      activeHandler = null;
+      onEvent.onmessage = () => {};
+    };
   },
   /** Privacy switches (ghost mode, anti-delete); returns the full settings. */
   getSettings: () => invoke<AppSettings>("get_settings"),
@@ -1054,6 +1142,56 @@ export const api = {
     invoke<DiscussionInfo>("get_discussion_message", { slot, peerId, messageId }),
   getReplies: (peerId: number, msgId: number, offsetId: number | null, limit = 30, slot = currentAccountSlot) =>
     invoke<Message[]>("get_replies", { slot, peerId, msgId, offsetId, limit }),
+  inspectRoundVideo: (peerId: number, messageId: number, slot = currentAccountSlot) =>
+    invoke<RoundVideoReport>("inspect_round_video", { slot, peerId, messageId }),
+  listLocalChannels: (slot = currentAccountSlot) =>
+    invoke<LocalChannelRow[]>("list_local_channels", { slot }),
+  addLocalChannel: (usernameOrLink: string, slot = currentAccountSlot) =>
+    invoke<AddLocalChannelResult>("add_local_channel", { slot, usernameOrLink }),
+  removeLocalChannel: (peerId: number, slot = currentAccountSlot) =>
+    invoke<void>("remove_local_channel", { slot, peerId }),
+  markLocalChannelRead: (peerId: number, slot = currentAccountSlot) =>
+    invoke<void>("mark_local_channel_read", { slot, peerId }),
+  refreshLocalChannels: (slot = currentAccountSlot) =>
+    invoke<RefreshLocalChannelsResult>("refresh_local_channels", { slot }),
+  channelStatus: (peerId: number, slot = currentAccountSlot) =>
+    invoke<ChannelStatus>("channel_status", { slot, peerId }),
+  joinChannel: (peerId: number, slot = currentAccountSlot) =>
+    invoke<ChannelStatus>("join_channel", { slot, peerId }),
+  userApproxActivity: (userId: number, slot = currentAccountSlot) =>
+    invoke<ApproxActivity | null>("user_approx_activity", { slot, userId }),
+  currentSessionDevice: (slot = currentAccountSlot) =>
+    invoke<SessionDeviceInfo>("current_session_device", { slot }),
+  groupMembers: (peerId: number, limit?: number, slot = currentAccountSlot) =>
+    invoke<GroupMemberRow[]>("group_members", { slot, peerId, limit: limit ?? null }),
+  messageDetailsExport: (peerId: number, messageId: number, slot = currentAccountSlot) =>
+    invoke<MessageDetailsExport | null>("message_details_export", { slot, peerId, messageId }),
+  messageTechnicalDetails: (peerId: number, messageId: number, slot = currentAccountSlot) =>
+    invoke<MessageTechnicalDetails | null>("message_technical_details", { slot, peerId, messageId }),
+  listLocalMessagePins: (peerId: number, slot = currentAccountSlot) =>
+    invoke<LocalMessagePin[]>("list_local_message_pins", { slot, peerId }),
+  setLocalMessagePin: (peerId: number, messageId: number, pinned: boolean, slot = currentAccountSlot) =>
+    invoke<void>("set_local_message_pin", { slot, peerId, messageId, pinned }),
+  clearLocalMessagePins: (peerId: number, slot = currentAccountSlot) =>
+    invoke<void>("clear_local_message_pins", { slot, peerId }),
+  openCheckedExternalUrl: (url: string) =>
+    invoke<void>("open_checked_external_url", { url }),
+  scamRegistryImport: (rawJson: string) =>
+    invoke<ScamRegistryStatus>("scam_registry_import", { rawJson }),
+  scamRegistryLookup: (userId: string) =>
+    invoke<ScamRegistryMatch | null>("scam_registry_lookup", { userId }),
+  scamRegistryStatus: () =>
+    invoke<ScamRegistryStatus>("scam_registry_status"),
+  scamRegistryClear: () =>
+    invoke<ScamRegistryStatus>("scam_registry_clear"),
+  roundWindowOpen: (scale?: number, session?: RoundWindowSession | null) =>
+    invoke<void>("round_window_open", { scale: scale ?? null, session: session ?? null }),
+  roundWindowUpdate: (scale?: number, session?: RoundWindowSession | null) =>
+    invoke<void>("round_window_update", { scale: scale ?? null, session: session ?? null }),
+  roundWindowClose: () =>
+    invoke<void>("round_window_close"),
+  roundWindowCommand: (command: RoundWindowCommand) =>
+    invoke<void>("round_window_command", { command }),
 };
 
 /**
@@ -1065,8 +1203,13 @@ export function videoInfo(file: File): Promise<string> {
   return new Promise((resolve) => {
     const video = document.createElement("video");
     const url = URL.createObjectURL(file);
+    let settled = false;
     const finish = (value: string) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      video.onloadedmetadata = null;
+      video.onerror = null;
       video.removeAttribute("src");
       video.load();
       URL.revokeObjectURL(url);
@@ -1245,7 +1388,13 @@ export function dayKey(unixSeconds: number): string {
   let key = dayKeys.get(unixSeconds);
   if (key === undefined) {
     key = new Date(unixSeconds * 1000).toDateString();
-    if (dayKeys.size >= 5000) dayKeys.clear();
+    if (dayKeys.size >= 5000) {
+      let evict = 500;
+      for (const k of dayKeys.keys()) {
+        dayKeys.delete(k);
+        if (--evict <= 0) break;
+      }
+    }
     dayKeys.set(unixSeconds, key);
   }
   return key;
@@ -1355,46 +1504,55 @@ export async function sizedImageUrl(assetUrl: string, widthPx: number): Promise<
     const response = await fetch(assetUrl);
     const blob = await response.blob();
     const bitmap = await createImageBitmap(blob);
-    // Already at or below the drawn size: a re-encode would only trade a compact
-    // WebP/JPEG for a fatter PNG blob and cost a canvas allocation. Hand back the
-    // asset URL untouched (no blob is created, so nothing new enters the LRU).
-    if (widthPx >= bitmap.width) {
-      bitmap.close();
-      return assetUrl;
-    }
-    // Downscale only: never upscale past the source, or a high-DPI target would
-    // grow the bitmap beyond the ≤800px thumbnail (a net memory increase).
-    const scale = Math.min(1, widthPx / bitmap.width);
-    const targetW = Math.max(1, Math.round(bitmap.width * scale));
-    const targetH = Math.max(1, Math.round(bitmap.height * scale));
-    // Preserve alpha for stickers/transparent sources (JPEG would blacken it).
-    const mime =
-      blob.type === "image/webp" || blob.type === "image/png" ? "image/png" : "image/jpeg";
-    if (typeof OffscreenCanvas === "function") {
-      const off = new OffscreenCanvas(targetW, targetH);
-      const offCtx = off.getContext("2d");
-      if (offCtx) {
-        offCtx.drawImage(bitmap, 0, 0, targetW, targetH);
+    let bitmapClosed = false;
+    const closeBitmap = () => {
+      if (!bitmapClosed) {
+        bitmapClosed = true;
         bitmap.close();
-        const out = await off.convertToBlob({ type: mime, quality: 0.85 });
-        return out && out.size > 0 ? URL.createObjectURL(out) : assetUrl;
       }
+    };
+    try {
+      // Already at or below the drawn size: a re-encode would only trade a compact
+      // WebP/JPEG for a fatter PNG blob and cost a canvas allocation. Hand back the
+      // asset URL untouched (no blob is created, so nothing new enters the LRU).
+      if (widthPx >= bitmap.width) {
+        return assetUrl;
+      }
+      // Downscale only: never upscale past the source, or a high-DPI target would
+      // grow the bitmap beyond the ≤800px thumbnail (a net memory increase).
+      const scale = Math.min(1, widthPx / bitmap.width);
+      const targetW = Math.max(1, Math.round(bitmap.width * scale));
+      const targetH = Math.max(1, Math.round(bitmap.height * scale));
+      // Preserve alpha for stickers/transparent sources (JPEG would blacken it).
+      const mime =
+        blob.type === "image/webp" || blob.type === "image/png" ? "image/png" : "image/jpeg";
+      if (typeof OffscreenCanvas === "function") {
+        const off = new OffscreenCanvas(targetW, targetH);
+        const offCtx = off.getContext("2d");
+        if (offCtx) {
+          offCtx.drawImage(bitmap, 0, 0, targetW, targetH);
+          closeBitmap();
+          const out = await off.convertToBlob({ type: mime, quality: 0.85 });
+          return out && out.size > 0 ? URL.createObjectURL(out) : assetUrl;
+        }
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        return assetUrl;
+      }
+      ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+      closeBitmap();
+      return await new Promise<string>((resolve) => {
+        canvas.toBlob((out) => {
+          resolve(out ? URL.createObjectURL(out) : assetUrl);
+        }, mime, 0.85);
+      });
+    } finally {
+      closeBitmap();
     }
-    const canvas = document.createElement("canvas");
-    canvas.width = targetW;
-    canvas.height = targetH;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      bitmap.close();
-      return assetUrl;
-    }
-    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
-    bitmap.close();
-    return await new Promise<string>((resolve) => {
-      canvas.toBlob((out) => {
-        resolve(out ? URL.createObjectURL(out) : assetUrl);
-      }, mime, 0.85);
-    });
   } catch {
     return assetUrl;
   }
@@ -1469,6 +1627,41 @@ export async function acquireSizedAvatar(assetUrl: string, targetW: number): Pro
     settle(url);
   })();
   return avatarHandle(created, await created.promise);
+}
+
+export const acquireSharedSizedImage = acquireSizedAvatar;
+
+/**
+ * Stable content key for sticker deduplication so identical stickers across
+ * a chat share one cached image/file URL and one decoded sized PNG blob.
+ */
+export function stickerContentKey(m: Message, slot: string | number = currentAccountSlot): string | null {
+  if (!m.kind.toLowerCase().includes("sticker")) return null;
+  if (m.fileSize <= 0 && m.imageW <= 0 && !m.fileName) return null;
+  return `${String(slot)}:stk:${m.kind}:${m.fileName}:${m.fileSize}:${m.imageW}x${m.imageH}:${m.duration}`;
+}
+
+export function stickerImageUrl(
+  peerId: number,
+  messageId: number,
+  key: string,
+  slot: string | number = currentAccountSlot,
+): Promise<string> {
+  return cachedUrl(key, () =>
+    invoke<string>("message_image", { slot: String(slot), peerId, messageId }),
+  );
+}
+
+export function stickerFileUrl(
+  peerId: number,
+  messageId: number,
+  key: string,
+  slot: string | number = currentAccountSlot,
+): Promise<string> {
+  return cachedUrl(`${key}:file`, () => {
+    const onProgress = new Channel<number>();
+    return invoke<string>("message_file", { slot: String(slot), peerId, messageId, onProgress });
+  });
 }
 
 function cachedUrl(key: string, load: () => Promise<string>): Promise<string> {
@@ -1572,4 +1765,78 @@ export function formatFileSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} КБ`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} ГБ`;
+}
+
+/** Mirrors `BirthdayEntry` in src-tauri/src/chats.rs. */
+export type BirthdayEntry = {
+  peerId: number;
+  name: string;
+  photoId: string | null;
+  day: number;
+  month: number;
+  year: number | null;
+};
+
+/** Mirrors `CleanerProgress` in src-tauri/src/cleaner.rs. */
+export type CleanerProgress = {
+  peerId: number;
+  scanned: number;
+  deleted: number;
+  total: number;
+  done: boolean;
+  cancelled: boolean;
+  error: string | null;
+};
+
+export function setDeviceFingerprint(
+  deviceModel: string,
+  systemVersion: string,
+  appVersion: string,
+): Promise<AppSettings> {
+  return invoke<AppSettings>("set_device_fingerprint", {
+    deviceModel,
+    systemVersion,
+    appVersion,
+  });
+}
+
+export function upcomingBirthdays(slot = currentAccountSlot): Promise<BirthdayEntry[]> {
+  return invoke<BirthdayEntry[]>("upcoming_birthdays", { slot });
+}
+
+export function transcribeMedia(
+  peerId: number,
+  messageId: number,
+  apiKey: string,
+  model: string,
+  language: string | null = null,
+  slot = currentAccountSlot,
+): Promise<string> {
+  return invoke<string>("transcribe_media", {
+    slot,
+    peerId,
+    messageId,
+    apiKey,
+    model,
+    language,
+  });
+}
+
+export function cleanerCountOwn(peerId: number, slot = currentAccountSlot): Promise<number> {
+  return invoke<number>("cleaner_count_own", { slot, peerId });
+}
+
+export function cleanerPurgeOwn(
+  peerId: number,
+  revoke: boolean,
+  onProgressHandler: (progress: CleanerProgress) => void,
+  slot = currentAccountSlot,
+): Promise<void> {
+  const onProgress = new Channel<CleanerProgress>();
+  onProgress.onmessage = onProgressHandler;
+  return invoke<void>("cleaner_purge_own", { slot, peerId, revoke, onProgress });
+}
+
+export function cleanerCancel(): Promise<void> {
+  return invoke<void>("cleaner_cancel");
 }

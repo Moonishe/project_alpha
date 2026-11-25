@@ -33,10 +33,18 @@ export const contextMenu = $state<{
   y: 0,
 });
 
+let currentOwner: symbol | null = null;
+
 /** Opens the menu at the pointer. Call from an `oncontextmenu` handler. */
-export function openMenu(event: MouseEvent, items: MenuItem[], strip: MenuStrip | null = null) {
+export function openMenu(
+  event: MouseEvent,
+  items: MenuItem[],
+  strip: MenuStrip | null = null,
+  owner?: symbol,
+) {
   event.preventDefault();
   if (items.length === 0 && !strip) return;
+  currentOwner = owner ?? null;
   contextMenu.strip = strip;
   contextMenu.items = items;
   contextMenu.x = event.clientX;
@@ -52,8 +60,16 @@ export function nextMenuIndex(current: number, delta: number, count: number): nu
 }
 
 export function closeMenu() {
+  currentOwner = null;
   if (contextMenu.items.length > 0 || contextMenu.strip) {
     contextMenu.items = [];
     contextMenu.strip = null;
+  }
+}
+
+/** Closes the menu only if it was opened by `owner`, avoiding late unmount races. */
+export function closeMenuForOwner(owner: symbol) {
+  if (currentOwner === owner) {
+    closeMenu();
   }
 }

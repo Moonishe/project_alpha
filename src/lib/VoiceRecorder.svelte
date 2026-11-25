@@ -18,6 +18,8 @@
 
   /** Telegram cuts a voice note at 10 minutes; stop there on our own. */
   const MAX_SECONDS = 10 * 60;
+  const WAVE_BARS = 24;
+  const RESTING_BARS = Array.from({ length: WAVE_BARS }, () => 0.18);
   /** The mime the recorder settled on, remembered for the final Blob. */
   let type = "audio/webm";
   /** Set by «Отправить»: the blob is handed over once `onstop` fired. */
@@ -29,6 +31,7 @@
   let seconds = $state(0);
   /** 0..1, the current loudness, for the pulsing icon. */
   let level = $state(0);
+  let bars = $state<number[]>(RESTING_BARS);
   let error = $state("");
 
   let recorder: MediaRecorder | null = null;
@@ -49,6 +52,7 @@
     analyser = null;
     audio = null;
     level = 0;
+    bars = RESTING_BARS;
   }
 
   function releaseStream() {
@@ -156,6 +160,10 @@
         audio.createMediaStreamSource(stream).connect(node);
         analyser = node;
         const data = new Uint8Array(node.fftSize);
+        const freq =
+          typeof node.getByteFrequencyData === "function"
+            ? new Uint8Array(node.frequencyBinCount)
+            : null;
         const pulse = () => {
           node.getByteTimeDomainData(data);
           // RMS of the signal (its 0..255 bytes centered at 128) as 0..1.
@@ -165,6 +173,37 @@
             sum += centered * centered;
           }
           level = Math.min(1, Math.sqrt(sum / data.length) / 64);
+
+          if (freq) {
+            node.getByteFrequencyData(freq);
+            const usable = Math.max(WAVE_BARS, Math.floor(freq.length * 0.25));
+            const step = Math.max(1, Math.floor(usable / WAVE_BARS));
+            const next = new Array<number>(WAVE_BARS);
+            for (let i = 0; i < WAVE_BARS; i++) {
+              let peak = 0;
+              const start = i * step;
+              const end = Math.min(freq.length, start + step);
+              for (let j = start; j < end; j++) {
+                if (freq[j] > peak) peak = freq[j];
+              }
+              next[i] = Math.max(0.16, Math.min(1, peak / 220));
+            }
+            bars = next;
+          } else {
+            const step = Math.max(1, Math.floor(data.length / WAVE_BARS));
+            const next = new Array<number>(WAVE_BARS);
+            for (let i = 0; i < WAVE_BARS; i++) {
+              let peak = 0;
+              const start = i * step;
+              const end = Math.min(data.length, start + step);
+              for (let j = start; j < end; j++) {
+                const amp = Math.abs(data[j] - 128);
+                if (amp > peak) peak = amp;
+              }
+              next[i] = Math.max(0.16, Math.min(1, peak / 64));
+            }
+            bars = next;
+          }
           frame = requestAnimationFrame(pulse);
         };
         frame = requestAnimationFrame(pulse);
@@ -200,7 +239,11 @@
 
 <svelte:window {onkeydown} />
 
-<div class="recorder" role="group" aria-label="Запись голосового сообщения">
+<div
+  class="recorder glass-surface"
+  role="group"
+  aria-label="Запись голосового сообщения"
+>
   {#if error}
     <p class="error" role="alert">{error}</p>
     <span class="spacer"></span>
@@ -218,7 +261,11 @@
     {#if recording}
       <span class="dot" aria-hidden="true"></span>
     {/if}
-    <span class="spacer"></span>
+    <div class="wave" aria-hidden="true">
+      {#each bars as bar, i (i)}
+        <span class="wave-bar" style:transform="scaleY({bar.toFixed(3)})"></span>
+      {/each}
+    </div>
     <button class="ghost" onclick={oncancel}>Отмена</button>
     <button class="primary" disabled={sent || (recording && !ready)} onclick={submit}>Отправить</button>
   {/if}
@@ -227,14 +274,18 @@
 <style>
   .recorder {
     flex: none;
+    width: 100%;
     display: flex;
     align-items: center;
     gap: 12px;
     min-height: 56px;
-    /* Lines up with the footer it replaces. */
-    padding: 8px max(12px, calc((100% - 820px) / 2 + 16px));
-    border-top: 1px solid var(--border);
+    padding: 8px 14px;
+    border-radius: 24px;
     background: var(--bg-raised);
+  }
+
+  .recorder.glass-surface {
+    background: var(--glass-bg);
   }
 
   .mic {
@@ -270,18 +321,41 @@
     }
   }
 
+  .wave {
+    flex: 1;
+    min-width: 48px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    overflow: hidden;
+  }
+
+  .wave-bar {
+    flex: 0 1 3px;
+    width: 3px;
+    height: 24px;
+    border-radius: 9999px;
+    background: color-mix(in srgb, var(--accent) 72%, var(--text-dim));
+    transform-origin: center;
+    transition: transform 60ms linear;
+  }
+
   .spacer {
     flex: 1;
   }
 
   .ghost {
+    border-radius: var(--radius-pill, 9999px);
     background: transparent;
-    border-color: var(--border);
+    border-color: var(--contour-edge, var(--border));
     color: var(--text);
     font-weight: 400;
   }
 
   .primary {
+    border-radius: var(--radius-pill, 9999px);
     background: var(--accent);
     color: var(--accent-text);
   }
@@ -299,6 +373,10 @@
 
     .dot {
       animation: none;
+    }
+
+    .wave-bar {
+      transition: none;
     }
   }
 </style>

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
+  import { createPillSpring } from "./liquidGlass";
 
   /**
    * A small emoji panel. The glyphs come from the system emoji font, so
@@ -10,36 +11,160 @@
   const RECENT_KEY = "oxigram.recentEmoji";
   const RECENT_MAX = 24;
 
-  const GROUPS: { title: string; list: string }[] = [
+  type EmojiGroup = {
+    id: string;
+    title: string;
+    icon: string;
+    list: string;
+  };
+
+  const RECENT_ICON = "M12 7v5l3 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z";
+
+  const GROUPS: EmojiGroup[] = [
     {
+      id: "smileys",
       title: "Смайлы",
+      icon: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9 10h.01M15 10h.01M8.5 14.5a4 4 0 0 0 7 0",
       list: "😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘 😗 😙 😚 😋 😛 😝 😜 🤪 🤨 🧐 🤓 😎 🥳 😏 😒 😞 😔 😟 😕 🙁 😣 😖 😫 😩 🥺 😢 😭 😤 😠 😡 🤬 🤯 😳 🥵 🥶 😱 😨 😰 😥 😓 🤗 🤔 🫡 🤭 🤫 🤥 😶 😐 😑 😬 🙄 😯 😦 😧 😮 😲 🥱 😴 🤤 😪 😵 🤐 🥴 🤢 🤮 🤧 😷 🤒 🤕 🤑 🤠 😈 👿 💀 👻 👽 🤖 💩 😺 😸 😹 😻 😼 😽 🙀 😿 😾",
     },
     {
+      id: "gestures",
       title: "Жесты",
+      icon: "M12 11V5a1.5 1.5 0 0 1 3 0v6m0-3a1.5 1.5 0 0 1 3 0v5a6 6 0 0 1-12 0v-3a1.5 1.5 0 0 1 3 0V7a1.5 1.5 0 0 1 3 0",
       list: "👍 👎 👌 🤌 🤏 ✌️ 🤞 🫰 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ ✋ 🤚 🖐 🖖 👋 🤝 🙏 👏 🙌 🫶 👐 🤲 💪 🦾 ✍️ 💅 🤳 👀 👁 🧠 🫀 👂 👃 👅 👄 💋",
     },
     {
+      id: "hearts",
       title: "Сердца",
+      icon: "M12 20s-7-4.5-8.5-9A4.5 4.5 0 0 1 12 6.8 4.5 4.5 0 0 1 20.5 11C19 15.5 12 20 12 20z",
       list: "❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❣️ 💕 💞 💓 💗 💖 💘 💝 💟 ❤️‍🔥 ❤️‍🩹 🔥 ✨ 🌟 ⭐ 💫 💥 💯",
     },
     {
+      id: "nature",
       title: "Животные и природа",
+      icon: "M6 19C6 11 12 5 20 5c0 8-6 14-14 14zm0 0l6-6",
       list: "🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🙈 🙉 🙊 🐔 🐧 🐦 🦆 🦅 🦉 🐺 🐗 🐴 🦄 🐝 🦋 🐌 🐞 🐢 🐍 🐙 🦀 🐠 🐬 🐳 🦈 🌵 🌲 🌴 🌱 🍀 🍁 🌸 🌹 🌻 🌞 🌙 ⛅ 🌈 ❄️ ☔ 🌊",
     },
     {
+      id: "food",
       title: "Еда",
+      icon: "M4 10h12v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5v-5zm12 1h2a2 2 0 0 1 0 4h-2M7 6v2M11 6v2",
       list: "🍏 🍎 🍐 🍊 🍋 🍌 🍉 🍇 🍓 🫐 🍒 🍑 🥭 🍍 🥥 🥝 🍅 🥑 🥦 🌽 🥕 🥔 🍞 🧀 🥚 🍳 🥓 🍗 🍔 🍟 🍕 🌭 🌮 🍣 🍜 🍝 🍰 🎂 🍩 🍪 🍫 🍬 🍿 ☕ 🍵 🧃 🥤 🍺 🍷 🥂",
     },
     {
+      id: "objects",
       title: "Занятия и предметы",
+      icon: "M12 3l2.4 5 5.6.8-4 3.9.9 5.5L12 15.6 7.1 18.2l.9-5.5-4-3.9 5.6-.8z",
       list: "⚽ 🏀 🏈 🎾 🏐 🎮 🕹 🎲 🎯 🎳 🎸 🎧 🎤 🎬 🎨 🏆 🥇 🎁 🎉 🎊 🎈 💻 ⌨️ 🖥 📱 📷 💡 🔦 📚 📝 ✏️ 📌 📎 🔑 🔒 💰 💳 ⏰ 🚗 ✈️ 🚀 🏠 ⛺",
     },
     {
+      id: "symbols",
       title: "Символы",
+      icon: "M9 4 7 20M17 4l-2 16M4 9h16M3 15h16",
       list: "✅ ❌ ⭕ ❗ ❓ ‼️ ⁉️ 💤 🆗 🆒 🆕 🔝 ➕ ➖ ✖️ ➗ ♾ 💲 ©️ ®️ ™️ 🔴 🟠 🟡 🟢 🔵 🟣 ⚫ ⚪ ⬆️ ⬇️ ⬅️ ➡️ 🔄 🔁 ▶️ ⏸ ⏹",
     },
   ];
+
+  const KEYWORDS: Record<string, string> = {
+    "😀": "улыбка радость веселье смех smile grin happy",
+    "😃": "улыбка радость smile happy",
+    "😄": "смех радость улыбка laugh smile",
+    "😁": "оскал улыбка радость grin",
+    "😂": "слезы смех ржач lol laugh tears",
+    "🤣": "смех рофл катаюсь lol rofl",
+    "😊": "смущение улыбка мило blush smile",
+    "😇": "нимб ангел святой angel",
+    "😉": "подмигивание wink",
+    "😍": "влюблен сердце глаза love heart eyes",
+    "🥰": "любовь нежность сердца love",
+    "😘": "поцелуй kiss",
+    "😎": "крутой очки cool sunglasses",
+    "🥳": "праздник день рождения вечеринка party",
+    "🤔": "думаю мысль размышление think",
+    "😢": "грусть слеза плач sad cry",
+    "😭": "рыдание плач слезы cry sob",
+    "😡": "злость гнев сердитый angry",
+    "🤯": "взрыв мозга шок mind blown",
+    "😱": "ужас страх крик scream shock",
+    "😴": "сон спать устал sleep",
+    "💀": "череп смерть смешно skull",
+    "👻": "призрак привидение ghost",
+    "🤖": "робот бот ии robot ai",
+    "💩": "какашка poop",
+    "👍": "лайк класс да хорошо палец вверх like thumbs up ok",
+    "👎": "дизлайк плохо нет thumbs down",
+    "👌": "ок хорошо отлично ok",
+    "✌️": "мир победа привет peace victory",
+    "🤞": "удача скрещенные пальцы luck",
+    "👋": "привет пока рука wave hello bye",
+    "🤝": "рукопожатие сделка handshake",
+    "🙏": "пожалуйста спасибо молитва please thanks pray",
+    "👏": "аплодисменты браво хлопать clap",
+    "🙌": "ура руки вверх celebrate",
+    "🫶": "сердце руки любовь heart hands",
+    "💪": "сила мышцы мощь strong muscle",
+    "👀": "глаза смотрю взгляд eyes look",
+    "❤️": "сердце любовь красный heart love red",
+    "🧡": "оранжевое сердце heart orange",
+    "💛": "желтое сердце heart yellow",
+    "💚": "зеленое сердце heart green",
+    "💙": "синее сердце heart blue",
+    "💜": "фиолетовое сердце heart purple",
+    "🖤": "черное сердце heart black",
+    "🤍": "белое сердце heart white",
+    "💔": "разбитое сердце боль broken heart",
+    "💕": "два сердца любовь hearts",
+    "💖": "искра сердце любовь sparkle heart",
+    "🔥": "огонь пламя круто пожар fire flame hot",
+    "✨": "искры блеск магия звезды sparkles",
+    "🌟": "звезда блеск star",
+    "⭐": "звезда рейтинг star",
+    "💥": "взрыв бум boom",
+    "💯": "сто процентов идеально 100",
+    "🐶": "собака пес щенок dog puppy",
+    "🐱": "кот кошка котик cat kitty",
+    "🦊": "лиса fox",
+    "🐻": "медведь bear",
+    "🐼": "панда panda",
+    "🐸": "лягушка frog",
+    "🌸": "цветок сакура весна flower",
+    "🌹": "роза цветок rose",
+    "🌞": "солнце лето sun",
+    "🌙": "луна ночь moon",
+    "🌈": "радуга rainbow",
+    "❄️": "снег снежинка зима холод snow",
+    "🍎": "яблоко фрукт apple",
+    "🍌": "банан banana",
+    "🍓": "клубника ягода strawberry",
+    "🍔": "бургер еда фастфуд burger",
+    "🍟": "картошка фри fries",
+    "🍕": "пицца еда pizza",
+    "🍰": "торт сладкое десерт cake",
+    "🎂": "торт день рождения birthday cake",
+    "☕": "кофе чай напиток утро coffee tea",
+    "🍺": "пиво кружка beer",
+    "🥂": "шампанское бокалы тост cheers",
+    "⚽": "футбол мяч спорт soccer",
+    "🎮": "игры геймпад консоль game",
+    "🏆": "кубок победа трофей trophy win",
+    "🎁": "подарок коробка gift present",
+    "🎉": "праздник хлопушка ура party celebrate",
+    "💻": "ноутбук компьютер код работа laptop",
+    "📱": "телефон смартфон phone",
+    "💡": "идея лампочка свет idea",
+    "🔑": "ключ пароль доступ key",
+    "🔒": "замок безопасность защита lock",
+    "💰": "деньги мешок финансы money",
+    "⏰": "будильник время часы alarm time",
+    "🚀": "ракета космос запуск поехали rocket launch",
+    "🏠": "дом жилье home house",
+    "✅": "галочка готово верно да check done yes",
+    "❌": "крест ошибка нет отмена cross no error",
+    "❗": "внимание восклицание важно alert",
+    "❓": "вопрос непонятно question",
+    "💤": "сон тихо sleep zzz",
+    "🔄": "обновить повтор sync refresh",
+  };
 
   function loadRecent(): string[] {
     try {
@@ -50,23 +175,137 @@
       return [];
     }
   }
-  let recent = $state<string[]>(loadRecent());
+
+  const initialRecent = loadRecent();
+  let recent = $state<string[]>(initialRecent);
+  let query = $state("");
+  let activeCat = $state<string>(initialRecent.length > 0 ? "recent" : GROUPS[0].id);
+
   let panel = $state<HTMLDivElement>();
+  let searchInput = $state<HTMLInputElement>();
+  let catsEl = $state<HTMLDivElement>();
+  let pillEl = $state<HTMLDivElement>();
+  let scrollEl = $state<HTMLDivElement>();
   let invoker: HTMLElement | null = null;
+  let pillSpring: ReturnType<typeof createPillSpring> | null = null;
+  let lastPillCat: string | null = null;
+  let suppressScrollUntil = 0;
+
+  const trimmedQuery = $derived(query.trim().toLowerCase());
+
+  const categories = $derived.by(() => {
+    const base = GROUPS.map((g) => ({ id: g.id, title: g.title, icon: g.icon }));
+    if (recent.length > 0) {
+      return [{ id: "recent", title: "Недавние", icon: RECENT_ICON }, ...base];
+    }
+    return base;
+  });
+
+  const filteredGroups = $derived.by(() => {
+    if (!trimmedQuery) {
+      return GROUPS.map((g) => ({ id: g.id, title: g.title, emojis: g.list.split(" ") }));
+    }
+    const results: { id: string; title: string; emojis: string[] }[] = [];
+    for (const g of GROUPS) {
+      const titleMatch = g.title.toLowerCase().includes(trimmedQuery);
+      const emojis = g.list.split(" ").filter((emoji) => {
+        if (titleMatch || emoji.includes(trimmedQuery)) return true;
+        return (KEYWORDS[emoji] ?? "").includes(trimmedQuery);
+      });
+      if (emojis.length > 0) results.push({ id: g.id, title: g.title, emojis });
+    }
+    return results;
+  });
+
+  $effect(() => {
+    if (!categories.some((c) => c.id === activeCat)) {
+      activeCat = categories[0]?.id ?? GROUPS[0].id;
+    }
+  });
 
   function emojiButtons(): HTMLButtonElement[] {
-    return panel ? [...panel.querySelectorAll<HTMLButtonElement>("button[data-emoji]")] : [];
+    return panel ? [...panel.querySelectorAll<HTMLButtonElement>(".grid button[data-emoji]")] : [];
+  }
+
+  function catButtons(): HTMLButtonElement[] {
+    return catsEl ? [...catsEl.querySelectorAll<HTMLButtonElement>('button[role="tab"]:not(:disabled)')] : [];
   }
 
   function makeCurrent(target: HTMLButtonElement) {
     for (const button of emojiButtons()) button.tabIndex = button === target ? 0 : -1;
   }
 
+  // Keep one active grid stop after search filtering replaces buttons.
+  $effect(() => {
+    void trimmedQuery;
+    void recent;
+    const buttons = emojiButtons();
+    if (buttons.length > 0 && !buttons.some((b) => b.tabIndex === 0)) {
+      buttons[0].tabIndex = 0;
+    }
+  });
+
+  // Sliding pill spring along the horizontal category bar.
+  $effect(() => {
+    const strip = catsEl;
+    const pill = pillEl;
+    void categories.length;
+    if (!strip || !pill) {
+      pillSpring = null;
+      lastPillCat = null;
+      return;
+    }
+    const spring = createPillSpring(strip, pill, "x");
+    pillSpring = spring;
+    lastPillCat = activeCat;
+
+    const syncImmediate = () => {
+      spring.sync(strip.querySelector<HTMLElement>('[role="tab"].on'), true);
+    };
+
+    let roRaf = 0;
+    const scheduleSync = () => {
+      if (roRaf) return;
+      roRaf = requestAnimationFrame(() => {
+        roRaf = 0;
+        syncImmediate();
+      });
+    };
+
+    syncImmediate();
+
+    const observer = new ResizeObserver(scheduleSync);
+    observer.observe(strip);
+    for (const tab of strip.querySelectorAll<HTMLElement>('[role="tab"]')) observer.observe(tab);
+    strip.addEventListener("scroll", scheduleSync, { passive: true });
+
+    return () => {
+      if (roRaf) cancelAnimationFrame(roRaf);
+      strip.removeEventListener("scroll", scheduleSync);
+      observer.disconnect();
+      spring.destroy();
+      if (pillSpring === spring) pillSpring = null;
+    };
+  });
+
+  $effect(() => {
+    const currentCat = activeCat;
+    void categories;
+    const strip = catsEl;
+    const spring = pillSpring;
+    if (!strip || !spring) return;
+    const immediate = lastPillCat === null || lastPillCat === currentCat;
+    lastPillCat = currentCat;
+    spring.sync(strip.querySelector<HTMLElement>('[role="tab"].on'), immediate);
+  });
+
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const first = emojiButtons()[0];
-    if (first) {
-      makeCurrent(first);
+    if (first) makeCurrent(first);
+    if (searchInput) {
+      searchInput.focus();
+    } else if (first) {
       first.focus();
     } else {
       panel?.focus();
@@ -76,25 +315,34 @@
     };
   });
 
+  function tabStops(): HTMLElement[] {
+    if (!panel) return [];
+    const stops: HTMLElement[] = [];
+    if (searchInput && !searchInput.disabled) stops.push(searchInput);
+    const activeTab = catsEl?.querySelector<HTMLButtonElement>('button[role="tab"][tabindex="0"]:not(:disabled)');
+    if (activeTab) stops.push(activeTab);
+    const activeEmoji = emojiButtons().find((button) => button.tabIndex === 0 && !button.disabled);
+    if (activeEmoji) stops.push(activeEmoji);
+    return stops;
+  }
+
   function trapTab(event: KeyboardEvent) {
     if (!panel) return;
-    const items = emojiButtons().filter((button) => button.tabIndex === 0 && !button.disabled);
-    if (items.length === 0) {
+    const stops = tabStops();
+    if (stops.length === 0) {
       event.preventDefault();
       panel.focus();
       return;
     }
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    const outside = !panel.contains(active);
-    if (event.shiftKey && (active === first || outside)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (active === last || outside)) {
-      event.preventDefault();
-      first.focus();
+    event.preventDefault();
+    const active = document.activeElement as HTMLElement | null;
+    const idx = active ? stops.indexOf(active) : -1;
+    if (idx === -1) {
+      (event.shiftKey ? stops[stops.length - 1] : stops[0]).focus();
+      return;
     }
+    const next = (idx + (event.shiftKey ? -1 : 1) + stops.length) % stops.length;
+    stops[next].focus();
   }
 
   function onkeydown(event: KeyboardEvent) {
@@ -107,7 +355,73 @@
     }
   }
 
+  async function selectCategory(catId: string) {
+    activeCat = catId;
+    suppressScrollUntil = performance.now() + 240;
+    if (query) {
+      query = "";
+      await tick();
+    }
+    const target = scrollEl?.querySelector<HTMLElement>(`[data-group="${catId}"]`);
+    target?.scrollIntoView({ block: "start" });
+  }
+
+  function onScrollGroups() {
+    if (!scrollEl || trimmedQuery) return;
+    if (performance.now() < suppressScrollUntil) return;
+    const headings = [...scrollEl.querySelectorAll<HTMLElement>("[data-group]")];
+    if (headings.length === 0) return;
+    if (scrollEl.scrollTop + scrollEl.clientHeight >= scrollEl.scrollHeight - 4) {
+      const currentTarget = scrollEl.querySelector<HTMLElement>(`[data-group="${activeCat}"]`);
+      if (currentTarget && currentTarget.offsetTop >= scrollEl.scrollTop - 4) return;
+    }
+    const topThreshold = scrollEl.scrollTop + 12;
+    let current = headings[0].dataset.group ?? activeCat;
+    for (const heading of headings) {
+      if (heading.offsetTop <= topThreshold) {
+        current = heading.dataset.group ?? current;
+      } else {
+        break;
+      }
+    }
+    if (current && current !== activeCat) activeCat = current;
+  }
+
   function navigate(event: KeyboardEvent) {
+    const target = event.target as HTMLElement | null;
+    if (target === searchInput) {
+      if (event.key === "ArrowDown") {
+        const buttons = emojiButtons();
+        const current = buttons.find((b) => b.tabIndex === 0) ?? buttons[0];
+        if (current) {
+          event.preventDefault();
+          event.stopPropagation();
+          makeCurrent(current);
+          current.focus();
+        }
+      }
+      return;
+    }
+
+    if (target?.closest(".emoji-cats")) {
+      const catKeys = ["ArrowLeft", "ArrowRight", "Home", "End"];
+      if (!catKeys.includes(event.key)) return;
+      const tabs = catButtons();
+      if (tabs.length === 0) return;
+      const idx = Math.max(0, tabs.indexOf(target as HTMLButtonElement));
+      let next = idx;
+      if (event.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+      else if (event.key === "ArrowRight") next = (idx + 1) % tabs.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = tabs.length - 1;
+      event.preventDefault();
+      event.stopPropagation();
+      const cat = categories[next];
+      if (cat) void selectCategory(cat.id);
+      tabs[next].focus();
+      return;
+    }
+
     const keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"];
     if (!keys.includes(event.key)) return;
     const buttons = emojiButtons();
@@ -159,7 +473,7 @@
 
 <div class="emoji-backdrop" onclick={onclose} role="presentation"></div>
 <div
-  class="emoji-panel"
+  class="emoji-panel glass-panel"
   role="dialog"
   aria-modal="true"
   aria-label="Эмодзи"
@@ -167,64 +481,209 @@
   bind:this={panel}
   onkeydown={navigate}
 >
-  {#if recent.length > 0}
-    <p class="group">Недавние</p>
-    <div class="grid">
-      {#each recent as emoji (emoji)}
+  <div class="emoji-head">
+    <input
+      class="emoji-search"
+      type="search"
+      placeholder="Поиск эмодзи"
+      aria-label="Поиск эмодзи"
+      bind:value={query}
+      bind:this={searchInput}
+    />
+    <div
+      class="emoji-cats"
+      role="tablist"
+      aria-label="Категории эмодзи"
+      bind:this={catsEl}
+    >
+      <div class="cats-pill" bind:this={pillEl} aria-hidden="true"></div>
+      {#each categories as cat (cat.id)}
         <button
-          data-emoji={emoji}
-          aria-label={`Эмодзи ${emoji}`}
-          title={`Вставить ${emoji}`}
-          tabindex={-1}
-          onfocus={(event) => makeCurrent(event.currentTarget)}
-          onclick={() => pick(emoji)}
-        >{emoji}</button>
+          type="button"
+          role="tab"
+          aria-selected={activeCat === cat.id}
+          aria-label={cat.title}
+          title={cat.title}
+          class:on={activeCat === cat.id}
+          tabindex={activeCat === cat.id ? 0 : -1}
+          onclick={() => selectCategory(cat.id)}
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <path
+              d={cat.icon}
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
       {/each}
     </div>
-  {/if}
-  {#each GROUPS as group (group.title)}
-    <p class="group">{group.title}</p>
-    <div class="grid">
-      {#each group.list.split(" ") as emoji, index (index)}
-        <button
-          data-emoji={emoji}
-          aria-label={`Эмодзи ${emoji}`}
-          title={`Вставить ${emoji}`}
-          tabindex={-1}
-          onfocus={(event) => makeCurrent(event.currentTarget)}
-          onclick={() => pick(emoji)}
-        >{emoji}</button>
-      {/each}
-    </div>
-  {/each}
+  </div>
+
+  <div class="emoji-scroll" bind:this={scrollEl} onscroll={onScrollGroups}>
+    {#if !trimmedQuery && recent.length > 0}
+      <p class="group" data-group="recent">Недавние</p>
+      <div class="grid">
+        {#each recent as emoji (emoji)}
+          <button
+            data-emoji={emoji}
+            aria-label={`Эмодзи ${emoji}`}
+            title={`Вставить ${emoji}`}
+            tabindex={-1}
+            onfocus={(event) => makeCurrent(event.currentTarget)}
+            onclick={() => pick(emoji)}
+          >{emoji}</button>
+        {/each}
+      </div>
+    {/if}
+    {#each filteredGroups as group (group.id)}
+      <p class="group" data-group={group.id}>{group.title}</p>
+      <div class="grid">
+        {#each group.emojis as emoji, index (index)}
+          <button
+            data-emoji={emoji}
+            aria-label={`Эмодзи ${emoji}`}
+            title={`Вставить ${emoji}`}
+            tabindex={-1}
+            onfocus={(event) => makeCurrent(event.currentTarget)}
+            onclick={() => pick(emoji)}
+          >{emoji}</button>
+        {/each}
+      </div>
+    {:else}
+      <p class="empty">Ничего не найдено</p>
+    {/each}
+  </div>
 </div>
 
 <style>
   .emoji-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 24;
+    z-index: calc(var(--z-picker, 35) - 1);
   }
 
   .emoji-panel {
     position: absolute;
-    bottom: 60px;
+    bottom: calc(var(--chat-bottom-inset, 68px) + 8px);
     left: max(12px, calc((100% - 820px) / 2 + 16px));
-    z-index: 25;
+    z-index: var(--z-picker, 35);
     width: min(340px, calc(100% - 24px));
-    max-height: 340px;
-    padding: 6px 8px 10px;
+    max-height: min(320px, calc(100dvh - 132px));
+    display: flex;
+    flex-direction: column;
+    padding: 8px 8px 6px;
+    overflow: hidden;
+    border-radius: var(--radius-card, 22px);
+    animation: emoji-pop 170ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes emoji-pop {
+    from {
+      opacity: 0;
+      transform: translateY(8px) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  .emoji-head {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--contour-edge);
+  }
+
+  .emoji-search {
+    height: 32px;
+    padding: 4px 12px;
+    border-radius: var(--radius-pill, 9999px);
+    border: 1px solid var(--contour-edge);
+    background: color-mix(in srgb, var(--bg-input) 72%, transparent);
+    font-size: 13px;
+  }
+
+  .emoji-cats {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .emoji-cats::-webkit-scrollbar {
+    display: none;
+  }
+
+  .cats-pill {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 0;
+    pointer-events: none;
+    opacity: 0;
+    border-radius: var(--radius-pill, 9999px);
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, var(--contour-edge));
+  }
+
+  .emoji-cats button[role="tab"] {
+    position: relative;
+    z-index: 1;
+    flex: 1 0 auto;
+    min-width: 30px;
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 6px;
+    border: none;
+    border-radius: var(--radius-pill, 9999px);
+    background: transparent;
+    color: var(--text-dim);
+  }
+
+  .emoji-cats button[role="tab"]:hover:not(.on) {
+    color: var(--text);
+  }
+
+  .emoji-cats button[role="tab"].on {
+    color: var(--accent);
+  }
+
+  .emoji-cats button[role="tab"]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .emoji-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
     overflow-y: auto;
-    border-radius: 12px;
-    background: var(--bg-raised);
-    box-shadow: 0 8px 30px rgb(0 0 0 / 45%);
+    padding: 2px 0 4px;
   }
 
   .group {
     margin: 8px 4px 4px;
     color: var(--text-dim);
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 600;
+  }
+
+  .empty {
+    margin: 24px 8px;
+    text-align: center;
+    color: var(--text-dim);
+    font-size: 13px;
   }
 
   .grid {
@@ -236,14 +695,14 @@
     height: 36px;
     padding: 0;
     border: none;
-    border-radius: 8px;
+    border-radius: 10px;
     background: transparent;
     font-size: 22px;
     line-height: 1;
   }
 
   .grid button:hover {
-    background: var(--bg-hover);
+    background: color-mix(in srgb, var(--text) 10%, transparent);
   }
 
   .grid button:focus-visible {
@@ -253,7 +712,8 @@
 
   @media (prefers-reduced-motion: reduce) {
     .emoji-panel,
-    .grid button {
+    .grid button,
+    .emoji-cats button[role="tab"] {
       animation: none;
       transition: none;
       scroll-behavior: auto;

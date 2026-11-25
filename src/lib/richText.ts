@@ -4,7 +4,7 @@ export type Piece = {
   text: string;
   styles: Set<string>;
   /** What a click does, if anything. */
-  link?: { kind: "url" | "mention" | "mentionId" | "email" | "phone"; value: string };
+  link?: { kind: "url" | "mention" | "mentionId" | "email" | "phone"; value: string; label?: string };
   spoiler: number;
 };
 
@@ -20,14 +20,15 @@ export function groupPieces(pieces: Piece[]): PieceGroup[] {
   const groups: PieceGroup[] = [];
   for (const piece of pieces) {
     if (piece.styles.has("quote")) {
-      // The wrapper owns the quote style; nested pieces must not each become
-      // a bordered block with their own margins.
-      piece.styles.delete("quote");
+      // The wrapper owns the quote style; clone styles so callers may reuse `pieces`.
+      const styles = new Set(piece.styles);
+      styles.delete("quote");
+      const clean: Piece = { ...piece, styles };
       const last = groups.at(-1);
       if (last?.quote) {
-        last.pieces.push(piece);
+        last.pieces.push(clean);
       } else {
-        groups.push({ quote: true, pieces: [piece] });
+        groups.push({ quote: true, pieces: [clean] });
       }
     } else {
       groups.push({ quote: false, pieces: [piece] });
@@ -75,7 +76,9 @@ export function autoLinkEntities(source: string): Entity[] {
 const ALLOWED_SCHEMES = new Set(["http", "https", "mailto", "tel", "tg"]);
 
 export function allowedLinkHref(value: string): string | null {
-  const match = /^([a-z][a-z0-9+.-]*):/i.exec(value);
-  if (!match) return `https://${value}`;
-  return ALLOWED_SCHEMES.has(match[1].toLowerCase()) ? value : null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const match = /^([a-z][a-z0-9+.-]*):/i.exec(trimmed);
+  if (!match) return `https://${trimmed}`;
+  return ALLOWED_SCHEMES.has(match[1].toLowerCase()) ? trimmed : null;
 }

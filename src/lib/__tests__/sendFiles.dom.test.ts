@@ -1,0 +1,577 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render } from "@testing-library/svelte";
+import { flushSync, tick } from "svelte";
+import SendFiles from "../SendFiles.svelte";
+import * as jpegQuality from "../jpegQuality";
+import { reencodeImageFile } from "../jpegQuality";
+import { settings } from "../settings.svelte";
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 4; i += 1) {
+    await Promise.resolve();
+    await tick();
+    flushSync();
+  }
+}
+
+function makePngFile(): File {
+  return new File(["abc"], "photo.png", { type: "image/png" });
+}
+
+function mountSendFiles(files: File[] = [makePngFile()]) {
+  const onsend = vi.fn<(files: File[], caption: string, asPhoto: boolean) => void>();
+  const view = render(SendFiles, {
+    props: {
+      files,
+      onsend,
+      onadd: vi.fn(),
+      onpick: vi.fn(),
+      onremove: vi.fn(),
+      onclose: vi.fn(),
+    },
+  });
+  return { view, onsend };
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  settings.sendImagesCompressed = true;
+  settings.rememberImageCompression = false;
+  settings.defaultJpegQuality = 88;
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+describe("SendFiles image compression controls", () => {
+  it("renders compression mode toggle, JPEG quality preset chips (60/80/90/100%), and remember checkbox", async () => {
+    mountSendFiles();
+    await settle();
+
+    const radios = [...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    expect(radios.map((r) => r.textContent?.trim())).toEqual([
+      "Сжатие (как фото)",
+      "Без сжатия (как файл)",
+    ]);
+    expect(radios[0].getAttribute("aria-checked")).toBe("true");
+    expect(radios[1].getAttribute("aria-checked")).toBe("false");
+
+    const chips = [...document.querySelectorAll<HTMLButtonElement>(".quality-chips button.chip")];
+    expect(chips.map((c) => c.textContent?.trim())).toEqual(["60%", "80%", "90%", "100%"]);
+
+    for (const preset of ["60%", "80%", "90%", "100%"]) {
+      const chip = chips.find((c) => c.textContent?.trim() === preset)!;
+      await fireEvent.click(chip);
+      await settle();
+      expect(chip.classList.contains("active")).toBe(true);
+      expect(document.querySelector(".quality-head")?.textContent).toContain(`Качество JPEG: ${preset}`);
+    }
+
+    const rememberLabel = [...document.querySelectorAll<HTMLLabelElement>("label.remember-check")][0];
+    expect(rememberLabel?.textContent).toContain("Запомнить выбор");
+    const rememberInput = rememberLabel?.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(rememberInput.checked).toBe(false);
+  });
+
+  it("remembers uncompressed choice on submit and clears persistence when unchecked", async () => {
+    const file = makePngFile();
+    const { onsend } = mountSendFiles([file]);
+    await settle();
+
+    const rememberInput = document.querySelector<HTMLInputElement>(
+      'label.remember-check input[type="checkbox"]',
+    )!;
+    const asFileBtn = [...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(
+      (btn) => btn.textContent?.trim() === "Без сжатия (как файл)",
+    )!;
+    const sendBtn = document.querySelector<HTMLButtonElement>(".actions button.primary")!;
+
+    await fireEvent.click(rememberInput);
+    await settle();
+    expect(rememberInput.checked).toBe(true);
+    expect(settings.rememberImageCompression).toBe(true);
+
+    await fireEvent.click(asFileBtn);
+    await settle();
+    expect(asFileBtn.getAttribute("aria-checked")).toBe("true");
+
+    await fireEvent.click(sendBtn);
+    await settle();
+
+    expect(onsend).toHaveBeenCalledTimes(1);
+    expect(onsend).toHaveBeenCalledWith([file], "", false);
+    expect(settings.sendImagesCompressed).toBe(false);
+    expect(settings.rememberImageCompression).toBe(true);
+
+    // Unchecking "Запомнить выбор" persists rememberImageCompression === false
+    await fireEvent.click(rememberInput);
+    await settle();
+    expect(rememberInput.checked).toBe(false);
+    expect(settings.rememberImageCompression).toBe(false);
+  });
+
+  it("rotates and flips preview live and cycles 90° -> 180° -> 270° -> 0°", async () => {
+    const file = makePngFile();
+    const { onsend } = mountSendFiles([file]);
+    await settle();
+
+    // Single file should not show reorder buttons
+    expect(document.querySelector('button[aria-label="Переместить влево"]')).toBeNull();
+    expect(document.querySelector('button[aria-label="Переместить вправо"]')).toBeNull();
+
+    const rotateBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Повернуть на 90°"]')!;
+    const flipBtn = document.querySelector<HTMLButtonElement>("button.flip-btn")!;
+    const img = document.querySelector<HTMLImageElement>(".item img")!;
+
+    expect(rotateBtn).toBeTruthy();
+    expect(img.style.transform).toBe("");
+
+    await fireEvent.click(rotateBtn);
+    await settle();
+    expect(img.style.transform).toBe("rotate(90deg)");
+
+    await fireEvent.click(flipBtn);
+    await settle();
+    expect(img.style.transform).toBe("scaleX(-1) rotate(90deg)");
+
+    await fireEvent.click(rotateBtn);
+    await settle();
+    expect(img.style.transform).toBe("scaleX(-1) rotate(180deg)");
+
+    await fireEvent.click(rotateBtn);
+    await settle();
+    expect(img.style.transform).toBe("scaleX(-1) rotate(270deg)");
+
+    await fireEvent.click(rotateBtn);
+    await settle();
+    expect(img.style.transform).toBe("scaleX(-1)");
+
+    // Flip back and rotate once, then switch to uncompressed and submit: should re-encode rotated photo
+    await fireEvent.click(flipBtn);
+    await fireEvent.click(rotateBtn);
+    await settle();
+    expect(img.style.transform).toBe("rotate(90deg)");
+
+    const ops: string[] = [];
+    const closeSpy = vi.fn();
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async () => ({ width: 200, height: 100, close: closeSpy })),
+    );
+    const fakeCtx = {
+      fillStyle: "",
+      fillRect: vi.fn(),
+      save: vi.fn(() => ops.push("save")),
+      translate: vi.fn((x: number, y: number) => ops.push(`translate(${x},${y})`)),
+      scale: vi.fn((x: number, y: number) => ops.push(`scale(${x},${y})`)),
+      rotate: vi.fn((rad: number) => ops.push(`rotate(${Math.round((rad * 180) / Math.PI)})`)),
+      drawImage: vi.fn((_b: unknown, x: number, y: number, w: number, h: number) =>
+        ops.push(`draw(${x},${y},${w},${h})`),
+      ),
+      restore: vi.fn(() => ops.push("restore")),
+    };
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => fakeCtx),
+      convertToBlob: vi.fn(async () => new Blob(["rotated-jpeg"], { type: "image/jpeg" })),
+    };
+    vi.stubGlobal(
+      "OffscreenCanvas",
+      vi.fn(function (this: typeof fakeCanvas, w: number, h: number) {
+        fakeCanvas.width = w;
+        fakeCanvas.height = h;
+        return fakeCanvas;
+      }),
+    );
+
+    try {
+      const asFileBtn = [...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(
+        (btn) => btn.textContent?.trim() === "Без сжатия (как файл)",
+      )!;
+      await fireEvent.click(asFileBtn);
+      await settle();
+
+      const sendBtn = document.querySelector<HTMLButtonElement>(".actions button.primary")!;
+      await fireEvent.click(sendBtn);
+      await settle();
+
+      expect(onsend).toHaveBeenCalledTimes(1);
+      const [sentFiles, , sentAsPhoto] = onsend.mock.calls[0];
+      expect(sentAsPhoto).toBe(false);
+      expect(sentFiles[0].name).toBe("photo.jpg");
+      expect(fakeCanvas.width).toBe(100);
+      expect(fakeCanvas.height).toBe(200);
+      expect(ops).toEqual([
+        "save",
+        "translate(50,100)",
+        "rotate(90)",
+        "draw(-100,-50,200,100)",
+        "restore",
+      ]);
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reorders multiple files with ←/→ and passes original index on remove", async () => {
+    const f1 = new File(["1"], "one.txt", { type: "text/plain" });
+    const f2 = new File(["2"], "two.txt", { type: "text/plain" });
+    const f3 = new File(["3"], "three.txt", { type: "text/plain" });
+    const onsend = vi.fn<(files: File[], caption: string, asPhoto: boolean) => void>();
+    const onremove = vi.fn<(index: number) => void>();
+
+    render(SendFiles, {
+      props: {
+        files: [f1, f2, f3],
+        onsend,
+        onadd: vi.fn(),
+        onpick: vi.fn(),
+        onremove,
+        onclose: vi.fn(),
+      },
+    });
+    await settle();
+
+    const getNames = () =>
+      [...document.querySelectorAll<HTMLElement>(".item .name")].map((el) => el.textContent);
+
+    expect(getNames()).toEqual(["one.txt", "two.txt", "three.txt"]);
+
+    const leftBtns = () =>
+      [...document.querySelectorAll<HTMLButtonElement>('button[aria-label="Переместить влево"]')];
+    const rightBtns = () =>
+      [...document.querySelectorAll<HTMLButtonElement>('button[aria-label="Переместить вправо"]')];
+
+    expect(leftBtns()[0].disabled).toBe(true);
+    expect(rightBtns()[2].disabled).toBe(true);
+
+    // Move "one.txt" right -> [two, one, three]
+    await fireEvent.click(rightBtns()[0]);
+    await settle();
+    expect(getNames()).toEqual(["two.txt", "one.txt", "three.txt"]);
+
+    // Move "three.txt" left -> [two, three, one]
+    await fireEvent.click(leftBtns()[2]);
+    await settle();
+    expect(getNames()).toEqual(["two.txt", "three.txt", "one.txt"]);
+
+    // Removing first displayed item ("two.txt") should report original index 1
+    const removeBtns = [...document.querySelectorAll<HTMLButtonElement>('button[aria-label="Убрать"]')];
+    await fireEvent.click(removeBtns[0]);
+    expect(onremove).toHaveBeenCalledWith(1);
+
+    // Submitting sends files in the reordered sequence
+    await fireEvent.click(document.querySelector<HTMLButtonElement>(".actions button.primary")!);
+    await settle();
+    expect(onsend).toHaveBeenCalledWith([f2, f3, f1], "", false);
+  });
+
+  it("caps concurrent heavy jobs at <= 2 across a 6-photo batch and falls back if resizeWidth options fail", async () => {
+    vi.useFakeTimers();
+    const closeSpy = vi.fn();
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let firstPreviewRejected = false;
+    const pending: Array<() => void> = [];
+
+    const stubOffscreenCanvas = () => {
+      const fakeCtx = {
+        fillStyle: "",
+        fillRect: vi.fn(),
+        save: vi.fn(),
+        translate: vi.fn(),
+        scale: vi.fn(),
+        rotate: vi.fn(),
+        drawImage: vi.fn(),
+        restore: vi.fn(),
+      };
+      const fakeCanvas = {
+        width: 0,
+        height: 0,
+        getContext: vi.fn(() => fakeCtx),
+        convertToBlob: vi.fn(async () => new Blob(["encoded"], { type: "image/jpeg" })),
+      };
+      vi.stubGlobal(
+        "OffscreenCanvas",
+        vi.fn(function (this: typeof fakeCanvas, w: number, h: number) {
+          fakeCanvas.width = w;
+          fakeCanvas.height = h;
+          return fakeCanvas;
+        }),
+      );
+    };
+
+    stubOffscreenCanvas();
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn((_source: unknown, options?: { resizeWidth?: number }) => {
+        if (options?.resizeWidth === 128 && !firstPreviewRejected) {
+          firstPreviewRejected = true;
+          return Promise.reject(new Error("options not supported"));
+        }
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        return new Promise<{ width: number; height: number; close: () => void }>((resolve) => {
+          pending.push(() => {
+            inFlight -= 1;
+            resolve({ width: 128, height: 96, close: closeSpy });
+          });
+        });
+      }),
+    );
+
+    try {
+      const batch = Array.from({ length: 6 }, (_, i) =>
+        new File([`img-${i}`], `photo-${i}.png`, { type: "image/png" }),
+      );
+      mountSendFiles(batch);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Only 2 preview jobs should be active; remaining 4 wait in queue.
+      expect(pending.length).toBe(2);
+      expect(peakInFlight).toBe(2);
+
+      // Trigger the 120ms estimator debounce while previews are still queued.
+      await vi.advanceTimersByTimeAsync(130);
+      expect(pending.length).toBe(2);
+      expect(peakInFlight).toBe(2);
+
+      // Drain all queued preview + estimator jobs.
+      const flushMicrotasks = async (steps = 20) => {
+        for (let m = 0; m < steps; m += 1) await Promise.resolve();
+      };
+      await flushMicrotasks();
+      while (pending.length > 0) {
+        const batchResolvers = pending.splice(0, pending.length);
+        for (const done of batchResolvers) done();
+        await flushMicrotasks();
+      }
+      await settle();
+
+      expect(peakInFlight).toBe(2);
+      expect(firstPreviewRejected).toBe(true);
+      expect(closeSpy).toHaveBeenCalledTimes(12);
+      expect(document.querySelector(".quality-est")?.textContent).not.toContain("…");
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reuses estimator reencode output on submit() with 0 duplicate reencodeImageFile calls", async () => {
+    vi.useFakeTimers();
+    const reencodeSpy = vi.spyOn(jpegQuality, "reencodeImageFile");
+    const closeSpy = vi.fn();
+
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async () => ({ width: 200, height: 100, close: closeSpy })),
+    );
+    const fakeCtx = {
+      fillStyle: "",
+      fillRect: vi.fn(),
+      save: vi.fn(),
+      translate: vi.fn(),
+      scale: vi.fn(),
+      rotate: vi.fn(),
+      drawImage: vi.fn(),
+      restore: vi.fn(),
+    };
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => fakeCtx),
+      convertToBlob: vi.fn(async () => new Blob(["cached-jpeg"], { type: "image/jpeg" })),
+    };
+    vi.stubGlobal(
+      "OffscreenCanvas",
+      vi.fn(function (this: typeof fakeCanvas, w: number, h: number) {
+        fakeCanvas.width = w;
+        fakeCanvas.height = h;
+        return fakeCanvas;
+      }),
+    );
+
+    try {
+      const f1 = new File(["one"], "first.png", { type: "image/png" });
+      const f2 = new File(["two"], "second.png", { type: "image/png" });
+      const { onsend } = mountSendFiles([f1, f2]);
+
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+
+      expect(reencodeSpy).toHaveBeenCalledTimes(2);
+      expect(document.querySelector(".quality-est")?.textContent).not.toContain("…");
+
+      reencodeSpy.mockClear();
+
+      const sendBtn = document.querySelector<HTMLButtonElement>(".actions button.primary")!;
+      await fireEvent.click(sendBtn);
+      await settle();
+
+      expect(reencodeSpy).toHaveBeenCalledTimes(0);
+      expect(onsend).toHaveBeenCalledTimes(1);
+      const [sentFiles, , sentAsPhoto] = onsend.mock.calls[0];
+      expect(sentAsPhoto).toBe(true);
+      expect(sentFiles.map((f) => f.name)).toEqual(["first.jpg", "second.jpg"]);
+      expect(sentFiles.every((f) => f.type === "image/jpeg")).toBe(true);
+    } finally {
+      reencodeSpy.mockRestore();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("cancels stale queued estimator work cleanly on jpegQuality change and on unmount", async () => {
+    vi.useFakeTimers();
+    const callsByQuality = new Map<number, number>();
+    const pendingJobs: Array<{ quality: number; resolve: () => void }> = [];
+
+    const reencodeSpy = vi
+      .spyOn(jpegQuality, "reencodeImageFile")
+      .mockImplementation((file, opts) => {
+        const q = opts.quality;
+        callsByQuality.set(q, (callsByQuality.get(q) ?? 0) + 1);
+        return new Promise((resolve) => {
+          pendingJobs.push({
+            quality: q,
+            resolve: () =>
+              resolve({
+                file: new File(["ok"], file.name.replace(/\.png$/, ".jpg"), { type: "image/jpeg" }),
+                originalBytes: file.size,
+                compressedBytes: 2,
+                width: 100,
+                height: 100,
+              }),
+          });
+        });
+      });
+
+    try {
+      const batch = Array.from({ length: 6 }, (_, i) =>
+        new File([`img-${i}`], `photo-${i}.png`, { type: "image/png" }),
+      );
+      const { view } = mountSendFiles(batch);
+
+      // Start estimator at default quality (88): 2 active, 4 queued.
+      await vi.advanceTimersByTimeAsync(130);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(callsByQuality.get(88)).toBe(2);
+      expect(pendingJobs.length).toBe(2);
+
+      // Change jpegQuality to 60%: the 4 queued quality=88 jobs must cancel immediately.
+      const chip60 = [...document.querySelectorAll<HTMLButtonElement>(".quality-chips button.chip")].find(
+        (c) => c.textContent?.trim() === "60%",
+      )!;
+      await fireEvent.click(chip60);
+      await settle();
+
+      // Finish the 2 in-flight quality=88 jobs; no additional quality=88 jobs may start.
+      while (pendingJobs.length > 0 && pendingJobs[0].quality === 88) {
+        pendingJobs.shift()!.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      expect(callsByQuality.get(88)).toBe(2);
+
+      // Advance timer so quality=60 estimator runs (2 active, 4 queued).
+      await vi.advanceTimersByTimeAsync(130);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(callsByQuality.get(60)).toBe(2);
+
+      // Unmount while 4 quality=60 jobs are still queued; releasing in-flight must not start them.
+      view.unmount();
+      while (pendingJobs.length > 0) {
+        pendingJobs.shift()!.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      await vi.advanceTimersByTimeAsync(200);
+      expect(callsByQuality.get(60)).toBe(2);
+    } finally {
+      reencodeSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("reencodeImageFile rotation and flip transform order", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("swaps dimensions on 90/270 and applies scaleX(-1) before rotate(deg) in canvas CTM", async () => {
+    const ops: string[] = [];
+    const closeSpy = vi.fn();
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async () => ({ width: 400, height: 200, close: closeSpy })),
+    );
+    const fakeCtx = {
+      fillStyle: "",
+      fillRect: vi.fn(),
+      save: vi.fn(() => ops.push("save")),
+      translate: vi.fn((x: number, y: number) => ops.push(`translate(${x},${y})`)),
+      scale: vi.fn((x: number, y: number) => ops.push(`scale(${x},${y})`)),
+      rotate: vi.fn((rad: number) => ops.push(`rotate(${Math.round((rad * 180) / Math.PI)})`)),
+      drawImage: vi.fn((_b: unknown, x: number, y: number, w: number, h: number) =>
+        ops.push(`draw(${x},${y},${w},${h})`),
+      ),
+      restore: vi.fn(() => ops.push("restore")),
+    };
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => fakeCtx),
+      convertToBlob: vi.fn(async () => new Blob(["ok"], { type: "image/jpeg" })),
+    };
+    vi.stubGlobal(
+      "OffscreenCanvas",
+      vi.fn(function (this: typeof fakeCanvas, w: number, h: number) {
+        fakeCanvas.width = w;
+        fakeCanvas.height = h;
+        return fakeCanvas;
+      }),
+    );
+
+    const file = new File(["img"], "shot.png", { type: "image/png" });
+    const res = await reencodeImageFile(file, {
+      quality: 85,
+      flipHorizontal: true,
+      rotateDeg: 90,
+    });
+
+    expect(res.width).toBe(200);
+    expect(res.height).toBe(400);
+    expect(ops).toEqual([
+      "save",
+      "translate(100,200)",
+      "scale(-1,1)",
+      "rotate(90)",
+      "draw(-200,-100,400,200)",
+      "restore",
+    ]);
+
+    ops.length = 0;
+    const res180 = await reencodeImageFile(file, {
+      quality: 85,
+      flipHorizontal: false,
+      rotateDeg: 180,
+    });
+    expect(res180.width).toBe(400);
+    expect(res180.height).toBe(200);
+    expect(ops).toEqual([
+      "save",
+      "translate(200,100)",
+      "rotate(180)",
+      "draw(-200,-100,400,200)",
+      "restore",
+    ]);
+  });
+});

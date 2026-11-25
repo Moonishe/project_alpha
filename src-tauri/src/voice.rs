@@ -378,7 +378,10 @@ fn convert_inner(input: Vec<u8>) -> Result<ConvertedVoice, String> {
             // so the conversion below cannot write past `frames`.
             let mut f32buf: AudioBuffer<f32> = buffer.make_equivalent();
             buffer.convert(&mut f32buf);
-            let channels = f32buf.spec().channels.count().max(1);
+            let channels = f32buf.spec().channels.count();
+            if channels == 0 {
+                return Err("audio packet has no channels".into());
+            }
             if channels == 1 {
                 out[..frames].copy_from_slice(f32buf.chan(0));
             } else {

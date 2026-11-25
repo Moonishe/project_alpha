@@ -7,20 +7,33 @@
   import ContextMenu from "./lib/ContextMenu.svelte";
   import Logo from "./lib/Logo.svelte";
   import { closeMenu } from "./lib/menu.svelte";
+  import { initPerfEco } from "./lib/liquidGlass/perfEco.svelte";
+  import FloatingRoundWindow from "./lib/FloatingRoundWindow.svelte";
+
+  const isRoundPipWindow =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("window") === "round-pip";
 
   let ui = $state<UiState | null>(null);
   let startupError = $state<string | null>(null);
+  let cancelError = $state<string | null>(null);
+  let cancelBusy = $state(false);
   /** Whether a login screen on top of existing accounts can still be left. */
   let hasAccounts = $state(false);
   /** Changing API keys erases every local account — confirm before doing it,
    * exactly as the same button in Login does (N-08). */
   let confirmKeys = $state(false);
+  let startupGen = 0;
 
   async function load() {
+    const gen = ++startupGen;
     startupError = null;
     try {
-      ui = await api.getState();
+      const next = await api.getState();
+      if (gen !== startupGen) return;
+      ui = next;
     } catch (err) {
+      if (gen !== startupGen) return;
       startupError = describeError(err);
     }
   }
@@ -50,50 +63,62 @@
   async function saveProxy() {
     if (proxyBusy) return;
     proxyBusy = true;
+    const gen = ++startupGen;
     try {
       await api.setProxy(proxyDraft.trim());
+      if (gen !== startupGen) return;
       await load();
     } catch (err) {
+      if (gen !== startupGen) return;
       startupError = describeError(err);
     } finally {
       proxyBusy = false;
     }
   }
 
-  // The login screens mean different things: the first-ever login, or adding
-  // another account on top of existing ones. Only in the second case does
-  // "Отменить" make sense — it drops the pending slot and returns to the
-  // account that was active before "Добавить аккаунт".
-  //
-  // Only a stage change refetches the list: QR polling replaces the whole
-  // state object every couple of seconds with the same stage, and those
-  // ticks must not hammer accounts_list.
   let accountsStage: UiState["stage"] | null = null;
+  let accountsGen = 0;
   $effect(() => {
     const stage = ui?.stage ?? null;
     if (stage === accountsStage) return;
     accountsStage = stage;
-    if (stage === null || stage === "needKeys" || stage === "ready") return;
+    const gen = ++accountsGen;
+    cancelError = null;
+    if (stage === null || stage === "needKeys" || stage === "ready") {
+      hasAccounts = false;
+      return;
+    }
     api.accountsList().then(
-      (list) => (hasAccounts = list.length > 0),
+      (list) => {
+        if (gen === accountsGen) hasAccounts = list.length > 0;
+      },
       () => {},
     );
   });
 
   async function cancelAdd() {
+    if (cancelBusy) return;
+    cancelBusy = true;
+    cancelError = null;
     try {
       ui = await api.accountsCancelAdd();
     } catch (err) {
-      startupError = describeError(err);
+      cancelError = describeError(err);
+    } finally {
+      cancelBusy = false;
     }
   }
 
   // Way out when the saved keys or session keep the app from starting.
   async function changeKeys() {
+    const gen = ++startupGen;
     try {
-      ui = await api.clearKeys();
+      const next = await api.clearKeys();
+      if (gen !== startupGen) return;
+      ui = next;
       startupError = null;
     } catch (err) {
+      if (gen !== startupGen) return;
       startupError = describeError(err);
     }
   }
@@ -136,67 +161,93 @@
     );
   }
 
-  load();
+  $effect(() => {
+    if (isRoundPipWindow) return;
+    return initPerfEco();
+  });
+
+  if (!isRoundPipWindow) {
+    load();
+  }
 </script>
 
 <svelte:document {oncontextmenu} onkeydown={onmenukey} />
 
-<main>
-  {#if ui === null}
-    <section class="center">
-      <Logo size={96} />
-      {#if startupError}
-        <p class="error">{startupError}</p>
-        <div class="proxy-row">
-          <input
-            type="text"
-            bind:value={proxyDraft}
-            oninput={() => (proxyTouched = true)}
-            placeholder="Прокси: host:port (пусто — напрямую)"
-            aria-label="Прокси"
-            spellcheck="false"
-          />
-          <button onclick={saveProxy} disabled={proxyBusy}>
-            {proxyBusy ? "…" : "Сохранить прокси"}
-          </button>
+{#if isRoundPipWindow}
+  <FloatingRoundWindow />
+{:else}
+  <svg
+    id="oxigram-lg-defs"
+    aria-hidden="true"
+    width="0"
+    height="0"
+    style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none"
+  ><defs></defs></svg>
+
+  <main>
+    {#if ui === null}
+      <section class="center">
+        <Logo animated={!startupError} />
+        {#if startupError}
+          <p class="error">{startupError}</p>
+          <div class="proxy-row">
+            <input
+              type="text"
+              bind:value={proxyDraft}
+              oninput={() => (proxyTouched = true)}
+              placeholder="Прокси: host:port (пусто — напрямую)"
+              aria-label="Прокси"
+              spellcheck="false"
+            />
+            <button onclick={saveProxy} disabled={proxyBusy}>
+              {proxyBusy ? "…" : "Сохранить прокси"}
+            </button>
+          </div>
+          <button onclick={load}>Повторить</button>
+          <button class="link" onclick={() => (confirmKeys = true)}>Сменить ключи API</button>
+        {:else}
+          <p class="dim">Подключение…</p>
+        {/if}
+      </section>
+    {:else if ui.stage === "needKeys"}
+      <Keys onstate={(next) => (ui = next)} />
+    {:else if ui.stage === "ready"}
+      {#key ui.me.id}
+        <Main me={ui.me} onstate={(next) => (ui = next)} />
+      {/key}
+    {:else}
+      <div class="login-shell">
+        {#if hasAccounts}
+          <section class="add-account">
+            <h2>Добавление аккаунта</h2>
+            <button class="link" disabled={cancelBusy} onclick={cancelAdd}>Отменить</button>
+            {#if cancelError}
+              <p class="error" role="alert">{cancelError}</p>
+            {/if}
+          </section>
+        {/if}
+        <div class="login-body">
+          <Login state={ui} onstate={(next) => (ui = next)} />
         </div>
-        <button onclick={load}>Повторить</button>
-        <button class="link" onclick={() => (confirmKeys = true)}>Сменить ключи API</button>
-      {:else}
-        <p class="dim">Подключение…</p>
-      {/if}
-    </section>
-  {:else if ui.stage === "needKeys"}
-    <Keys onstate={(next) => (ui = next)} />
-  {:else if ui.stage === "ready"}
-    {#key ui.me.id}
-      <Main me={ui.me} onstate={(next) => (ui = next)} />
-    {/key}
-  {:else}
-    <section class="center add-account">
-      {#if hasAccounts}
-        <h2>Добавление аккаунта</h2>
-        <button class="link" onclick={cancelAdd}>Отменить</button>
-      {/if}
-    </section>
-    <Login state={ui} onstate={(next) => (ui = next)} />
+      </div>
+    {/if}
+  </main>
+
+  {#if confirmKeys}
+    <Confirm
+      title="Сменить ключи API?"
+      text="Смена ключей API удалит все локальные аккаунты и их кэш на этом устройстве. Войти придётся заново."
+      confirmLabel="Сменить ключи"
+      onconfirm={async () => {
+        await changeKeys();
+        confirmKeys = false;
+      }}
+      oncancel={() => (confirmKeys = false)}
+    />
   {/if}
-</main>
 
-{#if confirmKeys}
-  <Confirm
-    title="Сменить ключи API?"
-    text="Смена ключей API удалит все локальные аккаунты и их кэш на этом устройстве. Войти придётся заново."
-    confirmLabel="Сменить ключи"
-    onconfirm={async () => {
-      await changeKeys();
-      confirmKeys = false;
-    }}
-    oncancel={() => (confirmKeys = false)}
-  />
+  <ContextMenu />
 {/if}
-
-<ContextMenu />
 
 <style>
   main {
@@ -215,21 +266,33 @@
     text-align: center;
   }
 
-  /* Sits on top of the login card, fixed, so it does not shift the form. */
+  .login-shell {
+    min-height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
   .add-account {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: auto;
-    justify-content: flex-start;
-    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 24px 24px 0;
+    text-align: center;
   }
 
   .add-account h2 {
     margin: 0;
     font-size: 15px;
     font-weight: 600;
+  }
+
+  .login-body {
+    flex: 1;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
   }
 
   .proxy-row {

@@ -420,7 +420,7 @@ impl SqliteSession {
                 tx.execute("DELETE FROM channel_state", [])?;
                 for channel in state.channels {
                     tx.execute(
-                        "INSERT INTO channel_state VALUES (?1, ?2)",
+                        "INSERT OR REPLACE INTO channel_state VALUES (?1, ?2)",
                         params![channel.id, channel.pts],
                     )?;
                 }
@@ -471,7 +471,7 @@ pub fn write_update_state_in_tx(
                 .execute(params![state.pts, state.qts, state.date, state.seq])?;
             tx.prepare_cached("DELETE FROM channel_state")?.execute([])?;
             for channel in &state.channels {
-                tx.prepare_cached("INSERT INTO channel_state VALUES (?1, ?2)")?
+                tx.prepare_cached("INSERT OR REPLACE INTO channel_state VALUES (?1, ?2)")?
                     .execute(params![channel.id, channel.pts])?;
             }
         }

@@ -71,6 +71,9 @@ export function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings 
     showSeconds: false,
     lazyAccounts: false,
     proxyUrl: "",
+    deviceModel: "",
+    systemVersion: "",
+    appVersion: "",
     ...overrides,
   };
 }

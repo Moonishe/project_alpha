@@ -254,58 +254,64 @@ pub async fn copy_deleted_media(
         }
     };
 
-    // Batched fetch in chunks of 100 (grammers get_messages_by_id caps at 100
-    // ids per request); a failed chunk degrades to no network fallback for just
-    // those ids rather than losing the whole batch. Deleted messages are usually
-    // gone server-side, so this is mostly Nones.
-    let mut fetched: Vec<Option<grammers_client::message::Message>> =
-        Vec::with_capacity(misses.len());
-    for chunk in misses.chunks(100) {
+    // Fetch metadata and download in bounded chunks so we never hold a large
+    // Vec<Option<Message>> in memory before acquiring download permits.
+    const MEDIA_COPY_CHUNK: usize = 16;
+    for chunk in misses.chunks(MEDIA_COPY_CHUNK) {
         let batch = crate::download::timed(
             "deleted media metadata",
             crate::download::METADATA_TIMEOUT,
             async { Ok(client.get_messages_by_id(peer, chunk).await?) },
         )
         .await;
-        match batch {
-            Ok(messages) => fetched.extend(messages),
+        let messages = match batch {
+            Ok(messages) => messages,
             Err(err) => {
-                tracing::warn!("deleted media batch fetch failed for {peer_id}: {} ({})", err.message, err.code);
-                fetched.resize(fetched.len() + chunk.len(), None);
-            }
-        }
-    }
-
-    // Bounded workers: download + mark concurrently, capped by the semaphore.
-    let mut tasks = tokio::task::JoinSet::new();
-    for (id, message) in misses.into_iter().zip(fetched) {
-        let Some(message) = message else { continue };
-        let permit = match downloads.clone().acquire_owned().await {
-            Ok(permit) => permit,
-            Err(err) => {
-                tracing::warn!("deleted media download lock failed for {peer_id}: {err}");
-                break;
+                tracing::warn!(
+                    "deleted media batch fetch failed for {peer_id}: {} ({})",
+                    err.message,
+                    err.code
+                );
+                continue;
             }
         };
-        let client = client.clone();
-        let db = Arc::clone(db);
-        let cache_dir = cache_dir.to_path_buf();
-        tasks.spawn(async move {
-            let _permit = permit;
-            let result =
-                preserve_message(&client, &cache_dir, &db, peer, peer_id, id, message).await;
-            (id, result)
-        });
-    }
-    while let Some(joined) = tasks.join_next().await {
-        match joined {
-            Ok((_id, Ok(Some(path)))) => preserved.push(path),
-            Ok((_id, Ok(None))) => {}
-            Ok((id, Err(err))) => tracing::warn!(
-                "deleted media copy failed for {peer_id}/{id}: {} ({})",
-                err.message, err.code
-            ),
-            Err(err) => tracing::warn!("deleted media task failed for {peer_id}: {err}"),
+
+        // Bounded workers: download + mark concurrently, capped by the semaphore.
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut lock_failed = false;
+        for (id, message) in chunk.iter().copied().zip(messages) {
+            let Some(message) = message else { continue };
+            let permit = match downloads.clone().acquire_owned().await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    tracing::warn!("deleted media download lock failed for {peer_id}: {err}");
+                    lock_failed = true;
+                    break;
+                }
+            };
+            let client = client.clone();
+            let db = Arc::clone(db);
+            let cache_dir = cache_dir.to_path_buf();
+            tasks.spawn(async move {
+                let _permit = permit;
+                let result =
+                    preserve_message(&client, &cache_dir, &db, peer, peer_id, id, message).await;
+                (id, result)
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((_id, Ok(Some(path)))) => preserved.push(path),
+                Ok((_id, Ok(None))) => {}
+                Ok((id, Err(err))) => tracing::warn!(
+                    "deleted media copy failed for {peer_id}/{id}: {} ({})",
+                    err.message, err.code
+                ),
+                Err(err) => tracing::warn!("deleted media task failed for {peer_id}: {err}"),
+            }
+        }
+        if lock_failed {
+            break;
         }
     }
     preserved
@@ -373,7 +379,23 @@ async fn preserve_message(
         std::fs::create_dir_all(dir)?;
         // A partial download must never be served as a preserved attachment.
         // Unique per attempt so a concurrent preserve/retry cannot collide.
+        struct PartialGuard<'a> {
+            path: &'a std::path::Path,
+            armed: bool,
+        }
+        impl Drop for PartialGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = std::fs::remove_file(self.path);
+                }
+            }
+        }
+
         let partial = media::unique_partial(&path);
+        let mut partial_guard = PartialGuard {
+            path: &partial,
+            armed: true,
+        };
         let download_client = client.clone();
         let refresh_client = client.clone();
         let download_partial = partial.clone();
@@ -414,11 +436,9 @@ async fn preserve_message(
             },
         )
         .await;
-        if let Err(err) = result {
-            let _ = std::fs::remove_file(&partial);
-            return Err(err);
-        }
+        result?;
         std::fs::rename(&partial, &path)?;
+        partial_guard.armed = false;
     }
 
     mark_preserved(db, &path, peer_id, id)?;

@@ -64,4 +64,16 @@ showSeconds: boolean,
  * A Socks5 proxy every connection goes through, `host:port` (empty:
  * direct connection).
  */
-proxyUrl: string, };
+proxyUrl: string, 
+/**
+ * Custom MTProto `initConnection` device model (empty = grammers default).
+ */
+deviceModel: string, 
+/**
+ * Custom MTProto `initConnection` system version (empty = grammers default).
+ */
+systemVersion: string, 
+/**
+ * Custom MTProto `initConnection` app version (empty = crate version).
+ */
+appVersion: string, };

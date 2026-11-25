@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "visible": false,
         "dragDropEnabled": false,
         "title": "Oxigram",
@@ -22,7 +23,7 @@
         "minHeight": 480,
         "theme": "Dark",
         "backgroundColor": "#0e1621",
-        "additionalBrowserArgs": "--in-process-gpu --disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,MediaRouter,SitePerProcess,IsolateOrigins,site-per-process --use-fake-ui-for-media-stream --js-flags=--max-old-space-size=512 --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,AudioServiceInProcess"
+        "additionalBrowserArgs": "--disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,MediaRouter,SitePerProcess,IsolateOrigins,site-per-process --use-fake-ui-for-media-stream --js-flags=--max-old-space-size=256 --num-raster-threads=2 --disk-cache-size=16777216 --media-cache-size=16777216 --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,AudioServiceInProcess"
       }
     ],
     "security": {

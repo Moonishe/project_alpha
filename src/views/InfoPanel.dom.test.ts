@@ -7,13 +7,18 @@ vi.mock("@tauri-apps/api/core", async () => {
   return mock.tauriCoreMock();
 });
 
-import type { PeerInfo } from "../lib/ipc";
+import { activateAccount, type PeerInfo } from "../lib/ipc";
+import { settings } from "../lib/settings.svelte";
 import { onTestCleanup } from "../lib/test-setup/cleanup";
 import { makeMessage } from "../lib/test-setup/fixtures";
 import { callsOf, deferredInvoke, stubCommand } from "../lib/test-setup/tauri";
 import InfoPanel from "./InfoPanel.svelte";
 
-function makePeerInfo(id: number, media: PeerInfo["media"] = [{ kind: "file", count: 1 }]): PeerInfo {
+function makePeerInfo(
+  id: number,
+  media: PeerInfo["media"] = [{ kind: "file", count: 1 }],
+  overrides: Partial<PeerInfo> = {},
+): PeerInfo {
   return {
     id,
     kind: "user",
@@ -29,6 +34,8 @@ function makePeerInfo(id: number, media: PeerInfo["media"] = [{ kind: "file", co
     inviteLink: null,
     muted: false,
     media,
+    telegramWarnings: null,
+    ...overrides,
   };
 }
 
@@ -74,7 +81,12 @@ function setVisibility(value: "visible" | "hidden"): void {
 }
 
 beforeEach(() => {
+  activateAccount("111");
+  settings.scamRegistryEnabled = false;
+  settings.linkGuardMode = "warn";
+  settings.linkGuardAllowlist = [];
   stubCommand("contact_last_seen", null);
+  stubCommand("scam_registry_lookup", null);
   Object.defineProperty(window, "requestIdleCallback", { configurable: true, value: undefined });
   Object.defineProperty(window, "cancelIdleCallback", { configurable: true, value: undefined });
 });
@@ -225,5 +237,138 @@ describe("InfoPanel stale responses and busy guards", () => {
     pending.resolve("C:/Downloads/peer-7.txt");
     await settle();
     expect(view.container.textContent).not.toContain("Сохранено");
+  });
+});
+
+describe("InfoPanel warnings, Scam Registry, and Link Guard", () => {
+  it("renders distinct Telegram scam and fake indicators when both are true", async () => {
+    stubCommand(
+      "peer_info",
+      makePeerInfo(7, [], { telegramWarnings: { scam: true, fake: true } }),
+    );
+    const view = mountPanel(7);
+    await settle();
+
+    expect(view.container.textContent).toContain("Метка Telegram: Мошенничество (Scam)");
+    expect(view.container.textContent).toContain("Метка Telegram: Фейк (Fake)");
+  });
+
+  it("looks up local Scam Registry only when enabled and routes evidenceUrl via Link Guard", async () => {
+    stubCommand("peer_info", makePeerInfo(7, []));
+    stubCommand("scam_registry_lookup", {
+      userId: "7",
+      sourceId: "scam-db",
+      evidenceUrl: "https://bit.ly/evidence-7",
+      expiresAt: 1_900_000_000,
+    });
+
+    const disabledView = mountPanel(7);
+    await settle();
+    expect(callsOf("scam_registry_lookup")).toHaveLength(0);
+    disabledView.unmount();
+
+    settings.scamRegistryEnabled = true;
+    const enabledView = mountPanel(7);
+    await settle();
+    expect(callsOf("scam_registry_lookup")).toHaveLength(1);
+    expect(enabledView.container.textContent).toContain("Есть запись в scam-db");
+
+    const evidenceBtn = buttonContaining(enabledView.container, "https://bit.ly/evidence-7");
+    evidenceBtn.focus();
+    evidenceBtn.click();
+    await settle();
+
+    const dialog = enabledView.container.querySelector('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    expect(callsOf("open_checked_external_url")).toHaveLength(0);
+
+    buttonContaining(dialog as HTMLElement, "Открыть").click();
+    await settle();
+    expect(callsOf("open_checked_external_url")).toHaveLength(1);
+    expect(callsOf("open_checked_external_url")[0].args[0]).toEqual({
+      url: "https://bit.ly/evidence-7",
+    });
+  });
+
+  it("extracts textUrl entities in Links tab, prompts on mismatch, restores focus, and resets on peer switch", async () => {
+    stubCommand("peer_info", (args: unknown[]) => {
+      const payload = args[0] as { peerId: number };
+      return makePeerInfo(payload.peerId, [{ kind: "link", count: 1 }], {
+        inviteLink: "https://t.me/+invite7",
+      });
+    });
+    stubCommand("shared_media", [
+      makeMessage(10, {
+        text: "Проверьте https://bank.com для входа",
+        entities: [
+          {
+            kind: "textUrl",
+            offset: "Проверьте ".length,
+            length: "https://bank.com".length,
+            target: "https://evil.example/login?utm_source=tg&step=1",
+          },
+        ],
+      }),
+    ]);
+
+    const view = mountPanel(7);
+    await settle();
+    buttonContaining(view.container, "Ссылки").click();
+    await settle();
+
+    const linkBtn = buttonContaining(view.container, "https://bank.com");
+    expect(view.container.textContent).toContain("https://evil.example/login");
+    linkBtn.focus();
+    linkBtn.click();
+    await settle();
+
+    const dialog = view.container.querySelector('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain("evil.example");
+    expect(callsOf("open_checked_external_url")).toHaveLength(0);
+
+    buttonContaining(dialog as HTMLElement, "Отмена").click();
+    await settle();
+    expect(view.container.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(document.activeElement).toBe(linkBtn);
+    expect(callsOf("open_checked_external_url")).toHaveLength(0);
+
+    // Re-open confirmation and switch peer while dialog is open -> resets without opening.
+    linkBtn.click();
+    await settle();
+    expect(view.container.querySelector('[role="alertdialog"]')).not.toBeNull();
+
+    await view.rerender({ peerId: 8 });
+    await settle();
+    expect(view.container.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(callsOf("open_checked_external_url")).toHaveLength(0);
+
+    // Invite link goes through open_checked_external_url when allowed.
+    buttonContaining(view.container, "https://t.me/+invite7").click();
+    await settle();
+    expect(callsOf("open_checked_external_url")).toHaveLength(1);
+    expect(callsOf("open_checked_external_url")[0].args[0]).toEqual({
+      url: "https://t.me/+invite7",
+    });
+  });
+
+  it("respects linkGuardMode and linkGuardAllowlist in InfoPanel", async () => {
+    stubCommand(
+      "peer_info",
+      makePeerInfo(7, [], { inviteLink: "https://bit.ly/safe-invite" }),
+    );
+    settings.linkGuardMode = "warn";
+    settings.linkGuardAllowlist = ["bit.ly"];
+
+    const view = mountPanel(7);
+    await settle();
+    buttonContaining(view.container, "https://bit.ly/safe-invite").click();
+    await settle();
+
+    expect(view.container.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(callsOf("open_checked_external_url")).toHaveLength(1);
+    expect(callsOf("open_checked_external_url")[0].args[0]).toEqual({
+      url: "https://bit.ly/safe-invite",
+    });
   });
 });

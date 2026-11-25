@@ -151,7 +151,7 @@ pub async fn load_dialogs(
             // Official clients hide groups that no longer exist as such. With
             // chat caching on, they are kept instead — archived, readable.
             Ok(Some(dialog))
-                if is_defunct(&dialog) && !tg.settings.get().cache_removed_chats => {}
+                if is_defunct(&dialog) && !cursor.preserve_removed => {}
             Ok(Some(dialog)) => rows.push(dialog_row(&dialog)),
             Ok(None) => {
                 done = true;
@@ -259,6 +259,30 @@ pub async fn history(
     before_id: Option<i32>,
     limit: usize,
 ) -> Result<Vec<MessageRow>, UiError> {
+    history_sync(tg, slot, peer_id, before_id, limit, true).await
+}
+
+/// Warms the local cache with the head history page (`offset_id = None`,
+/// `add_offset = 0`) without calling `load_messages` on removed chats or
+/// returning serialized `MessageRow` values over IPC.
+pub async fn prefetch_history(
+    tg: &Telegram,
+    slot: &str,
+    peer_id: i64,
+    limit: usize,
+) -> Result<(), UiError> {
+    history_sync(tg, Some(slot), peer_id, None, limit, false).await?;
+    Ok(())
+}
+
+async fn history_sync(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    before_id: Option<i32>,
+    limit: usize,
+    load_removed_rows: bool,
+) -> Result<Vec<MessageRow>, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     let limit = limit.clamp(1, MAX_HISTORY_PAGE);
 
@@ -272,7 +296,11 @@ pub async fn history(
     // empty page just means nothing was ever cached.
     let cached = with_db(&handles.db, |conn| {
         if cache::dialog_is_removed(conn, peer_id) {
-            cache::load_messages(conn, peer_id, before_id, limit).map(Some)
+            if load_removed_rows {
+                cache::load_messages(conn, peer_id, before_id, limit).map(Some)
+            } else {
+                Ok(Some(Vec::new()))
+            }
         } else {
             Ok(None)
         }
@@ -608,6 +636,19 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
 /// has a new ID and therefore a new file.
 pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &str) -> Result<String, UiError> {
     let photo: i64 = photo_id.parse().map_err(|_| no_picture())?;
+    if let Some(req_slot) = slot {
+        if tg.is_registered_slot(req_slot)? {
+            let path = tg
+                .cache_dir_for(req_slot)
+                .join("avatars")
+                .join(format!("{peer_id}_{photo}.jpg"));
+            if path.is_file() {
+                // A hit is a use: the thumbnail dirs are LRU-trimmed by mtime.
+                spawn_touch(path.clone());
+                return Ok(path_string(path));
+            }
+        }
+    }
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     let cache_root = tg.cache_dir_for(&handles.slot);
     let path = cache_root
@@ -840,14 +881,6 @@ pub async fn message_file(
                 Err(std::sync::TryLockError::WouldBlock) => return,
             };
             trim_cache(&dir, FILE_CACHE_LIMIT, &keep);
-            // RAM wave 4.2: bound the thumbnail caches on the same pass. Only
-            // these four dirs are ever trimmed; `deleted_media/` is never
-            // enumerated here, so the anti-delete copies cannot be evicted.
-            if let Some(root) = dir.parent() {
-                trim_cache(&root.join("messages"), MESSAGE_CACHE_LIMIT, &keep);
-                trim_cache(&root.join("avatars"), AVATAR_CACHE_LIMIT, &keep);
-                trim_cache(&root.join("emoji"), EMOJI_CACHE_LIMIT, &keep);
-            }
         });
         Ok(path_string(path))
     })
@@ -1117,6 +1150,9 @@ fn trim_cache(dir: &std::path::Path, limit: u64, keep: &std::path::Path) {
         files.push((modified, meta.len(), path));
     }
     let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+    if total <= limit {
+        return;
+    }
     files.sort_by_key(|(modified, _, _)| *modified);
     for (_, len, path) in files {
         if total <= limit {
@@ -1767,6 +1803,14 @@ fn no_file() -> UiError {
     UiError::new("MEDIA_EMPTY", "the file is not available")
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TelegramPeerWarnings {
+    pub scam: bool,
+    pub fake: bool,
+}
+
 /// What the profile panel shows about a chat.
 #[derive(Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -1793,6 +1837,8 @@ pub struct PeerInfo {
     pub muted: bool,
     /// Shared media, files and links in the chat, non-zero counts only.
     pub media: Vec<MediaCount>,
+    /// Official Telegram scam/fake flags on the matched user or channel.
+    pub telegram_warnings: Option<TelegramPeerWarnings>,
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -1835,6 +1881,41 @@ fn invite_link(invite: Option<tl::enums::ExportedChatInvite>) -> Option<String> 
     }
 }
 
+/// Extracts Telegram's official `scam` and `fake` flags for `peer_id` from the
+/// raw TL user/chat vectors returned with a full-peer response.
+pub fn extract_peer_warnings(
+    peer_id: i64,
+    kind: PeerKind,
+    users: &[tl::enums::User],
+    chats: &[tl::enums::Chat],
+) -> Option<TelegramPeerWarnings> {
+    match kind {
+        PeerKind::User => users.iter().find_map(|user| match user {
+            tl::enums::User::User(u)
+                if PeerId::user(u.id).is_some_and(|pid| dialog_id(pid) == peer_id) =>
+            {
+                Some(TelegramPeerWarnings {
+                    scam: u.scam,
+                    fake: u.fake,
+                })
+            }
+            _ => None,
+        }),
+        PeerKind::Channel => chats.iter().find_map(|chat| match chat {
+            tl::enums::Chat::Channel(c)
+                if PeerId::channel(c.id).is_some_and(|pid| dialog_id(pid) == peer_id) =>
+            {
+                Some(TelegramPeerWarnings {
+                    scam: c.scam,
+                    fake: c.fake,
+                })
+            }
+            _ => None,
+        }),
+        PeerKind::Chat => None,
+    }
+}
+
 pub async fn peer_info(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Result<PeerInfo, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     let peer_ref = resolve_peer(&handles, peer_id).await?;
@@ -1872,6 +1953,8 @@ pub async fn peer_info(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Resul
             };
             let (full, counters) = tokio::join!(handles.client.invoke(&request), counters_fut);
             let tl::enums::users::UserFull::Full(full) = full?;
+            extra.telegram_warnings =
+                extract_peer_warnings(peer_id, PeerKind::User, &full.users, &[]);
             let tl::enums::UserFull::Full(user) = full.full_user;
             extra.muted = is_muted(&user.notify_settings);
             extra.common_chats = (user.common_chats_count > 0).then_some(user.common_chats_count);
@@ -1887,6 +1970,8 @@ pub async fn peer_info(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Resul
             };
             let (full, counters) = tokio::join!(handles.client.invoke(&request), counters_fut);
             let tl::enums::messages::ChatFull::Full(full) = full?;
+            extra.telegram_warnings =
+                extract_peer_warnings(peer_id, PeerKind::Chat, &full.users, &full.chats);
             match full.full_chat {
                 ChatFull::Full(chat) => {
                     extra.muted = is_muted(&chat.notify_settings);
@@ -1911,6 +1996,8 @@ pub async fn peer_info(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Resul
             };
             let (full, counters) = tokio::join!(handles.client.invoke(&request), counters_fut);
             let tl::enums::messages::ChatFull::Full(full) = full?;
+            extra.telegram_warnings =
+                extract_peer_warnings(peer_id, PeerKind::Channel, &full.users, &full.chats);
             match full.full_chat {
                 ChatFull::ChannelFull(channel) => {
                     extra.muted = is_muted(&channel.notify_settings);
@@ -1953,6 +2040,7 @@ pub async fn peer_info(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Resul
         invite_link: extra.invite_link,
         muted: extra.muted,
         media,
+        telegram_warnings: extra.telegram_warnings,
     })
 }
 
@@ -1964,6 +2052,7 @@ struct Extra {
     common_chats: Option<i32>,
     invite_link: Option<String>,
     muted: bool,
+    telegram_warnings: Option<TelegramPeerWarnings>,
 }
 
 /// Basic groups that were upgraded to a supergroup, deleted, or left stay in
@@ -2461,6 +2550,10 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         comments,
         replies_count,
         invert_media,
+        forwards: match &message.raw {
+            tl::enums::Message::Message(raw) => raw.forwards.unwrap_or(0),
+            _ => 0,
+        },
     }
 }
 
@@ -2574,6 +2667,518 @@ pub struct DiscussionInfo {
     pub post: Option<MessageRow>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MessageMediaDetailsExport {
+    pub mime_type: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub duration_seconds: Option<i32>,
+    pub size_bytes: Option<i64>,
+    pub codec: Option<String>,
+    pub bitrate: Option<i32>,
+    pub sticker_set_id: Option<String>,
+    pub dc_id: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MessageDetailsExport {
+    pub schema_version: u32,
+    pub peer_id: String,
+    pub message_id: i32,
+    pub sender_id: Option<String>,
+    pub sent_at: i64,
+    pub forwarded_from_sent_at: Option<i64>,
+    pub deletion_observed_at: Option<i64>,
+    pub server_edited_at: Option<i64>,
+    pub forwards: Option<i32>,
+    pub views: Option<i32>,
+    pub media: Option<MessageMediaDetailsExport>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MessageTechnicalDetails {
+    pub peer_id: String,
+    pub message_id: i32,
+    pub server_edited_at: Option<i64>,
+    pub views: Option<i32>,
+    pub forwards: Option<i32>,
+    pub mime_type: Option<String>,
+    pub dc_id: Option<i32>,
+    pub sticker_set_id: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub duration_seconds: Option<i32>,
+    pub size_bytes: Option<i64>,
+    pub codec: Option<String>,
+    pub bitrate: Option<i32>,
+    pub encoder: Option<String>,
+    pub media_kind: String,
+    pub poll_summary: Option<String>,
+    pub service_detail: Option<String>,
+    pub cached_file_available: bool,
+}
+
+/// Builds a sanitized JSON-export DTO strictly from a cached `MessageRow`.
+/// Never includes message text, local paths, access hashes, session keys, or
+/// TTL media metadata.
+pub fn build_message_details_export(row: &MessageRow) -> MessageDetailsExport {
+    let media = if row.ephemeral || row.kind == "text" || row.kind == "service" {
+        None
+    } else {
+        let width = (row.image_w > 0).then_some(row.image_w);
+        let height = (row.image_h > 0).then_some(row.image_h);
+        let duration_seconds = (row.duration > 0).then_some(row.duration);
+        let size_bytes = (row.file_size > 0).then_some(row.file_size);
+        if width.is_none() && height.is_none() && duration_seconds.is_none() && size_bytes.is_none() {
+            None
+        } else {
+            Some(MessageMediaDetailsExport {
+                mime_type: None,
+                width,
+                height,
+                duration_seconds,
+                size_bytes,
+                codec: None,
+                bitrate: None,
+                sticker_set_id: None,
+                dc_id: None,
+            })
+        }
+    };
+    MessageDetailsExport {
+        schema_version: 1,
+        peer_id: row.peer_id.to_string(),
+        message_id: row.id,
+        sender_id: row.sender_id.map(|id| id.to_string()),
+        sent_at: row.date,
+        forwarded_from_sent_at: (row.fwd_date > 0).then_some(row.fwd_date),
+        deletion_observed_at: row.deleted_at,
+        server_edited_at: None,
+        forwards: (row.forwards > 0).then_some(row.forwards),
+        views: None,
+        media,
+    }
+}
+
+/// Returns sanitized technical metadata for export strictly from the local cache.
+pub async fn message_details_export(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<Option<MessageDetailsExport>, UiError> {
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let row = with_db(&handles.db, |conn| {
+        cache::get_message_checked(conn, peer_id, message_id)
+    })?;
+    Ok(row.as_ref().map(build_message_details_export))
+}
+
+fn sticker_set_id_from(stickerset: &tl::enums::InputStickerSet) -> Option<String> {
+    match stickerset {
+        tl::enums::InputStickerSet::Id(id) => Some(id.id.to_string()),
+        tl::enums::InputStickerSet::ShortName(sn) if !sn.short_name.is_empty() => {
+            Some(sn.short_name.clone())
+        }
+        _ => None,
+    }
+}
+
+fn format_poll_summary(
+    quiz: bool,
+    closed: bool,
+    multiple_choice: bool,
+    option_count: usize,
+    total_voters: Option<i32>,
+) -> String {
+    let mut parts = vec![if quiz { "викторина" } else { "опрос" }.to_owned()];
+    if closed {
+        parts.push("закрыт".to_owned());
+    }
+    if multiple_choice {
+        parts.push("несколько вариантов".to_owned());
+    }
+    parts.push(format!("вариантов: {option_count}"));
+    if let Some(voters) = total_voters {
+        parts.push(format!("голосов: {voters}"));
+    }
+    parts.join(", ")
+}
+
+fn format_service_detail(action: &tl::enums::MessageAction) -> String {
+    use tl::enums::MessageAction as Action;
+    match action {
+        Action::ChatCreate(a) => format!("chat_create: {}", a.title),
+        Action::ChannelCreate(a) => format!("channel_create: {}", a.title),
+        Action::ChatEditTitle(a) => format!("chat_edit_title: {}", a.title),
+        Action::ChatEditPhoto(_) => "chat_edit_photo".to_owned(),
+        Action::ChatDeletePhoto => "chat_delete_photo".to_owned(),
+        Action::ChatAddUser(_) => "chat_add_user".to_owned(),
+        Action::ChatDeleteUser(_) => "chat_delete_user".to_owned(),
+        Action::ChatJoinedByLink(_) => "chat_joined_by_link".to_owned(),
+        Action::ChatJoinedByRequest => "chat_joined_by_request".to_owned(),
+        Action::ChatMigrateTo(_) => "chat_migrate_to".to_owned(),
+        Action::ChannelMigrateFrom(_) => "channel_migrate_from".to_owned(),
+        Action::PinMessage => "pin_message".to_owned(),
+        Action::HistoryClear => "history_clear".to_owned(),
+        Action::PhoneCall(a) => {
+            if a.video { "video_call" } else { "phone_call" }.to_owned()
+        }
+        Action::ContactSignUp => "contact_sign_up".to_owned(),
+        Action::ScreenshotTaken => "screenshot_taken".to_owned(),
+        Action::GroupCall(_) | Action::GroupCallScheduled(_) | Action::InviteToGroupCall(_) => {
+            "group_call".to_owned()
+        }
+        Action::TopicCreate(a) => format!("topic_create: {}", a.title),
+        Action::CustomAction(a) if !a.message.is_empty() => a.message.clone(),
+        _ => "service".to_owned(),
+    }
+}
+
+fn compute_bitrate(size_bytes: Option<i64>, duration_seconds: Option<i32>) -> Option<i32> {
+    let size = size_bytes.filter(|&s| s > 0)?;
+    let dur = duration_seconds.filter(|&d| d > 0)?;
+    size.checked_mul(8)
+        .and_then(|bits| i32::try_from(bits / i64::from(dur)).ok())
+        .filter(|&b| b > 0)
+}
+
+/// Maps optional live TL message data and optional cached `MessageRow` into
+/// `MessageTechnicalDetails` without inventing zero values for missing fields.
+pub fn map_tl_technical_details(
+    peer_id: i64,
+    message_id: i32,
+    tl_message: Option<&tl::enums::Message>,
+    cached_row: Option<&MessageRow>,
+) -> Option<MessageTechnicalDetails> {
+    if cached_row.is_none() && matches!(tl_message, None | Some(tl::enums::Message::Empty(_))) {
+        return None;
+    }
+
+    let mut server_edited_at = None;
+    let mut views = None;
+    let mut forwards = cached_row.and_then(|r| (r.forwards > 0).then_some(r.forwards));
+    let mut mime_type = None;
+    let mut dc_id = None;
+    let mut sticker_set_id = None;
+    let mut width = cached_row.and_then(|r| (!r.ephemeral && r.image_w > 0).then_some(r.image_w));
+    let mut height = cached_row.and_then(|r| (!r.ephemeral && r.image_h > 0).then_some(r.image_h));
+    let mut duration_seconds =
+        cached_row.and_then(|r| (!r.ephemeral && r.duration > 0).then_some(r.duration));
+    let mut size_bytes =
+        cached_row.and_then(|r| (!r.ephemeral && r.file_size > 0).then_some(r.file_size));
+    let mut codec = None;
+    let mut media_kind = cached_row
+        .map(|r| r.kind.clone())
+        .unwrap_or_else(|| "text".to_owned());
+    let mut poll_summary = cached_row.and_then(|r| {
+        r.poll.as_ref().map(|p| {
+            format_poll_summary(
+                p.quiz,
+                p.closed,
+                p.multiple_choice,
+                p.answers.len(),
+                (p.total_voters > 0).then_some(p.total_voters),
+            )
+        })
+    });
+    let mut service_detail = cached_row
+        .filter(|r| r.kind == "service" && !r.text.is_empty())
+        .map(|r| r.text.clone());
+
+    match tl_message {
+        Some(tl::enums::Message::Message(m)) => {
+            server_edited_at = if m.edit_hide {
+                None
+            } else {
+                m.edit_date.map(i64::from)
+            };
+            views = m.views;
+            forwards = m.forwards;
+            match m.media.as_ref() {
+                None | Some(tl::enums::MessageMedia::Empty) => {
+                    media_kind = "text".to_owned();
+                }
+                Some(tl::enums::MessageMedia::WebPage(_)) => {
+                    media_kind = if m.message.is_empty() {
+                        "media".to_owned()
+                    } else {
+                        "text".to_owned()
+                    };
+                }
+                Some(tl::enums::MessageMedia::Photo(p)) => {
+                    media_kind = "photo".to_owned();
+                    if p.ttl_seconds.is_none() {
+                        if let Some(tl::enums::Photo::Photo(photo)) = &p.photo {
+                            dc_id = Some(photo.dc_id);
+                            mime_type = Some("image/jpeg".to_owned());
+                            let best = photo
+                                .sizes
+                                .iter()
+                                .filter_map(|sz| match sz {
+                                    tl::enums::PhotoSize::Size(s) => {
+                                        Some((s.w, s.h, i64::from(s.size)))
+                                    }
+                                    tl::enums::PhotoSize::Progressive(s) => Some((
+                                        s.w,
+                                        s.h,
+                                        s.sizes.iter().max().copied().map(i64::from).unwrap_or(0),
+                                    )),
+                                    _ => None,
+                                })
+                                .max_by_key(|(w, h, _)| (*w).max(*h));
+                            if let Some((w, h, sz)) = best {
+                                if w > 0 {
+                                    width = Some(w);
+                                }
+                                if h > 0 {
+                                    height = Some(h);
+                                }
+                                if sz > 0 {
+                                    size_bytes = Some(sz);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(tl::enums::MessageMedia::Document(d)) => {
+                    let info = media::document_info_with(d, false, None);
+                    media_kind = info.kind.to_owned();
+                    if d.ttl_seconds.is_none() {
+                        if let Some(tl::enums::Document::Document(doc)) = &d.document {
+                            if !doc.mime_type.is_empty() {
+                                mime_type = Some(doc.mime_type.clone());
+                            }
+                            dc_id = Some(doc.dc_id);
+                            if doc.size > 0 {
+                                size_bytes = Some(doc.size);
+                            }
+                            let mut attr_w = None;
+                            let mut attr_h = None;
+                            for attr in &doc.attributes {
+                                match attr {
+                                    tl::enums::DocumentAttribute::Video(v) => {
+                                        if v.w > 0 {
+                                            attr_w = Some(v.w);
+                                        }
+                                        if v.h > 0 {
+                                            attr_h = Some(v.h);
+                                        }
+                                        if v.duration > 0.0 {
+                                            duration_seconds = Some(v.duration.round() as i32);
+                                        }
+                                        if let Some(vc) = &v.video_codec {
+                                            if !vc.is_empty() {
+                                                codec = Some(vc.clone());
+                                            }
+                                        }
+                                    }
+                                    tl::enums::DocumentAttribute::Audio(a) => {
+                                        if a.duration > 0 {
+                                            duration_seconds = Some(a.duration);
+                                        }
+                                    }
+                                    tl::enums::DocumentAttribute::ImageSize(sz) => {
+                                        if attr_w.is_none() && sz.w > 0 {
+                                            attr_w = Some(sz.w);
+                                        }
+                                        if attr_h.is_none() && sz.h > 0 {
+                                            attr_h = Some(sz.h);
+                                        }
+                                    }
+                                    tl::enums::DocumentAttribute::Sticker(st) => {
+                                        sticker_set_id = sticker_set_id_from(&st.stickerset);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Some(w) = attr_w {
+                                width = Some(w);
+                            }
+                            if let Some(h) = attr_h {
+                                height = Some(h);
+                            }
+                        }
+                    }
+                }
+                Some(tl::enums::MessageMedia::Poll(p)) => {
+                    media_kind = "poll".to_owned();
+                    let tl::enums::Poll::Poll(poll) = &p.poll;
+                    let tl::enums::PollResults::Results(results) = &p.results;
+                    poll_summary = Some(format_poll_summary(
+                        poll.quiz,
+                        poll.closed,
+                        poll.multiple_choice,
+                        poll.answers.len(),
+                        results.total_voters,
+                    ));
+                }
+                Some(tl::enums::MessageMedia::Contact(_)) => {
+                    media_kind = "contact".to_owned();
+                }
+                Some(
+                    tl::enums::MessageMedia::Geo(_)
+                    | tl::enums::MessageMedia::GeoLive(_)
+                    | tl::enums::MessageMedia::Venue(_),
+                ) => {
+                    media_kind = "location".to_owned();
+                }
+                Some(tl::enums::MessageMedia::Dice(_)) => {
+                    media_kind = "dice".to_owned();
+                }
+                Some(other) => {
+                    media_kind = media::describe_raw_media(other).kind.to_owned();
+                }
+            }
+        }
+        Some(tl::enums::Message::Service(s)) => {
+            media_kind = "service".to_owned();
+            service_detail = Some(format_service_detail(&s.action));
+        }
+        Some(tl::enums::Message::Empty(_)) | None => {}
+    }
+
+    let bitrate = compute_bitrate(size_bytes, duration_seconds);
+
+    Some(MessageTechnicalDetails {
+        peer_id: peer_id.to_string(),
+        message_id,
+        server_edited_at,
+        views,
+        forwards,
+        mime_type,
+        dc_id,
+        sticker_set_id,
+        width,
+        height,
+        duration_seconds,
+        size_bytes,
+        codec,
+        bitrate,
+        encoder: None,
+        media_kind,
+        poll_summary,
+        service_detail,
+        cached_file_available: false,
+    })
+}
+
+fn find_cached_media_file(
+    tg: &Telegram,
+    slot: &str,
+    peer_id: i64,
+    message_id: i32,
+    cached_row: Option<&MessageRow>,
+) -> Option<PathBuf> {
+    if let Some(media_path) = cached_row.and_then(|r| r.media_path.as_deref()) {
+        let p = PathBuf::from(media_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let dir = tg.cache_dir_for(slot).join("files");
+    for ext in ["mp4", "webm", "ogg", "mp3", "m4a", "jpg"] {
+        let p = dir.join(format!("{peer_id}_{message_id}.{ext}"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Returns technical metadata for a message by combining the local cache, a
+/// best-effort live TL lookup, and bounded header/trailer inspection of any
+/// media file already present on disk (never triggers a download).
+pub async fn message_technical_details(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<Option<MessageTechnicalDetails>, UiError> {
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let cached_row = with_db(&handles.db, |conn| {
+        cache::get_message_checked(conn, peer_id, message_id)
+    })?;
+
+    let tl_message = match resolve_peer(&handles, peer_id).await {
+        Ok(peer) => {
+            match crate::download::timed(
+                "message technical details",
+                crate::download::METADATA_TIMEOUT,
+                async { Ok(handles.client.get_messages_by_id(peer, &[message_id]).await?) },
+            )
+            .await
+            {
+                Ok(msgs) => msgs.into_iter().next().flatten().map(|m| m.raw),
+                Err(_) => None,
+            }
+        }
+        Err(_) => None,
+    };
+
+    let Some(mut details) =
+        map_tl_technical_details(peer_id, message_id, tl_message.as_ref(), cached_row.as_ref())
+    else {
+        return Ok(None);
+    };
+
+    let tl_ephemeral = matches!(
+        tl_message.as_ref(),
+        Some(tl::enums::Message::Message(m))
+            if matches!(
+                m.media.as_ref(),
+                Some(tl::enums::MessageMedia::Photo(p)) if p.ttl_seconds.is_some()
+            ) || matches!(
+                m.media.as_ref(),
+                Some(tl::enums::MessageMedia::Document(d)) if d.ttl_seconds.is_some()
+            )
+    );
+    let is_ephemeral = cached_row.as_ref().is_some_and(|r| r.ephemeral) || tl_ephemeral;
+    if is_ephemeral {
+        details.cached_file_available = false;
+    } else {
+        let local_file =
+            find_cached_media_file(tg, &handles.slot, peer_id, message_id, cached_row.as_ref());
+        details.cached_file_available = local_file.is_some();
+        if let Some(path) = local_file {
+            let should_inspect = matches!(
+                details.media_kind.as_str(),
+                "video" | "round" | "gif" | "audio" | "voice"
+            );
+            if should_inspect {
+                let cached_name = cached_row
+                    .as_ref()
+                    .map(|r| r.file_name.clone())
+                    .unwrap_or_default();
+                if let Ok(Ok(report)) = tokio::task::spawn_blocking(move || {
+                    crate::round_inspect::inspect_cached_file_sync(&path, cached_name)
+                })
+                .await
+                {
+                    if details.encoder.is_none() {
+                        details.encoder = report.encoder;
+                    }
+                    if details.size_bytes.is_none() && report.file_size > 0 {
+                        details.size_bytes = Some(report.file_size);
+                    }
+                    if details.bitrate.is_none() {
+                        details.bitrate =
+                            compute_bitrate(details.size_bytes, details.duration_seconds);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some(details))
+}
+
 fn chat_photo_id(photo: &tl::enums::ChatPhoto) -> Option<String> {
     match photo {
         tl::enums::ChatPhoto::Photo(p) => Some(p.photo_id.to_string()),
@@ -2581,7 +3186,7 @@ fn chat_photo_id(photo: &tl::enums::ChatPhoto) -> Option<String> {
     }
 }
 
-fn peer_lookup_maps(
+pub(crate) fn peer_lookup_maps(
     users: &[tl::enums::User],
     chats: &[tl::enums::Chat],
 ) -> std::collections::HashMap<i64, (String, Option<String>)> {
@@ -2788,7 +3393,7 @@ fn photo_stripped_thumb(photo: &tl::types::MessageMediaPhoto) -> Option<String> 
     })
 }
 
-fn raw_message_row(
+pub(crate) fn raw_message_row(
     raw_msg: &tl::enums::Message,
     peer_id: i64,
     peers: &std::collections::HashMap<i64, (String, Option<String>)>,
@@ -2923,10 +3528,11 @@ fn raw_message_row(
         comments,
         replies_count,
         invert_media: m.invert_media,
+        forwards: m.forwards.unwrap_or(0),
     })
 }
 
-async fn cache_raw_peers(
+pub(crate) async fn cache_raw_peers(
     handles: &Handles,
     users: &[tl::enums::User],
     chats: &[tl::enums::Chat],
@@ -3009,6 +3615,295 @@ pub async fn get_replies(
         .iter()
         .filter_map(|msg| raw_message_row(msg, peer_id, &peers))
         .collect())
+}
+
+/// One contact's birthday entry from `contacts.getBirthdays`.
+#[derive(Clone, Debug, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BirthdayEntry {
+    pub peer_id: i64,
+    pub name: String,
+    pub photo_id: Option<String>,
+    pub day: i32,
+    pub month: i32,
+    pub year: Option<i32>,
+}
+
+const BIRTHDAY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+type BirthdayCacheMap = std::collections::HashMap<String, (u64, std::time::Instant, Vec<BirthdayEntry>)>;
+
+fn birthday_cache() -> &'static std::sync::Mutex<BirthdayCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BirthdayCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Clears any cached birthday entries for `slot` (e.g. on account logout).
+pub fn clear_birthday_cache(slot: &str) {
+    let mut cache = birthday_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.remove(slot);
+}
+
+/// Fetches contact birthdays from Telegram's `contacts.getBirthdays` with a 6h
+/// per-account in-memory TTL cache. Returns an empty list on RPC errors instead
+/// of crawling individual profiles.
+pub async fn upcoming_birthdays(
+    tg: &Telegram,
+    slot: Option<&str>,
+) -> Result<Vec<BirthdayEntry>, UiError> {
+    let handles = match crate::actions::handles_for_action(tg, slot).await {
+        Ok(h) => h,
+        Err(err) if err.code == "SLOT_INVALID" => return Err(err),
+        Err(_) => return Ok(Vec::new()),
+    };
+
+    {
+        let cache = birthday_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((gen_seq, fetched_at, entries)) = cache.get(&handles.slot) {
+            if *gen_seq == handles.generation && fetched_at.elapsed() < BIRTHDAY_CACHE_TTL {
+                return Ok(entries.clone());
+            }
+        }
+    }
+
+    let request = tl::functions::contacts::GetBirthdays {};
+    let tl::enums::contacts::ContactBirthdays::Birthdays(found) =
+        match handles.client.invoke(&request).await {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::debug!("upcoming_birthdays failed: {err}");
+                return Ok(Vec::new());
+            }
+        };
+
+    cache_raw_peers(&handles, &found.users, &[]).await;
+
+    let mut users_by_id = std::collections::HashMap::with_capacity(found.users.len());
+    for user in &found.users {
+        if let tl::enums::User::User(u) = user {
+            if u.deleted {
+                continue;
+            }
+            let name = [u.first_name.as_deref(), u.last_name.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let photo_id = match &u.photo {
+                Some(tl::enums::UserProfilePhoto::Photo(photo)) => {
+                    Some(photo.photo_id.to_string())
+                }
+                _ => None,
+            };
+            users_by_id.insert(u.id, (name, photo_id));
+        }
+    }
+
+    let mut entries = Vec::with_capacity(found.contacts.len());
+    for contact in found.contacts {
+        let tl::enums::ContactBirthday::Birthday(cb) = contact;
+        let Some(peer) = PeerId::user(cb.contact_id) else {
+            continue;
+        };
+        let tl::enums::Birthday::Birthday(bday) = cb.birthday;
+        let (name, photo_id) = users_by_id
+            .get(&cb.contact_id)
+            .cloned()
+            .unwrap_or_else(|| (String::new(), None));
+        entries.push(BirthdayEntry {
+            peer_id: dialog_id(peer),
+            name,
+            photo_id,
+            day: bday.day,
+            month: bday.month,
+            year: bday.year,
+        });
+    }
+
+    {
+        let mut cache = birthday_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            handles.slot.clone(),
+            (handles.generation, std::time::Instant::now(), entries.clone()),
+        );
+    }
+
+    Ok(entries)
+}
+
+/// Active Telegram authorization metadata for the current session.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SessionDeviceInfo {
+    pub device_model: String,
+    pub platform: String,
+    pub system_version: String,
+    pub app_name: String,
+    pub app_version: String,
+    pub country: String,
+}
+
+/// Returns the device/app metadata for the currently active Telegram session.
+pub async fn current_session_device(
+    tg: &Telegram,
+    slot: Option<&str>,
+) -> Result<SessionDeviceInfo, UiError> {
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let tl::enums::account::Authorizations::Authorizations(auths) = handles
+        .client
+        .invoke(&tl::functions::account::GetAuthorizations {})
+        .await?;
+    for auth in auths.authorizations {
+        let tl::enums::Authorization::Authorization(a) = auth;
+        if a.current {
+            return Ok(SessionDeviceInfo {
+                device_model: a.device_model,
+                platform: a.platform,
+                system_version: a.system_version,
+                app_name: a.app_name,
+                app_version: a.app_version,
+                country: a.country,
+            });
+        }
+    }
+    Err(UiError::new(
+        "NOT_FOUND",
+        "current session authorization not found",
+    ))
+}
+
+/// One member row returned by the `@all` group/supergroup scanner.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GroupMemberRow {
+    pub id: i64,
+    pub username: Option<String>,
+    pub first_name: String,
+    pub last_name: String,
+    pub is_bot: bool,
+    pub is_self: bool,
+}
+
+fn map_group_member(user: &tl::enums::User) -> Option<GroupMemberRow> {
+    let tl::enums::User::User(u) = user else {
+        return None;
+    };
+    if u.deleted {
+        return None;
+    }
+    let username = u.username.clone().or_else(|| {
+        u.usernames.as_ref().and_then(|list| {
+            list.iter().find_map(|item| {
+                let tl::enums::Username::Username(un) = item;
+                un.active.then(|| un.username.clone())
+            })
+        })
+    });
+    Some(GroupMemberRow {
+        id: u.id,
+        username,
+        first_name: u.first_name.clone().unwrap_or_default(),
+        last_name: u.last_name.clone().unwrap_or_default(),
+        is_bot: u.bot,
+        is_self: u.is_self,
+    })
+}
+
+/// Scans members of a basic group or supergroup/channel for `@all` mentions.
+pub async fn group_members(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    limit: Option<usize>,
+) -> Result<Vec<GroupMemberRow>, UiError> {
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let peer_ref = resolve_peer(&handles, peer_id).await?;
+    let max_members = limit.unwrap_or(500).min(1000);
+
+    match peer_ref.id.kind() {
+        PeerKind::User => Ok(Vec::new()),
+        PeerKind::Chat => {
+            let request = tl::functions::messages::GetFullChat {
+                chat_id: peer_ref.id.bare_id().unwrap_or_default(),
+            };
+            let tl::enums::messages::ChatFull::Full(full) =
+                handles.client.invoke(&request).await?;
+            let mut seen = std::collections::HashSet::with_capacity(full.users.len());
+            let mut members = Vec::with_capacity(full.users.len().min(max_members));
+            for user in &full.users {
+                if let Some(row) = map_group_member(user) {
+                    if seen.insert(row.id) {
+                        members.push(row);
+                        if members.len() >= max_members {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(members)
+        }
+        PeerKind::Channel => {
+            let mut seen = std::collections::HashSet::new();
+            let mut members = Vec::new();
+            let mut offset: i32 = 0;
+
+            while members.len() < max_members {
+                let request = tl::functions::channels::GetParticipants {
+                    channel: (&peer_ref).into(),
+                    filter: tl::enums::ChannelParticipantsFilter::ChannelParticipantsRecent,
+                    offset,
+                    limit: 200,
+                    hash: 0,
+                };
+                let page = match handles.client.invoke(&request).await {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if matches!(
+                            &err,
+                            grammers_client::InvocationError::Rpc(rpc)
+                                if matches!(
+                                    rpc.name.as_str(),
+                                    "FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT" | "SLOWMODE_WAIT"
+                                )
+                        ) {
+                            tracing::warn!("group_members stopped on flood wait: {err}");
+                            break;
+                        }
+                        return Err(err.into());
+                    }
+                };
+                let tl::enums::channels::ChannelParticipants::Participants(p) = page else {
+                    break;
+                };
+                let page_len = p.participants.len();
+                if page_len == 0 || p.users.is_empty() {
+                    break;
+                }
+                for user in &p.users {
+                    if let Some(row) = map_group_member(user) {
+                        if seen.insert(row.id) {
+                            members.push(row);
+                            if members.len() >= max_members {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if members.len() >= max_members || page_len < 200 {
+                    break;
+                }
+                offset += page_len as i32;
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+
+            Ok(members)
+        }
+    }
 }
 
 /// Whether a read receipt may be sent for `peer_id`: ghost mode keeps the
@@ -3339,6 +4234,45 @@ mod cache_tests {
         // A high limit means no LRU eviction; the stale .part is reclaimed by age.
         trim_cache(&dir, 1000, &dir.join("none"));
         assert!(!abandoned.exists(), "an abandoned .part is reclaimed by age");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trim_cache_skips_deletion_when_within_or_at_limit() {
+        let dir = std::env::temp_dir().join(format!("oxigram-trim-under-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), [0u8; 10]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("b"), [0u8; 15]).unwrap();
+
+        // Exactly at budget (25 == 25) and under budget (25 < 100): neither
+        // should sort or delete any entries, even when `keep` is absent.
+        trim_cache(&dir, 25, &dir.join("none"));
+        assert!(dir.join("a").exists());
+        assert!(dir.join("b").exists());
+
+        trim_cache(&dir, 100, &dir.join("none"));
+        assert!(dir.join("a").exists());
+        assert!(dir.join("b").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trim_cache_deletes_oldest_entries_when_over_budget() {
+        let dir = std::env::temp_dir().join(format!("oxigram-trim-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["oldest", "middle", "newest"] {
+            std::fs::write(dir.join(name), [0u8; 10]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // 30 bytes > 20 byte budget: evicts only the oldest 10-byte entry.
+        trim_cache(&dir, 20, &dir.join("newest"));
+        assert!(!dir.join("oldest").exists());
+        assert!(dir.join("middle").exists());
+        assert!(dir.join("newest").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -4079,5 +5013,481 @@ mod read_outbox_tests {
         assert_eq!(sticker_row.kind, "sticker");
         assert_eq!(sticker_row.image_w, 512);
         assert_eq!(sticker_row.image_h, 512);
+    }
+
+    fn base_cached_row(peer_id: i64, id: i32) -> crate::store::chats::MessageRow {
+        crate::store::chats::MessageRow {
+            id,
+            peer_id,
+            sender_id: Some(9007199254740993123_i64),
+            sender_name: "Secret Sender".into(),
+            date: 1700000000,
+            text: "secret message body".into(),
+            kind: "text".into(),
+            outgoing: false,
+            edited: false,
+            image_w: 0,
+            image_h: 0,
+            file_name: String::new(),
+            file_size: 0,
+            playable: false,
+            duration: 0,
+            grouped_id: None,
+            reactions: Vec::new(),
+            reply_to_id: None,
+            entities: Vec::new(),
+            web: None,
+            deleted: false,
+            deleted_at: None,
+            media_path: None,
+            ephemeral: false,
+            stripped: None,
+            fwd_name: String::new(),
+            fwd_date: 0,
+            poll: None,
+            comments: false,
+            replies_count: 0,
+            invert_media: false,
+            forwards: 0,
+        }
+    }
+
+    #[test]
+    fn message_technical_details_old_cache_row_without_tl() {
+        let mut row = base_cached_row(42, 7);
+        row.kind = "photo".into();
+        row.edited = true;
+        row.image_w = 800;
+        row.image_h = 600;
+        row.file_size = 4096;
+        row.forwards = 0;
+
+        let details = super::map_tl_technical_details(42, 7, None, Some(&row)).unwrap();
+        assert_eq!(details.peer_id, "42");
+        assert_eq!(details.message_id, 7);
+        assert_eq!(details.server_edited_at, None);
+        assert_eq!(details.views, None);
+        assert_eq!(details.forwards, None);
+        assert_eq!(details.mime_type, None);
+        assert_eq!(details.dc_id, None);
+        assert_eq!(details.width, Some(800));
+        assert_eq!(details.height, Some(600));
+        assert_eq!(details.size_bytes, Some(4096));
+        assert_eq!(details.media_kind, "photo");
+        assert!(!details.cached_file_available);
+    }
+
+    #[test]
+    fn message_technical_details_respects_edit_hide_and_ignores_ttl() {
+        use grammers_client::tl;
+        let user_peer: tl::enums::Peer = tl::types::PeerUser { user_id: 42 }.into();
+        let mut hidden = test_raw_msg(10, Some(user_peer.clone()), user_peer.clone(), "hi", None);
+        if let tl::enums::Message::Message(ref mut m) = hidden {
+            m.edit_date = Some(1700000500);
+            m.edit_hide = true;
+            m.ttl_period = Some(60);
+        }
+        let d_hidden = super::map_tl_technical_details(42, 10, Some(&hidden), None).unwrap();
+        assert_eq!(d_hidden.server_edited_at, None);
+
+        let mut visible = test_raw_msg(11, Some(user_peer.clone()), user_peer, "hi", None);
+        if let tl::enums::Message::Message(ref mut m) = visible {
+            m.edit_date = Some(1700000500);
+            m.edit_hide = false;
+            m.views = Some(15);
+            m.forwards = Some(3);
+            m.ttl_period = Some(60);
+        }
+        let d_visible = super::map_tl_technical_details(42, 11, Some(&visible), None).unwrap();
+        assert_eq!(d_visible.server_edited_at, Some(1700000500));
+        assert_eq!(d_visible.views, Some(15));
+        assert_eq!(d_visible.forwards, Some(3));
+    }
+
+    #[test]
+    fn message_technical_details_without_media_leaves_media_fields_none() {
+        use grammers_client::tl;
+        let user_peer: tl::enums::Peer = tl::types::PeerUser { user_id: 42 }.into();
+        let msg = test_raw_msg(12, Some(user_peer.clone()), user_peer, "plain", None);
+        let details = super::map_tl_technical_details(42, 12, Some(&msg), None).unwrap();
+        assert_eq!(details.media_kind, "text");
+        assert_eq!(details.mime_type, None);
+        assert_eq!(details.dc_id, None);
+        assert_eq!(details.width, None);
+        assert_eq!(details.height, None);
+        assert_eq!(details.duration_seconds, None);
+        assert_eq!(details.size_bytes, None);
+        assert_eq!(details.codec, None);
+        assert_eq!(details.bitrate, None);
+        assert_eq!(details.sticker_set_id, None);
+        assert_eq!(details.poll_summary, None);
+        assert_eq!(details.service_detail, None);
+    }
+
+    #[test]
+    fn message_technical_details_poll_and_document_metadata() {
+        use grammers_client::tl;
+        let user_peer: tl::enums::Peer = tl::types::PeerUser { user_id: 42 }.into();
+        let poll_msg = test_raw_msg(
+            13,
+            Some(user_peer.clone()),
+            user_peer.clone(),
+            "",
+            Some(tl::enums::MessageMedia::Poll(Box::new(tl::types::MessageMediaPoll {
+                poll: tl::enums::Poll::Poll(tl::types::Poll {
+                    id: 999,
+                    closed: false,
+                    public_voters: false,
+                    multiple_choice: false,
+                    quiz: true,
+                    open_answers: false,
+                    revoting_disabled: false,
+                    shuffle_answers: false,
+                    hide_results_until_close: false,
+                    creator: false,
+                    subscribers_only: false,
+                    question: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
+                        text: "Q?".into(),
+                        entities: vec![],
+                    }),
+                    answers: vec![tl::enums::PollAnswer::Answer(tl::types::PollAnswer {
+                        text: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
+                            text: "A".into(),
+                            entities: vec![],
+                        }),
+                        option: vec![1],
+                        media: None,
+                        added_by: None,
+                        date: None,
+                    })],
+                    close_period: None,
+                    close_date: None,
+                    countries_iso2: None,
+                    hash: 0,
+                }),
+                results: tl::enums::PollResults::Results(Box::new(tl::types::PollResults {
+                    min: false,
+                    has_unread_votes: false,
+                    can_view_stats: false,
+                    results: None,
+                    total_voters: Some(12),
+                    recent_voters: None,
+                    solution: None,
+                    solution_entities: None,
+                    solution_media: None,
+                })),
+                attached_media: None,
+            }))),
+        );
+        let poll_details = super::map_tl_technical_details(42, 13, Some(&poll_msg), None).unwrap();
+        assert_eq!(poll_details.media_kind, "poll");
+        let summary = poll_details.poll_summary.unwrap();
+        assert!(summary.contains("викторина"));
+        assert!(summary.contains("вариантов: 1"));
+        assert!(summary.contains("голосов: 12"));
+
+        let sticker_doc = tl::types::Document {
+            id: 10,
+            access_hash: 987654321,
+            file_reference: vec![1],
+            date: 100,
+            mime_type: "video/webm".into(),
+            size: 16000,
+            thumbs: None,
+            video_thumbs: None,
+            dc_id: 4,
+            attributes: vec![
+                tl::enums::DocumentAttribute::Sticker(tl::types::DocumentAttributeSticker {
+                    mask: false,
+                    alt: "🙂".into(),
+                    stickerset: tl::enums::InputStickerSet::Id(tl::types::InputStickerSetId {
+                        id: i64::MAX,
+                        access_hash: 555555,
+                    }),
+                    mask_coords: None,
+                }),
+                tl::enums::DocumentAttribute::Video(tl::types::DocumentAttributeVideo {
+                    round_message: false,
+                    supports_streaming: true,
+                    nosound: true,
+                    preload_prefix_size: None,
+                    duration: 4.0,
+                    w: 512,
+                    h: 512,
+                    video_start_ts: None,
+                    video_codec: Some("vp9".into()),
+                }),
+            ],
+        };
+        let sticker_msg = test_raw_msg(
+            14,
+            Some(user_peer.clone()),
+            user_peer,
+            "",
+            Some(tl::enums::MessageMedia::Document(tl::types::MessageMediaDocument {
+                nopremium: false,
+                spoiler: false,
+                video: false,
+                round: false,
+                voice: false,
+                document: Some(tl::enums::Document::Document(sticker_doc)),
+                alt_documents: None,
+                ttl_seconds: None,
+                video_cover: None,
+                video_timestamp: None,
+            })),
+        );
+        let sticker_details =
+            super::map_tl_technical_details(42, 14, Some(&sticker_msg), None).unwrap();
+        assert_eq!(sticker_details.media_kind, "sticker");
+        assert_eq!(sticker_details.mime_type.as_deref(), Some("video/webm"));
+        assert_eq!(sticker_details.dc_id, Some(4));
+        assert_eq!(sticker_details.sticker_set_id, Some(i64::MAX.to_string()));
+        assert_eq!(sticker_details.codec.as_deref(), Some("vp9"));
+        assert_eq!(sticker_details.bitrate, Some(32000));
+    }
+
+    #[test]
+    fn message_technical_details_preserves_64_bit_id_precision_and_export_sanitization() {
+        let large_channel_id = -1009007199254740993_i64;
+        let mut row = base_cached_row(large_channel_id, 55);
+        row.sender_id = Some(i64::MAX);
+        row.kind = "video".into();
+        row.image_w = 640;
+        row.image_h = 480;
+        row.file_size = 50000;
+        row.duration = 10;
+        row.file_name = "secret_clip.mp4".into();
+        row.media_path = Some("C:/Users/Me/secret_clip.mp4".into());
+        row.deleted_at = Some(1700001000);
+        row.fwd_date = 1699999000;
+        row.forwards = 5;
+
+        let tech = super::map_tl_technical_details(large_channel_id, 55, None, Some(&row)).unwrap();
+        assert_eq!(tech.peer_id, large_channel_id.to_string());
+
+        let export = super::build_message_details_export(&row);
+        assert_eq!(export.schema_version, 1);
+        assert_eq!(export.peer_id, large_channel_id.to_string());
+        assert_eq!(export.sender_id, Some(i64::MAX.to_string()));
+        assert_eq!(export.deletion_observed_at, Some(1700001000));
+        assert_eq!(export.forwarded_from_sent_at, Some(1699999000));
+        assert_eq!(export.forwards, Some(5));
+        assert!(export.media.is_some());
+        let json = serde_json::to_string(&export).unwrap();
+        assert!(!json.contains("secret message body"));
+        assert!(!json.contains("Secret Sender"));
+        assert!(!json.contains("secret_clip.mp4"));
+        assert!(!json.contains("mediaPath"));
+        assert!(!json.contains("accessHash"));
+        assert!(!json.contains("sessionKey"));
+
+        // Ephemeral (TTL) rows must omit media completely from export.
+        row.ephemeral = true;
+        let ttl_export = super::build_message_details_export(&row);
+        assert_eq!(ttl_export.media, None);
+    }
+
+    #[test]
+    fn peer_warnings_handles_wrong_id_empty_forbidden_supergroup_and_flags() {
+        use grammers_client::tl;
+        use grammers_session::types::{PeerId, PeerKind};
+
+        let make_user = |id: i64, scam: bool, fake: bool| {
+            tl::enums::User::User(tl::types::User {
+                is_self: false,
+                contact: false,
+                mutual_contact: false,
+                deleted: false,
+                bot: false,
+                bot_chat_history: false,
+                bot_nochats: false,
+                verified: false,
+                restricted: false,
+                min: false,
+                bot_inline_geo: false,
+                support: false,
+                scam,
+                apply_min_photo: false,
+                fake,
+                bot_attach_menu: false,
+                premium: false,
+                attach_menu_enabled: false,
+                bot_can_edit: false,
+                close_friend: false,
+                stories_hidden: false,
+                stories_unavailable: false,
+                contact_require_premium: false,
+                bot_business: false,
+                bot_has_main_app: false,
+                bot_forum_view: false,
+                bot_forum_can_manage_topics: false,
+                bot_can_manage_bots: false,
+                bot_guestchat: false,
+                bot_guard: false,
+                bot_forum_sidebar: false,
+                id,
+                access_hash: None,
+                first_name: None,
+                last_name: None,
+                username: None,
+                phone: None,
+                photo: None,
+                status: None,
+                bot_info_version: None,
+                restriction_reason: None,
+                bot_inline_placeholder: None,
+                lang_code: None,
+                emoji_status: None,
+                usernames: None,
+                stories_max_id: None,
+                color: None,
+                profile_color: None,
+                bot_active_users: None,
+                bot_verification_icon: None,
+                send_paid_messages_stars: None,
+                linked_community_id: None,
+            })
+        };
+
+        let make_channel = |id: i64, megagroup: bool, scam: bool, fake: bool| {
+            tl::enums::Chat::Channel(tl::types::Channel {
+                creator: false,
+                left: false,
+                broadcast: !megagroup,
+                verified: false,
+                megagroup,
+                restricted: false,
+                signatures: false,
+                min: false,
+                scam,
+                has_link: false,
+                has_geo: false,
+                slowmode_enabled: false,
+                call_active: false,
+                call_not_empty: false,
+                fake,
+                gigagroup: false,
+                noforwards: false,
+                join_to_send: false,
+                join_request: false,
+                forum: false,
+                stories_hidden: false,
+                stories_hidden_min: false,
+                stories_unavailable: false,
+                signature_profiles: false,
+                autotranslation: false,
+                broadcast_messages_allowed: false,
+                monoforum: false,
+                forum_tabs: false,
+                in_news: false,
+                forum_sidebar: false,
+                id,
+                access_hash: None,
+                title: "ch".into(),
+                username: None,
+                photo: tl::enums::ChatPhoto::Empty,
+                date: 0,
+                restriction_reason: None,
+                admin_rights: None,
+                banned_rights: None,
+                default_banned_rights: None,
+                participants_count: None,
+                usernames: None,
+                stories_max_id: None,
+                color: None,
+                profile_color: None,
+                emoji_status: None,
+                level: None,
+                subscription_until_date: None,
+                bot_verification_icon: None,
+                send_paid_messages_stars: None,
+                linked_monoforum_id: None,
+                linked_community_id: None,
+                pinned_msg_id: None,
+            })
+        };
+
+        // Wrong ID -> None
+        assert_eq!(
+            super::extract_peer_warnings(100, PeerKind::User, &[make_user(200, true, false)], &[]),
+            None
+        );
+        // UserEmpty -> None
+        assert_eq!(
+            super::extract_peer_warnings(
+                100,
+                PeerKind::User,
+                &[tl::enums::User::Empty(tl::types::UserEmpty { id: 100 })],
+                &[]
+            ),
+            None
+        );
+        // Clean user -> Some(false, false)
+        assert_eq!(
+            super::extract_peer_warnings(100, PeerKind::User, &[make_user(100, false, false)], &[]),
+            Some(super::TelegramPeerWarnings { scam: false, fake: false })
+        );
+        // Both scam & fake flags
+        assert_eq!(
+            super::extract_peer_warnings(100, PeerKind::User, &[make_user(100, true, true)], &[]),
+            Some(super::TelegramPeerWarnings { scam: true, fake: true })
+        );
+        // ChannelForbidden -> None
+        let ch_dialog = super::dialog_id(PeerId::channel(777).unwrap());
+        assert_eq!(
+            super::extract_peer_warnings(
+                ch_dialog,
+                PeerKind::Channel,
+                &[],
+                &[tl::enums::Chat::ChannelForbidden(tl::types::ChannelForbidden {
+                    broadcast: false,
+                    megagroup: true,
+                    monoforum: false,
+                    id: 777,
+                    access_hash: 0,
+                    title: "forbidden".into(),
+                    until_date: None,
+                })]
+            ),
+            None
+        );
+        // Supergroup Channel -> Some(scam, fake)
+        assert_eq!(
+            super::extract_peer_warnings(
+                ch_dialog,
+                PeerKind::Channel,
+                &[],
+                &[make_channel(777, true, true, false)]
+            ),
+            Some(super::TelegramPeerWarnings { scam: true, fake: false })
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn avatar_serves_cached_file_for_sleeping_slot_without_waking() {
+        let dir = std::env::temp_dir().join(format!("oxigram-avatar-lazy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let cache = dir.join("cache");
+        let tg = crate::tg::Telegram::new(dir.join("config"), data.clone(), cache);
+
+        // Register slot "222" on disk (sleeping lazy slot, no connection).
+        std::fs::create_dir_all(crate::tg::account_dir(&data, "222")).unwrap();
+        let avatar_path = tg.cache_dir_for("222").join("avatars").join("7_999.jpg");
+        std::fs::create_dir_all(avatar_path.parent().unwrap()).unwrap();
+        std::fs::write(&avatar_path, b"jpgbytes").unwrap();
+
+        let served = super::avatar(&tg, Some("222"), 7, "999").await.unwrap();
+        assert_eq!(served, avatar_path.to_string_lossy());
+
+        // Missing avatar on a sleeping slot still fails without waking/connecting.
+        let err = super::avatar(&tg, Some("222"), 7, "888")
+            .await
+            .expect_err("missing avatar must fail instead of waking lazy slot");
+        assert_eq!(err.code, "NOT_AUTHORIZED");
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

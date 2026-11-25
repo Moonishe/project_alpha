@@ -1,23 +1,29 @@
 mod actions;
 mod chats;
+mod cleaner;
 mod commands;
 mod config;
 mod download;
 mod error;
+pub mod local_channels;
 mod markup;
 mod media;
 mod media_copy;
 mod mem;
+pub mod round_inspect;
+pub mod round_window;
+pub mod scam_registry;
 mod service;
 mod settings;
 mod store;
 mod tg;
+mod transcribe;
 mod tray;
 mod updates;
 mod voice;
 mod webview;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -89,13 +95,18 @@ pub fn run() {
             // the app from starting (the login can always be redone).
             let cache_media_root = paths.app_cache_dir()?.join("media");
             let _ = tg::migrate_legacy_layout(&paths.app_data_dir()?, &cache_media_root);
+            let config_dir = paths.app_config_dir()?;
             let accounts = tg::Accounts::new(
-                paths.app_config_dir()?,
+                config_dir.clone(),
                 paths.app_data_dir()?,
                 cache_media_root.clone(),
             );
             accounts.set_app(app.handle().clone());
             app.manage(accounts);
+            let scam_registry = scam_registry::ScamRegistry::new(config_dir.clone());
+            app.manage(scam_registry);
+            let round_window_state = round_window::RoundWindowState::new(config_dir);
+            app.manage(round_window_state);
             // Connect the active account right away, not when the window first
             // asks: started into the tray there is no window, yet its new
             // messages should still ring. E1: the other accounts stay lazy (no
@@ -148,6 +159,9 @@ pub fn run() {
             tg::spawn_logged("lazy-unread-sweep", async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // Consume the immediate first tick: the first pass runs after
+                // 60 seconds, not racing cold startup (`connect_all` / `prune_staging`).
+                interval.tick().await;
                 loop {
                     interval.tick().await;
                     let handle = handle.clone();
@@ -163,30 +177,58 @@ pub fn run() {
             mem::show_in_title(app.handle().clone());
             // A missing tray is not fatal: the app then quits when closed.
             let _ = tray::init(app.handle());
-            // The window is created hidden (tauri.conf.json) and shown here,
-            // unless the app was started into the tray.
-            if let Some(window) = app.get_webview_window("main") {
-                let minimized = std::env::args().any(|arg| arg == tray::MINIMIZED_ARG);
-                if minimized && tray::available() {
-                    let _ = window.destroy();
-                } else {
-                    let _ = window.show();
-                    mem::wake();
-                }
+            // The main window has `create: false` in `tauri.conf.json` so
+            // starting into the tray never spawns WebView2 at all.
+            let minimized = std::env::args().any(|arg| arg == tray::MINIMIZED_ARG);
+            if !minimized || !tray::available() {
+                tray::show_main(app.handle());
             }
             Ok(())
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Resized(_) => {
-                webview::on_resized(window);
-                // Restore from minimize fires Resized: wake the title task
-                // so it leaves its tray pause promptly (it re-checks visibility).
-                mem::wake();
+                if window.label() == "main" {
+                    webview::on_resized(window);
+                    // Restore from minimize fires Resized: wake the title task
+                    // so it leaves its tray pause promptly (it re-checks visibility).
+                    mem::wake();
+                }
+            }
+            tauri::WindowEvent::Moved(pos) => {
+                if window.label() == round_window::ROUND_WINDOW_LABEL {
+                    if let Some(state) =
+                        window.app_handle().try_state::<round_window::RoundWindowState>()
+                    {
+                        let sf = window.scale_factor().ok().filter(|s| *s > 0.0).unwrap_or(1.0);
+                        let logical_x = (pos.x as f64 / sf).round() as i32;
+                        let logical_y = (pos.y as f64 / sf).round() as i32;
+                        let monitor = window.current_monitor().ok().flatten();
+                        let scale = state.geometry().scale;
+                        let (clamped_x, clamped_y) = round_window::clamp_logical_position(
+                            window.app_handle(),
+                            monitor,
+                            logical_x,
+                            logical_y,
+                            scale,
+                        );
+                        state.update_position_in_memory(clamped_x, clamped_y);
+                    }
+                }
             }
             tauri::WindowEvent::Destroyed => {
-                webview::on_destroyed(window);
-                // Window gone: let the title task re-evaluate and park at once.
-                mem::wake();
+                if window.label() == "main" {
+                    webview::on_destroyed(window);
+                    // Window gone: let the title task re-evaluate and park at once.
+                    mem::wake();
+                } else if window.label() == round_window::ROUND_WINDOW_LABEL {
+                    if let Some(state) =
+                        window.app_handle().try_state::<round_window::RoundWindowState>()
+                    {
+                        state.set_latest_session(None);
+                        state.persist_geometry();
+                    }
+                    let _ = window.app_handle().emit("round:closed", ());
+                }
             }
             _ => {}
         })
@@ -211,6 +253,7 @@ pub fn run() {
             commands::load_dialogs,
             commands::cached_history,
             commands::history,
+            commands::prefetch_history,
             commands::send_message,
             commands::mark_read,
             commands::message_image,
@@ -270,6 +313,37 @@ pub fn run() {
             commands::cached_message,
             commands::burn_ephemeral,
             commands::send_vote,
+            commands::set_device_fingerprint,
+            commands::upcoming_birthdays,
+            commands::transcribe_media,
+            commands::cleaner_count_own,
+            commands::cleaner_purge_own,
+            commands::cleaner_cancel,
+            commands::inspect_round_video,
+            commands::list_local_channels,
+            commands::add_local_channel,
+            commands::remove_local_channel,
+            commands::mark_local_channel_read,
+            commands::refresh_local_channels,
+            commands::channel_status,
+            commands::join_channel,
+            commands::user_approx_activity,
+            commands::current_session_device,
+            commands::group_members,
+            commands::message_details_export,
+            commands::message_technical_details,
+            commands::list_local_message_pins,
+            commands::set_local_message_pin,
+            commands::clear_local_message_pins,
+            commands::open_checked_external_url,
+            commands::scam_registry_import,
+            commands::scam_registry_lookup,
+            commands::scam_registry_status,
+            commands::scam_registry_clear,
+            commands::round_window_open,
+            commands::round_window_update,
+            commands::round_window_close,
+            commands::round_window_command,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

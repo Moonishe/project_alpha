@@ -236,6 +236,7 @@ pub(crate) fn accepted_pending_row(
         comments: false,
         replies_count: 0,
         invert_media: false,
+        forwards: 0,
     }
 }
 
@@ -978,7 +979,7 @@ async fn copy_resend_one(
     let Some(media) = media else {
         return send_text_copy(handles, destination, to_peer_id, text, entities).await;
     };
-    let info = crate::media::describe(message);
+    let info = crate::media::describe_with(message, allow_ttl);
     let kind = info.kind;
     if media.size().map(|size| size as u64).unwrap_or(0) > MAX_SEND_BYTES as u64 {
         return Err(UiError::new("FILE_TOO_BIG", "the file is too big"));
@@ -2264,7 +2265,7 @@ pub async fn search_people(tg: &Telegram, slot: Option<&str>, query: &str, limit
     let handles = handles_for_action(tg, slot).await?;
     let request = tl::functions::contacts::Search {
         q: q.to_owned(),
-        limit: limit as i32,
+        limit: limit.clamp(1, 100) as i32,
         bots: false,
         broadcasts: false,
     };

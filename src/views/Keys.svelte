@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { openUrl } from "@tauri-apps/plugin-opener";
   import { api, describeError, type UiState } from "../lib/ipc";
   import Card from "./Card.svelte";
 
@@ -10,7 +9,12 @@
   let busy = $state(false);
   let error = $state("");
 
-  const idValid = $derived(/^\d{1,10}$/.test(apiId.trim()));
+  const idValid = $derived.by(() => {
+    const raw = apiId.trim();
+    if (!/^\d{1,10}$/.test(raw)) return false;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n >= 1 && n <= 2_147_483_647;
+  });
   const hashValid = $derived(/^[0-9a-fA-F]{32}$/.test(apiHash.trim()));
 
   async function submit(event: SubmitEvent) {
@@ -31,7 +35,7 @@
 <Card title="Ключи Telegram API">
   <p class="dim">
     По умолчанию используются встроенные публичные ключи Telegram Desktop. Здесь можно заменить
-    их своими с <button class="link" type="button" onclick={() => openUrl("https://my.telegram.org/apps")}>
+    их своими с <button class="link" type="button" onclick={() => api.openCheckedExternalUrl("https://my.telegram.org/apps").catch(() => {})}>
       my.telegram.org
     </button>
     → «API development tools». Ключи сохраняются только на этом компьютере.
@@ -58,8 +62,10 @@
         placeholder="32 символа"
       />
     </label>
-    <p class="error" role="alert">{error}</p>
-    <button type="submit" disabled={busy || !idValid || !hashValid}>
+    {#if error}
+      <p class="error" role="alert">{error}</p>
+    {/if}
+    <button class="submit-btn" type="submit" disabled={busy || !idValid || !hashValid} aria-busy={busy}>
       {busy ? "Сохранение…" : "Продолжить"}
     </button>
   </form>
@@ -70,9 +76,23 @@
     margin: 0;
   }
 
+  .dim {
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+
   form {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 14px;
+  }
+
+  .error {
+    min-height: 0;
+  }
+
+  .submit-btn {
+    border-radius: 12px;
+    padding: 10px 16px;
   }
 </style>

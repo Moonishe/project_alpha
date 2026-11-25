@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Entity } from "./ipc";
+  import type { LinkOpenRequest } from "./linkGuard";
   import { autoLinkEntities, allowedLinkHref, groupPieces, type Piece } from "./richText";
 
   /**
@@ -17,7 +18,7 @@
     text: string;
     entities?: Entity[];
     /** A URL (shown or hidden behind words) was clicked. */
-    onlink: (url: string) => void;
+    onlink: (request: string | LinkOpenRequest) => void;
     /** An @username was clicked. */
     onmention: (username: string) => void;
     /** A mention of a user without a username was clicked. */
@@ -50,10 +51,10 @@
         const whole = text.slice(span.offset, span.offset + span.length);
         switch (span.kind) {
           case "url":
-            piece.link = { kind: "url", value: whole };
+            piece.link = { kind: "url", value: whole, label: whole };
             break;
           case "textUrl":
-            piece.link = { kind: "url", value: span.target ?? whole };
+            piece.link = { kind: "url", value: span.target ?? whole, label: whole };
             break;
           case "mention":
             piece.link = { kind: "mention", value: whole.replace(/^@/, "") };
@@ -93,13 +94,13 @@
       const id = Number(link.value);
       if (Number.isSafeInteger(id) && id > 0) onmentionid(id);
     }
-    else if (link.kind === "email") onlink(`mailto:${link.value}`);
+    else if (link.kind === "email") onlink({ href: `mailto:${link.value}`, label: link.label });
     else if (link.kind === "phone") navigator.clipboard.writeText(link.value);
     else {
       // Never hand an arbitrary scheme (javascript:, data:, file:, …) to the
       // OS opener. Unknown schemes are ignored, not opened.
       const href = allowedLinkHref(link.value);
-      if (href !== null) onlink(href);
+      if (href !== null) onlink({ href, label: link.label });
     }
   }
 
@@ -196,9 +197,10 @@
 
   .code,
   .pre {
-    padding: 1px 4px;
-    border-radius: 4px;
-    background: rgb(0 0 0 / 22%);
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: color-mix(in srgb, currentColor 8%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 10%, transparent);
     font-family: "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
     font-size: 0.92em;
   }
@@ -207,16 +209,18 @@
     display: block;
     margin: 4px 0;
     padding: 8px 10px;
-    border-radius: 8px;
+    border-radius: 10px;
     white-space: pre-wrap;
   }
 
   .quote {
     display: block;
     margin: 4px 0;
-    padding: 2px 0 2px 10px;
-    border-left: 3px solid currentColor;
-    opacity: 0.9;
+    padding: 6px 10px;
+    border-radius: 10px;
+    background: color-mix(in srgb, currentColor 6%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 14%, transparent);
+    opacity: 0.92;
   }
 
   .spoiler {
@@ -225,6 +229,29 @@
     color: transparent;
     cursor: pointer;
     user-select: none;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+  }
+
+  .spoiler:not(.shown) {
+    background-color: color-mix(in srgb, var(--text-dim) 68%, transparent);
+    background-image:
+      radial-gradient(circle at 20% 35%, rgb(255 255 255 / 55%) 0.8px, transparent 1.2px),
+      radial-gradient(circle at 65% 70%, rgb(255 255 255 / 45%) 0.8px, transparent 1.2px),
+      radial-gradient(circle at 82% 28%, rgb(255 255 255 / 50%) 0.7px, transparent 1.1px),
+      linear-gradient(120deg, rgb(255 255 255 / 14%) 0%, transparent 45%, rgb(255 255 255 / 16%) 100%);
+    background-size: 18px 14px, 22px 16px, 16px 12px, 100% 100%;
+    animation: spoiler-sparkle 1.8s ease-in-out infinite;
+  }
+
+  @keyframes spoiler-sparkle {
+    0%,
+    100% {
+      opacity: 0.72;
+    }
+    50% {
+      opacity: 1;
+    }
   }
 
   .spoiler.shown {
@@ -232,6 +259,19 @@
     color: inherit;
     cursor: text;
     user-select: text;
+    animation: none;
+    will-change: auto;
+  }
+
+  :global(:root[data-eco="true"]) .spoiler:not(.shown),
+  :global(:root[data-hq="false"]) .spoiler:not(.shown) {
+    animation: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .spoiler:not(.shown) {
+      animation: none;
+    }
   }
 
   .hashtag,

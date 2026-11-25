@@ -47,7 +47,9 @@
     align-items: center;
     justify-content: center;
     border-radius: 50%;
-    background: rgb(0 0 0 / 45%);
+    background: rgb(10 14 22 / 54%);
+    border: 1px solid rgb(255 255 255 / 16%);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 30%);
   }
 
   svg {
@@ -75,21 +77,22 @@
   }
 
   .track {
-    stroke: rgb(255 255 255 / 18%);
+    stroke: rgb(255 255 255 / 20%);
   }
 
   .bar {
-    stroke: #fff;
+    stroke: rgb(255 255 255 / 92%);
     stroke-linecap: round;
-    transition: stroke-dashoffset 0.2s;
+    transition: stroke-dashoffset 0.2s ease-out;
   }
 
   span {
     position: relative;
-    color: #fff;
+    color: rgb(255 255 255 / 95%);
     font-size: 15px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
+    text-shadow: 0 1px 2px rgb(0 0 0 / 28%);
   }
 
   @media (prefers-reduced-motion: reduce) {

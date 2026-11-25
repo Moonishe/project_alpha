@@ -1,0 +1,166 @@
+<script module lang="ts">
+  export type IconName =
+    | "open"
+    | "pin"
+    | "unpin"
+    | "read"
+    | "unread"
+    | "archive"
+    | "unarchive"
+    | "info"
+    | "clear"
+    | "delete"
+    | "leave"
+    | "reply"
+    | "copy"
+    | "link"
+    | "save"
+    | "folder"
+    | "edit"
+    | "forward"
+    | "mute"
+    | "unmute"
+    | "select"
+    | "cut"
+    | "paste"
+    | "selectAll"
+    | "bold"
+    | "italic"
+    | "underline"
+    | "strike"
+    | "code"
+    | "spoiler"
+    | "quote"
+    | "close"
+    | "chevron-right"
+    | "chevron-left"
+    | "expand"
+    | "flip"
+    | "rotate"
+    | "search"
+    | "trash-chat"
+    | "sparkle"
+    | "check-circle"
+    | "alert-triangle"
+    | "info-circle"
+    | "command"
+    | "bookmark"
+    | "settings"
+    | "play"
+    | "pause"
+    | "music"
+    | "sun"
+    | "moon"
+    | "plus"
+    | "user"
+    | "users"
+    | "cpu"
+    | "chat"
+    | "send"
+    | "arrow-down"
+    | "calendar"
+    | "volume";
+
+  export const ICON_PATHS: Record<IconName, string> = {
+    open: "M5 12h14M13 6l6 6-6 6",
+    pin: "M9 4h6l-1 6 3 3v2H7v-2l3-3-1-6zM12 15v5",
+    unpin: "M9 4h6l-1 6 3 3v2H7v-2l3-3-1-6zM12 15v5M4 4l16 16",
+    read: "M3 12.5l4 4 7-9M11 15l2 2 8-10",
+    unread: "M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z",
+    archive: "M4 5h16v4H4zM5 9v10h14V9M10 13h4",
+    unarchive: "M4 5h16v4H4zM5 9v10h14V9M12 17v-5M9.5 14.5 12 12l2.5 2.5",
+    info: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v6M12 7.5v.5",
+    clear: "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13M10 11v6M14 11v6",
+    delete: "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13",
+    leave: "M10 4H5v16h5M14 8l4 4-4 4M18 12H9",
+    reply: "M10 7 4 12l6 5v-3c5 0 8 1 10 5 0-6-3-10-10-10V7z",
+    copy: "M8 8h11v12H8zM5 16V4h11",
+    link: "M10 14a4 4 0 0 0 5.6 0l3-3a4 4 0 0 0-5.6-5.6l-1 1M14 10a4 4 0 0 0-5.6 0l-3 3a4 4 0 0 0 5.6 5.6l1-1",
+    save: "M12 4v11m-5-5 5 5 5-5M5 20h14",
+    folder: "M4 7a1 1 0 0 1 1-1h4l2 2h8a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z",
+    edit: "M4 20h4L19 9l-4-4L4 16v4zM13 7l4 4",
+    forward: "M14 7l6 5-6 5v-3c-5 0-8 1-10 5 0-6 3-10 10-10V7z",
+    mute: "M11 5 6 9H3v6h3l5 4V5zM16 9l5 6M21 9l-5 6",
+    unmute: "M11 5 6 9H3v6h3l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13",
+    select: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8 12l3 3 5-6",
+    cut: "M6 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM6 14a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM8 9l11 9M8 15L19 6",
+    paste: "M9 4h6v3H9zM7 6H5v14h14V6h-2",
+    selectAll: "M4 7V4h3M17 4h3v3M4 17v3h3M17 20h3v-3M8 9h8M8 12h8M8 15h5",
+    bold: "M7 5h6a3.5 3.5 0 0 1 0 7H7V5zM7 12h7a3.5 3.5 0 0 1 0 7H7v-7z",
+    italic: "M10 5h7M7 19h7M13.5 5l-3 14",
+    underline: "M7 5v6a5 5 0 0 0 10 0V5M5 19h14",
+    strike: "M5 12h14M16 7.5c0-1.9-1.8-3-4-3s-4 1.1-4 3c0 1.4 1 2.2 2.5 2.7M8 16.5c0 1.9 1.8 3 4 3s4-1.1 4-3",
+    code: "M9 8l-4 4 4 4M15 8l4 4-4 4M13 6l-2 12",
+    spoiler: "M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6zM4 4l16 16",
+    quote: "M5 7h14M5 12h14M5 17h10",
+    close: "M6 6l12 12M18 6L6 18",
+    "chevron-right": "M9 6l6 6-6 6",
+    "chevron-left": "M15 6l-6 6 6 6",
+    expand: "M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6",
+    flip: "M8 7l-4 4 4 4M4 11h16M16 13l4-4-4-4M12 4v16",
+    rotate: "M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6",
+    search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.8-3.8",
+    "trash-chat": "M20 14a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2zM9 9h6M10 9v5h4V9",
+    sparkle: "M12 3l2.2 6.2L20.5 11l-6.3 1.8L12 19l-2.2-6.2L3.5 11l6.3-1.8z",
+    "check-circle": "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8.5 12.2l2.3 2.3 4.7-5",
+    "alert-triangle": "M12 4L3.2 19h17.6zM12 10v4M12 16.5v.5",
+    "info-circle": "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v6M12 7.5v.5",
+    command: "M7 9a2 2 0 1 1 2-2v10a2 2 0 1 1-2-2h10a2 2 0 1 1-2 2V7a2 2 0 1 1 2 2z",
+    bookmark: "M6 4h12v16l-6-4-6 4z",
+    settings: "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
+    play: "M8 5v14l11-7z",
+    pause: "M7 5h3.5v14H7zM13.5 5H17v14h-3.5z",
+    music: "M9 18V6l11-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM20 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z",
+    sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4",
+    moon: "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z",
+    plus: "M12 5v14M5 12h14",
+    user: "M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM5 20a7 7 0 0 1 14 0",
+    users: "M9 4.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zM3 19a6 6 0 0 1 12 0M17 10a3 3 0 1 0 0-6M21 19a5 5 0 0 0-4-4.9",
+    cpu: "M5 7h14a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2zM7 4v3M12 4v3M17 4v3M7 17v3M12 17v3M17 17v3M8 10h2v4H8zM14 10h2v4h-2z",
+    chat: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z",
+    send: "M22 2L11 13M22 2l-7 20-4-9-9-4z",
+    "arrow-down": "M12 5v14M6 13l6 6 6-6",
+    calendar: "M4 6h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1zM8 3v3M16 3v3M3 10h18",
+    volume: "M11 5L6 9H3v6h3l5 4V5zM15.5 8.5a5 5 0 0 1 0 7",
+  };
+</script>
+
+<script lang="ts">
+  let {
+    name,
+    size = 18,
+    strokeWidth = 1.75,
+    filled = false,
+    class: className = "",
+  }: {
+    name: IconName;
+    size?: number;
+    strokeWidth?: number;
+    filled?: boolean;
+    class?: string;
+  } = $props();
+
+  const d = $derived(ICON_PATHS[name]);
+</script>
+
+<svg
+  class="ox-icon {className}"
+  viewBox="0 0 24 24"
+  width={size}
+  height={size}
+  fill={filled ? "color-mix(in srgb, currentColor 20%, transparent)" : "none"}
+  stroke="currentColor"
+  stroke-width={strokeWidth}
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  aria-hidden="true"
+>
+  <path {d} />
+</svg>
+
+<style>
+  .ox-icon {
+    display: block;
+    flex: none;
+  }
+</style>

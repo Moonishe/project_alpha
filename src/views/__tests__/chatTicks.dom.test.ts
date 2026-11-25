@@ -110,7 +110,7 @@ describe("readOutbox in the open chat", () => {
     expect(ticks(5)).toBe("Отправлено");
   });
 
-  it("forwards the event from Main so the live 'прочитано' line appears", async () => {
+  it("forwards the event from Main so per-message read state updates without header 'прочитано'", async () => {
     const own = makeMessage(5, { peerId: 7, outgoing: true });
     stubCommand("cached_history", () => [own]);
     stubCommand("history", () => [own]);
@@ -121,28 +121,28 @@ describe("readOutbox in the open chat", () => {
     await fireEvent.click(dialogRow("Alice"));
     await settle();
 
-    // chat_receipts is empty here: readAt stays null until the live event.
     expect(header()).not.toContain("прочитано");
+    expect(messageElement(5).querySelector(".read-sub")).toBeNull();
 
     sendEvent(readOutbox(5, "live"));
     await settle();
 
-    // Main patched the dialog list, but only the forwarded event reaches
-    // Chat.receiveBatch and fills readAt (the header line).
-    expect(header()).toContain("прочитано");
+    expect(header()).not.toContain("прочитано");
     expect(ticks(5)).toBe("Прочитано");
+    expect(messageElement(5).querySelector(".read-sub .read-eye")).not.toBeNull();
   });
 
   it("advances ticks without stamping a time when the snapshot arrives after history", async () => {
     const own = makeMessage(5, { peerId: 7, outgoing: true });
     stubCommand("cached_history", () => [own]);
-    // Main prefetches the only dialog and Chat requests the page again on open.
-    const history = deferredInvoke<Message[]>("history", { callIndex: 1 });
+    // Main prefetches the only dialog via prefetch_history and Chat requests the page via history on open.
+    const history = deferredInvoke<Message[]>("history", { callIndex: 0 });
     mountMain([makeDialog({ id: 7, title: "Alice", lastId: 5, lastOutgoing: true })]);
     await settle();
+    expect(callsOf("prefetch_history")).toHaveLength(1);
     await fireEvent.click(dialogRow("Alice"));
     await settle();
-    expect(callsOf("history")).toHaveLength(2);
+    expect(callsOf("history")).toHaveLength(1);
     history.resolve([{ ...own, text: "fresh page" }]);
     await settle(12);
 
@@ -210,12 +210,14 @@ describe("readOutbox in the open chat", () => {
       dialog: { unread: 0, readOutbox: 0 },
     });
     await settle(12);
-    expect(header()).toContain("прочитано");
+    expect(header()).not.toContain("прочитано");
+    expect(messageElement(5).querySelector(".read-sub")?.textContent).toMatch(/^\d{2}:\d{2}/);
 
     view.component.receive(readOutbox(5, "snapshot"));
     await settle();
 
-    expect(header()).toContain("прочитано 15.11.23");
+    expect(header()).not.toContain("прочитано");
+    expect(messageElement(5).querySelector(".read-sub")?.textContent).toMatch(/^\d{2}:\d{2}/);
   });
 
   it("shows the live read time while history is pending and ignores an older snapshot", async () => {
@@ -231,16 +233,18 @@ describe("readOutbox in the open chat", () => {
 
     view.component.receive(readOutbox(5, "live"));
     await settle();
-    expect(header()).toContain("прочитано");
+    expect(header()).not.toContain("прочитано");
     expect(ticks(5)).toBe("Прочитано");
-    const liveHeader = header();
+    const liveReadSub = messageElement(5).querySelector(".read-sub")?.textContent;
+    expect(liveReadSub).toBeTruthy();
 
     history.resolve([makeMessage(5, { outgoing: true })]);
     await settle();
     view.component.receive(readOutbox(4, "snapshot"));
     await settle();
     expect(ticks(5)).toBe("Прочитано");
-    expect(header()).toBe(liveHeader);
+    expect(header()).not.toContain("прочитано");
+    expect(messageElement(5).querySelector(".read-sub")?.textContent).toBe(liveReadSub);
   });
 
   it("keeps the live read time when a pending receipt lookup returns empty", async () => {
@@ -254,12 +258,14 @@ describe("readOutbox in the open chat", () => {
 
     view.component.receive(readOutbox(5, "live"));
     await settle();
-    expect(header()).toContain("прочитано");
-    const liveHeader = header();
+    expect(header()).not.toContain("прочитано");
+    const liveReadSub = messageElement(5).querySelector(".read-sub")?.textContent;
+    expect(liveReadSub).toBeTruthy();
 
     receipts.resolve([]);
     await settle();
-    expect(header()).toBe(liveHeader);
+    expect(header()).not.toContain("прочитано");
+    expect(messageElement(5).querySelector(".read-sub")?.textContent).toBe(liveReadSub);
   });
 
   it("drops late read events and receipts for the previous account with the same peer", async () => {
@@ -279,7 +285,7 @@ describe("readOutbox in the open chat", () => {
     sendEvent(readOutbox(5, "live"));
     await settle();
     expect(ticks(5)).toBe("Прочитано");
-    expect(header()).toContain("прочитано");
+    expect(header()).not.toContain("прочитано");
 
     await fireEvent.click(screen.getByRole("button", { name: "Меню" }));
     await settle();
@@ -289,8 +295,8 @@ describe("readOutbox in the open chat", () => {
     await settle(12);
 
     expect(callsOf("chat_receipts").map(({ args }) => args[0])).toEqual([
-      { slot: "42", peerId: 7, limit: 1 },
-      { slot: "777", peerId: 7, limit: 1 },
+      { slot: "42", peerId: 7, limit: 500 },
+      { slot: "777", peerId: 7, limit: 500 },
     ]);
     expect(ticks(5)).toBe("Отправлено");
     expect(header()).not.toContain("прочитано");
@@ -303,7 +309,7 @@ describe("readOutbox in the open chat", () => {
     expect(header()).not.toContain("прочитано");
   });
 
-  it("updates readAt when a live readOutbox advances past the stored receipt watermark", async () => {
+  it("updates read-sub when a live readOutbox advances past the stored receipt watermark", async () => {
     stubCommand("chat_receipts", () => [{ maxId: 4, at: 1_700_000_100 }]);
     const view = mountChat({
       slot: "111",
@@ -313,17 +319,21 @@ describe("readOutbox in the open chat", () => {
     await settle(12);
     expect(ticks(4)).toBe("Прочитано");
     expect(ticks(5)).toBe("Отправлено");
-    expect(header()).toContain("прочитано 15.11.23");
+    expect(header()).not.toContain("прочитано");
+    const sub4 = messageElement(4).querySelector(".read-sub")?.textContent ?? "";
+    expect(sub4).toMatch(/^\d{2}:\d{2}$/);
 
     view.component.receive(readOutbox(4, "live"));
     await settle();
-    expect(header()).toContain("прочитано 15.11.23");
+    expect(messageElement(4).querySelector(".read-sub")?.textContent).toBe(sub4);
     expect(ticks(5)).toBe("Отправлено");
 
     view.component.receive(readOutbox(5, "live"));
     await settle();
     expect(ticks(5)).toBe("Прочитано");
-    expect(header()).toContain("прочитано");
-    expect(header()).not.toContain("15.11.23");
+    expect(header()).not.toContain("прочитано");
+    const sub5 = messageElement(5).querySelector(".read-sub")?.textContent ?? "";
+    expect(sub5.length).toBeGreaterThan(0);
+    expect(sub5).not.toBe(sub4);
   });
 });

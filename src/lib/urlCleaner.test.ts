@@ -10,6 +10,7 @@ import {
 } from "./urlCleaner";
 import bundledText from "./assets/adguard_url_tracking.txt?raw";
 import mainSource from "../views/Main.svelte?raw";
+import settingsModalSource from "./SettingsModal.svelte?raw";
 
 // The download path goes through the Rust plugin; the test only needs to
 // control its response and inspect the client options it was called with.
@@ -336,7 +337,7 @@ describe("tracking filter download", () => {
 
 describe("Main tracking filter reset", () => {
   it("disables «Сбросить» while a refresh is running", () => {
-    expect(mainSource).toMatch(/onclick=\{resetFilter\}\s+disabled=\{filterBusy\}/);
+    expect(settingsModalSource).toMatch(/onclick=\{onresetFilter\}\s+disabled=\{filterBusy\}/);
   });
 
   it("guards resetFilter against a click that lands while the refresh is busy", () => {

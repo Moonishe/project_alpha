@@ -1,5 +1,15 @@
 <script lang="ts">
+  import { onMount, untrack } from "svelte";
   import { formatFileSize } from "./ipc";
+  import {
+    DEFAULT_MAX_SIDE,
+    normalizeRotateDeg,
+    reencodeImageFile,
+    type ReencodeResult,
+    type RotateDeg,
+  } from "./jpegQuality";
+  import { saveSettings, settings } from "./settings.svelte";
+  import Icon from "./Icon.svelte";
 
   let {
     files,
@@ -19,6 +29,48 @@
     onremove: (index: number) => void;
     onclose: () => void;
   } = $props();
+
+  let box = $state<HTMLDivElement>();
+  let captionInput = $state<HTMLTextAreaElement>();
+  let invoker: HTMLElement | null = null;
+
+  onMount(() => {
+    invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    captionInput?.focus();
+    return () => {
+      unmounted = true;
+      previewGen += 1;
+      estimatorGen += 1;
+      purgeCancelledJobs();
+      clearAllReencodeCaches();
+      if (invoker?.isConnected) invoker.focus();
+    };
+  });
+
+  function trapTab(event: KeyboardEvent) {
+    if (!box) return;
+    const items = [
+      ...box.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      ),
+    ];
+    if (items.length === 0) {
+      event.preventDefault();
+      box.focus();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    const outside = !box.contains(active);
+    if (event.shiftKey && (active === first || outside)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (active === last || outside)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
 
   function onpaste(event: ClipboardEvent) {
     // The caption textarea pastes text. When the clipboard also carries an
@@ -44,25 +96,427 @@
   const PHOTO_MAX = 10 * 1024 * 1024;
 
   const pictures = $derived(files.filter((file) => PHOTO_TYPES.has(file.type) && file.size <= PHOTO_MAX));
-  let asPhoto = $state(true);
+  let asPhoto = $state(settings.sendImagesCompressed);
   let caption = $state("");
+  let jpegQuality = $state(Math.max(10, Math.min(100, settings.defaultJpegQuality || 88)));
+  let rememberChoice = $state(settings.rememberImageCompression);
+  let flipped = $state<Record<number, boolean>>({});
+  let rotations = $state<Record<number, RotateDeg>>({});
+  let order = $state<number[]>([]);
+  let prevFiles: File[] = [];
+  let encoding = $state(false);
+  let estimatedCompressedBytes = $state<number | null>(null);
+
+  const MAX_CONCURRENT = 2;
+  const MAX_CACHE_PER_FILE = 12;
+  type JobPriority = 3 | 2 | 1;
+  const PRIORITY_SUBMIT: JobPriority = 3;
+  const PRIORITY_PREVIEW: JobPriority = 2;
+  const PRIORITY_ESTIMATOR: JobPriority = 1;
+
+  type QueuedJob = {
+    priority: JobPriority;
+    seq: number;
+    isCancelled: () => boolean;
+    execute: () => Promise<void>;
+    cancel: () => void;
+  };
+
+  let unmounted = false;
+  let previewGen = 0;
+  let estimatorGen = 0;
+  let activeHeavyJobs = 0;
+  let jobSeq = 0;
+  const heavyQueue: QueuedJob[] = [];
+
+  const reencodeCache = new WeakMap<File, Map<string, ReencodeResult>>();
+  const cachedFiles = new Set<File>();
+  const inFlightReencodes = new WeakMap<File, Map<string, Promise<ReencodeResult>>>();
+  const inFlightFiles = new Set<File>();
+
+  function purgeCancelledJobs() {
+    for (let i = heavyQueue.length - 1; i >= 0; i -= 1) {
+      if (heavyQueue[i].isCancelled()) {
+        const [removed] = heavyQueue.splice(i, 1);
+        removed.cancel();
+      }
+    }
+  }
+
+  function pumpHeavyQueue() {
+    while (activeHeavyJobs < MAX_CONCURRENT && heavyQueue.length > 0) {
+      let bestIdx = -1;
+      for (let i = 0; i < heavyQueue.length; i += 1) {
+        const job = heavyQueue[i];
+        if (job.isCancelled()) {
+          heavyQueue.splice(i, 1);
+          job.cancel();
+          i -= 1;
+          continue;
+        }
+        if (
+          bestIdx === -1 ||
+          job.priority > heavyQueue[bestIdx].priority ||
+          (job.priority === heavyQueue[bestIdx].priority && job.seq < heavyQueue[bestIdx].seq)
+        ) {
+          bestIdx = i;
+        }
+      }
+      if (bestIdx === -1) break;
+      const [next] = heavyQueue.splice(bestIdx, 1);
+      if (next.isCancelled()) {
+        next.cancel();
+        continue;
+      }
+      activeHeavyJobs += 1;
+      void next.execute().finally(() => {
+        activeHeavyJobs -= 1;
+        pumpHeavyQueue();
+      });
+    }
+  }
+
+  function enqueueHeavyJob<T>(
+    priority: JobPriority,
+    isCancelled: () => boolean,
+    task: () => Promise<T>,
+  ): Promise<T | undefined> {
+    if (isCancelled()) return Promise.resolve(undefined);
+    return new Promise<T | undefined>((resolve, reject) => {
+      heavyQueue.push({
+        priority,
+        seq: ++jobSeq,
+        isCancelled,
+        cancel: () => resolve(undefined),
+        execute: async () => {
+          if (isCancelled()) {
+            resolve(undefined);
+            return;
+          }
+          try {
+            const value = await task();
+            resolve(value);
+          } catch (err) {
+            reject(err);
+          }
+        },
+      });
+      pumpHeavyQueue();
+    });
+  }
+
+  function reencodeKey(
+    quality: number,
+    flipHorizontal: boolean,
+    rotateDeg: RotateDeg,
+    maxSide: number,
+  ): string {
+    const clampedQuality = Math.max(10, Math.min(100, Math.round(quality)));
+    const rot = normalizeRotateDeg(rotateDeg);
+    return `${clampedQuality}:${flipHorizontal ? 1 : 0}:${rot}:${maxSide}`;
+  }
+
+  function getCachedReencode(file: File, key: string): ReencodeResult | undefined {
+    return reencodeCache.get(file)?.get(key);
+  }
+
+  function setCachedReencode(file: File, key: string, result: ReencodeResult) {
+    if (unmounted) return;
+    let map = reencodeCache.get(file);
+    if (!map) {
+      map = new Map();
+      reencodeCache.set(file, map);
+      cachedFiles.add(file);
+    }
+    if (map.has(key)) {
+      map.delete(key);
+    } else if (map.size >= MAX_CACHE_PER_FILE) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) map.delete(oldestKey);
+    }
+    map.set(key, result);
+  }
+
+  function clearFileCache(file: File) {
+    reencodeCache.get(file)?.clear();
+    reencodeCache.delete(file);
+    cachedFiles.delete(file);
+    inFlightReencodes.get(file)?.clear();
+    inFlightReencodes.delete(file);
+    inFlightFiles.delete(file);
+  }
+
+  function clearAllReencodeCaches() {
+    for (const file of cachedFiles) {
+      reencodeCache.get(file)?.clear();
+      reencodeCache.delete(file);
+    }
+    cachedFiles.clear();
+    for (const file of inFlightFiles) {
+      inFlightReencodes.get(file)?.clear();
+      inFlightReencodes.delete(file);
+    }
+    inFlightFiles.clear();
+  }
+
+  async function reencodeWithQueue(
+    file: File,
+    opts: {
+      quality: number;
+      flipHorizontal: boolean;
+      rotateDeg: RotateDeg;
+      maxSide?: number;
+    },
+    priority: JobPriority,
+    isCancelled: () => boolean,
+  ): Promise<ReencodeResult | undefined> {
+    const maxSide = opts.maxSide ?? DEFAULT_MAX_SIDE;
+    const key = reencodeKey(opts.quality, opts.flipHorizontal, opts.rotateDeg, maxSide);
+
+    const cached = getCachedReencode(file, key);
+    if (cached) return cached;
+
+    const existingFlight = inFlightReencodes.get(file)?.get(key);
+    if (existingFlight) {
+      const res = await existingFlight;
+      return isCancelled() ? undefined : res;
+    }
+
+    return enqueueHeavyJob(priority, isCancelled, async () => {
+      const cachedNow = getCachedReencode(file, key);
+      if (cachedNow) return cachedNow;
+
+      const flightNow = inFlightReencodes.get(file)?.get(key);
+      if (flightNow) return flightNow;
+
+      const work = reencodeImageFile(file, {
+        quality: opts.quality,
+        flipHorizontal: opts.flipHorizontal,
+        rotateDeg: opts.rotateDeg,
+        maxSide,
+      }).then((res) => {
+        setCachedReencode(file, key, res);
+        return res;
+      });
+
+      let flightMap = inFlightReencodes.get(file);
+      if (!flightMap) {
+        flightMap = new Map();
+        inFlightReencodes.set(file, flightMap);
+        inFlightFiles.add(file);
+      }
+      flightMap.set(key, work);
+
+      try {
+        return await work;
+      } finally {
+        const curMap = inFlightReencodes.get(file);
+        if (curMap?.get(key) === work) {
+          curMap.delete(key);
+          if (curMap.size === 0) {
+            inFlightReencodes.delete(file);
+            inFlightFiles.delete(file);
+          }
+        }
+      }
+    });
+  }
+
+  $effect(() => {
+    const currentFiles = files;
+    untrack(() => {
+      if (prevFiles.length === 0) {
+        order = currentFiles.map((_, idx) => idx);
+        rotations = {};
+        flipped = {};
+        prevFiles = [...currentFiles];
+        return;
+      }
+
+      const usedNew = new Set<number>();
+      const oldToNew = new Map<number, number>();
+      for (let oldIdx = 0; oldIdx < prevFiles.length; oldIdx += 1) {
+        const oldFile = prevFiles[oldIdx];
+        const newIdx = currentFiles.findIndex((f, idx) => !usedNew.has(idx) && f === oldFile);
+        if (newIdx !== -1) {
+          oldToNew.set(oldIdx, newIdx);
+          usedNew.add(newIdx);
+        }
+      }
+
+      const nextOrder: number[] = [];
+      for (const oldIdx of order) {
+        const newIdx = oldToNew.get(oldIdx);
+        if (newIdx !== undefined) nextOrder.push(newIdx);
+      }
+      for (let newIdx = 0; newIdx < currentFiles.length; newIdx += 1) {
+        if (!usedNew.has(newIdx)) {
+          nextOrder.push(newIdx);
+        }
+      }
+
+      const nextRotations: Record<number, RotateDeg> = {};
+      for (const [oldKey, deg] of Object.entries(rotations)) {
+        const newIdx = oldToNew.get(Number(oldKey));
+        if (newIdx !== undefined && deg) nextRotations[newIdx] = deg;
+      }
+
+      const nextFlipped: Record<number, boolean> = {};
+      for (const [oldKey, val] of Object.entries(flipped)) {
+        const newIdx = oldToNew.get(Number(oldKey));
+        if (newIdx !== undefined && val) nextFlipped[newIdx] = true;
+      }
+
+      const currentSet = new Set(currentFiles);
+      for (const oldFile of prevFiles) {
+        if (!currentSet.has(oldFile)) {
+          clearFileCache(oldFile);
+        }
+      }
+
+      order = nextOrder;
+      rotations = nextRotations;
+      flipped = nextFlipped;
+      prevFiles = [...currentFiles];
+    });
+  });
+
+  const displayOrder = $derived(
+    order.length === files.length && order.every((i) => i >= 0 && i < files.length)
+      ? order
+      : files.map((_, idx) => idx),
+  );
+
+  const originalPictureBytes = $derived(pictures.reduce((sum, f) => sum + f.size, 0));
+
+  function isPictureFile(file: File): boolean {
+    return PHOTO_TYPES.has(file.type) && file.size <= PHOTO_MAX;
+  }
+
+  function toggleFlip(index: number) {
+    flipped = { ...flipped, [index]: !flipped[index] };
+  }
+
+  function rotateImage(index: number) {
+    const next = (((rotations[index] ?? 0) + 90) % 360) as RotateDeg;
+    rotations = { ...rotations, [index]: next };
+  }
+
+  function moveItem(pos: number, delta: -1 | 1) {
+    const targetPos = pos + delta;
+    const current = [...displayOrder];
+    if (pos < 0 || pos >= current.length || targetPos < 0 || targetPos >= current.length) return;
+    const [item] = current.splice(pos, 1);
+    current.splice(targetPos, 0, item);
+    order = current;
+  }
+
+  function previewTransform(index: number): string {
+    const parts: string[] = [];
+    if (flipped[index]) parts.push("scaleX(-1)");
+    const deg = rotations[index] ?? 0;
+    if (deg !== 0) parts.push(`rotate(${deg}deg)`);
+    return parts.join(" ");
+  }
+
+  function persistCompressionChoice() {
+    if (rememberChoice) {
+      settings.sendImagesCompressed = asPhoto;
+      settings.defaultJpegQuality = jpegQuality;
+      settings.rememberImageCompression = true;
+    } else {
+      settings.rememberImageCompression = false;
+    }
+    saveSettings();
+  }
+
+  function setCompressionMode(compressed: boolean) {
+    asPhoto = compressed;
+    if (rememberChoice) persistCompressionChoice();
+  }
+
+  function setJpegQuality(quality: number) {
+    jpegQuality = quality;
+    if (rememberChoice) persistCompressionChoice();
+  }
+
+  $effect(() => {
+    if (!asPhoto || pictures.length === 0) {
+      estimatedCompressedBytes = null;
+      return;
+    }
+    const q = jpegQuality;
+    const targets = displayOrder
+      .map((origIndex) => ({
+        file: files[origIndex],
+        flipHorizontal: Boolean(flipped[origIndex]),
+        rotateDeg: rotations[origIndex] ?? 0,
+      }))
+      .filter((item) => isPictureFile(item.file));
+    const gen = ++estimatorGen;
+    let cancelled = false;
+    const isStale = () => cancelled || unmounted || gen !== estimatorGen;
+    const timer = setTimeout(() => {
+      if (isStale()) return;
+      void (async () => {
+        const results = await Promise.all(
+          targets.map((item) =>
+            reencodeWithQueue(
+              item.file,
+              {
+                quality: q,
+                flipHorizontal: item.flipHorizontal,
+                rotateDeg: item.rotateDeg,
+                maxSide: DEFAULT_MAX_SIDE,
+              },
+              PRIORITY_ESTIMATOR,
+              isStale,
+            ),
+          ),
+        );
+        if (isStale()) return;
+        let total = 0;
+        for (const res of results) {
+          if (!res) return;
+          total += res.compressedBytes;
+        }
+        if (!isStale()) estimatedCompressedBytes = total;
+      })();
+    }, 120);
+    return () => {
+      cancelled = true;
+      if (estimatorGen === gen) estimatorGen += 1;
+      clearTimeout(timer);
+      purgeCancelledJobs();
+    };
+  });
+
+  const savingsPct = $derived.by(() => {
+    if (estimatedCompressedBytes === null || originalPictureBytes <= 0) return 0;
+    return Math.round(((originalPictureBytes - estimatedCompressedBytes) / originalPictureBytes) * 100);
+  });
 
   // Previews only for pictures; revoked when the dialog closes. Decoded at a
   // thumbnail size, not the full resolution (a 4000x3000 photo would otherwise
   // decode a ~48MB bitmap per preview).
   let previews = $state<(string | null)[]>([]);
   $effect(() => {
+    const currentFiles = files;
+    const gen = ++previewGen;
     let current = true;
-    const urls: (string | null)[] = [];
+    const urls: (string | null)[] = new Array(currentFiles.length).fill(null);
+    const isStale = () => !current || unmounted || gen !== previewGen;
     // An async completion that lands after teardown must revoke its URL, or the
     // full-file blob leaks past dialog close.
     const publish = (url: string, index: number) => {
-      if (!current) {
+      if (isStale()) {
         URL.revokeObjectURL(url);
         return;
       }
+      if (urls[index] === url) return;
+      if (urls[index]) URL.revokeObjectURL(urls[index]!);
       urls[index] = url;
-      previews = [...urls];
+      previews[index] = url;
     };
     const make = async (file: File, index: number) => {
       if (!PHOTO_TYPES.has(file.type)) return;
@@ -70,33 +524,63 @@
         publish(URL.createObjectURL(file), index);
         return;
       }
-      try {
-        const bitmap = await createImageBitmap(file);
-        const scale = Math.min(1, 128 / bitmap.width);
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          bitmap.close();
+      await enqueueHeavyJob(PRIORITY_PREVIEW, isStale, async () => {
+        if (isStale()) return;
+        let bitmap: ImageBitmap | null = null;
+        let canvas: HTMLCanvasElement | null = null;
+        try {
+          try {
+            bitmap = await createImageBitmap(file, { resizeWidth: 128 });
+          } catch {
+            if (isStale()) return;
+            bitmap = await createImageBitmap(file);
+          }
+          if (isStale()) return;
+          const scale = Math.min(1, 128 / Math.max(1, bitmap.width));
+          canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+          canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            publish(URL.createObjectURL(file), index);
+            return;
+          }
+          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        } catch {
           publish(URL.createObjectURL(file), index);
           return;
+        } finally {
+          if (bitmap) {
+            try {
+              bitmap.close();
+            } catch {
+              // Ignore close errors.
+            }
+            bitmap = null;
+          }
         }
-        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-        bitmap.close();
+        if (isStale() || !canvas) return;
         const mime =
           file.type === "image/png" || file.type === "image/webp" ? "image/png" : "image/jpeg";
-        canvas.toBlob((out) => {
-          publish(out ? URL.createObjectURL(out) : URL.createObjectURL(file), index);
-        }, mime, 0.8);
-      } catch {
-        publish(URL.createObjectURL(file), index);
-      }
+        let out: Blob | null = null;
+        if (typeof canvas.toBlob === "function") {
+          out = await new Promise<Blob | null>((resolve) => {
+            try {
+              canvas!.toBlob((blob) => resolve(blob), mime, 0.8);
+            } catch {
+              resolve(null);
+            }
+          });
+        }
+        publish(out ? URL.createObjectURL(out) : URL.createObjectURL(file), index);
+      });
     };
-    previews = [];
-    files.forEach((file, index) => void make(file, index));
+    previews = new Array(currentFiles.length).fill(null);
+    currentFiles.forEach((file, index) => void make(file, index));
     return () => {
       current = false;
+      if (previewGen === gen) previewGen += 1;
+      purgeCancelledJobs();
       urls.forEach((url) => url && URL.revokeObjectURL(url));
     };
   });
@@ -116,8 +600,49 @@
     return `Отправить ${files.length} ${fileWord(files.length)}`;
   });
 
-  function submit() {
-    onsend(files, caption, asPhoto && pictures.length > 0);
+  async function submit() {
+    if (files.length === 0 || encoding) return;
+    if (pictures.length > 0) {
+      persistCompressionChoice();
+    }
+    const orderedIndices = displayOrder;
+    const orderedFiles = orderedIndices.map((idx) => files[idx]);
+    const sendAsPhoto = asPhoto && pictures.length > 0;
+    const hasImageTransform = orderedIndices.some(
+      (idx) => isPictureFile(files[idx]) && ((rotations[idx] ?? 0) !== 0 || Boolean(flipped[idx])),
+    );
+    if (!sendAsPhoto && !hasImageTransform) {
+      onsend(orderedFiles, caption, false);
+      return;
+    }
+    encoding = true;
+    try {
+      const processed = await Promise.all(
+        orderedIndices.map(async (origIndex) => {
+          const file = files[origIndex];
+          const rot = rotations[origIndex] ?? 0;
+          const flip = Boolean(flipped[origIndex]);
+          if (!isPictureFile(file)) return file;
+          if (!sendAsPhoto && rot === 0 && !flip) return file;
+          const res = await reencodeWithQueue(
+            file,
+            {
+              quality: sendAsPhoto ? jpegQuality : 100,
+              flipHorizontal: flip,
+              rotateDeg: rot,
+              maxSide: DEFAULT_MAX_SIDE,
+            },
+            PRIORITY_SUBMIT,
+            () => unmounted,
+          );
+          return res ? res.file : file;
+        }),
+      );
+      if (unmounted) return;
+      onsend(processed, caption, sendAsPhoto);
+    } finally {
+      encoding = false;
+    }
   }
 
   function onkeydown(event: KeyboardEvent) {
@@ -129,6 +654,8 @@
       event.preventDefault();
       event.stopImmediatePropagation();
       onclose();
+    } else if (event.key === "Tab") {
+      trapTab(event);
     } else if (
       event.key === "Enter" &&
       !event.shiftKey &&
@@ -146,89 +673,265 @@
 
 <svelte:window onkeydowncapture={onkeydown} onpastecapture={onpaste} />
 
-<div class="backdrop" onclick={onclose} role="presentation"></div>
-<div class="sendbox" role="dialog" aria-label={title}>
-  <h2>{title}</h2>
+<div class="sendfiles">
+  <div class="backdrop" onclick={onclose} role="presentation"></div>
+  <div
+    class="sendbox glass-panel"
+    role="dialog"
+    aria-modal="true"
+    aria-label={title}
+    tabindex="-1"
+    bind:this={box}
+  >
+    <header class="send-head">
+      <h2>{title}</h2>
+      <button type="button" class="close-btn" aria-label="Закрыть" onclick={onclose}>
+        <Icon name="close" size={16} />
+      </button>
+    </header>
 
-  <div class="items">
-    {#each files as file, index (index)}
-      <div class="item" class:photo={!!previews[index] && asPhoto}>
-        {#if previews[index]}
-          <img src={previews[index]} alt="" decoding="async" />
+    <div class="items">
+      {#each displayOrder as origIndex, pos (origIndex)}
+        {@const file = files[origIndex]}
+        {@const transformStyle = previewTransform(origIndex)}
+        <div class="item" class:photo={!!previews[origIndex] && asPhoto}>
+          {#if previews[origIndex]}
+            <img
+              src={previews[origIndex]}
+              alt=""
+              decoding="async"
+              style:transform={transformStyle || undefined}
+            />
+          {:else}
+            <span class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22"
+                ><path
+                  fill="currentColor"
+                  d="M6 2h8l5 5v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm7 1.5V8h4.5L13 3.5z"
+                /></svg
+              >
+            </span>
+          {/if}
+          {#if !previews[origIndex] || !asPhoto}
+            <span class="meta">
+              <span class="name">{file.name || "Файл"}</span>
+              <span class="size">{formatFileSize(file.size)}</span>
+            </span>
+          {/if}
+          <div class="item-actions">
+            {#if files.length > 1}
+              <button
+                type="button"
+                class="item-icon-btn"
+                onclick={() => moveItem(pos, -1)}
+                disabled={pos === 0}
+                aria-label="Переместить влево"
+                title="Переместить влево"
+              >
+                <Icon name="chevron-left" size={14} />
+              </button>
+              <button
+                type="button"
+                class="item-icon-btn"
+                onclick={() => moveItem(pos, 1)}
+                disabled={pos === displayOrder.length - 1}
+                aria-label="Переместить вправо"
+                title="Переместить вправо"
+              >
+                <Icon name="chevron-right" size={14} />
+              </button>
+            {/if}
+            {#if previews[origIndex] && isPictureFile(file)}
+              <button
+                type="button"
+                class="item-icon-btn"
+                class:active={(rotations[origIndex] ?? 0) !== 0}
+                onclick={() => rotateImage(origIndex)}
+                aria-label="Повернуть на 90°"
+                title="Повернуть 90°"
+              >
+                <Icon name="rotate" size={14} />
+              </button>
+              <button
+                type="button"
+                class="flip-btn"
+                class:active={Boolean(flipped[origIndex])}
+                onclick={() => toggleFlip(origIndex)}
+                aria-pressed={Boolean(flipped[origIndex])}
+                title="Отразить по горизонтали"
+              >
+                <Icon name="flip" size={14} />
+                <span>Отразить</span>
+              </button>
+            {/if}
+            <button type="button" class="remove" onclick={() => onremove(origIndex)} aria-label="Убрать">
+              <Icon name="close" size={14} />
+            </button>
+          </div>
+        </div>
+      {/each}
+    </div>
+
+    {#if pictures.length > 0}
+      <div class="compression-card glass-surface">
+        <div class="compression-seg" role="radiogroup" aria-label="Режим отправки изображений">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={asPhoto}
+            class="seg-btn"
+            class:active={asPhoto}
+            onclick={() => setCompressionMode(true)}
+          >Сжатие (как фото)</button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={!asPhoto}
+            class="seg-btn"
+            class:active={!asPhoto}
+            onclick={() => setCompressionMode(false)}
+          >Без сжатия (как файл)</button>
+        </div>
+
+        {#if asPhoto}
+          <div class="quality-box">
+            <div class="quality-head">
+              <span>Качество JPEG: <strong>{jpegQuality}%</strong></span>
+              <span class="quality-est">
+                {formatFileSize(originalPictureBytes)} →
+                {estimatedCompressedBytes !== null ? formatFileSize(estimatedCompressedBytes) : "…"}
+                {#if estimatedCompressedBytes !== null}
+                  ({savingsPct >= 0 ? `−${savingsPct}%` : `+${Math.abs(savingsPct)}%`})
+                {/if}
+              </span>
+            </div>
+            <input
+              type="range"
+              class="quality-slider"
+              min="10"
+              max="100"
+              step="1"
+              bind:value={jpegQuality}
+              onchange={() => {
+                if (rememberChoice) persistCompressionChoice();
+              }}
+              aria-label="Качество JPEG"
+            />
+            <div class="quality-chips">
+              {#each [60, 80, 90, 100] as preset}
+                <button
+                  type="button"
+                  class="chip"
+                  class:active={jpegQuality === preset}
+                  onclick={() => setJpegQuality(preset)}
+                >{preset}%</button>
+              {/each}
+            </div>
+          </div>
         {:else}
-          <span class="icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="22" height="22"
-              ><path
-                fill="currentColor"
-                d="M6 2h8l5 5v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm7 1.5V8h4.5L13 3.5z"
-              /></svg
-            >
-          </span>
+          <div class="original-hint">
+            Оригинальное качество без перекодирования · {formatFileSize(originalPictureBytes)}
+          </div>
         {/if}
-        {#if !previews[index] || !asPhoto}
-          <span class="meta">
-            <span class="name">{file.name || "Файл"}</span>
-            <span class="size">{formatFileSize(file.size)}</span>
-          </span>
-        {/if}
-        <button class="remove" onclick={() => onremove(index)} aria-label="Убрать">✕</button>
+
+        <label class="check remember-check">
+          <input
+            type="checkbox"
+            bind:checked={rememberChoice}
+            onchange={persistCompressionChoice}
+          />
+          <span>Запомнить выбор</span>
+        </label>
       </div>
-    {/each}
-  </div>
+    {/if}
 
-  {#if pictures.length > 0}
-    <label class="check">
-      <input type="checkbox" bind:checked={asPhoto} />
-      Сжать изображение{pictures.length > 1 ? "я" : ""}
-    </label>
-  {/if}
+    <textarea
+      bind:this={captionInput}
+      bind:value={caption}
+      rows="1"
+      maxlength="1024"
+      placeholder="Подпись"
+    ></textarea>
 
-  <!-- svelte-ignore a11y_autofocus -->
-  <textarea bind:value={caption} rows="1" maxlength="1024" placeholder="Подпись" autofocus></textarea>
-
-  <div class="actions">
-    <button class="ghost add" onclick={onadd}>Добавить</button>
-    <button class="ghost" onclick={onclose}>Отмена</button>
-    <button class="primary" onclick={submit}>Отправить</button>
+    <div class="actions">
+      <button type="button" class="ghost add" onclick={onadd}>Добавить</button>
+      <button type="button" class="ghost" onclick={onclose}>Отмена</button>
+      <button type="button" class="primary" disabled={files.length === 0 || encoding} onclick={submit}>
+        {encoding ? "Сжатие…" : "Отправить"}
+      </button>
+    </div>
   </div>
 </div>
 
 <style>
-  .backdrop {
+  .sendfiles {
     position: fixed;
     inset: 0;
-    z-index: 30;
-    background: rgb(0 0 0 / 50%);
+    z-index: var(--z-modal, 50);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+
+  .backdrop {
+    position: absolute;
+    inset: 0;
+    background: var(--scrim);
   }
 
   .sendbox {
-    position: fixed;
-    inset: 50% auto auto 50%;
-    z-index: 31;
-    width: min(420px, calc(100% - 32px));
-    max-height: calc(100% - 48px);
-    transform: translate(-50%, -50%);
+    position: relative;
+    width: min(420px, 100%);
+    max-height: 100%;
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    padding: 18px;
-    border-radius: 12px;
-    background: var(--bg-raised);
-    box-shadow: 0 10px 40px rgb(0 0 0 / 50%);
+    gap: 14px;
+    padding: 20px;
+    border-radius: var(--radius-sheet, 22px);
+    font-size: calc(14.5px * var(--ui-scale, 1));
     overflow: clip;
+  }
+
+  .send-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
   }
 
   h2 {
     margin: 0;
-    font-size: 17px;
+    font-size: 18px;
     font-weight: 600;
+  }
+
+  .close-btn {
+    flex: none;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: var(--radius-pill, 9999px);
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .close-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text);
   }
 
   .items {
     min-height: 0;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
     overflow-y: auto;
   }
 
@@ -241,17 +944,22 @@
   .remove {
     flex: none;
     margin-left: auto;
-    width: 26px;
-    height: 26px;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     border: none;
     border-radius: 50%;
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
   }
 
   .remove:hover {
-    background: var(--bg-input);
+    background: var(--bg-hover);
     color: var(--text);
   }
 
@@ -263,16 +971,192 @@
     width: 56px;
     height: 56px;
     flex: none;
-    border-radius: 8px;
+    border-radius: 10px;
     object-fit: cover;
+    transition: transform 160ms ease;
   }
 
   .item.photo img {
-    width: 100%;
+    flex: 1;
+    min-width: 0;
+    width: 0;
     height: auto;
-    max-height: 280px;
+    max-height: min(240px, 36dvh);
+    border-radius: 12px;
     object-fit: contain;
     background: var(--bg-input);
+    transition: transform 160ms ease;
+  }
+
+  .item-actions {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    flex: none;
+  }
+
+  .item.photo .item-actions {
+    max-width: 170px;
+  }
+
+  .item-icon-btn {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 999px;
+    border: 1px solid var(--contour-edge);
+    background: var(--bg-input);
+    color: var(--text);
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
+  }
+
+  .item-icon-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .item-icon-btn:disabled {
+    opacity: 0.38;
+    cursor: default;
+  }
+
+  .item-icon-btn.active {
+    background: color-mix(in srgb, var(--accent) 22%, var(--bg-input));
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .flip-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--contour-edge);
+    background: var(--bg-input);
+    color: var(--text);
+    font-size: 12px;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .flip-btn.active {
+    background: color-mix(in srgb, var(--accent) 22%, var(--bg-input));
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .compression-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 14px;
+    box-shadow:
+      inset 0 1px 0.5px var(--contour-top),
+      inset 0 0 0 1px var(--contour-edge);
+  }
+
+  .compression-seg {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 11px;
+    background: color-mix(in srgb, var(--bg-input) 80%, transparent);
+    border: 1px solid var(--contour-edge);
+  }
+
+  .seg-btn {
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-dim);
+    padding: 6px 8px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .seg-btn:hover:not(.active) {
+    color: var(--text);
+    background: color-mix(in srgb, var(--bg-hover) 60%, transparent);
+  }
+
+  .seg-btn.active {
+    background: var(--accent);
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+
+  .original-hint {
+    font-size: 12.5px;
+    color: var(--text-dim);
+    padding: 2px 2px;
+  }
+
+  .remember-check {
+    font-size: 13px;
+    color: var(--text-dim);
+    user-select: none;
+  }
+
+  .quality-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 11px;
+    background: color-mix(in srgb, var(--bg-input) 78%, transparent);
+    border: 1px solid var(--contour-edge);
+  }
+
+  .quality-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12.5px;
+  }
+
+  .quality-est {
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .quality-slider {
+    width: 100%;
+    accent-color: var(--accent);
+    margin: 0;
+    padding: 0;
+  }
+
+  .quality-chips {
+    display: flex;
+    gap: 6px;
+  }
+
+  .chip {
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--contour-edge);
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .chip.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-text);
   }
 
   .icon {
@@ -284,13 +1168,14 @@
     justify-content: center;
     border-radius: 50%;
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-text);
   }
 
   .meta {
     min-width: 0;
     display: flex;
     flex-direction: column;
+    gap: 2px;
   }
 
   .name {
@@ -324,22 +1209,41 @@
   textarea {
     min-width: 0;
     resize: none;
-    padding: 9px 12px;
-    border: 1px solid transparent;
-    border-radius: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--contour-edge);
+    border-radius: var(--radius-control, 12px);
     background: var(--bg-input);
     color: var(--text);
     font: inherit;
   }
 
+  textarea:focus {
+    border-color: var(--accent);
+  }
+
   .actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: 8px;
   }
 
+  .actions button {
+    border-radius: var(--radius-control, 12px);
+  }
+
   .primary {
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-text);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .close-btn,
+    .remove,
+    .item img,
+    .item.photo img,
+    .item-icon-btn {
+      transition: none;
+    }
   }
 </style>

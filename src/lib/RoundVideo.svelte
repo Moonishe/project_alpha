@@ -1,6 +1,9 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
+  import { invoke } from "@tauri-apps/api/core";
+  import type { RoundWindowCommand, RoundWindowSession } from "./generated-types";
   import {
+    api,
     deletedMediaUrl,
     messageFileUrl,
     messageImageUrl,
@@ -8,16 +11,27 @@
     type Message,
   } from "./ipc";
   import { skipsPosterFetch } from "./mediaPoster";
+  import { roundPlayback, type RoundSession } from "./roundPlayback.svelte";
+  import { settings } from "./settings.svelte";
   import { observeInViewport, pageVisible } from "./viewport.svelte";
+  import Icon from "./Icon.svelte";
+
+  type RoundApiExt = {
+    roundWindowOpen?: (scale?: number | null, session?: RoundWindowSession | null) => Promise<void>;
+    roundWindowUpdate?: (session?: RoundWindowSession | null, scale?: number | null) => Promise<void>;
+    roundWindowClose?: () => Promise<void>;
+  };
 
   let {
     message,
     active = false,
+    slot = undefined,
     onstart,
     onopen,
   }: {
     message: Message;
     active?: boolean;
+    slot?: string;
     onstart?: () => void;
     onopen?: (message: Message) => void;
   } = $props();
@@ -31,12 +45,246 @@
   let playing = $state(false);
   let position = $state(0);
   let duration = $state(0);
+  let inPip = $state(false);
 
   const preserved = $derived(message.deleted && !!message.mediaPath);
+  const allowSession = $derived(!message.ephemeral && !message.deleted);
+  const canPip = $derived(
+    Boolean(
+      src &&
+        allowSession &&
+        typeof document !== "undefined" &&
+        document.pictureInPictureEnabled &&
+        typeof video?.requestPictureInPicture === "function",
+    ),
+  );
   const total = $derived(duration || message.duration);
   const progress = $derived(total > 0 ? Math.min(1, position / total) : 0);
   // r=48 → circumference ≈ 301.6, used for the progress ring dash offset.
   const CIRC = 301.6;
+
+  let destroyed = false;
+  let withinFar = true;
+  let handoffBusy = false;
+  let registeredInController = false;
+
+  function matchesSession(sess: RoundSession | null): sess is RoundSession {
+    return Boolean(
+      sess &&
+        sess.slot === (slot ?? "") &&
+        sess.peerId === message.peerId &&
+        sess.messageId === message.id,
+    );
+  }
+
+  function isFloatingOwner(): boolean {
+    const sess = roundPlayback.session;
+    return matchesSession(sess) && sess.owner === "floating";
+  }
+
+  function openRoundWindow(scale: number, session: RoundWindowSession): Promise<void> {
+    const fn = (api as unknown as RoundApiExt).roundWindowOpen;
+    return fn ? fn(scale, session) : invoke<void>("round_window_open", { scale, session });
+  }
+
+  function updateRoundWindow(session: RoundWindowSession, scale: number): Promise<void> {
+    const fn = (api as unknown as RoundApiExt).roundWindowUpdate;
+    return fn ? fn(session, scale) : invoke<void>("round_window_update", { session, scale });
+  }
+
+  function closeRoundWindow(): Promise<void> {
+    const fn = (api as unknown as RoundApiExt).roundWindowClose;
+    return fn ? fn() : invoke<void>("round_window_close");
+  }
+
+  function buildFloatingPayload(
+    isPlaying: boolean,
+    pos: number,
+    muted: boolean,
+    rate: number,
+  ): RoundWindowSession | null {
+    if (!src) return null;
+    return {
+      peerId: message.peerId,
+      messageId: message.id,
+      slot: slot ?? null,
+      src,
+      title: message.senderName || "Видеосообщение",
+      playing: isPlaying,
+      muted,
+      positionSec: pos,
+      durationSec: total || 0,
+      playbackRate: rate,
+      scale: settings.floatingRoundScale,
+    };
+  }
+
+  function exitBrowserPip(target = video): void {
+    if (
+      typeof document !== "undefined" &&
+      target &&
+      document.pictureInPictureElement === target &&
+      typeof document.exitPictureInPicture === "function"
+    ) {
+      document.exitPictureInPicture().catch(() => {});
+    }
+    inPip = false;
+  }
+
+  async function togglePip(event: MouseEvent): Promise<void> {
+    event.stopPropagation();
+    if (!video || !src || !allowSession) return;
+    if (
+      inPip ||
+      (typeof document !== "undefined" && document.pictureInPictureElement === video)
+    ) {
+      await document.exitPictureInPicture?.().catch(() => {});
+      return;
+    }
+    if (typeof video.requestPictureInPicture === "function") {
+      try {
+        await video.requestPictureInPicture();
+      } catch {
+        // Browser rejected PiP request.
+      }
+    }
+  }
+
+  async function initiateFloatingHandoff(): Promise<void> {
+    if (handoffBusy || !allowSession || !settings.floatingRoundVideo || inPip || !src || !video) {
+      return;
+    }
+    const sess = roundPlayback.session;
+    if (sess && !matchesSession(sess)) return;
+    if (sess?.owner === "floating") return;
+    if (!playing && !(matchesSession(sess) && sess.owner === "inline" && sess.playing)) return;
+
+    const currentPos = Number.isFinite(video.currentTime) ? video.currentTime : position;
+    const currentVol = Number.isFinite(video.volume) ? video.volume : 1;
+    const currentMuted = Boolean(video.muted);
+    const currentRate =
+      Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1;
+
+    let inlineSess = matchesSession(sess) ? sess : null;
+    if (!inlineSess) {
+      inlineSess = roundPlayback.activateInline(
+        slot ?? "",
+        message.peerId,
+        message.id,
+        currentPos,
+        currentVol,
+        true,
+      );
+      registeredInController = true;
+    } else {
+      roundPlayback.updateProgress(inlineSess.generation, currentPos, currentVol, true);
+    }
+
+    handoffBusy = true;
+    // Pause inline video first before transferring ownership to the floating window.
+    video.pause();
+    playing = false;
+    position = currentPos;
+
+    const handedOff = roundPlayback.handoffToFloating(
+      settings.floatingRoundScale,
+      inlineSess.generation,
+    );
+    if (!handedOff) {
+      handoffBusy = false;
+      return;
+    }
+
+    const payload = buildFloatingPayload(true, currentPos, currentMuted, currentRate);
+    if (!payload) {
+      roundPlayback.rollback(handedOff.generation);
+      handoffBusy = false;
+      return;
+    }
+
+    try {
+      await openRoundWindow(settings.floatingRoundScale, payload);
+      roundPlayback.confirmHandoff(handedOff.generation);
+    } catch {
+      const rolledBack = roundPlayback.rollback(handedOff.generation);
+      if (rolledBack && !destroyed && video && src && active) {
+        position = rolledBack.position;
+        video.currentTime = rolledBack.position;
+        video.volume = rolledBack.volume;
+        if (rolledBack.playing) {
+          video.play().catch(() => {});
+        }
+      }
+    } finally {
+      handoffBusy = false;
+    }
+  }
+
+  async function reverseHandoff(resumeIfPlaying: boolean): Promise<void> {
+    const sess = roundPlayback.session;
+    if (!matchesSession(sess) || sess.owner !== "floating") return;
+
+    const wasPlaying = sess.playing;
+    const pos = sess.position;
+    const vol = sess.volume;
+    const handedBack = roundPlayback.handoffToInline(sess.generation);
+
+    handoffBusy = true;
+    try {
+      await closeRoundWindow().catch(() => {});
+    } finally {
+      handoffBusy = false;
+    }
+
+    if (destroyed) return;
+    if (handedBack) {
+      roundPlayback.confirmHandoff(handedBack.generation);
+      if (!resumeIfPlaying) {
+        roundPlayback.updateProgress(handedBack.generation, pos, vol, false);
+      }
+    }
+
+    position = pos;
+    if (video && src) {
+      video.currentTime = pos;
+      video.volume = vol;
+      if (resumeIfPlaying && wasPlaying && active) {
+        video.play().catch(() => {});
+      } else {
+        video.pause();
+        playing = false;
+      }
+    }
+  }
+
+  async function closeFloatingSession(reason: "close" | "ended"): Promise<void> {
+    const sess = roundPlayback.session;
+    if (!matchesSession(sess)) return;
+    const pos = reason === "ended" ? 0 : sess.position;
+    const vol = sess.volume;
+
+    handoffBusy = true;
+    try {
+      if (sess.owner === "floating") {
+        await closeRoundWindow().catch(() => {});
+      }
+    } finally {
+      handoffBusy = false;
+    }
+
+    if (destroyed) return;
+    roundPlayback.clearSession(reason);
+    registeredInController = false;
+    position = pos;
+    playing = false;
+    if (video) {
+      video.pause();
+      if (src) {
+        video.currentTime = pos;
+        video.volume = vol;
+      }
+    }
+  }
 
   // Poster (thumbnail) loads lazily near the viewport; a preserved video file
   // is not worth fetching just to draw a poster (the viewer loads it on play).
@@ -47,7 +295,7 @@
     const load = () => {
       if (poster) return;
       const fn = preserved ? deletedMediaUrl : messageImageUrl;
-      fn(message.peerId, message.id).then(
+      fn(message.peerId, message.id, slot).then(
         (url) => {
           if (current) poster = url;
         },
@@ -63,14 +311,30 @@
     };
   });
 
+  function releaseVideo(el: HTMLVideoElement | undefined) {
+    if (!el) return;
+    el.pause();
+    el.removeAttribute("src");
+    el.load();
+  }
+
+  function videoLifecycle(node: HTMLVideoElement) {
+    return {
+      destroy() {
+        releaseVideo(node);
+      },
+    };
+  }
+
   // Release the full file well off-screen so a long scrollback does not retain
   // every decoded video; the poster stays and re-entry reloads on play.
   $effect(() => {
     if (!box) return;
     const el = box;
     const stopFar = observeInViewport(el, "600px", (entry) => {
-      if (!entry.isIntersecting) {
-        video?.pause();
+      withinFar = entry.isIntersecting;
+      if (!entry.isIntersecting && !inPip && !isFloatingOwner()) {
+        releaseVideo(video);
         src = null;
         playing = false;
       }
@@ -78,16 +342,229 @@
     return stopFar;
   });
 
+  // Track browser PiP enter/leave events on the mounted video element.
+  $effect(() => {
+    const el = video;
+    if (!el) return;
+    const onEnter = () => {
+      inPip = true;
+    };
+    const onLeave = () => {
+      inPip = false;
+      if (!withinFar && !isFloatingOwner()) {
+        releaseVideo(el);
+        src = null;
+        playing = false;
+      }
+    };
+    el.addEventListener("enterpictureinpicture", onEnter);
+    el.addEventListener("leavepictureinpicture", onLeave);
+    return () => {
+      el.removeEventListener("enterpictureinpicture", onEnter);
+      el.removeEventListener("leavepictureinpicture", onLeave);
+    };
+  });
+
+  // Exit browser PiP and clear active session on slot change, deletion, or TTL change.
+  let prevIdentity: string | null = null;
+  $effect(() => {
+    const nextIdentity = `${slot ?? ""}:${message.peerId}:${message.id}`;
+    const isDeleted = message.deleted;
+    const isEphemeral = Boolean(message.ephemeral);
+    if (prevIdentity === null) {
+      prevIdentity = nextIdentity;
+    } else if (nextIdentity !== prevIdentity) {
+      prevIdentity = nextIdentity;
+      registeredInController = false;
+      exitBrowserPip(video);
+    }
+    if (isDeleted || isEphemeral) {
+      exitBrowserPip(video);
+      if (isDeleted) {
+        video?.pause();
+        playing = false;
+      }
+      if (matchesSession(roundPlayback.session)) {
+        if (roundPlayback.session.owner === "floating") {
+          void closeRoundWindow().catch(() => {});
+        }
+        roundPlayback.clearSession(isDeleted ? "delete" : "ttl");
+      }
+    }
+  });
+
+  // Sync with app-level roundPlayback controller (external audio stop, account/chat clear).
+  $effect(() => {
+    const sess = roundPlayback.session;
+    if (!allowSession) return;
+    if (matchesSession(sess)) {
+      if (sess.owner === "inline" && !sess.playing && playing && !handoffBusy) {
+        video?.pause();
+      }
+    } else if (registeredInController) {
+      registeredInController = false;
+      if (playing && !inPip) {
+        video?.pause();
+      }
+    }
+  });
+
   // Only one round plays at a time: a different active round pauses this one.
   $effect(() => {
     if (!active && playing) video?.pause();
   });
   // IntersectionObserver alone keeps reporting "visible" while the window is
-  // hidden, so pause the file when the shared page visibility says otherwise.
+  // hidden, so pause or hand off to floating PiP when page visibility drops.
   $effect(() => {
-    if (!pageVisible()) video?.pause();
+    if (!pageVisible()) {
+      if (inPip || isFloatingOwner()) return;
+      if (allowSession && settings.floatingRoundVideo && playing && src) {
+        void initiateFloatingHandoff();
+        return;
+      }
+      video?.pause();
+    }
   });
-  onDestroy(() => video?.pause());
+
+  // Window focus/blur & visibilitychange listeners for floating round handoff.
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onBlur = () => {
+      if (allowSession && settings.floatingRoundVideo && playing && src && !inPip) {
+        void initiateFloatingHandoff();
+      }
+    };
+    const onFocus = () => {
+      if (isFloatingOwner()) {
+        void reverseHandoff(true);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        if (allowSession && settings.floatingRoundVideo && playing && src && !inPip) {
+          void initiateFloatingHandoff();
+        }
+      } else if (document.visibilityState === "visible" && isFloatingOwner()) {
+        void reverseHandoff(true);
+      }
+    };
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  });
+
+  // Listen to commands emitted from the floating "round-pip" window.
+  $effect(() => {
+    if (typeof window === "undefined" || !allowSession) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<RoundWindowCommand>("round:command", (event) => {
+          if (cancelled || destroyed) return;
+          const sess = roundPlayback.session;
+          if (!matchesSession(sess)) return;
+          const cmd = event.payload;
+          if (!cmd || typeof cmd.command !== "string") return;
+
+          if (cmd.command === "ready") {
+            if (sess.owner === "floating") {
+              const payload = buildFloatingPayload(
+                sess.playing,
+                sess.position,
+                Boolean(video?.muted),
+                video && Number.isFinite(video.playbackRate) && video.playbackRate > 0
+                  ? video.playbackRate
+                  : 1,
+              );
+              if (payload) {
+                void updateRoundWindow(payload, settings.floatingRoundScale).catch(() => {});
+              }
+            }
+            return;
+          }
+
+          if (cmd.command === "play") {
+            if (cmd.value !== null && Number.isFinite(cmd.value)) position = cmd.value;
+            roundPlayback.updateProgress(
+              sess.generation,
+              cmd.value ?? sess.position,
+              sess.volume,
+              true,
+            );
+            return;
+          }
+
+          if (cmd.command === "pause") {
+            if (cmd.value !== null && Number.isFinite(cmd.value)) position = cmd.value;
+            roundPlayback.updateProgress(
+              sess.generation,
+              cmd.value ?? sess.position,
+              sess.volume,
+              false,
+            );
+            return;
+          }
+
+          if (cmd.command === "progress") {
+            if (cmd.value !== null && Number.isFinite(cmd.value)) {
+              position = cmd.value;
+              roundPlayback.updateProgress(sess.generation, cmd.value, sess.volume, sess.playing);
+            }
+            return;
+          }
+
+          if (cmd.command === "return" || cmd.command === "toggle") {
+            if (cmd.value !== null && Number.isFinite(cmd.value)) {
+              roundPlayback.updateProgress(sess.generation, cmd.value, sess.volume, sess.playing);
+            }
+            void reverseHandoff(true);
+            return;
+          }
+
+          if (cmd.command === "close" || cmd.command === "error") {
+            if (cmd.value !== null && Number.isFinite(cmd.value)) {
+              roundPlayback.updateProgress(sess.generation, cmd.value, sess.volume, false);
+            }
+            void closeFloatingSession("close");
+            return;
+          }
+
+          if (cmd.command === "ended") {
+            void closeFloatingSession("ended");
+          }
+        }),
+      )
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    exitBrowserPip(video);
+    releaseVideo(video);
+    if (matchesSession(roundPlayback.session)) {
+      if (roundPlayback.session.owner === "floating") {
+        void closeRoundWindow().catch(() => {});
+      }
+      roundPlayback.clearSession("switch");
+    }
+  });
 
   async function start() {
     onstart?.();
@@ -98,12 +575,16 @@
     if (loading) return;
     loading = true;
     error = "";
+    const reqPeer = message.peerId;
+    const reqId = message.id;
     try {
-      src = preserved
-        ? await deletedMediaUrl(message.peerId, message.id)
-        : await messageFileUrl(message.peerId, message.id);
+      const resolved = preserved
+        ? await deletedMediaUrl(reqPeer, reqId, slot)
+        : await messageFileUrl(reqPeer, reqId, undefined, slot);
+      if (destroyed || !withinFar || message.peerId !== reqPeer || message.id !== reqId) return;
+      src = resolved;
     } catch {
-      error = "Не удалось загрузить";
+      if (!destroyed) error = "Не удалось загрузить";
     } finally {
       loading = false;
     }
@@ -111,8 +592,12 @@
 
   function toggle() {
     if (video && src) {
-      if (video.paused) video.play().catch(() => {});
-      else video.pause();
+      if (video.paused) {
+        onstart?.();
+        video.play().catch(() => {});
+      } else {
+        video.pause();
+      }
     } else {
       void start();
     }
@@ -120,104 +605,198 @@
 
   function seek(seconds: number) {
     position = seconds;
-    if (video && src) video.currentTime = seconds;
-    else void start();
+    if (video && src) {
+      video.currentTime = seconds;
+    } else {
+      void start();
+    }
   }
 </script>
 
-<div class="round-player" bind:this={box} class:playing>
-  {#if src}
-    <!-- svelte-ignore a11y_media_has_caption -->
-    <video
-      bind:this={video}
-      {src}
-      poster={poster ?? undefined}
-      playsinline
-      preload="metadata"
-      onclick={toggle}
-      ontimeupdate={() => {
-        if (video) position = video.currentTime;
-      }}
-      onloadedmetadata={() => {
-        if (video) {
-          duration = video.duration || message.duration;
-          if (video.currentTime === 0 && position > 0) video.currentTime = position;
-          // Only play if still the active round (another may have taken over
-          // while the file loaded).
-          if (active) video.play().catch(() => {});
-        }
-      }}
-      onerror={() => {
-        error = "Не удалось воспроизвести";
-        src = null;
-        playing = false;
-      }}
-      onplay={() => {
-        playing = true;
-      }}
-      onpause={() => {
-        playing = false;
-      }}
-      onended={() => {
-        playing = false;
-        position = 0;
-        if (video) video.currentTime = 0;
-      }}
-    ></video>
-  {:else if poster}
-    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-    <img src={poster} alt="" draggable="false" decoding="async" onclick={toggle} />
-  {:else}
-    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div class="round-empty" onclick={toggle}></div>
-  {/if}
-
-  <svg class="ring" viewBox="0 0 100 100" aria-hidden="true">
-    <circle cx="50" cy="50" r="48" style:stroke-dashoffset={CIRC * (1 - progress)} />
-  </svg>
-
-  <button
-    class="center"
-    aria-label={playing ? "Пауза" : "Воспроизвести"}
-    onclick={toggle}
-  >
-    {#if loading}
-      <span class="spin"></span>
-    {:else if playing}
-      <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="currentColor" d="M7 5h4v14H7zM13 5h4v14h-4z" /></svg>
+<div class="round-wrap">
+  <div class="round-player" bind:this={box} class:playing>
+    {#if src}
+      <!-- svelte-ignore a11y_media_has_caption -->
+      <video
+        use:videoLifecycle
+        bind:this={video}
+        {src}
+        poster={poster ?? undefined}
+        playsinline
+        preload="metadata"
+        disablePictureInPicture={Boolean(message.ephemeral || message.deleted)}
+        onclick={toggle}
+        ontimeupdate={() => {
+          if (!video) return;
+          position = video.currentTime;
+          const sess = roundPlayback.session;
+          if (allowSession && matchesSession(sess) && sess.owner === "inline") {
+            roundPlayback.updateProgress(
+              sess.generation,
+              position,
+              Number.isFinite(video.volume) ? video.volume : 1,
+              playing,
+            );
+          }
+        }}
+        onvolumechange={() => {
+          if (!video) return;
+          const sess = roundPlayback.session;
+          if (allowSession && matchesSession(sess) && sess.owner === "inline") {
+            roundPlayback.updateProgress(
+              sess.generation,
+              Number.isFinite(video.currentTime) ? video.currentTime : position,
+              Number.isFinite(video.volume) ? video.volume : 1,
+              playing,
+            );
+          }
+        }}
+        onloadedmetadata={() => {
+          if (video) {
+            duration = video.duration || message.duration;
+            if (video.currentTime === 0 && position > 0) video.currentTime = position;
+            // Only play if still the active round (another may have taken over
+            // while the file loaded).
+            if (active && pageVisible() && !isFloatingOwner()) video.play().catch(() => {});
+          }
+        }}
+        onerror={() => {
+          error = "Не удалось воспроизвести";
+          src = null;
+          playing = false;
+          exitBrowserPip(video);
+        }}
+        onplay={() => {
+          playing = true;
+          if (!allowSession) return;
+          const currentPos = video && Number.isFinite(video.currentTime) ? video.currentTime : position;
+          const currentVol = video && Number.isFinite(video.volume) ? video.volume : 1;
+          const sess = roundPlayback.session;
+          if (matchesSession(sess) && sess.owner === "inline") {
+            registeredInController = true;
+            roundPlayback.updateProgress(sess.generation, currentPos, currentVol, true);
+          } else if (!handoffBusy) {
+            registeredInController = true;
+            roundPlayback.activateInline(
+              slot ?? "",
+              message.peerId,
+              message.id,
+              currentPos,
+              currentVol,
+              true,
+            );
+          }
+        }}
+        onpause={() => {
+          playing = false;
+          const sess = roundPlayback.session;
+          if (!handoffBusy && allowSession && matchesSession(sess) && sess.owner === "inline") {
+            roundPlayback.updateProgress(
+              sess.generation,
+              video && Number.isFinite(video.currentTime) ? video.currentTime : position,
+              video && Number.isFinite(video.volume) ? video.volume : 1,
+              false,
+            );
+          }
+        }}
+        onended={() => {
+          playing = false;
+          position = 0;
+          if (video) video.currentTime = 0;
+          exitBrowserPip(video);
+          if (matchesSession(roundPlayback.session)) {
+            if (roundPlayback.session.owner === "floating") {
+              void closeRoundWindow().catch(() => {});
+            }
+            roundPlayback.clearSession("ended");
+            registeredInController = false;
+          }
+        }}
+      ></video>
+    {:else if poster}
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+      <img src={poster} alt="" draggable="false" decoding="async" onclick={toggle} />
     {:else}
-      <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="currentColor" d="M8 5v14l11-7L8 5z" /></svg>
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      <div class="round-empty" onclick={toggle}></div>
     {/if}
-  </button>
 
-  <div class="scrub">
-    <input
-      type="range"
-      min="0"
-      max={Math.max(1, total)}
-      step="0.05"
-      value={position}
-      disabled={total <= 0}
-      aria-label="Перемотка"
-      oninput={(e) => seek(Number(e.currentTarget.value))}
-    />
+    <svg class="ring" viewBox="0 0 100 100" aria-hidden="true">
+      <circle cx="50" cy="50" r="48" style:stroke-dashoffset={CIRC * (1 - progress)} />
+    </svg>
+
+    <button
+      class="center"
+      aria-label={playing ? "Пауза" : "Воспроизвести"}
+      onclick={toggle}
+    >
+      {#if loading}
+        <span class="spin"></span>
+      {:else if playing}
+        <Icon name="pause" size={24} filled />
+      {:else}
+        <Icon name="play" size={24} filled />
+      {/if}
+    </button>
+
+    <div class="scrub">
+      <input
+        type="range"
+        min="0"
+        max={Math.max(1, total)}
+        step="0.05"
+        value={position}
+        disabled={total <= 0}
+        aria-label="Перемотка"
+        oninput={(e) => seek(Number(e.currentTarget.value))}
+      />
+    </div>
+    {#if error}<span class="err">{error}</span>{/if}
   </div>
-  <span class="time">{formatDuration(position)}</span>
-  {#if error}<span class="err">{error}</span>{/if}
+  <span class="time">{formatDuration(playing || position > 0 ? position : total)}</span>
+  {#if canPip}
+    <button
+      type="button"
+      class="pip-btn"
+      class:active={inPip}
+      aria-label={inPip ? "Выйти из PiP" : "Картинка в картинке"}
+      title={inPip ? "Выйти из PiP" : "Картинка в картинке"}
+      aria-pressed={inPip}
+      onclick={togglePip}
+    >
+      <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+        <path
+          fill="currentColor"
+          d="M19 11h-8v6h8v-6zm4 8V4.98C23 3.88 22.1 3 21 3H3c-1.1 0-2 .88-2 1.98V19c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2zm-2 .02H3V4.97h18v14.05z"
+        />
+      </svg>
+    </button>
+  {/if}
   {#if onopen}
-    <button class="expand" aria-label="Развернуть" onclick={() => onopen?.(message)}>⤢</button>
+    <button class="expand" aria-label="Развернуть" onclick={() => onopen?.(message)}>
+      <Icon name="expand" size={14} />
+    </button>
   {/if}
 </div>
 
 <style>
+  .round-wrap {
+    position: relative;
+    width: min(240px, 58vw);
+  }
+
   .round-player {
     position: relative;
-    width: min(240px, 62vw);
+    width: 100%;
     aspect-ratio: 1;
     border-radius: 50%;
     overflow: hidden;
     background: #000;
     cursor: pointer;
+  }
+  .round-player:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   video,
   img,
@@ -285,13 +864,16 @@
   }
   .time {
     position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 4%;
-    text-align: center;
-    font-size: 11px;
+    left: 4px;
+    bottom: 4px;
+    padding: 2px 7px;
+    border-radius: 9999px;
+    background: var(--pill-bg, rgb(0 0 0 / 55%));
     color: #fff;
-    text-shadow: 0 1px 2px #000;
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.3;
     pointer-events: none;
   }
   .err {
@@ -301,21 +883,46 @@
     font-size: 11px;
     color: #fff;
   }
-  .expand {
+  .expand,
+  .pip-btn {
     position: absolute;
-    top: 6%;
-    right: 6%;
-    width: 28px;
-    height: 28px;
+    top: 4px;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     border-radius: 50%;
-    background: rgb(0 0 0 / 0.45);
+    background: rgb(0 0 0 / 0.55);
     color: #fff;
     border: none;
     opacity: 0;
     transition: opacity 0.15s;
   }
-  .round-player:hover .expand,
-  .expand:focus-visible {
+  .expand {
+    right: 4px;
+  }
+  .pip-btn {
+    left: 4px;
+  }
+  .pip-btn.active {
+    opacity: 1;
+    background: var(--accent);
+    color: var(--accent-text, #06121f);
+  }
+  .expand:hover,
+  .pip-btn:hover,
+  .center:hover {
+    background: rgb(0 0 0 / 0.72);
+  }
+  .pip-btn.active:hover {
+    background: var(--accent);
+  }
+  .round-wrap:hover .expand,
+  .expand:focus-visible,
+  .round-wrap:hover .pip-btn,
+  .pip-btn:focus-visible {
     opacity: 1;
   }
   .spin {
@@ -329,6 +936,18 @@
   @keyframes roundspin {
     to {
       transform: rotate(360deg);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .center,
+    .scrub,
+    .expand,
+    .pip-btn {
+      transition: none;
+    }
+    .spin {
+      animation: none;
+      opacity: 0.75;
     }
   }
 </style>

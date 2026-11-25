@@ -24,17 +24,31 @@
   let scrollTop = $state(0);
   let height = $state(0);
 
-  const first = $derived(Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN));
+  const first = $derived(
+    rowHeight > 0 ? Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN) : 0,
+  );
   const last = $derived(
-    Math.min(items.length, Math.ceil((scrollTop + height) / rowHeight) + OVERSCAN),
+    rowHeight > 0
+      ? Math.min(items.length, Math.ceil((scrollTop + height) / rowHeight) + OVERSCAN)
+      : items.length,
   );
   const visible = $derived(items.slice(first, last));
 
   $effect(() => {
     if (!viewport) return;
-    const observer = new ResizeObserver(() => (height = viewport?.clientHeight ?? 0));
+    let raf = 0;
+    const observer = new ResizeObserver(() => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        height = viewport?.clientHeight ?? 0;
+      });
+    });
     observer.observe(viewport);
-    return () => observer.disconnect();
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
   });
 
   // Fires on scroll and also when a short list does not fill the viewport.
@@ -92,5 +106,6 @@
 
   .row {
     overflow: hidden;
+    contain: layout style;
   }
 </style>

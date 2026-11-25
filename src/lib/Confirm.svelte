@@ -1,11 +1,13 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import Icon from "./Icon.svelte";
 
   let {
     title,
     text = "",
     checkbox = "",
     confirmLabel,
+    tone = "danger",
     onconfirm,
     oncancel,
   }: {
@@ -14,6 +16,7 @@
     /** Label of an optional checkbox (checked by default). */
     checkbox?: string;
     confirmLabel: string;
+    tone?: "danger" | "primary";
     onconfirm: (checked: boolean) => void | Promise<void>;
     oncancel: () => void;
   } = $props();
@@ -61,7 +64,7 @@
     if (!box) return;
     const items = [
       ...box.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+        'button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), [href]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
       ),
     ];
     if (items.length === 0) {
@@ -96,16 +99,34 @@
 <svelte:window onkeydowncapture={onkeydown} />
 
 <div class="confirm">
-  <button class="backdrop" aria-label="Отмена" onclick={cancel} disabled={busy}></button>
-  <div class="box" role="alertdialog" aria-modal="true" aria-label={title} tabindex="-1" bind:this={box}>
-    <h2>{title}</h2>
+  <button type="button" class="backdrop" onclick={cancel} disabled={busy} tabindex="-1" aria-hidden="true"></button>
+  <div class="box glass-panel" role="alertdialog" aria-modal="true" aria-label={title} tabindex="-1" bind:this={box}>
+    <header class="confirm-head">
+      <h2>{title}</h2>
+      <button
+        type="button"
+        class="close-btn"
+        aria-label="Закрыть"
+        tabindex="-1"
+        disabled={busy}
+        onclick={cancel}
+      >
+        <Icon name="close" size={16} />
+      </button>
+    </header>
     {#if text}<p>{text}</p>{/if}
     {#if checkbox}
       <label class="check"><input type="checkbox" bind:checked disabled={busy} /> {checkbox}</label>
     {/if}
     <div class="actions">
-      <button class="ghost" bind:this={cancelButton} onclick={cancel} disabled={busy}>Отмена</button>
-      <button class="danger" onclick={confirm} disabled={busy} aria-busy={busy}>{confirmLabel}</button>
+      <button type="button" class="ghost" bind:this={cancelButton} onclick={cancel} disabled={busy}>Отмена</button>
+      <button
+        type="button"
+        class={tone === "primary" ? "primary" : "danger"}
+        onclick={confirm}
+        disabled={busy}
+        aria-busy={busy}
+      >{confirmLabel}</button>
     </div>
   </div>
 </div>
@@ -114,41 +135,76 @@
   .confirm {
     position: fixed;
     inset: 0;
-    z-index: 35;
+    z-index: var(--z-confirm, 55);
     display: flex;
     align-items: center;
     justify-content: center;
+    padding: 16px;
   }
 
   .backdrop {
     position: absolute;
     inset: 0;
+    padding: 0;
     border: none;
     border-radius: 0;
-    background: rgb(0 0 0 / 45%);
+    background: var(--scrim);
+    cursor: default;
   }
 
   .box {
     position: relative;
-    width: min(400px, calc(100% - 32px));
+    width: min(400px, 100%);
+    max-height: calc(100dvh - 32px);
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
+    gap: 14px;
+    padding: 22px 24px;
+    border-radius: var(--radius-sheet, 22px);
+  }
+
+  .confirm-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     gap: 12px;
-    padding: 20px 22px;
-    border-radius: 12px;
-    background: var(--bg-raised);
-    box-shadow: 0 10px 40px rgb(0 0 0 / 50%);
+  }
+
+  .close-btn {
+    flex: none;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: var(--radius-pill, 9999px);
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+  }
+
+  .close-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .box :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.close-btn):not(.chip):not(.pill)) {
+    border-radius: var(--radius-control, 12px);
   }
 
   h2 {
     margin: 0;
-    font-size: 17px;
+    font-size: 18px;
     font-weight: 600;
   }
 
   p {
     margin: 0;
     color: var(--text-dim);
+    line-height: 1.45;
     overflow-wrap: anywhere;
   }
 
@@ -175,6 +231,11 @@
   .danger {
     background: var(--danger);
     color: var(--danger-text);
+  }
+
+  .primary {
+    background: var(--accent);
+    color: var(--accent-text);
   }
 
   @media (prefers-reduced-motion: reduce) {

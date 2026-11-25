@@ -8,151 +8,246 @@ use tauri::State;
 use tauri::ipc::Channel;
 
 use crate::actions;
-use crate::chats::{self, DialogPage, PeerInfo};
+use crate::chats::{
+    self, BirthdayEntry, DialogPage, GroupMemberRow, MessageDetailsExport,
+    MessageTechnicalDetails, PeerInfo, SessionDeviceInfo,
+};
+use crate::cleaner::{self, CleanerProgress};
 use crate::error::UiError;
+use crate::local_channels::{
+    self, AddLocalChannelResult, ChannelStatus, RefreshLocalChannelsResult,
+};
+use crate::round_inspect::{self, RoundVideoReport};
+use crate::round_window::{self, RoundWindowCommand, RoundWindowSession};
+use crate::scam_registry::{self, ScamRegistry, ScamRegistryMatch, ScamRegistryStatus};
 use crate::settings::AppSettings;
-use crate::store::chats::{DialogRow, MessageRow, Presence};
+use crate::store::chats::{
+    ApproxActivity, DialogRow, LocalChannelRow, LocalMessagePin, MessageRow, Presence,
+};
 use crate::tg::{AccountInfo, Telegram, UiState};
+use crate::transcribe;
 use crate::updates::UiEventEnvelope;
 
 type Reply = Result<UiState, UiError>;
 
+fn ensure_main_window(window: &tauri::Window) -> Result<(), UiError> {
+    if window.label() == "main" {
+        Ok(())
+    } else {
+        Err(UiError::new(
+            "FORBIDDEN_WINDOW",
+            "command not allowed from this window",
+        ))
+    }
+}
+
 /// The accounts on disk with per-account unread; the drawer's list.
 #[tauri::command]
-pub async fn accounts_list(app: tauri::AppHandle) -> Vec<AccountInfo> {
+pub async fn accounts_list(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+) -> Result<Vec<AccountInfo>, UiError> {
+    ensure_main_window(&window)?;
     // Opening every account's database (pragmas, quick_check) is slow file
     // IO; a sync command would block Tauri's main thread for all of it.
-    tauri::async_runtime::spawn_blocking(move || app.state::<Telegram>().accounts_list())
-        .await
-        .unwrap_or_default()
+    Ok(
+        tauri::async_runtime::spawn_blocking(move || app.state::<Telegram>().accounts_list())
+            .await
+            .unwrap_or_default(),
+    )
 }
 
 /// Makes `slot` the account every existing command addresses.
 #[tauri::command]
-pub async fn accounts_switch(tg: State<'_, Telegram>, slot: String) -> Reply {
+pub async fn accounts_switch(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: String,
+) -> Reply {
+    ensure_main_window(&window)?;
     tg.accounts_switch(&slot).await
 }
 
 /// Starts adding an account: a pending login slot and the login screens.
 #[tauri::command]
-pub async fn accounts_add(tg: State<'_, Telegram>) -> Reply {
+pub async fn accounts_add(window: tauri::Window, tg: State<'_, Telegram>) -> Reply {
+    ensure_main_window(&window)?;
     tg.accounts_add().await
 }
 
 /// Abandons the pending login and returns to the active account.
 #[tauri::command]
-pub async fn accounts_cancel_add(tg: State<'_, Telegram>) -> Reply {
+pub async fn accounts_cancel_add(window: tauri::Window, tg: State<'_, Telegram>) -> Reply {
+    ensure_main_window(&window)?;
     tg.accounts_cancel_add().await
 }
 
 /// Signs `slot` out of the server and erases its local data.
 #[tauri::command]
-pub async fn accounts_logout(tg: State<'_, Telegram>, slot: String) -> Reply {
+pub async fn accounts_logout(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: String,
+) -> Reply {
+    ensure_main_window(&window)?;
     tg.accounts_logout(&slot).await
 }
 
 #[tauri::command]
-pub async fn get_state(tg: State<'_, Telegram>) -> Reply {
+pub async fn get_state(window: tauri::Window, tg: State<'_, Telegram>) -> Reply {
+    ensure_main_window(&window)?;
     tg.state().await
 }
 
 #[tauri::command]
-pub async fn save_keys(tg: State<'_, Telegram>, api_id: i32, api_hash: String) -> Reply {
+pub async fn save_keys(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    api_id: i32,
+    api_hash: String,
+) -> Reply {
+    ensure_main_window(&window)?;
     tg.save_keys(api_id, &api_hash).await
 }
 
 #[tauri::command]
-pub async fn clear_keys(tg: State<'_, Telegram>) -> Reply {
+pub async fn clear_keys(window: tauri::Window, tg: State<'_, Telegram>) -> Reply {
+    ensure_main_window(&window)?;
     tg.clear_keys().await
 }
 
 #[tauri::command]
-pub async fn request_code(tg: State<'_, Telegram>, phone: String) -> Reply {
+pub async fn request_code(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    phone: String,
+) -> Reply {
+    ensure_main_window(&window)?;
     tg.request_code(&phone).await
 }
 
 #[tauri::command]
-pub async fn submit_code(tg: State<'_, Telegram>, code: String) -> Reply {
+pub async fn submit_code(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    code: String,
+) -> Reply {
+    ensure_main_window(&window)?;
     tg.submit_code(&code).await
 }
 
 #[tauri::command]
-pub async fn submit_password(tg: State<'_, Telegram>, password: String) -> Reply {
+pub async fn submit_password(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    password: String,
+) -> Reply {
+    ensure_main_window(&window)?;
     tg.submit_password(&password).await
 }
 
 #[tauri::command]
-pub async fn back_to_phone(tg: State<'_, Telegram>) -> Reply {
+pub async fn back_to_phone(window: tauri::Window, tg: State<'_, Telegram>) -> Reply {
+    ensure_main_window(&window)?;
     tg.back_to_phone().await
 }
 
 /// Back to the QR flow from the phone form.
 #[tauri::command]
-pub async fn login_qr(tg: State<'_, Telegram>) -> Reply {
+pub async fn login_qr(window: tauri::Window, tg: State<'_, Telegram>) -> Reply {
+    ensure_main_window(&window)?;
     tg.login_qr().await
 }
 
 /// Replaces the QR code on screen with a fresh token.
 #[tauri::command]
-pub async fn qr_refresh(tg: State<'_, Telegram>) -> Reply {
+pub async fn qr_refresh(window: tauri::Window, tg: State<'_, Telegram>) -> Reply {
+    ensure_main_window(&window)?;
     tg.qr_refresh().await
 }
 
 /// Whether the QR was scanned yet (the window polls while it shows one).
 #[tauri::command]
-pub async fn check_qr(tg: State<'_, Telegram>) -> Reply {
+pub async fn check_qr(window: tauri::Window, tg: State<'_, Telegram>) -> Reply {
+    ensure_main_window(&window)?;
     tg.check_qr().await
 }
 
 #[tauri::command]
-pub async fn sign_out(tg: State<'_, Telegram>) -> Reply {
+pub async fn sign_out(window: tauri::Window, tg: State<'_, Telegram>) -> Reply {
+    ensure_main_window(&window)?;
     tg.sign_out().await
 }
 
 #[tauri::command]
-pub async fn cached_dialogs(tg: State<'_, Telegram>, slot: Option<String>) -> Result<Vec<DialogRow>, UiError> {
+pub async fn cached_dialogs(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+) -> Result<Vec<DialogRow>, UiError> {
+    ensure_main_window(&window)?;
     chats::cached_dialogs(&tg, slot.as_deref()).await
 }
 
 #[tauri::command]
 pub async fn load_dialogs(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     reset: bool,
 ) -> Result<DialogPage, UiError> {
+    ensure_main_window(&window)?;
     chats::load_dialogs(&tg, slot.as_deref(), reset).await
 }
 
 #[tauri::command]
 pub async fn cached_history(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     before_id: Option<i32>,
     limit: usize,
 ) -> Result<Vec<MessageRow>, UiError> {
+    ensure_main_window(&window)?;
     chats::cached_history(&tg, slot.as_deref(), peer_id, before_id, limit).await
 }
 
 #[tauri::command]
 pub async fn history(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     before_id: Option<i32>,
     limit: usize,
 ) -> Result<Vec<MessageRow>, UiError> {
+    ensure_main_window(&window)?;
     chats::history(&tg, slot.as_deref(), peer_id, before_id, limit).await
 }
 
 #[tauri::command]
+pub async fn prefetch_history(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: String,
+    peer_id: i64,
+    limit: Option<usize>,
+) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
+    chats::prefetch_history(&tg, &slot, peer_id, limit.unwrap_or(50)).await
+}
+
+#[tauri::command]
 pub async fn send_message(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     text: String,
     reply_to: Option<i32>,
 ) -> Result<MessageRow, UiError> {
+    ensure_main_window(&window)?;
     chats::send_message(&tg, slot.as_deref(), peer_id, &text, reply_to).await
 }
 
@@ -162,9 +257,11 @@ type Done = Result<(), UiError>;
 /// headers (names URL-encoded), so no base64 copy of the file is ever made.
 #[tauri::command]
 pub async fn send_file(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<MessageRow, UiError> {
+    ensure_main_window(&window)?;
     let header = |name: &str| {
         request
             .headers()
@@ -205,9 +302,11 @@ pub async fn send_file(
 /// the replied-to message travel in headers, as with `send_file`.
 #[tauri::command]
 pub async fn send_voice(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<MessageRow, UiError> {
+    ensure_main_window(&window)?;
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err(UiError::new("BAD_REQUEST", "expected recording bytes"));
     };
@@ -233,7 +332,12 @@ pub async fn send_voice(
 
 /// Uploads one file of an album; `send_album` sends them together.
 #[tauri::command]
-pub async fn upload_file(tg: State<'_, Telegram>, request: tauri::ipc::Request<'_>) -> Done {
+pub async fn upload_file(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    request: tauri::ipc::Request<'_>,
+) -> Done {
+    ensure_main_window(&window)?;
     let header = |name: &str| {
         request
             .headers()
@@ -263,7 +367,11 @@ pub async fn upload_file(tg: State<'_, Telegram>, request: tauri::ipc::Request<'
 /// Receives one chunk of a staged upload and appends it to a temp file, so a
 /// large file crosses IPC in bounded pieces instead of one whole-file body.
 #[tauri::command]
-pub async fn stage_file(request: tauri::ipc::Request<'_>) -> Result<u64, UiError> {
+pub async fn stage_file(
+    window: tauri::Window,
+    request: tauri::ipc::Request<'_>,
+) -> Result<u64, UiError> {
+    ensure_main_window(&window)?;
     let header = |name: &str| {
         request
             .headers()
@@ -290,6 +398,7 @@ pub async fn stage_file(request: tauri::ipc::Request<'_>) -> Result<u64, UiError
 
 #[tauri::command]
 pub async fn send_album(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: String,
     peer_id: i64,
@@ -297,6 +406,7 @@ pub async fn send_album(
     caption: String,
     reply_to: Option<i32>,
 ) -> Result<Vec<MessageRow>, UiError> {
+    ensure_main_window(&window)?;
     actions::send_album(&tg, &slot, peer_id, items, &caption, reply_to).await
 }
 
@@ -341,6 +451,55 @@ mod tests {
 
         assert!(result.is_err(), "a storage failure cannot become Ok(None)");
     }
+
+    #[test]
+    fn validate_external_url_scheme_allows_safe_and_rejects_unsafe() {
+        for ok in [
+            "https://example.com/path?x=1",
+            "http://localhost:8080/test",
+            "https://[::1]:8080/test",
+            "  HTTPS://Example.COM/Case  ",
+            "mailto:user@example.com",
+            "tel:+15551234567",
+            "tg://resolve?domain=oxigram",
+        ] {
+            assert!(
+                super::validate_external_url_scheme(ok).is_ok(),
+                "expected allowed url: {ok}"
+            );
+        }
+
+        let too_long = format!("https://example.com/{}", "a".repeat(8192));
+        for bad in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///C:/Windows/win.ini",
+            "vbscript:msgbox(1)",
+            "cmd:calc",
+            "https://example.com/\nfoo",
+            "https://example.com/\0foo",
+            "https://example.com/with space",
+            "https://example.com/\"quote\"",
+            "https://example.com/back\\slash",
+            "https://example.com/<tag>",
+            "https:///",
+            "https:///C:/Windows/System32/cmd.exe",
+            "https://   ",
+            "https://.",
+            "https://..",
+            "https://user@",
+            "https://:8080/test",
+            "https:",
+            "mailto:",
+            too_long.as_str(),
+        ] {
+            let err = super::validate_external_url_scheme(bad).expect_err(bad);
+            assert_eq!(err.code, "LINK_REJECTED", "unexpected code for {bad}");
+        }
+    }
 }
 
 /// Unread for the title bar and the tray tooltip. The window's list is the
@@ -349,7 +508,8 @@ mod tests {
 /// light opens, no quick_check). The backend's own recompute (`on_unread`)
 /// covers tray-only mode, when no window is attached to send its total.
 #[tauri::command]
-pub async fn set_unread(app: tauri::AppHandle, unread: u32) {
+pub async fn set_unread(window: tauri::Window, app: tauri::AppHandle, unread: u32) -> Done {
+    ensure_main_window(&window)?;
     let handle = app.clone();
     let total = tauri::async_runtime::spawn_blocking(move || {
         use tauri::Manager;
@@ -362,98 +522,135 @@ pub async fn set_unread(app: tauri::AppHandle, unread: u32) {
     .unwrap_or(unread);
     crate::mem::UNREAD.store(total, std::sync::atomic::Ordering::Relaxed);
     crate::tray::set_unread(&app, total);
+    Ok(())
 }
 
 /// The chat open in the window (or none), so its messages do not ring.
 #[tauri::command]
-pub fn set_active_chat(tg: State<'_, Telegram>, peer_id: Option<i64>) {
+pub fn set_active_chat(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    peer_id: Option<i64>,
+) -> Done {
+    ensure_main_window(&window)?;
     tg.set_active_chat(peer_id);
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn contacts(tg: State<'_, Telegram>, slot: Option<String>) -> Result<Vec<actions::Contact>, UiError> {
+pub async fn contacts(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+) -> Result<Vec<actions::Contact>, UiError> {
+    ensure_main_window(&window)?;
     actions::contacts(&tg, slot.as_deref()).await
 }
 
 #[tauri::command]
 pub async fn resolve_username(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     username: String,
 ) -> Result<actions::FoundChat, UiError> {
+    ensure_main_window(&window)?;
     actions::resolve_username(&tg, slot.as_deref(), &username).await
 }
 
 #[tauri::command]
 pub async fn search_chat(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     query: String,
 ) -> Result<Vec<MessageRow>, UiError> {
+    ensure_main_window(&window)?;
     actions::search_chat(&tg, slot.as_deref(), peer_id, &query, 50).await
 }
 
 #[tauri::command]
 pub async fn search_global(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     query: String,
 ) -> Result<Vec<actions::FoundMessage>, UiError> {
+    ensure_main_window(&window)?;
     actions::search_global(&tg, slot.as_deref(), &query, 30).await
 }
 
 #[tauri::command]
 pub async fn search_people(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     query: String,
 ) -> Result<Vec<actions::FoundChat>, UiError> {
+    ensure_main_window(&window)?;
     actions::search_people(&tg, slot.as_deref(), &query, 20).await
 }
 
 #[tauri::command]
-pub async fn cache_size(app: tauri::AppHandle) -> u64 {
+pub async fn cache_size(window: tauri::Window, app: tauri::AppHandle) -> Result<u64, UiError> {
+    ensure_main_window(&window)?;
     // The tree is resolved under the manager lock (async), the walk itself
     // runs on the blocking pool — never on Tauri's main thread.
-    app.state::<Telegram>().cache_size().await
+    Ok(app.state::<Telegram>().cache_size().await)
 }
 
 #[tauri::command]
-pub async fn clear_cache(app: tauri::AppHandle) -> u64 {
+pub async fn clear_cache(window: tauri::Window, app: tauri::AppHandle) -> Result<u64, UiError> {
+    ensure_main_window(&window)?;
     // Deleting thousands of cached files is slow disk IO; the method keeps
     // it on the blocking pool and returns the fresh size.
-    app.state::<Telegram>().clear_cache().await
+    Ok(app.state::<Telegram>().clear_cache().await)
 }
 
 #[tauri::command]
 pub async fn folders(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     self_id: i64,
 ) -> Result<Vec<chats::Folder>, UiError> {
+    ensure_main_window(&window)?;
     chats::folders(&tg, slot.as_deref(), self_id).await
 }
 
 #[tauri::command]
-pub async fn set_typing(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64) -> Done {
+pub async fn set_typing(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Done {
+    ensure_main_window(&window)?;
     actions::set_typing(&tg, slot.as_deref(), peer_id).await
 }
 
 /// Adds or removes this chat's ghost-mode exception for read receipts.
 #[tauri::command]
 pub async fn ghost_exception(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     on: bool,
 ) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
     actions::toggle_ghost_exception(&tg, slot.as_deref(), peer_id, on).await
 }
 
 /// Lists all chats with a ghost-mode exception (read receipts allowed).
 #[tauri::command]
-pub async fn ghost_exceptions(tg: State<'_, Telegram>, slot: Option<String>) -> Result<Vec<i64>, UiError> {
+pub async fn ghost_exceptions(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+) -> Result<Vec<i64>, UiError> {
+    ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
     chats::with_db(&handles.db, |conn| {
         let mut stmt = conn.prepare("SELECT peer_id FROM ghost_exceptions")?;
@@ -467,17 +664,24 @@ pub async fn ghost_exceptions(tg: State<'_, Telegram>, slot: Option<String>) -> 
 /// Adds or removes this chat's ghost-mode exception for typing notices.
 #[tauri::command]
 pub async fn ghost_typing_exception(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     on: bool,
 ) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
     actions::toggle_ghost_typing_exception(&tg, slot.as_deref(), peer_id, on).await
 }
 
 /// Lists all chats with a ghost-typing exception (typing notices allowed).
 #[tauri::command]
-pub async fn ghost_typing_exceptions(tg: State<'_, Telegram>, slot: Option<String>) -> Result<Vec<i64>, UiError> {
+pub async fn ghost_typing_exceptions(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+) -> Result<Vec<i64>, UiError> {
+    ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
     chats::with_db(&handles.db, |conn| {
         let mut stmt = conn.prepare("SELECT peer_id FROM ghost_typing_exceptions")?;
@@ -489,61 +693,108 @@ pub async fn ghost_typing_exceptions(tg: State<'_, Telegram>, slot: Option<Strin
 }
 
 #[tauri::command]
-pub async fn pin_dialog(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64, pinned: bool) -> Done {
+pub async fn pin_dialog(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    pinned: bool,
+) -> Done {
+    ensure_main_window(&window)?;
     actions::pin_dialog(&tg, slot.as_deref(), peer_id, pinned).await
 }
 
 #[tauri::command]
-pub async fn mark_unread(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64, unread: bool) -> Done {
+pub async fn mark_unread(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    unread: bool,
+) -> Done {
+    ensure_main_window(&window)?;
     actions::mark_unread(&tg, slot.as_deref(), peer_id, unread).await
 }
 
 #[tauri::command]
-pub async fn archive_dialog(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64, archived: bool) -> Done {
+pub async fn archive_dialog(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    archived: bool,
+) -> Done {
+    ensure_main_window(&window)?;
     actions::archive(&tg, slot.as_deref(), peer_id, archived).await
 }
 
 #[tauri::command]
-pub async fn clear_history(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64) -> Done {
+pub async fn clear_history(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Done {
+    ensure_main_window(&window)?;
     actions::clear_history(&tg, slot.as_deref(), peer_id).await
 }
 
 #[tauri::command]
-pub async fn delete_chat(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64) -> Done {
+pub async fn delete_chat(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Done {
+    ensure_main_window(&window)?;
     actions::delete_chat(&tg, slot.as_deref(), peer_id).await
 }
 
 #[tauri::command]
-pub async fn react(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64, message_id: i32, emoji: String) -> Done {
+pub async fn react(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+    emoji: String,
+) -> Done {
+    ensure_main_window(&window)?;
     actions::react(&tg, slot.as_deref(), peer_id, message_id, &emoji).await
 }
 
 #[tauri::command]
 pub async fn allowed_reactions(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
 ) -> Result<Option<Vec<String>>, UiError> {
+    ensure_main_window(&window)?;
     actions::allowed_reactions(&tg, slot.as_deref(), peer_id).await
 }
 
 #[tauri::command]
 pub async fn message_reactions_list(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
 ) -> Result<Vec<chats::MessageReactionEntry>, UiError> {
+    ensure_main_window(&window)?;
     chats::message_reactions_list(&tg, slot.as_deref(), peer_id, message_id).await
 }
 
 #[tauri::command]
 pub async fn message_read_at(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i64,
 ) -> Result<Option<i64>, UiError> {
+    ensure_main_window(&window)?;
     let handles = crate::actions::handles_for_action(&tg, slot.as_deref()).await?;
     let conn = handles.db.lock().unwrap_or_else(|e| e.into_inner());
     Ok(crate::store::chats::message_read_at(&conn, peer_id, message_id)?)
@@ -551,26 +802,31 @@ pub async fn message_read_at(
 
 #[tauri::command]
 pub async fn message_read_participants(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
 ) -> Result<Vec<chats::ReadParticipant>, UiError> {
+    ensure_main_window(&window)?;
     chats::message_read_participants(&tg, slot.as_deref(), peer_id, message_id).await
 }
 
 #[tauri::command]
 pub async fn get_discussion_message(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
 ) -> Result<chats::DiscussionInfo, UiError> {
+    ensure_main_window(&window)?;
     chats::get_discussion_message(&tg, slot.as_deref(), peer_id, message_id).await
 }
 
 #[tauri::command]
 pub async fn get_replies(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
@@ -578,44 +834,52 @@ pub async fn get_replies(
     offset_id: Option<i32>,
     limit: i32,
 ) -> Result<Vec<crate::store::chats::MessageRow>, UiError> {
+    ensure_main_window(&window)?;
     chats::get_replies(&tg, slot.as_deref(), peer_id, msg_id, offset_id, limit).await
 }
 
 #[tauri::command]
 pub async fn edit_message(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
     text: String,
 ) -> Result<crate::actions::EditedText, UiError> {
+    ensure_main_window(&window)?;
     actions::edit_message(&tg, slot.as_deref(), peer_id, message_id, &text).await
 }
 
 #[tauri::command]
 pub async fn delete_messages(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     ids: Vec<i32>,
     for_everyone: bool,
 ) -> Done {
+    ensure_main_window(&window)?;
     actions::delete_messages(&tg, slot.as_deref(), peer_id, &ids, for_everyone).await
 }
 
 #[tauri::command]
 pub async fn pin_message(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
     pinned: bool,
 ) -> Done {
+    ensure_main_window(&window)?;
     actions::pin_message(&tg, slot.as_deref(), peer_id, message_id, pinned).await
 }
 
 #[tauri::command]
 pub async fn forward_messages(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     from_peer_id: i64,
@@ -623,51 +887,66 @@ pub async fn forward_messages(
     to_peer_id: i64,
     drop_author: bool,
 ) -> Result<crate::actions::ForwardResult, UiError> {
+    ensure_main_window(&window)?;
     actions::forward(&tg, slot.as_deref(), from_peer_id, &ids, to_peer_id, drop_author).await
 }
 
 #[tauri::command]
-pub async fn mark_read(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64) -> Result<(), UiError> {
+pub async fn mark_read(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
     chats::mark_read(&tg, slot.as_deref(), peer_id).await
 }
 
 #[tauri::command]
 pub async fn message_image(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
 ) -> Result<String, UiError> {
+    ensure_main_window(&window)?;
     chats::message_image(&tg, slot.as_deref(), peer_id, message_id).await
 }
 
 #[tauri::command]
 pub async fn custom_emoji(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     id: String,
 ) -> Result<String, UiError> {
+    ensure_main_window(&window)?;
     chats::custom_emoji(&tg, slot.as_deref(), &id).await
 }
 
 #[tauri::command]
 pub async fn avatar(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     photo_id: String,
 ) -> Result<String, UiError> {
+    ensure_main_window(&window)?;
     chats::avatar(&tg, slot.as_deref(), peer_id, &photo_id).await
 }
 
 #[tauri::command]
 pub async fn message_file(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
     on_progress: Channel<u64>,
 ) -> Result<String, UiError> {
+    ensure_main_window(&window)?;
     chats::message_file(&tg, slot.as_deref(), peer_id, message_id, |bytes| {
         let _ = on_progress.send(bytes);
     })
@@ -680,11 +959,13 @@ pub async fn message_file(
 /// the safety net for callers that never send this.
 #[tauri::command]
 pub async fn cancel_download(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
 ) -> Result<bool, UiError> {
+    ensure_main_window(&window)?;
     let slot = match slot {
         Some(slot) => slot,
         None => tg.active_slot_name().await,
@@ -694,23 +975,27 @@ pub async fn cancel_download(
 
 #[tauri::command]
 pub async fn deleted_media_path(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
 ) -> Result<String, UiError> {
+    ensure_main_window(&window)?;
     chats::deleted_media_path(&tg, slot.as_deref(), peer_id, message_id).await
 }
 
 /// Saves the attachment to the user's Downloads folder and returns its path.
 #[tauri::command]
 pub async fn save_file(
+    window: tauri::Window,
     app: tauri::AppHandle,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
 ) -> Result<String, UiError> {
+    ensure_main_window(&window)?;
     let dir = app
         .path()
         .download_dir()
@@ -720,6 +1005,7 @@ pub async fn save_file(
 
 #[tauri::command]
 pub async fn shared_media(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
@@ -727,29 +1013,41 @@ pub async fn shared_media(
     before_id: Option<i32>,
     limit: usize,
 ) -> Result<Vec<MessageRow>, UiError> {
+    ensure_main_window(&window)?;
     chats::shared_media(&tg, slot.as_deref(), peer_id, &kind, before_id, limit).await
 }
 
 #[tauri::command]
-pub async fn set_muted(tg: State<'_, Telegram>, slot: Option<String>, peer_id: i64, muted: bool) -> Result<(), UiError> {
+pub async fn set_muted(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    muted: bool,
+) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
     chats::set_muted(&tg, slot.as_deref(), peer_id, muted).await
 }
 
 #[tauri::command]
 pub async fn peer_presence(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
 ) -> Result<Option<Presence>, UiError> {
+    ensure_main_window(&window)?;
     chats::peer_presence(&tg, slot.as_deref(), peer_id).await
 }
 
 #[tauri::command]
 pub async fn peer_info(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
 ) -> Result<PeerInfo, UiError> {
+    ensure_main_window(&window)?;
     chats::peer_info(&tg, slot.as_deref(), peer_id).await
 }
 
@@ -757,9 +1055,11 @@ pub async fn peer_info(
 /// Every account's sink writes its tagged batches into the one channel.
 #[tauri::command]
 pub async fn subscribe(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     on_event: Channel<Vec<UiEventEnvelope>>,
 ) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
     tg.attach_ui(on_event).await;
     Ok(())
 }
@@ -768,19 +1068,34 @@ pub async fn subscribe(
 
 /// Privacy switches (ghost mode, anti-delete); all off until the user opts in.
 #[tauri::command]
-pub fn get_settings(tg: State<'_, Telegram>) -> AppSettings {
-    tg.settings.get()
+pub fn get_settings(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+) -> Result<AppSettings, UiError> {
+    ensure_main_window(&window)?;
+    Ok(tg.settings.get())
 }
 
 #[tauri::command]
-pub fn set_setting(tg: State<'_, Telegram>, key: String, value: bool) -> Result<AppSettings, UiError> {
+pub fn set_setting(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    key: String,
+    value: bool,
+) -> Result<AppSettings, UiError> {
+    ensure_main_window(&window)?;
     tg.settings.set(&key, value)
 }
 
 /// Sets the Socks5 proxy (`host:port`, `socks5://host:port` or empty to
 /// clear) and reconnects every account through it right away.
 #[tauri::command]
-pub async fn set_proxy(tg: State<'_, Telegram>, url: String) -> Result<AppSettings, UiError> {
+pub async fn set_proxy(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    url: String,
+) -> Result<AppSettings, UiError> {
+    ensure_main_window(&window)?;
     let settings = tg.settings.set_proxy_url(&url)?;
     tg.reconnect_all().await;
     Ok(settings)
@@ -790,11 +1105,13 @@ pub async fn set_proxy(tg: State<'_, Telegram>, url: String) -> Result<AppSettin
 /// newest first. Local-only history, capped per peer.
 #[tauri::command]
 pub async fn chat_receipts(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     limit: usize,
 ) -> Result<Vec<crate::store::chats::ReadReceipt>, UiError> {
+    ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
     chats::with_db(&handles.db, |conn| {
         crate::store::chats::read_receipts(conn, peer_id, limit.clamp(1, 500))
@@ -811,10 +1128,12 @@ fn contact_last_seen_from(
 
 #[tauri::command]
 pub async fn contact_last_seen(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
 ) -> Result<Option<crate::store::chats::LastSeen>, UiError> {
+    ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
     contact_last_seen_from(&handles.db, peer_id)
 }
@@ -823,11 +1142,13 @@ pub async fn contact_last_seen(
 /// newest first. Local-only; empty when nothing was archived.
 #[tauri::command]
 pub async fn message_revisions(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
 ) -> Result<Vec<crate::store::chats::Revision>, UiError> {
+    ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
     chats::with_db(&handles.db, |conn| {
         crate::store::chats::load_revisions(conn, peer_id, message_id)
@@ -840,11 +1161,13 @@ pub async fn message_revisions(
 /// «Сообщение» placeholder.
 #[tauri::command]
 pub async fn cached_message(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
 ) -> Result<Option<crate::store::chats::MessageRow>, UiError> {
+    ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
     chats::with_db(&handles.db, |conn| {
         let mut row = crate::store::chats::get_message_checked(conn, peer_id, message_id)?;
@@ -861,22 +1184,487 @@ pub async fn cached_message(
 /// Burns a self-destructing message (irreversible; the UI confirms first).
 #[tauri::command]
 pub async fn burn_ephemeral(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: String,
     peer_id: i64,
     message_id: i32,
 ) -> Result<Option<String>, UiError> {
+    ensure_main_window(&window)?;
     chats::burn_ephemeral(&tg, &slot, peer_id, message_id).await
 }
 
 /// Votes in a poll; `options` are base64 option bytes from the payload.
 #[tauri::command]
 pub async fn send_vote(
+    window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: String,
     peer_id: i64,
     message_id: i32,
     options: Vec<String>,
 ) -> Done {
+    ensure_main_window(&window)?;
     actions::send_vote(&tg, &slot, peer_id, message_id, options).await
+}
+
+/// Sets custom MTProto `initConnection` fingerprint strings and reconnects.
+#[tauri::command]
+pub async fn set_device_fingerprint(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    device_model: String,
+    system_version: String,
+    app_version: String,
+) -> Result<AppSettings, UiError> {
+    ensure_main_window(&window)?;
+    tg.set_device_fingerprint(&device_model, &system_version, &app_version)
+        .await
+}
+
+/// Lists contact birthdays from Telegram (cached 6h in memory).
+#[tauri::command]
+pub async fn upcoming_birthdays(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+) -> Result<Vec<BirthdayEntry>, UiError> {
+    ensure_main_window(&window)?;
+    chats::upcoming_birthdays(&tg, slot.as_deref()).await
+}
+
+/// Downloads/resolves voice/video/audio media and transcribes it via Groq.
+#[tauri::command]
+pub async fn transcribe_media(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+    api_key: String,
+    model: String,
+    language: Option<String>,
+) -> Result<String, UiError> {
+    ensure_main_window(&window)?;
+    transcribe::transcribe_media(
+        &tg,
+        slot.as_deref(),
+        peer_id,
+        message_id,
+        api_key,
+        model,
+        language,
+    )
+    .await
+}
+
+/// Counts the signed-in user's own messages in `peer_id`.
+#[tauri::command]
+pub async fn cleaner_count_own(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Result<u32, UiError> {
+    ensure_main_window(&window)?;
+    cleaner::cleaner_count_own(&tg, slot.as_deref(), peer_id).await
+}
+
+/// Scans and deletes the signed-in user's own messages in `peer_id`.
+#[tauri::command]
+pub async fn cleaner_purge_own(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    revoke: bool,
+    on_progress: Channel<CleanerProgress>,
+) -> Done {
+    ensure_main_window(&window)?;
+    cleaner::cleaner_purge_own(&tg, slot.as_deref(), peer_id, revoke, on_progress).await
+}
+
+/// Cancels an active `cleaner_purge_own` run.
+#[tauri::command]
+pub fn cleaner_cancel(window: tauri::Window) -> Done {
+    ensure_main_window(&window)?;
+    cleaner::cleaner_cancel();
+    Ok(())
+}
+
+/// Inspects the header/trailer of a cached round video to detect client/encoder.
+#[tauri::command]
+pub async fn inspect_round_video(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<RoundVideoReport, String> {
+    ensure_main_window(&window).map_err(|e| e.message)?;
+    round_inspect::inspect_round_video(&tg, slot.as_deref(), peer_id, message_id).await
+}
+
+#[tauri::command]
+pub async fn list_local_channels(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+) -> Result<Vec<LocalChannelRow>, UiError> {
+    ensure_main_window(&window)?;
+    local_channels::list_local_channels(&tg, slot.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn add_local_channel(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    username_or_link: String,
+) -> Result<AddLocalChannelResult, UiError> {
+    ensure_main_window(&window)?;
+    local_channels::add_local_channel(&tg, slot.as_deref(), &username_or_link).await
+}
+
+#[tauri::command]
+pub async fn remove_local_channel(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Done {
+    ensure_main_window(&window)?;
+    local_channels::remove_local_channel(&tg, slot.as_deref(), peer_id).await
+}
+
+#[tauri::command]
+pub async fn mark_local_channel_read(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Done {
+    ensure_main_window(&window)?;
+    local_channels::mark_local_channel_read(&tg, slot.as_deref(), peer_id).await
+}
+
+#[tauri::command]
+pub async fn refresh_local_channels(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+) -> Result<RefreshLocalChannelsResult, UiError> {
+    ensure_main_window(&window)?;
+    local_channels::refresh_local_channels(&tg, slot.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn channel_status(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Result<ChannelStatus, UiError> {
+    ensure_main_window(&window)?;
+    local_channels::channel_status(&tg, slot.as_deref(), peer_id).await
+}
+
+#[tauri::command]
+pub async fn join_channel(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Result<ChannelStatus, UiError> {
+    ensure_main_window(&window)?;
+    local_channels::join_channel(&tg, slot.as_deref(), peer_id).await
+}
+
+/// Approximate user activity inferred from local messages, read receipts, and last-seen.
+#[tauri::command]
+pub async fn user_approx_activity(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    user_id: i64,
+) -> Result<Option<ApproxActivity>, UiError> {
+    ensure_main_window(&window)?;
+    let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
+    chats::with_db(&handles.db, |conn| {
+        crate::store::chats::approximate_user_activity(conn, user_id)
+    })
+}
+
+/// Live device/app metadata for the currently active Telegram session.
+#[tauri::command]
+pub async fn current_session_device(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+) -> Result<SessionDeviceInfo, UiError> {
+    ensure_main_window(&window)?;
+    chats::current_session_device(&tg, slot.as_deref()).await
+}
+
+/// Scans members of a basic group or supergroup/channel for `@all` mentions.
+#[tauri::command]
+pub async fn group_members(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    limit: Option<usize>,
+) -> Result<Vec<GroupMemberRow>, UiError> {
+    ensure_main_window(&window)?;
+    chats::group_members(&tg, slot.as_deref(), peer_id, limit).await
+}
+
+/// Returns sanitized technical metadata for JSON export strictly from the local cache.
+#[tauri::command]
+pub async fn message_details_export(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<Option<MessageDetailsExport>, UiError> {
+    ensure_main_window(&window)?;
+    chats::message_details_export(&tg, slot.as_deref(), peer_id, message_id).await
+}
+
+/// Returns technical metadata for a message (local cache + best-effort TL + disk header inspection).
+#[tauri::command]
+pub async fn message_technical_details(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<Option<MessageTechnicalDetails>, UiError> {
+    ensure_main_window(&window)?;
+    chats::message_technical_details(&tg, slot.as_deref(), peer_id, message_id).await
+}
+
+/// Lists all locally pinned messages for `peer_id`, newest pin first.
+#[tauri::command]
+pub async fn list_local_message_pins(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Result<Vec<LocalMessagePin>, UiError> {
+    ensure_main_window(&window)?;
+    tg.list_local_message_pins(slot.as_deref(), peer_id).await
+}
+
+/// Pins or unpins a single message locally in `peer_id`.
+#[tauri::command]
+pub async fn set_local_message_pin(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+    pinned: bool,
+) -> Done {
+    ensure_main_window(&window)?;
+    tg.set_local_message_pin(slot.as_deref(), peer_id, message_id, pinned)
+        .await
+}
+
+/// Removes all locally pinned messages for `peer_id`.
+#[tauri::command]
+pub async fn clear_local_message_pins(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Done {
+    ensure_main_window(&window)?;
+    tg.clear_local_message_pins(slot.as_deref(), peer_id).await
+}
+
+/// Validates that an external URL uses an allowed scheme (`http`, `https`,
+/// `mailto`, `tel`, `tg`) and contains no whitespace, control characters,
+/// quotes/backslashes/angle brackets, or empty/dot HTTP(S) hosts.
+pub fn validate_external_url_scheme(raw: &str) -> Result<String, UiError> {
+    const MAX_EXTERNAL_URL_CHARS: usize = 8192;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_EXTERNAL_URL_CHARS
+        || trimmed.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '<' | '>')
+        })
+    {
+        return Err(UiError::new("LINK_REJECTED", "unsafe url scheme"));
+    }
+    let Some((scheme, rest)) = trimmed.split_once(':') else {
+        return Err(UiError::new("LINK_REJECTED", "unsafe url scheme"));
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    let allowed = match scheme_lower.as_str() {
+        "http" | "https" => {
+            if let Some(after_slashes) = rest.strip_prefix("//") {
+                let authority = after_slashes.split(['/', '?', '#']).next().unwrap_or("");
+                let host_port = authority
+                    .rsplit_once('@')
+                    .map(|(_, hp)| hp)
+                    .unwrap_or(authority);
+                let host = if let Some(after_open) = host_port.strip_prefix('[') {
+                    if let Some((v6, port_part)) = after_open.split_once(']') {
+                        if !port_part.is_empty()
+                            && !port_part.strip_prefix(':').is_some_and(|p| {
+                                !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())
+                            })
+                        {
+                            ""
+                        } else {
+                            v6
+                        }
+                    } else {
+                        ""
+                    }
+                } else if let Some((h, port)) = host_port.split_once(':') {
+                    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                        ""
+                    } else {
+                        h
+                    }
+                } else {
+                    host_port
+                };
+                !host.is_empty() && host != "." && host != ".."
+            } else {
+                false
+            }
+        }
+        "mailto" | "tel" | "tg" => !rest.is_empty(),
+        _ => false,
+    };
+    if !allowed {
+        return Err(UiError::new("LINK_REJECTED", "unsafe url scheme"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Opens an external URL after strict Rust-side scheme validation.
+#[tauri::command]
+pub fn open_checked_external_url(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    url: String,
+) -> Done {
+    ensure_main_window(&window)?;
+    let checked = validate_external_url_scheme(&url)?;
+    tauri_plugin_opener::OpenerExt::opener(&app)
+        .open_url(checked, None::<&str>)
+        .map_err(|e| UiError::new("OPEN_URL_FAILED", e.to_string()))
+}
+
+#[tauri::command]
+pub async fn scam_registry_import(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    raw_json: String,
+) -> Result<ScamRegistryStatus, UiError> {
+    ensure_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        app.state::<ScamRegistry>()
+            .import_snapshot(&raw_json, scam_registry::current_unix_sec())
+    })
+    .await
+    .map_err(UiError::internal)?
+}
+
+#[tauri::command]
+pub fn scam_registry_lookup(
+    window: tauri::Window,
+    registry: State<'_, ScamRegistry>,
+    user_id: String,
+) -> Result<Option<ScamRegistryMatch>, UiError> {
+    ensure_main_window(&window)?;
+    registry.lookup(&user_id, scam_registry::current_unix_sec())
+}
+
+#[tauri::command]
+pub fn scam_registry_status(
+    window: tauri::Window,
+    registry: State<'_, ScamRegistry>,
+) -> Result<ScamRegistryStatus, UiError> {
+    ensure_main_window(&window)?;
+    registry.status(scam_registry::current_unix_sec())
+}
+
+#[tauri::command]
+pub fn scam_registry_clear(
+    window: tauri::Window,
+    registry: State<'_, ScamRegistry>,
+) -> Result<ScamRegistryStatus, UiError> {
+    ensure_main_window(&window)?;
+    registry.clear()
+}
+
+#[tauri::command]
+pub fn round_window_open(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    scale: Option<u32>,
+    session: Option<RoundWindowSession>,
+) -> Done {
+    ensure_main_window(&window)?;
+    let target_scale = scale
+        .or_else(|| session.as_ref().map(|s| s.scale))
+        .unwrap_or(round_window::DEFAULT_SCALE);
+    round_window::open_or_update(&app, target_scale)?;
+    if let Some(session) = session.as_ref() {
+        round_window::emit_session(&app, session)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn round_window_update(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    session: Option<RoundWindowSession>,
+    scale: Option<u32>,
+) -> Done {
+    ensure_main_window(&window)?;
+    if let Some(target_scale) = scale {
+        round_window::open_or_update(&app, target_scale)?;
+    } else if let Some(sess) = session.as_ref() {
+        let current_scale = app
+            .try_state::<round_window::RoundWindowState>()
+            .map(|s| s.geometry().scale);
+        if current_scale.is_some_and(|s| s != round_window::clamp_scale(sess.scale))
+            && app.get_webview_window(round_window::ROUND_WINDOW_LABEL).is_some()
+        {
+            round_window::open_or_update(&app, sess.scale)?;
+        }
+    }
+    if let Some(session) = session.as_ref() {
+        round_window::emit_session(&app, session)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn round_window_close(window: tauri::Window, app: tauri::AppHandle) -> Done {
+    ensure_main_window(&window)?;
+    round_window::close(&app)
+}
+
+#[tauri::command]
+pub fn round_window_command(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    command: RoundWindowCommand,
+) -> Done {
+    if !matches!(window.label(), "main" | round_window::ROUND_WINDOW_LABEL) {
+        return Err(UiError::new(
+            "FORBIDDEN_WINDOW",
+            "command not allowed from this window",
+        ));
+    }
+    round_window::emit_command(&app, &command)
 }

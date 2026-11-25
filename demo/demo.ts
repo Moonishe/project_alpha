@@ -72,6 +72,7 @@ function dialog(
     unread: o.unread ?? 0,
     pinned: o.pinned ?? false,
     archived: false,
+    localPinOrder: 0,
     readOutbox: o.readOutbox ?? 0,
     unreadReactions: o.unreadReactions ?? 0,
     muted: o.muted ?? false,
@@ -126,6 +127,9 @@ const annaChat: Row[] = [
   message(ANNA, false, "Красиво! А реакции и ответы есть?", t0 + 20 * min, { reactions: [{ emoji: "❤️", count: 1, mine: true }] }),
 ];
 const replyTarget = annaChat[8].id as number;
+const readReceiptMsgId = annaChat[4].id as number;
+const burstAt = now - 5 * min;
+const stickerBurstAt = now - 6 * min;
 annaChat.push(
   message(ANNA, true, "Есть: реакции, ответы, пересылка, правка, галочки прочтения", t0 + 22 * min, { replyToId: replyTarget }),
   message(ANNA, true, "Код тут: github.com/Timon2306/oxigram — пиши @anna_design. Секрет: работает без TDLib, а сборка — cargo tauri build", t0 + 30 * min, {
@@ -134,13 +138,73 @@ annaChat.push(
   }),
   message(ANNA, false, "", t0 + 40 * min, { kind: "video", imageW: 640, imageH: 360, playable: true, duration: 42, fileSize: 5200000 }),
   message(ANNA, false, "", t0 + 41 * min, { kind: "voice", playable: true, duration: 17, fileSize: 41000 }),
-  message(ANNA, false, "Скинь потом билд, хочу потыкать 🙌", t0 + 46 * min),
+  message(ANNA, false, "", t0 + 42 * min, {
+    kind: "round",
+    fileName: "video.mp4",
+    imageW: 360,
+    imageH: 360,
+    playable: true,
+    duration: 14,
+    fileSize: 842000,
+    reactions: [{ emoji: "❤️", count: 1, mine: true }],
+  }),
+  ...Array.from({ length: 6 }, (_, i) =>
+    message(ANNA, false, "🦊", stickerBurstAt, {
+      kind: "sticker",
+      fileName: "sticker.webp",
+      imageW: 512,
+      imageH: 512,
+      reactions: i === 0 ? [{ emoji: "🔥", count: 2, mine: false }] : [],
+    }),
+  ),
+  message(ANNA, false, "Ок, бегу!", burstAt),
+  message(ANNA, false, "Ок, бегу!", burstAt),
+  message(ANNA, false, "Ок, бегу!", burstAt),
+  message(ANNA, false, "Ок, бегу!", burstAt),
+  message(ANNA, false, "Ок, бегу!", burstAt),
+  message(ANNA, false, "Скинь потом билд, хочу потыкать 🙌", now - 4 * min),
 );
 const photoMessageId = annaChat[6].id as number;
 
 const groupChat: Row[] = [
   { ...message(1002, false, "Собрал релиз, exe 6,4 МБ", now - 40 * min), senderId: 1003, senderName: "Максим Котов" },
   { ...message(1002, false, "Память в трее 5,7 МБ, проверил", now - 18 * min), senderId: 1003, senderName: "Максим Котов" },
+];
+
+const channelPost = {
+  ...message(-1001004, false, "Вышел Rust 1.95: что нового в async и стабилизация pin-эргономики", now - 2 * hour, {
+    comments: true,
+    repliesCount: 3,
+    forwards: 1420,
+  }),
+  senderId: -1001004,
+  senderName: "Rust по-русски",
+};
+const channelAdPost = {
+  ...message(-1001004, false, "#реклама Скидка 30% на облачный CI для Rust-проектов по промокоду OXIGRAM", now - 90 * min, {
+    forwards: 85,
+  }),
+  senderId: -1001004,
+  senderName: "Rust по-русски",
+};
+const channelChat: Row[] = [channelPost, channelAdPost];
+
+const channelComments: Row[] = [
+  {
+    ...message(-1009999, false, "Отлично, ждали Pin API уже два релиза!", now - 95 * min),
+    senderId: 1003,
+    senderName: "Максим Котов",
+  },
+  {
+    ...message(-1009999, false, "Проверял на Oxigram — сборка стала на 12% быстрее 🚀", now - 72 * min),
+    senderId: ANNA,
+    senderName: "Анна Морозова",
+  },
+  {
+    ...message(-1009999, true, "Да, размер exe почти не изменился!", now - 54 * min),
+    senderId: ME.id,
+    senderName: ME.name,
+  },
 ];
 
 const images: Record<string, string> = {
@@ -153,8 +217,52 @@ const images: Record<string, string> = {
   p1006: avatar("#a55eea", "#4b7bec"),
   p1008: avatar("#45aaf2", "#2d98da"),
   p1009: avatar("#fd9644", "#fc5c65"),
+  p2000: avatar("#45aaf2", "#5a4ff0"),
 };
 const photo = picture("#4b7bec", "#26de81");
+
+const demoSettings: Row = {
+  ghostRead: false,
+  ghostTyping: false,
+  ghostOnline: false,
+  saveDeleted: false,
+  saveTtl: false,
+  cacheRemovedChats: false,
+  stripTrackingOnOpen: true,
+  stripTrackingOnPaste: true,
+  dateOfForwardedMsg: true,
+  showResultsBeforeVoting: true,
+  unlimitedPins: false,
+  showSeconds: true,
+  lazyAccounts: false,
+  proxyUrl: "",
+  deviceModel: "",
+  systemVersion: "",
+  appVersion: "",
+};
+
+const demoAccounts: Row[] = [
+  {
+    slot: String(ME.id),
+    userId: ME.id,
+    name: ME.name,
+    username: ME.username,
+    phone: ME.phone,
+    photoId: ME.photoId,
+    unread: 0,
+    online: true,
+  },
+  {
+    slot: "2000",
+    userId: 2000,
+    name: "Рабочий",
+    username: "oxigram_work",
+    phone: null,
+    photoId: "p2000",
+    unread: 2,
+    online: false,
+  },
+];
 
 const info: Row = {
   id: ANNA,
@@ -177,6 +285,21 @@ const info: Row = {
   ],
 };
 
+let demoLocalChannels: Row[] = [
+  {
+    peerId: -1001004,
+    accessHash: 1004001,
+    username: "rust_ru",
+    title: "Rust по-русски",
+    photoId: null,
+    lastMsgId: Number(channelAdPost.id),
+    unreadCount: 2,
+    lastText: String(channelPost.text),
+    lastDate: now - 2 * hour,
+    addedAt: now - 3 * day,
+  },
+];
+
 mockIPC((cmd, args) => {
   const a = (args ?? {}) as Record<string, unknown>;
   switch (cmd) {
@@ -193,9 +316,57 @@ mockIPC((cmd, args) => {
       if (a.beforeId) return [];
       if (a.peerId === ANNA) return [...annaChat].reverse();
       if (a.peerId === 1002) return [...groupChat].reverse();
+      if (a.peerId === -1001004) return [...channelChat].reverse();
       return [];
     case "peer_presence":
       return (dialogs.find((d) => d.id === a.peerId)?.presence as Row) ?? null;
+    case "chat_receipts":
+      return a.peerId === ANNA ? [{ maxId: readReceiptMsgId, at: t0 + 5 * min }] : [];
+    case "inspect_round_video":
+      return {
+        platform: "iOS",
+        confidence: "high",
+        majorBrand: "mp42",
+        encoder: "CoreMedia",
+        fileName: "video.mp4",
+        fileSize: 842000,
+        note: "Определено по метаданным контейнера MP4",
+      };
+    case "list_local_channels":
+      return [...demoLocalChannels];
+    case "add_local_channel": {
+      const raw = String(a.usernameOrLink ?? "").trim().replace(/^https?:\/\/t\.me\//, "").replace(/^@/, "");
+      const peerId = -1002000 - demoLocalChannels.length;
+      const channel: Row = {
+        peerId,
+        accessHash: Math.abs(peerId) * 10,
+        username: raw || `channel_${demoLocalChannels.length + 1}`,
+        title: raw ? `@${raw}` : "Локальный канал",
+        photoId: null,
+        lastMsgId: 1,
+        unreadCount: 1,
+        lastText: "Последний пост в локальном канале",
+        lastDate: now - 10 * min,
+        addedAt: now,
+      };
+      demoLocalChannels = [channel, ...demoLocalChannels];
+      return { channel, softWarning: demoLocalChannels.length > 30 };
+    }
+    case "remove_local_channel":
+      demoLocalChannels = demoLocalChannels.filter((c) => c.peerId !== a.peerId);
+      return null;
+    case "mark_local_channel_read":
+      demoLocalChannels = demoLocalChannels.map((c) => (c.peerId === a.peerId ? { ...c, unreadCount: 0 } : c));
+      return null;
+    case "refresh_local_channels":
+      return { refreshed: demoLocalChannels.length, newMessages: 0, floodWaitSec: null };
+    case "channel_status": {
+      const isLocal = demoLocalChannels.some((c) => c.peerId === a.peerId);
+      return { joined: !isLocal, canPost: false, isPublic: true, username: "rust_ru", isLocal };
+    }
+    case "join_channel":
+      demoLocalChannels = demoLocalChannels.filter((c) => c.peerId !== a.peerId);
+      return { joined: true, canPost: false, isPublic: true, username: "rust_ru", isLocal: false };
     case "peer_info":
       return a.peerId === ANNA ? info : { ...info, id: a.peerId, title: "Демо", media: [] };
     case "shared_media":
@@ -234,11 +405,101 @@ mockIPC((cmd, args) => {
       return cmd === "cache_size" ? 48_500_000 : 0;
     case "plugin:autostart|is_enabled":
       return false;
+    case "accounts_list":
+      return demoAccounts;
+    case "get_settings":
+      return { ...demoSettings };
+    case "set_setting":
+      if (typeof a.key === "string" && a.key in demoSettings && typeof a.value === "boolean") {
+        demoSettings[a.key] = a.value;
+      }
+      return { ...demoSettings };
+    case "set_proxy":
+      demoSettings.proxyUrl = String(a.url ?? "");
+      return { ...demoSettings };
+    case "set_device_fingerprint":
+      demoSettings.deviceModel = String(a.deviceModel ?? "");
+      demoSettings.systemVersion = String(a.systemVersion ?? "");
+      demoSettings.appVersion = String(a.appVersion ?? "");
+      return { ...demoSettings };
+    case "upcoming_birthdays": {
+      const today = new Date();
+      const later = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 3);
+      return [
+        {
+          peerId: ANNA,
+          name: "Анна Морозова",
+          photoId: "p1001",
+          day: today.getDate(),
+          month: today.getMonth() + 1,
+          year: 1998,
+        },
+        {
+          peerId: 1003,
+          name: "Максим Котов",
+          photoId: "p1003",
+          day: later.getDate(),
+          month: later.getMonth() + 1,
+          year: 1995,
+        },
+      ];
+    }
+    case "transcribe_media":
+      return new Promise<string>((resolve) =>
+        setTimeout(
+          () => resolve("Привет! Очень понравился новый интерфейс — скинь билд, хочу проверить в деле."),
+          250,
+        ),
+      );
+    case "get_discussion_message":
+      return { discussionPeerId: -1009999, topMsgId: 9001 };
+    case "get_replies":
+      if (a.beforeId) return [];
+      return [...channelComments].reverse();
+    case "send_message": {
+      const peerId = Number(a.peerId ?? ANNA);
+      const sent = message(peerId, true, String(a.text ?? ""), Math.floor(Date.now() / 1000), {
+        replyToId: typeof a.replyTo === "number" ? a.replyTo : null,
+      });
+      if (peerId === -1009999) {
+        channelComments.push(sent);
+        channelPost.repliesCount = Number(channelPost.repliesCount ?? 0) + 1;
+      } else if (peerId === ANNA) {
+        annaChat.push(sent);
+      } else if (peerId === 1002) {
+        groupChat.push(sent);
+      }
+      return sent;
+    }
+    case "cleaner_count_own":
+      return 42;
+    case "cleaner_purge_own": {
+      const onProgress = a.onProgress as { onmessage?: (p: unknown) => void } | undefined;
+      const peerId = Number(a.peerId ?? ANNA);
+      onProgress?.onmessage?.({
+        peerId,
+        scanned: 42,
+        deleted: 42,
+        total: 42,
+        done: true,
+        cancelled: false,
+        error: null,
+      });
+      return null;
+    }
+    case "cleaner_cancel":
+    case "delete_chat":
+    case "clear_history":
+      return null;
+    case "ghost_exceptions":
+    case "ghost_typing_exceptions":
+      return [];
     case "folders":
       return [
         { id: 1, title: "Личные", emoticon: null, contacts: true, nonContacts: true, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [], exclude: [] },
-        { id: 2, title: "Работа", emoticon: null, contacts: false, nonContacts: false, groups: true, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1003], exclude: [] },
-        { id: 3, title: "Каналы", emoticon: null, contacts: false, nonContacts: false, groups: false, channels: true, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [], exclude: [] },
+        { id: 2, title: "Пк/Телефончи", emoticon: null, contacts: false, nonContacts: false, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1008, -1001004], exclude: [] },
+        { id: 3, title: "Нейронки", emoticon: null, contacts: false, nonContacts: false, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1006, 1008], exclude: [] },
+        { id: 4, title: "Работа", emoticon: null, contacts: false, nonContacts: false, groups: true, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1003], exclude: [] },
       ];
     case "search_chat":
       return annaChat.filter((m) => String(m.text).toLowerCase().includes(String(a.query).toLowerCase())).reverse();
@@ -248,6 +509,27 @@ mockIPC((cmd, args) => {
         .map((m) => ({ message: m, peer: { kind: "user", title: "Анна Морозова", photoId: "p1001" } }));
     case "resolve_username":
       return { id: ANNA, kind: "user", title: "Анна Морозова", photoId: "p1001" };
+    case "user_approx_activity":
+      return {
+        at: now - 4 * min,
+        source: "message",
+        chatTitle: "Команда Oxigram",
+      };
+    case "current_session_device":
+      return {
+        deviceModel: "Oxigram Desktop",
+        platform: "Windows 11",
+        systemVersion: "Windows 11",
+        appName: "Oxigram",
+        appVersion: "5.13.1",
+        country: "RU",
+      };
+    case "group_members":
+      return [
+        { id: ME.id, username: ME.username, firstName: ME.name, lastName: "", isBot: false, isSelf: true },
+        { id: ANNA, username: "anna_design", firstName: "Анна", lastName: "Морозова", isBot: false, isSelf: false },
+        { id: 1003, username: "max_kotov", firstName: "Максим", lastName: "Котов", isBot: false, isSelf: false },
+      ];
     case "set_typing":
     case "set_active_chat":
     case "set_unread":
@@ -266,6 +548,8 @@ mockIPC((cmd, args) => {
 
 const params = new URLSearchParams(location.search);
 const scene = params.get("scene") ?? "chat";
+const glassParam = params.get("glass");
+const foldersParam = params.get("folders");
 try {
   localStorage.setItem("oxigram.theme", scene === "light" ? "light" : "dark");
   localStorage.removeItem("oxigram.sidebarWidth");
@@ -273,6 +557,21 @@ try {
 } catch {
   // Storage may be off; the defaults are fine.
 }
+
+const { settings, applyVisualSettings } = await import("../src/lib/settings.svelte");
+if (glassParam === "realistic" || glassParam === "natural" || glassParam === "soft") {
+  settings.glassTier = glassParam;
+  settings.highQuality = true;
+} else if (glassParam === "off") {
+  settings.highQuality = false;
+}
+if (foldersParam === "side" || foldersParam === "top") {
+  settings.folderPosition = foldersParam;
+}
+if (!settings.groqApiKey) {
+  settings.groqApiKey = "gsk_demo_preview";
+}
+applyVisualSettings();
 
 await import("../src/main");
 
@@ -308,13 +607,13 @@ if (scene === "context") {
   const host = window as unknown as { demoEmit?: (events: unknown[]) => void };
   for (let i = 0; i < 100 && !host.demoEmit; i++) await wait(50);
   host.demoEmit?.([
-    { type: "typing", peerId: ANNA, userId: ANNA, action: "typing" },
-    { type: "typing", peerId: 1002, userId: 1003, action: "voice" },
+    { account: String(ME.id), event: { type: "typing", peerId: ANNA, userId: ANNA, action: "typing" } },
+    { account: String(ME.id), event: { type: "typing", peerId: 1002, userId: 1003, action: "voice" } },
   ]);
 } else if (scene === "menu") {
-  document.querySelector<HTMLButtonElement>("aside header .icon")?.click();
+  document.querySelector<HTMLButtonElement>('aside header button[aria-label="Меню"]')?.click();
 } else if (scene === "contacts") {
-  document.querySelector<HTMLButtonElement>("aside header .icon")?.click();
+  document.querySelector<HTMLButtonElement>('aside header button[aria-label="Меню"]')?.click();
   await wait(100);
   [...document.querySelectorAll<HTMLButtonElement>(".drawer button")].find((b) => b.textContent?.includes("Контакты"))?.click();
 }
