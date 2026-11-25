@@ -2,6 +2,8 @@
   import { onDestroy } from "svelte";
   import { api, formatDay, formatTime, type LocalChannelRow } from "./ipc";
   import Icon from "./Icon.svelte";
+  import { floatingWindow } from "./floatingWindow";
+  import { squish } from "./liquidGlass";
 
   let {
     open,
@@ -154,7 +156,13 @@
 {#if open}
   <div class="local-modal">
     <div class="backdrop" onclick={onclose} role="presentation"></div>
-    <div class="panel glass-panel" role="dialog" aria-modal="true" aria-label="Локальные каналы">
+    <div
+      class="panel glass-panel"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Локальные каналы"
+      use:floatingWindow={{ key: "local-channels", minWidth: 400, minHeight: 320 }}
+    >
       <header class="head">
         <div class="title-wrap">
           <h2>Локальные каналы</h2>
@@ -165,10 +173,22 @@
           {/if}
         </div>
         <div class="head-actions">
-          <button type="button" class="ghost refresh-btn" onclick={handleRefresh} disabled={refreshing}>
+          <button
+            type="button"
+            class="ghost refresh-btn"
+            use:squish={{ dragPull: true, scale: 0.94 }}
+            onclick={handleRefresh}
+            disabled={refreshing}
+          >
             {refreshing ? "Обновление…" : "Обновить сейчас"}
           </button>
-          <button type="button" class="close-btn" onclick={onclose} aria-label="Закрыть">
+          <button
+            type="button"
+            class="close-btn"
+            use:squish={{ dragPull: true, scale: 0.94 }}
+            onclick={onclose}
+            aria-label="Закрыть"
+          >
             <Icon name="close" size={16} />
           </button>
         </div>
@@ -181,7 +201,12 @@
           placeholder="@username или t.me/channel"
           disabled={adding}
         />
-        <button type="submit" class="primary" disabled={adding || !input.trim()}>
+        <button
+          type="submit"
+          class="primary"
+          use:squish={{ dragPull: true, scale: 0.94 }}
+          disabled={adding || !input.trim()}
+        >
           {adding ? "…" : "Добавить"}
         </button>
       </form>
@@ -203,7 +228,7 @@
         {:else}
           {#each channels as ch (ch.peerId)}
             <div class="row">
-              <button type="button" class="row-main" onclick={() => void handleOpen(ch)}>
+              <button type="button" class="row-main" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => void handleOpen(ch)}>
                 <div class="row-top">
                   <span class="row-title">{ch.title || `@${ch.username}`}</span>
                   {#if ch.lastDate > 0}
@@ -220,6 +245,7 @@
               <button
                 type="button"
                 class="del-btn"
+                use:squish={{ dragPull: true, scale: 0.94 }}
                 onclick={(e) => void handleRemove(ch.peerId, e)}
                 aria-label="Удалить канал"
                 title="Удалить"
@@ -274,6 +300,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    min-width: 0;
   }
 
   h2 {
@@ -296,11 +323,13 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-shrink: 0;
   }
 
   .refresh-btn {
     padding: 6px 10px;
     font-size: 12.5px;
+    white-space: nowrap;
   }
 
   .close-btn {
@@ -323,7 +352,7 @@
     color: var(--text);
   }
 
-  .panel :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.close-btn):not(.chip):not(.pill):not(.del-btn)) {
+  .panel :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.close-btn):not(.chip):not(.pill):not(.del-btn):not(.ox-fw-zoom-btn):not(.ox-fw-zoom-val)) {
     border-radius: var(--radius-control, 12px);
   }
 

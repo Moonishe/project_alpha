@@ -8,6 +8,7 @@
     type GlassTier,
   } from "./settings.svelte";
   import { liquidGlass, squish } from "./liquidGlass";
+  import { floatingWindow } from "./floatingWindow";
   import Icon from "./Icon.svelte";
 
   let { onclose }: { onclose: () => void } = $props();
@@ -181,10 +182,17 @@
   aria-label="Визуальная текстура"
   tabindex="-1"
   bind:this={box}
+  use:floatingWindow={{ key: "visual-texture", minWidth: 420, minHeight: 340 }}
 >
   <header class="modal-head">
     <h2>Визуальная текстура</h2>
-    <button type="button" class="close-btn" onclick={onclose} aria-label="Закрыть">
+    <button
+      type="button"
+      class="close-btn"
+      onclick={onclose}
+      aria-label="Закрыть"
+      use:squish={{ dragPull: true, scale: 0.94 }}
+    >
       <Icon name="close" size={16} />
     </button>
   </header>
@@ -204,6 +212,7 @@
       class="os-switch"
       class:on={settings.highQuality}
       onclick={toggleHighQuality}
+      use:squish={{ dragPull: true, scale: 0.94 }}
     ></button>
   </div>
 
@@ -292,6 +301,7 @@
         class="tier-row"
         class:selected={settings.glassTier === tier.id}
         onclick={() => setTier(tier.id)}
+        use:squish={{ dragPull: true, scale: 0.94 }}
       >
         <span class="os-radio" class:active={settings.glassTier === tier.id} aria-hidden="true"></span>
         <span class="tier-copy">
@@ -316,6 +326,7 @@
       class="os-switch"
       class:on={settings.touchGlow}
       onclick={toggleTouchGlow}
+      use:squish={{ dragPull: true, scale: 0.94 }}
     ></button>
   </div>
 
@@ -330,6 +341,7 @@
           class="atm-pill"
           class:on={settings.atmosphere === atm.id}
           onclick={() => setAtmosphere(atm.id)}
+          use:squish={{ dragPull: true, scale: 0.94 }}
         >
           {atm.label}
         </button>
@@ -338,7 +350,12 @@
   </div>
 
   <div class="actions">
-    <button type="button" class="ghost" onclick={onclose}>Закрыть</button>
+    <button
+      type="button"
+      class="ghost"
+      onclick={onclose}
+      use:squish={{ dragPull: true, scale: 0.94 }}
+    >Закрыть</button>
   </div>
 </div>
 

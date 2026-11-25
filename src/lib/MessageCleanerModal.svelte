@@ -15,6 +15,8 @@
   import Avatar from "./Avatar.svelte";
   import Confirm from "./Confirm.svelte";
   import Icon from "./Icon.svelte";
+  import { floatingWindow } from "./floatingWindow";
+  import { squish } from "./liquidGlass";
 
   let {
     dialogs,
@@ -243,27 +245,30 @@
 
 <svelte:window onkeydowncapture={onkeydown} />
 
-<div class="backdrop" onclick={() => !busy && onclose()} role="presentation"></div>
-<div
-  class="modal glass-panel cleaner-modal"
-  role="dialog"
-  aria-modal="true"
-  aria-label="Очистка сообщений"
-  tabindex="-1"
-  bind:this={box}
->
-  <header class="modal-head">
-    <h2>Очистка сообщений</h2>
-    <button
-      type="button"
-      class="close-btn"
-      disabled={busy}
-      onclick={onclose}
-      aria-label="Закрыть"
-    >
-      <Icon name="close" size={16} />
-    </button>
-  </header>
+<div class="cleaner-overlay">
+  <div class="backdrop" onclick={() => !busy && onclose()} role="presentation"></div>
+  <div
+    class="modal glass-panel cleaner-modal"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Очистка сообщений"
+    tabindex="-1"
+    bind:this={box}
+    use:floatingWindow={{ key: "cleaner", minWidth: 420, minHeight: 360 }}
+  >
+    <header class="modal-head">
+      <h2>Очистка сообщений</h2>
+      <button
+        type="button"
+        class="close-btn"
+        disabled={busy}
+        use:squish={{ dragPull: true, scale: 0.94 }}
+        onclick={onclose}
+        aria-label="Закрыть"
+      >
+        <Icon name="close" size={16} />
+      </button>
+    </header>
 
   <input
     class="search"
@@ -308,6 +313,7 @@
       type="button"
       class="ghost small-btn"
       disabled={running || scanning || selectedDialogs.length === 0}
+      use:squish={{ dragPull: true, scale: 0.94 }}
       onclick={scanSelected}
     >
       {scanning ? "Подсчёт…" : "Подсчитать свои"}
@@ -346,6 +352,7 @@
         type="button"
         class="ghost small-btn danger-btn"
         disabled={running}
+        use:squish={{ dragPull: true, scale: 0.94 }}
         onclick={() => (pendingDeleteDialog = singleSelected)}
       >
         {singleSelected.kind === "group"
@@ -359,20 +366,22 @@
 
   <div class="actions">
     {#if running}
-      <button type="button" class="danger" disabled={cancelling} onclick={stopPurge}>
+      <button type="button" class="danger" disabled={cancelling} use:squish={{ dragPull: true, scale: 0.94 }} onclick={stopPurge}>
         {cancelling ? "Остановка…" : "Остановить"}
       </button>
     {:else}
-      <button type="button" class="ghost" onclick={onclose}>Закрыть</button>
+      <button type="button" class="ghost" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onclose}>Закрыть</button>
       <button
         type="button"
         class="danger"
         disabled={selectedDialogs.length === 0 || scanning}
+        use:squish={{ dragPull: true, scale: 0.94 }}
         onclick={() => (confirmPurge = true)}
       >
         Удалить мои сообщения
       </button>
     {/if}
+  </div>
   </div>
 </div>
 
@@ -403,21 +412,28 @@
 {/if}
 
 <style>
-  .backdrop {
+  .cleaner-overlay {
     position: fixed;
     inset: 0;
     z-index: var(--z-modal, 50);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+
+  .backdrop {
+    position: absolute;
+    inset: 0;
     background: var(--scrim);
   }
 
   .cleaner-modal {
-    position: fixed;
-    inset: 50% auto auto 50%;
-    z-index: calc(var(--z-modal, 50) + 1);
-    width: min(460px, calc(100% - 24px));
+    position: relative;
+    z-index: 1;
+    width: min(460px, 100%);
     max-height: calc(100dvh - 32px);
     overflow-y: auto;
-    transform: translate(-50%, -50%);
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -459,7 +475,7 @@
     color: var(--text);
   }
 
-  .cleaner-modal :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.close-btn):not(.chip):not(.pill)) {
+  .cleaner-modal :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.close-btn):not(.chip):not(.pill):not(.ox-fw-zoom-btn):not(.ox-fw-zoom-val)) {
     border-radius: var(--radius-control, 12px);
   }
 

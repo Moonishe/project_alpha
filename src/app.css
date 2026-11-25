@@ -170,7 +170,7 @@
 /* Glass density tiers (Dark 0,2,0 / Light 0,3,0 specificity) */
 :root[data-glass="realistic"] {
   --glass-bg: rgba(16, 22, 34, 0.24);
-  --glass-bg-elevated: rgba(16, 22, 34, 0.62);
+  --glass-bg-elevated: rgba(16, 22, 34, 0.78);
   --glass-bg-panel: rgba(18, 26, 40, 0.46);
   --glass-blur: blur(16px) saturate(2.0) brightness(1.06);
   --contour-top: rgb(255 255 255 / 66%);
@@ -181,7 +181,7 @@
 }
 :root[data-theme="light"][data-glass="realistic"] {
   --glass-bg: rgba(255, 255, 255, 0.46);
-  --glass-bg-elevated: rgba(255, 255, 255, 0.72);
+  --glass-bg-elevated: rgba(255, 255, 255, 0.88);
   --glass-bg-panel: rgba(255, 255, 255, 0.60);
   --glass-blur: blur(16px) saturate(1.9) brightness(1.03);
   --contour-top: rgb(255 255 255 / 96%);
@@ -207,7 +207,7 @@
 
 :root[data-glass="natural"] {
   --glass-bg: rgba(18, 24, 34, 0.54);
-  --glass-bg-elevated: rgba(18, 24, 34, 0.78);
+  --glass-bg-elevated: rgba(18, 24, 34, 0.84);
   --glass-bg-panel: rgba(18, 24, 34, 0.68);
   --glass-blur: blur(22px) saturate(1.55);
   --contour-top: rgb(255 255 255 / 40%);
@@ -216,7 +216,7 @@
 }
 :root[data-theme="light"][data-glass="natural"] {
   --glass-bg: rgba(255, 255, 255, 0.64);
-  --glass-bg-elevated: rgba(255, 255, 255, 0.84);
+  --glass-bg-elevated: rgba(255, 255, 255, 0.90);
   --glass-bg-panel: rgba(255, 255, 255, 0.76);
   --glass-blur: blur(22px) saturate(1.45);
   --contour-top: rgb(255 255 255 / 86%);
@@ -716,13 +716,147 @@ select:focus-visible {
 .glass-panel {
   background: var(--glass-bg-elevated);
   background-image: linear-gradient(165deg, color-mix(in srgb, var(--contour-top) 18%, transparent) 0%, transparent 42%);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: blur(24px) saturate(1.85);
+  -webkit-backdrop-filter: blur(24px) saturate(1.85);
   border: 1px solid var(--contour-edge);
   box-shadow:
     var(--glass-shadow),
     inset 0 1px 0 var(--contour-top),
     inset 0 -1px 0 var(--contour-edge);
+}
+
+/* Floating window resize handles, drag header, and zoom controls */
+.ox-fw-drag-head {
+  cursor: grab;
+  user-select: none;
+}
+
+.ox-fw-dragging .ox-fw-drag-head {
+  cursor: grabbing;
+}
+
+.ox-fw-dragging {
+  user-select: none;
+}
+
+.ox-fw-handle {
+  position: absolute;
+  z-index: 6;
+  touch-action: none;
+}
+
+.ox-fw-handle-n {
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.ox-fw-handle-s {
+  bottom: 0;
+  left: 10px;
+  right: 10px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.ox-fw-handle-e {
+  right: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.ox-fw-handle-w {
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.ox-fw-handle-nw {
+  top: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+}
+
+.ox-fw-handle-ne {
+  top: 0;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nesw-resize;
+}
+
+.ox-fw-handle-se {
+  bottom: 0;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+}
+
+.ox-fw-handle-sw {
+  bottom: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nesw-resize;
+}
+
+.ox-fw-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+  margin-left: auto;
+  margin-right: 6px;
+}
+
+.ox-fw-zoom.ox-fw-zoom-floating {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 7;
+  margin: 0;
+}
+
+.ox-fw-zoom-btn,
+.ox-fw-zoom-val {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 4px 6px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+.ox-fw-zoom-btn:hover:not(:disabled),
+.ox-fw-zoom-val:hover {
+  background: var(--bg-hover);
+}
+
+.ox-fw-zoom-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.ox-fw-zoom-val {
+  min-width: 38px;
+  text-align: center;
+  color: var(--text-dim);
 }
 
 .sheet-close-btn {

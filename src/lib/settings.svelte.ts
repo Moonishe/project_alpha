@@ -194,7 +194,7 @@ const DEFAULTS: Stored = {
   adBlockWhitelist: [],
   localChannelsAutoCheck: true,
   localChannelsIntervalMin: 5,
-  localChannelsBarButton: true,
+  localChannelsBarButton: false,
   localChannelsJoinButton: true,
   localChannelsNotify: true,
   neuralTyping: { ...DEFAULT_NEURAL_TYPING },

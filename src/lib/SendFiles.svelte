@@ -10,6 +10,8 @@
   } from "./jpegQuality";
   import { saveSettings, settings } from "./settings.svelte";
   import Icon from "./Icon.svelte";
+  import { floatingWindow } from "./floatingWindow";
+  import { squish } from "./liquidGlass";
 
   let {
     files,
@@ -682,10 +684,17 @@
     aria-label={title}
     tabindex="-1"
     bind:this={box}
+    use:floatingWindow={{ key: "send-files", minWidth: 380, minHeight: 320 }}
   >
     <header class="send-head">
       <h2>{title}</h2>
-      <button type="button" class="close-btn" aria-label="Закрыть" onclick={onclose}>
+      <button
+        type="button"
+        class="close-btn"
+        aria-label="Закрыть"
+        onclick={onclose}
+        use:squish={{ dragPull: true, scale: 0.94 }}
+      >
         <Icon name="close" size={16} />
       </button>
     </header>
@@ -727,6 +736,7 @@
                 disabled={pos === 0}
                 aria-label="Переместить влево"
                 title="Переместить влево"
+                use:squish={{ dragPull: true, scale: 0.94 }}
               >
                 <Icon name="chevron-left" size={14} />
               </button>
@@ -737,6 +747,7 @@
                 disabled={pos === displayOrder.length - 1}
                 aria-label="Переместить вправо"
                 title="Переместить вправо"
+                use:squish={{ dragPull: true, scale: 0.94 }}
               >
                 <Icon name="chevron-right" size={14} />
               </button>
@@ -749,6 +760,7 @@
                 onclick={() => rotateImage(origIndex)}
                 aria-label="Повернуть на 90°"
                 title="Повернуть 90°"
+                use:squish={{ dragPull: true, scale: 0.94 }}
               >
                 <Icon name="rotate" size={14} />
               </button>
@@ -759,12 +771,19 @@
                 onclick={() => toggleFlip(origIndex)}
                 aria-pressed={Boolean(flipped[origIndex])}
                 title="Отразить по горизонтали"
+                use:squish={{ dragPull: true, scale: 0.94 }}
               >
                 <Icon name="flip" size={14} />
                 <span>Отразить</span>
               </button>
             {/if}
-            <button type="button" class="remove" onclick={() => onremove(origIndex)} aria-label="Убрать">
+            <button
+              type="button"
+              class="remove"
+              onclick={() => onremove(origIndex)}
+              aria-label="Убрать"
+              use:squish={{ dragPull: true, scale: 0.94 }}
+            >
               <Icon name="close" size={14} />
             </button>
           </div>
@@ -782,6 +801,7 @@
             class="seg-btn"
             class:active={asPhoto}
             onclick={() => setCompressionMode(true)}
+            use:squish={{ dragPull: true, scale: 0.94 }}
           >Сжатие (как фото)</button>
           <button
             type="button"
@@ -790,6 +810,7 @@
             class="seg-btn"
             class:active={!asPhoto}
             onclick={() => setCompressionMode(false)}
+            use:squish={{ dragPull: true, scale: 0.94 }}
           >Без сжатия (как файл)</button>
         </div>
 
@@ -824,6 +845,7 @@
                   class="chip"
                   class:active={jpegQuality === preset}
                   onclick={() => setJpegQuality(preset)}
+                  use:squish={{ dragPull: true, scale: 0.94 }}
                 >{preset}%</button>
               {/each}
             </div>
@@ -854,9 +876,25 @@
     ></textarea>
 
     <div class="actions">
-      <button type="button" class="ghost add" onclick={onadd}>Добавить</button>
-      <button type="button" class="ghost" onclick={onclose}>Отмена</button>
-      <button type="button" class="primary" disabled={files.length === 0 || encoding} onclick={submit}>
+      <button
+        type="button"
+        class="ghost add"
+        onclick={onadd}
+        use:squish={{ dragPull: true, scale: 0.94 }}
+      >Добавить</button>
+      <button
+        type="button"
+        class="ghost"
+        onclick={onclose}
+        use:squish={{ dragPull: true, scale: 0.94 }}
+      >Отмена</button>
+      <button
+        type="button"
+        class="primary"
+        disabled={files.length === 0 || encoding}
+        onclick={submit}
+        use:squish={{ dragPull: true, scale: 0.94 }}
+      >
         {encoding ? "Сжатие…" : "Отправить"}
       </button>
     </div>

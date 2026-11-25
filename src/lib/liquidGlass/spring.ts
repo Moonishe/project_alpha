@@ -9,8 +9,8 @@ export type SquishOptions = {
   disabled?: boolean;
 };
 
-const SQUISH_STIFFNESS = 420;
-const SQUISH_DAMPING = 24;
+const SQUISH_STIFFNESS = 380;
+const SQUISH_DAMPING = 20;
 const PILL_STIFFNESS = 360;
 const PILL_DAMPING = 22;
 const MAX_PILL_STRETCH = 1.22;
@@ -19,8 +19,10 @@ const POS_EPSILON = 0.25;
 const VEL_EPSILON = 0.5;
 const MAX_STEP_S = 1 / 120;
 const MAX_FRAME_S = 0.05;
-const DEFAULT_PRESS_SCALE = 0.95;
-const MAX_DRAG_PULL_PX = 6;
+const DEFAULT_PRESS_SCALE = 0.94;
+const MAX_DRAG_PULL_PX = 9;
+const MAX_JELLY_STRETCH = 1.07;
+const MIN_JELLY_SQUASH = 0.94;
 
 const activePauseCallbacks = new Set<() => void>();
 
@@ -78,9 +80,13 @@ export function squish(
   let startX = 0;
   let startY = 0;
 
-  let scale = 1;
-  let velScale = 0;
-  let targetScale = 1;
+  let scaleX = 1;
+  let velScaleX = 0;
+  let targetScaleX = 1;
+
+  let scaleY = 1;
+  let velScaleY = 0;
+  let targetScaleY = 1;
 
   let tx = 0;
   let velTx = 0;
@@ -95,18 +101,22 @@ export function squish(
 
   function applyTransform(): void {
     const atRest =
-      Math.abs(scale - 1) < EPSILON &&
+      Math.abs(scaleX - 1) < EPSILON &&
+      Math.abs(scaleY - 1) < EPSILON &&
       Math.abs(tx) < EPSILON &&
       Math.abs(ty) < EPSILON;
     if (atRest) {
       node.style.transform = "";
       return;
     }
-    const s = scale.toFixed(4);
+    const isotropic = Math.abs(scaleX - scaleY) < EPSILON;
+    const scalePart = isotropic
+      ? `scale(${scaleX.toFixed(4)})`
+      : `scaleX(${scaleX.toFixed(4)}) scaleY(${scaleY.toFixed(4)})`;
     if (Math.abs(tx) >= EPSILON || Math.abs(ty) >= EPSILON) {
-      node.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${s})`;
+      node.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) ${scalePart}`;
     } else {
-      node.style.transform = `scale(${s})`;
+      node.style.transform = scalePart;
     }
   }
 
@@ -124,9 +134,12 @@ export function squish(
     pressed = false;
     if (node.dataset) delete node.dataset.pressed;
     pointerId = null;
-    scale = 1;
-    velScale = 0;
-    targetScale = 1;
+    scaleX = 1;
+    velScaleX = 0;
+    targetScaleX = 1;
+    scaleY = 1;
+    velScaleY = 0;
+    targetScaleY = 1;
     tx = 0;
     velTx = 0;
     targetTx = 0;
@@ -142,18 +155,36 @@ export function squish(
       lastTime < 0 ? 1 / 60 : Math.min(MAX_FRAME_S, Math.max(0.001, (now - lastTime) / 1000));
     lastTime = now;
 
-    [scale, velScale] = stepScalar(scale, velScale, targetScale, dt, SQUISH_STIFFNESS, SQUISH_DAMPING);
+    [scaleX, velScaleX] = stepScalar(
+      scaleX,
+      velScaleX,
+      targetScaleX,
+      dt,
+      SQUISH_STIFFNESS,
+      SQUISH_DAMPING,
+    );
+    [scaleY, velScaleY] = stepScalar(
+      scaleY,
+      velScaleY,
+      targetScaleY,
+      dt,
+      SQUISH_STIFFNESS,
+      SQUISH_DAMPING,
+    );
     [tx, velTx] = stepScalar(tx, velTx, targetTx, dt, SQUISH_STIFFNESS, SQUISH_DAMPING);
     [ty, velTy] = stepScalar(ty, velTy, targetTy, dt, SQUISH_STIFFNESS, SQUISH_DAMPING);
 
     const settled =
-      isSettled(scale, velScale, targetScale) &&
+      isSettled(scaleX, velScaleX, targetScaleX) &&
+      isSettled(scaleY, velScaleY, targetScaleY) &&
       isSettled(tx, velTx, targetTx) &&
       isSettled(ty, velTy, targetTy);
 
     if (settled) {
-      scale = targetScale;
-      velScale = 0;
+      scaleX = targetScaleX;
+      velScaleX = 0;
+      scaleY = targetScaleY;
+      velScaleY = 0;
       tx = targetTx;
       velTx = 0;
       ty = targetTy;
@@ -170,8 +201,10 @@ export function squish(
   function scheduleFrame(): void {
     if (rafId !== null) return;
     if (prefersReducedMotion() || isEcoMode() || typeof requestAnimationFrame !== "function") {
-      scale = targetScale;
-      velScale = 0;
+      scaleX = targetScaleX;
+      velScaleX = 0;
+      scaleY = targetScaleY;
+      velScaleY = 0;
       tx = targetTx;
       velTx = 0;
       ty = targetTy;
@@ -192,7 +225,9 @@ export function squish(
     pointerId = e.pointerId;
     startX = e.clientX;
     startY = e.clientY;
-    targetScale = options.scale ?? DEFAULT_PRESS_SCALE;
+    const pressScale = options.scale ?? DEFAULT_PRESS_SCALE;
+    targetScaleX = pressScale;
+    targetScaleY = pressScale;
     targetTx = 0;
     targetTy = 0;
     if (options.dragPull) {
@@ -209,8 +244,27 @@ export function squish(
     if (!pressed || !options.dragPull || options.disabled) return;
     const dx = e.clientX - startX;
     const dy = e.clientY - startY;
-    targetTx = Math.tanh(dx / 40) * MAX_DRAG_PULL_PX;
-    targetTy = Math.tanh(dy / 40) * MAX_DRAG_PULL_PX;
+    const pullX = Math.tanh(dx / 40) * MAX_DRAG_PULL_PX;
+    const pullY = Math.tanh(dy / 40) * MAX_DRAG_PULL_PX;
+    targetTx = pullX;
+    targetTy = pullY;
+
+    const pullDist = Math.hypot(pullX, pullY);
+    const pullMag = Math.min(1, pullDist / MAX_DRAG_PULL_PX);
+    if (pullMag < 0.02) {
+      const pressScale = options.scale ?? DEFAULT_PRESS_SCALE;
+      targetScaleX = pressScale;
+      targetScaleY = pressScale;
+    } else {
+      const stretch = 1 + (MAX_JELLY_STRETCH - 1) * pullMag;
+      const squash = Math.max(MIN_JELLY_SQUASH, 1 / stretch);
+      const ux = Math.abs(pullX) / pullDist;
+      const uy = Math.abs(pullY) / pullDist;
+      const wx = ux * ux;
+      const wy = uy * uy;
+      targetScaleX = stretch * wx + squash * wy;
+      targetScaleY = squash * wx + stretch * wy;
+    }
     scheduleFrame();
   }
 
@@ -229,9 +283,11 @@ export function squish(
       pointerId = null;
     }
     if (e.type === "pointerup" && !prefersReducedMotion() && !isEcoMode()) {
-      velScale += 0.35;
+      velScaleX += 0.35;
+      velScaleY += 0.35;
     }
-    targetScale = 1;
+    targetScaleX = 1;
+    targetScaleY = 1;
     targetTx = 0;
     targetTy = 0;
     scheduleFrame();
@@ -414,11 +470,19 @@ export function createPillSpring(
     const cRect = container.getBoundingClientRect();
     const hasRect = tRect.width > 0 || tRect.height > 0;
     if (hasRect) {
-      const x = tRect.left - cRect.left + container.scrollLeft;
-      const y = tRect.top - cRect.top + container.scrollTop;
+      const host =
+        typeof container.closest === "function"
+          ? container.closest<HTMLElement>("[data-win-scale]")
+          : null;
+      const rawZoom = host ? Number(host.dataset?.winScale) : 1;
+      const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
+      const x = (tRect.left - cRect.left) / zoom + container.scrollLeft;
+      const y = (tRect.top - cRect.top) / zoom + container.scrollTop;
+      const w = tRect.width / zoom;
+      const h = tRect.height / zoom;
       return axis === "x"
-        ? { mainPos: x, cross: y, mainSize: tRect.width, crossSize: tRect.height }
-        : { mainPos: y, cross: x, mainSize: tRect.height, crossSize: tRect.width };
+        ? { mainPos: x, cross: y, mainSize: w, crossSize: h }
+        : { mainPos: y, cross: x, mainSize: h, crossSize: w };
     }
     const x = target.offsetLeft;
     const y = target.offsetTop;

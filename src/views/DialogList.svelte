@@ -931,17 +931,17 @@
             }
           }}
         />
-        <button type="button" class="icon" use:squish={{ scale: 0.92 }} onclick={() => closeCompactSearch()} aria-label="Закрыть поиск">
+        <button type="button" class="icon" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => closeCompactSearch()} aria-label="Закрыть поиск">
           <Icon name="close" size={20} strokeWidth={2} />
         </button>
       </div>
     {:else}
       {#if showArchive && !query}
-        <button class="icon" use:squish={{ scale: 0.92 }} onclick={() => (showArchive = false)} aria-label="Назад к чатам">
+        <button class="icon" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => (showArchive = false)} aria-label="Назад к чатам">
           <Icon name="chevron-left" size={20} strokeWidth={2} />
         </button>
       {:else}
-        <button class="icon" use:squish={{ scale: 0.92 }} onclick={onmenu} aria-label="Меню">
+        <button class="icon" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onmenu} aria-label="Меню">
           <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
             <path
               fill="none"
@@ -965,7 +965,7 @@
       {:else}
         <button
           class="icon"
-          use:squish={{ scale: 0.92 }}
+          use:squish={{ dragPull: true, scale: 0.94 }}
           bind:this={compactSearchButton}
           onclick={openCompactSearch}
           aria-label="Поиск"
@@ -981,7 +981,7 @@
           type="button"
           class="local-channels-btn"
           class:compact
-          use:squish={{ scale: 0.94 }}
+          use:squish={{ dragPull: true, scale: 0.94 }}
           onclick={onopenlocalchannels}
           title="Локальные каналы"
           aria-label="Локальные каналы"

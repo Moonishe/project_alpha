@@ -4,6 +4,8 @@
   import Avatar from "../lib/Avatar.svelte";
   import Icon from "../lib/Icon.svelte";
   import VirtualList from "../lib/VirtualList.svelte";
+  import { floatingWindow } from "../lib/floatingWindow";
+  import { squish } from "../lib/liquidGlass";
 
   let {
     now,
@@ -98,61 +100,71 @@
 
 <svelte:window onkeydowncapture={onkeydown} />
 
-<div class="backdrop" onclick={onclose} role="presentation"></div>
-<div
-  class="modal glass-panel picker"
-  role="dialog"
-  aria-modal="true"
-  aria-label="Контакты"
-  tabindex="-1"
-  bind:this={box}
->
-  <header class="contacts-head">
-    <h2>Контакты</h2>
-    <button type="button" class="close" onclick={onclose} aria-label="Закрыть">
-      <Icon name="close" size={16} />
-    </button>
-  </header>
-  <input class="search" type="search" bind:this={input} bind:value={query} placeholder="Поиск" spellcheck="false" />
-  <div class="list">
-    {#if error}
-      <p class="error">{error}</p>
-    {:else if shown.length === 0}
-      <p class="dim note">{loading ? "Загрузка…" : query ? "Ничего не найдено" : "Контактов нет"}</p>
-    {:else}
-      <VirtualList items={shown} rowHeight={58} key={(contact) => contact.id}>
-        {#snippet row(contact)}
-          <button class="contact" onclick={() => onpick(contact)}>
-            <Avatar peerId={contact.id} photoId={contact.photoId} title={contact.title} size={42} />
-            <span class="body">
-              <span class="title">{contact.title || "Без имени"}</span>
-              <span class="status" class:online={isOnline(contact.presence, now)}
-                >{presenceText(contact.presence, now)}</span
-              >
-            </span>
-          </button>
-        {/snippet}
-      </VirtualList>
-    {/if}
+<div class="contacts-overlay">
+  <div class="backdrop" onclick={onclose} role="presentation"></div>
+  <div
+    class="modal glass-panel picker"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Контакты"
+    tabindex="-1"
+    bind:this={box}
+    use:floatingWindow={{ key: "contacts", minWidth: 360, minHeight: 360 }}
+  >
+    <header class="contacts-head">
+      <h2>Контакты</h2>
+      <button type="button" class="close" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onclose} aria-label="Закрыть">
+        <Icon name="close" size={16} />
+      </button>
+    </header>
+    <input class="search" type="search" bind:this={input} bind:value={query} placeholder="Поиск" spellcheck="false" />
+    <div class="list">
+      {#if error}
+        <p class="error">{error}</p>
+      {:else if shown.length === 0}
+        <p class="dim note">{loading ? "Загрузка…" : query ? "Ничего не найдено" : "Контактов нет"}</p>
+      {:else}
+        <VirtualList items={shown} rowHeight={58} key={(contact) => contact.id}>
+          {#snippet row(contact)}
+            <button class="contact" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => onpick(contact)}>
+              <Avatar peerId={contact.id} photoId={contact.photoId} title={contact.title} size={42} />
+              <span class="body">
+                <span class="title">{contact.title || "Без имени"}</span>
+                <span class="status" class:online={isOnline(contact.presence, now)}
+                  >{presenceText(contact.presence, now)}</span
+                >
+              </span>
+            </button>
+          {/snippet}
+        </VirtualList>
+      {/if}
+    </div>
   </div>
 </div>
 
 <style>
-  .backdrop {
+  .contacts-overlay {
     position: fixed;
     inset: 0;
     z-index: var(--z-modal, 50);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+
+  .backdrop {
+    position: absolute;
+    inset: 0;
     background: var(--scrim);
   }
 
   .modal {
-    position: fixed;
-    inset: 50% auto auto 50%;
-    z-index: calc(var(--z-modal, 50) + 1);
-    width: min(400px, calc(100% - 32px));
+    position: relative;
+    z-index: 1;
+    width: min(400px, 100%);
     height: min(560px, calc(100dvh - 32px));
     max-height: calc(100dvh - 32px);
-    transform: translate(-50%, -50%);
     display: flex;
     flex-direction: column;
     border-radius: var(--radius-sheet, 22px);

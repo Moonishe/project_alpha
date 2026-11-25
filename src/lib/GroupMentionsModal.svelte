@@ -8,6 +8,8 @@
     type MentionGroup,
   } from "./groupMentions";
   import Icon from "./Icon.svelte";
+  import { floatingWindow } from "./floatingWindow";
+  import { squish } from "./liquidGlass";
 
   let { onclose }: { onclose: () => void } = $props();
 
@@ -181,10 +183,17 @@
   aria-label="Групповые упоминания"
   tabindex="-1"
   bind:this={box}
+  use:floatingWindow={{ key: "group-mentions", minWidth: 400, minHeight: 340 }}
 >
   <header class="modal-head">
     <h2>Групповые упоминания</h2>
-    <button type="button" class="close-btn" onclick={onclose} aria-label="Закрыть">
+    <button
+      type="button"
+      class="close-btn"
+      onclick={onclose}
+      aria-label="Закрыть"
+      use:squish={{ dragPull: true, scale: 0.94 }}
+    >
       <Icon name="close" size={16} />
     </button>
   </header>
@@ -207,6 +216,7 @@
         class="os-switch"
         class:on={config.enabled}
         onclick={toggleEnabled}
+        use:squish={{ dragPull: true, scale: 0.94 }}
       ></button>
     </div>
 
@@ -223,6 +233,7 @@
         class="os-switch"
         class:on={config.groupsOnly}
         onclick={toggleGroupsOnly}
+        use:squish={{ dragPull: true, scale: 0.94 }}
       ></button>
     </div>
   </div>
@@ -271,6 +282,7 @@
             class="os-switch"
             class:on={draftEnabled}
             onclick={() => (draftEnabled = !draftEnabled)}
+            use:squish={{ dragPull: true, scale: 0.94 }}
           ></button>
         </div>
       </div>
@@ -280,14 +292,19 @@
       {/if}
 
       <div class="editor-actions">
-        <button type="button" class="ghost" onclick={cancelEdit}>Отмена</button>
-        <button type="submit">Сохранить группу</button>
+        <button
+          type="button"
+          class="ghost"
+          onclick={cancelEdit}
+          use:squish={{ dragPull: true, scale: 0.94 }}
+        >Отмена</button>
+        <button type="submit" use:squish={{ dragPull: true, scale: 0.94 }}>Сохранить группу</button>
       </div>
     </form>
   {:else}
     <div class="list-head">
       <span>Группы ({config.groups.length})</span>
-      <button type="button" onclick={startNew}>+ Добавить группу</button>
+      <button type="button" onclick={startNew} use:squish={{ dragPull: true, scale: 0.94 }}>+ Добавить группу</button>
     </div>
 
     <div class="group-list">
@@ -306,14 +323,25 @@
               class="os-switch"
               class:on={group.enabled}
               onclick={() => toggleGroupItem(group.id)}
+              use:squish={{ dragPull: true, scale: 0.94 }}
             ></button>
           </div>
           <p class="dim users-line">{group.usernames.map((u) => `@${u}`).join(" ")}</p>
           <div class="group-actions">
-            <button type="button" class="ghost small-btn" onclick={() => startEdit(group)}>
+            <button
+              type="button"
+              class="ghost small-btn"
+              onclick={() => startEdit(group)}
+              use:squish={{ dragPull: true, scale: 0.94 }}
+            >
               Изменить
             </button>
-            <button type="button" class="ghost small-btn danger-btn" onclick={() => removeGroup(group.id)}>
+            <button
+              type="button"
+              class="ghost small-btn danger-btn"
+              onclick={() => removeGroup(group.id)}
+              use:squish={{ dragPull: true, scale: 0.94 }}
+            >
               Удалить
             </button>
           </div>
@@ -327,7 +355,12 @@
   {/if}
 
   <div class="actions">
-    <button type="button" class="ghost" onclick={onclose}>Закрыть</button>
+    <button
+      type="button"
+      class="ghost"
+      onclick={onclose}
+      use:squish={{ dragPull: true, scale: 0.94 }}
+    >Закрыть</button>
   </div>
 </div>
 

@@ -448,6 +448,88 @@ pub async fn shared_media(
     Ok(rows)
 }
 
+/// Summary of pinned messages in a chat: total count and the newest pinned message.
+#[derive(Clone, Debug, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct PinnedSummary {
+    pub total: i32,
+    pub latest: Option<MessageRow>,
+}
+
+/// Fetches the total number of pinned messages and the newest pinned message
+/// in one `messages.search` RPC (`SearchIter::next` caches `total`).
+pub async fn pinned_summary(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+) -> Result<PinnedSummary, UiError> {
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let mut iter = handles
+        .client
+        .search_messages(peer)
+        .filter(tl::enums::MessagesFilter::InputMessagesFilterPinned)
+        .limit(1);
+    let latest = iter.next().await?.map(|m| message_row(&m, peer_id));
+    let total = i32::try_from(iter.total().await?).unwrap_or(i32::MAX);
+    Ok(PinnedSummary { total, latest })
+}
+
+fn messages_around_add_offset(limit: usize) -> i32 {
+    -((limit / 2).max(1) as i32)
+}
+
+fn persist_messages_around(
+    conn: &mut rusqlite::Connection,
+    rows: &[MessageRow],
+) -> rusqlite::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    cache::save_messages(conn, rows)
+}
+
+/// Fetches up to `limit` non-deleted messages centered around `message_id`
+/// in one `messages.getHistory` RPC, caches them non-destructively in SQLite,
+/// and returns them newest-first.
+pub async fn messages_around(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+    limit: usize,
+) -> Result<Vec<MessageRow>, UiError> {
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let limit = limit.clamp(1, MAX_HISTORY_PAGE);
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let request = tl::functions::messages::GetHistory {
+        peer: (&peer).into(),
+        offset_id: message_id,
+        offset_date: 0,
+        add_offset: messages_around_add_offset(limit),
+        limit: limit as i32,
+        max_id: 0,
+        min_id: 0,
+        hash: 0,
+    };
+    let (users, chats, messages) = match handles.client.invoke(&request).await? {
+        tl::enums::messages::Messages::Messages(m) => (m.users, m.chats, m.messages),
+        tl::enums::messages::Messages::Slice(m) => (m.users, m.chats, m.messages),
+        tl::enums::messages::Messages::ChannelMessages(m) => (m.users, m.chats, m.messages),
+        tl::enums::messages::Messages::NotModified(_) => return Ok(Vec::new()),
+    };
+    cache_raw_peers(&handles, &users, &chats).await;
+    let peers = peer_lookup_maps(&users, &chats);
+    let mut rows: Vec<MessageRow> = messages
+        .iter()
+        .filter_map(|msg| raw_message_row(msg, peer_id, &peers))
+        .collect();
+    rows.sort_by(|a, b| b.id.cmp(&a.id));
+    with_db(&handles.db, |conn| persist_messages_around(conn, &rows))?;
+    Ok(rows)
+}
+
 /// Turns notifications for a chat off for good, or back on.
 pub async fn set_muted(tg: &Telegram, slot: Option<&str>, peer_id: i64, muted: bool) -> Result<(), UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
@@ -5488,6 +5570,70 @@ mod read_outbox_tests {
         assert_eq!(err.code, "NOT_AUTHORIZED");
 
         drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_summary_serializes_with_expected_shape() {
+        let empty = super::PinnedSummary {
+            total: 0,
+            latest: None,
+        };
+        let empty_json = serde_json::to_value(&empty).unwrap();
+        assert_eq!(empty_json["total"], 0);
+        assert!(empty_json["latest"].is_null());
+
+        let populated = super::PinnedSummary {
+            total: 3,
+            latest: Some(base_cached_row(42, 99)),
+        };
+        let pop_json = serde_json::to_value(&populated).unwrap();
+        assert_eq!(pop_json["total"], 3);
+        assert_eq!(pop_json["latest"]["id"], 99);
+    }
+
+    #[test]
+    fn messages_around_add_offset_centers_window() {
+        assert_eq!(super::messages_around_add_offset(1), -1);
+        assert_eq!(super::messages_around_add_offset(2), -1);
+        assert_eq!(super::messages_around_add_offset(50), -25);
+        assert_eq!(super::messages_around_add_offset(100), -50);
+    }
+
+    #[test]
+    fn persist_messages_around_is_non_destructive_and_preserves_local_state() {
+        let dir = std::env::temp_dir().join(format!("oxigram-around-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::store::open(dir.join("oxigram.db")).unwrap();
+        let mut conn = db.lock().unwrap();
+
+        let mut deleted_row = base_cached_row(42, 5);
+        deleted_row.deleted = true;
+        deleted_row.deleted_at = Some(1700000100);
+        let mut media_row = base_cached_row(42, 50);
+        media_row.media_path = Some("cached.jpg".into());
+        let newer_row = base_cached_row(42, 100);
+        crate::store::chats::save_messages(&mut conn, &[deleted_row, media_row, newer_row])
+            .unwrap();
+
+        let incoming = vec![
+            base_cached_row(42, 51),
+            base_cached_row(42, 50),
+            base_cached_row(42, 49),
+        ];
+        super::persist_messages_around(&mut conn, &incoming).unwrap();
+
+        let loaded = crate::store::chats::load_messages(&conn, 42, None, 20).unwrap();
+        let ids: Vec<i32> = loaded.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![100, 51, 50, 49, 5]);
+        let row5 = loaded.iter().find(|r| r.id == 5).unwrap();
+        assert!(row5.deleted);
+        let row50 = loaded.iter().find(|r| r.id == 50).unwrap();
+        assert_eq!(row50.media_path.as_deref(), Some("cached.jpg"));
+
+        drop(conn);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
