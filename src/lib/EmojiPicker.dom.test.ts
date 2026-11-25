@@ -40,6 +40,18 @@ function emojiButtons(target: HTMLElement): HTMLButtonElement[] {
   return [...target.querySelectorAll<HTMLButtonElement>(".grid button")];
 }
 
+function searchInput(target: HTMLElement): HTMLInputElement {
+  const input = target.querySelector<HTMLInputElement>('input[type="search"]');
+  if (!input) throw new Error("search input not found");
+  return input;
+}
+
+function activeCatTab(target: HTMLElement): HTMLButtonElement {
+  const tab = target.querySelector<HTMLButtonElement>('.emoji-cats button[role="tab"][tabindex="0"]');
+  if (!tab) throw new Error("active category tab not found");
+  return tab;
+}
+
 beforeEach(() => {
   localStorage.clear();
 });
@@ -65,12 +77,39 @@ describe("EmojiPicker recent emoji validation", () => {
   });
 });
 
-describe("EmojiPicker keyboard and focus management", () => {
-  it("labels emoji, focuses the first one, and navigates by arrows/Home/End", async () => {
+describe("EmojiPicker keyboard, search, and focus management", () => {
+  it("focuses search on open, filters emojis, and keeps category pills outside .grid", async () => {
+    const view = mountPicker();
+    await settle();
+    const input = searchInput(view.target);
+    const allCount = emojiButtons(view.target).length;
+
+    expect(document.activeElement).toBe(input);
+    expect(view.target.querySelector(".grid .emoji-cats")).toBeNull();
+    expect(view.target.querySelectorAll('.emoji-cats button[role="tab"]').length).toBeGreaterThan(0);
+
+    input.value = "ракета";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+
+    const filtered = emojiButtons(view.target);
+    expect(filtered.length).toBeGreaterThan(0);
+    expect(filtered.length).toBeLessThan(allCount);
+    expect(filtered.some((b) => b.textContent === "🚀")).toBe(true);
+    expect(filtered.some((b) => b.tabIndex === 0)).toBe(true);
+
+    input.value = "";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(emojiButtons(view.target).length).toBe(allCount);
+  });
+
+  it("labels emoji and navigates by arrows/Home/End inside the grid", async () => {
     const view = mountPicker();
     await settle();
     const buttons = emojiButtons(view.target);
 
+    buttons[0].focus();
     expect(document.activeElement).toBe(buttons[0]);
     expect(buttons[0].getAttribute("aria-label")).toContain(buttons[0].textContent);
 
@@ -89,26 +128,33 @@ describe("EmojiPicker keyboard and focus management", () => {
     expect(document.activeElement).toBe(buttons[0]);
   });
 
-  it("traps Tab and returns focus to the invoker on unmount", async () => {
+  it("traps Tab across search -> category tab -> active emoji and returns focus to invoker", async () => {
     const invoker = document.createElement("button");
     document.body.append(invoker);
     invoker.focus();
     const view = mountPicker();
     await settle();
-    const buttons = emojiButtons(view.target);
-    const last = buttons[buttons.length - 1];
-    last.focus();
 
-    // The roving grid deliberately has exactly one tab stop. Tab and
-    // Shift+Tab must keep focus inside the dialog rather than leaving it.
-    press(last, "Tab");
-    expect(document.activeElement).toBe(last);
-    press(last, "Tab", true);
-    expect(document.activeElement).toBe(last);
-    press(last, "Home");
+    const input = searchInput(view.target);
+    const tab = activeCatTab(view.target);
+    const buttons = emojiButtons(view.target);
+
+    expect(document.activeElement).toBe(input);
+
+    press(input, "Tab");
+    expect(document.activeElement).toBe(tab);
+
+    press(tab, "Tab");
     expect(document.activeElement).toBe(buttons[0]);
+
     press(buttons[0], "Tab");
+    expect(document.activeElement).toBe(input);
+
+    press(input, "Tab", true);
     expect(document.activeElement).toBe(buttons[0]);
+
+    press(buttons[0], "Tab", true);
+    expect(document.activeElement).toBe(tab);
 
     view.unmount();
     expect(document.activeElement).toBe(invoker);

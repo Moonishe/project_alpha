@@ -55,6 +55,15 @@ pub struct AppSettings {
     /// A Socks5 proxy every connection goes through, `host:port` (empty:
     /// direct connection).
     pub proxy_url: String,
+    /// Custom MTProto `initConnection` device model (empty = grammers default).
+    #[serde(default)]
+    pub device_model: String,
+    /// Custom MTProto `initConnection` system version (empty = grammers default).
+    #[serde(default)]
+    pub system_version: String,
+    /// Custom MTProto `initConnection` app version (empty = crate version).
+    #[serde(default)]
+    pub app_version: String,
 }
 
 impl Default for AppSettings {
@@ -79,6 +88,9 @@ impl Default for AppSettings {
             lazy_accounts: false,
             show_seconds: true,
             proxy_url: String::new(),
+            device_model: String::new(),
+            system_version: String::new(),
+            app_version: String::new(),
         }
     }
 }
@@ -151,19 +163,26 @@ impl Settings {
         }
     }
 
+    fn ensure_loaded_locked(
+        &self,
+        cached: &mut Option<AppSettings>,
+    ) -> AppSettings {
+        if let Some(current) = cached {
+            return current.clone();
+        }
+        let (file, unavailable, proxy_unresolved) = load_with_status(&self.path);
+        *self
+            .unavailable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(unavailable);
+        self.proxy_unresolved
+            .store(proxy_unresolved, std::sync::atomic::Ordering::Relaxed);
+        cached.insert(file.values).clone()
+    }
+
     pub fn get(&self) -> AppSettings {
         let mut cached = self.lock();
-        if cached.is_none() {
-            let (file, unavailable, proxy_unresolved) = load_with_status(&self.path);
-            *cached = Some(file.values);
-            *self
-                .unavailable
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(unavailable);
-            self.proxy_unresolved
-                .store(proxy_unresolved, std::sync::atomic::Ordering::Relaxed);
-        }
-        cached.clone().unwrap()
+        self.ensure_loaded_locked(&mut cached)
     }
 
     /// Whether Telegram connections may be opened. A corrupt or unreadable
@@ -179,8 +198,8 @@ impl Settings {
     }
 
     pub fn set(&self, key: &str, value: bool) -> Result<AppSettings, UiError> {
-        let cached = self.lock();
-        let mut current = cached.clone().unwrap_or_else(|| load(&self.path).values);
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
         current.set_value(key, value)?;
         self.persist(&current, cached)?;
         Ok(current)
@@ -198,8 +217,8 @@ impl Settings {
                 UiError::new("PROXY_INVALID", "expected socks5://host:port or host:port")
             })?
         };
-        let cached = self.lock();
-        let mut current = cached.clone().unwrap_or_else(|| load(&self.path).values);
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
         current.proxy_url = normalized;
         self.persist(&current, cached)?;
         // An explicit proxy choice (including clearing it) resolves whatever
@@ -218,6 +237,23 @@ impl Settings {
     /// `ConnectionParams`: `socks5://host:port` or empty.
     pub fn proxy_url(&self) -> String {
         parse_proxy_url(&self.get().proxy_url).unwrap_or_default()
+    }
+
+    /// Sets custom MTProto `initConnection` fingerprint strings (empty clears
+    /// back to defaults). Values are trimmed and clamped to 128 characters.
+    pub fn set_device_fingerprint(
+        &self,
+        device_model: &str,
+        system_version: &str,
+        app_version: &str,
+    ) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        current.device_model = sanitize_fingerprint(device_model);
+        current.system_version = sanitize_fingerprint(system_version);
+        current.app_version = sanitize_fingerprint(app_version);
+        self.persist(&current, cached)?;
+        Ok(current)
     }
 
     fn persist(
@@ -260,9 +296,16 @@ impl Settings {
         // ACROSS the slot acquisition and read the snapshot under it, so a
         // concurrent set() cannot persist between the snapshot and the save
         // (lost toggle) and the order never inverts (ABBA deadlock).
-        let cached = self.lock();
-        let current = cached.clone().unwrap_or_else(|| load(&self.path).values);
+        let mut cached = self.lock();
+        let current = self.ensure_loaded_locked(&mut cached);
+        let unresolved = self
+            .proxy_unresolved
+            .load(std::sync::atomic::Ordering::Relaxed);
         let mut remembered = self.slot_lock();
+        if unresolved {
+            *remembered = Some(slot.to_owned());
+            return;
+        }
         if save(&self.path, &current, &Some(slot.to_owned())).is_ok() {
             *remembered = Some(slot.to_owned());
             // Same recovery rule as persist: an invalid proxy keeps the block
@@ -271,7 +314,7 @@ impl Settings {
                 .unavailable
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                Some(proxy_blocks_network(&current.proxy_url));
+                Some(proxy_blocks_network(&current.proxy_url) || unresolved);
         }
     }
 
@@ -288,6 +331,11 @@ impl Settings {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+pub fn sanitize_fingerprint(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    cleaned.trim().chars().take(128).collect()
 }
 
 /// Normalizes a user-typed proxy into `socks5://[user:pass@]host:port`.
@@ -706,6 +754,39 @@ mod tests {
         // Only an explicit valid proxy (or clearing it) is a recovery.
         settings.set_proxy_url("127.0.0.1:9050").unwrap();
         assert!(settings.network_allowed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_fingerprint_trims_clamps_and_persists() {
+        let dir = dir("fingerprint");
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+
+        let defaults = settings.get();
+        assert_eq!(defaults.device_model, "");
+        assert_eq!(defaults.system_version, "");
+        assert_eq!(defaults.app_version, "");
+
+        let long_model = "X".repeat(200);
+        let updated = settings
+            .set_device_fingerprint(&format!("  {long_model}  "), " Windows 11\n", " 5.10.0 ")
+            .expect("valid fingerprint");
+        assert_eq!(updated.device_model.chars().count(), 128);
+        assert_eq!(updated.system_version, "Windows 11");
+        assert_eq!(updated.app_version, "5.10.0");
+
+        let reloaded = Settings::new(dir.clone()).get();
+        assert_eq!(reloaded.device_model.chars().count(), 128);
+        assert_eq!(reloaded.system_version, "Windows 11");
+        assert_eq!(reloaded.app_version, "5.10.0");
+
+        let cleared = settings.set_device_fingerprint("  ", "", "").unwrap();
+        assert_eq!(cleared.device_model, "");
+        assert_eq!(cleared.system_version, "");
+        assert_eq!(cleared.app_version, "");
+
+        drop(settings);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

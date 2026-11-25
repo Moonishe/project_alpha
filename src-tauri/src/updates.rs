@@ -1,10 +1,10 @@
 //! Live updates: one task reads Telegram's update stream, keeps the local
 //! cache in step and forwards what the window needs to redraw.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use grammers_client::update::Update;
@@ -16,7 +16,7 @@ use rusqlite::OptionalExtension;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tokio::sync::{Semaphore, mpsc};
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 
 use crate::chats::{self, PeerSummary};
 use crate::media_copy;
@@ -124,6 +124,12 @@ pub enum UiEvent {
         peer_id: i64,
         id: i32,
         path: String,
+    },
+    /// The forward counter of a channel message changed.
+    Forwards {
+        peer_id: i64,
+        id: i32,
+        forwards: i32,
     },
 }
 
@@ -302,6 +308,7 @@ pub async fn run(
     cache_dir: PathBuf,
     downloads: Arc<Semaphore>,
     online: Arc<std::sync::atomic::AtomicBool>,
+    generation: u64,
     on_unread: impl Fn() + Send + 'static,
 ) {
     // Catch up on what arrived while offline: the message box loads the
@@ -318,21 +325,44 @@ pub async fn run(
         }
     };
 
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let (raw_tx, mut raw_rx) = tokio::sync::mpsc::channel(MAX_BATCH);
+    let _forwarder = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            let item = stream.next_raw().await;
+            let dropped = matches!(item, Err(InvocationError::Dropped(_)));
+            if raw_tx.send(item).await.is_err() || dropped {
+                break;
+            }
+        }
+    }));
+
     let mut online_state = true;
     let mut backoff = Duration::from_secs(1);
+    let mut stashed = None;
     loop {
-        let (first, mut watermark) = match stream.next_raw().await {
-            Ok((raw, state, peers)) => {
+        let next_item = match stashed.take() {
+            Some(item) => Some(item),
+            None => raw_rx.recv().await,
+        };
+        let (first, mut watermark) = match next_item {
+            Some(Ok((raw, state, peers))) => {
                 let mut watermark = BatchWatermark::default();
                 watermark.observe(&state);
                 (Update::from_raw(&client, raw, state, peers), watermark)
             }
             // The network task is gone (sign-out or shutdown): nothing to read.
-            Err(InvocationError::Dropped(_)) => {
+            Some(Err(InvocationError::Dropped(_))) | None => {
                 online.store(false, Ordering::Relaxed);
                 return;
             }
-            Err(_) => {
+            Some(Err(_)) => {
                 if online_state {
                     online_state = false;
                     online.store(false, Ordering::Relaxed);
@@ -354,18 +384,21 @@ pub async fn run(
             events.push(UiEvent::Connection { online: true });
         }
         events.extend(apply(&mut ops, &mut media, first, &settings, self_id));
-        // Gather whatever else arrives right away into the same batch. Count the
-        // cache operations too: poll/vote updates produce no UiEvent, so a
-        // stream of them would otherwise grow the batch (and its transaction)
-        // without a bound.
+        // Gather whatever else arrives within one anchored BATCH_WINDOW without
+        // ever cancelling `stream.next_raw()` mid-RPC.
+        let deadline = tokio::time::Instant::now() + BATCH_WINDOW;
         while events.len() + ops.len() < MAX_BATCH {
-            match timeout(BATCH_WINDOW, stream.next_raw()).await {
-                Ok(Ok((raw, state, peers))) => {
+            match tokio::time::timeout_at(deadline, raw_rx.recv()).await {
+                Ok(Some(Ok((raw, state, peers)))) => {
                     watermark.observe(&state);
                     let update = Update::from_raw(&client, raw, state, peers);
                     events.extend(apply(&mut ops, &mut media, update, &settings, self_id));
                 }
-                _ => break,
+                Ok(Some(Err(err))) => {
+                    stashed = Some(Err(err));
+                    break;
+                }
+                Ok(None) | Err(_) => break,
             }
         }
         // Coalesce/dedup the batch's cache ops, preserving arrival order for
@@ -385,13 +418,27 @@ pub async fn run(
         // `||` — not `!merged.is_empty()` alone.
         let mut durable = true;
         if !merged.is_empty() || !states.is_empty() {
-            match db.lock() {
-                Ok(mut conn) => {
-                    durable = commit_batch(&mut conn, merged, &states, &mut events);
+            let db_bg = db.clone();
+            let mut events_bg = std::mem::take(&mut events);
+            match tokio::task::spawn_blocking(move || {
+                let ok = match db_bg.lock() {
+                    Ok(mut conn) => commit_batch(&mut conn, merged, &states, &mut events_bg),
+                    Err(err) => {
+                        tracing::warn!("update batch could not lock the database: {err}");
+                        false
+                    }
+                };
+                (ok, events_bg)
+            })
+            .await
+            {
+                Ok((ok, evs)) => {
+                    durable = ok;
+                    events = evs;
                 }
                 Err(err) => {
                     durable = false;
-                    tracing::warn!("update batch could not lock the database: {err}");
+                    tracing::warn!("update batch blocking task failed: {err}");
                 }
             }
         }
@@ -416,7 +463,16 @@ pub async fn run(
         // rows. A rolled-back batch is replayed later, so its effects must not
         // leak into the window as if it had been saved. (The !durable case
         // returned above, so everything below is durable by construction.)
-        spawn_media_copies(&db, &client, &session, &cache_dir, &downloads, &ui, media);
+        spawn_media_copies(
+            &db,
+            &client,
+            &session,
+            &cache_dir,
+            &downloads,
+            &ui,
+            generation,
+            media,
+        );
         // Notifications also wait for durability: a rolled-back message
         // must not ring as if it had been stored.
         notify_new(&ui, &db, &events);
@@ -870,6 +926,19 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
                 reactions,
             })
         }
+        U::ChannelMessageForwards(fwd) => {
+            let peer_id = chats::dialog_id(PeerId::channel(fwd.channel_id)?);
+            ops.push(CacheOp::Forwards {
+                peer_id,
+                id: fwd.id,
+                forwards: fwd.forwards,
+            });
+            Some(UiEvent::Forwards {
+                peer_id,
+                id: fwd.id,
+                forwards: fwd.forwards,
+            })
+        }
         U::UserTyping(typing) if typing.top_msg_id.is_none() => {
             let peer_id = chats::dialog_id(PeerId::user(typing.user_id)?);
             Some(UiEvent::Typing {
@@ -983,17 +1052,19 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
             None
         }
         U::MessagePollVote(update) => {
-            // The user voted (possibly on another device): flip the chosen
-            // flags of the cached payload. Real counts arrive with the
-            // companion updateMessagePoll push.
-            ops.push(CacheOp::PollUpdate {
-                peer_id: Some(chats::dialog_id(PeerId::from(update.peer))),
-                msg_id: None,
-                poll_id: update.poll_id,
-                poll: None,
-                results: None,
-                vote: Some(update.options),
-            });
+            // `update.peer` is the voter, not the chat: only our own vote
+            // (possibly from another device) updates local `chosen` flags, and
+            // `peer_id: None` resolves every cached copy via `poll_id`.
+            if chats::dialog_id(PeerId::from(update.peer)) == self_id {
+                ops.push(CacheOp::PollUpdate {
+                    peer_id: None,
+                    msg_id: None,
+                    poll_id: update.poll_id,
+                    poll: None,
+                    results: None,
+                    vote: Some(update.options),
+                });
+            }
             None
         }
         _ => None,
@@ -1023,6 +1094,7 @@ enum CacheOp {
     MarkDeleted { peer_id: Option<i64>, ids: Vec<i32> },
     Delete { peer_id: Option<i64>, ids: Vec<i32> },
     Reactions { peer_id: i64, id: i32, reactions: Vec<cache::Reaction> },
+    Forwards { peer_id: i64, id: i32, forwards: i32 },
     ReadOutbox { peer_id: i64, max_id: i32 },
     BumpUnread { peer_id: i64, delta: i32 },
     ReadInbox { peer_id: i64, still_unread: i32 },
@@ -1322,6 +1394,9 @@ fn replay_cache_op(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result
         CacheOp::Reactions { peer_id, id, reactions } => {
             cache::set_reactions(conn, peer_id, id, &reactions)
         }
+        CacheOp::Forwards { peer_id, id, forwards } => {
+            cache::update_message_forwards(conn, peer_id, id, forwards)
+        }
         CacheOp::ReadOutbox { peer_id, max_id } => cache::set_read_outbox(conn, peer_id, max_id),
         CacheOp::BumpUnread { peer_id, delta } => cache::bump_unread(conn, peer_id, delta),
         CacheOp::ReadInbox { peer_id, still_unread } => cache::note_read_inbox(conn, peer_id, still_unread),
@@ -1504,10 +1579,56 @@ fn deletion_targets(conn: &rusqlite::Connection, ids: &[i32]) -> Vec<(i64, Vec<i
         .collect()
 }
 
+static IN_FLIGHT_MEDIA_COPIES: OnceLock<Mutex<HashSet<(String, u64, i64, i32)>>> =
+    OnceLock::new();
+
+struct MediaCopyInFlightGuard {
+    keys: Vec<(String, u64, i64, i32)>,
+}
+
+impl Drop for MediaCopyInFlightGuard {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        if let Some(set) = IN_FLIGHT_MEDIA_COPIES.get() {
+            let mut guard = set.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for key in &self.keys {
+                guard.remove(key);
+            }
+        }
+    }
+}
+
+fn claim_media_copy_ids(
+    slot: &str,
+    generation: u64,
+    peer_id: i64,
+    ids: &[i32],
+) -> Option<(Vec<i32>, MediaCopyInFlightGuard)> {
+    let set = IN_FLIGHT_MEDIA_COPIES.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut claimed_ids = Vec::new();
+    let mut keys = Vec::new();
+    for &id in ids {
+        let key = (slot.to_owned(), generation, peer_id, id);
+        if guard.insert(key.clone()) {
+            claimed_ids.push(id);
+            keys.push(key);
+        }
+    }
+    if claimed_ids.is_empty() {
+        None
+    } else {
+        Some((claimed_ids, MediaCopyInFlightGuard { keys }))
+    }
+}
+
 /// Resolves the chats of deleted messages (outside channels the update
 /// carries only account-wide ids; the cached rows know their peer) and
 /// starts the preservation tasks. Runs AFTER the batch commit so the
 /// marked rows are visible to the copies' `media_path IS NULL` lookup.
+#[allow(clippy::too_many_arguments)]
 fn spawn_media_copies(
     db: &Db,
     client: &Client,
@@ -1515,6 +1636,7 @@ fn spawn_media_copies(
     cache_dir: &Path,
     downloads: &Arc<Semaphore>,
     ui: &Arc<UiSink>,
+    generation: u64,
     pending: Vec<(Option<i64>, Vec<i32>)>,
 ) {
     for (peer_id, ids) in pending {
@@ -1528,6 +1650,11 @@ fn spawn_media_copies(
             }
         }
         for (target_peer, target_ids) in targets {
+            let Some((claimed_ids, in_flight_guard)) =
+                claim_media_copy_ids(&ui.account, generation, target_peer, &target_ids)
+            else {
+                continue;
+            };
             let client = client.clone();
             let db = Arc::clone(db);
             let session = Arc::clone(session);
@@ -1535,6 +1662,7 @@ fn spawn_media_copies(
             let downloads = Arc::clone(downloads);
             let ui = Arc::clone(ui);
             crate::tg::spawn_logged("media-copy", async move {
+                let _in_flight = in_flight_guard;
                 let preserved = media_copy::copy_deleted_media(
                     &client,
                     &cache_dir,
@@ -1542,7 +1670,7 @@ fn spawn_media_copies(
                     &session,
                     &downloads,
                     target_peer,
-                    &target_ids,
+                    &claimed_ids,
                 )
                 .await;
                 // Tell the open chat the preserved paths so deleted rows show
@@ -1602,6 +1730,7 @@ mod tests {
             comments: false,
             replies_count: 0,
             invert_media: false,
+            forwards: 0,
         }
     }
 
@@ -2484,5 +2613,39 @@ mod tests {
         assert_eq!(merged.len(), 2, "A+B merge; C overlaps A's key set and stays separate");
         assert!(matches!(&merged[0], CacheOp::Save(rows) if rows.len() == 2));
         assert!(matches!(&merged[1], CacheOp::Save(rows) if rows.len() == 1));
+    }
+
+    #[test]
+    fn media_copy_dedup_releases_on_drop_and_panic() {
+        let slot = "dedup-test-slot";
+        // Claim [10, 11, 10] -> deduplicates within batch to [10, 11].
+        let (claimed, guard) = super::claim_media_copy_ids(slot, 1, 777, &[10, 11, 10]).unwrap();
+        assert_eq!(claimed, vec![10, 11]);
+
+        // Overlapping claim on the same (slot, gen, peer) filters out in-flight ids.
+        let (claimed2, guard2) = super::claim_media_copy_ids(slot, 1, 777, &[10, 12]).unwrap();
+        assert_eq!(claimed2, vec![12]);
+        assert!(super::claim_media_copy_ids(slot, 1, 777, &[10, 11, 12]).is_none());
+
+        // Different generation or slot is independent.
+        let (claimed_other_gen, guard_other) =
+            super::claim_media_copy_ids(slot, 2, 777, &[10]).unwrap();
+        assert_eq!(claimed_other_gen, vec![10]);
+
+        drop(guard);
+        drop(guard2);
+        drop(guard_other);
+
+        // Keys are released even if a task panics while holding the guard.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_claimed, _panic_guard) =
+                super::claim_media_copy_ids(slot, 1, 777, &[10, 11]).unwrap();
+            panic!("simulated task panic");
+        }));
+        assert!(res.is_err());
+
+        let (reclaimed, _guard3) =
+            super::claim_media_copy_ids(slot, 1, 777, &[10, 11]).unwrap();
+        assert_eq!(reclaimed, vec![10, 11]);
     }
 }

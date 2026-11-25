@@ -1,19 +1,64 @@
+<script module lang="ts">
+  const MAX_ACTIVE_LOOPS = 4;
+  const activeLoops = new Set<symbol>();
+  const waitQueue = new Set<() => void>();
+
+  function requestLoopSlot(token: symbol, onGrant: () => void): boolean {
+    if (activeLoops.has(token)) return true;
+    if (activeLoops.size < MAX_ACTIVE_LOOPS) {
+      activeLoops.add(token);
+      return true;
+    }
+    waitQueue.add(onGrant);
+    return false;
+  }
+
+  function releaseLoopSlot(token: symbol, onGrant?: () => void): void {
+    if (onGrant) waitQueue.delete(onGrant);
+    if (!activeLoops.delete(token)) return;
+    while (activeLoops.size < MAX_ACTIVE_LOOPS && waitQueue.size > 0) {
+      const next = waitQueue.values().next().value;
+      if (!next) break;
+      waitQueue.delete(next);
+      next();
+    }
+  }
+</script>
+
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import { deletedMediaUrl, formatDuration, messageFileUrl, messageImageUrl, sizedImageUrl, type Message } from "./ipc";
+  import {
+    acquireSharedSizedImage,
+    deletedMediaUrl,
+    formatDuration,
+    messageFileUrl,
+    messageImageUrl,
+    sizedImageUrl,
+    stickerContentKey,
+    stickerFileUrl,
+    stickerImageUrl,
+    type Message,
+    type SizedAvatar,
+  } from "./ipc";
   import { settings } from "./settings.svelte";
   import { strippedBytes, strippedToJpegUrl } from "./stripped";
   import { skipsPosterFetch } from "./mediaPoster";
   import { observeInViewport, pageVisible } from "./viewport.svelte";
+  import Icon from "./Icon.svelte";
 
   let {
     message,
     cover = false,
+    slot = undefined,
+    targetWidth = undefined,
     onopen,
   }: {
     message: Message;
     /** Fill the parent cell (album grid) instead of keeping the aspect ratio. */
     cover?: boolean;
+    slot?: string;
+    /** Optional max width cap (e.g., compact media grids) to avoid oversized decode. */
+    targetWidth?: number;
     onopen?: (src: string) => void;
   } = $props();
 
@@ -23,13 +68,57 @@
    * thumbnail rather than the downscaled bubble re-encode. */
   let originalSrc = $state<string | null>(null);
   let failed = $state(false);
+  let lastIdentity = "";
+  let hadMediaPath = false;
+  let sharedHandle: SizedAvatar | null = null;
+
+  function releaseVideo(el: HTMLVideoElement | undefined) {
+    if (!el) return;
+    el.pause();
+    el.removeAttribute("src");
+    el.load();
+  }
+
+  function videoLifecycle(node: HTMLVideoElement) {
+    return {
+      destroy() {
+        releaseVideo(node);
+      },
+    };
+  }
+
+  function releaseSrc() {
+    if (sharedHandle) {
+      sharedHandle.release();
+      sharedHandle = null;
+    } else if (src?.startsWith("blob:")) {
+      URL.revokeObjectURL(src);
+    }
+    src = null;
+    originalSrc = null;
+  }
+
+  $effect(() => {
+    const identity = `${message.peerId}:${message.id}`;
+    const hasPath = Boolean(message.mediaPath);
+    if (lastIdentity && lastIdentity !== identity) {
+      releaseSrc();
+      loopSrc = null;
+      failed = false;
+    } else if (!hadMediaPath && hasPath) {
+      failed = false;
+    }
+    lastIdentity = identity;
+    hadMediaPath = hasPath;
+  });
 
   // The photo effect re-runs whenever the row object is replaced (a reaction /
   // edit / mediaPreserved patch), so its teardown must NOT revoke the live blob
   // (the bubble and viewer still point at it). Revoke only on destroy; the
   // far-off-screen release() revokes when it actually clears src.
   onDestroy(() => {
-    if (src?.startsWith("blob:")) URL.revokeObjectURL(src);
+    releaseVideo(video);
+    releaseSrc();
   });
 
   // The stripped thumbnail is already in the message row: assemble its JPEG
@@ -47,6 +136,8 @@
     };
   });
 
+  const stickerKey = $derived(stickerContentKey(message, slot));
+
   /**
    * GIFs and video stickers loop silently in place, but only while on
    * screen: off-screen ones are paused so they cost no decoding.
@@ -59,47 +150,95 @@
   let loopSrc = $state<string | null>(null);
   let video = $state<HTMLVideoElement>();
   let visible = $state(false);
+  let hasLoopSlot = $state(false);
 
   $effect(() => {
     if (!loops) {
       // Disabling autoplay must also release the already playing element.
       visible = false;
+      hasLoopSlot = false;
       loopSrc = null;
       return;
     }
     if (!box) return;
     const el = box;
     const { peerId, id } = message;
+    const stkKey = stickerKey;
+    const loopToken = Symbol("loop");
     let current = true;
     let pending = false;
+
     const load = () => {
-      if (loopSrc || pending) return;
+      if (loopSrc || pending || !hasLoopSlot) return;
       pending = true;
-      const fn = message.deleted && message.mediaPath ? deletedMediaUrl : messageFileUrl;
-      fn(peerId, id).then(
-        (url) => {
-          pending = false;
-          // Apply only while still within the load margin (a far-release fired
-          // mid-fetch must not resurrect a released loop).
-          if (current && visible) loopSrc = url;
-        },
-        () => {
-          pending = false;
-        },
-      );
+      if (message.deleted && message.mediaPath) {
+        deletedMediaUrl(peerId, id, slot).then(
+          (url) => {
+            pending = false;
+            if (current && visible && hasLoopSlot) loopSrc = url;
+          },
+          () => {
+            pending = false;
+          },
+        );
+      } else if (stkKey) {
+        stickerFileUrl(peerId, id, stkKey, slot).then(
+          (url) => {
+            pending = false;
+            if (current && visible && hasLoopSlot) loopSrc = url;
+          },
+          () => {
+            pending = false;
+          },
+        );
+      } else {
+        messageFileUrl(peerId, id, undefined, slot).then(
+          (url) => {
+            pending = false;
+            if (current && visible && hasLoopSlot) loopSrc = url;
+          },
+          () => {
+            pending = false;
+          },
+        );
+      }
     };
+
+    const onGrant = () => {
+      if (!current || !visible) return;
+      if (requestLoopSlot(loopToken, onGrant)) {
+        hasLoopSlot = true;
+        load();
+      }
+    };
+
     const stopNear = observeInViewport(el, "100px", (entry) => {
       visible = entry.isIntersecting;
-      if (visible) load();
+      if (visible) {
+        if (requestLoopSlot(loopToken, onGrant)) {
+          hasLoopSlot = true;
+          load();
+        }
+      } else {
+        hasLoopSlot = false;
+        releaseLoopSlot(loopToken, onGrant);
+      }
     });
     // A paused <video> still holds its decoded buffer, so release it once the
     // bubble is well off-screen (hysteresis: load at 100px, release at 300px).
     // The poster stays; re-entering the near margin reloads the loop.
     const stopFar = observeInViewport(el, "300px", (entry) => {
-      if (!entry.isIntersecting) loopSrc = null;
+      if (!entry.isIntersecting) {
+        hasLoopSlot = false;
+        releaseVideo(video);
+        loopSrc = null;
+        releaseLoopSlot(loopToken, onGrant);
+      }
     });
     return () => {
       current = false;
+      hasLoopSlot = false;
+      releaseLoopSlot(loopToken, onGrant);
       stopNear();
       stopFar();
     };
@@ -107,7 +246,7 @@
 
   $effect(() => {
     if (!video) return;
-    if (loops && visible && pageVisible()) video.play().catch(() => {});
+    if (loops && visible && hasLoopSlot && pageVisible()) video.play().catch(() => {});
     else video.pause();
   });
 
@@ -125,6 +264,7 @@
     const el = box;
     const generation = retry;
     const { peerId, id } = message;
+    const stkKey = stickerKey;
     let current = true;
     let nearState = false;
     let pending = false;
@@ -135,35 +275,57 @@
       // viewer loads the file when actually needed.
       if (skipsPoster) return;
       pending = true;
-      const fn = message.deleted && message.mediaPath ? deletedMediaUrl : messageImageUrl;
       const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 1;
-      fn(peerId, id)
-        .then((url) => {
-          if (current && generation === retry) originalSrc = url;
-          return sizedImageUrl(url, width * dpr);
-        })
-        .then(
-          (url) => {
-            pending = false;
-            // Apply only while still within the load margin: a far-release that
-            // fired while the fetch was in flight must not leave the bubble
-            // disabled with a src that then gets cleared again.
-            if (current && generation === retry && nearState) src = url;
-            // A late re-encode (unmount, far-release, row replacement) produced
-            // a blob URL nobody will ever display or revoke — release it here.
-            // Asset URLs fall through: they belong to the shared ipc cache.
-            else if (url.startsWith("blob:")) URL.revokeObjectURL(url);
-          },
-          () => {
-            pending = false;
-            if (current && generation === retry) failed = true;
-          },
-        );
+      if (stkKey && !(message.deleted && message.mediaPath)) {
+        stickerImageUrl(peerId, id, stkKey, slot)
+          .then((url) => {
+            if (current && generation === retry) originalSrc = url;
+            return acquireSharedSizedImage(url, width * dpr);
+          })
+          .then(
+            (handle) => {
+              pending = false;
+              if (current && generation === retry && nearState) {
+                if (sharedHandle && sharedHandle !== handle) sharedHandle.release();
+                sharedHandle = handle;
+                src = handle.url;
+              } else {
+                handle.release();
+              }
+            },
+            () => {
+              pending = false;
+              if (current && generation === retry) failed = true;
+            },
+          );
+      } else {
+        const fn = message.deleted && message.mediaPath ? deletedMediaUrl : messageImageUrl;
+        fn(peerId, id, slot)
+          .then((url) => {
+            if (current && generation === retry) originalSrc = url;
+            return sizedImageUrl(url, width * dpr);
+          })
+          .then(
+            (url) => {
+              pending = false;
+              // Apply only while still within the load margin: a far-release that
+              // fired while the fetch was in flight must not leave the bubble
+              // disabled with a src that then gets cleared again.
+              if (current && generation === retry && nearState) src = url;
+              // A late re-encode (unmount, far-release, row replacement) produced
+              // a blob URL nobody will ever display or revoke — release it here.
+              // Asset URLs fall through: they belong to the shared ipc cache.
+              else if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+            },
+            () => {
+              pending = false;
+              if (current && generation === retry) failed = true;
+            },
+          );
+      }
     };
     const release = () => {
-      if (src?.startsWith("blob:")) URL.revokeObjectURL(src);
-      src = null;
-      originalSrc = null;
+      releaseSrc();
     };
     const stopNear = observeInViewport(el, "400px", (entry) => {
       nearState = entry.isIntersecting;
@@ -192,7 +354,10 @@
     const w = message.imageW || 320;
     const h = message.imageH || 240;
     const fitted = Math.min(w, (MAX_HEIGHT * w) / h);
-    return Math.round(Math.max(fitted, Math.min(MIN_WIDTH, w)));
+    const naturalWidth = Math.round(Math.max(fitted, Math.min(MIN_WIDTH, w)));
+    return targetWidth && targetWidth > 0
+      ? Math.round(Math.min(naturalWidth, targetWidth))
+      : naturalWidth;
   });
 
   const playable = $derived(
@@ -230,9 +395,9 @@
     else if (onopen) onopen(originalSrc ?? src ?? "");
   }}
 >
-  {#if loops && loopSrc}
+  {#if loops && loopSrc && hasLoopSlot}
     <!-- svelte-ignore a11y_media_has_caption -->
-    <video bind:this={video} src={loopSrc} muted loop playsinline preload="auto" poster={src ?? undefined}></video>
+    <video use:videoLifecycle bind:this={video} src={loopSrc} muted loop playsinline preload="auto" poster={src ?? undefined}></video>
   {:else if src}
     <img {src} alt="" draggable="false" decoding="async" />
   {:else if placeholder}
@@ -243,7 +408,7 @@
     <span class="state">Показать</span>
   {/if}
   {#if playable && !loopSrc && wanted}
-    <span class="play" aria-hidden="true">▶</span>
+    <span class="play" aria-hidden="true"><Icon name="play" size={20} filled /></span>
   {/if}
   {#if message.duration > 0 && (message.kind === "video" || message.kind === "round")}
     <span class="duration">{formatDuration(message.duration)}</span>

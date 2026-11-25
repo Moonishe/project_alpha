@@ -1,6 +1,8 @@
 // Light or dark look, remembered per computer. Applied before the first
 // paint (from main.ts) so the window never flashes the other theme.
 
+import { refreshAllGlass } from "./liquidGlass/optics";
+
 export type Theme = "dark" | "light";
 
 const KEY = "oxigram.theme";
@@ -15,6 +17,7 @@ export function savedTheme(): Theme {
 
 export function applyTheme(theme: Theme) {
   document.documentElement.dataset.theme = theme;
+  refreshAllGlass();
   try {
     localStorage.setItem(KEY, theme);
   } catch {

@@ -227,6 +227,11 @@ struct Inner {
     /// so the update supervisor reads it atomically with the account state and
     /// stands down rather than rebuilding a connection we intentionally dropped.
     lazy: std::collections::HashSet<String>,
+    /// Cached per-lazy-slot unmuted unread count so hot callers such as
+    /// `other_slots_unread` and `accounts_list` avoid reopening offline SQLite
+    /// databases on every active-chat update. Invalidated on connect, switch,
+    /// logout, adopt, and periodic recompute sweeps.
+    lazy_unread_cache: HashMap<String, i64>,
     /// Handle of the live QR poll task. Aborting and awaiting it drops the
     /// task's client/session before a rename: on Windows an open session/DB
     /// inside the scratch account tree makes `adopt`'s rename fail with
@@ -776,6 +781,10 @@ pub struct Accounts {
     pub dialog_cursor: std::sync::Mutex<
         std::collections::HashMap<String, Arc<tokio::sync::Mutex<DialogCursor>>>,
     >,
+    /// Per-slot async serialization around local SQLite operations and
+    /// account directory deletion so sleeping slots (`dialog_cursor` is `None`)
+    /// never race between `with_slot_db_local` and `forget_account`.
+    local_db_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Per-account reaction capabilities for the picker filter, keyed by
     /// (slot, lifecycle generation): a re-login that reuses a slot name can
     /// never serve the previous account's Premium flag or emoji list. Bounded
@@ -846,11 +855,11 @@ pub struct Accounts {
     /// it at checkout; long-running tasks gate on `slot_is_current` so a logout
     /// mid-flight cannot be resurrected by a late file write (A-C3). A mere
     /// reconnect does NOT bump it, so a network blip never cancels live work.
-    slot_lifecycle: std::sync::Mutex<HashMap<String, u64>>,
+    slot_lifecycle: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     /// Slots with a logout/revoke in flight. `reconnect_all` skips them: a
     /// concurrent proxy change must not kill the temporary revoke connection
     /// before sign_out completes, or the server session stays alive (A2).
-    logging_out: std::sync::Mutex<std::collections::HashSet<String>>,
+    logging_out: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Monotonic per-CONNECTION sequence: every fresh `Connection` stamps the
     /// next value, so a supervisor or a half-finished connect can tell its own
     /// connection from a replacement (A-M1).
@@ -1447,6 +1456,7 @@ impl Accounts {
                 adding: None,
                 unread_checked: None,
                 lazy: std::collections::HashSet::new(),
+                lazy_unread_cache: HashMap::new(),
                 qr_task: None,
                 qr_slot: None,
                 qr_exported_at: HashMap::new(),
@@ -1454,6 +1464,7 @@ impl Accounts {
             app: OnceLock::new(),
             window_channel: std::sync::Mutex::new(None),
             dialog_cursor: std::sync::Mutex::new(std::collections::HashMap::new()),
+            local_db_locks: std::sync::Mutex::new(HashMap::new()),
             reaction_state: std::sync::Mutex::new(HashMap::new()),
             dialog_generation: std::sync::atomic::AtomicU64::new(0),
             thumb_downloads: Arc::new(Semaphore::new(PARALLEL_THUMBS)),
@@ -1471,8 +1482,8 @@ impl Accounts {
             unread_trailing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             offline_pending: std::sync::Mutex::new(HashMap::new()),
             connect_retrying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-            slot_lifecycle: std::sync::Mutex::new(HashMap::new()),
-            logging_out: std::sync::Mutex::new(std::collections::HashSet::new()),
+            slot_lifecycle: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            logging_out: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             connection_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             test_net: std::sync::Mutex::new(TestNet::default()),
@@ -1590,21 +1601,18 @@ impl Accounts {
     /// awaits; this one must not, or parallel startup serializes on the
     /// mutex. Login flows are left to `state()` when the window asks.
     async fn connect_slot(&self, slot: &str) {
-        {
-            // A departed account (logged out / forgotten while a retry or
-            // supervisor waited) must never have its directory recreated.
-            let inner = self.inner.lock().await;
-            // E1: a lazy account stays offline on purpose; a retry/supervisor
-            // must not revive it. Promotion goes through accounts_switch.
-            if inner.lazy.contains(slot) {
+        let prepared = {
+            // A departed or logging-out account (logged out / forgotten while
+            // a retry or supervisor waited) must never have its directory or
+            // `oxigram.db` recreated, and a lazy account stays offline until
+            // `accounts_switch` promotes it.
+            let mut inner = self.inner.lock().await;
+            if self.is_logging_out(slot) || inner.lazy.contains(slot) {
                 return;
             }
             if !inner.accounts.contains_key(slot) && !self.known_slots().contains(&slot.to_owned()) {
                 return;
             }
-        }
-        let prepared = {
-            let mut inner = self.inner.lock().await;
             let dead_half_build = {
                 let account = self.ensure_account(&mut inner, slot);
                 match &account.connection {
@@ -1734,11 +1742,13 @@ impl Accounts {
                 || (!inner.active.is_empty() && inner.active != slot))
         {
             self.demote_to_lazy(&mut inner, slot).await;
-            self.refresh_unread(&mut inner);
+            drop(inner);
+            self.refresh_unread_async(false).await;
             return;
         }
         self.start_updates(&mut inner, slot);
-        self.refresh_unread(&mut inner);
+        drop(inner);
+        self.refresh_unread_async(false).await;
     }
 
     /// Applies a proxy change immediately: a SenderPool fixes its
@@ -1862,6 +1872,21 @@ impl Accounts {
                 }
             }
         }
+    }
+
+    /// Updates custom MTProto `initConnection` fingerprint values and rebuilds
+    /// connected account pools so Telegram sees the new metadata immediately.
+    pub async fn set_device_fingerprint(
+        &self,
+        device_model: &str,
+        system_version: &str,
+        app_version: &str,
+    ) -> Result<crate::settings::AppSettings, UiError> {
+        let settings = self
+            .settings
+            .set_device_fingerprint(device_model, system_version, app_version)?;
+        self.reconnect_all().await;
+        Ok(settings)
     }
 
     /// F-2 test seam: consumed once per reconnect_all call (first slot).
@@ -2412,13 +2437,14 @@ impl Accounts {
         // erase locally regardless of the revocation outcome.
         let captured = self.revoke_remote(&slot).await;
         let mut inner = self.inner.lock().await;
-        self.clear_logging_out(&slot);
         if let Some(gen_seq) = captured {
             if self.lifecycle_gen(&slot) != gen_seq {
                 return self.state_locked(&mut inner).await;
             }
         }
-        self.logout_locked(&mut inner, &slot).await?;
+        let res = self.logout_locked(&mut inner, &slot).await;
+        self.clear_logging_out(&slot);
+        res?;
         self.state_locked(&mut inner).await
     }
 
@@ -2475,10 +2501,12 @@ impl Accounts {
         // start_updates cleared the flag; clear it here too for the cached-me
         // and mid-login paths that do not reach start_updates).
         inner.lazy.remove(committed.as_str());
+        inner.lazy_unread_cache.remove(committed.as_str());
         // E1: demote the previous active to lazy — drop its connection/update
         // task but keep its record and database for the unread sweep.
         if previous != committed && !previous.is_empty() {
             self.demote_to_lazy(&mut inner, &previous).await;
+            inner.lazy_unread_cache.remove(previous.as_str());
         }
         self.sync_window_active(&inner);
         // The choice outlives the run: the app reopens into this account.
@@ -2492,49 +2520,71 @@ impl Accounts {
             .remove(committed.as_str());
         // The tray total now spans the newly-live account and the demoted one's
         // cached unread; recompute so it is correct immediately after a switch.
-        self.refresh_unread(&mut inner);
+        drop(inner);
+        self.refresh_unread_async(false).await;
         Ok(state)
     }
 
     /// `accounts_list`: the accounts on disk, with per-account unread, never
     /// connecting the offline ones just to count.
     pub fn accounts_list(&self) -> Vec<AccountInfo> {
-        // Live handles ride along with the online flags: counting unread
-        // through them skips reopening (and quick_check-ing) every database.
-        let (online, live): (HashMap<String, bool>, HashMap<String, Db>) =
-            match self.inner.try_lock() {
-                Ok(inner) => (
-                    inner
-                        .accounts
-                        .iter()
-                        .map(|(slot, account)| {
-                            (
-                                slot.clone(),
-                                // Online means the update task is alive and the
-                                // connection last reported being up.
-                                account.connection.as_ref().is_some_and(|conn| {
-                                    conn.update_task.is_some()
-                                        && conn.online.load(std::sync::atomic::Ordering::Relaxed)
-                                }),
-                            )
-                        })
-                        .collect(),
-                    inner
-                        .accounts
-                        .iter()
-                        .filter_map(|(slot, account)| {
-                            account
-                                .connection
-                                .as_ref()
-                                .map(|conn| (slot.clone(), Arc::clone(&conn.db)))
-                        })
-                        .collect(),
-                ),
-                // A busy login does not make the list wrong, only stale.
-                Err(_) => (HashMap::new(), HashMap::new()),
-            };
-        let mut list: Vec<AccountInfo> = self
-            .known_slots()
+        let slots = self.known_slots();
+        // Live handles and cached lazy unread counts ride out of the lock so
+        // SQLite I/O never runs while holding `self.inner`.
+        let (lock_ok, online, live, cached_lazy, slot_gens) = match self.inner.try_lock() {
+            Ok(inner) => {
+                let online: HashMap<String, bool> = inner
+                    .accounts
+                    .iter()
+                    .map(|(slot, account)| {
+                        (
+                            slot.clone(),
+                            // Online means the update task is alive and the
+                            // connection last reported being up.
+                            account.connection.as_ref().is_some_and(|conn| {
+                                conn.update_task.is_some()
+                                    && conn.online.load(std::sync::atomic::Ordering::Relaxed)
+                            }),
+                        )
+                    })
+                    .collect();
+                let live: HashMap<String, Db> = inner
+                    .accounts
+                    .iter()
+                    .filter_map(|(slot, account)| {
+                        account
+                            .connection
+                            .as_ref()
+                            .map(|conn| (slot.clone(), Arc::clone(&conn.db)))
+                    })
+                    .collect();
+                let cached_lazy: HashMap<String, i64> = slots
+                    .iter()
+                    .filter(|slot| !live.contains_key(*slot))
+                    .filter_map(|slot| {
+                        inner
+                            .lazy_unread_cache
+                            .get(slot)
+                            .map(|&count| (slot.clone(), count))
+                    })
+                    .collect();
+                let slot_gens: HashMap<String, u64> = slots
+                    .iter()
+                    .map(|slot| (slot.clone(), self.lifecycle_gen(slot)))
+                    .collect();
+                (true, online, live, cached_lazy, slot_gens)
+            }
+            // A busy login does not make the list wrong, only stale.
+            Err(_) => (
+                false,
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+            ),
+        };
+        let mut populated: Vec<(String, u64, i64)> = Vec::new();
+        let mut list: Vec<AccountInfo> = slots
             .into_iter()
             .filter_map(|slot| {
                 let home = account_dir(&self.data_dir, &slot);
@@ -2542,12 +2592,20 @@ impl Accounts {
                 // slot — recover a minimal identity from the session instead.
                 let account = read_account_file(&home).or_else(|| fallback_account_file(&home, &slot))?;
                 let count = |db: &Db| db.lock().ok().and_then(|conn| cache::unread_unmuted(&conn).ok());
-                let unread = match live.get(&slot) {
-                    Some(db) => count(db).unwrap_or(0),
-                    None => store::open_light(home.join(DB_FILE))
+                let unread = if let Some(db) = live.get(&slot) {
+                    count(db).unwrap_or(0)
+                } else if let Some(&cached) = cached_lazy.get(&slot) {
+                    u32::try_from(cached.max(0)).unwrap_or(0)
+                } else {
+                    let unread = store::open_light(home.join(DB_FILE))
                         .ok()
-                        .and_then(|db| count(&db))
-                        .unwrap_or(0),
+                        .and_then(|db| count(&db));
+                    if let (Some(unread_val), Some(&expected_gen)) = (unread, slot_gens.get(&slot)) {
+                        if lock_ok {
+                            populated.push((slot.clone(), expected_gen, i64::from(unread_val)));
+                        }
+                    }
+                    unread.unwrap_or(0)
                 };
                 Some(AccountInfo {
                     online: online.get(&slot).copied().unwrap_or(false),
@@ -2561,6 +2619,11 @@ impl Accounts {
                 })
             })
             .collect();
+        if !populated.is_empty() {
+            if let Ok(mut inner) = self.inner.try_lock() {
+                self.commit_lazy_unread_cache(&mut inner, populated);
+            }
+        }
         // Slots are user IDs, so this is a stable order for the drawer.
         list.sort_by(|a, b| a.user_id.cmp(&b.user_id));
         list
@@ -2583,7 +2646,6 @@ impl Accounts {
         // unconditional local teardown.
         let captured = self.revoke_remote(slot).await;
         let mut inner = self.inner.lock().await;
-        self.clear_logging_out(slot);
         if let Some(gen_seq) = captured {
             if self.lifecycle_gen(slot) != gen_seq {
                 // Recycled while the revocation ran: the old incarnation is
@@ -2591,7 +2653,9 @@ impl Accounts {
                 return self.state_locked(&mut inner).await;
             }
         }
-        self.logout_locked(&mut inner, slot).await?;
+        let res = self.logout_locked(&mut inner, slot).await;
+        self.clear_logging_out(slot);
+        res?;
         self.state_locked(&mut inner).await
     }
 
@@ -2600,81 +2664,95 @@ impl Accounts {
     /// `refresh_unread`, which also pushes the tray/title updates.
     #[cfg(test)]
     pub fn unread_total(&self) -> u32 {
-        if let Ok(inner) = self.inner.try_lock() {
-            return self.unread_total_inner(&inner);
-        }
-        self.known_slots()
-            .into_iter()
-            .filter_map(|slot| {
-                let db = store::open_light(account_dir(&self.data_dir, &slot).join(DB_FILE)).ok()?;
-                let conn = db.lock().ok()?;
-                cache::unread_unmuted(&conn).ok()
-            })
-            .sum()
+        let slots = self.known_slots();
+        let snapshot = match self.inner.try_lock() {
+            Ok(inner) => self.prepare_unread_snapshot(&inner, &slots, false, false),
+            Err(_) => UnreadSnapshot {
+                live: Vec::new(),
+                cached_total: 0,
+                lazy_to_read: slots.into_iter().map(|slot| (slot, 0)).collect(),
+            },
+        };
+        evaluate_unread_snapshot_parts(&self.data_dir, snapshot).0
     }
 
-    /// The sweep itself: connected accounts reuse their live handle (no
-    /// reopen, no quick_check page sweep); offline ones get a light
-    /// read-only open. Called with the manager lock already held.
-    fn unread_total_inner(&self, inner: &Inner) -> u32 {
-        self.known_slots()
-            .into_iter()
-            .filter_map(|slot| {
-                let live = inner
-                    .accounts
-                    .get(&slot)
-                    .and_then(|account| account.connection.as_ref())
-                    .map(|connection| Arc::clone(&connection.db));
-                let db = match live {
-                    Some(db) => db,
-                    None => {
-                        store::open_light(account_dir(&self.data_dir, &slot).join(DB_FILE)).ok()?
-                    }
-                };
-                let conn = db.lock().ok()?;
-                cache::unread_unmuted(&conn).ok()
-            })
-            .sum()
+    fn prepare_unread_snapshot(
+        &self,
+        inner: &Inner,
+        slots: &[String],
+        exclude_active: bool,
+        use_cache: bool,
+    ) -> UnreadSnapshot {
+        let active = if exclude_active {
+            inner.active.as_str()
+        } else {
+            ""
+        };
+        let mut live = Vec::new();
+        let mut live_slots = std::collections::HashSet::new();
+        for (slot, account) in &inner.accounts {
+            if exclude_active && slot == active {
+                continue;
+            }
+            if let Some(connection) = account.connection.as_ref() {
+                live_slots.insert(slot.as_str());
+                live.push(Arc::clone(&connection.db));
+            }
+        }
+        let mut cached_total = 0u32;
+        let mut lazy_to_read = Vec::new();
+        for slot in slots {
+            if (exclude_active && slot == active) || live_slots.contains(slot.as_str()) {
+                continue;
+            }
+            if use_cache {
+                if let Some(&cached) = inner.lazy_unread_cache.get(slot) {
+                    cached_total = cached_total
+                        .saturating_add(u32::try_from(cached.max(0)).unwrap_or(u32::MAX));
+                    continue;
+                }
+            }
+            lazy_to_read.push((slot.clone(), self.lifecycle_gen(slot)));
+        }
+        UnreadSnapshot {
+            live,
+            cached_total,
+            lazy_to_read,
+        }
+    }
+
+    fn commit_lazy_unread_cache(&self, inner: &mut Inner, updates: Vec<(String, u64, i64)>) {
+        for (slot, expected_gen, count) in updates {
+            if self.lifecycle_gen(&slot) != expected_gen || self.is_logging_out(&slot) {
+                continue;
+            }
+            let is_live = inner
+                .accounts
+                .get(&slot)
+                .and_then(|account| account.connection.as_ref())
+                .is_some();
+            if is_live || !account_dir(&self.data_dir, &slot).is_dir() {
+                continue;
+            }
+            inner.lazy_unread_cache.insert(slot, count);
+        }
     }
 
     /// Unread of every account EXCEPT the active one: the window's total
     /// covers only its own list, the tray needs the whole picture. Live
-    /// handles first, light opens for offline slots; a busy manager lock
-    /// contributes 0 (the next event recomputes).
+    /// handles first, `lazy_unread_cache` next, light opens only for uncached
+    /// offline slots (outside `self.inner`); a busy manager lock contributes 0
+    /// (the next event recomputes).
     pub fn other_slots_unread(&self) -> u32 {
-        let (active, live) = match self.inner.try_lock() {
-            Ok(inner) => (
-                inner.active.clone(),
-                inner
-                    .accounts
-                    .iter()
-                    .filter(|(slot, _)| **slot != inner.active)
-                    .filter_map(|(slot, account)| {
-                        account
-                            .connection
-                            .as_ref()
-                            .map(|connection| (slot.clone(), Arc::clone(&connection.db)))
-                    })
-                    .collect::<Vec<_>>(),
-            ),
+        let slots = self.known_slots();
+        let snapshot = match self.inner.try_lock() {
+            Ok(inner) => self.prepare_unread_snapshot(&inner, &slots, true, true),
             Err(_) => return 0,
         };
-        let mut total = 0;
-        for (_, db) in &live {
-            if let Ok(conn) = db.lock() {
-                total += cache::unread_unmuted(&conn).unwrap_or(0);
-            }
-        }
-        let live_slots: std::collections::HashSet<&str> =
-            live.iter().map(|(slot, _)| slot.as_str()).collect();
-        for slot in self.known_slots() {
-            if slot == active || live_slots.contains(slot.as_str()) {
-                continue;
-            }
-            if let Ok(db) = store::open_light(account_dir(&self.data_dir, &slot).join(DB_FILE)) {
-                if let Ok(conn) = db.lock() {
-                    total += cache::unread_unmuted(&conn).unwrap_or(0);
-                }
+        let (total, populated) = evaluate_unread_snapshot_parts(&self.data_dir, snapshot);
+        if !populated.is_empty() {
+            if let Ok(mut inner) = self.inner.try_lock() {
+                self.commit_lazy_unread_cache(&mut inner, populated);
             }
         }
         total
@@ -2704,6 +2782,161 @@ impl Accounts {
                 slot.ui.set_active_chat(peer_id);
             }
         }
+    }
+
+    /// Runs a local SQLite operation against `slot`'s database without waking a
+    /// sleeping (`lazyAccounts`) slot. Preserves the `cursor -> inner` lock
+    /// order so a concurrent logout/erase never races an open handle, and
+    /// opens sleeping databases with `SQLITE_OPEN_READ_WRITE` (never `CREATE`).
+    pub async fn with_slot_db_local<T>(
+        &self,
+        slot: Option<&str>,
+        f: impl FnOnce(&mut rusqlite::Connection) -> Result<T, UiError> + Send + 'static,
+    ) -> Result<T, UiError>
+    where
+        T: Send + 'static,
+    {
+        let slot = match slot {
+            Some(s) => s.to_owned(),
+            None => self.active_slot_name().await,
+        };
+        validate_slot(&slot)?;
+
+        // Exact lock order: cursor -> local_db_locks (with `inner` only tried,
+        // never awaited while holding `local_db_locks`, so `forget_all_accounts`
+        // holding `inner` and awaiting `local_db_locks` can never deadlock).
+        let _slot_cursor = self.hold_slot_cursor(&slot).await;
+
+        let (_slot_db, expected_gen, live_db) = loop {
+            let slot_db = self.lock_slot_db(&slot).await;
+            if let Ok(inner) = self.inner.try_lock() {
+                let registered = !self.is_logging_out(&slot)
+                    && !slot.starts_with(PENDING_PREFIX)
+                    && (account_dir(&self.data_dir, &slot).is_dir()
+                        || inner.accounts.contains_key(&slot));
+                if !registered {
+                    return Err(UiError::new("ACCOUNT_GONE", "the account is not available"));
+                }
+                let expected_gen = self.lifecycle_gen(&slot);
+                let live_db = inner
+                    .accounts
+                    .get(&slot)
+                    .and_then(|account| account.connection.as_ref())
+                    .map(|connection| Arc::clone(&connection.db));
+                break (slot_db, expected_gen, live_db);
+            }
+            drop(slot_db);
+            drop(self.inner.lock().await);
+        };
+
+        let db_path = account_dir(&self.data_dir, &slot).join(DB_FILE);
+        let slot_owned = slot.clone();
+        let slot_lifecycle = Arc::clone(&self.slot_lifecycle);
+        let logging_out = Arc::clone(&self.logging_out);
+        let is_current = move || -> bool {
+            let logging = logging_out
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&slot_owned);
+            if logging {
+                return false;
+            }
+            let gen_seq = slot_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&slot_owned)
+                .copied()
+                .unwrap_or(0);
+            gen_seq == expected_gen
+        };
+
+        tokio::task::spawn_blocking(move || -> Result<T, UiError> {
+            let _slot_db = _slot_db;
+            if !is_current() {
+                return Err(UiError::new("ACCOUNT_GONE", "the account is not available"));
+            }
+            if let Some(db) = live_db {
+                let mut conn = db
+                    .lock()
+                    .map_err(|_| UiError::internal("database mutex poisoned"))?;
+                if !is_current() {
+                    return Err(UiError::new("ACCOUNT_GONE", "the account is not available"));
+                }
+                return f(&mut conn);
+            }
+            if !db_path.is_file() {
+                return Err(UiError::new(
+                    "ACCOUNT_GONE",
+                    "the account database does not exist",
+                ));
+            }
+            let mut conn = match rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                Ok(conn) => conn,
+                Err(err) => {
+                    if !db_path.is_file() || !is_current() {
+                        return Err(UiError::new(
+                            "ACCOUNT_GONE",
+                            "the account database does not exist",
+                        ));
+                    }
+                    return Err(UiError::internal(err));
+                }
+            };
+            let _ = conn.busy_timeout(Duration::from_secs(5));
+            crate::store::ensure_migrated(&mut conn).map_err(UiError::internal)?;
+            if !is_current() {
+                drop(conn);
+                return Err(UiError::new("ACCOUNT_GONE", "the account is not available"));
+            }
+            let res = f(&mut conn);
+            drop(conn);
+            res
+        })
+        .await
+        .map_err(UiError::internal)?
+    }
+
+    pub async fn list_local_message_pins(
+        &self,
+        slot: Option<&str>,
+        peer_id: i64,
+    ) -> Result<Vec<cache::LocalMessagePin>, UiError> {
+        self.with_slot_db_local(slot, move |conn| {
+            cache::list_local_message_pins(conn, peer_id).map_err(UiError::internal)
+        })
+        .await
+    }
+
+    pub async fn set_local_message_pin(
+        &self,
+        slot: Option<&str>,
+        peer_id: i64,
+        message_id: i32,
+        pinned: bool,
+    ) -> Result<(), UiError> {
+        let now_sec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.with_slot_db_local(slot, move |conn| {
+            cache::set_local_message_pin(conn, peer_id, message_id, pinned, now_sec)
+        })
+        .await
+    }
+
+    pub async fn clear_local_message_pins(
+        &self,
+        slot: Option<&str>,
+        peer_id: i64,
+    ) -> Result<(), UiError> {
+        self.with_slot_db_local(slot, move |conn| {
+            cache::clear_local_message_pins(conn, peer_id).map_err(UiError::internal)
+        })
+        .await
     }
 
     // ---- internals ------------------------------------------------------
@@ -2758,6 +2991,24 @@ impl Accounts {
             .remove(slot);
     }
 
+    /// Serializes local SQLite open/migrate/query operations on `slot` against
+    /// `forget_account` directory deletion, including for sleeping slots where
+    /// `dialog_cursor` has no entry.
+    async fn lock_slot_db(&self, slot: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut locks = self
+                .local_db_locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(
+                locks
+                    .entry(slot.to_owned())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        mutex.lock_owned().await
+    }
+
     /// Waits until this account's in-flight dialog page (if any) finishes.
     /// That page holds the account's SQLite handle for its whole duration, and
     /// Windows refuses to remove a directory with an open file. Called OUTSIDE
@@ -2778,6 +3029,23 @@ impl Accounts {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains(slot)
+    }
+
+    /// True when `slot` is a valid registered account (not a pending login and
+    /// not currently logging out). Allows reading cached avatars on disk for
+    /// sleeping lazy slots without waking or connecting them.
+    pub(crate) fn is_registered_slot(&self, slot: &str) -> Result<bool, UiError> {
+        validate_slot(slot)?;
+        if slot.starts_with(PENDING_PREFIX) || self.is_logging_out(slot) {
+            return Ok(false);
+        }
+        if account_dir(&self.data_dir, slot).is_dir() {
+            return Ok(true);
+        }
+        Ok(self
+            .inner
+            .try_lock()
+            .is_ok_and(|inner| inner.accounts.contains_key(slot)))
     }
 
     /// Whether a captured `(slot, generation)` still names the live account.
@@ -3280,7 +3548,7 @@ impl Accounts {
                 &account_dir(&self.data_dir, slot),
                 &AccountFile::from(&me),
             )?;
-            self.refresh_unread(inner);
+            self.request_unread_refresh(inner);
             return Ok(UiState::Ready { me });
         }
         // No (usable) session: show the QR code instead of asking for a
@@ -3794,6 +4062,8 @@ impl Accounts {
         // or the adopted account — now active — would refuse checkout.
         inner.lazy.remove(slot);
         inner.lazy.remove(final_slot.as_str());
+        inner.lazy_unread_cache.remove(slot);
+        inner.lazy_unread_cache.remove(final_slot.as_str());
         if was_adding
             || inner.active.is_empty()
             || !inner.accounts.contains_key(&inner.active)
@@ -3806,6 +4076,7 @@ impl Accounts {
         // lost until the next switch/restart (B5).
         if was_adding && !previous_active.is_empty() && previous_active != final_slot {
             self.demote_to_lazy(inner, &previous_active).await;
+            inner.lazy_unread_cache.remove(previous_active.as_str());
         }
         self.sync_window_active(inner);
         // Remember the adopted account as the one to reopen into (a fresh
@@ -3813,7 +4084,7 @@ impl Accounts {
         // to the previous account).
         self.settings.set_active_slot(&inner.active);
         updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
-        self.refresh_unread(inner);
+        self.request_unread_refresh(inner);
         Ok(me)
     }
 
@@ -3853,6 +4124,7 @@ impl Accounts {
         // up front (before the mutable account borrow below) so every promotion
         // path — switch, startup, supervisor rebuild — retires it.
         inner.lazy.remove(slot);
+        inner.lazy_unread_cache.remove(slot);
         let Some(account) = inner.accounts.get_mut(slot) else {
             return;
         };
@@ -3893,6 +4165,7 @@ impl Accounts {
         let (done_tx, mut done_rx) = tokio::sync::watch::channel(false);
         let update_alive = Arc::clone(&connection.update_alive);
         let connection_generation = connection.generation;
+        let lifecycle_generation = self.lifecycle_gen(slot);
         update_alive.store(true, std::sync::atomic::Ordering::Relaxed);
         let run_args = (
             connection.client.clone(),
@@ -3923,7 +4196,21 @@ impl Accounts {
                 }
             }
             let _end = EndSignal { alive: update_alive, tx: done_tx };
-            updates::run(client, receiver, db, session, self_id, ui, settings, cache_dir, downloads, online, on_unread).await;
+            updates::run(
+                client,
+                receiver,
+                db,
+                session,
+                self_id,
+                ui,
+                settings,
+                cache_dir,
+                downloads,
+                online,
+                lifecycle_generation,
+                on_unread,
+            )
+            .await;
         }));
         if let Some(app) = self.app.get().cloned() {
             let slot_owned = slot.to_owned();
@@ -4033,6 +4320,7 @@ impl Accounts {
             .ok_or_else(|| UiError::new("KEYS_MISSING", "API keys are not set"))?
             .clone();
 
+        inner.lazy_unread_cache.remove(slot);
         let account = self.ensure_account(inner, slot);
         if account.connection.is_none() {
             let home = account_dir(&self.data_dir, slot);
@@ -4046,8 +4334,23 @@ impl Accounts {
                 let url = self.settings.proxy_url();
                 (!url.is_empty()).then_some(url)
             };
+            let app_settings = self.settings.get();
+            let defaults = ConnectionParams::default();
+            let custom_or = |custom: &str, fallback: String| -> String {
+                let sanitized = crate::settings::sanitize_fingerprint(custom);
+                if sanitized.is_empty() {
+                    fallback
+                } else {
+                    sanitized
+                }
+            };
             let params = ConnectionParams {
-                app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                device_model: custom_or(&app_settings.device_model, defaults.device_model),
+                system_version: custom_or(&app_settings.system_version, defaults.system_version),
+                app_version: custom_or(
+                    &app_settings.app_version,
+                    env!("CARGO_PKG_VERSION").to_owned(),
+                ),
                 // The default policy sleeps through flood waits of up to a
                 // minute, which would look like a frozen button. Wait only for
                 // short ones and report the rest to the user.
@@ -4062,7 +4365,7 @@ impl Accounts {
                 // reconnect. The session persists it after each successful
                 // exchange; a stale value self-heals in one cycle.
                 salt_store: Some(Arc::clone(&session) as Arc<dyn SaltStore>),
-                ..Default::default()
+                ..defaults
             };
             let SenderPool {
                 runner,
@@ -4151,12 +4454,14 @@ impl Accounts {
         // abort and reads this flag under the same manager lock, so it stands
         // down instead of rebuilding the connection we just dropped.
         inner.lazy.insert(slot.to_owned());
+        inner.lazy_unread_cache.remove(slot);
         self.disconnect(inner, slot).await;
     }
 
     /// Drops `slot`'s connection and erases everything tied to the account.
     async fn forget_account(&self, inner: &mut Inner, slot: &str) -> Result<(), UiError> {
         validate_slot(slot)?;
+        let _slot_db = self.lock_slot_db(slot).await;
         // Retire any QR poller watching this account's login: the client it
         // polls through is disconnected below and the account erased, so the
         // flag it would flip is never read again. Not in `disconnect` — that
@@ -4182,6 +4487,7 @@ impl Accounts {
         // purging the per-slot queues drops their pending work, so a late task
         // cannot recreate the tree we are about to erase.
         self.bump_lifecycle(slot);
+        crate::chats::clear_birthday_cache(slot);
         self.purge_slot_queues(slot);
         self.disconnect(inner, slot).await;
         // Cached pictures belong to the account too. Each erase is guarded:
@@ -4207,6 +4513,7 @@ impl Accounts {
         // Lazy hygiene: a forgotten slot must not linger in the lazy set (it
         // would block a future re-add of the same id from checking out).
         inner.lazy.remove(slot);
+        inner.lazy_unread_cache.remove(slot);
         if inner.active == slot {
             inner.active.clear();
         }
@@ -4215,7 +4522,7 @@ impl Accounts {
         }
         updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
         self.pick_active(inner);
-        self.refresh_unread(inner);
+        self.request_unread_refresh(inner);
         Ok(())
     }
 
@@ -4245,6 +4552,7 @@ impl Accounts {
         if errors.is_empty() {
             inner.accounts.clear();
             inner.lazy.clear();
+            inner.lazy_unread_cache.clear();
             inner.active.clear();
             inner.adding = None;
             updates::set_account_count(0);
@@ -4256,6 +4564,9 @@ impl Accounts {
             inner.adding = None;
             // Keep lazy flags only for records that survived the failed erase.
             inner.lazy.retain(|slot| inner.accounts.contains_key(slot));
+            inner
+                .lazy_unread_cache
+                .retain(|slot, _| inner.accounts.contains_key(slot));
             if !inner.accounts.contains_key(&inner.active) {
                 inner.active.clear();
             }
@@ -4406,10 +4717,83 @@ impl Accounts {
         }
     }
 
+    fn apply_unread_total(&self, total: u32) {
+        crate::mem::UNREAD.store(total, std::sync::atomic::Ordering::Relaxed);
+        if let Some(app) = self.app_handle() {
+            crate::tray::set_unread(&app, total);
+        }
+    }
+
     /// Recomputes the tray unread total, at most once per second: a burst
     /// of new messages costs one sweep, not one per event. A throttled call
     /// schedules a trailing sweep so the burst's LAST change is not lost.
-    fn refresh_unread(&self, inner: &mut Inner) {
+    /// Snapshots `live` DB handles under `self.inner`, drops `self.inner`
+    /// BEFORE touching SQLite, and writes lazy counts back under a brief
+    /// re-lock with lifecycle-generation and slot checks.
+    fn refresh_unread(&self, invalidate_lazy_cache: bool) {
+        let slots = self.known_slots();
+        let snapshot = {
+            let Ok(mut inner) = self.inner.try_lock() else {
+                self.schedule_unread_retry();
+                return;
+            };
+            let now = std::time::Instant::now();
+            if inner
+                .unread_checked
+                .is_some_and(|last| now.duration_since(last) < UNREAD_EVERY)
+            {
+                drop(inner);
+                self.schedule_unread_retry();
+                return;
+            }
+            inner.unread_checked = Some(now);
+            if invalidate_lazy_cache {
+                inner.lazy_unread_cache.clear();
+            }
+            self.prepare_unread_snapshot(&inner, &slots, false, !invalidate_lazy_cache)
+        };
+        let (total, populated) = evaluate_unread_snapshot_parts(&self.data_dir, snapshot);
+        if !populated.is_empty() {
+            if let Ok(mut inner) = self.inner.try_lock() {
+                self.commit_lazy_unread_cache(&mut inner, populated);
+            }
+        }
+        self.apply_unread_total(total);
+    }
+
+    async fn refresh_unread_async(&self, invalidate_lazy_cache: bool) {
+        let slots = self.known_slots();
+        let snapshot = {
+            let mut inner = self.inner.lock().await;
+            let now = std::time::Instant::now();
+            if inner
+                .unread_checked
+                .is_some_and(|last| now.duration_since(last) < UNREAD_EVERY)
+            {
+                drop(inner);
+                self.schedule_unread_retry();
+                return;
+            }
+            inner.unread_checked = Some(now);
+            if invalidate_lazy_cache {
+                inner.lazy_unread_cache.clear();
+            }
+            self.prepare_unread_snapshot(&inner, &slots, false, !invalidate_lazy_cache)
+        };
+        let data_dir = self.data_dir.clone();
+        let (total, populated) = tauri::async_runtime::spawn_blocking(move || {
+            evaluate_unread_snapshot_parts(&data_dir, snapshot)
+        })
+        .await
+        .unwrap_or((0, Vec::new()));
+        if !populated.is_empty() {
+            let mut inner = self.inner.lock().await;
+            self.commit_lazy_unread_cache(&mut inner, populated);
+        }
+        self.apply_unread_total(total);
+    }
+
+    fn request_unread_refresh(&self, inner: &Inner) {
         let now = std::time::Instant::now();
         if inner
             .unread_checked
@@ -4418,12 +4802,18 @@ impl Accounts {
             self.schedule_unread_retry();
             return;
         }
-        inner.unread_checked = Some(now);
-        let total = self.unread_total_inner(inner);
-        crate::mem::UNREAD.store(total, std::sync::atomic::Ordering::Relaxed);
-        if let Some(app) = self.app_handle() {
-            crate::tray::set_unread(&app, total);
-        }
+        let Some(app) = self.app.get().cloned() else {
+            return;
+        };
+        spawn_logged("unread-refresh", async move {
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                use tauri::Manager;
+                if let Some(tg) = app.try_state::<Telegram>() {
+                    tg.recompute_unread();
+                }
+            })
+            .await;
+        });
     }
 
     /// One delayed sweep at a time: without it the throttle's leading edge
@@ -4775,15 +5165,11 @@ impl Accounts {
             .map(|(_, flight)| Arc::clone(flight))
     }
 
-    /// Recomputes the unread total now (UI actions and the update task call
-    /// this); the one-second throttle may still apply, with a trailing sweep
-    /// guaranteed. A busy lock retries instead of silently dropping.
+    /// Recomputes the unread total now (UI actions, the 60s lazy-unread sweep,
+    /// and the update task call this); the one-second throttle may still apply,
+    /// with a trailing sweep guaranteed.
     pub fn recompute_unread(&self) {
-        if let Ok(mut inner) = self.inner.try_lock() {
-            self.refresh_unread(&mut inner);
-        } else {
-            self.schedule_unread_retry();
-        }
+        self.refresh_unread(true);
     }
 
     /// Keeps the WAL files bounded: nothing checkpointed them before, so a
@@ -4900,6 +5286,36 @@ impl Accounts {
         self.shrink_live_caches().await;
         self.cache_size().await
     }
+}
+
+struct UnreadSnapshot {
+    live: Vec<Db>,
+    cached_total: u32,
+    lazy_to_read: Vec<(String, u64)>,
+}
+
+fn evaluate_unread_snapshot_parts(
+    data_dir: &Path,
+    snapshot: UnreadSnapshot,
+) -> (u32, Vec<(String, u64, i64)>) {
+    let mut total = snapshot.cached_total;
+    for db in &snapshot.live {
+        if let Ok(conn) = db.lock() {
+            total = total.saturating_add(cache::unread_unmuted(&conn).unwrap_or(0));
+        }
+    }
+    let mut populated = Vec::with_capacity(snapshot.lazy_to_read.len());
+    for (slot, expected_gen) in snapshot.lazy_to_read {
+        if let Ok(db) = store::open_light(account_dir(data_dir, &slot).join(DB_FILE)) {
+            if let Ok(conn) = db.lock() {
+                if let Ok(count) = cache::unread_unmuted(&conn) {
+                    total = total.saturating_add(count);
+                    populated.push((slot, expected_gen, i64::from(count)));
+                }
+            }
+        }
+    }
+    (total, populated)
 }
 
 /// The account directories on disk, pending logins excluded. Free-standing so
@@ -5630,6 +6046,105 @@ mod tests {
             .await
             .expect_err("slot 222 never preserved this media");
         assert_eq!(err.code, "MEDIA_EMPTY");
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn message_details_export_and_technical_details_work_offline_and_inspect_cached_file() {
+        let dir = tree("msg-details-offline");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "111");
+            tg.connect(&mut inner, "111").unwrap().me = Some(Me {
+                id: 111,
+                ..Default::default()
+            });
+            inner.active = "111".to_owned();
+        }
+        let alice = tg.handles_for("111").await.unwrap();
+
+        // Missing cache row returns Ok(None) for both export and technical details.
+        assert_eq!(
+            crate::chats::message_details_export(&tg, Some("111"), 7, 99)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::chats::message_technical_details(&tg, Some("111"), 7, 99)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Seed a cached round video row + cached mp4 file on disk.
+        crate::chats::with_db(&alice.db, |conn| {
+            conn.execute(
+                "INSERT INTO messages(peer_id,id,sender_id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,reactions,entities,duration,ephemeral) VALUES(7,1,9007199254740993123,'Alice',1700000000,'secret','round',0,1,384,384,'round_1.mp4',0,1,'[]','[]',10,0)",
+                [],
+            )
+        })
+        .unwrap();
+        let cached_mp4 = tg.cache_dir_for("111").join("files").join("7_1.mp4");
+        std::fs::create_dir_all(cached_mp4.parent().unwrap()).unwrap();
+        std::fs::write(&cached_mp4, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2Lavf60.3.100\x00").unwrap();
+
+        let export = crate::chats::message_details_export(&tg, Some("111"), 7, 1)
+            .await
+            .unwrap()
+            .expect("cached row exports");
+        assert_eq!(export.schema_version, 1);
+        assert_eq!(export.peer_id, "7");
+        assert_eq!(export.sender_id.as_deref(), Some("9007199254740993123"));
+
+        // Offline peer -> still returns cached + local file inspection without downloading.
+        let details = crate::chats::message_technical_details(&tg, Some("111"), 7, 1)
+            .await
+            .unwrap()
+            .expect("cached row works offline");
+        assert!(details.cached_file_available);
+        assert_eq!(details.media_kind, "round");
+        assert_eq!(details.encoder.as_deref(), Some("Lavf60.3.100"));
+        assert!(details.size_bytes.is_some_and(|s| s > 0));
+        assert_eq!(details.server_edited_at, None);
+
+        // Ephemeral cached row must not expose cached_file_available or inspect disk file.
+        crate::chats::with_db(&alice.db, |conn| {
+            conn.execute(
+                "INSERT INTO messages(peer_id,id,sender_id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,reactions,entities,duration,ephemeral) VALUES(7,2,9007199254740993123,'Alice',1700000001,'ttl','round',0,0,384,384,'round_2.mp4',0,1,'[]','[]',10,1)",
+                [],
+            )
+        })
+        .unwrap();
+        let eph_mp4 = tg.cache_dir_for("111").join("files").join("7_2.mp4");
+        std::fs::write(&eph_mp4, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2Lavf60.3.100\x00").unwrap();
+        let eph_details = crate::chats::message_technical_details(&tg, Some("111"), 7, 2)
+            .await
+            .unwrap()
+            .expect("ephemeral cached row works offline");
+        assert!(!eph_details.cached_file_available);
+        assert_eq!(eph_details.encoder, None);
+
+        // Pending slots must never be treated as registered even if in inner.accounts.
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "pending-1");
+        }
+        assert!(!tg.is_registered_slot("pending-1").unwrap());
+
+        // Sleeping slot avatar check must not serve files while logging out.
+        std::fs::create_dir_all(account_dir(&dir.join("data"), "222")).unwrap();
+        let avatar_path = tg.cache_dir_for("222").join("avatars").join("7_999.jpg");
+        std::fs::create_dir_all(avatar_path.parent().unwrap()).unwrap();
+        std::fs::write(&avatar_path, b"jpg").unwrap();
+        tg.logging_out.lock().unwrap().insert("222".to_owned());
+        let err = crate::chats::avatar(&tg, Some("222"), 7, "999")
+            .await
+            .expect_err("logging-out slot must not serve cached disk avatar");
+        assert_eq!(err.code, "NOT_AUTHORIZED");
 
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
@@ -8717,5 +9232,361 @@ mod tests {
                 .contains_key(&("222".to_owned(), 0)),
             "another account's capabilities are untouched"
         );
+    }
+
+    fn sample_message(peer_id: i64, id: i32) -> crate::store::chats::MessageRow {
+        crate::store::chats::MessageRow {
+            id,
+            peer_id,
+            sender_id: Some(peer_id),
+            sender_name: "Tester".into(),
+            date: 1_700_000_000 + i64::from(id),
+            text: format!("msg {id}"),
+            kind: "text".into(),
+            outgoing: false,
+            edited: false,
+            image_w: 0,
+            image_h: 0,
+            file_name: String::new(),
+            file_size: 0,
+            playable: false,
+            duration: 0,
+            grouped_id: None,
+            reactions: Vec::new(),
+            reply_to_id: None,
+            entities: Vec::new(),
+            web: None,
+            deleted: false,
+            deleted_at: None,
+            media_path: None,
+            ephemeral: false,
+            stripped: None,
+            fwd_name: String::new(),
+            fwd_date: 0,
+            poll: None,
+            comments: false,
+            replies_count: 0,
+            invert_media: false,
+            forwards: 0,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_message_pin_sleeping_slot_and_logout_race() {
+        let dir = tree("local-pin-sleeping");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        seed_ready_account(&data, "111", 111);
+        seed_ready_account(&data, "222", 222);
+
+        // Downgrade sleeping slot 222 to schema v27 after seeding a message,
+        // so `with_slot_db_local` proves it migrates old sleeping DBs in place.
+        {
+            let db = store::open(account_dir(&data, "222").join(DB_FILE)).unwrap();
+            let mut conn = db.lock().unwrap();
+            cache::save_messages(&mut conn, &[sample_message(7, 42)]).unwrap();
+            conn.execute_batch(
+                "DROP TABLE local_message_pins;
+                 PRAGMA user_version = 27;",
+            )
+            .unwrap();
+        }
+        // Also seed a message in the active slot 111.
+        {
+            let db = store::open(account_dir(&data, "111").join(DB_FILE)).unwrap();
+            let mut conn = db.lock().unwrap();
+            cache::save_messages(&mut conn, &[sample_message(7, 10)]).unwrap();
+        }
+
+        tg.settings.set_active_slot("111");
+        tg.settings.set("lazyAccounts", true).unwrap();
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me {
+                id: 111,
+                name: "Alice".into(),
+                ..Default::default()
+            });
+        }
+        tg.connect_all().await;
+
+        {
+            let inner = tg.inner.lock().await;
+            assert!(inner.accounts["111"].connection.is_some());
+            assert!(inner.accounts["222"].connection.is_none());
+            assert!(inner.lazy.contains("222"));
+        }
+
+        // Pin/list/clear on the sleeping slot 222 without waking it.
+        tg.set_local_message_pin(Some("222"), 7, 42, true).await.unwrap();
+        let pins = tg.list_local_message_pins(Some("222"), 7).await.unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].message_id, 42);
+        assert_eq!(pins[0].message.as_ref().map(|m| m.id), Some(42));
+        {
+            let inner = tg.inner.lock().await;
+            assert!(
+                inner.accounts["222"].connection.is_none(),
+                "local pins must not wake a sleeping slot"
+            );
+            assert!(inner.lazy.contains("222"));
+        }
+        tg.clear_local_message_pins(Some("222"), 7).await.unwrap();
+        assert!(tg.list_local_message_pins(Some("222"), 7).await.unwrap().is_empty());
+
+        // Pin/list on the live active slot (`None` resolves to 111).
+        tg.set_local_message_pin(None, 7, 10, true).await.unwrap();
+        let active_pins = tg.list_local_message_pins(Some("111"), 7).await.unwrap();
+        assert_eq!(active_pins.len(), 1);
+        assert_eq!(active_pins[0].message_id, 10);
+
+        // Logging-out race guard: while `is_logging_out("222")` is set, pin ops fail closed.
+        tg.mark_logging_out("222");
+        let err = tg
+            .set_local_message_pin(Some("222"), 7, 42, true)
+            .await
+            .expect_err("logging-out slot must reject local pin writes");
+        assert_eq!(err.code, "ACCOUNT_GONE");
+        tg.clear_logging_out("222");
+
+        // After logout, the missing slot never recreates the SQLite file on disk.
+        tg.accounts_logout("222").await.unwrap();
+        assert!(!account_dir(&data, "222").exists());
+        let gone_err = tg
+            .set_local_message_pin(Some("222"), 7, 42, true)
+            .await
+            .expect_err("logged-out slot must fail closed");
+        assert_eq!(gone_err.code, "ACCOUNT_GONE");
+        assert!(!account_dir(&data, "222").exists());
+        assert!(!account_dir(&data, "222").join(DB_FILE).exists());
+
+        // A slot dir without an existing DB must never create oxigram.db on disk.
+        std::fs::create_dir_all(account_dir(&data, "333")).unwrap();
+        let no_db_err = tg
+            .list_local_message_pins(Some("333"), 7)
+            .await
+            .expect_err("missing DB file must fail without creating it");
+        assert_eq!(no_db_err.code, "ACCOUNT_GONE");
+        assert!(!account_dir(&data, "333").join(DB_FILE).exists());
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sixteen_accounts_list_switch_cancel_and_lazy_events() {
+        let dir = tree("sixteen-accounts");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        let expected: Vec<String> = (101_i64..=116).map(|id| id.to_string()).collect();
+
+        for id in 101_i64..=116 {
+            seed_ready_account(&data, &id.to_string(), id);
+        }
+        std::fs::create_dir_all(account_dir(&data, "pending-1")).unwrap();
+
+        let mut slots = account_slots(&data);
+        slots.sort_unstable();
+        assert_eq!(slots, expected);
+
+        tg.settings.set_active_slot("101");
+        tg.settings.set("lazyAccounts", true).unwrap();
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me {
+                id: 101,
+                name: "101".into(),
+                ..Default::default()
+            });
+        }
+        tg.connect_all().await;
+
+        let list = tg.accounts_list();
+        assert_eq!(list.len(), 16);
+        assert_eq!(
+            list.iter().map(|a| a.user_id).collect::<Vec<_>>(),
+            (101_i64..=116).collect::<Vec<_>>()
+        );
+        assert!(list.iter().all(|a| a.unread == 2));
+        assert_eq!(tg.unread_total(), 32);
+        assert_eq!(tg.other_slots_unread(), 30);
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let channel = {
+            let seen = Arc::clone(&seen);
+            tauri::ipc::Channel::<Vec<UiEventEnvelope>>::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                    if let Ok(batch) = serde_json::from_str::<Vec<serde_json::Value>>(&json) {
+                        for envelope in batch {
+                            if let Some(account) = envelope["account"].as_str() {
+                                seen.lock().unwrap().push(account.to_owned());
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+        };
+        tg.attach_ui(channel).await;
+
+        {
+            let inner = tg.inner.lock().await;
+            assert!(inner.accounts["101"].connection.is_some());
+            assert!(inner.accounts["116"].connection.is_none());
+            assert!(inner.lazy.contains("116"));
+            inner.accounts["101"]
+                .ui
+                .send(vec![UiEvent::Connection { online: true }]);
+            inner.accounts["116"]
+                .ui
+                .send(vec![UiEvent::Connection { online: false }]);
+        }
+        assert_eq!(*seen.lock().unwrap(), vec!["101".to_owned()]);
+        seen.lock().unwrap().clear();
+
+        // Switching to the 16th account promotes 116 and demotes 101.
+        tg.test_net.lock().unwrap().me = Some(Me {
+            id: 116,
+            name: "116".into(),
+            ..Default::default()
+        });
+        let switched = tg.accounts_switch("116").await.unwrap();
+        assert!(matches!(&switched, UiState::Ready { me } if me.id == 116));
+        {
+            let inner = tg.inner.lock().await;
+            assert_eq!(inner.active, "116");
+            assert!(inner.accounts["116"].connection.is_some());
+            assert!(!inner.lazy.contains("116"));
+            assert!(inner.accounts["101"].connection.is_none());
+            assert!(inner.lazy.contains("101"));
+            inner.accounts["101"]
+                .ui
+                .send(vec![UiEvent::Connection { online: false }]);
+            inner.accounts["116"]
+                .ui
+                .send(vec![UiEvent::Connection { online: true }]);
+        }
+        assert_eq!(*seen.lock().unwrap(), vec!["116".to_owned()]);
+
+        // Adding and cancelling a pending slot preserves all 16 accounts.
+        let _ = tg.accounts_add().await.unwrap();
+        let after_cancel = tg.accounts_cancel_add().await.unwrap();
+        assert!(matches!(&after_cancel, UiState::Ready { me } if me.id == 116));
+        assert_eq!(tg.accounts_list().len(), 16);
+        assert_eq!(tg.unread_total(), 32);
+
+        // Switch back to 101 so 116 is sleeping, then verify cached avatar reads
+        // on slot 116 work directly from disk without waking 116.
+        tg.test_net.lock().unwrap().me = Some(Me {
+            id: 101,
+            name: "101".into(),
+            ..Default::default()
+        });
+        tg.accounts_switch("101").await.unwrap();
+        let avatar_path = tg.cache_dir_for("116").join("avatars").join("7_999.jpg");
+        std::fs::create_dir_all(avatar_path.parent().unwrap()).unwrap();
+        std::fs::write(&avatar_path, b"jpg").unwrap();
+        let served = crate::chats::avatar(&tg, Some("116"), 7, "999")
+            .await
+            .unwrap();
+        assert_eq!(std::path::PathBuf::from(&served), avatar_path);
+        {
+            let inner = tg.inner.lock().await;
+            assert!(
+                inner.accounts["116"].connection.is_none(),
+                "serving cached disk avatar must not wake sleeping slot 116"
+            );
+            assert!(inner.lazy.contains("116"));
+        }
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lazy_unread_cache_populates_serves_and_invalidates_cleanly() {
+        let dir = tree("lazy-unread-cache");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        seed_ready_account(&data, "111", 111);
+        seed_ready_account(&data, "222", 222);
+        tg.settings.set_active_slot("111");
+        tg.settings.set("lazyAccounts", true).unwrap();
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me {
+                id: 111,
+                name: "Alice".into(),
+                ..Default::default()
+            });
+        }
+        tg.connect_all().await;
+
+        // First call misses lazy_unread_cache, opens 222 light DB, and populates cache.
+        assert_eq!(tg.other_slots_unread(), 2);
+        {
+            let inner = tg.inner.lock().await;
+            assert_eq!(inner.lazy_unread_cache.get("222").copied(), Some(2));
+            assert!(!inner.lazy_unread_cache.contains_key("111"));
+        }
+
+        // Mutate 222's SQLite out-of-band: other_slots_unread must read the cached
+        // value without reopening SQLite until invalidated by recompute_unread.
+        {
+            let db = store::open(account_dir(&data, "222").join(DB_FILE)).unwrap();
+            let conn = db.lock().unwrap();
+            let changed = conn
+                .execute("UPDATE dialogs SET unread = 9 WHERE peer_id = 1", [])
+                .unwrap();
+            assert_eq!(changed, 1);
+        }
+        assert_eq!(
+            tg.other_slots_unread(),
+            2,
+            "hot path should read lazy_unread_cache without reopening SQLite"
+        );
+        let list = tg.accounts_list();
+        assert_eq!(
+            list.iter().find(|a| a.slot == "222").unwrap().unread,
+            2,
+            "accounts_list reuses cached lazy unread when present"
+        );
+
+        // 60s sweep (recompute_unread) invalidates lazy_unread_cache and refreshes from DB.
+        {
+            let mut inner = tg.inner.lock().await;
+            inner.unread_checked = None;
+        }
+        tg.recompute_unread();
+        assert_eq!(tg.other_slots_unread(), 9);
+        {
+            let inner = tg.inner.lock().await;
+            assert_eq!(inner.lazy_unread_cache.get("222").copied(), Some(9));
+        }
+
+        // Switching to 222 promotes it (clearing 222 from cache) and demotes 111.
+        tg.test_net.lock().unwrap().me = Some(Me {
+            id: 222,
+            name: "Bob".into(),
+            ..Default::default()
+        });
+        tg.accounts_switch("222").await.unwrap();
+        {
+            let inner = tg.inner.lock().await;
+            assert!(!inner.lazy_unread_cache.contains_key("222"));
+        }
+
+        // Logging out 111 removes its cache entry.
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.forget_account(&mut inner, "111").await.unwrap();
+            assert!(!inner.lazy_unread_cache.contains_key("111"));
+        }
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

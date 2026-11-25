@@ -8,6 +8,7 @@ import chatSource from "../views/Chat.svelte?raw";
 import mainSource from "../views/Main.svelte?raw";
 import confirmSource from "./Confirm.svelte?raw";
 import menuSource from "./ContextMenu.svelte?raw";
+import settingsModalSource from "./SettingsModal.svelte?raw";
 import toastSource from "./Toast.svelte?raw";
 import voiceSource from "./VoiceRecorder.svelte?raw";
 import {
@@ -28,6 +29,7 @@ const voiceCss = componentCss(voiceSource);
 const confirmCss = componentCss(confirmSource);
 const chatCss = componentCss(chatSource);
 const mainCss = componentCss(mainSource);
+const settingsModalCss = componentCss(settingsModalSource);
 
 /**
  * N-05: the context menu and the toast used a hardcoded dark background with
@@ -51,7 +53,7 @@ const SURFACES = [
   { name: "VoiceRecorder primary button", css: voiceCss, background: ".primary", text: ".primary" },
   { name: "Confirm danger button", css: confirmCss, background: ".danger", text: ".danger" },
   { name: "VoiceRecorder mic button", css: voiceCss, background: ".mic", text: ".mic" },
-  { name: "Main danger button", css: mainCss, background: ".danger", text: ".danger" },
+  { name: "Settings danger button", css: settingsModalCss, background: ".danger", text: ".danger" },
   { name: "Main account-leave on hover", css: mainCss, background: ".drawer .account-leave:hover", text: ".drawer .account-leave:hover" },
   { name: "Chat own reaction pill", css: chatCss, background: ".reaction.mine", text: ".reaction.mine" },
   { name: "app error text", css: appCss, background: "body", text: ".error" },
@@ -59,14 +61,18 @@ const SURFACES = [
   { name: "app primary button", css: appCss, background: "button", text: "button" },
 ];
 
+const ACCENTS = ["glacier", "emerald", "violet", "amber", "rose", "graphite"] as const;
+
 describe.each(SURFACES)("$name surface", ({ css, background, text }) => {
-  for (const theme of ["light", "dark"] as const) {
-    it(`keeps text readable in the ${theme} theme`, () => {
-      const tokens = themeTokens(appCss, theme);
-      const bg = resolveColor(declaration(ruleBody(css, background), "background") ?? "", tokens);
-      const color = resolveColor(declaration(ruleBody(css, text), "color") ?? "", tokens);
-      expect(contrastRatio(bg, color)).toBeGreaterThanOrEqual(4.5);
-    });
+  for (const accent of ACCENTS) {
+    for (const theme of ["light", "dark"] as const) {
+      it(`keeps text readable in the ${theme} theme (${accent})`, () => {
+        const tokens = themeTokens(appCss, theme, accent);
+        const bg = resolveColor(declaration(ruleBody(css, background), "background") ?? "", tokens);
+        const color = resolveColor(declaration(ruleBody(css, text), "color") ?? "", tokens);
+        expect(contrastRatio(bg, color)).toBeGreaterThanOrEqual(4.5);
+      });
+    }
   }
 });
 
@@ -91,13 +97,15 @@ const PAIRS: [fg: string, bg: string, usage: string][] = [
 
 describe("theme token pairs", () => {
   for (const [fg, bg, usage] of PAIRS) {
-    for (const theme of ["light", "dark"] as const) {
-      it(`keeps ${fg} on ${bg} (${usage}) at AA in the ${theme} theme`, () => {
-        const tokens = themeTokens(appCss, theme);
-        const color = resolveColor(`var(${fg})`, tokens);
-        const surface = resolveColor(`var(${bg})`, tokens);
-        expect(contrastRatio(color, surface)).toBeGreaterThanOrEqual(4.5);
-      });
+    for (const accent of ACCENTS) {
+      for (const theme of ["light", "dark"] as const) {
+        it(`keeps ${fg} on ${bg} (${usage}) at AA in the ${theme} theme (${accent})`, () => {
+          const tokens = themeTokens(appCss, theme, accent);
+          const color = resolveColor(`var(${fg})`, tokens);
+          const surface = resolveColor(`var(${bg})`, tokens);
+          expect(contrastRatio(color, surface)).toBeGreaterThanOrEqual(4.5);
+        });
+      }
     }
   }
 });
@@ -112,8 +120,8 @@ describe("theme token pairs", () => {
  */
 const OUT_LINK_LIGHT_RULE = ':global(:root[data-theme="light"]) .message.out';
 
-function outBubbleLink(theme: "light" | "dark"): string {
-  const tokens = themeTokens(appCss, theme);
+function outBubbleLink(theme: "light" | "dark", accent: string): string {
+  const tokens = themeTokens(appCss, theme, accent);
   const rules = ruleBodies(chatCss, ".message.out");
   if (theme === "light") rules.push(...ruleBodies(chatCss, OUT_LINK_LIGHT_RULE));
   for (const body of rules) {
@@ -124,12 +132,14 @@ function outBubbleLink(theme: "light" | "dark"): string {
 }
 
 describe("outgoing bubble link", () => {
-  for (const theme of ["light", "dark"] as const) {
-    it(`keeps the link readable on the out bubble in the ${theme} theme`, () => {
-      const tokens = themeTokens(appCss, theme);
-      const bubble = resolveColor("var(--bubble-out)", tokens);
-      expect(contrastRatio(bubble, outBubbleLink(theme))).toBeGreaterThanOrEqual(4.5);
-    });
+  for (const accent of ACCENTS) {
+    for (const theme of ["light", "dark"] as const) {
+      it(`keeps the link readable on the out bubble in the ${theme} theme (${accent})`, () => {
+        const tokens = themeTokens(appCss, theme, accent);
+        const bubble = resolveColor("var(--bubble-out)", tokens);
+        expect(contrastRatio(bubble, outBubbleLink(theme, accent))).toBeGreaterThanOrEqual(4.5);
+      });
+    }
   }
 });
 
@@ -143,8 +153,8 @@ describe("outgoing bubble link", () => {
 const OUT_REACTION_LIGHT_RULE = ':global(:root[data-theme="light"]) .message.out .reaction.mine';
 const OUT_TICKS_LIGHT_RULE = ':global(:root[data-theme="light"]) .message.out:not(.media-only) .ticks.read';
 
-function cascadeColor(theme: "light" | "dark", baseSelector: string, lightSelector: string): string {
-  const tokens = themeTokens(appCss, theme);
+function cascadeColor(theme: "light" | "dark", accent: string, baseSelector: string, lightSelector: string): string {
+  const tokens = themeTokens(appCss, theme, accent);
   const bodies = ruleBodies(chatCss, baseSelector);
   if (theme === "light") bodies.push(...ruleBodies(chatCss, lightSelector));
   let value: string | null = null;
@@ -157,17 +167,19 @@ function cascadeColor(theme: "light" | "dark", baseSelector: string, lightSelect
 }
 
 describe("outgoing bubble reaction and ticks", () => {
-  for (const theme of ["light", "dark"] as const) {
-    it(`keeps the own-reaction text readable in the ${theme} theme`, () => {
-      const color = cascadeColor(theme, ".message.out .reaction.mine", OUT_REACTION_LIGHT_RULE);
-      expect(contrastRatio("#ffffff", color)).toBeGreaterThanOrEqual(4.5);
-    });
-    it(`keeps the read ticks readable on the out bubble in the ${theme} theme`, () => {
-      const tokens = themeTokens(appCss, theme);
-      const bubble = resolveColor("var(--bubble-out)", tokens);
-      const color = cascadeColor(theme, ".ticks.read", OUT_TICKS_LIGHT_RULE);
-      expect(contrastRatio(bubble, color)).toBeGreaterThanOrEqual(4.5);
-    });
+  for (const accent of ACCENTS) {
+    for (const theme of ["light", "dark"] as const) {
+      it(`keeps the own-reaction text readable in the ${theme} theme (${accent})`, () => {
+        const color = cascadeColor(theme, accent, ".message.out .reaction.mine", OUT_REACTION_LIGHT_RULE);
+        expect(contrastRatio("#ffffff", color)).toBeGreaterThanOrEqual(4.5);
+      });
+      it(`keeps the read ticks readable on the out bubble in the ${theme} theme (${accent})`, () => {
+        const tokens = themeTokens(appCss, theme, accent);
+        const bubble = resolveColor("var(--bubble-out)", tokens);
+        const color = cascadeColor(theme, accent, ".ticks.read", OUT_TICKS_LIGHT_RULE);
+        expect(contrastRatio(bubble, color)).toBeGreaterThanOrEqual(4.5);
+      });
+    }
   }
 });
 
@@ -177,20 +189,22 @@ describe("outgoing bubble reaction and ticks", () => {
  * overrides paint deep-navy ink; this guards those four rules directly.
  */
 describe("outgoing bubble meta, size and quote (light)", () => {
-  const tokens = themeTokens(appCss, "light");
-  const bubble = resolveColor("var(--bubble-out)", tokens);
   const cases: [string, string][] = [
     [':global(:root[data-theme="light"]) .message.out:not(.media-only) .meta', ".meta"],
     [':global(:root[data-theme="light"]) .message.out .file-size', ".file-size"],
     [':global(:root[data-theme="light"]) .message.out .q-name', ".q-name"],
     [':global(:root[data-theme="light"]) .message.out .q-text', ".q-text"],
   ];
-  for (const [selector, name] of cases) {
-    it(`keeps ${name} readable on the light out bubble`, () => {
-      const bodies = ruleBodies(chatCss, selector);
-      expect(bodies.length).toBe(1);
-      const color = resolveColor(declaration(bodies[0], "color")!, tokens);
-      expect(contrastRatio(bubble, color)).toBeGreaterThanOrEqual(4.5);
-    });
+  for (const accent of ACCENTS) {
+    const tokens = themeTokens(appCss, "light", accent);
+    const bubble = resolveColor("var(--bubble-out)", tokens);
+    for (const [selector, name] of cases) {
+      it(`keeps ${name} readable on the light out bubble (${accent})`, () => {
+        const bodies = ruleBodies(chatCss, selector);
+        expect(bodies.length).toBe(1);
+        const color = resolveColor(declaration(bodies[0], "color")!, tokens);
+        expect(contrastRatio(bubble, color)).toBeGreaterThanOrEqual(4.5);
+      });
+    }
   }
 });

@@ -36,6 +36,10 @@ if (typeof document !== "undefined") {
   };
   update();
   document.addEventListener("visibilitychange", update);
+  if (typeof window !== "undefined") {
+    window.addEventListener("focus", update, { passive: true });
+    window.addEventListener("pageshow", update, { passive: true });
+  }
 }
 
 /**

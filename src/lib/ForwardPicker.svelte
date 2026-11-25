@@ -82,17 +82,24 @@
 <svelte:window onkeydowncapture={onkeydown} />
 
 <div class="picker">
-  <button class="backdrop" aria-label="Закрыть" onclick={onclose}></button>
-  <div class="box" role="dialog" aria-modal="true" aria-label="Переслать" tabindex="-1" bind:this={box}>
+  <button type="button" class="backdrop" aria-label="Закрыть" onclick={onclose}></button>
+  <div class="box glass-panel" role="dialog" aria-modal="true" aria-label="Переслать" tabindex="-1" bind:this={box}>
     <h2>Переслать</h2>
-    <input bind:this={input} bind:value={query} type="search" placeholder="Поиск" spellcheck="false" />
+    <input
+      bind:this={input}
+      bind:value={query}
+      type="search"
+      placeholder="Поиск"
+      aria-label="Поиск"
+      spellcheck="false"
+    />
     <label class="drop-author">
       <input type="checkbox" bind:checked={dropAuthor} />
       Без автора
     </label>
     <div class="list">
       {#each shown as dialog (dialog.id)}
-        <button class="row" onclick={() => onpick(dialog, dropAuthor)}>
+        <button type="button" class="row" onclick={() => onpick(dialog, dropAuthor)}>
           <Avatar
             peerId={dialog.id}
             photoId={dialog.photoId}
@@ -113,64 +120,84 @@
   .picker {
     position: fixed;
     inset: 0;
-    z-index: 35;
+    z-index: var(--z-modal, 50);
     display: flex;
     align-items: center;
     justify-content: center;
+    padding: 16px;
   }
 
   .backdrop {
     position: absolute;
     inset: 0;
+    padding: 0;
     border: none;
     border-radius: 0;
-    background: rgb(0 0 0 / 45%);
+    background: var(--scrim);
+    cursor: default;
   }
 
   .box {
     position: relative;
-    width: min(380px, calc(100% - 32px));
-    max-height: min(520px, calc(100% - 48px));
+    width: min(392px, 100%);
+    max-height: min(520px, calc(100dvh - 32px));
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 18px 12px 10px;
-    border-radius: 12px;
-    background: var(--bg-raised);
-    box-shadow: 0 10px 40px rgb(0 0 0 / 50%);
+    gap: 12px;
+    padding: 20px 14px 12px;
+    border-radius: var(--radius-card, 22px);
+    overflow: hidden;
   }
 
   h2 {
-    margin: 0 10px;
-    font-size: 17px;
+    margin: 0 8px;
+    font-size: 18px;
     font-weight: 600;
   }
 
-  input {
+  input[type="search"] {
     flex: none;
     width: auto;
     min-width: 0;
-    margin: 0 10px;
+    margin: 0 8px;
+    height: 36px;
+    padding: 0 14px;
+    border: 1px solid var(--contour-edge);
+    border-radius: 18px;
+    background: var(--bg-input);
+  }
+
+  input[type="search"]:focus {
+    border-color: var(--accent);
   }
 
   .drop-author {
     display: flex;
     align-items: center;
     gap: 8px;
-    margin: 0 10px;
+    margin: 0 8px;
     color: var(--text-dim);
     font-size: 13px;
     user-select: none;
+    cursor: pointer;
   }
 
   .drop-author input {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    padding: 0;
     margin: 0;
+    accent-color: var(--accent);
   }
 
   .list {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
 
   .row {
@@ -178,13 +205,14 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 6px 10px;
+    padding: 8px 10px;
     border: none;
-    border-radius: 8px;
+    border-radius: 12px;
     background: transparent;
     color: var(--text);
     font-weight: 400;
     text-align: left;
+    transition: background-color 140ms ease;
   }
 
   .row:hover {
@@ -200,8 +228,14 @@
 
   .empty {
     margin: 0;
-    padding: 16px;
+    padding: 20px 16px;
     text-align: center;
     color: var(--text-dim);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .row {
+      transition: none;
+    }
   }
 </style>

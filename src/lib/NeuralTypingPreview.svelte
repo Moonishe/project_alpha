@@ -1,0 +1,200 @@
+<script lang="ts">
+  import NeuralText from "./NeuralText.svelte";
+  import { settings, type NeuralTypingSettings } from "./settings.svelte";
+
+  const DEFAULT_SAMPLE =
+    "Привет! Это живая анимация тайпинга: плавное свечение, упругие буквы и магнитный курсор ✨";
+
+  let {
+    config = settings.neuralTyping,
+    sampleText = DEFAULT_SAMPLE,
+  }: {
+    config?: NeuralTypingSettings;
+    sampleText?: string;
+  } = $props();
+
+  let manualReplay = $state(0);
+  let previewSide = $state<"in" | "out">("in");
+
+  // Snapshot key properties so any preset/slider tweak in Settings replays live.
+  const configSig = $derived(
+    JSON.stringify([
+      config.enabled,
+      config.preset,
+      config.cps,
+      config.maxSec,
+      config.glyphMs,
+      config.blurLevel,
+      config.moveDir,
+      config.movePx,
+      config.spring,
+      config.scaleFrom,
+      config.rotateDeg,
+      config.scramble,
+      config.glow,
+      config.glowColor,
+      config.byWords,
+      config.cursorStyle,
+      config.cursorBlink,
+      config.jitter,
+      config.punctPause,
+      config.animateOutgoing,
+    ]),
+  );
+</script>
+
+<div class="nt-preview glass-surface">
+  <div class="nt-preview-head">
+    <span class="nt-preview-label">Предпросмотр</span>
+    <div class="nt-preview-actions">
+      <div class="nt-side-toggle" role="radiogroup" aria-label="Тип сообщения для предпросмотра">
+        <button
+          type="button"
+          role="radio"
+          aria-checked={previewSide === "in"}
+          class="nt-side-pill"
+          class:on={previewSide === "in"}
+          onclick={() => {
+            previewSide = "in";
+            manualReplay += 1;
+          }}
+        >
+          Входящее
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={previewSide === "out"}
+          class="nt-side-pill"
+          class:on={previewSide === "out"}
+          onclick={() => {
+            previewSide = "out";
+            manualReplay += 1;
+          }}
+        >
+          Исходящее
+        </button>
+      </div>
+      <button type="button" class="nt-replay" onclick={() => (manualReplay += 1)}>Повторить</button>
+    </div>
+  </div>
+  <div class="nt-bubble-wrap" class:out={previewSide === "out"}>
+    <div class="nt-bubble" class:out={previewSide === "out"}>
+      {#key `${configSig}:${previewSide}:${manualReplay}`}
+        <NeuralText text={sampleText} {config} />
+      {/key}
+      <span class="nt-meta">19:24</span>
+    </div>
+  </div>
+</div>
+
+<style>
+  .nt-preview {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: 16px;
+  }
+
+  .nt-preview-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .nt-preview-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-dim);
+  }
+
+  .nt-preview-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .nt-side-toggle {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 999px;
+    border: 1px solid var(--contour-edge);
+    background: var(--bg-input);
+  }
+
+  .nt-side-pill {
+    padding: 2px 8px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 11px;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .nt-side-pill.on {
+    background: var(--accent);
+    color: var(--accent-text);
+  }
+
+  .nt-replay {
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--contour-edge);
+    background: var(--bg-input);
+    color: var(--text);
+    font-size: 12px;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .nt-replay:hover {
+    background: var(--bg-hover);
+    border-color: var(--accent);
+  }
+
+  .nt-bubble-wrap {
+    display: flex;
+    justify-content: flex-start;
+  }
+
+  .nt-bubble-wrap.out {
+    justify-content: flex-end;
+  }
+
+  .nt-bubble {
+    max-width: 100%;
+    padding: 9px 12px;
+    border-radius: 14px 14px 14px 5px;
+    background: var(--bubble-in, var(--bg-input));
+    color: var(--text);
+    font-size: calc(15.5px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.42;
+    box-shadow: inset 0 0 0 1px var(--contour-edge);
+  }
+
+  .nt-bubble.out {
+    border-radius: 14px 14px 5px 14px;
+    background: var(--bubble-out, #2b5278);
+  }
+
+  .nt-meta {
+    display: inline-block;
+    margin-left: 8px;
+    font-size: calc(11px * max(0.85, var(--text-scale, var(--scale, 1))));
+    color: var(--text-dim);
+    vertical-align: bottom;
+  }
+
+  .nt-bubble.out .nt-meta {
+    color: rgb(255 255 255 / 68%);
+  }
+
+  :global(:root[data-theme="light"]) .nt-bubble.out .nt-meta {
+    color: #092540;
+  }
+</style>

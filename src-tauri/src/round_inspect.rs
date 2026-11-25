@@ -1,0 +1,300 @@
+//! Round video client detector: inspects only the first 16 KB and last 16 KB
+//! of a cached `.mp4` video note (max 32 KB in RAM) to identify the recording
+//! device/encoder without loading the full media file into memory.
+
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::chats;
+use crate::store::chats as cache;
+use crate::tg::Telegram;
+
+const SLICE_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RoundVideoReport {
+    pub platform: String,
+    pub confidence: String,
+    pub major_brand: Option<String>,
+    pub encoder: Option<String>,
+    pub file_name: String,
+    pub file_size: i64,
+    pub note: String,
+}
+
+pub async fn inspect_round_video(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<RoundVideoReport, String> {
+    let path_str = chats::message_file(tg, slot, peer_id, message_id, |_| {})
+        .await
+        .map_err(|e| e.message)?;
+
+    let cached_name = match crate::actions::handles_for_action(tg, slot).await {
+        Ok(handles) => chats::with_db(&handles.db, |conn| {
+            cache::get_message_checked(conn, peer_id, message_id)
+        })
+        .ok()
+        .flatten()
+        .map(|m| m.file_name)
+        .unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+
+    tokio::task::spawn_blocking(move || inspect_cached_file_sync(Path::new(&path_str), cached_name))
+        .await
+        .map_err(|e| format!("inspect task failed: {e}"))?
+}
+
+/// Inspects an already-cached round video file synchronously without triggering
+/// Telegram downloads (`message_file`).
+pub fn inspect_cached_file_sync(path: &Path, cached_name: String) -> Result<RoundVideoReport, String> {
+    inspect_file(path, cached_name)
+}
+
+fn inspect_file(path: &Path, cached_name: String) -> Result<RoundVideoReport, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let file_size_u64 = file
+        .metadata()
+        .map_err(|e| format!("metadata failed: {e}"))?
+        .len();
+    let file_size = i64::try_from(file_size_u64).unwrap_or(i64::MAX);
+
+    let mut head = vec![0u8; SLICE_BYTES.min(file_size_u64 as usize)];
+    if !head.is_empty() {
+        file.read_exact(&mut head)
+            .map_err(|e| format!("read head failed: {e}"))?;
+    }
+
+    let tail = if file_size_u64 > SLICE_BYTES as u64 {
+        let tail_start = file_size_u64.saturating_sub(SLICE_BYTES as u64);
+        let tail_len = (file_size_u64 - tail_start) as usize;
+        let mut buf = vec![0u8; tail_len];
+        file.seek(SeekFrom::Start(tail_start))
+            .map_err(|e| format!("seek tail failed: {e}"))?;
+        file.read_exact(&mut buf)
+            .map_err(|e| format!("read tail failed: {e}"))?;
+        buf
+    } else {
+        Vec::new()
+    };
+
+    let file_name = if !cached_name.is_empty() {
+        cached_name
+    } else {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_owned()
+    };
+
+    Ok(inspect_bytes(&head, &tail, file_name, file_size))
+}
+
+pub fn inspect_bytes(head: &[u8], tail: &[u8], file_name: String, file_size: i64) -> RoundVideoReport {
+    let major_brand = extract_major_brand(head);
+    let encoder = find_encoder_string(head).or_else(|| find_encoder_string(tail));
+
+    if let Some(ref enc) = encoder {
+        let lower = enc.to_ascii_lowercase();
+        if lower.contains("core media") || lower.contains("apple") {
+            let note = format!("Matched Apple encoder signature ({enc})");
+            return RoundVideoReport {
+                platform: "iOS/macOS".to_owned(),
+                confidence: "high".to_owned(),
+                major_brand,
+                encoder,
+                file_name,
+                file_size,
+                note,
+            };
+        }
+        if lower.contains("libstagefright") || lower.contains("c2.android") || lower.contains("mediacodec") {
+            let note = format!("Matched Android MediaCodec signature ({enc})");
+            return RoundVideoReport {
+                platform: "Android".to_owned(),
+                confidence: "high".to_owned(),
+                major_brand,
+                encoder,
+                file_name,
+                file_size,
+                note,
+            };
+        }
+        if lower.contains("lavf") || lower.contains("lavc") || lower.contains("ffmpeg") {
+            let note = format!("Matched FFmpeg/Lavf encoder signature ({enc})");
+            return RoundVideoReport {
+                platform: "Desktop/FFmpeg".to_owned(),
+                confidence: "high".to_owned(),
+                major_brand,
+                encoder,
+                file_name,
+                file_size,
+                note,
+            };
+        }
+    }
+
+    if let Some(ref brand) = major_brand {
+        if brand == "qt" {
+            return RoundVideoReport {
+                platform: "iOS/macOS".to_owned(),
+                confidence: "medium".to_owned(),
+                major_brand,
+                encoder,
+                file_name,
+                file_size,
+                note: "ISO BMFF major brand is QuickTime (qt)".to_owned(),
+            };
+        }
+    }
+
+    let lower_name = file_name.to_ascii_lowercase();
+    if lower_name == "video.mp4" {
+        RoundVideoReport {
+            platform: "iOS/macOS".to_owned(),
+            confidence: "low".to_owned(),
+            major_brand,
+            encoder,
+            file_name,
+            file_size,
+            note: "Heuristic from filename (video.mp4)".to_owned(),
+        }
+    } else if lower_name.starts_with("round_") || lower_name.contains("desktop") {
+        RoundVideoReport {
+            platform: "Desktop/Custom".to_owned(),
+            confidence: "low".to_owned(),
+            major_brand,
+            encoder,
+            file_name,
+            file_size,
+            note: "Heuristic from desktop round filename".to_owned(),
+        }
+    } else if lower_name.is_empty() {
+        RoundVideoReport {
+            platform: "Android".to_owned(),
+            confidence: "low".to_owned(),
+            major_brand,
+            encoder,
+            file_name,
+            file_size,
+            note: "Heuristic from empty document filename".to_owned(),
+        }
+    } else {
+        RoundVideoReport {
+            platform: "Custom/Unknown".to_owned(),
+            confidence: "low".to_owned(),
+            major_brand,
+            encoder,
+            file_name,
+            file_size,
+            note: "No known encoder metadata found in header/trailer".to_owned(),
+        }
+    }
+}
+
+fn extract_major_brand(head: &[u8]) -> Option<String> {
+    let pos = head.windows(4).position(|w| w == b"ftyp")?;
+    let brand_bytes = head.get(pos + 4..pos + 8)?;
+    let s: String = brand_bytes
+        .iter()
+        .filter(|&&b| b.is_ascii_graphic() || b == b' ')
+        .map(|&b| b as char)
+        .collect();
+    let trimmed = s.trim().to_owned();
+    if trimmed.is_empty() { None } else { Some(trimmed) }
+}
+
+fn find_encoder_string(bytes: &[u8]) -> Option<String> {
+    const SIGNATURES: &[&str] = &[
+        "Core Media",
+        "Apple",
+        "libstagefright",
+        "c2.android",
+        "MediaCodec",
+        "Lavf",
+        "Lavc",
+        "FFmpeg",
+    ];
+    let text = String::from_utf8_lossy(bytes);
+    for sig in SIGNATURES {
+        if let Some(idx) = text.to_ascii_lowercase().find(&sig.to_ascii_lowercase()) {
+            let slice = &text[idx..];
+            let end = slice
+                .find(|c: char| c.is_control() || c == '\0')
+                .unwrap_or(slice.len())
+                .min(48);
+            let matched = slice[..end].trim().to_owned();
+            if !matched.is_empty() {
+                return Some(matched);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_ios_core_media() {
+        let mut head = b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00qt  ".to_vec();
+        head.extend_from_slice(b"Core Media Video");
+        let report = inspect_bytes(&head, &[], "video.mp4".into(), 12345);
+        assert_eq!(report.platform, "iOS/macOS");
+        assert_eq!(report.confidence, "high");
+        assert_eq!(report.major_brand.as_deref(), Some("qt"));
+    }
+
+    #[test]
+    fn detects_android_stagefright_in_tail() {
+        let head = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isommp42";
+        let tail = b"udta\x00\x00\x00meta\x00libstagefright\x00";
+        let report = inspect_bytes(head, tail, String::new(), 54321);
+        assert_eq!(report.platform, "Android");
+        assert_eq!(report.confidence, "high");
+        assert_eq!(report.major_brand.as_deref(), Some("mp42"));
+    }
+
+    #[test]
+    fn detects_desktop_lavf() {
+        let head = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2Lavf60.3.100\x00";
+        let report = inspect_bytes(head, &[], "round_123.mp4".into(), 999);
+        assert_eq!(report.platform, "Desktop/FFmpeg");
+        assert_eq!(report.confidence, "high");
+    }
+
+    #[test]
+    fn falls_back_to_filename_heuristics() {
+        let head = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00";
+        assert_eq!(inspect_bytes(head, &[], "video.mp4".into(), 10).platform, "iOS/macOS");
+        assert_eq!(inspect_bytes(head, &[], "".into(), 10).platform, "Android");
+        assert_eq!(inspect_bytes(head, &[], "round_1.mp4".into(), 10).platform, "Desktop/Custom");
+    }
+
+    #[test]
+    fn inspect_cached_file_sync_reads_local_file() {
+        let dir = std::env::temp_dir().join(format!("oxigram-round-inspect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.mp4");
+        let mut bytes = b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00qt  ".to_vec();
+        bytes.extend_from_slice(b"Core Media Video");
+        std::fs::write(&file, &bytes).unwrap();
+
+        let report = inspect_cached_file_sync(&file, "video.mp4".into()).unwrap();
+        assert_eq!(report.platform, "iOS/macOS");
+        assert_eq!(report.confidence, "high");
+        assert_eq!(report.file_name, "video.mp4");
+        assert_eq!(report.file_size, bytes.len() as i64);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

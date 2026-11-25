@@ -5,6 +5,8 @@ import type { Message } from "../ipc";
 import { onTestCleanup } from "../test-setup/cleanup";
 import { makeMessage } from "../test-setup/fixtures";
 
+import type { LinkOpenRequest } from "../linkGuard";
+
 type ThreadPayload = {
   discussionPeerId: number;
   topMsgId: number;
@@ -24,7 +26,7 @@ function mountPanel(
       replyToId: number | null,
     ) => Promise<Message>;
     onclose: () => void;
-    onlink: (url: string) => void;
+    onlink: (req: string | LinkOpenRequest) => void;
     onmention: (username: string) => void;
     onmentionid: (id: number) => void;
   }> = {},
@@ -118,7 +120,7 @@ describe("CommentsPanel", () => {
     await settle();
 
     expect(view.target.querySelector(".post-summary-text")?.textContent).toBe("Breaking channel post");
-    expect(view.target.querySelector(".comments-count")?.textContent).toBe("2");
+    expect(view.target.querySelector(".comments-count")?.textContent).toBe("2 комментария");
 
     const rows = [...view.target.querySelectorAll<HTMLElement>(".comment-row")];
     expect(rows).toHaveLength(2);
@@ -126,6 +128,66 @@ describe("CommentsPanel", () => {
     expect(rows[0].textContent).toContain("First reply");
     expect(rows[1].dataset.commentId).toBe("12");
     expect(rows[1].textContent).toContain("Second reply");
+    expect(view.target.querySelector('.send-btn')?.getAttribute("aria-label")).toBe("Отправить");
+    expect(view.target.querySelector('.reply-btn')?.getAttribute("aria-label")).toBe("Ответить");
+  });
+
+  it("pluralizes Russian comment subtitle and groups consecutive replies from the same sender", async () => {
+    const c1 = makeMessage(1, { senderName: "Alice", senderId: 7, text: "One" });
+    const c2 = makeMessage(2, { senderName: "Alice", senderId: 7, text: "Two" });
+    const c3 = makeMessage(3, { senderName: "Bob", senderId: 8, text: "Three" });
+    const c4 = makeMessage(4, { senderName: "Bob", senderId: 8, text: "Four" });
+    const c5 = makeMessage(5, { senderName: "Carol", senderId: 9, text: "Five" });
+
+    const view5 = mountPanel({
+      loadThread: vi.fn(async () => ({
+        discussionPeerId: 777,
+        topMsgId: 50,
+        replies: [c5, c4, c3, c2, c1],
+        hasMore: false,
+      })),
+    });
+    await settle();
+
+    expect(view5.target.querySelector(".comments-count")?.textContent).toBe("5 комментариев");
+    const rows = [...view5.target.querySelectorAll<HTMLElement>(".comment-row")];
+    expect(rows).toHaveLength(5);
+    // Alice's first message has sender header and no avatar; second has avatar and no sender header
+    expect(rows[0].querySelector(".comment-sender")?.textContent?.trim()).toBe("Alice");
+    expect(rows[0].querySelector(".avatar")).toBeNull();
+    expect(rows[1].classList.contains("grouped")).toBe(true);
+    expect(rows[1].querySelector(".comment-sender")).toBeNull();
+    expect(rows[1].querySelector(".avatar")).not.toBeNull();
+    // Bob's messages follow the same grouping
+    expect(rows[2].querySelector(".comment-sender")?.textContent?.trim()).toBe("Bob");
+    expect(rows[2].querySelector(".avatar")).toBeNull();
+    expect(rows[3].querySelector(".comment-sender")).toBeNull();
+    expect(rows[3].querySelector(".avatar")).not.toBeNull();
+    // Carol's single message has both sender header and avatar
+    expect(rows[4].querySelector(".comment-sender")?.textContent?.trim()).toBe("Carol");
+    expect(rows[4].querySelector(".avatar")).not.toBeNull();
+
+    const view1 = mountPanel({
+      loadThread: vi.fn(async () => ({
+        discussionPeerId: 777,
+        topMsgId: 50,
+        replies: [c1],
+        hasMore: false,
+      })),
+    });
+    await settle();
+    expect(view1.target.querySelector(".comments-count")?.textContent).toBe("1 комментарий");
+
+    const view0 = mountPanel({
+      loadThread: vi.fn(async () => ({
+        discussionPeerId: 777,
+        topMsgId: 50,
+        replies: [],
+        hasMore: false,
+      })),
+    });
+    await settle();
+    expect(view0.target.querySelector(".comments-count")?.textContent).toBe("Комментарии");
   });
 
   it("replies to a specific comment, sends via Enter, appends new comment, and clears draft", async () => {

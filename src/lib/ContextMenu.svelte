@@ -1,66 +1,74 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import Icon, { ICON_PATHS, type IconName } from "./Icon.svelte";
+  import { createPillSpring, liquidGlass } from "./liquidGlass";
   import { closeMenu, contextMenu, nextMenuIndex, type MenuItem } from "./menu.svelte";
 
   let box = $state<HTMLDivElement>();
+  let scrollEl = $state<HTMLDivElement>();
+  let hoverPillEl = $state<HTMLDivElement>();
+  let hoverSpring: ReturnType<typeof createPillSpring> | null = null;
+  let hoveredDanger = $state(false);
+  let placed = $state(false);
   let left = $state(0);
   let top = $state(0);
+  let originX = $state<"left" | "right">("left");
+  let originY = $state<"top" | "bottom">("top");
   /** Index of the focused actionable button, shared by menu items and emojis. */
   let active = $state(0);
-
-  /** Simple 24x24 stroke icons, by key. */
-  const ICONS: Record<string, string> = {
-    open: "M5 12h14M13 6l6 6-6 6",
-    pin: "M9 4h6l-1 6 3 3v2H7v-2l3-3-1-6zM12 15v5",
-    unpin: "M9 4h6l-1 6 3 3v2H7v-2l3-3-1-6zM12 15v5M4 4l16 16",
-    read: "M3 12.5l4 4 7-9M11 15l2 2 8-10",
-    unread: "M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z",
-    archive: "M4 5h16v4H4zM5 9v10h14V9M10 13h4",
-    unarchive: "M4 5h16v4H4zM5 9v10h14V9M12 17v-5M9.5 14.5 12 12l2.5 2.5",
-    info: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v6M12 7.5v.5",
-    clear: "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13M10 11v6M14 11v6",
-    delete: "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13",
-    leave: "M10 4H5v16h5M14 8l4 4-4 4M18 12H9",
-    reply: "M10 7 4 12l6 5v-3c5 0 8 1 10 5 0-6-3-10-10-10V7z",
-    copy: "M8 8h11v12H8zM5 16V4h11",
-    link: "M10 14a4 4 0 0 0 5.6 0l3-3a4 4 0 0 0-5.6-5.6l-1 1M14 10a4 4 0 0 0-5.6 0l-3 3a4 4 0 0 0 5.6 5.6l1-1",
-    save: "M12 4v11m-5-5 5 5 5-5M5 20h14",
-    folder: "M4 7a1 1 0 0 1 1-1h4l2 2h8a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z",
-    edit: "M4 20h4L19 9l-4-4L4 16v4zM13 7l4 4",
-    forward: "M14 7l6 5-6 5v-3c-5 0-8 1-10 5 0-6 3-10 10-10V7z",
-    mute: "M11 5 6 9H3v6h3l5 4V5zM16 9l5 6M21 9l-5 6",
-    select: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8 12l3 3 5-6",
-    unmute: "M11 5 6 9H3v6h3l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13",
-    cut: "M6 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM6 14a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM8 9l11 9M8 15L19 6",
-    paste: "M9 4h6v3H9zM7 6H5v14h14V6h-2",
-    selectAll: "M4 7V4h3M17 4h3v3M4 17v3h3M17 20h3v-3M8 9h8M8 12h8M8 15h5",
-    bold: "M7 5h6a3.5 3.5 0 0 1 0 7H7V5zM7 12h7a3.5 3.5 0 0 1 0 7H7v-7z",
-    italic: "M10 5h7M7 19h7M13.5 5l-3 14",
-    underline: "M7 5v6a5 5 0 0 0 10 0V5M5 19h14",
-    strike: "M5 12h14M16 7.5c0-1.9-1.8-3-4-3s-4 1.1-4 3c0 1.4 1 2.2 2.5 2.7M8 16.5c0 1.9 1.8 3 4 3s4-1.1 4-3",
-    code: "M9 8l-4 4 4 4M15 8l4 4-4 4M13 6l-2 12",
-    spoiler: "M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6zM4 4l16 16",
-    quote: "M5 7h14M5 12h14M5 17h10",
-  };
 
   // Keep the menu inside the window when opened near an edge.
   $effect(() => {
     const { x, y, items, strip } = contextMenu;
-    if (!box || (items.length === 0 && !strip)) return;
-    left = Math.max(4, Math.min(x, window.innerWidth - box.offsetWidth - 4));
-    top = Math.max(4, Math.min(y, window.innerHeight - box.offsetHeight - 4));
+    if (!box || (items.length === 0 && !strip)) {
+      placed = false;
+      return;
+    }
+    const clampedLeft = Math.max(4, Math.min(x, window.innerWidth - box.offsetWidth - 4));
+    const clampedTop = Math.max(4, Math.min(y, window.innerHeight - box.offsetHeight - 4));
+    left = clampedLeft;
+    top = clampedTop;
+    originX = clampedLeft < x ? "right" : "left";
+    originY = clampedTop < y ? "bottom" : "top";
+    placed = true;
+  });
+
+  $effect(() => {
+    if (!scrollEl || !hoverPillEl) {
+      hoverSpring?.destroy();
+      hoverSpring = null;
+      return;
+    }
+    const spring = createPillSpring(scrollEl, hoverPillEl, "y");
+    hoverSpring = spring;
+    return () => {
+      spring.destroy();
+      if (hoverSpring === spring) hoverSpring = null;
+    };
   });
 
   function buttons(): HTMLButtonElement[] {
     return box ? Array.from(box.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")) : [];
   }
 
+  function stripButtons(): HTMLButtonElement[] {
+    return box ? Array.from(box.querySelectorAll<HTMLButtonElement>(".strip button.emoji:not(:disabled)")) : [];
+  }
+
   function focusButton(index: number) {
     const list = buttons();
     if (list.length === 0) return;
     active = index;
-    list[index].tabIndex = 0;
-    list[index].focus();
+    const target = list[index];
+    target.tabIndex = 0;
+    target.focus({ preventScroll: true });
+    if (scrollEl?.contains(target)) {
+      hoveredDanger = target.classList.contains("danger");
+      hoverSpring?.sync(target);
+    } else {
+      hoveredDanger = false;
+      hoverSpring?.sync(null);
+    }
   }
 
   function move(delta: number) {
@@ -76,7 +84,9 @@
     active = 0;
     tick().then(() => focusButton(0));
     return () => {
-      if (previous) previous.focus();
+      if (contextMenu.items.length === 0 && !contextMenu.strip && previous) {
+        previous.focus({ preventScroll: true });
+      }
     };
   });
 
@@ -84,6 +94,18 @@
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       move(event.key === "ArrowDown" ? 1 : -1);
+    } else if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && contextMenu.strip) {
+      const emojis = stripButtons();
+      if (emojis.length > 0) {
+        const current = document.activeElement as HTMLButtonElement | null;
+        const idx = current ? emojis.indexOf(current) : -1;
+        const inStrip = idx >= 0 ? idx : active < emojis.length ? active : -1;
+        if (inStrip >= 0) {
+          event.preventDefault();
+          const next = nextMenuIndex(inStrip, event.key === "ArrowRight" ? 1 : -1, emojis.length);
+          if (next >= 0) focusButton(next);
+        }
+      }
     } else if (event.key === "Home" || event.key === "End") {
       event.preventDefault();
       const list = buttons();
@@ -93,6 +115,7 @@
       move(event.shiftKey ? -1 : 1);
     } else if (event.key === "Escape") {
       event.stopPropagation();
+      event.stopImmediatePropagation();
       closeMenu();
     }
   }
@@ -106,12 +129,23 @@
     item.action();
   }
 
-  function enabledIndex(itemIndex: number): number {
+  const enabledIndices = $derived.by(() => {
     let count = contextMenu.strip ? contextMenu.strip.emojis.length : 0;
-    for (let i = 0; i < itemIndex; i++) {
-      if (!contextMenu.items[i].disabled) count++;
+    return contextMenu.items.map((item) => (item.disabled ? -1 : count++));
+  });
+
+  function clearHoverPill() {
+    hoveredDanger = false;
+    hoverSpring?.sync(null);
+  }
+
+  function hoverItem(item: MenuItem, target: HTMLElement) {
+    if (item.disabled) {
+      clearHoverPill();
+      return;
     }
-    return count;
+    hoveredDanger = Boolean(item.danger);
+    hoverSpring?.sync(target);
   }
 
   function pick(emoji: string) {
@@ -122,7 +156,13 @@
 </script>
 
 <svelte:window
-  onkeydown={(event) => event.key === "Escape" && closeMenu()}
+  onkeydowncapture={(event) => {
+    if ((contextMenu.items.length > 0 || contextMenu.strip) && event.key === "Escape") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closeMenu();
+    }
+  }}
   onblur={closeMenu}
   onresize={closeMenu}
 />
@@ -132,9 +172,19 @@
 <svelte:document onpointerdowncapture={(event) => !box?.contains(event.target as Node) && closeMenu()} onwheelcapture={closeMenu} ontouchmovecapture={closeMenu} />
 
 {#if contextMenu.items.length > 0 || contextMenu.strip}
-  <div class="menu" role="menu" tabindex="-1" bind:this={box} style:left="{left}px" style:top="{top}px" onkeydown={handleKeydown}>
+  <div
+    class="menu glass-wrap"
+    class:placed
+    role="menu"
+    tabindex="-1"
+    bind:this={box}
+    style:left="{left}px"
+    style:top="{top}px"
+    style:--menu-origin="{originX} {originY}"
+    onkeydown={handleKeydown}
+  >
     {#if contextMenu.strip}
-      <div class="strip">
+      <div class="strip glass-surface" use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}>
         {#each contextMenu.strip.emojis as emoji, emojiIndex (emoji)}
           <button
             class="emoji"
@@ -145,44 +195,48 @@
         {/each}
       </div>
     {/if}
-    {#each contextMenu.items as item, index}
-      {#if item.separator}
-        <div class="sep" role="separator"></div>
-      {/if}
-      <button
-        role="menuitem"
-        class:danger={item.danger}
-        disabled={item.disabled}
-        tabindex={!item.disabled && active === enabledIndex(index) ? 0 : -1}
-        onclick={() => run(item)}
-      >
-        <span class="ico" aria-hidden="true">
-          {#if item.icon && ICONS[item.icon]}
-            <svg viewBox="0 0 24 24" width="18" height="18">
-              <path
-                d={ICONS[item.icon]}
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
-          {/if}
-        </span>
-        {item.label}
-        {#if item.shortcut}
-          <span class="shortcut">{item.shortcut}</span>
-        {/if}
-      </button>
-    {/each}
+    {#if contextMenu.items.length > 0}
+      <div class="menu-items glass-surface">
+        <div
+          class="menu-items-scroll"
+          role="none"
+          bind:this={scrollEl}
+          onpointerleave={clearHoverPill}
+        >
+          <div class="menu-hover-pill" class:danger={hoveredDanger} bind:this={hoverPillEl} aria-hidden="true"></div>
+          {#each contextMenu.items as item, index}
+            {#if item.separator}
+              <div class="sep" role="separator"></div>
+            {/if}
+            <button
+              role="menuitem"
+              class:danger={item.danger}
+              disabled={item.disabled}
+              tabindex={!item.disabled && active === enabledIndices[index] ? 0 : -1}
+              onpointerenter={(event) => hoverItem(item, event.currentTarget)}
+              onclick={() => run(item)}
+            >
+              <span class="ico" aria-hidden="true">
+                {#if item.icon && item.icon in ICON_PATHS}
+                  <Icon name={item.icon as IconName} size={17} />
+                {/if}
+              </span>
+              {item.label}
+              {#if item.shortcut}
+                <span class="shortcut">{item.shortcut}</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
   </div>
 {/if}
 
 <style>
   .menu {
     position: fixed;
-    z-index: 30;
+    z-index: var(--z-menu, 70);
     min-width: 190px;
     max-height: calc(100vh - 8px);
     overflow-y: auto;
@@ -192,6 +246,11 @@
     border-radius: 10px;
     background: var(--bg-raised);
     box-shadow: 0 6px 24px rgb(0 0 0 / 45%);
+    visibility: hidden;
+  }
+
+  .menu.placed {
+    visibility: visible;
   }
 
   button {
@@ -243,6 +302,8 @@
     width: 18px;
     height: 18px;
     display: flex;
+    align-items: center;
+    justify-content: center;
     color: var(--text-dim);
   }
 
@@ -270,5 +331,188 @@
 
   .emoji.on {
     background: var(--bg-hover);
+  }
+
+  /* Two-capsule Liquid Glass overlay (wrapper stays opacity: 1 for Chromium BackdropRoot). */
+  .menu.glass-wrap {
+    background: transparent;
+    box-shadow: none;
+    overflow: visible;
+    padding: 0;
+    gap: 8px;
+    pointer-events: none;
+  }
+
+  .strip.glass-surface {
+    flex: none;
+    pointer-events: auto;
+    display: flex;
+    gap: 2px;
+    padding: 5px 6px;
+    margin-bottom: 0;
+    border: none;
+    border-radius: 22px;
+    background: var(--glass-bg-elevated);
+    backdrop-filter: var(--lg-filter, blur(26px) saturate(1.95));
+    -webkit-backdrop-filter: var(--lg-filter, blur(26px) saturate(1.95));
+    box-shadow:
+      var(--glass-shadow),
+      inset 0 1px 0.5px var(--contour-top),
+      inset 1px 0 0.5px var(--irid-cyan),
+      inset -1px 0 0.5px var(--irid-violet),
+      inset 0 -1px 0.5px var(--contour-edge),
+      inset 0 0 0 1px var(--contour-edge);
+    transform-origin: var(--menu-origin, top left);
+    animation: menu-pop 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  .strip.glass-surface > .emoji {
+    animation: menu-content-fade 130ms ease-out both;
+  }
+
+  .menu-items.glass-surface {
+    pointer-events: auto;
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    border-radius: 18px;
+    background: var(--glass-bg-elevated);
+    backdrop-filter: var(--lg-filter, blur(26px) saturate(1.95));
+    -webkit-backdrop-filter: var(--lg-filter, blur(26px) saturate(1.95));
+    box-shadow:
+      var(--glass-shadow),
+      inset 0 1px 0.5px var(--contour-top),
+      inset 1px 0 0.5px var(--irid-cyan),
+      inset -1px 0 0.5px var(--irid-violet),
+      inset 0 -1px 0.5px var(--contour-edge),
+      inset 0 0 0 1px var(--contour-edge);
+    transform-origin: var(--menu-origin, top left);
+    animation: menu-pop 170ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) 14ms both;
+  }
+
+  .menu-items-scroll {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    border-radius: inherit;
+    display: flex;
+    flex-direction: column;
+    padding: 5px;
+    animation: menu-content-fade 130ms ease-out both;
+  }
+
+  .menu-hover-pill {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 0;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 120ms ease, background-color 140ms ease;
+  }
+
+  .menu-hover-pill.danger {
+    background: color-mix(in srgb, var(--danger) 15%, transparent);
+  }
+
+  .menu-items-scroll button {
+    position: relative;
+    z-index: 1;
+  }
+
+  .menu.glass-wrap button {
+    border-radius: 12px;
+  }
+
+  .menu.glass-wrap button:hover {
+    background: transparent;
+  }
+
+  .menu.glass-wrap button:disabled:hover {
+    background: transparent;
+  }
+
+  .menu.glass-wrap .ico {
+    transition: transform 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+
+  .menu.glass-wrap button:hover:not(:disabled) .ico,
+  .menu.glass-wrap button:focus-visible .ico {
+    transform: translateX(2px) scale(1.08);
+  }
+
+  .menu.glass-wrap .emoji {
+    border-radius: 9999px;
+    transition: transform 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+
+  .menu.glass-wrap .emoji:hover {
+    transform: translateY(-3px) scale(1.26);
+  }
+
+  .menu.glass-wrap .emoji.on {
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, var(--contour-edge));
+  }
+
+  :global(:root[data-eco="true"]) .strip.glass-surface,
+  :global(:root[data-hq="false"]) .strip.glass-surface,
+  :global(:root[data-eco="true"]) .menu-items.glass-surface,
+  :global(:root[data-hq="false"]) .menu-items.glass-surface {
+    background: var(--bg-raised);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  @keyframes menu-pop {
+    from {
+      transform: scale(0.92);
+    }
+    to {
+      transform: scale(1);
+    }
+  }
+
+  @keyframes menu-content-fade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .strip.glass-surface,
+    .menu-items.glass-surface {
+      background: var(--bg-raised);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .strip.glass-surface,
+    .strip.glass-surface > .emoji,
+    .menu-items.glass-surface,
+    .menu-items-scroll {
+      animation: none;
+    }
+    .menu.glass-wrap .ico,
+    .menu.glass-wrap .emoji,
+    .menu-hover-pill {
+      transition: none;
+    }
+    .menu.glass-wrap button:hover:not(:disabled) .ico,
+    .menu.glass-wrap button:focus-visible .ico,
+    .menu.glass-wrap .emoji:hover {
+      transform: none;
+    }
   }
 </style>

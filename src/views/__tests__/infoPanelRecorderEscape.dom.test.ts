@@ -29,6 +29,7 @@ function makePeerInfo(id: number): PeerInfo {
     inviteLink: null,
     muted: false,
     media: [],
+    telegramWarnings: null,
   };
 }
 

@@ -14,7 +14,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 26;
+const SCHEMA_VERSION: i64 = 29;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -260,17 +260,10 @@ fn sync_parent(_path: &Path) -> rusqlite::Result<()> {
     Ok(())
 }
 
-struct SavedRows {
-    columns: Vec<String>,
-    rows: Vec<Vec<rusqlite::types::Value>>,
-}
-
-type Rows = Vec<(&'static str, SavedRows)>;
-
 /// Session/auth state plus every durable local-only capability. Live messages
 /// are refetchable, but deleted/preserved rows are not; dialogs are retained
 /// because older schemas carry removed/ghost/local-pin state only in that row.
-const SALVAGE_QUERIES: [(&str, &str); 14] = [
+const SALVAGE_QUERIES: [(&str, &str); 15] = [
     ("dc_home", "SELECT * FROM dc_home"),
     ("dc_option", "SELECT * FROM dc_option"),
     ("peer_info", "SELECT * FROM peer_info"),
@@ -288,46 +281,8 @@ const SALVAGE_QUERIES: [(&str, &str); 14] = [
     ("ghost_typing_exceptions", "SELECT * FROM ghost_typing_exceptions"),
     ("ghost_read_peers", "SELECT * FROM ghost_read_peers"),
     ("local_pins", "SELECT * FROM local_pins"),
+    ("local_message_pins", "SELECT * FROM local_message_pins"),
 ];
-
-/// Reads whatever local rows still read from a damaged database. Missing
-/// tables/columns are normal for v14/v16/v23 fixtures; unreadable corrupt pages
-/// remain in the durable backup rather than blocking recovery of other tables.
-fn salvage(conn: &Connection) -> Rows {
-    let mut saved = Vec::new();
-    for (table, query) in SALVAGE_QUERIES {
-        let rows = (|| -> rusqlite::Result<SavedRows> {
-            let mut statement = conn.prepare(query)?;
-            let columns = statement.column_names().into_iter().map(str::to_owned).collect();
-            let column_count = statement.column_count();
-            // Accumulate row by row: a corrupt page fails ONE row, not the whole
-            // table (N-03). Every row read before the bad page is kept. The
-            // cursor cannot be trusted past a corrupt page, so the readable
-            // prefix is this table's entire salvage; the rest stays in the
-            // durable backup.
-            let mut rows = Vec::new();
-            for row in statement.query_map([], |row| {
-                (0..column_count).map(|index| row.get(index)).collect()
-            })? {
-                match row {
-                    Ok(row) => rows.push(row),
-                    Err(err) => {
-                        tracing::warn!(
-                            "salvage of {table} stopped after {} readable rows: {err}",
-                            rows.len()
-                        );
-                        break;
-                    }
-                }
-            }
-            Ok(SavedRows { columns, rows })
-        })();
-        if let Ok(rows) = rows {
-            saved.push((table, rows));
-        }
-    }
-    saved
-}
 
 fn quoted_columns(columns: &[String]) -> String {
     columns
@@ -337,20 +292,74 @@ fn quoted_columns(columns: &[String]) -> String {
         .join(", ")
 }
 
-/// Restores one complete staged generation. Any prepare/row/commit failure is
-/// fatal; dropping the transaction leaves no partial generation to install.
-fn restore(conn: &mut Connection, saved: &Rows) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
-    for (table, saved) in saved {
-        if saved.rows.is_empty() {
+/// Streams readable rows from `source` directly into `target` inside a single
+/// transaction without buffering the database in memory. Missing tables/columns
+/// (older schemas) and corrupt pages on `source` stop only the affected table
+/// and preserve the readable prefix; any write/commit error on `target` is
+/// fatal and rolls back the entire staged generation.
+fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Result<()> {
+    let tx = target.transaction()?;
+    let mut row_buf: Vec<rusqlite::types::Value> = Vec::new();
+    for (table, query) in SALVAGE_QUERIES {
+        let Ok(mut read_stmt) = source.prepare(query) else {
+            continue;
+        };
+        let column_count = read_stmt.column_count();
+        if column_count == 0 {
             continue;
         }
-        let columns = quoted_columns(&saved.columns);
-        let marks = vec!["?"; saved.columns.len()].join(", ");
-        let sql = format!("INSERT OR REPLACE INTO {table} ({columns}) VALUES ({marks})");
-        let mut statement = tx.prepare(&sql)?;
-        for row in &saved.rows {
-            statement.execute(rusqlite::params_from_iter(row))?;
+        let columns: Vec<String> = read_stmt
+            .column_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let Ok(mut rows) = read_stmt.query([]) else {
+            continue;
+        };
+        let quoted = quoted_columns(&columns);
+        let marks = vec!["?"; column_count].join(", ");
+        let sql = format!("INSERT OR REPLACE INTO {table} ({quoted}) VALUES ({marks})");
+        let mut insert_stmt: Option<rusqlite::Statement<'_>> = None;
+        let mut count = 0usize;
+        // Stream row by row: a corrupt page fails ONE row, not the whole table
+        // (N-03). Every row read before the bad page is kept. The cursor cannot
+        // be trusted past a corrupt page, so the readable prefix is this
+        // table's entire salvage; the rest stays in the durable backup.
+        loop {
+            match rows.next() {
+                Ok(Some(row)) => {
+                    row_buf.clear();
+                    let mut row_ok = true;
+                    for index in 0..column_count {
+                        match row.get::<_, rusqlite::types::Value>(index) {
+                            Ok(val) => row_buf.push(val),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "salvage of {table} stopped after {count} readable rows: {err}"
+                                );
+                                row_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !row_ok {
+                        break;
+                    }
+                    let stmt = match insert_stmt.as_mut() {
+                        Some(stmt) => stmt,
+                        None => insert_stmt.insert(tx.prepare(&sql)?),
+                    };
+                    stmt.execute(rusqlite::params_from_iter(row_buf.iter()))?;
+                    count += 1;
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(
+                        "salvage of {table} stopped after {count} readable rows: {err}"
+                    );
+                    break;
+                }
+            }
         }
     }
     tx.commit()
@@ -410,21 +419,46 @@ fn recover_with_fs(
     let backup = durable_backup(path, fs)?;
     // Backup deliberately precedes salvage: even a panic/error while reading
     // corrupt pages cannot leave the only copy without a recovery point.
-    let saved = match broken.as_ref() {
-        Some(conn) => salvage(conn),
-        None => Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map(|conn| salvage(&conn))
-            .unwrap_or_default(),
-    };
-    // A configuration failure (for example, the WAL pragma) says nothing
-    // about whether individual tables are readable. The raw connection above
-    // changes no journal mode and drops here, before staged replacement; only
-    // its open failure falls back to an empty salvage set.
-    drop(broken);
+    struct StagedCleanupGuard<'a> {
+        staged_path: &'a Path,
+        fs: &'a dyn RecoveryFs,
+        armed: bool,
+    }
+    impl Drop for StagedCleanupGuard<'_> {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            let _ = self.fs.remove_file(self.staged_path);
+            for suffix in ["-wal", "-shm"] {
+                let _ = self.fs.remove_file(&sidecar(self.staged_path, suffix));
+            }
+        }
+    }
+
     let staged_path = unique_sidecar(path, "recovery-staged");
+    let mut cleanup = StagedCleanupGuard {
+        staged_path: &staged_path,
+        fs,
+        armed: true,
+    };
     let mut staged = connect(&staged_path)?;
     migrate(&mut staged)?;
-    restore(&mut staged, &saved)?;
+    {
+        // A configuration failure (for example, the WAL pragma) says nothing
+        // about whether individual tables are readable. The raw connection
+        // changes no journal mode and drops here, before staged replacement;
+        // only its open failure falls back to an empty salvage set.
+        let ro = if broken.is_none() {
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+        } else {
+            None
+        };
+        if let Some(source) = broken.as_ref().or(ro.as_ref()) {
+            salvage_into(source, &mut staged)?;
+        }
+    }
+    drop(broken);
     // The v24 backfill ran during migrate, before the salvaged dialog rows
     // existed: repeat it now so a recovered database keeps its ghost-read
     // markers and device-only pins (idempotent).
@@ -443,6 +477,7 @@ fn recover_with_fs(
     }
     drop(staged);
     install_staged(path, &staged_path, fs)?;
+    cleanup.armed = false;
     let conn = connect(path)?;
     if health(&conn)? != Health::Healthy {
         return Err(sqlite_error(
@@ -454,13 +489,23 @@ fn recover_with_fs(
     Ok(conn)
 }
 
+/// Runs any pending schema migrations on an already-open read-write SQLite
+/// connection (used when opening a sleeping slot without creating a new file).
+pub fn ensure_migrated(conn: &mut Connection) -> rusqlite::Result<()> {
+    migrate(conn)
+}
+
 fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version >= SCHEMA_VERSION {
         return Ok(());
     }
 
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
     if version < 1 {
         // Same layout as grammers' own SQLite session storage.
         tx.execute_batch(
@@ -659,6 +704,49 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
                 )?;
             }
         }
+        if !columns.iter().any(|name| name == "forwards") {
+            tx.execute_batch(
+                "ALTER TABLE messages ADD COLUMN forwards INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+    }
+    if version < 27 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS local_channels (
+                peer_id INTEGER PRIMARY KEY,
+                access_hash INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                title TEXT NOT NULL,
+                photo_id INTEGER,
+                last_msg_id INTEGER NOT NULL DEFAULT 0,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                last_text TEXT NOT NULL DEFAULT '',
+                last_date INTEGER NOT NULL DEFAULT 0,
+                added_at INTEGER NOT NULL
+            );",
+        )?;
+    }
+    if version < 28 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS local_message_pins (
+                peer_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL CHECK (message_id > 0),
+                pinned_at INTEGER NOT NULL,
+                PRIMARY KEY (peer_id, message_id)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS local_message_pins_order
+                ON local_message_pins(peer_id, pinned_at DESC, message_id DESC);",
+        )?;
+    }
+    if version < 29 {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_by_sender_date
+                ON messages(sender_id, date DESC) WHERE sender_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS messages_live_by_peer
+                ON messages(peer_id, id) WHERE deleted = 0;
+             CREATE INDEX IF NOT EXISTS local_message_pins_by_msg
+                ON local_message_pins(message_id, peer_id);",
+        )?;
     }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
@@ -871,6 +959,10 @@ mod tests {
         let db = open(":memory:").unwrap();
         let conn = db.lock().unwrap();
         conn.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
+        conn.execute("INSERT INTO dc_option VALUES (2, '127.0.0.1', '', X'01')", []).unwrap();
+        conn.execute("INSERT INTO peer_info VALUES (7, 123, 1)", []).unwrap();
+        conn.execute("INSERT INTO update_state VALUES (1, 2, 3, 4)", []).unwrap();
+        conn.execute("INSERT INTO channel_state VALUES (9, 10)", []).unwrap();
         conn.execute(
             "INSERT INTO messages (peer_id, id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, reactions, entities, duration,
@@ -893,9 +985,12 @@ mod tests {
         conn.execute("INSERT INTO ghost_typing_exceptions VALUES (7)", []).unwrap();
         conn.execute("INSERT INTO ghost_read_peers VALUES (7)", []).unwrap();
         conn.execute("INSERT INTO local_pins VALUES (7, 1)", []).unwrap();
+        conn.execute("INSERT INTO local_message_pins VALUES (7, 1, 100)", []).unwrap();
 
-        let saved = salvage(&conn);
-        let names: Vec<&str> = saved.iter().map(|(table, _)| *table).collect();
+        let mut target = Connection::open_in_memory().unwrap();
+        migrate(&mut target).unwrap();
+        salvage_into(&conn, &mut target).unwrap();
+
         for table in [
             "dc_home",
             "dc_option",
@@ -911,8 +1006,12 @@ mod tests {
             "ghost_typing_exceptions",
             "ghost_read_peers",
             "local_pins",
+            "local_message_pins",
         ] {
-            assert!(names.contains(&table), "{table} was not salvaged");
+            let count: i64 = target
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 1, "{table} was not salvaged");
         }
     }
 
@@ -937,7 +1036,6 @@ mod tests {
         for commit_failure in [false, true] {
             let source = open(":memory:").unwrap();
             source.lock().unwrap().execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
-            let saved = salvage(&source.lock().unwrap());
             let mut target = Connection::open_in_memory().unwrap();
             migrate(&mut target).unwrap();
             if commit_failure {
@@ -958,7 +1056,7 @@ mod tests {
                 .unwrap();
             }
 
-            restore(&mut target, &saved).must_be_fatal();
+            salvage_into(&source.lock().unwrap(), &mut target).must_be_fatal();
             let restored: i64 = target.query_row("SELECT count(*) FROM dc_home", [], |row| row.get(0)).unwrap();
             assert_eq!(restored, 0, "a failed restore cannot expose a partial generation");
         }
@@ -1493,22 +1591,28 @@ mod tests {
 
         // N-03: the readable prefix is salvaged, not the whole table dropped.
         let raw = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let saved = salvage(&raw);
-        let messages = saved
-            .iter()
-            .find(|(table, _)| *table == "messages")
-            .expect("the messages table is salvaged with its readable prefix");
+        let mut streamed_check = Connection::open_in_memory().unwrap();
+        migrate(&mut streamed_check).unwrap();
+        salvage_into(&raw, &mut streamed_check).unwrap();
+        let streamed_count: i64 = streamed_check
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
         assert!(
-            !messages.1.rows.is_empty() && messages.1.rows.len() < total_preserved,
-            "the prefix is kept, the corrupt tail is not: {} rows",
-            messages.1.rows.len()
+            streamed_count > 0 && (streamed_count as usize) < total_preserved,
+            "the prefix is kept, the corrupt tail is not: {streamed_count} rows"
         );
-        let id_idx = messages.1.columns.iter().position(|c| c == "id").unwrap();
+        let earliest_id: i32 = streamed_check
+            .query_row(
+                "SELECT id FROM messages ORDER BY peer_id, id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(
-            messages.1.rows[0][id_idx],
-            rusqlite::types::Value::Integer(1),
+            earliest_id, 1,
             "the earliest preserved row (the fixture's id 1) survives"
         );
+        drop(streamed_check);
         drop(raw);
 
         // Full recovery restores that prefix durably, alongside other tables.
@@ -1585,5 +1689,153 @@ mod tests {
         assert!(cols.iter().any(|c| c == "comments"));
         assert!(cols.iter().any(|c| c == "replies_count"));
         assert!(cols.iter().any(|c| c == "invert_media"));
+    }
+
+    #[test]
+    fn local_message_pin_migration_from_v27_and_fresh_open() {
+        let fresh = open(":memory:").unwrap();
+        {
+            let conn = fresh.lock().unwrap();
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+            let indexes: Vec<String> = conn
+                .prepare("PRAGMA index_list(local_message_pins)")
+                .unwrap()
+                .query_map([], |r| r.get(1))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(indexes.iter().any(|name| name == "local_message_pins_order"));
+        }
+
+        let dir = std::env::temp_dir().join(format!("oxigram-v27-to-v28-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oxigram.db");
+        {
+            let db = open(&path).unwrap();
+            let conn = db.lock().unwrap();
+            conn.execute_batch(
+                "DROP TABLE local_message_pins;
+                 PRAGMA user_version = 27;",
+            )
+            .unwrap();
+        }
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            migrate(&mut conn).unwrap();
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+            conn.execute("INSERT INTO local_message_pins VALUES (7, 42, 12345)", []).unwrap();
+            assert!(
+                conn.execute("INSERT INTO local_message_pins VALUES (7, 0, 12345)", [])
+                    .is_err(),
+                "CHECK (message_id > 0) must reject non-positive message IDs"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_message_pin_salvage_and_recovery_preserves_pins() {
+        let dir = std::env::temp_dir().join(format!("oxigram-salvage-msg-pins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oxigram.db");
+        {
+            let db = open(&path).unwrap();
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
+            conn.execute("INSERT INTO local_message_pins VALUES (7, 10, 500)", []).unwrap();
+            conn.execute("INSERT INTO local_message_pins VALUES (7, 11, 600)", []).unwrap();
+        }
+        let source = connect(&path).unwrap();
+        let conn = recover_with_fs(&path, Some(source), &NativeFs).unwrap();
+        let pins: Vec<(i64, i32, i64)> = conn
+            .prepare("SELECT peer_id, message_id, pinned_at FROM local_message_pins ORDER BY pinned_at DESC, message_id DESC")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(pins, vec![(7, 11, 600), (7, 10, 500)]);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v29_partial_and_covering_indexes_are_used_by_query_plans() {
+        let dir = std::env::temp_dir().join(format!("oxigram-v29-indexes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oxigram.db");
+        {
+            let db = open(&path).unwrap();
+            let conn = db.lock().unwrap();
+            conn.execute_batch(
+                "DROP INDEX messages_by_sender_date;
+                 DROP INDEX messages_live_by_peer;
+                 DROP INDEX local_message_pins_by_msg;
+                 PRAGMA user_version = 28;",
+            )
+            .unwrap();
+        }
+        let db = open(&path).unwrap();
+        let conn = db.lock().unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
+            29
+        );
+
+        let has_index = |table: &str, index: &str| -> bool {
+            conn.prepare(&format!("PRAGMA index_list({table})"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .iter()
+                .any(|name| name == index)
+        };
+        assert!(has_index("messages", "messages_by_sender_date"));
+        assert!(has_index("messages", "messages_live_by_peer"));
+        assert!(has_index("local_message_pins", "local_message_pins_by_msg"));
+
+        let explain = |sql: &str| -> String {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n")
+        };
+
+        let activity_plan = explain(
+            "EXPLAIN QUERY PLAN
+             SELECT m.date, d.title, d.kind, m.peer_id
+             FROM messages m
+             LEFT JOIN dialogs d ON d.peer_id = m.peer_id
+             WHERE m.sender_id = 42
+             ORDER BY m.date DESC
+             LIMIT 1",
+        );
+        assert!(
+            activity_plan.contains("messages_by_sender_date"),
+            "expected messages_by_sender_date in plan: {activity_plan}"
+        );
+
+        let live_count_plan = explain(
+            "EXPLAIN QUERY PLAN
+             SELECT count(*) FROM messages WHERE peer_id = 7 AND deleted = 0",
+        );
+        assert!(
+            live_count_plan.contains("messages_live_by_peer"),
+            "expected messages_live_by_peer in plan: {live_count_plan}"
+        );
+
+        drop(conn);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

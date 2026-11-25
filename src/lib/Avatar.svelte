@@ -8,6 +8,7 @@
     title,
     saved = false,
     size = 42,
+    slot = undefined,
   }: {
     peerId: number;
     photoId: string | null;
@@ -15,6 +16,7 @@
     /** The chat with oneself gets a bookmark instead of a photo. */
     saved?: boolean;
     size?: number;
+    slot?: string;
   } = $props();
 
   const COLORS = ["#e17076", "#7bc862", "#e5ca77", "#65aadd", "#a695e7", "#ee7aae", "#6ec9cb"];
@@ -32,18 +34,22 @@
     let current = true;
     let release: (() => void) | null = null;
     const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 1;
-    avatarUrl(peerId, photoId)
-      .then((url) => acquireSizedAvatar(url, size * dpr))
-      .then((avatar) => {
-        if (!current) {
-          // The effect died while the shared blob was being resolved: drop the
-          // reference immediately, or it would keep the entry alive forever.
-          avatar.release();
-          return;
-        }
-        release = avatar.release;
-        src = avatar.url;
-      }, () => {});
+    avatarUrl(peerId, photoId, slot)
+      .then((url) => (current ? acquireSizedAvatar(url, size * dpr) : null))
+      .then(
+        (avatar) => {
+          if (!avatar) return;
+          if (!current) {
+            // The effect died while the shared blob was being resolved: drop the
+            // reference immediately, or it would keep the entry alive forever.
+            avatar.release();
+            return;
+          }
+          release = avatar.release;
+          src = avatar.url;
+        },
+        () => {},
+      );
     return () => {
       current = false;
       release?.();

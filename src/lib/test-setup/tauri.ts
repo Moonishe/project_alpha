@@ -55,6 +55,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showSeconds: false,
   lazyAccounts: false,
   proxyUrl: "",
+  deviceModel: "",
+  systemVersion: "",
+  appVersion: "",
 };
 
 export function resetTauriMock(): void {
@@ -78,6 +81,20 @@ export function resetTauriMock(): void {
     ["deleted_media_path", () => ""],
     ["message_file", () => ""],
     ["send_message", (args: unknown[]) => sentMessageFrom(args)],
+    ["message_details_export", () => null],
+    ["message_technical_details", () => null],
+    ["list_local_message_pins", () => []],
+    ["set_local_message_pin", () => undefined],
+    ["clear_local_message_pins", () => undefined],
+    ["open_checked_external_url", () => undefined],
+    ["scam_registry_import", () => ({ entryCount: 0, updatedAt: null })],
+    ["scam_registry_lookup", () => null],
+    ["scam_registry_status", () => ({ entryCount: 0, updatedAt: null })],
+    ["scam_registry_clear", () => ({ entryCount: 0, updatedAt: null })],
+    ["round_window_open", () => undefined],
+    ["round_window_update", () => undefined],
+    ["round_window_close", () => undefined],
+    ["round_window_command", () => undefined],
   ];
   defaults = new Map(fallbacks);
 }

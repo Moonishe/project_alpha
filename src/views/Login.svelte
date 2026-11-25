@@ -47,21 +47,24 @@
           : "Облачный пароль",
   );
 
+  let reqGen = 0;
+
   async function run(action: () => Promise<UiState>) {
     if (busy) return;
     const gen = uiGen;
+    const rGen = ++reqGen;
     busy = true;
     error = "";
     keysRejected = false;
     try {
       const next = await action();
       // The screen may have been left (or moved on) while the command ran.
-      if (!alive || gen !== uiGen) return;
+      if (!alive || gen !== uiGen || rGen !== reqGen) return;
       code = "";
       password = "";
       applyState(next);
     } catch (err) {
-      if (!alive || gen !== uiGen) return;
+      if (!alive || gen !== uiGen || rGen !== reqGen) return;
       error = describeError(err);
       const failure = errorCode(err);
       keysRejected = failure === "API_ID_INVALID" || failure === "API_ID_PUBLISHED_FLOOD";
@@ -69,14 +72,14 @@
       if (failure === "WRONG_STAGE" || failure === "PHONE_CODE_EXPIRED") {
         api.getState().then(
           (next) => {
-            // Never let the resync override a command that is still in flight.
-            if (alive && gen === uiGen && !busy) applyState(next);
+            // Never let the resync override a command that started later or is still in flight.
+            if (alive && gen === uiGen && rGen === reqGen && !busy) applyState(next);
           },
           () => {},
         );
       }
     } finally {
-      busy = false;
+      if (rGen === reqGen) busy = false;
     }
   }
 
@@ -176,8 +179,10 @@
 <Card {title}>
   {#if login.stage === "needQr"}
     <div class="qr" role="img" aria-label="QR-код для входа в Telegram" tabindex="-1" use:focus>
-      <!-- The backend renders the SVG; it is our own output, not user input. -->
-      {@html login.token}
+      <div class="qr-card">
+        <!-- The backend renders the SVG; it is our own output, not user input. -->
+        {@html login.token}
+      </div>
     </div>
     <p class="dim">
       Откройте Telegram на телефоне: Настройки → Устройства → Подключить устройство и наведите
@@ -235,6 +240,7 @@
 
       <button
         type="submit"
+        aria-busy={busy}
         disabled={busy ||
           (login.stage === "needPhone" && phone.trim().length < 5) ||
           (login.stage === "needCode" && code.trim().length === 0) ||
@@ -281,20 +287,20 @@
       Сменить ключи API
     </button>
   </div>
-
-  {#if confirmKeys}
-    <Confirm
-      title="Сменить ключи API?"
-      text="Смена ключей API удалит все локальные аккаунты и их кэш на этом устройстве. Войти придётся заново."
-      confirmLabel="Сменить ключи"
-      onconfirm={async () => {
-        await run(api.clearKeys);
-        confirmKeys = false;
-      }}
-      oncancel={() => (confirmKeys = false)}
-    />
-  {/if}
 </Card>
+
+{#if confirmKeys}
+  <Confirm
+    title="Сменить ключи API?"
+    text="Смена ключей API удалит все локальные аккаунты и их кэш на этом устройстве. Войти придётся заново."
+    confirmLabel="Сменить ключи"
+    onconfirm={async () => {
+      await run(api.clearKeys);
+      confirmKeys = false;
+    }}
+    oncancel={() => (confirmKeys = false)}
+  />
+{/if}
 
 <style>
   p {
@@ -304,12 +310,21 @@
   .qr {
     display: flex;
     justify-content: center;
-    padding: 8px;
+    padding: 4px;
+  }
+
+  .qr-card {
+    display: inline-flex;
+    padding: 12px;
+    border-radius: 16px;
+    background: #fff;
+    box-shadow: 0 4px 16px rgb(0 0 0 / 16%);
   }
 
   .qr :global(svg) {
-    width: 232px;
-    height: 232px;
+    display: block;
+    width: 224px;
+    height: 224px;
   }
 
   form {
@@ -328,5 +343,9 @@
   .links .attention {
     font-weight: 600;
     text-decoration: underline;
+  }
+
+  .mono {
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   }
 </style>

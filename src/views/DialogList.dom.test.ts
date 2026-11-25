@@ -1,5 +1,5 @@
 import { flushSync, mount, tick, unmount } from "svelte";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", async () => {
   const mock = await import("../lib/test-setup/tauri");
@@ -7,6 +7,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 import type { Dialog, Folder, FoundMessage } from "../lib/ipc";
+import { settings } from "../lib/settings.svelte";
 import { makeDialog, makeMessage, makePeer } from "../lib/test-setup/fixtures";
 import { callsOf, deferredInvoke } from "../lib/test-setup/tauri";
 import DialogList from "./DialogList.svelte";
@@ -234,23 +235,48 @@ describe("DialogList folder filtering", () => {
 });
 
 describe("DialogList tab strip overflow", () => {
+  let prevPosition: typeof settings.folderPosition;
+  beforeEach(() => {
+    prevPosition = settings.folderPosition;
+    settings.folderPosition = "top";
+  });
+  afterEach(() => {
+    settings.folderPosition = prevPosition;
+  });
+
   interface Strip {
     scrollLeft: number;
+    scrollTop?: number;
     clientWidth: number;
     scrollWidth: number;
+    clientHeight?: number;
+    scrollHeight?: number;
   }
   /** happy-dom has no layout: the strip's scroll geometry is driven by hand.
    *  Returns a setter so a test can move the strip and re-fire the effects. */
   function stubStripGeometry(view: { target: HTMLElement }): {
     set: (partial: Partial<Strip>) => void;
+    strip: HTMLElement;
   } {
     const strip = view.target.querySelector<HTMLElement>(".folders");
     if (!strip) throw new Error("folders strip is not rendered");
-    const geometry: Strip = { scrollLeft: 0, clientWidth: 200, scrollWidth: 200 };
+    const geometry: Strip = {
+      scrollLeft: 0,
+      scrollTop: 0,
+      clientWidth: 200,
+      scrollWidth: 200,
+      clientHeight: 40,
+      scrollHeight: 40,
+    };
     Object.defineProperty(strip, "scrollLeft", {
       configurable: true,
       get: () => geometry.scrollLeft,
       set: (value: number) => (geometry.scrollLeft = value),
+    });
+    Object.defineProperty(strip, "scrollTop", {
+      configurable: true,
+      get: () => geometry.scrollTop,
+      set: (value: number) => (geometry.scrollTop = value),
     });
     Object.defineProperty(strip, "clientWidth", {
       configurable: true,
@@ -260,9 +286,30 @@ describe("DialogList tab strip overflow", () => {
       configurable: true,
       get: () => geometry.scrollWidth,
     });
+    Object.defineProperty(strip, "clientHeight", {
+      configurable: true,
+      get: () => geometry.clientHeight,
+    });
+    Object.defineProperty(strip, "scrollHeight", {
+      configurable: true,
+      get: () => geometry.scrollHeight,
+    });
+    strip.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        right: geometry.clientWidth,
+        bottom: geometry.clientHeight,
+        width: geometry.clientWidth,
+        height: geometry.clientHeight,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
     // The attach reads geometry once on mount; re-reading after a stub change
     // needs the scroll event the listener is wired to.
     return {
+      strip,
       set: (partial: Partial<Strip>) => {
         Object.assign(geometry, partial);
         strip.dispatchEvent(new Event("scroll"));
@@ -317,25 +364,28 @@ describe("DialogList tab strip overflow", () => {
     view.unmount();
   });
 
-  it("choosing a folder scrolls ITS tab into view after the DOM updates", async () => {
+  it("choosing a folder adjusts only strip.scrollLeft without calling scrollIntoView", async () => {
     const view = mountList({ slot: "123", folders: [makeFolder(12), makeFolder(34)] });
-    stubStripGeometry(view);
+    const { strip, set } = stubStripGeometry(view);
+    set({ scrollLeft: 0, clientWidth: 200, scrollWidth: 400 });
 
-    // Stub only the target tab: a synchronous reveal from chooseFolder would
-    // querySelector the OLD active tab and never hit this spy.
     const intoView = vi.fn();
     const targetTab = tabNamed(view.target, "Folder 34");
     targetTab.scrollIntoView = intoView as unknown as typeof targetTab.scrollIntoView;
+    targetTab.getBoundingClientRect = () =>
+      ({ left: 260, right: 340, width: 80, top: 0, bottom: 36, height: 36, x: 260, y: 0, toJSON: () => ({}) }) as DOMRect;
     targetTab.click();
     await settle();
 
-    expect(intoView).toHaveBeenCalledWith({ inline: "nearest", block: "nearest" });
+    expect(intoView).not.toHaveBeenCalled();
+    expect(strip.scrollLeft).toBe(140);
     view.unmount();
   });
 
-  it("selecting Все чаты after another folder scrolls its tab into view", async () => {
+  it("selecting Все чаты after another folder reveals it via strip.scrollLeft without scrollIntoView", async () => {
     const view = mountList({ slot: "123", folders: [makeFolder(12), makeFolder(34)] });
-    stubStripGeometry(view);
+    const { strip, set } = stubStripGeometry(view);
+    set({ scrollLeft: 140, clientWidth: 200, scrollWidth: 400 });
 
     tabNamed(view.target, "Folder 34").click();
     await settle();
@@ -343,26 +393,80 @@ describe("DialogList tab strip overflow", () => {
     const allTab = tabNamed(view.target, "Все чаты");
     const intoView = vi.fn();
     allTab.scrollIntoView = intoView as unknown as typeof allTab.scrollIntoView;
+    // Viewport is scrolled to 140, so a tab at content x=10..90 sits at rect.left=-130..-50.
+    allTab.getBoundingClientRect = () =>
+      ({ left: -130, right: -50, width: 80, top: 0, bottom: 36, height: 36, x: -130, y: 0, toJSON: () => ({}) }) as DOMRect;
     allTab.click();
     await settle();
 
     expect(allTab.classList.contains("on")).toBe(true);
-    expect(intoView).toHaveBeenCalledWith({ inline: "nearest", block: "nearest" });
+    expect(intoView).not.toHaveBeenCalled();
+    expect(strip.scrollLeft).toBe(10);
     view.unmount();
   });
 
-  it("a persisted folder id restores with its tab scrolled into view", async () => {
+  it("a persisted folder id restores with strip.scrollLeft revealing its tab", async () => {
     localStorage.setItem("123:folder", "34");
     const intoView = vi.fn();
-    // Element.prototype.scrollIntoView is stubbed globally by the setup file;
-    // patching per-tab BEFORE mount catches the restore effect's call.
+    const origScrollIntoView = Element.prototype.scrollIntoView;
     Element.prototype.scrollIntoView = intoView as unknown as typeof Element.prototype.scrollIntoView;
-    const view = mountList({ slot: "123", folders: [makeFolder(12), makeFolder(34)] });
-    stubStripGeometry(view);
+    let stripScrollLeft = 0;
+    const origScrollLeftDesc = Object.getOwnPropertyDescriptor(Element.prototype, "scrollLeft");
+    Object.defineProperty(Element.prototype, "scrollLeft", {
+      configurable: true,
+      get(this: Element) {
+        return this.classList?.contains("folders") ? stripScrollLeft : 0;
+      },
+      set(this: Element, v: number) {
+        if (this.classList?.contains("folders")) stripScrollLeft = v;
+      },
+    });
+    const widthSpy = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList?.contains("folders") ? 200 : 0;
+    });
+    const rectSpy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this.classList?.contains("folders")) {
+        return { left: 0, right: 200, width: 200, top: 0, bottom: 40, height: 40, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      if ((this as HTMLElement).dataset?.folderId === "34") {
+        return { left: 240, right: 320, width: 80, top: 0, bottom: 36, height: 36, x: 240, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      return { left: 0, right: 0, width: 0, top: 0, bottom: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+    try {
+      const view = mountList({ slot: "123", folders: [makeFolder(12), makeFolder(34)] });
+      await settle();
+      const strip = view.target.querySelector<HTMLElement>(".folders")!;
+      expect(intoView).not.toHaveBeenCalled();
+      expect(tabNamed(view.target, "Folder 34").classList.contains("on")).toBe(true);
+      expect(strip.scrollLeft).toBe(120);
+      view.unmount();
+    } finally {
+      if (origScrollLeftDesc) {
+        Object.defineProperty(Element.prototype, "scrollLeft", origScrollLeftDesc);
+      }
+      widthSpy.mockRestore();
+      rectSpy.mockRestore();
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+  });
 
+  it("reveals active side tab using strip.scrollTop without calling scrollIntoView", async () => {
+    settings.folderPosition = "side";
+    const view = mountList({ slot: "123", folders: [makeFolder(12), makeFolder(34)] });
+    const { strip, set } = stubStripGeometry(view);
+    set({ scrollTop: 0, clientHeight: 140, scrollHeight: 300, clientWidth: 76, scrollWidth: 76 });
+
+    const intoView = vi.fn();
+    const targetTab = tabNamed(view.target, "Folder 34");
+    targetTab.scrollIntoView = intoView as unknown as typeof targetTab.scrollIntoView;
+    targetTab.getBoundingClientRect = () =>
+      ({ left: 0, right: 64, width: 64, top: 180, bottom: 236, height: 56, x: 0, y: 180, toJSON: () => ({}) }) as DOMRect;
+    targetTab.click();
     await settle();
-    expect(intoView).toHaveBeenCalledWith({ inline: "nearest", block: "nearest" });
-    expect(tabNamed(view.target, "Folder 34").classList.contains("on")).toBe(true);
+
+    expect(intoView).not.toHaveBeenCalled();
+    expect(strip.scrollTop).toBe(96);
     view.unmount();
   });
 
@@ -505,5 +609,116 @@ describe("DialogList folder tab strip drag", () => {
     flushSync();
     expect(tab.classList.contains("on")).toBe(true);
     view.unmount();
+  });
+
+  it("elastically stretches the Liquid Glass pill and switches folder when scrubbed across tabs", () => {
+    const prevPosition = settings.folderPosition;
+    settings.folderPosition = "top";
+    try {
+      const view = mountList({ slot: "123", folders: [makeFolder(12), makeFolder(34)] });
+      const strip = view.target.querySelector<HTMLElement>(".folders")!;
+      const pill = view.target.querySelector<HTMLElement>(".folder-pill")!;
+      const wrap = view.target.querySelector<HTMLElement>(".folders-wrap")!;
+      expect(wrap.classList.contains("glass-surface")).toBe(false);
+      expect(pill.classList.contains("glass-surface")).toBe(true);
+
+      const allTab = tabNamed(view.target, "Все чаты");
+      const folder12Tab = tabNamed(view.target, "Folder 12");
+      const folder34Tab = tabNamed(view.target, "Folder 34");
+
+      Object.defineProperty(strip, "clientWidth", { configurable: true, get: () => 300 });
+      Object.defineProperty(strip, "scrollWidth", { configurable: true, get: () => 260 });
+      allTab.getBoundingClientRect = () =>
+        ({ left: 6, right: 86, width: 80, top: 4, bottom: 36, height: 32, x: 6, y: 4, toJSON: () => ({}) }) as DOMRect;
+      folder12Tab.getBoundingClientRect = () =>
+        ({ left: 90, right: 170, width: 80, top: 4, bottom: 36, height: 32, x: 90, y: 4, toJSON: () => ({}) }) as DOMRect;
+      folder34Tab.getBoundingClientRect = () =>
+        ({ left: 174, right: 254, width: 80, top: 4, bottom: 36, height: 32, x: 174, y: 4, toJSON: () => ({}) }) as DOMRect;
+
+      // Dragging within the active tab stretches & offsets the pill toward the pointer.
+      allTab.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0,
+          clientX: 30, clientY: 16,
+        }),
+      );
+      strip.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0,
+          clientX: 60, clientY: 16,
+        }),
+      );
+      expect(pill.style.transform).toContain("scaleX(");
+
+      // Continuing across Folder 12 magnetically switches the active folder.
+      strip.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0,
+          clientX: 120, clientY: 16,
+        }),
+      );
+      flushSync();
+      expect(folder12Tab.classList.contains("on")).toBe(true);
+
+      strip.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0,
+          clientX: 120, clientY: 16,
+        }),
+      );
+      flushSync();
+      view.unmount();
+    } finally {
+      settings.folderPosition = prevPosition;
+    }
+  });
+});
+
+describe("DialogList responsive rowHeight", () => {
+  it("scales VirtualList rowHeight with settings.textScalePct", () => {
+    const prevScale = settings.textScalePct;
+    try {
+      const dialogs = [makeDialog({ id: 1, title: "One" }), makeDialog({ id: 2, title: "Two" })];
+      settings.textScalePct = 100;
+      const view = mountList({ dialogs });
+      expect(view.target.querySelector<HTMLElement>(".row")?.style.height).toBe("66px");
+
+      settings.textScalePct = 130;
+      flushSync();
+      expect(view.target.querySelector<HTMLElement>(".row")?.style.height).toBe("86px");
+
+      settings.textScalePct = 200;
+      flushSync();
+      expect(view.target.querySelector<HTMLElement>(".row")?.style.height).toBe("96px");
+      view.unmount();
+    } finally {
+      settings.textScalePct = prevScale;
+    }
+  });
+
+  it("changes VirtualList rowHeight from 66 to 54 when settings.listDensity is compact", () => {
+    const prevScale = settings.textScalePct;
+    const prevDensity = settings.listDensity;
+    try {
+      const dialogs = [makeDialog({ id: 1, title: "One" }), makeDialog({ id: 2, title: "Two" })];
+      settings.textScalePct = 100;
+      settings.listDensity = "comfortable";
+      const view = mountList({ dialogs });
+      expect(view.target.querySelector<HTMLElement>(".row")?.style.height).toBe("66px");
+      expect(view.target.querySelector<HTMLElement>(".avatar")?.style.width).toBe("48px");
+
+      settings.listDensity = "compact";
+      flushSync();
+      expect(view.target.querySelector<HTMLElement>(".row")?.style.height).toBe("54px");
+      expect(view.target.querySelector<HTMLElement>(".avatar")?.style.width).toBe("40px");
+
+      settings.textScalePct = 130;
+      flushSync();
+      expect(view.target.querySelector<HTMLElement>(".row")?.style.height).toBe("70px");
+      view.unmount();
+    } finally {
+      settings.textScalePct = prevScale;
+      settings.listDensity = prevDensity;
+    }
   });
 });

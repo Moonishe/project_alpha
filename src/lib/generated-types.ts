@@ -11,6 +11,8 @@ export type AccountInfo = { slot: string, userId: number, name: string, username
  */
 online: boolean, };
 
+export type AddLocalChannelResult = { channel: LocalChannelRow, softWarning: boolean, };
+
 export type AppSettings = {
 /**
  * Read messages without sending read receipts to Telegram.
@@ -75,7 +77,34 @@ showSeconds: boolean,
  * A Socks5 proxy every connection goes through, `host:port` (empty:
  * direct connection).
  */
-proxyUrl: string, };
+proxyUrl: string,
+/**
+ * Custom MTProto `initConnection` device model (empty = grammers default).
+ */
+deviceModel: string,
+/**
+ * Custom MTProto `initConnection` system version (empty = grammers default).
+ */
+systemVersion: string,
+/**
+ * Custom MTProto `initConnection` app version (empty = crate version).
+ */
+appVersion: string, };
+
+/**
+ * Approximate user activity inferred from local messages, read receipts, and
+ * last-seen records when Telegram only reveals a fuzzy "recently" status.
+ */
+export type ApproxActivity = { at: number, source: string, chatTitle: string | null, };
+
+/**
+ * One contact's birthday entry from `contacts.getBirthdays`.
+ */
+export type BirthdayEntry = { peerId: number, name: string, photoId: string | null, day: number, month: number, year: number | null, };
+
+export type ChannelStatus = { joined: boolean, canPost: boolean, isPublic: boolean, username: string | null, isLocal: boolean, };
+
+export type CleanerProgress = { peerId: number, scanned: number, deleted: number, total: number, done: boolean, cancelled: boolean, error: string | null, };
 
 /**
  * One row of the contacts list.
@@ -199,9 +228,24 @@ export type FoundChat = { id: number, kind: "user" | "saved" | "group" | "channe
 export type FoundMessage = { message: MessageRow, peer: PeerSummary, };
 
 /**
+ * One member row returned by the `@all` group/supergroup scanner.
+ */
+export type GroupMemberRow = { id: number, username: string | null, firstName: string, lastName: string, isBot: boolean, isSelf: boolean, };
+
+/**
  * A contact's last recorded online status (AyuMode last-seen tracker).
  */
 export type LastSeen = { kind: string, at: number, };
+
+/**
+ * A public channel followed locally without subscribing on Telegram.
+ */
+export type LocalChannelRow = { peerId: number, accessHash: number, username: string, title: string, photoId: number | null, lastMsgId: number, unreadCount: number, lastText: string, lastDate: number, addedAt: number, };
+
+/**
+ * One locally pinned message in a chat (device-only, unlimited).
+ */
+export type LocalMessagePin = { peerId: number, messageId: number, pinnedAt: number, message: MessageRow | null, };
 
 export type Me = { id: number, name: string, username: string | null, phone: string | null,
 /**
@@ -210,6 +254,10 @@ export type Me = { id: number, name: string, username: string | null, phone: str
 photoId: string | null, };
 
 export type MediaCount = { kind: "photo" | "video" | "file" | "audio" | "link" | "voice" | "gif", count: number, };
+
+export type MessageDetailsExport = { schemaVersion: number, peerId: string, messageId: number, senderId: string | null, sentAt: number, forwardedFromSentAt: number | null, deletionObservedAt: number | null, serverEditedAt: number | null, forwards: number | null, views: number | null, media: MessageMediaDetailsExport | null, };
+
+export type MessageMediaDetailsExport = { mimeType: string | null, width: number | null, height: number | null, durationSeconds: number | null, sizeBytes: number | null, codec: string | null, bitrate: number | null, stickerSetId: string | null, dcId: number | null, };
 
 export type MessageReactionEntry = { peerId: number, name: string, photoId: string | null, emoji: string, date: number, };
 
@@ -281,7 +329,9 @@ fwdDate?: number,
 /**
  * Poll/quiz payload when `kind` is "poll"; stored as poll_json.
  */
-poll?: PollData | null, comments?: boolean, repliesCount?: number, invertMedia?: boolean, };
+poll?: PollData | null, comments?: boolean, repliesCount?: number, invertMedia?: boolean, forwards?: number, };
+
+export type MessageTechnicalDetails = { peerId: string, messageId: number, serverEditedAt: number | null, views: number | null, forwards: number | null, mimeType: string | null, dcId: number | null, stickerSetId: string | null, width: number | null, height: number | null, durationSeconds: number | null, sizeBytes: number | null, codec: string | null, bitrate: number | null, encoder: string | null, mediaKind: string, pollSummary: string | null, serviceDetail: string | null, cachedFileAvailable: boolean, };
 
 /**
  * What the profile panel shows about a chat.
@@ -306,7 +356,11 @@ inviteLink: string | null, muted: boolean,
 /**
  * Shared media, files and links in the chat, non-zero counts only.
  */
-media: Array<MediaCount>, };
+media: Array<MediaCount>,
+/**
+ * Official Telegram scam/fake flags on the matched user or channel.
+ */
+telegramWarnings: TelegramPeerWarnings | null, };
 
 /**
  * How a chat is presented: enough to draw its row in the list.
@@ -395,12 +449,33 @@ export type ReadParticipant = { userId: number, name: string, photoId: string | 
  */
 export type ReadReceipt = { maxId: number, at: number, };
 
+export type RefreshLocalChannelsResult = { refreshed: number, newMessages: number, floodWaitSec: number | null, };
+
 /**
  * One archived version of a message, as it was BEFORE an edit (AyuMode
  * edit history). `date` is the message's own date at that version;
  * `savedAt` is when the edit was observed locally.
  */
 export type Revision = { text: string, entities: Array<Entity>, date: number, savedAt: number, };
+
+export type RoundVideoReport = { platform: string, confidence: string, majorBrand: string | null, encoder: string | null, fileName: string, fileSize: number, note: string, };
+
+export type RoundWindowCommand = { command: string, value: number | null, };
+
+export type RoundWindowSession = { peerId: number, messageId: number, slot: string | null, src: string, title: string, playing: boolean, muted: boolean, positionSec: number, durationSec: number, playbackRate: number, scale: number, };
+
+export type ScamRegistryEntry = { userId: string, sourceId: string, evidenceUrl: string, expiresAt: number, };
+
+export type ScamRegistryMatch = { userId: string, sourceId: string, evidenceUrl: string, expiresAt: number, };
+
+export type ScamRegistryStatus = { entryCount: number, updatedAt: number | null, };
+
+/**
+ * Active Telegram authorization metadata for the current session.
+ */
+export type SessionDeviceInfo = { deviceModel: string, platform: string, systemVersion: string, appName: string, appVersion: string, country: string, };
+
+export type TelegramPeerWarnings = { scam: boolean, fake: boolean, };
 
 /**
  * Sent to the frontend as the rejection value of a command.
@@ -418,7 +493,7 @@ export type UiEvent = { "type": "message", message: MessageRow,
 /**
  * Enough to show a chat that is not in the list yet.
  */
-peer: PeerSummary, } | { "type": "edited", message: MessageRow, } | { "type": "deleted", peerId: number | null, ids: Array<number>, } | { "type": "connection", online: boolean, } | { "type": "readOutbox", peerId: number, maxId: number, source: ReadOutboxSource, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, };
+peer: PeerSummary, } | { "type": "edited", message: MessageRow, } | { "type": "deleted", peerId: number | null, ids: Array<number>, } | { "type": "connection", online: boolean, } | { "type": "readOutbox", peerId: number, maxId: number, source: ReadOutboxSource, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, } | { "type": "forwards", peerId: number, id: number, forwards: number, };
 
 /**
  * One live event, tagged with the account (slot) it belongs to. The window

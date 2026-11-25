@@ -123,7 +123,7 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     let Some(config) = app.config().app.windows.first() else {
         return;
     };
-    // The config window starts hidden (see setup), so show this one.
+    // The config window starts with `create: false` and `visible: false`, so build and show it.
     if let Ok(builder) = tauri::WebviewWindowBuilder::from_config(app, config) {
         if let Ok(window) = builder.build() {
             let _ = window.show();

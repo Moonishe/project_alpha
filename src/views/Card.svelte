@@ -5,7 +5,7 @@
 </script>
 
 <section class="wrap">
-  <div class="card">
+  <div class="card glass-panel-static">
     <h1>{title}</h1>
     {@render children()}
   </div>
@@ -13,23 +13,24 @@
 
 <style>
   .wrap {
-    min-height: 100%;
+    height: 100%;
+    overflow-y: auto;
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 24px;
+    padding: 20px;
+    background: var(--chat-bg);
   }
 
   .card {
     width: 100%;
-    max-width: 380px;
+    max-width: 396px;
+    margin: auto 0;
     display: flex;
     flex-direction: column;
     gap: 14px;
     padding: 24px;
-    background: var(--bg-raised);
-    border: 1px solid var(--border);
-    border-radius: 12px;
+    border-radius: var(--radius-card, 22px);
   }
 
   h1 {

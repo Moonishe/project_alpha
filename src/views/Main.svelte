@@ -1,12 +1,15 @@
 <script lang="ts">
+  import { onDestroy, tick } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
   import {
     api,
     accountJobIsCurrent,
     activateAccount,
+    cleanerCancel,
     describeError,
     errorCode,
     dialogTitle,
+    setDeviceFingerprint,
     type AccountInfo,
     type AppSettings,
     type Dialog,
@@ -20,13 +23,23 @@
     type UiState,
   } from "../lib/ipc";
   import Avatar from "../lib/Avatar.svelte";
+  import Logo from "../lib/Logo.svelte";
   import DialogList from "./DialogList.svelte";
   import Chat from "./Chat.svelte";
   import InfoPanel from "./InfoPanel.svelte";
   import Contacts from "./Contacts.svelte";
+  import GroupMentionsModal from "../lib/GroupMentionsModal.svelte";
+  import MessageCleanerModal from "../lib/MessageCleanerModal.svelte";
+  import LocalChannelsModal from "../lib/LocalChannelsModal.svelte";
+  import MirrorModal from "../lib/MirrorModal.svelte";
+  import QuickSwitcherModal from "../lib/QuickSwitcherModal.svelte";
+  import Icon from "../lib/Icon.svelte";
+  import { evaluateAutoArchive, runAutoArchiveSweep } from "../lib/autoArchiver";
+  import SettingsModal, { DEVICE_PRESETS } from "../lib/SettingsModal.svelte";
   import { saveSettings, settings as prefs } from "../lib/settings.svelte";
   import { patchIn, liftIn } from "../lib/dialogBatch";
-  import { forgetMediaUrls, formatFileSize } from "../lib/ipc";
+  import { forgetMediaUrls } from "../lib/ipc";
+  import { createPillSpring } from "../lib/liquidGlass";
   import { applyTheme, savedTheme, type Theme } from "../lib/theme";
   import type { Contact, Folder, FoundChat, FoundMessage } from "../lib/ipc";
   import Confirm from "../lib/Confirm.svelte";
@@ -40,8 +53,9 @@
     updateTrackingFilter,
   } from "../lib/urlCleaner";
   import { setShowSeconds } from "../lib/ipc";
-  import { openMenu } from "../lib/menu.svelte";
-  import { layerOpen, modalOpen } from "../lib/overlay";
+  import { closeMenu, openMenu } from "../lib/menu.svelte";
+  import { layerOpen, modalOpen, overlayAboveDrawerOpen } from "../lib/overlay";
+  import { roundPlayback } from "../lib/roundPlayback.svelte";
 
   let { me, onstate }: { me: Me; onstate: (next: UiState) => void } = $props();
 
@@ -60,8 +74,11 @@
   let accounts = $state.raw<AccountInfo[]>([]);
 
   async function loadAccounts() {
+    const job = startAccountJob(activeSlot);
     try {
-      accounts = await api.accountsList();
+      const list = await api.accountsList();
+      if (destroyed || !accountJobIsCurrent(job)) return;
+      accounts = list;
     } catch {
       // The section simply stays as it was; switching still works.
     }
@@ -90,33 +107,6 @@
   /** Unsent texts by chat, kept for this computer only. */
   /** The "Экономия памяти" window. */
   let saver = $state(false);
-  const SAVER = [
-    {
-      key: "avatars",
-      title: "Фото на аватарках",
-      note: "Без них — цветной кружок с буквой.",
-    },
-    {
-      key: "autoloadImages",
-      title: "Загружать картинки в чатах сами",
-      note: "Без этого картинка и превью видео грузятся по клику.",
-    },
-    {
-      key: "autoplayGifs",
-      title: "Проигрывать GIF и видеостикеры",
-      note: "Без этого они стоят на месте, пока не откроешь.",
-    },
-    {
-      key: "customEmoji",
-      title: "Кастомные эмодзи в реакциях",
-      note: "Картинки таких реакций, по клику можно поставить такую же. Без этого — одна ✨ с общим числом.",
-    },
-    {
-      key: "prefetchChats",
-      title: "Подгружать верхние чаты заранее",
-      note: "Десять верхних чатов открываются сразу, без ожидания сети.",
-    },
-  ] as const;
 
   const DRAFTS_KEY = "oxigram.drafts";
   /** How many chats from the top get their history fetched ahead of time. */
@@ -124,8 +114,14 @@
   /** Matches the first page a chat loads when opened. */
   const PREFETCH_PAGE = 50;
   let destroyed = false;
-  $effect(() => () => {
+  let unsubscribeEvents: (() => void) | null = null;
+  const menuOwner = Symbol("Main");
+  onDestroy(() => {
     destroyed = true;
+    unsubscribeEvents?.();
+    unsubscribeEvents = null;
+    closeMenu();
+    syncLocalChannelsInFlight.clear();
     // The typing expiries must not fire into a dead view's state.
     for (const timer of typingTimers.values()) clearTimeout(timer);
     typingTimers.clear();
@@ -216,8 +212,43 @@
   }
 
   let drawer = $state(false);
+  let drawerNavEl = $state<HTMLDivElement>();
+  let drawerNavPillEl = $state<HTMLSpanElement>();
+  let drawerNavSpring: ReturnType<typeof createPillSpring> | null = null;
+  let hoveredNavEl = $state<HTMLElement | null>(null);
   let showArchive = $state(false);
   let contactsOpen = $state(false);
+  let groupMentionsOpen = $state(false);
+
+  $effect(() => {
+    const nav = drawerNavEl;
+    const pill = drawerNavPillEl;
+    if (!drawer || !nav || !pill) {
+      drawerNavSpring = null;
+      hoveredNavEl = null;
+      return;
+    }
+    const spring = createPillSpring(nav, pill, "y");
+    drawerNavSpring = spring;
+    return () => {
+      spring.destroy();
+      if (drawerNavSpring === spring) drawerNavSpring = null;
+    };
+  });
+
+  function hoverNavItem(target: HTMLElement) {
+    const wasVisible = hoveredNavEl !== null;
+    hoveredNavEl = target;
+    drawerNavSpring?.sync(target, !wasVisible);
+  }
+  let cleanerOpen = $state(false);
+  let cleanerPeerId = $state<number | null>(null);
+  let localChannelsOpen = $state(false);
+  let localChannelsUnread = $state(0);
+  let mirrorOpen = $state(false);
+  let quickSwitcherOpen = $state(false);
+  let visibleDialogs = $state.raw<Dialog[] | undefined>(undefined);
+  let folderId = $state(0);
   let theme = $state<Theme>(savedTheme());
 
   function toggleTheme() {
@@ -288,10 +319,12 @@
   }
 
   /** Opens a chat from a mention or a t.me link, adding it to the list if needed. */
-  async function openChat(target: { username?: string; id?: number }) {
+  async function openChat(target: { username?: string; id?: number; title?: string; kind?: Dialog["kind"] }) {
+    const job = startAccountJob(activeSlot);
     try {
       let found: FoundChat | null = null;
       if (target.username) found = await api.resolveUsername(target.username, activeSlot);
+      if (destroyed || !accountJobIsCurrent(job)) return;
       const id = found?.id ?? target.id;
       if (id === undefined) return;
       const known = dialogs.find((dialog) => dialog.id === id);
@@ -301,8 +334,8 @@
       }
       const stub: Dialog = {
         id,
-        kind: found?.kind ?? "user",
-        title: found?.title ?? "",
+        kind: found?.kind ?? target.kind ?? "user",
+        title: found?.title ?? target.title ?? "",
         photoId: found?.photoId ?? null,
         lastText: "",
         lastDate: 0,
@@ -322,7 +355,7 @@
       dialogs = [stub, ...dialogs];
       open(stub);
     } catch (err) {
-      showToast(describeError(err));
+      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
     }
   }
 
@@ -330,25 +363,96 @@
   let cacheBytes = $state<number | null>(null);
   let autostart = $state(false);
   let privacy = $state<AppSettings | null>(null);
+  let scamRegistryCount = $state(0);
+  let overlayInvoker: HTMLElement | null = null;
+
+  function openOverlay(kind: "drawer" | "saver" | "settings") {
+    if (!overlayInvoker && document.activeElement instanceof HTMLElement) {
+      overlayInvoker = document.activeElement;
+    }
+    if (kind === "drawer") {
+      drawer = true;
+    } else if (kind === "saver") {
+      drawer = false;
+      saver = true;
+    } else {
+      drawer = false;
+      settings = true;
+    }
+  }
 
   // Figures for the settings window, fetched each time it opens. The memory
   // saver shares the same privacy snapshot, so it must refresh it too.
   $effect(() => {
     if (!settings && !saver) return;
-    if (settings) {
-      api.cacheSize().then((bytes) => (cacheBytes = bytes), () => (cacheBytes = null));
-      api.autostartEnabled().then((on) => (autostart = on), () => {});
-      filterDate = trackingFilterDate();
-    }
+    let live = true;
+    const job = startAccountJob(activeSlot);
+    api.cacheSize().then(
+      (bytes) => {
+        if (live && !destroyed && accountJobIsCurrent(job)) cacheBytes = bytes;
+      },
+      () => {
+        if (live && !destroyed && accountJobIsCurrent(job)) cacheBytes = null;
+      },
+    );
+    api.autostartEnabled().then(
+      (on) => {
+        if (live && !destroyed && accountJobIsCurrent(job)) autostart = on;
+      },
+      () => {},
+    );
+    api.scamRegistryStatus().then(
+      (status) => {
+        if (live && !destroyed && accountJobIsCurrent(job)) {
+          scamRegistryCount = status.entryCount;
+        }
+      },
+      () => {},
+    );
+    filterDate = trackingFilterDate();
     api.getSettings().then(
       (s) => {
+        if (!live || destroyed || !accountJobIsCurrent(job)) return;
         privacy = s;
         setTrackingSettings({ onOpen: s.stripTrackingOnOpen, onPaste: s.stripTrackingOnPaste });
         setShowSeconds(s.showSeconds);
       },
-      () => (privacy = null),
+      () => {
+        if (live && !destroyed && accountJobIsCurrent(job)) privacy = null;
+      },
     );
+    return () => {
+      live = false;
+    };
   });
+
+  async function importScamRegistry(jsonText: string) {
+    const job = startAccountJob(activeSlot);
+    try {
+      const status = await api.scamRegistryImport(jsonText);
+      if (destroyed || !accountJobIsCurrent(job)) return;
+      scamRegistryCount = status.entryCount;
+      showToast(`Импортировано записей: ${status.entryCount}`);
+    } catch (err) {
+      const msg = describeError(err);
+      if (!destroyed && accountJobIsCurrent(job)) showToast(msg);
+      throw new Error(msg, { cause: err });
+    }
+  }
+
+  async function clearScamRegistry() {
+    const job = startAccountJob(activeSlot);
+    try {
+      const status = await api.scamRegistryClear();
+      if (destroyed || !accountJobIsCurrent(job)) return;
+      scamRegistryCount = status.entryCount;
+      showToast("База мошенников очищена");
+    } catch (err) {
+      const msg = describeError(err);
+      if (!destroyed && accountJobIsCurrent(job)) showToast(msg);
+      throw new Error(msg, { cause: err });
+    }
+  }
 
   async function toggleSetting(
     key:
@@ -359,8 +463,11 @@
     event?: Event,
   ) {
     const input = event?.currentTarget instanceof HTMLInputElement ? event.currentTarget : null;
+    const job = startAccountJob(activeSlot);
     try {
-      privacy = await api.setSetting(key, value);
+      const nextPrivacy = await api.setSetting(key, value);
+      if (destroyed || !accountJobIsCurrent(job)) return;
+      privacy = nextPrivacy;
       setTrackingSettings({
         onOpen: privacy.stripTrackingOnOpen,
         onPaste: privacy.stripTrackingOnPaste,
@@ -371,6 +478,7 @@
       // Leaving local-pin mode must restore the server's pin order.
       if (key === "unlimitedPins" && !value) loadPage(true);
     } catch (err) {
+      if (destroyed || !accountJobIsCurrent(job)) return;
       // The native checkbox already flipped; a rejected write must not leave
       // the UI claiming a value the backend never accepted. When no event was
       // passed (most toggles), reassign `privacy` so the bound `checked`
@@ -409,40 +517,138 @@
   let proxyDraft = $state("");
   let proxyBusy = $state(false);
 
+  let deviceModelDraft = $state("");
+  let systemVersionDraft = $state("");
+  let appVersionDraft = $state("");
+  let devicePreset = $state("default");
+  let deviceBusy = $state(false);
+  let deviceDirty = $state(false);
+
+  function matchDevicePreset(model: string, sys: string, app: string): string {
+    const found = DEVICE_PRESETS.find(
+      (p) => p.deviceModel === model && p.systemVersion === sys && p.appVersion === app,
+    );
+    return found ? found.id : "custom";
+  }
+
   $effect(() => {
-    if (settings && privacy && !proxyBusy) proxyDraft = privacy.proxyUrl;
+    if ((settings || saver) && privacy && !proxyBusy) proxyDraft = privacy.proxyUrl;
   });
+
+  $effect(() => {
+    if (!settings && !saver) {
+      deviceDirty = false;
+      return;
+    }
+    if (privacy && !deviceBusy && !deviceDirty) {
+      deviceModelDraft = privacy.deviceModel;
+      systemVersionDraft = privacy.systemVersion;
+      appVersionDraft = privacy.appVersion;
+      devicePreset = matchDevicePreset(privacy.deviceModel, privacy.systemVersion, privacy.appVersion);
+    }
+  });
+
+  function chooseDevicePreset(id: string) {
+    devicePreset = id;
+    deviceDirty = true;
+    const preset = DEVICE_PRESETS.find((p) => p.id === id);
+    if (!preset) return;
+    deviceModelDraft = preset.deviceModel;
+    systemVersionDraft = preset.systemVersion;
+    appVersionDraft = preset.appVersion;
+  }
+
+  async function applyDeviceFingerprint() {
+    if (deviceBusy) return;
+    deviceBusy = true;
+    const job = startAccountJob(activeSlot);
+    try {
+      const next = await setDeviceFingerprint(
+        deviceModelDraft.trim(),
+        systemVersionDraft.trim(),
+        appVersionDraft.trim(),
+      );
+      if (destroyed || !accountJobIsCurrent(job)) return;
+      privacy = next;
+      deviceModelDraft = privacy.deviceModel;
+      systemVersionDraft = privacy.systemVersion;
+      appVersionDraft = privacy.appVersion;
+      devicePreset = matchDevicePreset(privacy.deviceModel, privacy.systemVersion, privacy.appVersion);
+      deviceDirty = false;
+      showToast("Параметры устройства сохранены");
+    } catch (err) {
+      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
+    } finally {
+      deviceBusy = false;
+    }
+  }
+
+  async function resetDeviceFingerprint() {
+    if (deviceBusy) return;
+    deviceBusy = true;
+    const job = startAccountJob(activeSlot);
+    try {
+      const next = await setDeviceFingerprint("", "", "");
+      if (destroyed || !accountJobIsCurrent(job)) return;
+      privacy = next;
+      deviceModelDraft = "";
+      systemVersionDraft = "";
+      appVersionDraft = "";
+      devicePreset = "default";
+      deviceDirty = false;
+      showToast("Параметры устройства сброшены");
+    } catch (err) {
+      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
+    } finally {
+      deviceBusy = false;
+    }
+  }
 
   async function applyProxy() {
     if (proxyBusy) return;
     proxyBusy = true;
+    const job = startAccountJob(activeSlot);
     try {
-      privacy = await api.setProxy(proxyDraft);
+      const next = await api.setProxy(proxyDraft);
+      if (destroyed || !accountJobIsCurrent(job)) return;
+      privacy = next;
       proxyDraft = privacy.proxyUrl;
       showToast("Прокси сохранён");
     } catch (err) {
-      showToast(describeError(err));
+      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
     } finally {
       proxyBusy = false;
     }
   }
 
+  let clearingMedia = $state(false);
+
   async function clearMedia() {
+    if (clearingMedia) return;
+    clearingMedia = true;
+    const job = startAccountJob(activeSlot);
     try {
-      cacheBytes = await api.clearCache();
+      const bytes = await api.clearCache();
+      if (destroyed || !accountJobIsCurrent(job)) return;
+      cacheBytes = bytes;
       forgetMediaUrls();
       showToast("Кэш очищен");
     } catch (err) {
-      showToast(describeError(err));
+      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
+    } finally {
+      clearingMedia = false;
     }
   }
 
   async function toggleAutostart() {
+    const job = startAccountJob(activeSlot);
     try {
-      await api.setAutostart(!autostart);
-      autostart = !autostart;
+      const target = !autostart;
+      await api.setAutostart(target);
+      if (destroyed || !accountJobIsCurrent(job)) return;
+      autostart = target;
     } catch (err) {
-      showToast(describeError(err));
+      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
     }
   }
 
@@ -471,12 +677,18 @@
   // is derived from it so a narrow window never loses the preference.
   const SIDEBAR_KEY = "oxigram.sidebarWidth";
   const COMPACT_W = 76;
-  const MIN_W = 260;
+  const MIN_W = 280;
+  const SIDE_RAIL_MIN_W = 340;
   const MAX_W = 460;
-  const DEFAULT_W = 320;
+  const DEFAULT_W = 360;
   const SNAP_W = 200;
   const MIN_CHAT_W = 360;
   const KEY_STEP = 16;
+
+  let folders = $state.raw<Folder[]>([]);
+  const minSidebarW = $derived(
+    prefs.folderPosition === "side" && folders.length > 0 ? SIDE_RAIL_MIN_W : MIN_W,
+  );
 
   function loadWidth(): number {
     try {
@@ -492,18 +704,18 @@
   let winW = $state(window.innerWidth);
   let resizing = $state(false);
 
-  /** Maps a requested width to a legal one: compact below the snap point. */
+  /** Maps a requested width to a legal one: compact below the snap point or on narrow windows. */
   function fit(raw: number, room: number): number {
-    if (raw < SNAP_W) return COMPACT_W;
+    const minW = minSidebarW;
     const cap = Math.min(MAX_W, room - MIN_CHAT_W);
-    const lo = Math.min(MIN_W, cap);
-    return Math.max(COMPACT_W, Math.min(cap, Math.max(lo, raw)));
+    if (raw < SNAP_W || cap < minW) return COMPACT_W;
+    return Math.max(COMPACT_W, Math.min(cap, Math.max(minW, raw)));
   }
 
   // Wide windows keep the chat's profile as a third column, as Telegram
   // Desktop does; closing it there is remembered.
   const DOCK_KEY = "oxigram.infoDocked";
-  const DOCK_MIN_WINDOW = 1200;
+  const DOCK_MIN_WINDOW = 1360;
   const DOCK_W = 340;
 
   function loadDock(): boolean {
@@ -557,6 +769,7 @@
 
   const sidebarW = $derived(fit(want, winW));
   const compact = $derived(sidebarW <= COMPACT_W);
+  const floating = $derived(!compact && winW >= 680);
 
   function saveWidth() {
     try {
@@ -573,7 +786,7 @@
   }
 
   function dragMove(event: PointerEvent) {
-    if (resizing) want = event.clientX;
+    if (resizing) want = event.clientX - (floating ? 8 : 0);
   }
 
   function dragEnd() {
@@ -593,8 +806,8 @@
     event.preventDefault();
     const delta = event.key === "ArrowRight" ? KEY_STEP : -KEY_STEP;
     if (compact) {
-      if (delta > 0) want = MIN_W;
-    } else if (sidebarW + delta < MIN_W) {
+      if (delta > 0) want = minSidebarW;
+    } else if (sidebarW + delta < minSidebarW) {
       want = COMPACT_W;
     } else {
       want = sidebarW + delta;
@@ -688,7 +901,6 @@
 
   let resetRequested = $state(false);
 
-  let folders = $state.raw<Folder[]>([]);
   /** Bumped on account switch to discard in-flight dialog pages. */
   let pageGen = 0;
   /** The backend generation the visible list belongs to (resync_id). */
@@ -713,9 +925,21 @@
     // Cached dialogs are interactive while the first network page is
     // loading. Attach first so history can deliver their read snapshots.
     if (destroyed) return;
+    if (prefs.autoUpdateTrackingFilter) {
+      void updateTrackingFilter()
+        .then((result) => {
+          if (!destroyed) filterDate = result.date;
+        })
+        .catch(() => {});
+    }
     let subscriptionError = "";
     try {
-      await api.subscribe(onevents);
+      const unsub = await api.subscribe(onevents);
+      if (destroyed) {
+        unsub();
+        return;
+      }
+      unsubscribeEvents = unsub;
     } catch (err) {
       subscriptionError = describeError(err);
     }
@@ -748,11 +972,12 @@
    */
   async function prefetch() {
     if (destroyed || !prefs.prefetchChats) return;
+    const job = startAccountJob(activeSlot);
     const top = dialogs.filter((dialog) => !dialog.archived).slice(0, PREFETCH_CHATS);
     for (const dialog of top) {
-      if (destroyed) return;
+      if (destroyed || !accountJobIsCurrent(job)) return;
       try {
-        await api.history(dialog.id, null, PREFETCH_PAGE, activeSlot);
+        await api.prefetchHistory(dialog.id, PREFETCH_PAGE, activeSlot);
       } catch {
         return; // Offline or rate-limited: opening a chat loads it anyway.
       }
@@ -769,8 +994,13 @@
     infoProfile = false;
     // The list's status may be minutes old; ask for the current one.
     if (dialog.kind === "user") {
+      const job = startAccountJob(activeSlot);
       api.peerPresence(dialog.id, activeSlot).then(
-        (presence) => presence && patch(dialog.id, { presence }),
+        (presence) => {
+          if (presence && !destroyed && accountJobIsCurrent(job)) {
+            patch(dialog.id, { presence });
+          }
+        },
         () => {},
       );
     }
@@ -802,10 +1032,14 @@
     pendingDepth = 0;
     loading = false;
     done = false;
+    void cleanerCancel();
+    roundPlayback.clearSession("switch");
+    void api.roundWindowClose().catch(() => {});
     // Picture URLs and sizes belong to the previous account's files: drop the
     // media/avatar caches (and revoke their object URLs) before anything from
     // the new account is fetched under the same keys.
     forgetMediaUrls();
+    closeMenu();
     closeOverlays();
     activeId = null;
     dialogs = [];
@@ -888,6 +1122,91 @@
     }
   }
 
+  let autoArchiveFloodUntil = 0;
+  let autoArchiveBusy = false;
+
+  async function runAutoArchiveNow(manual = false): Promise<number> {
+    if (!manual && !prefs.autoArchiveEnabled) return 0;
+    if (autoArchiveBusy) return 0;
+    if (!manual && Date.now() < autoArchiveFloodUntil) return 0;
+    autoArchiveBusy = true;
+    const job = startAccountJob(activeSlot);
+    try {
+      const cfg = manual ? { ...prefs, autoArchiveEnabled: true } : prefs;
+      const res = await runAutoArchiveSweep(dialogs, cfg, async (dialogId) => {
+        await api.archiveDialog(dialogId, true, activeSlot);
+        if (!destroyed && accountJobIsCurrent(job)) patch(dialogId, { archived: true });
+      });
+      if (res.floodWaitSec !== null) {
+        autoArchiveFloodUntil = Date.now() + res.floodWaitSec * 1000;
+      }
+      return res.archivedIds.length;
+    } finally {
+      autoArchiveBusy = false;
+    }
+  }
+
+  $effect(() => {
+    if (!prefs.autoArchiveEnabled) return;
+    const id = setInterval(() => {
+      if (document.visibilityState === "visible") void runAutoArchiveNow(false);
+    }, 60_000);
+    return () => clearInterval(id);
+  });
+
+  const syncLocalChannelsInFlight = new Map<string, { refresh: boolean; promise: Promise<void> }>();
+
+  function syncLocalChannels(refresh = false): Promise<void> {
+    const slot = activeSlot;
+    const existing = syncLocalChannelsInFlight.get(slot);
+    if (existing && (!refresh || existing.refresh)) {
+      return existing.promise;
+    }
+    let entry!: { refresh: boolean; promise: Promise<void> };
+    const promise = (async () => {
+      if (existing) {
+        await existing.promise.catch(() => {});
+        if (destroyed || activeSlot !== slot) return;
+      }
+      const job = startAccountJob(slot);
+      try {
+        if (refresh) {
+          const res = await api.refreshLocalChannels(slot);
+          if (destroyed || !accountJobIsCurrent(job)) return;
+          if (res.newMessages > 0 && prefs.localChannelsNotify) {
+            showToast(`Новые посты в локальных каналах: ${res.newMessages}`);
+          }
+        }
+        const list = await api.listLocalChannels(slot);
+        if (destroyed || !accountJobIsCurrent(job)) return;
+        localChannelsUnread = list.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount), 0);
+      } catch {
+        // Optional local channels store: ignore when offline or unstubbed.
+      } finally {
+        if (syncLocalChannelsInFlight.get(slot) === entry) {
+          syncLocalChannelsInFlight.delete(slot);
+        }
+      }
+    })();
+    entry = { refresh: refresh || Boolean(existing?.refresh), promise };
+    syncLocalChannelsInFlight.set(slot, entry);
+    return promise;
+  }
+
+  $effect(() => {
+    void activeSlot;
+    void syncLocalChannels(false);
+  });
+
+  $effect(() => {
+    if (!prefs.localChannelsAutoCheck) return;
+    const mins = Math.max(2, Math.round(prefs.localChannelsIntervalMin || 15));
+    const id = setInterval(() => {
+      if (document.visibilityState === "visible") void syncLocalChannels(true);
+    }, mins * 60_000);
+    return () => clearInterval(id);
+  });
+
   async function confirmPending() {
     const current = pendingDelete;
     pendingDelete = null;
@@ -915,6 +1234,7 @@
     const pending = forwarding;
     forwarding = null;
     if (!pending) return;
+    chat?.clearChatSelection();
     const job = startAccountJob(activeSlot);
     try {
       const result = await api.forwardMessages(pending.from, pending.ids, target.id, dropAuthor, activeSlot);
@@ -977,8 +1297,13 @@
 
   /** Reflects a new message in the list, adding the chat if it is not there
    * yet. In-place core shared by the batch path and single sends. */
-  function showLatestIn(list: Dialog[], message: Message, peer?: UiEvent & { type: "message" }) {
-    const current = list.find((dialog) => dialog.id === message.peerId);
+  function showLatestIn(
+    readList: () => Dialog[],
+    ensureList: () => Dialog[],
+    message: Message,
+    peer?: UiEvent & { type: "message" },
+  ) {
+    const current = readList().find((dialog) => dialog.id === message.peerId);
     if (!current && !peer) return;
     // A chat that is not in the list and arrived without its details (short
     // updates carry none, e.g. a message sent from the phone): reload the
@@ -1013,7 +1338,7 @@
     // unread badge a second time.
     if (current && message.id === current.lastId) return;
     if (current && message.date < current.lastDate) return;
-    liftIn(list, {
+    liftIn(ensureList(), {
       ...base,
       lastText: message.text || `[${message.kind}]`,
       lastDate: message.date,
@@ -1025,9 +1350,17 @@
   }
 
   function showLatest(message: Message, peer?: UiEvent & { type: "message" }) {
-    const next = [...dialogs];
-    showLatestIn(next, message, peer);
-    dialogs = next;
+    let next: Dialog[] | null = null;
+    const prevDirty = listDirty;
+    listDirty = false;
+    showLatestIn(
+      () => next ?? dialogs,
+      () => (next ??= [...dialogs]),
+      message,
+      peer,
+    );
+    if (next && listDirty) dialogs = next;
+    listDirty = prevDirty;
   }
 
   function onsent(message: Message) {
@@ -1039,55 +1372,82 @@
    * active account's events reach the handlers below — the window shows one
    * account at a time, and the unread total (the one cross-account figure)
    * is computed backend-side, so foreign envelopes are simply dropped.
-   * The whole batch mutates ONE working copy, published once: up to 100
-   * events used to mean 100 full list copies. Sequential semantics hold —
-   * each event sees the previous one's result.
+   * The whole batch mutates ONE working copy lazily on actual change, published
+   * once: up to 100 events used to mean 100 full list copies, and no-op batches
+   * avoid copying `dialogs` at all.
    */
   function onevents(envelopes: UiEventEnvelope[]) {
     // The backend may still deliver a batch after this view was swapped out.
     if (destroyed) return;
     const mine = envelopes.filter(({ account }) => account === activeSlot);
     if (mine.length === 0) return;
-    const list = [...dialogs];
+    let list: Dialog[] | null = null;
+    const ensureList = () => (list ??= [...dialogs]);
+    const readList = () => list ?? dialogs;
     listDirty = false;
     const chatEvents: UiEvent[] = [];
     for (const { event } of mine) {
-      handleEvent(event, list, chatEvents);
+      handleEvent(event, readList, ensureList, chatEvents);
     }
     // Publish only when a mutation actually happened (typing/connection
-    // batches leave the list untouched).
-    if (listDirty) dialogs = list;
+    // or no-op batches leave the list untouched).
+    if (list && listDirty) dialogs = list;
     // One chat batch: the open chat rebuilds its message list once, not per event.
     if (chatEvents.length) chat?.receiveBatch(chatEvents);
   }
 
-  function handleEvent(event: UiEvent, list: Dialog[], chatEvents: UiEvent[]) {
+  function handleEvent(
+    event: UiEvent,
+    readList: () => Dialog[],
+    ensureList: () => Dialog[],
+    chatEvents: UiEvent[],
+  ) {
     if (event.type === "connection") {
       online = event.online;
       // Whatever happened while offline was missed: start from a fresh list.
       if (event.online) loadPage(true);
     } else if (event.type === "readOutbox") {
-      const dialog = list.find((d) => d.id === event.peerId);
+      const dialog = readList().find((d) => d.id === event.peerId);
       if (dialog && event.maxId > dialog.readOutbox) {
-        listDirty = patchIn(list, event.peerId, { readOutbox: event.maxId }) || listDirty;
+        listDirty = patchIn(ensureList(), event.peerId, { readOutbox: event.maxId }) || listDirty;
       }
       // Forward both sources to Chat. A dialog opened from search can be a
       // stub outside this list, and Chat uses the source for its read time.
       chatEvents.push(event);
     } else if (event.type === "readInbox") {
       // Read on another device: the badge drops to the server's remaining count.
-      listDirty = patchIn(list, event.peerId, { unread: event.stillUnread }) || listDirty;
+      const dialog = readList().find((d) => d.id === event.peerId);
+      if (dialog && dialog.unread !== event.stillUnread) {
+        listDirty = patchIn(ensureList(), event.peerId, { unread: event.stillUnread }) || listDirty;
+      }
       // Same for the open chat's "new messages below" counter.
       chatEvents.push(event);
     } else if (event.type === "typing") {
       ontyping(event.peerId, event.userId, event.action);
     } else if (event.type === "presence") {
-      // patchIn reports whether the chat is in the list; nothing to guard.
-      listDirty = patchIn(list, event.peerId, { presence: event.presence }) || listDirty;
+      const dialog = readList().find((d) => d.id === event.peerId);
+      if (dialog) {
+        const cur = dialog.presence;
+        const next = event.presence;
+        const same =
+          cur === next ||
+          (cur !== null && next !== null && cur.kind === next.kind && cur.at === next.at);
+        if (!same) {
+          listDirty = patchIn(ensureList(), event.peerId, { presence: next }) || listDirty;
+        }
+      }
     } else {
       if (event.type === "message") {
-        showLatestIn(list, event.message, event);
-        if (!event.message.outgoing) ontyping(event.message.peerId, 0, "cancel");
+        showLatestIn(readList, ensureList, event.message, event);
+        if (!event.message.outgoing) {
+          ontyping(event.message.peerId, 0, "cancel");
+          if (prefs.autoArchiveEnabled && Date.now() >= autoArchiveFloodUntil) {
+            const candidate = readList().find((d) => d.id === event.message.peerId);
+            if (candidate && evaluateAutoArchive([candidate], prefs).length > 0) {
+              void runAutoArchiveNow(false);
+            }
+          }
+        }
       }
       chatEvents.push(event);
     }
@@ -1097,15 +1457,32 @@
     drawer = false;
     settings = false;
     saver = false;
+    groupMentionsOpen = false;
+    cleanerOpen = false;
+    cleanerPeerId = null;
+    localChannelsOpen = false;
+    mirrorOpen = false;
+    quickSwitcherOpen = false;
     confirmSignOut = false;
     confirmLogout = null;
+    const ret = overlayInvoker;
+    overlayInvoker = null;
+    if (ret?.isConnected) void tick().then(() => ret.focus());
+  }
+
+  function stepDialog(delta: -1 | 1) {
+    const list = visibleDialogs ?? dialogs.filter((dialog) => !dialog.archived);
+    if (list.length === 0) return;
+    const at = list.findIndex((dialog) => dialog.id === activeId);
+    const next = at < 0 ? 0 : (at + delta + list.length) % list.length;
+    open(list[next]);
   }
 
   function openSaved() {
     closeOverlays();
     const saved = dialogs.find((dialog) => dialog.kind === "saved");
     if (saved) open(saved);
-    else error = "Чат «Избранное» ещё не загружен — прокрутите список чатов ниже.";
+    else void openChat({ id: me.id, title: "Избранное", kind: "saved" });
   }
 
   /**
@@ -1114,30 +1491,65 @@
    * Runs in the capture phase, before those layers react and disappear.
    */
   function onescape(event: KeyboardEvent) {
+    // Ctrl+/ or Ctrl+Shift+K (Cmd on macOS): toggle Quick Switcher spotlight.
+    // Never bind plain Ctrl+K without Shift — Chat.svelte owns Ctrl+K for Insert Link.
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.repeat &&
+      (event.code === "Slash" || event.key === "/" || (event.shiftKey && event.code === "KeyK"))
+    ) {
+      if (!quickSwitcherOpen && modalOpen() && !drawer) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (quickSwitcherOpen) {
+        quickSwitcherOpen = false;
+      } else {
+        drawer = false;
+        overlayInvoker = null;
+        quickSwitcherOpen = true;
+      }
+      return;
+    }
     // Ctrl+Tab / Ctrl+Shift+Tab: next / previous chat, as in Telegram Desktop.
-    if (event.ctrlKey && event.key === "Tab") {
+    if (event.ctrlKey && !event.altKey && event.key === "Tab") {
       event.preventDefault();
       // A modal owns the keyboard: switching chats underneath would strand it.
       if (modalOpen()) return;
-      const list = dialogs.filter((dialog) => !dialog.archived);
-      if (list.length === 0) return;
-      const at = list.findIndex((dialog) => dialog.id === activeId);
-      const next = at < 0 ? 0 : (at + (event.shiftKey ? -1 : 1) + list.length) % list.length;
-      open(list[next]);
+      stepDialog(event.shiftKey ? -1 : 1);
+      return;
+    }
+    // Alt+ArrowUp / Alt+ArrowDown: step through visible dialogs.
+    if (
+      event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      (event.key === "ArrowUp" || event.key === "ArrowDown")
+    ) {
+      if (modalOpen()) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      stepDialog(event.key === "ArrowUp" ? -1 : 1);
       return;
     }
     if (event.key !== "Escape" || event.repeat) return;
-    if (contactsOpen) return;
+    if (
+      quickSwitcherOpen ||
+      contactsOpen ||
+      groupMentionsOpen ||
+      cleanerOpen ||
+      localChannelsOpen ||
+      mirrorOpen
+    ) {
+      return;
+    }
     // The logout Confirm owns this Escape and cancels itself; closing the
     // drawer underneath would strand the confirmation (one layer per key).
     if (confirmLogout) return;
     // A context menu/Confirm/picker can sit ABOVE the drawer; it owns this
     // Escape. Consuming the key here used to leave the menu hanging.
-    if (
-      document.querySelector(
-        ".menu[role=menu], .confirm, .picker, .viewer, .emoji-panel",
-      )
-    ) {
+    if (overlayAboveDrawerOpen()) {
       return;
     }
     if (drawer || settings || saver) {
@@ -1175,8 +1587,12 @@
     await logoutAccount(account);
   }
 
+  let switchingAccount = false;
+
   /** Switching replaces every list and the profile, so the app starts over. */
   async function switchAccount(account: AccountInfo) {
+    if (switchingAccount) return;
+    switchingAccount = true;
     const previousSlot = activeSlot;
     // Invalidate first, while the backend switch is still awaiting its lock or
     // network state. Old confirmations cannot start under the new active slot,
@@ -1185,26 +1601,32 @@
     resetForAccountChange();
     try {
       const next = await api.accountsSwitch(account.slot);
+      if (destroyed) return;
       activateAccount(account.slot);
       activeSlot = account.slot;
       onstate(next);
+      await tick();
+      if (destroyed) return;
       loadAccounts();
       loadPage(true);
       if (next.stage === "ready") {
         const switchSlot = activeSlot;
         api.folders(next.me.id, activeSlot).then(
           (list) => {
-            if (activeSlot === switchSlot) folders = list;
+            if (!destroyed && activeSlot === switchSlot) folders = list;
           },
           () => {},
         );
       }
     } catch (err) {
+      if (destroyed) return;
       activateAccount(previousSlot);
       activeSlot = previousSlot;
       resetForAccountChange();
       loadPage(true);
       showToast(describeError(err));
+    } finally {
+      switchingAccount = false;
     }
   }
 
@@ -1249,6 +1671,8 @@
         if (next.stage === "ready") activeSlot = String(next.me.id);
         resetForAccountChange();
         onstate(next);
+        await tick();
+        if (destroyed) return;
         // Without a ready account there is no slot to page: the list is
         // already cleared by resetForAccountChange.
         if (next.stage === "ready") loadPage(true);
@@ -1256,13 +1680,16 @@
           const logoutSlot = activeSlot;
           api.folders(next.me.id, activeSlot).then(
             (list) => {
-              if (activeSlot === logoutSlot) folders = list;
+              if (!destroyed && activeSlot === logoutSlot) folders = list;
             },
             () => {},
           );
         }
+      } else if (roundPlayback.session?.slot === account.slot) {
+        roundPlayback.clearSession("switch");
+        void api.roundWindowClose().catch(() => {});
       }
-      loadAccounts();
+      if (!destroyed) loadAccounts();
     } catch (err) {
       showToast(describeError(err));
     }
@@ -1280,13 +1707,16 @@
 
 <div
   class="layout"
+  class:floating
   class:resizing
   style:grid-template-columns="{sidebarW}px 1fr{dockId !== null ? ` ${DOCK_W}px` : ''}"
 >
-  <aside>
+  <aside class="glass-panel-static">
     {#key activeSlot}
     <DialogList
       bind:showArchive
+      bind:folderId
+      bind:visibleDialogs
       {compact}
       {dialogs}
       {activeId}
@@ -1294,7 +1724,9 @@
       {typing}
       drafts={listDrafts}
       {folders}
+      {localChannelsUnread}
       slot={activeSlot}
+      onopenlocalchannels={() => (localChannelsOpen = true)}
       onopenmessage={openFound}
       onopenchat={(id) => openChat({ id })}
       {loading}
@@ -1302,7 +1734,7 @@
       {online}
       onopen={open}
       onend={() => loadPage(false)}
-      onmenu={() => (drawer = true)}
+      onmenu={() => openOverlay("drawer")}
       onmarkread={markRead}
       oninfo={(dialog) => ((infoId = dialog.id), (infoProfile = false))}
       onpin={togglePin}
@@ -1311,6 +1743,10 @@
       onmute={toggleMute}
       onclear={(dialog) => (pendingDelete = { kind: "clear", dialog })}
       ondelete={(dialog) => (pendingDelete = { kind: "delete", dialog })}
+      onclean={(dialog) => {
+        cleanerPeerId = dialog.id;
+        cleanerOpen = true;
+      }}
     />
     {/key}
     <!-- A focusable separator is a WAI-ARIA "window splitter" widget. -->
@@ -1358,7 +1794,36 @@
         />
       {/key}
     {:else}
-      <p class="empty"><span>Выберите чат, чтобы начать общение</span></p>
+      <div class="empty-stage">
+        <div class="empty-card glass-panel-static">
+          <Logo size={48} />
+          <h2 class="empty-title">Привет, {me.name}</h2>
+          <p class="empty-subtitle">Выберите чат слева или используйте быстрый переход</p>
+          <div class="empty-actions">
+            <button
+              type="button"
+              class="empty-action"
+              onclick={() => (quickSwitcherOpen = true)}
+            >
+              <Icon name="command" size={16} />
+              <span>Быстрый переход (Ctrl+/)</span>
+            </button>
+            <button type="button" class="empty-action" onclick={openSaved}>
+              <Icon name="bookmark" size={16} />
+              <span>Избранное</span>
+            </button>
+            <button
+              type="button"
+              class="empty-action"
+              aria-label="Открыть настройки"
+              onclick={() => openOverlay("settings")}
+            >
+              <Icon name="settings" size={16} />
+              <span>Настройки</span>
+            </button>
+          </div>
+        </div>
+      </div>
     {/if}
     {#if infoId !== null && !wide}
       <InfoPanel
@@ -1372,7 +1837,7 @@
     {/if}
   </section>
   {#if dockId !== null}
-    <div class="dock">
+    <div class="dock glass-panel-static">
       {#key dockId}
         <InfoPanel
           peerId={dockId}
@@ -1416,12 +1881,31 @@
 
 {#if drawer}
   <div class="backdrop" onclick={closeOverlays} role="presentation"></div>
-  <nav class="drawer" aria-label="Меню">
-    <div class="profile">
-      <Avatar peerId={me.id} photoId={me.photoId} title={me.name} size={52} />
-      <span class="name">{me.name}</span>
-      {#if me.phone}<span class="dim">+{me.phone}</span>{/if}
+  <nav class="drawer glass-panel" aria-label="Меню">
+    <div class="profile-head">
+      <div class="profile">
+        <Avatar peerId={me.id} photoId={me.photoId} title={me.name} size={52} slot={activeSlot} />
+        <span class="name">{me.name}</span>
+        {#if me.phone}<span class="dim">+{me.phone}</span>{/if}
+      </div>
+      <button
+        type="button"
+        class="theme-pill"
+        class:dark={theme === "dark"}
+        role="switch"
+        aria-checked={theme === "dark"}
+        aria-label="Ночной режим"
+        title="Ночной режим"
+        onclick={toggleTheme}
+      >
+        {#if theme === "dark"}
+          <Icon name="sun" size={16} strokeWidth={1.8} class="menu-ico" />
+        {:else}
+          <Icon name="moon" size={16} strokeWidth={1.8} class="menu-ico" />
+        {/if}
+      </button>
     </div>
+
     <div class="accounts" role="group" aria-label="Аккаунты">
       <span class="accounts-title dim">Аккаунты</span>
       {#each accounts as account (account.slot)}
@@ -1440,15 +1924,20 @@
             }
           }}
           oncontextmenu={(event) =>
-            openMenu(event, [
-              {
-                label: "Выйти из аккаунта",
-                danger: true,
-                action: () => askLogout(account),
-              },
-            ])}
+            openMenu(
+              event,
+              [
+                {
+                  label: "Выйти из аккаунта",
+                  danger: true,
+                  action: () => askLogout(account),
+                },
+              ],
+              null,
+              menuOwner,
+            )}
         >
-          <Avatar peerId={account.userId} photoId={account.photoId} title={account.name} size={32} />
+          <Avatar peerId={account.userId} photoId={account.photoId} title={account.name} size={32} slot={account.slot} />
           <span class="account-name">{account.name}</span>
           {#if account.unread > 0}
             <span class="account-unread">{account.unread > 999 ? "999+" : account.unread}</span>
@@ -1468,51 +1957,122 @@
           >
         </div>
       {/each}
-      <button class="add-account" onclick={addAccount}>Добавить аккаунт</button>
+      <button class="add-account" onclick={addAccount}>
+        <Icon name="plus" size={18} strokeWidth={1.8} class="menu-ico" />
+        <span>Добавить аккаунт</span>
+      </button>
     </div>
-    <button
-      onclick={() => {
-        closeOverlays();
-        infoId = me.id;
-        infoProfile = true;
-      }}>Мой профиль</button
+
+    <div
+      class="drawer-nav"
+      role="group"
+      aria-label="Навигация"
+      bind:this={drawerNavEl}
+      onpointerleave={() => {
+        hoveredNavEl = null;
+      }}
+      onfocusout={(e) => {
+        const next = e.relatedTarget as Node | null;
+        if (!next || !drawerNavEl?.contains(next)) hoveredNavEl = null;
+      }}
     >
-    <button onclick={openSaved}>Избранное</button>
-    <button
-      onclick={() => {
-        closeOverlays();
-        showArchive = true;
-      }}>Архив</button
-    >
-    <button
-      onclick={() => {
-        closeOverlays();
-        contactsOpen = true;
-      }}>Контакты</button
-    >
-    <button class="toggle" onclick={toggleTheme} role="switch" aria-checked={theme === "dark"}>
-      <span>Ночной режим</span>
-      <span class="switch" class:on={theme === "dark"}></span>
-    </button>
-    <button
-      onclick={() => {
-        closeOverlays();
-        loadPage(true);
-      }}>Обновить список чатов</button
-    >
-    <button
-      onclick={() => {
-        drawer = false;
-        saver = true;
-      }}>Экономия памяти</button
-    >
-    <button
-      onclick={() => {
-        drawer = false;
-        settings = true;
-      }}>Настройки</button
-    >
-    <span class="version dim">Oxigram {version}</span>
+      <span
+        class="drawer-nav-pill glass-surface"
+        class:visible={hoveredNavEl !== null}
+        bind:this={drawerNavPillEl}
+        aria-hidden="true"
+      ></span>
+      <button
+        type="button"
+        class="drawer-nav-item"
+        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
+        onfocusin={(e) => hoverNavItem(e.currentTarget)}
+        onclick={() => {
+          closeOverlays();
+          infoId = me.id;
+          infoProfile = true;
+        }}
+      >
+        <Icon name="user" size={18} strokeWidth={1.8} class="menu-ico" />
+        <span>Мой профиль</span>
+      </button>
+      <button
+        type="button"
+        class="drawer-nav-item"
+        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
+        onfocusin={(e) => hoverNavItem(e.currentTarget)}
+        onclick={openSaved}
+      >
+        <Icon name="bookmark" size={18} strokeWidth={1.8} class="menu-ico" />
+        <span>Избранное</span>
+      </button>
+      <button
+        type="button"
+        class="drawer-nav-item"
+        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
+        onfocusin={(e) => hoverNavItem(e.currentTarget)}
+        onclick={() => {
+          closeOverlays();
+          showArchive = true;
+        }}
+      >
+        <Icon name="archive" size={18} strokeWidth={1.8} class="menu-ico" />
+        <span>Архив</span>
+      </button>
+      <button
+        type="button"
+        class="drawer-nav-item"
+        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
+        onfocusin={(e) => hoverNavItem(e.currentTarget)}
+        onclick={() => {
+          closeOverlays();
+          contactsOpen = true;
+        }}
+      >
+        <Icon name="users" size={18} strokeWidth={1.8} class="menu-ico" />
+        <span>Контакты</span>
+      </button>
+    </div>
+
+    <div class="drawer-footer">
+      <div class="drawer-footer-actions">
+        <button
+          type="button"
+          class="settings-btn"
+          onclick={() => {
+            openOverlay("settings");
+          }}
+        >
+          <Icon name="settings" size={18} strokeWidth={1.8} class="menu-ico" />
+          <span>Настройки</span>
+        </button>
+        <button
+          type="button"
+          class="saver-icon-btn"
+          aria-label="Экономия памяти"
+          title="Экономия памяти"
+          onclick={() => {
+            openOverlay("saver");
+          }}
+        >
+          <Icon name="cpu" size={18} strokeWidth={1.8} class="menu-ico" />
+        </button>
+        <button
+          type="button"
+          class="cleaner-icon-btn"
+          aria-label="Очистка сообщений"
+          title="Очистка сообщений"
+          onclick={() => {
+            closeOverlays();
+            cleanerPeerId = null;
+            cleanerOpen = true;
+          }}
+        >
+          <Icon name="trash-chat" size={18} strokeWidth={1.8} class="menu-ico" />
+        </button>
+      </div>
+      <span class="version dim"><Logo size={18} /> Oxigram {version}</span>
+    </div>
   </nav>
 {/if}
 
@@ -1520,254 +2080,163 @@
   <Contacts {now} slot={activeSlot} onpick={openContact} onclose={() => (contactsOpen = false)} />
 {/if}
 
-{#if saver}
-  <div class="backdrop" onclick={closeOverlays} role="presentation"></div>
-  <div class="modal" role="dialog" aria-label="Экономия памяти">
-    <h2>Экономия памяти</h2>
-    <p class="dim hint">
-      Что включено, то занимает память и трафик. Выключенное не загружается совсем.
-    </p>
-    <div class="prefs">
-      {#each SAVER as option (option.key)}
-        <label class="pref">
-          <span class="pref-text">
-            <span>{option.title}</span>
-            <span class="dim">{option.note}</span>
-          </span>
-          <input
-            type="checkbox"
-            checked={prefs[option.key]}
-            onchange={(event) => {
-              prefs[option.key] = event.currentTarget.checked;
-              saveSettings();
-            }}
-          />
-        </label>
-      {/each}
-      <label class="pref">
-        <span class="pref-text">
-          <span>Неактивные аккаунты — без live-соединения</span>
-          <span class="dim">Экономит память и трафик. Непрочитанное неактивных аккаунтов пересчитывается из локального кэша раз в минуту; новые сообщения и уведомления из трея приходят только когда аккаунт подключён. Отправку перед переключением может не завершиться. Настройка применяется при следующем запуске приложения (закрытие в трей не перезапускает его).</span>
-        </span>
-        <input
-          type="checkbox"
-          checked={privacy?.lazyAccounts ?? false}
-          disabled={privacy === null}
-          onchange={(event) => toggleSetting("lazyAccounts", event.currentTarget.checked, event)}
-        />
-      </label>
-    </div>
-    <div class="actions">
-      <button class="ghost" onclick={closeOverlays}>Закрыть</button>
-    </div>
-  </div>
+{#if settings || saver}
+  <SettingsModal
+    mode={saver ? "saver" : "settings"}
+    {me}
+    {version}
+    {theme}
+    ontoggleTheme={toggleTheme}
+    {privacy}
+    {autostart}
+    {cacheBytes}
+    {clearingMedia}
+    {filterDate}
+    {filterBusy}
+    bind:proxyDraft
+    {proxyBusy}
+    bind:deviceModelDraft
+    bind:systemVersionDraft
+    bind:appVersionDraft
+    bind:devicePreset
+    bind:deviceDirty
+    {deviceBusy}
+    {confirmSignOut}
+    ontoggleSetting={toggleSetting}
+    ontoggleAutostart={toggleAutostart}
+    onclearMedia={clearMedia}
+    onrefreshFilter={refreshFilter}
+    onresetFilter={resetFilter}
+    onapplyProxy={applyProxy}
+    onchooseDevicePreset={chooseDevicePreset}
+    onapplyDeviceFingerprint={applyDeviceFingerprint}
+    onresetDeviceFingerprint={resetDeviceFingerprint}
+    onaskSignOut={() => (confirmSignOut = true)}
+    oncancelSignOut={() => (confirmSignOut = false)}
+    onsignOut={signOut}
+    onopenGroupMentions={() => {
+      closeOverlays();
+      groupMentionsOpen = true;
+    }}
+    onopenCleaner={() => {
+      closeOverlays();
+      cleanerPeerId = null;
+      cleanerOpen = true;
+    }}
+    onopenmirror={() => {
+      closeOverlays();
+      mirrorOpen = true;
+    }}
+    onrunautoarchive={() => runAutoArchiveNow(true)}
+    onrefreshDialogs={() => {
+      closeOverlays();
+      loadPage(true);
+    }}
+    oncheckSessionDevice={() => api.currentSessionDevice(activeSlot)}
+    {scamRegistryCount}
+    onimportScamRegistry={importScamRegistry}
+    onclearScamRegistry={clearScamRegistry}
+    onclose={closeOverlays}
+  />
 {/if}
 
-{#if settings}
-  <div class="backdrop" onclick={closeOverlays} role="presentation"></div>
-  <div class="modal" role="dialog" aria-label="Настройки">
-    <h2>Настройки</h2>
-    <dl>
-      <dt>Версия</dt>
-      <dd>{version || "—"}</dd>
-      <dt>Аккаунт</dt>
-      <dd>{me.name}{me.username ? ` · @${me.username}` : ""}</dd>
-      <dt>Ключи API</dt>
-      <dd>Встроенные ключи Telegram Desktop; свои можно задать после выхода из аккаунта.</dd>
-    </dl>
+{#if groupMentionsOpen}
+  <GroupMentionsModal onclose={() => (groupMentionsOpen = false)} />
+{/if}
 
-    <div class="prefs">
-      <div class="pref">
-        <span>Размер текста</span>
-        <div class="segmented" role="radiogroup" aria-label="Размер текста">
-          {#each [["small", "Мелкий"], ["normal", "Обычный"], ["large", "Крупный"]] as [value, label] (value)}
-            <button
-              role="radio"
-              aria-checked={prefs.textSize === value}
-              class:on={prefs.textSize === value}
-              onclick={() => {
-                prefs.textSize = value as typeof prefs.textSize;
-                saveSettings();
-              }}>{label}</button
-            >
-          {/each}
-        </div>
-      </div>
-      <label class="pref">
-        <span>Запускать вместе с системой (сразу в трей)</span>
-        <input type="checkbox" checked={autostart} onchange={toggleAutostart} />
-      </label>
-      <div class="pref">
-        <span>Кэш медиа: {cacheBytes === null ? "…" : formatFileSize(cacheBytes)}</span>
-        <button class="ghost" onclick={clearMedia} disabled={!cacheBytes}>Очистить</button>
-      </div>
-    </div>
+{#if cleanerOpen}
+  <MessageCleanerModal
+    {dialogs}
+    initialPeerId={cleanerPeerId}
+    slot={activeSlot}
+    onclose={() => {
+      cleanerOpen = false;
+      cleanerPeerId = null;
+    }}
+    ondeleted={(peerId) => {
+      dialogs = dialogs.filter((d) => d.id !== peerId);
+      if (activeId === peerId) activeId = null;
+    }}
+  />
+{/if}
 
-    <h3 class="section-title">Приватность</h3>
-    <div class="prefs">
-      <label class="pref">
-        <span>Не отправлять прочтения</span>
-        <input
-          type="checkbox"
-          checked={privacy?.ghostRead ?? false}
-          onchange={(event) => toggleSetting("ghostRead", event.currentTarget.checked, event)}
-        />
-      </label>
-      <label class="pref">
-        <span>Не показывать „печатает…“</span>
-        <input
-          type="checkbox"
-          checked={privacy?.ghostTyping ?? false}
-          onchange={(event) => toggleSetting("ghostTyping", event.currentTarget.checked, event)}
-        />
-      </label>
-      <label class="pref">
-        <span>Не показывать онлайн</span>
-        <input
-          type="checkbox"
-          checked={privacy?.ghostOnline ?? false}
-          onchange={(event) => toggleSetting("ghostOnline", event.currentTarget.checked, event)}
-        />
-      </label>
-      <label class="pref">
-        <span>Сохранять удалённые сообщения</span>
-        <input
-          type="checkbox"
-          checked={privacy?.saveDeleted ?? false}
-          onchange={(event) => toggleSetting("saveDeleted", event.currentTarget.checked, event)}
-        />
-      </label>
-      <label class="pref">
-        <span>Сохранять исчезающие медиа</span>
-        <input
-          type="checkbox"
-          checked={privacy?.saveTtl ?? false}
-          onchange={(event) => toggleSetting("saveTtl", event.currentTarget.checked, event)}
-        />
-      </label>
-      <p class="dim hint">
-        Эти режимы нарушают условия Telegram API и могут привести к бану аккаунта.
-      </p>
-    </div>
+<LocalChannelsModal
+  open={localChannelsOpen}
+  accountSlot={Number(activeSlot) || me.id}
+  onopenchannel={(peerId) => {
+    localChannelsOpen = false;
+    void api.markLocalChannelRead(peerId, activeSlot).catch(() => {});
+    void syncLocalChannels(false);
+    void openChat({ id: peerId });
+  }}
+  onchanged={(total) => (localChannelsUnread = total)}
+  onclose={() => (localChannelsOpen = false)}
+/>
 
-    <h3 class="section-title">Чаты и сеть</h3>
-    <div class="prefs">
-      <label class="pref">
-        <span>Кэшировать удалённые чаты (кик из группы, удаление) — история остаётся доступной в архиве</span>
-        <input
-          type="checkbox"
-          checked={privacy?.cacheRemovedChats ?? false}
-          onchange={(event) => toggleSetting("cacheRemovedChats", event.currentTarget.checked, event)}
-        />
-      </label>
-      <div class="pref">
-        <span>Прокси Socks5 (например, 127.0.0.1:9050)</span>
-        <div class="proxy-row">
-          <input
-            class="proxy-input"
-            bind:value={proxyDraft}
-            placeholder="выключен"
-            spellcheck="false"
-            autocomplete="off"
-          />
-          <button class="ghost" onclick={applyProxy} disabled={proxyBusy}>
-            {proxyBusy ? "…" : "Сохранить"}
-          </button>
-        </div>
-      </div>
-      <p class="dim hint">
-        Прокси применяется сразу ко всем аккаунтам. Пустое поле — прямое соединение.
-      </p>
-    </div>
+{#if mirrorOpen}
+  <MirrorModal
+    {dialogs}
+    accountSlot={Number(activeSlot) || me.id}
+    onclose={() => (mirrorOpen = false)}
+  />
+{/if}
 
-    <h3 class="section-title">Ссылки</h3>
-    <div class="prefs">
-      <label class="pref">
-        <span>Убирать трекинг из ссылок при открытии</span>
-        <input
-          type="checkbox"
-          checked={privacy?.stripTrackingOnOpen ?? true}
-          onchange={(event) => toggleSetting("stripTrackingOnOpen", event.currentTarget.checked, event)}
-        />
-      </label>
-      <label class="pref">
-        <span>Убирать трекинг из ссылок при вставке</span>
-        <input
-          type="checkbox"
-          checked={privacy?.stripTrackingOnPaste ?? true}
-          onchange={(event) => toggleSetting("stripTrackingOnPaste", event.currentTarget.checked, event)}
-        />
-      </label>
-      <div class="pref">
-        <span>Фильтр трекинга{filterDate ? ` от ${filterDate}` : ""}</span>
-        <button class="ghost" onclick={refreshFilter} disabled={filterBusy}>
-          {filterBusy ? "…" : "Обновить"}
-        </button>
-        <button class="ghost" onclick={resetFilter} disabled={filterBusy}>Сбросить</button>
-      </div>
-      <p class="dim hint">
-        Фильтр AdGuard URL Tracking Protection: убирает utm-метки и прочие трекинг-параметры, адрес сайта не меняется.
-      </p>
-    </div>
-
-    <h3 class="section-title">Вид и чаты</h3>
-    <div class="prefs">
-      <label class="pref">
-        <span>Показывать дату пересылки сообщения</span>
-        <input
-          type="checkbox"
-          checked={privacy?.dateOfForwardedMsg ?? true}
-          onchange={(event) => toggleSetting("dateOfForwardedMsg", event.currentTarget.checked, event)}
-        />
-      </label>
-      <label class="pref">
-        <span>Показывать результаты опроса до голосования</span>
-        <input
-          type="checkbox"
-          checked={privacy?.showResultsBeforeVoting ?? true}
-          onchange={(event) => toggleSetting("showResultsBeforeVoting", event.currentTarget.checked, event)}
-        />
-      </label>
-      <label class="pref">
-        <span>Показывать секунды во времени сообщений</span>
-        <input
-          type="checkbox"
-          checked={privacy?.showSeconds ?? true}
-          onchange={(event) => toggleSetting("showSeconds", event.currentTarget.checked, event)}
-        />
-      </label>
-      <label class="pref">
-        <span>Бесконечное закрепление чатов</span>
-        <input
-          type="checkbox"
-          checked={privacy?.unlimitedPins ?? false}
-          onchange={(event) => toggleSetting("unlimitedPins", event.currentTarget.checked, event)}
-        />
-      </label>
-      <p class="dim hint">
-        Закрепления хранятся только на этом устройстве и не синхронизируются с Telegram.
-      </p>
-    </div>
-    <div class="actions">
-      {#if confirmSignOut}
-        <span class="dim">Сессия и кэш на этом компьютере будут удалены.</span>
-        <button class="ghost" onclick={() => (confirmSignOut = false)}>Отмена</button>
-        <button class="danger" onclick={signOut}>Выйти</button>
-      {:else}
-        <button class="ghost" onclick={closeOverlays}>Закрыть</button>
-        <button class="ghost danger-text" onclick={() => (confirmSignOut = true)}>
-          Выйти из аккаунта
-        </button>
-      {/if}
-    </div>
-  </div>
+{#if quickSwitcherOpen}
+  <QuickSwitcherModal
+    {dialogs}
+    {folders}
+    {accounts}
+    {activeSlot}
+    {theme}
+    onclose={() => (quickSwitcherOpen = false)}
+    onopenchat={(peerId) => {
+      quickSwitcherOpen = false;
+      void openChat({ id: peerId });
+    }}
+    onselectfolder={(id) => {
+      quickSwitcherOpen = false;
+      showArchive = false;
+      folderId = id ?? 0;
+    }}
+    onswitchaccount={(account) => {
+      quickSwitcherOpen = false;
+      void switchAccount(account);
+    }}
+    onopensaved={() => {
+      quickSwitcherOpen = false;
+      openSaved();
+    }}
+    onopensettings={() => {
+      quickSwitcherOpen = false;
+      openOverlay("settings");
+    }}
+    onopencontacts={() => {
+      quickSwitcherOpen = false;
+      contactsOpen = true;
+    }}
+    onopencleaner={() => {
+      quickSwitcherOpen = false;
+      cleanerPeerId = null;
+      cleanerOpen = true;
+    }}
+    ontoggletheme={() => {
+      quickSwitcherOpen = false;
+      toggleTheme();
+    }}
+  />
 {/if}
 
 <style>
   .layout {
     height: 100%;
     display: grid;
-    grid-template-columns: 320px 1fr;
+    grid-template-columns: 336px 1fr;
+    background: var(--bg);
+  }
+
+  .layout.floating {
+    padding: 8px;
+    gap: 8px;
   }
 
   .layout.resizing {
@@ -1779,30 +2248,48 @@
     position: relative;
     min-width: 0;
     min-height: 0;
+    border-radius: 0;
+    border-top: none;
+    border-bottom: none;
+    border-left: none;
     border-right: 1px solid var(--border);
-    background: var(--bg-raised);
+  }
+
+  aside:has(:global(.compact-search)) {
+    z-index: var(--z-popover, 20);
+  }
+
+  .layout.floating aside {
+    border-radius: 18px;
+    border: 1px solid var(--contour-edge);
+  }
+
+  .layout.floating aside > :global(:first-child) {
+    border-radius: inherit;
   }
 
   .grip {
     position: absolute;
     top: 0;
     bottom: 0;
-    right: -3px;
-    z-index: 5;
-    width: 6px;
+    right: -4px;
+    z-index: 6;
+    width: 8px;
     cursor: col-resize;
     touch-action: none;
+    border-radius: 4px;
   }
 
   .grip:hover,
   .grip:focus-visible,
   .layout.resizing .grip {
     background: var(--accent);
-    opacity: 0.5;
+    opacity: 0.55;
   }
 
   .grip:focus-visible {
-    outline: none;
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   section {
@@ -1813,53 +2300,150 @@
     background: var(--chat-bg);
   }
 
+  .layout.floating section {
+    border-radius: 18px;
+    border: 1px solid var(--contour-edge);
+  }
+
   .dock {
     min-width: 0;
     min-height: 0;
+    overflow: hidden;
   }
 
-  .empty {
+  .layout.floating .dock {
+    border-radius: 18px;
+  }
+
+  .empty-stage {
     height: 100%;
-    margin: 0;
     display: flex;
     align-items: center;
     justify-content: center;
+    padding: 24px;
   }
 
-  .empty span {
-    padding: 5px 14px;
-    border-radius: 14px;
-    background: var(--bg-raised);
-    color: var(--text-dim);
+  .empty-card {
+    width: min(380px, 100%);
+    padding: 28px 24px 24px;
+    border-radius: var(--radius-sheet, 22px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 10px;
+  }
+
+  .empty-title {
+    margin: 4px 0 0;
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .empty-subtitle {
+    margin: 0 0 8px;
     font-size: 13px;
+    line-height: 1.45;
+    color: var(--text-dim);
+  }
+
+  .empty-actions {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .empty-action {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    padding: 10px 14px;
+    border: 1px solid var(--contour-edge);
+    border-radius: 12px;
+    background: var(--bg-input);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 140ms ease;
+  }
+
+  .empty-action:hover {
+    background: var(--bg-hover);
   }
 
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 15;
-    background: rgb(0 0 0 / 45%);
+    z-index: var(--z-drawer, 30);
+    background: var(--scrim);
   }
 
   .drawer {
     position: fixed;
-    inset: 0 auto 0 0;
-    z-index: 16;
+    inset: 12px auto 12px 12px;
+    z-index: calc(var(--z-drawer, 30) + 1);
     width: 280px;
     display: flex;
     flex-direction: column;
     overflow-y: auto;
-    background: var(--bg-raised);
-    box-shadow: 4px 0 20px rgb(0 0 0 / 40%);
+    border-radius: var(--radius-card);
+    animation: drawer-in 220ms var(--ease-out-expo) both;
+  }
+
+  @keyframes drawer-in {
+    from {
+      opacity: 0;
+      transform: translateX(-14px) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .profile-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 18px 16px 14px 18px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 6px;
   }
 
   .profile {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    padding: 20px 18px 14px;
-    border-bottom: 1px solid var(--border);
-    margin-bottom: 6px;
+    min-width: 0;
+  }
+
+  .drawer .theme-pill {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border-radius: var(--radius-pill);
+    background: var(--bg-input);
+    color: var(--text);
+    transition: background-color 160ms ease, transform 140ms var(--ease-out-expo);
+  }
+
+  .drawer .theme-pill:hover {
+    background: var(--bg-hover);
+  }
+
+  .drawer .theme-pill.dark {
+    background: var(--accent);
+    color: var(--accent-text);
   }
 
   .name {
@@ -1893,6 +2477,11 @@
     background: var(--bg-hover);
   }
 
+  .account:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
   .account.active {
     background: var(--bg-active);
     color: #fff;
@@ -1918,7 +2507,7 @@
     padding: 1px 6px;
     border-radius: 10px;
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-text);
     font-size: 12px;
     font-weight: 600;
     text-align: center;
@@ -1978,7 +2567,10 @@
   }
 
   .drawer button {
-    padding: 11px 18px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 18px;
     border: none;
     border-radius: 0;
     background: transparent;
@@ -1987,180 +2579,100 @@
     text-align: left;
   }
 
-  .toggle {
+  .drawer :global(.menu-ico) {
+    flex: none;
+    opacity: 0.84;
+  }
+
+  .drawer-nav {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px 8px;
+  }
+
+  .drawer-nav-pill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    border-radius: 12px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 150ms ease;
+    z-index: 0;
+  }
+
+  .drawer-nav-pill.visible {
+    opacity: 1;
+  }
+
+  .drawer .drawer-nav-item {
+    position: relative;
+    z-index: 1;
+    border-radius: 12px;
+    padding: 10px 12px;
+  }
+
+  .drawer .drawer-nav-item:hover {
+    background: transparent;
+  }
+
+  .drawer-footer {
+    margin-top: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 12px 12px;
+    border-top: 1px solid var(--border);
+  }
+
+  .drawer-footer-actions {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    gap: 8px;
   }
 
-  .switch {
-    position: relative;
-    width: 34px;
-    height: 18px;
-    border-radius: 9px;
+  .drawer .settings-btn {
+    flex: 1;
+    min-width: 0;
+    border-radius: 12px;
+    padding: 10px 12px;
     background: var(--bg-input);
-    transition: background 0.15s;
+    font-weight: 500;
   }
 
-  .switch::after {
-    content: "";
-    position: absolute;
-    top: 3px;
-    left: 3px;
-    width: 12px;
-    height: 12px;
-    border-radius: 50%;
-    background: var(--text-dim);
-    transition: transform 0.15s;
+  .drawer .settings-btn:hover {
+    background: var(--bg-hover);
   }
 
-  .switch.on {
-    background: var(--accent);
+  .drawer .saver-icon-btn,
+  .drawer .cleaner-icon-btn {
+    flex: none;
+    width: 40px;
+    height: 40px;
+    justify-content: center;
+    padding: 0;
+    border-radius: 12px;
+    background: var(--bg-input);
   }
 
-  .switch.on::after {
-    transform: translateX(16px);
-    background: #fff;
-  }
-
-  .drawer button:hover {
+  .drawer .saver-icon-btn:hover,
+  .drawer .cleaner-icon-btn:hover {
     background: var(--bg-hover);
   }
 
   .version {
-    margin-top: auto;
-    padding: 12px 18px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 6px;
     font-size: 12px;
   }
 
-  .modal {
-    position: fixed;
-    inset: 50% auto auto 50%;
-    z-index: 16;
-    width: min(420px, calc(100% - 32px));
-    max-height: calc(100dvh - 32px);
-    overflow-y: auto;
-    transform: translate(-50%, -50%);
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-    padding: 22px;
-    border-radius: 12px;
-    background: var(--bg-raised);
-    box-shadow: 0 10px 40px rgb(0 0 0 / 50%);
-  }
-
-  h2 {
-    margin: 0;
-    font-size: 18px;
-    font-weight: 600;
-  }
-
-  .section-title {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 600;
-  }
-
-  dl {
-    margin: 0;
-    display: grid;
-    grid-template-columns: auto 1fr;
-    gap: 10px 16px;
-  }
-
-  dt {
-    color: var(--text-dim);
-  }
-
-  dd {
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .prefs {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    padding-top: 12px;
-    border-top: 1px solid var(--border);
-  }
-
-  .hint {
-    margin: -4px 0 14px;
-    font-size: 13px;
-  }
-
-  .pref-text {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  .pref-text .dim {
-    font-size: 12.5px;
-  }
-
-  .pref {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    font-size: 14px;
-  }
-
-  .proxy-row {
-    display: flex;
-    gap: 8px;
-    min-width: 0;
-  }
-
-  .proxy-input {
-    width: 190px;
-  }
-
-  .segmented {
-    display: flex;
-    border-radius: 8px;
-    background: var(--bg-input);
-    overflow: hidden;
-  }
-
-  .segmented button {
-    padding: 5px 10px;
-    border: none;
-    border-radius: 0;
-    background: transparent;
-    color: var(--text-dim);
-    font-size: 13px;
-    font-weight: 500;
-  }
-
-  .segmented button.on {
-    background: var(--accent);
-    color: #fff;
-  }
-
-  .actions {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .actions span {
-    flex: 1 1 100%;
-    font-size: 13px;
-  }
-
-  .danger {
-    background: var(--danger);
-    color: var(--danger-text);
-  }
-
-  .danger-text {
-    color: var(--danger);
+  @media (prefers-reduced-motion: reduce) {
+    .drawer {
+      animation: none !important;
+    }
   }
 </style>

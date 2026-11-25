@@ -13,6 +13,7 @@
 
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
+  import Icon from "./Icon.svelte";
   import Progress from "./Progress.svelte";
   import { formatFileSize } from "./ipc";
 
@@ -59,6 +60,17 @@
 
   let openedAt = 0;
   let lastMessageId = $state<number | null>(null);
+  let invoker: HTMLElement | null = null;
+  let viewerEl = $state<HTMLDivElement>();
+
+  onMount(() => {
+    openedAt = performance.now();
+    invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    viewerEl?.focus();
+    return () => {
+      if (invoker?.isConnected) invoker.focus();
+    };
+  });
   let justDragged = false;
   let justDraggedTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -285,7 +297,36 @@
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
   }
 
+  function trapTab(event: KeyboardEvent) {
+    if (!viewerEl) return;
+    const items = [
+      ...viewerEl.querySelectorAll<HTMLElement>(
+        'button:not([disabled]):not([tabindex="-1"]), [href], [tabindex]:not([tabindex="-1"])',
+      ),
+    ];
+    if (items.length === 0) {
+      event.preventDefault();
+      viewerEl.focus();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    const outside = !viewerEl.contains(active);
+    if (event.shiftKey && (active === first || outside)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (active === last || outside)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
   function handleKeydown(event: KeyboardEvent) {
+    if (event.key === "Tab") {
+      trapTab(event);
+      return;
+    }
     if (event.ctrlKey || event.altKey || event.metaKey || isEditableTarget(event.target)) return;
     if (event.key === "ArrowLeft") {
       if (hasPrev) {
@@ -340,7 +381,15 @@
 
 <svelte:window onkeydown={handleKeydown} onpointermove={handlePointerMove} onpointerup={finishDrag} onpointercancel={finishDrag} />
 
-<div class="viewer" role="dialog" aria-label="Просмотр" tabindex="-1" {oncontextmenu}>
+<div
+  class="viewer"
+  role="dialog"
+  aria-modal="true"
+  aria-label="Просмотр"
+  tabindex="-1"
+  bind:this={viewerEl}
+  {oncontextmenu}
+>
   <div class="viewer-toolbar">
     <button type="button" class="viewer-tool" onclick={zoomOut} disabled={scale <= MIN_SCALE} aria-label="Уменьшить">−</button>
     <button type="button" class="viewer-tool viewer-zoom-label" onclick={resetZoom} aria-label="Сбросить масштаб">{Math.round(scale * 100)}%</button>
@@ -362,14 +411,20 @@
               : "Сохранить"}
       </button>
     {/if}
-    <button type="button" class="viewer-close" onclick={onclose} aria-label="Закрыть">✕</button>
+    <button type="button" class="viewer-close" onclick={onclose} aria-label="Закрыть">
+      <Icon name="close" size={18} />
+    </button>
   </div>
 
   {#if hasPrev}
-    <button type="button" class="viewer-nav viewer-prev" onclick={() => onprev?.()} aria-label="Предыдущее">‹</button>
+    <button type="button" class="viewer-nav viewer-prev" onclick={() => onprev?.()} aria-label="Предыдущее">
+      <Icon name="chevron-left" size={20} />
+    </button>
   {/if}
   {#if hasNext}
-    <button type="button" class="viewer-nav viewer-next" onclick={() => onnext?.()} aria-label="Следующее">›</button>
+    <button type="button" class="viewer-nav viewer-next" onclick={() => onnext?.()} aria-label="Следующее">
+      <Icon name="chevron-right" size={20} />
+    </button>
   {/if}
 
   <div class="viewer-viewport" bind:this={viewportEl} onwheel={handleWheel}>
@@ -423,14 +478,14 @@
     {/if}
   </div>
 
-  <button type="button" class="viewer-backdrop" onclick={handleBackdropClick} aria-label="Закрыть"></button>
+  <button type="button" class="viewer-backdrop" onclick={handleBackdropClick} tabindex="-1" aria-hidden="true"></button>
 </div>
 
 <style>
   .viewer {
     position: fixed;
     inset: 0;
-    z-index: 20;
+    z-index: var(--z-viewer, 60);
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -458,8 +513,25 @@
     gap: 6px;
     padding: 4px 6px;
     border-radius: 22px;
-    background: rgb(0 0 0 / 55%);
-    backdrop-filter: blur(8px);
+    background: rgb(15 20 28 / 68%);
+    border: 1px solid rgb(255 255 255 / 14%);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+
+  :global(:root[data-eco="true"]) .viewer-toolbar,
+  :global(:root[data-hq="false"]) .viewer-toolbar {
+    background: rgb(15 20 28 / 94%);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .viewer-toolbar {
+      background: rgb(15 20 28 / 94%);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
   }
 
   .viewer-tool,
@@ -497,6 +569,9 @@
     width: 34px;
     height: 34px;
     padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     border-radius: 50%;
     font-weight: 400;
   }
@@ -509,7 +584,7 @@
 
   .viewer-tool:disabled,
   .viewer-save:disabled {
-    opacity: 0.45;
+    opacity: 0.55;
     cursor: default;
   }
 
@@ -521,9 +596,12 @@
     width: 44px;
     height: 44px;
     padding: 0;
-    border: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid rgb(255 255 255 / 14%);
     border-radius: 50%;
-    background: rgb(255 255 255 / 12%);
+    background: rgb(15 20 28 / 60%);
     color: #fff;
     font-size: 26px;
     line-height: 1;
@@ -564,9 +642,13 @@
     max-height: 100%;
     min-height: 0;
     transform-origin: center center;
-    will-change: transform;
     pointer-events: auto;
     user-select: none;
+  }
+
+  .viewer-stage.pannable,
+  .viewer-stage.dragging {
+    will-change: transform;
   }
 
   .viewer-stage.pannable {

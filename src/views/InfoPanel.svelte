@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { openUrl } from "@tauri-apps/plugin-opener";
   import { cleanUrlForOpen } from "../lib/urlCleaner";
   import {
+    accountJobIsCurrent,
     api,
     describeError,
     formatDay,
@@ -10,15 +10,28 @@
     messageFileUrl,
     messageImageUrl,
     presenceText,
+    startAccountJob,
     type LastSeen,
     type Message,
     type PeerInfo,
     type Presence,
     type SharedKind,
   } from "../lib/ipc";
+  import type { ScamRegistryMatch, TelegramPeerWarnings } from "../lib/generated-types";
+  import {
+    assessWebLink,
+    describeLinkReasons,
+    extractUrlsFromTextAndEntities,
+    openCheckedLink,
+    type LinkDecision,
+    type LinkOpenRequest,
+  } from "../lib/linkGuard";
+  import { settings } from "../lib/settings.svelte";
   import Avatar from "../lib/Avatar.svelte";
+  import Icon from "../lib/Icon.svelte";
   import Progress from "../lib/Progress.svelte";
   import MessageImage from "../lib/MessageImage.svelte";
+  import { createPillSpring } from "../lib/liquidGlass";
 
   let {
     peerId,
@@ -77,17 +90,79 @@
   let infoRetry = $state(0);
   let visibilityVersion = $state(0);
   let viewer = $state<Message | null>(null);
+  let scamMatch = $state<ScamRegistryMatch | null>(null);
+  type PendingLinkConfirm = {
+    decision: Extract<LinkDecision, { kind: "confirm" }>;
+    resolve: (allow: boolean) => void;
+  };
+  let pendingLinkConfirm = $state.raw<PendingLinkConfirm | null>(null);
+  let activeLinkConfirm: PendingLinkConfirm | null = null;
+  let linkConfirmBoxEl = $state<HTMLDivElement>();
+  let linkConfirmCancelBtn = $state<HTMLButtonElement>();
+  let linkConfirmOpened = false;
+  let linkConfirmReturn: HTMLElement | null = null;
+  let linkOpenSeq = 0;
   let sentinel = $state<HTMLElement>();
+  let tabsEl = $state<HTMLElement>();
+  let pillEl = $state<HTMLElement>();
+  let pillSpring: ReturnType<typeof createPillSpring> | null = null;
+  let lastPillActive: SharedKind | null = null;
+  let programmaticScrollUntil = 0;
+  let scrollSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  let scrollEndCleanup: (() => void) | null = null;
+
+  function clearProgrammaticScrollSync() {
+    if (scrollSyncTimer !== null) {
+      clearTimeout(scrollSyncTimer);
+      scrollSyncTimer = null;
+    }
+    if (scrollEndCleanup) {
+      scrollEndCleanup();
+      scrollEndCleanup = null;
+    }
+  }
+
+  function scrollTabIntoView(button: HTMLElement) {
+    clearProgrammaticScrollSync();
+    const strip = tabsEl;
+    programmaticScrollUntil = performance.now() + 360;
+    button.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+    if (!strip) return;
+
+    const finish = () => {
+      clearProgrammaticScrollSync();
+      programmaticScrollUntil = 0;
+      pillSpring?.sync(
+        active ? strip.querySelector<HTMLElement>('[role="tab"].on') : null,
+        true,
+      );
+    };
+
+    const onScrollEnd = () => finish();
+    strip.addEventListener("scrollend", onScrollEnd, { once: true });
+    scrollEndCleanup = () => strip.removeEventListener("scrollend", onScrollEnd);
+    scrollSyncTimer = setTimeout(finish, 380);
+  }
   /** Bumped when the peer changes or unmounts so stale responses are ignored. */
   let generation = 0;
 
+  function resolvePendingLinkConfirm(allow: boolean) {
+    const currentConfirm = activeLinkConfirm;
+    if (!currentConfirm) return;
+    activeLinkConfirm = null;
+    pendingLinkConfirm = null;
+    currentConfirm.resolve(allow);
+  }
+
   $effect(() => {
     const id = peerId;
+    void slot;
     void infoRetry;
     const gen = ++generation;
     let current = true;
     info = null;
     seen = null;
+    scamMatch = null;
     error = "";
     active = null;
     allowMore = false;
@@ -96,6 +171,9 @@
     viewer = null;
     muteError = "";
     muteBusy = false;
+    linkOpenSeq += 1;
+    linkConfirmReturn = null;
+    resolvePendingLinkConfirm(false);
     api.peerInfo(id, accountSlot).then(
       (result) => {
         if (!current || gen !== generation) return;
@@ -137,11 +215,53 @@
     return () => {
       current = false;
       if (generation === gen) generation++;
+      linkOpenSeq += 1;
+      linkConfirmReturn = null;
+      resolvePendingLinkConfirm(false);
       document.removeEventListener("visibilitychange", scheduleSeen);
       if (idleHandle !== null && typeof window.cancelIdleCallback === "function") {
         window.cancelIdleCallback(idleHandle);
       }
       if (fallbackHandle !== null) clearTimeout(fallbackHandle);
+    };
+  });
+
+  $effect(() => {
+    const id = peerId;
+    const currentSlot = slot;
+    const enabled = settings.scamRegistryEnabled;
+    scamMatch = null;
+    if (!enabled) return;
+    let current = true;
+    const gen = generation;
+    const job = startAccountJob(currentSlot);
+    api.scamRegistryLookup(String(id)).then(
+      (match) => {
+        if (
+          !current ||
+          gen !== generation ||
+          id !== peerId ||
+          currentSlot !== slot ||
+          !accountJobIsCurrent(job)
+        ) {
+          return;
+        }
+        scamMatch = match ?? null;
+      },
+      () => {
+        if (
+          current &&
+          gen === generation &&
+          id === peerId &&
+          currentSlot === slot &&
+          accountJobIsCurrent(job)
+        ) {
+          scamMatch = null;
+        }
+      },
+    );
+    return () => {
+      current = false;
     };
   });
 
@@ -180,6 +300,7 @@
   const shareLink = $derived(
     info?.username ? `https://t.me/${info.username}` : (info?.inviteLink ?? null),
   );
+  const telegramWarnings = $derived(info?.telegramWarnings ?? null);
 
   function birthdayText(value: string): string {
     const [day, month, year] = value.split(".");
@@ -326,14 +447,112 @@
     }
   }
 
-  function firstUrl(text: string): string | null {
-    const match = /https?:\/\/[^\s<>"']+/i.exec(text)?.[0];
-    if (!match) return null;
-    // A link copied out of prose usually drags sentence punctuation along;
-    // it is not part of the URL. Drop a trailing unmatched bracket too.
-    let url = match.replace(/[.,;:!?…]+$/g, "");
-    if (url.endsWith(")") && !url.includes("(")) url = url.slice(0, -1);
-    return url || null;
+  function preservesCanonicalTarget(originalHref: string, cleanedHref: string): boolean {
+    try {
+      const original = new URL(originalHref);
+      const cleaned = new URL(cleanedHref);
+      return (
+        original.protocol === cleaned.protocol &&
+        original.hostname === cleaned.hostname &&
+        original.port === cleaned.port &&
+        original.pathname === cleaned.pathname &&
+        original.username === cleaned.username &&
+        original.password === cleaned.password
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  $effect(() => {
+    if (pendingLinkConfirm && linkConfirmCancelBtn && !linkConfirmOpened) {
+      linkConfirmOpened = true;
+      if (!linkConfirmReturn) {
+        linkConfirmReturn =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      }
+      linkConfirmCancelBtn.focus();
+    } else if (!pendingLinkConfirm && linkConfirmOpened) {
+      linkConfirmOpened = false;
+      if (linkConfirmReturn?.isConnected) linkConfirmReturn.focus();
+      linkConfirmReturn = null;
+    }
+  });
+
+  function trapLinkConfirmTab(event: KeyboardEvent) {
+    if (event.key !== "Tab" || !linkConfirmBoxEl) return;
+    const focusable = [
+      ...linkConfirmBoxEl.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      ),
+    ];
+    if (focusable.length === 0) {
+      event.preventDefault();
+      linkConfirmBoxEl.focus();
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const currentActive = document.activeElement;
+    const outside = !linkConfirmBoxEl.contains(currentActive);
+    if (event.shiftKey && (currentActive === first || outside)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (currentActive === last || outside)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  function confirmLinkNavigation(
+    decision: Extract<LinkDecision, { kind: "confirm" }>,
+  ): Promise<boolean> {
+    resolvePendingLinkConfirm(false);
+    linkConfirmReturn =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    return new Promise<boolean>((resolve) => {
+      const entry = { decision, resolve };
+      activeLinkConfirm = entry;
+      pendingLinkConfirm = entry;
+    });
+  }
+
+  async function openExternalLink(request: LinkOpenRequest) {
+    const linkOpts = {
+      mode: settings.linkGuardMode,
+      allowlist: settings.linkGuardAllowlist,
+    };
+    const initialDecision = assessWebLink(request, linkOpts);
+    if (initialDecision.kind === "reject") return;
+
+    const cleaned = cleanUrlForOpen(initialDecision.href);
+    const candidateHref = preservesCanonicalTarget(initialDecision.href, cleaned)
+      ? cleaned
+      : initialDecision.href;
+    const decision = assessWebLink(
+      { href: candidateHref, label: request.label },
+      linkOpts,
+    );
+
+    const gen = generation;
+    const id = peerId;
+    const currentSlot = slot;
+    const job = startAccountJob(currentSlot);
+    const seq = ++linkOpenSeq;
+    const isCurrent = () =>
+      gen === generation &&
+      id === peerId &&
+      currentSlot === slot &&
+      accountJobIsCurrent(job) &&
+      seq === linkOpenSeq;
+
+    await openCheckedLink(decision, confirmLinkNavigation, isCurrent, async (href) => {
+      try {
+        await api.openCheckedExternalUrl(href);
+      } catch {
+        /* opener unavailable or rejected */
+      }
+    });
   }
 
   function fileTitle(message: Message): string {
@@ -420,7 +639,11 @@
     // window bubble phase; closing the panel must peel ONE layer, not also
     // cancel the recording (review finding 9). The docked panel owns no layer
     // and must let the key through.
-    if (viewer) {
+    if (pendingLinkConfirm) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      resolvePendingLinkConfirm(false);
+    } else if (viewer) {
       event.preventDefault();
       event.stopImmediatePropagation();
       viewer = null;
@@ -444,6 +667,69 @@
     strip.addEventListener("wheel", onwheel, { passive: false });
     return () => strip.removeEventListener("wheel", onwheel);
   }
+
+  $effect(() => {
+    const strip = tabsEl;
+    const pill = pillEl;
+    void tabs;
+    if (!strip || !pill) {
+      pillSpring = null;
+      lastPillActive = null;
+      return;
+    }
+    const spring = createPillSpring(strip, pill, "x");
+    pillSpring = spring;
+    lastPillActive = active;
+
+    const syncImmediate = () => {
+      spring.sync(active ? strip.querySelector<HTMLElement>('[role="tab"].on') : null, true);
+    };
+
+    let roRaf = 0;
+    const scheduleSync = () => {
+      if (roRaf) return;
+      roRaf = requestAnimationFrame(() => {
+        roRaf = 0;
+        syncImmediate();
+      });
+    };
+
+    const onScroll = () => {
+      if (performance.now() < programmaticScrollUntil) return;
+      scheduleSync();
+    };
+
+    syncImmediate();
+
+    const observer = new ResizeObserver(scheduleSync);
+    observer.observe(strip);
+    for (const tab of strip.querySelectorAll<HTMLElement>('[role="tab"]')) observer.observe(tab);
+    strip.addEventListener("scroll", onScroll, { passive: true });
+
+    return () => {
+      if (roRaf) cancelAnimationFrame(roRaf);
+      clearProgrammaticScrollSync();
+      programmaticScrollUntil = 0;
+      strip.removeEventListener("scroll", onScroll);
+      observer.disconnect();
+      spring.destroy();
+      if (pillSpring === spring) pillSpring = null;
+    };
+  });
+
+  $effect(() => {
+    const currentActive = active;
+    void tabs;
+    const strip = tabsEl;
+    const spring = pillSpring;
+    if (!strip || !spring) return;
+    const immediate = lastPillActive === null || lastPillActive === currentActive;
+    lastPillActive = currentActive;
+    spring.sync(
+      currentActive ? strip.querySelector<HTMLElement>('[role="tab"].on') : null,
+      immediate,
+    );
+  });
 </script>
 
 <svelte:window onkeydowncapture={onkeydown} {onvisibilitychange} />
@@ -455,10 +741,12 @@
 {#if !docked}
   <div class="backdrop" onclick={onclose} role="presentation"></div>
 {/if}
-<aside class="panel" class:docked aria-label="Информация о чате">
+<aside class="panel" class:docked class:glass-panel={!docked} aria-label="Информация о чате">
   <header>
-    <button class="close" onclick={onclose} aria-label="Закрыть">✕</button>
     <span>{profile ? "Мой профиль" : "Информация"}</span>
+    <button type="button" class="close" onclick={onclose} aria-label="Закрыть">
+      <Icon name="close" size={16} />
+    </button>
   </header>
 
   {#if error}
@@ -480,6 +768,35 @@
       <h2>{title}</h2>
       <p class="dim">{subtitle}</p>
     </div>
+
+    {#if telegramWarnings?.scam || telegramWarnings?.fake || scamMatch}
+      <div class="warnings" role="status">
+        {#if telegramWarnings?.scam}
+          <div class="warning-badge telegram">Метка Telegram: Мошенничество (Scam)</div>
+        {/if}
+        {#if telegramWarnings?.fake}
+          <div class="warning-badge telegram">Метка Telegram: Фейк (Fake)</div>
+        {/if}
+        {#if scamMatch}
+          <div class="warning-badge registry">
+            <span class="warning-text">Есть запись в {scamMatch.sourceId}</span>
+            {#if scamMatch.evidenceUrl}
+              <button
+                type="button"
+                class="link warning-link"
+                onclick={() =>
+                  void openExternalLink({
+                    href: scamMatch!.evidenceUrl,
+                    label: scamMatch!.evidenceUrl,
+                  })}
+              >
+                {scamMatch.evidenceUrl}
+              </button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
 
     {#if canMute || (isGroupLike && shareLink)}
       <div class="actions">
@@ -507,16 +824,26 @@
       <dl class="card">
         {#if info.phone}
           <div class="row">
-            <span class="ico" style:background="hsl(205 60% 45%)">{@render icon("M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2")}</span>
+            <span class="ico">{@render icon("M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2")}</span>
             <div><dd>+{info.phone}</dd><dt>Телефон</dt></div>
           </div>
         {/if}
         {#if info.username}
           <div class="row">
-            <span class="ico" style:background="hsl(150 45% 40%)">{@render icon("M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1")}</span>
+            <span class="ico">{@render icon("M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1")}</span>
             <div>
               <dd>
-                <button class="link" onclick={() => openUrl(cleanUrlForOpen(`https://t.me/${info?.username}`))}>@{info.username}</button>
+                <button
+                  type="button"
+                  class="link"
+                  onclick={() =>
+                    void openExternalLink({
+                      href: `https://t.me/${info?.username}`,
+                      label: `@${info?.username}`,
+                    })}
+                >
+                  @{info.username}
+                </button>
               </dd>
               <dt>{isGroupLike ? "Ссылка" : "Имя пользователя"}</dt>
             </div>
@@ -524,19 +851,19 @@
         {/if}
         {#if info.birthday}
           <div class="row">
-            <span class="ico" style:background="hsl(35 75% 48%)">{@render icon("M4 11h16v9H4zM12 11V7M12 7c-1.5 0-2-1-2-2 1 0 2 .5 2 2M12 7c1.5 0 2-1 2-2-1 0-2 .5-2 2")}</span>
+            <span class="ico">{@render icon("M4 11h16v9H4zM12 11V7M12 7c-1.5 0-2-1-2-2 1 0 2 .5 2 2M12 7c1.5 0 2-1 2-2-1 0-2 .5-2 2")}</span>
             <div><dd>{birthdayText(info.birthday)}</dd><dt>День рождения</dt></div>
           </div>
         {/if}
         {#if info.about}
           <div class="row">
-            <span class="ico" style:background="hsl(265 45% 55%)">{@render icon("M12 8h.01M11 12h1v5h1M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18")}</span>
+            <span class="ico">{@render icon("M12 8h.01M11 12h1v5h1M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18")}</span>
             <div><dd class="about">{info.about}</dd><dt>{isGroupLike ? "Описание" : "О себе"}</dt></div>
           </div>
         {/if}
         {#if seen && !isGroupLike}
           <div class="row">
-            <span class="ico" style:background="hsl(200 15% 45%)">{@render icon("M12 8v4l3 3M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18")}</span>
+            <span class="ico">{@render icon("M12 8v4l3 3M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18")}</span>
             <div>
               <dd>{presenceText({ kind: seen.kind as Presence["kind"], at: seen.at }, now)}</dd>
               <dt>Был(а) в сети</dt>
@@ -545,7 +872,7 @@
         {/if}
         {#if info.commonChats}
           <div class="row">
-            <span class="ico" style:background="hsl(340 55% 52%)">{@render icon("M16 20v-1a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v1M10 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M20 20v-1a3 3 0 0 0-2-2.8M16 4.2a3.5 3.5 0 0 1 0 6.6")}</span>
+            <span class="ico">{@render icon("M16 20v-1a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v1M10 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M20 20v-1a3 3 0 0 0-2-2.8M16 4.2a3.5 3.5 0 0 1 0 6.6")}</span>
             <div>
               <dd>{formatCount(info.commonChats)} {plural(info.commonChats, "общая группа", "общие группы", "общих групп")}</dd>
               <dt>Общие группы</dt>
@@ -554,10 +881,20 @@
         {/if}
         {#if info.inviteLink}
           <div class="row">
-            <span class="ico" style:background="hsl(190 55% 42%)">{@render icon("M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1")}</span>
+            <span class="ico">{@render icon("M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1")}</span>
             <div>
               <dd>
-                <button class="link" onclick={() => openUrl(cleanUrlForOpen(info?.inviteLink ?? ""))}>{info.inviteLink}</button>
+                <button
+                  type="button"
+                  class="link"
+                  onclick={() =>
+                    void openExternalLink({
+                      href: info?.inviteLink ?? "",
+                      label: info?.inviteLink ?? "",
+                    })}
+                >
+                  {info.inviteLink}
+                </button>
               </dd>
               <dt>Ссылка-приглашение</dt>
             </div>
@@ -571,8 +908,10 @@
         class="tabs"
         role="tablist"
         tabindex="-1"
+        bind:this={tabsEl}
         {@attach sidewaysWheel}
       >
+        <div class="tab-pill" bind:this={pillEl} aria-hidden="true"></div>
         {#each tabs as tab (tab.kind)}
           <button
             role="tab"
@@ -580,7 +919,7 @@
             class:on={active === tab.kind}
             onclick={(event) => {
               select(tab.kind);
-              event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+              scrollTabIntoView(event.currentTarget);
             }}
           >
             {tab.label} <span class="count">{formatCount(tab.count)}</span>
@@ -593,20 +932,31 @@
           <div class="grid">
             {#each current.items as message (message.id)}
               <div class="cell">
-                <MessageImage {message} cover onopen={() => (viewer = message)} />
+                <MessageImage {message} cover targetWidth={128} onopen={() => (viewer = message)} />
               </div>
             {/each}
           </div>
         {:else if active === "link"}
           <ul class="list">
             {#each current.items as message (message.id)}
-              {@const url = firstUrl(message.text)}
+              {@const links = extractUrlsFromTextAndEntities(message.text, message.entities)}
               <li class="item">
-                <span class="ico small" style:background="hsl(190 55% 42%)">{@render icon("M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1")}</span>
+                <span class="ico small">{@render icon("M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1")}</span>
                 <div class="grow">
-                  {#if url}
-                    <button class="link url" onclick={() => openUrl(cleanUrlForOpen(url))}>{url}</button>
-                  {/if}
+                  {#each links as item, idx (`${item.href}\0${item.label ?? ""}\0${idx}`)}
+                    <div class="link-entry">
+                      <button
+                        type="button"
+                        class="link url"
+                        onclick={() => void openExternalLink(item)}
+                      >
+                        {item.label || item.href}
+                      </button>
+                      {#if item.label && item.label !== item.href}
+                        <span class="dim meta link-target">{item.href}</span>
+                      {/if}
+                    </div>
+                  {/each}
                   <p class="snippet">{message.text}</p>
                   <p class="dim meta">{formatDay(message.date)}</p>
                 </div>
@@ -623,7 +973,7 @@
                   disabled={saved[message.id] === "Сохранение…"}
                   aria-busy={saved[message.id] === "Сохранение…"}
                 >
-                  <span class="ico small" style:background={active === "file" ? "hsl(205 60% 45%)" : "hsl(35 75% 48%)"}>
+                  <span class="ico small">
                     {#if active === "file"}
                       {@render icon("M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5")}
                     {:else}
@@ -698,23 +1048,69 @@
   </div>
 {/if}
 
+{#if pendingLinkConfirm}
+  {@const decision = pendingLinkConfirm.decision}
+  <div class="confirm">
+    <button
+      type="button"
+      class="confirm-backdrop"
+      onclick={() => resolvePendingLinkConfirm(false)}
+      tabindex="-1"
+      aria-hidden="true"
+    ></button>
+    <div
+      class="confirm-box glass-panel"
+      role="alertdialog"
+      aria-modal="true"
+      aria-label="Перейти по ссылке?"
+      tabindex="-1"
+      bind:this={linkConfirmBoxEl}
+      onkeydown={trapLinkConfirmTab}
+    >
+      <h2>Перейти по ссылке?</h2>
+      <p class="confirm-host">Домен: <strong>{decision.host}</strong></p>
+      <ul class="confirm-reasons">
+        {#each describeLinkReasons(decision.reasons) as reason}
+          <li>{reason}</li>
+        {/each}
+      </ul>
+      <p class="confirm-href">{decision.href}</p>
+      <div class="confirm-actions">
+        <button
+          type="button"
+          class="ghost"
+          bind:this={linkConfirmCancelBtn}
+          onclick={() => resolvePendingLinkConfirm(false)}
+        >
+          Отмена
+        </button>
+        <button
+          type="button"
+          class="danger"
+          onclick={() => resolvePendingLinkConfirm(true)}
+        >
+          Открыть
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
   .backdrop {
     position: absolute;
     inset: 0;
-    z-index: 5;
-    background: rgb(0 0 0 / 35%);
+    z-index: calc(var(--z-panel, 25) - 1);
+    background: var(--scrim);
   }
 
   .panel {
     position: absolute;
     inset: 0 0 0 auto;
-    z-index: 6;
+    z-index: var(--z-panel, 25);
     width: min(360px, 100%);
     display: flex;
     flex-direction: column;
-    background: var(--bg-raised);
-    box-shadow: -4px 0 20px rgb(0 0 0 / 35%);
     overflow-y: auto;
   }
 
@@ -722,11 +1118,42 @@
     flex: none;
   }
 
+  .panel:not(.docked) {
+    margin: 8px 8px 8px 0;
+    max-width: calc(100% - 16px);
+    background: var(--glass-bg-elevated);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--contour-edge);
+    border-radius: var(--radius-sheet, 22px);
+    box-shadow: var(--glass-shadow);
+  }
+
+  :global(:root[data-eco="true"]) .panel:not(.docked),
+  :global(:root[data-hq="false"]) .panel:not(.docked) {
+    background: var(--glass-panel-solid);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .panel:not(.docked) {
+      background: var(--glass-panel-solid);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
+  }
+
   .panel.docked {
     position: static;
     width: 100%;
     height: 100%;
-    border-left: 1px solid var(--border);
+    margin: 0;
+    background: linear-gradient(165deg, var(--glass-bg-panel) 0%, var(--glass-panel-solid) 100%);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: none;
+    border-radius: 0;
     box-shadow: none;
   }
 
@@ -734,12 +1161,16 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    height: 52px;
-    padding: 0 8px;
+    min-height: 52px;
+    padding: 8px 8px 8px 16px;
     font-weight: 600;
   }
 
   .close {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     width: 34px;
     height: 34px;
     padding: 0;
@@ -751,6 +1182,7 @@
 
   .close:hover {
     background: var(--bg-hover);
+    color: var(--text);
   }
 
   .hero {
@@ -786,7 +1218,7 @@
   .retry {
     margin-top: 8px;
     padding: 6px 14px;
-    border-radius: 16px;
+    border-radius: var(--radius-control, 12px);
     background: var(--bg-input);
     color: var(--accent);
   }
@@ -815,7 +1247,7 @@
     align-items: center;
     gap: 6px;
     padding: 10px 8px;
-    border-radius: 12px;
+    border-radius: var(--radius-control, 12px);
     background: var(--bg-input);
     color: var(--accent);
     font-size: 12px;
@@ -857,8 +1289,9 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    border-radius: 50%;
-    color: #fff;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    color: var(--text-dim);
   }
 
   .ico :global(svg) {
@@ -898,26 +1331,41 @@
   }
 
   .tabs {
+    position: relative;
     display: flex;
+    gap: 4px;
+    padding: 6px 12px;
     overflow-x: auto;
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid var(--contour-edge);
     scrollbar-width: thin;
   }
 
+  .tab-pill {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 0;
+    pointer-events: none;
+    opacity: 0;
+    border-radius: var(--radius-pill, 9999px);
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, var(--contour-edge));
+  }
+
   .tabs button {
+    position: relative;
+    z-index: 1;
     flex: none;
-    padding: 12px 11px;
-    border-radius: 0;
+    padding: 7px 12px;
+    border-radius: var(--radius-pill, 9999px);
     background: transparent;
     color: var(--text-dim);
     font-size: 13.5px;
     font-weight: 500;
-    border-bottom: 2px solid transparent;
   }
 
   .tabs button.on {
     color: var(--accent);
-    border-bottom-color: var(--accent);
   }
 
   .count {
@@ -927,12 +1375,15 @@
   .grid {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
-    gap: 2px;
+    gap: 4px;
+    padding: 12px;
   }
 
   .cell {
     aspect-ratio: 1;
     min-width: 0;
+    border-radius: 8px;
+    overflow: hidden;
     content-visibility: auto;
     contain-intrinsic-size: auto 120px;
   }
@@ -1007,7 +1458,7 @@
   .viewer {
     position: fixed;
     inset: 0;
-    z-index: 50;
+    z-index: var(--z-viewer, 60);
     display: flex;
     flex-direction: column;
     background: rgb(0 0 0 / 92%);
@@ -1042,5 +1493,131 @@
     max-width: 100%;
     max-height: 100%;
     object-fit: contain;
+  }
+
+  .warnings {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 0 16px 12px;
+  }
+
+  .warning-badge {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 9px 12px;
+    border-radius: 12px;
+    font-size: 12.5px;
+    line-height: 1.35;
+    border: 1px solid color-mix(in srgb, var(--danger, #e5484d) 35%, transparent);
+    background: color-mix(in srgb, var(--danger, #e5484d) 12%, transparent);
+    color: var(--danger, #e5484d);
+  }
+
+  .warning-badge.registry {
+    border-color: color-mix(in srgb, var(--warn, #e59500) 40%, transparent);
+    background: color-mix(in srgb, var(--warn, #e59500) 12%, transparent);
+    color: var(--text);
+  }
+
+  .warning-badge.registry .warning-text {
+    font-weight: 600;
+  }
+
+  .warning-link {
+    font-size: 12px;
+  }
+
+  .link-entry {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+
+  .link-target {
+    overflow-wrap: anywhere;
+  }
+
+  .confirm {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-confirm, 55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+
+  .confirm-backdrop {
+    position: absolute;
+    inset: 0;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: var(--scrim);
+    cursor: default;
+  }
+
+  .confirm-box {
+    position: relative;
+    width: min(420px, 100%);
+    max-height: calc(100dvh - 32px);
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 22px 24px;
+    border-radius: var(--radius-card, 22px);
+  }
+
+  .confirm-box h2 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+  }
+
+  .confirm-host,
+  .confirm-href {
+    font-size: 13px;
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
+  }
+
+  .confirm-host strong {
+    color: var(--text);
+  }
+
+  .confirm-reasons {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 13px;
+    color: var(--text);
+    line-height: 1.4;
+  }
+
+  .confirm-href {
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--bg-input);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+  }
+
+  .confirm-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 4px;
+  }
+
+  .confirm-actions .danger {
+    background: var(--danger);
+    color: var(--danger-text);
   }
 </style>

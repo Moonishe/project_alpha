@@ -6,15 +6,15 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 vi.mock("@tauri-apps/plugin-opener", () => ({
-  openUrl: vi.fn(async () => {}),
   revealItemInDir: vi.fn(async () => {}),
 }));
 
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { contextMenu } from "../../lib/menu.svelte";
 import { toastState } from "../../lib/notify.svelte";
-import { mountChat, settle } from "../../lib/test-setup/chat";
+import { settings } from "../../lib/settings.svelte";
+import { clickSend, mountChat, settle, typeDraft } from "../../lib/test-setup/chat";
 import { makeMessage } from "../../lib/test-setup/fixtures";
+import { callsOf } from "../../lib/test-setup/tauri";
 
 let writes: string[];
 beforeEach(() => {
@@ -63,7 +63,7 @@ function altClick(anchor: HTMLElement): void {
 /** Every route a click can take towards opening: the opener plugin (browser)
  * and the t.me in-app chat open (wired as onlink → openLink → onopenchat). */
 function openAttempts(): number {
-  return vi.mocked(openUrl).mock.calls.length;
+  return callsOf("open_checked_external_url").length;
 }
 
 describe("Chat link copying", () => {
@@ -150,5 +150,94 @@ describe("Chat link copying", () => {
 
     expect(writes).toEqual(["https://example.com/item?ref=1"]);
     expect(toastState.text).toBe("Ссылка скопирована");
+  });
+
+  it("mismatched textUrl opens Link Guard alertdialog, restores focus on Отмена, and opens only on Открыть", async () => {
+    mountChat({
+      slot: "111",
+      cached: [
+        makeMessage(1, {
+          text: "https://good.com",
+          entities: [
+            {
+              kind: "textUrl",
+              offset: 0,
+              length: "https://good.com".length,
+              target: "https://evil.test/phish",
+            },
+          ],
+        }),
+      ],
+    });
+    await settle();
+
+    const anchor = link();
+    expect(anchor.textContent).toBe("https://good.com");
+    expect(anchor.getAttribute("href")).toBe("https://evil.test/phish");
+
+    anchor.focus();
+    expect(document.activeElement).toBe(anchor);
+
+    anchor.click();
+    await settle();
+
+    const dialog = document.querySelector<HTMLElement>('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    expect(openAttempts()).toBe(0);
+
+    const cancelBtn = [...dialog!.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Отмена",
+    );
+    expect(cancelBtn).toBeDefined();
+    cancelBtn!.click();
+    await settle();
+
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(openAttempts()).toBe(0);
+    expect(document.activeElement).toBe(anchor);
+
+    anchor.click();
+    await settle();
+
+    const dialog2 = document.querySelector<HTMLElement>('[role="alertdialog"]');
+    expect(dialog2).not.toBeNull();
+    expect(openAttempts()).toBe(0);
+
+    const openBtn = [...dialog2!.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Открыть",
+    );
+    expect(openBtn).toBeDefined();
+    openBtn!.click();
+    await settle();
+
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(openAttempts()).toBe(1);
+    expect(callsOf("open_checked_external_url")[0].args[0]).toEqual({
+      url: "https://evil.test/phish",
+    });
+  });
+
+  it("cleanUrlsOnSend strips tracking parameters before send_message", async () => {
+    const prev = settings.cleanUrlsOnSend;
+    settings.cleanUrlsOnSend = true;
+    try {
+      mountChat({
+        slot: "111",
+        cached: [],
+      });
+      await settle();
+
+      typeDraft("see https://example.com/item?utm_source=test&id=42 now");
+      clickSend();
+      await settle();
+
+      const sent = callsOf("send_message");
+      expect(sent).toHaveLength(1);
+      expect(sent[0].args[0]).toMatchObject({
+        text: "see https://example.com/item?id=42 now",
+      });
+    } finally {
+      settings.cleanUrlsOnSend = prev;
+    }
   });
 });

@@ -191,7 +191,7 @@ describe("modal overlays own the keyboard", () => {
     stubCommand("peer_info", () => ({
       id: 7, kind: "user", title: "Alice", photoId: null, username: null, phone: null,
       about: "", members: null, online: null, birthday: null, commonChats: null,
-      inviteLink: null, muted: false, media: [],
+      inviteLink: null, muted: false, media: [], telegramWarnings: null,
     }));
     stubCommand("contact_last_seen", () => null);
     mountMain();

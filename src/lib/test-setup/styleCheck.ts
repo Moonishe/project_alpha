@@ -58,12 +58,25 @@ export function mediaBlock(css: string, condition: string): string {
   return css.slice(start, i - 1);
 }
 
-/** Theme tokens: the dark `:root` defaults, then the light overrides. */
-export function themeTokens(appCss: string, theme: "light" | "dark"): Map<string, string> {
+/** Theme tokens: the dark `:root` defaults, accent overrides, then light overrides. */
+export function themeTokens(appCss: string, theme: "light" | "dark", accent?: string): Map<string, string> {
   const tokens = new Map<string, string>();
+  const escapedAccent = accent ? accent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : null;
   const blocks = [/:root\s*\{([\s\S]*?)\}/.exec(appCss)?.[1] ?? ""];
+  if (escapedAccent) {
+    blocks.push(
+      new RegExp(`:root\\[data-accent="${escapedAccent}"\\]\\s*\\{([\\s\\S]*?)\\}`).exec(appCss)?.[1] ?? "",
+    );
+  }
   if (theme === "light") {
     blocks.push(/:root\[data-theme="light"\]\s*\{([\s\S]*?)\}/.exec(appCss)?.[1] ?? "");
+    if (escapedAccent) {
+      blocks.push(
+        new RegExp(`:root\\[data-theme="light"\\]\\[data-accent="${escapedAccent}"\\]\\s*\\{([\\s\\S]*?)\\}`).exec(
+          appCss,
+        )?.[1] ?? "",
+      );
+    }
   }
   for (const block of blocks) {
     for (const match of block.matchAll(/--([\w-]+)\s*:\s*([^;]+);/g)) {

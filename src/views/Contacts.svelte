@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { api, describeError, isOnline, presenceText, type Contact } from "../lib/ipc";
   import Avatar from "../lib/Avatar.svelte";
+  import Icon from "../lib/Icon.svelte";
   import VirtualList from "../lib/VirtualList.svelte";
 
   let {
@@ -98,10 +99,19 @@
 <svelte:window onkeydowncapture={onkeydown} />
 
 <div class="backdrop" onclick={onclose} role="presentation"></div>
-<div class="modal picker" role="dialog" aria-modal="true" aria-label="Контакты" tabindex="-1" bind:this={box}>
-  <header>
+<div
+  class="modal glass-panel picker"
+  role="dialog"
+  aria-modal="true"
+  aria-label="Контакты"
+  tabindex="-1"
+  bind:this={box}
+>
+  <header class="contacts-head">
     <h2>Контакты</h2>
-    <button class="close" onclick={onclose} aria-label="Закрыть">✕</button>
+    <button type="button" class="close" onclick={onclose} aria-label="Закрыть">
+      <Icon name="close" size={16} />
+    </button>
   </header>
   <input class="search" type="search" bind:this={input} bind:value={query} placeholder="Поиск" spellcheck="false" />
   <div class="list">
@@ -131,31 +141,32 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 15;
-    background: rgb(0 0 0 / 45%);
+    z-index: var(--z-modal, 50);
+    background: var(--scrim);
   }
 
   .modal {
     position: fixed;
     inset: 50% auto auto 50%;
-    z-index: 16;
+    z-index: calc(var(--z-modal, 50) + 1);
     width: min(400px, calc(100% - 32px));
-    height: min(560px, calc(100% - 48px));
+    height: min(560px, calc(100dvh - 32px));
+    max-height: calc(100dvh - 32px);
     transform: translate(-50%, -50%);
     display: flex;
     flex-direction: column;
-    border-radius: 12px;
-    background: var(--bg-raised);
-    box-shadow: 0 10px 40px rgb(0 0 0 / 50%);
+    border-radius: var(--radius-sheet, 22px);
     /* clip, not hidden: focusing the search field must not scroll it sideways. */
     overflow: clip;
   }
 
-  header {
+  .contacts-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 14px 10px 6px 18px;
+    gap: 12px;
+    padding: 14px 12px 10px 18px;
+    border-bottom: 1px solid var(--contour-edge);
   }
 
   h2 {
@@ -165,26 +176,38 @@
   }
 
   .close {
-    width: 34px;
-    height: 34px;
+    flex: none;
+    width: 32px;
+    height: 32px;
     padding: 0;
-    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: var(--radius-pill, 9999px);
     background: transparent;
     color: var(--text-dim);
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
   }
 
   .close:hover {
     background: var(--bg-hover);
+    color: var(--text);
   }
 
   .search {
     min-width: 0;
-    margin: 6px 14px 10px;
-    height: 34px;
-    padding: 0 14px;
-    border: 1px solid transparent;
-    border-radius: 17px;
+    margin: 10px 14px;
+    height: 36px;
+    padding: 0 12px;
+    border: 1px solid var(--contour-edge);
+    border-radius: var(--radius-control, 12px);
     background: var(--bg-input);
+  }
+
+  .search:focus {
+    border-color: var(--accent);
   }
 
   .list {

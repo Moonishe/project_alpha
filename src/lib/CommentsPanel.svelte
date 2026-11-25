@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import Avatar from "./Avatar.svelte";
+  import Icon from "./Icon.svelte";
   import RichText from "./RichText.svelte";
   import { formatTime, kindLabel, type Message } from "./ipc";
+  import type { LinkOpenRequest } from "./linkGuard";
 
   const NAME_COLORS = ["#ff7a7a", "#ffa94d", "#b794f6", "#6fd388", "#4fd1d9", "#6ab3f3", "#ff85b8"];
 
@@ -21,7 +23,7 @@
     loadMore: (discussionPeerId: number, topMsgId: number, beforeId: number) => Promise<Message[]>;
     sendComment: (discussionPeerId: number, topMsgId: number, text: string, replyToId: number | null) => Promise<Message>;
     onclose: () => void;
-    onlink: (url: string) => void;
+    onlink: (request: string | LinkOpenRequest) => void;
     onmention: (username: string) => void;
     onmentionid: (id: number) => void;
   } = $props();
@@ -40,15 +42,39 @@
   let replyTarget = $state<Message | null>(null);
   let listEl = $state<HTMLDivElement>();
   let inputEl = $state<HTMLTextAreaElement>();
+  let boxEl = $state<HTMLDivElement>();
+  let invoker: HTMLElement | null = null;
 
   let alive = true;
   let scrollRaf: number | null = null;
+
+  onMount(() => {
+    invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    boxEl?.focus();
+    return () => {
+      if (invoker?.isConnected) invoker.focus();
+    };
+  });
 
   const postSnippet = $derived(post.text || kindLabel(post.kind) || "");
   const badgeCount = $derived(
     loaded ? replies.length : ((post as Message & { repliesCount?: number }).repliesCount ?? 0),
   );
   const replyById = $derived(new Map(replies.map((r) => [r.id, r])));
+
+  function commentCountLabel(n: number): string {
+    if (n <= 0) return "Комментарии";
+    const tens = n % 100;
+    const ones = n % 10;
+    if (tens >= 11 && tens <= 14) return `${n} комментариев`;
+    if (ones === 1) return `${n} комментарий`;
+    if (ones >= 2 && ones <= 4) return `${n} комментария`;
+    return `${n} комментариев`;
+  }
+
+  function sameSender(a: Message | undefined, b: Message | undefined): boolean {
+    return Boolean(a && b && a.senderId != null && b.senderId != null && a.senderId === b.senderId);
+  }
 
   function senderColor(senderId: number | null): string {
     return NAME_COLORS[Math.abs(senderId ?? 0) % NAME_COLORS.length];
@@ -190,14 +216,43 @@
     }
   }
 
+  function trapTab(event: KeyboardEvent) {
+    if (!boxEl) return;
+    const items = [
+      ...boxEl.querySelectorAll<HTMLElement>(
+        'button:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      ),
+    ];
+    if (items.length === 0) {
+      event.preventDefault();
+      boxEl.focus();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    const outside = !boxEl.contains(active);
+    if (event.shiftKey && (active === first || outside)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (active === last || outside)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
   function handleKeydown(event: KeyboardEvent) {
-    if (event.key !== "Escape") return;
-    event.preventDefault();
-    event.stopPropagation();
-    if (replyTarget) {
-      replyTarget = null;
-    } else {
-      onclose();
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      if (replyTarget) {
+        replyTarget = null;
+      } else {
+        onclose();
+      }
+    } else if (event.key === "Tab") {
+      trapTab(event);
     }
   }
 
@@ -207,30 +262,41 @@
   }
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
+<svelte:window onkeydowncapture={handleKeydown} />
 
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   class="comments-panel"
   role="dialog"
   aria-modal="true"
   aria-label="Комментарии"
-  tabindex="-1"
-  onkeydown={handleKeydown}
 >
-  <button class="comments-backdrop" aria-label="Закрыть" onclick={onclose}></button>
-  <div class="comments-box">
-    <div class="comments-head">
+  <button
+    class="comments-backdrop"
+    type="button"
+    tabindex="-1"
+    aria-hidden="true"
+    onclick={onclose}
+  ></button>
+  <div class="comments-box glass-panel" tabindex="-1" bind:this={boxEl}>
+    <header class="comments-head glass-surface">
+      <button type="button" class="close-btn" aria-label="Закрыть" onclick={onclose}>
+        <Icon name="chevron-left" size={18} />
+      </button>
       <div class="comments-title">
         <h2>Комментарии</h2>
-        <span class="comments-count">{badgeCount}</span>
+        <span class="comments-count">{commentCountLabel(badgeCount)}</span>
       </div>
-      <button class="close-btn" aria-label="Закрыть" onclick={onclose}>✕</button>
-    </div>
+    </header>
 
     {#if postSnippet}
       <div class="post-summary" title={postSnippet}>
-        <span class="post-summary-text">{postSnippet}</span>
+        <span class="post-summary-accent" aria-hidden="true"></span>
+        <div class="post-summary-body">
+          {#if post.senderName}
+            <span class="post-summary-author">{post.senderName}</span>
+          {/if}
+          <span class="post-summary-text">{postSnippet}</span>
+        </div>
       </div>
     {/if}
 
@@ -238,12 +304,13 @@
       {#if loading}
         <p class="comments-note">Загрузка…</p>
       {:else if error && replies.length === 0}
-        <p class="comments-note error">{error}</p>
+        <p class="comments-note error" role="alert">{error}</p>
       {:else if replies.length === 0}
         <p class="comments-note">Комментариев пока нет</p>
       {:else}
         {#if hasMore}
           <button
+            type="button"
             class="load-more-btn"
             onclick={() => void handleLoadMore()}
             disabled={loadingMore}
@@ -253,30 +320,44 @@
         {/if}
 
         {#if error}
-          <p class="comments-note error">{error}</p>
+          <p class="comments-note error" role="alert">{error}</p>
         {/if}
 
-        {#each replies as reply (reply.id)}
+        {#each replies as reply, index (reply.id)}
           {@const parent = reply.replyToId ? replyById.get(reply.replyToId) : undefined}
-          <article class="comment-row" data-comment-id={reply.id}>
-            <Avatar
-              peerId={reply.senderId ?? 0}
-              photoId={null}
-              title={reply.senderName || "?"}
-              size={32}
-            />
-            <div class="comment-body">
-              <div class="comment-meta">
-                <span class="comment-sender" style:color={senderColor(reply.senderId)}>
-                  {reply.senderName || "Пользователь"}
-                </span>
-                <span class="comment-time">{formatTime(reply.date)}</span>
-              </div>
+          {@const isFirstInGroup = !sameSender(replies[index - 1], reply)}
+          {@const isLastInGroup = !sameSender(reply, replies[index + 1])}
+          <article
+            class="comment-row"
+            class:group-start={isFirstInGroup}
+            class:group-end={isLastInGroup}
+            class:grouped={!isFirstInGroup}
+            data-comment-id={reply.id}
+          >
+            <div class="comment-avatar-slot">
+              {#if isLastInGroup}
+                <Avatar
+                  peerId={reply.senderId ?? 0}
+                  photoId={null}
+                  title={reply.senderName || "?"}
+                  size={32}
+                />
+              {/if}
+            </div>
+
+            <div class="comment-bubble" class:bubble-tail={isLastInGroup}>
+              {#if isFirstInGroup}
+                <div class="comment-meta">
+                  <span class="comment-sender" style:color={senderColor(reply.senderId)}>
+                    {reply.senderName || "Пользователь"}
+                  </span>
+                </div>
+              {/if}
 
               {#if reply.replyToId && reply.replyToId !== topMsgId}
                 <div class="comment-reply-quote">
                   {#if parent}
-                    <span class="reply-quote-author">{parent.senderName}:</span>
+                    <span class="reply-quote-author">{parent.senderName}</span>
                     <span class="reply-quote-text">{parent.text || kindLabel(parent.kind) || ""}</span>
                   {:else}
                     <span class="reply-quote-text">Ответ #{reply.replyToId}</span>
@@ -284,63 +365,90 @@
                 </div>
               {/if}
 
-              <div class="comment-text">
-                {#if reply.text}
-                  <RichText
-                    text={reply.text}
-                    entities={reply.entities}
-                    {onlink}
-                    {onmention}
-                    {onmentionid}
-                  />
-                {:else}
-                  <span class="comment-kind">{kindLabel(reply.kind) ?? ""}</span>
-                {/if}
-              </div>
-
-              <div class="comment-actions">
-                <button class="reply-btn" onclick={() => startReply(reply)}>Ответить</button>
+              <div class="comment-content">
+                <div class="comment-text">
+                  {#if reply.text}
+                    <RichText
+                      text={reply.text}
+                      entities={reply.entities}
+                      {onlink}
+                      {onmention}
+                      {onmentionid}
+                    />
+                  {:else}
+                    <span class="comment-kind">{kindLabel(reply.kind) ?? ""}</span>
+                  {/if}
+                </div>
+                <span class="comment-time">{formatTime(reply.date)}</span>
               </div>
             </div>
+
+            <button
+              type="button"
+              class="reply-btn"
+              aria-label="Ответить"
+              title="Ответить"
+              onclick={() => startReply(reply)}
+            >
+              <Icon name="reply" size={15} />
+            </button>
           </article>
         {/each}
       {/if}
     </div>
 
-    {#if sendError}
-      <p class="send-error">{sendError}</p>
-    {/if}
+    <div class="comments-footer">
+      {#if sendError}
+        <p class="send-error" role="alert">{sendError}</p>
+      {/if}
 
-    {#if replyTarget}
-      <div class="reply-chip">
-        <span class="reply-chip-label">Ответ: {replyTarget.senderName}</span>
+      {#if replyTarget}
+        <div class="reply-chip">
+          <span class="reply-chip-bar" aria-hidden="true"></span>
+          <div class="reply-chip-info">
+            <span class="reply-chip-label">Ответ: {replyTarget.senderName}</span>
+            {#if replyTarget.text}
+              <span class="reply-chip-preview">{replyTarget.text}</span>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="reply-chip-cancel"
+            aria-label="Отменить ответ"
+            onclick={() => (replyTarget = null)}
+          >
+            <Icon name="close" size={14} />
+          </button>
+        </div>
+      {/if}
+
+      <div class="comments-composer">
+        <div class="composer-pill glass-surface">
+          <textarea
+            bind:this={inputEl}
+            bind:value={draft}
+            class="composer-input"
+            placeholder="Написать комментарий…"
+            aria-label="Написать комментарий"
+            rows="1"
+            disabled={sending || !loaded}
+            onkeydown={onComposerKeydown}
+          ></textarea>
+        </div>
         <button
-          class="reply-chip-cancel"
-          aria-label="Отменить ответ"
-          onclick={() => (replyTarget = null)}
+          type="button"
+          class="send-btn"
+          aria-label="Отправить"
+          onclick={() => void handleSend()}
+          disabled={sending || !loaded || !draft.trim()}
         >
-          ✕
+          {#if sending}
+            <span class="send-dots" aria-hidden="true">…</span>
+          {:else}
+            <Icon name="send" size={16} />
+          {/if}
         </button>
       </div>
-    {/if}
-
-    <div class="comments-composer">
-      <textarea
-        bind:this={inputEl}
-        bind:value={draft}
-        class="composer-input"
-        placeholder="Написать комментарий…"
-        rows="2"
-        disabled={sending || !loaded}
-        onkeydown={onComposerKeydown}
-      ></textarea>
-      <button
-        class="send-btn"
-        onclick={() => void handleSend()}
-        disabled={sending || !loaded || !draft.trim()}
-      >
-        {sending ? "…" : "Отправить"}
-      </button>
     </div>
   </div>
 </div>
@@ -349,10 +457,7 @@
   .comments-panel {
     position: fixed;
     inset: 0;
-    z-index: 35;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    z-index: var(--z-modal, 50);
   }
 
   .comments-backdrop {
@@ -360,62 +465,58 @@
     inset: 0;
     border: none;
     border-radius: 0;
-    background: rgb(0 0 0 / 45%);
+    background: color-mix(in srgb, var(--scrim) 72%, transparent);
     padding: 0;
   }
 
   .comments-box {
-    position: relative;
-    width: min(520px, calc(100% - 32px));
-    max-height: min(640px, calc(100% - 48px));
+    position: fixed;
+    inset: 10px 10px 10px auto;
+    width: min(460px, calc(100% - 20px));
+    border-radius: var(--radius-card, 22px);
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 16px 18px;
-    border-radius: 12px;
-    border: 1px solid var(--border);
-    background: var(--bg-raised);
+    overflow: hidden;
     color: var(--text);
-    box-shadow: 0 10px 40px rgb(0 0 0 / 50%);
+    animation: comments-in 210ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes comments-in {
+    from {
+      opacity: 0;
+      transform: translateX(18px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
   }
 
   .comments-head {
+    flex: none;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-  }
-
-  .comments-title {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .comments-title h2 {
-    margin: 0;
-    font-size: 17px;
-    font-weight: 600;
-  }
-
-  .comments-count {
-    padding: 1px 7px;
-    border-radius: 999px;
-    background: var(--bg-hover);
-    color: var(--text-dim);
-    font-size: 12px;
-    font-weight: 600;
+    gap: 10px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--contour-edge);
+    box-shadow: inset 0 -1px 0 var(--contour-edge);
+    z-index: 2;
   }
 
   .close-btn {
+    flex: none;
     border: none;
     background: transparent;
     color: var(--text-dim);
-    font-size: 16px;
-    line-height: 1;
-    padding: 4px 6px;
-    border-radius: 6px;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
     cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
   }
 
   .close-btn:hover {
@@ -423,11 +524,60 @@
     color: var(--text);
   }
 
+  .comments-title {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .comments-title h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 1.2;
+  }
+
+  .comments-count {
+    color: var(--text-dim);
+    font-size: 12.5px;
+    line-height: 1.2;
+  }
+
   .post-summary {
-    padding: 8px 10px;
-    border-radius: 8px;
-    background: var(--bg);
-    border-left: 3px solid var(--accent);
+    flex: none;
+    display: flex;
+    align-items: stretch;
+    gap: 10px;
+    padding: 8px 14px;
+    background: var(--quote-tint, color-mix(in srgb, var(--accent) 9%, transparent));
+    border-bottom: 1px solid var(--contour-edge);
+  }
+
+  .post-summary-accent {
+    flex: none;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+
+  .post-summary-body {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .post-summary-author {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .post-summary-text {
     color: var(--text-dim);
     font-size: 13px;
     overflow: hidden;
@@ -441,14 +591,14 @@
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding-right: 4px;
+    padding: 12px 12px 10px;
   }
 
   .comments-note {
-    margin: 12px 0;
+    margin: auto 0;
+    padding: 16px 0;
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: 13.5px;
     text-align: center;
   }
 
@@ -461,12 +611,14 @@
 
   .load-more-btn {
     align-self: center;
-    border: 1px solid var(--border);
-    background: var(--bg);
+    margin-bottom: 10px;
+    border: 1px solid var(--contour-edge);
+    background: var(--glass-bg, var(--bg-input));
     color: var(--accent);
-    padding: 5px 12px;
-    border-radius: 8px;
-    font-size: 12px;
+    padding: 5px 14px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 500;
     cursor: pointer;
   }
 
@@ -481,65 +633,106 @@
 
   .comment-row {
     display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    padding: 6px 8px;
-    border-radius: 8px;
+    align-items: flex-end;
+    gap: 8px;
+    margin-top: 8px;
+    max-width: 100%;
   }
 
-  .comment-row:hover {
-    background: var(--bg-hover);
+  .comment-row.group-start {
+    margin-top: 10px;
   }
 
-  .comment-body {
-    flex: 1 1 auto;
+  .comment-row:first-child {
+    margin-top: 0;
+  }
+
+  .comment-row.grouped {
+    margin-top: 3px;
+  }
+
+  .comment-avatar-slot {
+    flex: none;
+    width: 32px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+  }
+
+  .comment-bubble {
     min-width: 0;
+    max-width: calc(100% - 76px);
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
+    padding: 7px 11px 6px;
+    border-radius: 16px;
+    background: var(--bubble-in);
+    border: 1px solid var(--contour-edge);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 10%);
+  }
+
+  .comment-row.grouped .comment-bubble {
+    border-top-left-radius: 8px;
+  }
+
+  .comment-bubble.bubble-tail {
+    border-bottom-left-radius: 5px;
   }
 
   .comment-meta {
     display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
+    align-items: center;
+    gap: 6px;
   }
 
   .comment-sender {
     font-size: 13px;
     font-weight: 600;
+    line-height: 1.25;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  .comment-time {
-    flex: none;
-    font-size: 11px;
-    color: var(--text-dim);
   }
 
   .comment-reply-quote {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
     padding: 3px 8px;
-    border-left: 2px solid var(--accent);
-    background: var(--bg);
-    border-radius: 4px;
+    border-left: 2.5px solid var(--accent);
+    background: var(--quote-tint, color-mix(in srgb, var(--accent) 10%, transparent));
+    border-radius: 6px;
     font-size: 12px;
     color: var(--text-dim);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    min-width: 0;
   }
 
   .reply-quote-author {
     font-weight: 600;
-    color: var(--text);
-    margin-right: 4px;
+    color: var(--accent);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .reply-quote-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .comment-content {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 6px 10px;
   }
 
   .comment-text {
-    font-size: 13.5px;
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: calc(14.5px * var(--text-scale, var(--scale, 1)));
     line-height: 1.38;
     color: var(--text);
     word-break: break-word;
@@ -550,54 +743,121 @@
     font-style: italic;
   }
 
-  .comment-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
+  .comment-time {
+    flex: none;
+    margin-left: auto;
+    font-size: 11px;
+    line-height: 1.2;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
   }
 
   .reply-btn {
+    flex: none;
+    align-self: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
     border: none;
+    border-radius: 50%;
     background: transparent;
     color: var(--text-dim);
-    font-size: 12px;
-    padding: 2px 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     cursor: pointer;
+    opacity: 0;
+    transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .comment-row:hover .reply-btn,
+  .comment-row:focus-within .reply-btn,
+  .reply-btn:focus-visible {
+    opacity: 1;
   }
 
   .reply-btn:hover {
+    background: var(--bg-hover);
     color: var(--accent);
+  }
+
+  @media (hover: none) {
+    .reply-btn {
+      opacity: 0.78;
+    }
+  }
+
+  .comments-footer {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 12px 12px;
+    border-top: 1px solid var(--contour-edge);
+    background: color-mix(in srgb, var(--glass-bg, transparent) 60%, transparent);
   }
 
   .reply-chip {
     display: flex;
     align-items: center;
-    justify-content: space-between;
     gap: 8px;
-    padding: 6px 10px;
-    border-radius: 8px;
-    background: var(--bg-hover);
-    border-left: 3px solid var(--accent);
+    padding: 6px 8px 6px 10px;
+    border-radius: 12px;
+    background: var(--quote-tint, color-mix(in srgb, var(--accent) 10%, transparent));
+    border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
     font-size: 12.5px;
     color: var(--text);
   }
 
+  .reply-chip-bar {
+    flex: none;
+    width: 3px;
+    align-self: stretch;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+
+  .reply-chip-info {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
   .reply-chip-label {
+    font-weight: 600;
+    color: var(--accent);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .reply-chip-preview {
+    font-size: 12px;
+    color: var(--text-dim);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .reply-chip-cancel {
+    flex: none;
     border: none;
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
-    font-size: 13px;
-    padding: 0 4px;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
   }
 
   .reply-chip-cancel:hover {
+    background: var(--bg-hover);
     color: var(--text);
   }
 
@@ -605,22 +865,31 @@
     display: flex;
     align-items: flex-end;
     gap: 8px;
-    padding-top: 6px;
-    border-top: 1px solid var(--border);
+  }
+
+  .composer-pill {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    border-radius: 22px;
+    padding: 6px 14px;
   }
 
   .composer-input {
-    flex: 1 1 auto;
+    width: 100%;
     min-width: 0;
     resize: none;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--bg-input, var(--bg));
+    border: none;
+    outline: none;
+    background: transparent;
     color: var(--text);
-    padding: 8px 10px;
+    padding: 4px 0;
+    margin: 0;
     font: inherit;
-    font-size: 13.5px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     line-height: 1.35;
+    max-height: 110px;
   }
 
   .composer-input::placeholder {
@@ -633,18 +902,43 @@
 
   .send-btn {
     flex: none;
+    width: 40px;
+    height: 40px;
+    padding: 0;
     border: none;
-    border-radius: 8px;
+    border-radius: 50%;
     background: var(--accent);
     color: var(--accent-text);
-    padding: 8px 14px;
-    font-size: 13px;
-    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     cursor: pointer;
+    transition: opacity 140ms ease, transform 140ms ease;
+  }
+
+  .send-btn:hover:not(:disabled) {
+    filter: brightness(1.06);
   }
 
   .send-btn:disabled {
-    opacity: 0.5;
+    opacity: 0.45;
     cursor: default;
+  }
+
+  .send-dots {
+    font-size: 16px;
+    font-weight: 700;
+    line-height: 1;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .comments-box {
+      animation: none;
+    }
+    .close-btn,
+    .reply-btn,
+    .send-btn {
+      transition: none;
+    }
   }
 </style>
