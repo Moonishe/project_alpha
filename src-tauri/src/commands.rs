@@ -10,7 +10,7 @@ use tauri::ipc::Channel;
 use crate::actions;
 use crate::chats::{
     self, BirthdayEntry, DialogPage, GroupMemberRow, MessageDetailsExport,
-    MessageTechnicalDetails, PeerInfo, SessionDeviceInfo,
+    MessageTechnicalDetails, PeerInfo, PinnedSummary, SessionDeviceInfo,
 };
 use crate::cleaner::{self, CleanerProgress};
 use crate::error::UiError;
@@ -236,6 +236,19 @@ pub async fn prefetch_history(
 ) -> Result<(), UiError> {
     ensure_main_window(&window)?;
     chats::prefetch_history(&tg, &slot, peer_id, limit.unwrap_or(50)).await
+}
+
+#[tauri::command]
+pub async fn messages_around(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+    limit: usize,
+) -> Result<Vec<MessageRow>, UiError> {
+    ensure_main_window(&window)?;
+    chats::messages_around(&tg, slot.as_deref(), peer_id, message_id, limit).await
 }
 
 #[tauri::command]
@@ -1015,6 +1028,17 @@ pub async fn shared_media(
 ) -> Result<Vec<MessageRow>, UiError> {
     ensure_main_window(&window)?;
     chats::shared_media(&tg, slot.as_deref(), peer_id, &kind, before_id, limit).await
+}
+
+#[tauri::command]
+pub async fn pinned_summary(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Result<PinnedSummary, UiError> {
+    ensure_main_window(&window)?;
+    chats::pinned_summary(&tg, slot.as_deref(), peer_id).await
 }
 
 #[tauri::command]

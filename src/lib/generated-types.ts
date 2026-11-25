@@ -368,6 +368,11 @@ telegramWarnings: TelegramPeerWarnings | null, };
 export type PeerSummary = { kind: "user" | "saved" | "group" | "channel", title: string, photoId: string | null, };
 
 /**
+ * Summary of pinned messages in a chat: total count and the newest pinned message.
+ */
+export type PinnedSummary = { total: number, latest: MessageRow | null, };
+
+/**
  * One answer of a poll, with its live result counters.
  */
 export type PollAnswer = { text: string,

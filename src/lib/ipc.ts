@@ -933,6 +933,8 @@ export type EditedText = { text: string; entities: Entity[] };
 
 export type ForwardResult = { rows: Message[]; skipped: number };
 
+export type PinnedSummary = { total: number; latest: Message | null };
+
 export const api = {
   getState: () => invoke<UiState>("get_state"),
   saveKeys: (apiId: number, apiHash: string) =>
@@ -979,6 +981,10 @@ export const api = {
     invoke<void>("delete_messages", { slot, peerId, ids, forEveryone }),
   pinMessage: (peerId: number, messageId: number, pinned: boolean, slot: string) =>
     invoke<void>("pin_message", { slot, peerId, messageId, pinned }),
+  pinnedSummary: (peerId: number, slot = currentAccountSlot) =>
+    invoke<PinnedSummary>("pinned_summary", { slot, peerId }),
+  messagesAround: (peerId: number, messageId: number, limit = 50, slot = currentAccountSlot) =>
+    invoke<Message[]>("messages_around", { slot, peerId, messageId, limit }),
   /** `dropAuthor` forwards without the original sender ("без автора"). */
   forwardMessages: (fromPeerId: number, ids: number[], toPeerId: number, dropAuthor: boolean, slot: string) =>
     invoke<ForwardResult>("forward_messages", { slot, fromPeerId, ids, toPeerId, dropAuthor }),

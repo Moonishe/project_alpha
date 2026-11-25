@@ -39,7 +39,7 @@
   import { saveSettings, settings as prefs } from "../lib/settings.svelte";
   import { patchIn, liftIn } from "../lib/dialogBatch";
   import { forgetMediaUrls } from "../lib/ipc";
-  import { createPillSpring } from "../lib/liquidGlass";
+  import { createPillSpring, squish } from "../lib/liquidGlass";
   import { applyTheme, savedTheme, type Theme } from "../lib/theme";
   import type { Contact, Folder, FoundChat, FoundMessage } from "../lib/ipc";
   import Confirm from "../lib/Confirm.svelte";
@@ -110,14 +110,20 @@
 
   const DRAFTS_KEY = "oxigram.drafts";
   /** How many chats from the top get their history fetched ahead of time. */
-  const PREFETCH_CHATS = 10;
+  const PREFETCH_CHATS = 4;
+  /** Initial delay before background prefetching starts, avoiding startup bursts. */
+  const PREFETCH_INITIAL_DELAY_MS = 1800;
+  /** Pause between sequential prefetch requests. */
+  const PREFETCH_STAGGER_MS = 450;
   /** Matches the first page a chat loads when opened. */
   const PREFETCH_PAGE = 50;
   let destroyed = false;
   let unsubscribeEvents: (() => void) | null = null;
+  let prefetchWaitCancel: (() => void) | null = null;
   const menuOwner = Symbol("Main");
   onDestroy(() => {
     destroyed = true;
+    cancelPrefetchWait();
     unsubscribeEvents?.();
     unsubscribeEvents = null;
     closeMenu();
@@ -965,6 +971,38 @@
     prefetch();
   }
 
+  function cancelPrefetchWait() {
+    prefetchWaitCancel?.();
+    prefetchWaitCancel = null;
+  }
+
+  function waitPrefetch(ms: number, job: ReturnType<typeof startAccountJob>): Promise<boolean> {
+    if (destroyed || !accountJobIsCurrent(job)) return Promise.resolve(false);
+    if (ms <= 0) return Promise.resolve(true);
+    cancelPrefetchWait();
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        if (prefetchWaitCancel === abort) prefetchWaitCancel = null;
+        resolve(!destroyed && accountJobIsCurrent(job));
+      }, ms);
+      const abort = () => {
+        clearTimeout(timer);
+        if (prefetchWaitCancel === abort) prefetchWaitCancel = null;
+        resolve(false);
+      };
+      prefetchWaitCancel = abort;
+    });
+  }
+
+  function isFloodWaitError(err: unknown): boolean {
+    if (errorCode(err) === "FLOOD_WAIT") return true;
+    if (err && typeof err === "object") {
+      const e = err as { code?: unknown; waitSeconds?: unknown };
+      if (e.code === "FLOOD_WAIT" || e.waitSeconds != null) return true;
+    }
+    return false;
+  }
+
   /**
    * Warms the message cache of the chats at the top of the list, one at a
    * time in the background, so opening them shows messages at once instead
@@ -974,11 +1012,16 @@
     if (destroyed || !prefs.prefetchChats) return;
     const job = startAccountJob(activeSlot);
     const top = dialogs.filter((dialog) => !dialog.archived).slice(0, PREFETCH_CHATS);
-    for (const dialog of top) {
+    if (top.length === 0) return;
+    if (top.length > 1 && !(await waitPrefetch(PREFETCH_INITIAL_DELAY_MS, job))) return;
+    for (let i = 0; i < top.length; i += 1) {
       if (destroyed || !accountJobIsCurrent(job)) return;
+      if (i > 0 && !(await waitPrefetch(PREFETCH_STAGGER_MS, job))) return;
+      const dialog = top[i];
       try {
         await api.prefetchHistory(dialog.id, PREFETCH_PAGE, activeSlot);
-      } catch {
+      } catch (err) {
+        if (isFloodWaitError(err)) return;
         return; // Offline or rate-limited: opening a chat loads it anyway.
       }
     }
@@ -1027,6 +1070,7 @@
 
   /** Drops every account-owned overlay/job target along with the list. */
   function resetForAccountChange() {
+    cancelPrefetchWait();
     pageGen++;
     resyncId = 0;
     pendingDepth = 0;
@@ -1781,6 +1825,10 @@
           {onread}
           {onsent}
           oninfo={toggleInfo}
+          onclean={() => {
+            cleanerPeerId = active.id;
+            cleanerOpen = true;
+          }}
           onforward={(ids) => (forwarding = { from: active.id, ids })}
           onopenchat={openChat}
           initialDraft={drafts[`${activeSlot}:${active.id}`] ?? ""}
@@ -1803,12 +1851,18 @@
             <button
               type="button"
               class="empty-action"
+              use:squish={{ dragPull: true, scale: 0.95 }}
               onclick={() => (quickSwitcherOpen = true)}
             >
               <Icon name="command" size={16} />
               <span>Быстрый переход (Ctrl+/)</span>
             </button>
-            <button type="button" class="empty-action" onclick={openSaved}>
+            <button
+              type="button"
+              class="empty-action"
+              use:squish={{ dragPull: true, scale: 0.95 }}
+              onclick={openSaved}
+            >
               <Icon name="bookmark" size={16} />
               <span>Избранное</span>
             </button>
@@ -1816,6 +1870,7 @@
               type="button"
               class="empty-action"
               aria-label="Открыть настройки"
+              use:squish={{ dragPull: true, scale: 0.95 }}
               onclick={() => openOverlay("settings")}
             >
               <Icon name="settings" size={16} />
@@ -1896,6 +1951,7 @@
         aria-checked={theme === "dark"}
         aria-label="Ночной режим"
         title="Ночной режим"
+        use:squish={{ dragPull: true, scale: 0.95 }}
         onclick={toggleTheme}
       >
         {#if theme === "dark"}
@@ -1916,6 +1972,7 @@
           class:offline={!account.online}
           role="button"
           tabindex="0"
+          use:squish={{ dragPull: true, scale: 0.95 }}
           onclick={() => switchAccount(account)}
           onkeydown={(event) => {
             if (event.key === "Enter" || event.key === " ") {
@@ -1957,7 +2014,7 @@
           >
         </div>
       {/each}
-      <button class="add-account" onclick={addAccount}>
+      <button class="add-account" use:squish={{ dragPull: true, scale: 0.95 }} onclick={addAccount}>
         <Icon name="plus" size={18} strokeWidth={1.8} class="menu-ico" />
         <span>Добавить аккаунт</span>
       </button>
@@ -1977,7 +2034,7 @@
       }}
     >
       <span
-        class="drawer-nav-pill glass-surface"
+        class="drawer-nav-pill"
         class:visible={hoveredNavEl !== null}
         bind:this={drawerNavPillEl}
         aria-hidden="true"
@@ -1985,6 +2042,7 @@
       <button
         type="button"
         class="drawer-nav-item"
+        use:squish={{ dragPull: true, scale: 0.95 }}
         onpointerenter={(e) => hoverNavItem(e.currentTarget)}
         onfocusin={(e) => hoverNavItem(e.currentTarget)}
         onclick={() => {
@@ -1999,6 +2057,7 @@
       <button
         type="button"
         class="drawer-nav-item"
+        use:squish={{ dragPull: true, scale: 0.95 }}
         onpointerenter={(e) => hoverNavItem(e.currentTarget)}
         onfocusin={(e) => hoverNavItem(e.currentTarget)}
         onclick={openSaved}
@@ -2009,6 +2068,7 @@
       <button
         type="button"
         class="drawer-nav-item"
+        use:squish={{ dragPull: true, scale: 0.95 }}
         onpointerenter={(e) => hoverNavItem(e.currentTarget)}
         onfocusin={(e) => hoverNavItem(e.currentTarget)}
         onclick={() => {
@@ -2022,6 +2082,7 @@
       <button
         type="button"
         class="drawer-nav-item"
+        use:squish={{ dragPull: true, scale: 0.95 }}
         onpointerenter={(e) => hoverNavItem(e.currentTarget)}
         onfocusin={(e) => hoverNavItem(e.currentTarget)}
         onclick={() => {
@@ -2039,6 +2100,7 @@
         <button
           type="button"
           class="settings-btn"
+          use:squish={{ dragPull: true, scale: 0.95 }}
           onclick={() => {
             openOverlay("settings");
           }}
@@ -2051,24 +2113,12 @@
           class="saver-icon-btn"
           aria-label="Экономия памяти"
           title="Экономия памяти"
+          use:squish={{ dragPull: true, scale: 0.95 }}
           onclick={() => {
             openOverlay("saver");
           }}
         >
           <Icon name="cpu" size={18} strokeWidth={1.8} class="menu-ico" />
-        </button>
-        <button
-          type="button"
-          class="cleaner-icon-btn"
-          aria-label="Очистка сообщений"
-          title="Очистка сообщений"
-          onclick={() => {
-            closeOverlays();
-            cleanerPeerId = null;
-            cleanerOpen = true;
-          }}
-        >
-          <Icon name="trash-chat" size={18} strokeWidth={1.8} class="menu-ico" />
         </button>
       </div>
       <span class="version dim"><Logo size={18} /> Oxigram {version}</span>
@@ -2392,6 +2442,14 @@
     flex-direction: column;
     overflow-y: auto;
     border-radius: var(--radius-card);
+    background: color-mix(in srgb, var(--glass-bg-elevated) 92%, var(--glass-panel-solid));
+    backdrop-filter: blur(26px) saturate(1.9);
+    -webkit-backdrop-filter: blur(26px) saturate(1.9);
+    border: 1px solid var(--contour-edge);
+    box-shadow:
+      var(--glass-shadow),
+      inset 0 1px 0 var(--contour-top),
+      inset 0 0 0 1px color-mix(in srgb, var(--contour-top) 22%, transparent);
     animation: drawer-in 220ms var(--ease-out-expo) both;
   }
 
@@ -2434,7 +2492,7 @@
     border-radius: var(--radius-pill);
     background: var(--bg-input);
     color: var(--text);
-    transition: background-color 160ms ease, transform 140ms var(--ease-out-expo);
+    transition: background-color 160ms ease;
   }
 
   .drawer .theme-pill:hover {
@@ -2597,6 +2655,11 @@
     left: 0;
     top: 0;
     border-radius: 12px;
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--contour-edge));
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, var(--contour-top) 72%, transparent),
+      0 4px 14px color-mix(in srgb, var(--accent) 12%, transparent);
     pointer-events: none;
     opacity: 0;
     transition: opacity 150ms ease;
@@ -2646,8 +2709,7 @@
     background: var(--bg-hover);
   }
 
-  .drawer .saver-icon-btn,
-  .drawer .cleaner-icon-btn {
+  .drawer .saver-icon-btn {
     flex: none;
     width: 40px;
     height: 40px;
@@ -2657,8 +2719,7 @@
     background: var(--bg-input);
   }
 
-  .drawer .saver-icon-btn:hover,
-  .drawer .cleaner-icon-btn:hover {
+  .drawer .saver-icon-btn:hover {
     background: var(--bg-hover);
   }
 

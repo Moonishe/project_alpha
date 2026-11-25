@@ -255,4 +255,47 @@ describe("liquidGlass spring physics", () => {
     expect(vPill.style.transform).toBe("translate3d(6.00px, 20.00px, 0)");
     ySpring.destroy();
   });
+
+  it("applies directional volume-preserving jelly stretch on horizontal vs vertical drag", () => {
+    const parseScales = (transform: string): { sx: number; sy: number } => {
+      const sxMatch = transform.match(/scaleX\(([\d.]+)\)/);
+      const syMatch = transform.match(/scaleY\(([\d.]+)\)/);
+      if (!sxMatch || !syMatch) {
+        throw new Error(`Expected scaleX/scaleY in "${transform}"`);
+      }
+      return { sx: Number(sxMatch[1]), sy: Number(syMatch[1]) };
+    };
+
+    // Horizontal pull: scaleX stretches (> 1, target up to 1.07) while scaleY squashes toward 0.94
+    const nodeH = makeMockElement();
+    const hHandle = squish(nodeH as unknown as HTMLElement, { dragPull: true });
+    nodeH.dispatch("pointerdown", { clientX: 0, clientY: 0 });
+    nodeH.dispatch("pointermove", { clientX: 120, clientY: 0 });
+    vi.advanceTimersByTime(1000);
+    const hScales = parseScales(nodeH.style.transform);
+    expect(hScales.sx).toBeGreaterThan(1.02);
+    expect(hScales.sx).toBeLessThanOrEqual(1.071);
+    expect(hScales.sy).toBeLessThan(0.98);
+    expect(hScales.sy).toBeGreaterThanOrEqual(0.939);
+    nodeH.dispatch("pointerup", { clientX: 120, clientY: 0 });
+    vi.advanceTimersByTime(2000);
+    expect(nodeH.style.transform).toBe("");
+    hHandle.destroy();
+
+    // Vertical pull: scaleY stretches (> 1, target up to 1.07) while scaleX squashes toward 0.94
+    const nodeV = makeMockElement();
+    const vHandle = squish(nodeV as unknown as HTMLElement, { dragPull: true });
+    nodeV.dispatch("pointerdown", { clientX: 0, clientY: 0 });
+    nodeV.dispatch("pointermove", { clientX: 0, clientY: 120 });
+    vi.advanceTimersByTime(1000);
+    const vScales = parseScales(nodeV.style.transform);
+    expect(vScales.sy).toBeGreaterThan(1.02);
+    expect(vScales.sy).toBeLessThanOrEqual(1.071);
+    expect(vScales.sx).toBeLessThan(0.98);
+    expect(vScales.sx).toBeGreaterThanOrEqual(0.939);
+    nodeV.dispatch("pointerup", { clientX: 0, clientY: 120 });
+    vi.advanceTimersByTime(2000);
+    expect(nodeV.style.transform).toBe("");
+    vHandle.destroy();
+  });
 });

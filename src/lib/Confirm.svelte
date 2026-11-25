@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import Icon from "./Icon.svelte";
+  import { floatingWindow } from "./floatingWindow";
+  import { squish } from "./liquidGlass";
 
   let {
     title,
@@ -64,7 +66,7 @@
     if (!box) return;
     const items = [
       ...box.querySelectorAll<HTMLElement>(
-        'button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), [href]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
+        'button:not([disabled]):not([tabindex="-1"]):not(.ox-fw-zoom-btn):not(.ox-fw-zoom-val), input:not([disabled]):not([tabindex="-1"]), [href]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
       ),
     ];
     if (items.length === 0) {
@@ -100,7 +102,15 @@
 
 <div class="confirm">
   <button type="button" class="backdrop" onclick={cancel} disabled={busy} tabindex="-1" aria-hidden="true"></button>
-  <div class="box glass-panel" role="alertdialog" aria-modal="true" aria-label={title} tabindex="-1" bind:this={box}>
+  <div
+    class="box glass-panel"
+    role="alertdialog"
+    aria-modal="true"
+    aria-label={title}
+    tabindex="-1"
+    bind:this={box}
+    use:floatingWindow={{ key: "confirm", minWidth: 300, minHeight: 160 }}
+  >
     <header class="confirm-head">
       <h2>{title}</h2>
       <button
@@ -110,6 +120,7 @@
         tabindex="-1"
         disabled={busy}
         onclick={cancel}
+        use:squish={{ dragPull: true, scale: 0.94 }}
       >
         <Icon name="close" size={16} />
       </button>
@@ -119,13 +130,21 @@
       <label class="check"><input type="checkbox" bind:checked disabled={busy} /> {checkbox}</label>
     {/if}
     <div class="actions">
-      <button type="button" class="ghost" bind:this={cancelButton} onclick={cancel} disabled={busy}>Отмена</button>
+      <button
+        type="button"
+        class="ghost"
+        bind:this={cancelButton}
+        onclick={cancel}
+        disabled={busy}
+        use:squish={{ dragPull: true, scale: 0.94 }}
+      >Отмена</button>
       <button
         type="button"
         class={tone === "primary" ? "primary" : "danger"}
         onclick={confirm}
         disabled={busy}
         aria-busy={busy}
+        use:squish={{ dragPull: true, scale: 0.94 }}
       >{confirmLabel}</button>
     </div>
   </div>

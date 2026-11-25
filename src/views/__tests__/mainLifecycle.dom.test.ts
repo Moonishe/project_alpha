@@ -115,11 +115,61 @@ describe("Main after unmount", () => {
   it("prefetches top dialogs via prefetch_history instead of history", async () => {
     const view = mountMain();
     await settle();
+    expect(callsOf("prefetch_history")).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(1800);
+    await settle();
+    expect(callsOf("prefetch_history")).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(450);
+    await settle();
 
     const prefetchCalls = callsOf("prefetch_history");
     expect(prefetchCalls).toHaveLength(2);
     expect(prefetchCalls.map((call) => (call.args[0] as { peerId: number }).peerId)).toEqual([7, 9]);
     expect(callsOf("history")).toHaveLength(0);
+    view.unmount();
+  });
+
+  it("aborts prefetch() immediately on FLOOD_WAIT without hitting remaining chats", async () => {
+    const dialogs = [
+      makeDialog({ id: 7, title: "Alice" }),
+      makeDialog({ id: 9, title: "Bob" }),
+      makeDialog({ id: 11, title: "Carol" }),
+      makeDialog({ id: 13, title: "Dave" }),
+      makeDialog({ id: 15, title: "Eve" }),
+    ];
+    stubCommand("cached_dialogs", () => dialogs);
+    stubCommand("load_dialogs", () => ({ dialogs, done: true, start: 0, resync_id: 1 }));
+    stubCommand("folders", () => []);
+    stubCommand("accounts_list", () => []);
+    stubCommand("set_active_chat", () => undefined);
+    stubCommand("set_unread", () => undefined);
+    let attempts = 0;
+    stubCommand("prefetch_history", () => {
+      attempts += 1;
+      if (attempts === 2) {
+        throw { code: "FLOOD_WAIT", message: "FLOOD_WAIT_30", waitSeconds: 30 };
+      }
+      return undefined;
+    });
+
+    const view = render(Main, { props: { me, onstate: vi.fn() } });
+    await settle();
+    expect(callsOf("prefetch_history")).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(1800);
+    await settle();
+    expect(callsOf("prefetch_history")).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(450);
+    await settle();
+    expect(callsOf("prefetch_history")).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(3000);
+    await settle();
+    expect(callsOf("prefetch_history")).toHaveLength(2);
+    expect(callsOf("prefetch_history").map((c) => (c.args[0] as { peerId: number }).peerId)).toEqual([7, 9]);
     view.unmount();
   });
 
@@ -244,16 +294,29 @@ describe("Main after unmount", () => {
 });
 
 describe("Main drawer & cleaner", () => {
-  it("#8 clicking .cleaner-icon-btn in the drawer footer opens MessageCleanerModal", async () => {
+  it("#8 removes .cleaner-icon-btn from the drawer footer and opens MessageCleanerModal from Chat header", async () => {
     const view = mountMain();
     await settle();
 
     await fireEvent.click(screen.getByRole("button", { name: "Меню" }));
     await settle();
 
-    const cleanerBtn = document.querySelector<HTMLButtonElement>(".drawer .cleaner-icon-btn");
-    expect(cleanerBtn).not.toBeNull();
-    cleanerBtn!.click();
+    expect(document.querySelector(".drawer .cleaner-icon-btn")).toBeNull();
+
+    // Close drawer, open a chat, and trigger MessageCleanerModal from Chat's header.
+    await fireEvent.click(document.querySelector<HTMLElement>(".backdrop")!);
+    await settle();
+
+    const aliceRow = [...document.querySelectorAll<HTMLButtonElement>("button.dialog")].find((b) =>
+      b.textContent?.includes("Alice"),
+    );
+    expect(aliceRow).toBeDefined();
+    await fireEvent.click(aliceRow!);
+    await settle();
+
+    const headerCleanerBtn = document.querySelector<HTMLButtonElement>(".chat header .cleaner-icon-btn");
+    expect(headerCleanerBtn).not.toBeNull();
+    headerCleanerBtn!.click();
     await settle();
 
     const modal = document.querySelector<HTMLElement>('[role="dialog"][aria-label="Очистка сообщений"]');

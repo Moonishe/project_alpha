@@ -2,6 +2,8 @@
   import { onMount } from "svelte";
   import { dialogTitle, type Dialog } from "./ipc";
   import Avatar from "./Avatar.svelte";
+  import { floatingWindow } from "./floatingWindow";
+  import { squish } from "./liquidGlass";
 
   let {
     dialogs,
@@ -83,8 +85,18 @@
 
 <div class="picker">
   <button type="button" class="backdrop" aria-label="Закрыть" onclick={onclose}></button>
-  <div class="box glass-panel" role="dialog" aria-modal="true" aria-label="Переслать" tabindex="-1" bind:this={box}>
-    <h2>Переслать</h2>
+  <div
+    class="box glass-panel"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Переслать"
+    tabindex="-1"
+    bind:this={box}
+    use:floatingWindow={{ key: "forward-picker", minWidth: 340, minHeight: 320 }}
+  >
+    <header class="picker-head" data-window-drag>
+      <h2>Переслать</h2>
+    </header>
     <input
       bind:this={input}
       bind:value={query}
@@ -99,7 +111,12 @@
     </label>
     <div class="list">
       {#each shown as dialog (dialog.id)}
-        <button type="button" class="row" onclick={() => onpick(dialog, dropAuthor)}>
+        <button
+          type="button"
+          class="row"
+          onclick={() => onpick(dialog, dropAuthor)}
+          use:squish={{ dragPull: true, scale: 0.94 }}
+        >
           <Avatar
             peerId={dialog.id}
             photoId={dialog.photoId}
@@ -147,6 +164,13 @@
     padding: 20px 14px 12px;
     border-radius: var(--radius-card, 22px);
     overflow: hidden;
+  }
+
+  .picker-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
   }
 
   h2 {

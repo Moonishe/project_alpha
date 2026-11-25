@@ -137,6 +137,7 @@
     type Message,
     type MessageReactionEntry,
     type MessageTechnicalDetails,
+    type PinnedSummary,
     type ReadParticipant,
     type Revision,
     type TypingAction,
@@ -206,6 +207,7 @@
     jumpTo = null,
     onjumped,
     appSettings = null,
+    onclean,
   }: {
     /** Live app settings from Main; null keeps the open() snapshot. */
     appSettings?: AppSettings | null;
@@ -230,6 +232,7 @@
     onread: (peerId: number) => void;
     onsent: (message: Message) => void;
     oninfo: () => void;
+    onclean?: () => void;
   } = $props();
 
   const PAGE = 50;
@@ -1223,6 +1226,9 @@
       resolveLinkGuard(false);
       linkAuditModal = null;
       pinsDrawerOpen = false;
+      serverPinnedTotal = 0;
+      clearRevealShowTimer();
+      clearFloodRetryTimer();
       dateJumpOpen = false;
       dateJumpCustom = "";
       composerHasSelection = false;
@@ -1986,6 +1992,15 @@
 
   type RevealState = { id: number; loading: boolean; error: string };
   let revealState = $state.raw<RevealState | null>(null);
+  let revealShowTimer: ReturnType<typeof setTimeout> | null = null;
+  let revealSeq = 0;
+
+  function clearRevealShowTimer() {
+    if (revealShowTimer !== null) {
+      clearTimeout(revealShowTimer);
+      revealShowTimer = null;
+    }
+  }
 
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let flashEl: HTMLElement | null = null;
@@ -2015,22 +2030,17 @@
     return true;
   }
 
-  /** Reveals a loaded message or pages back to it, with an honest Retry state. */
+  /** Reveals a loaded message or jumps/pages back to it, with an honest Retry state. */
   async function revealMessage(id: number) {
     const job = startAccountJob(accountSlot);
     if (!jobLive(job)) return;
+    const seq = ++revealSeq;
+    clearRevealShowTimer();
     const state: RevealState = { id, loading: true, error: "" };
-    revealState = state;
-    try {
-      while (jobLive(job) && !messages.some((message) => message.id === id) && !reachedStart) {
-        const previousFirst = messages[0]?.id;
-        await revocablePromise(loadOlder());
-        if (!jobLive(job) || revealState !== state) return;
-        if (!messages.some((message) => message.id === id) && messages[0]?.id === previousFirst && !reachedStart) {
-          break; // A shared/already-finished page made no progress: do not spin.
-        }
-      }
-      if (!jobLive(job) || revealState !== state) return;
+    let bannerShown = false;
+    const isCurrent = () => jobLive(job) && seq === revealSeq && (!bannerShown || revealState === state);
+
+    const scrollToTarget = () => {
       // The target can be the 2nd+ photo of an album: the row key is the first
       // part's id, so match any part, not only the key (T3.2).
       const targetIndex = items.findIndex(
@@ -2045,7 +2055,7 @@
       // element and onscroll() re-windows around the live scrollTop.
       winTop = Math.max(0, layout.cum[targetIndex]);
       flushSync();
-      if (!jobLive(job) || revealState !== state) {
+      if (!isCurrent()) {
         // The reveal was superseded while the re-window flushed: put the
         // window back where the user actually is, or the aborted jump would
         // leave the list rendered around a target nobody asked to see.
@@ -2059,10 +2069,62 @@
       } else {
         revealState = { ...state, loading: false, error: "Сообщение не найдено в доступной истории." };
       }
+    };
+
+    if (messages.some((message) => message.id === id)) {
+      revealState = null;
+      scrollToTarget();
+      return;
+    }
+
+    revealShowTimer = setTimeout(() => {
+      revealShowTimer = null;
+      if (jobLive(job) && seq === revealSeq) {
+        bannerShown = true;
+        revealState = state;
+      }
+    }, 250);
+
+    try {
+      let aroundLoaded = false;
+      try {
+        const aroundRaw = await revocablePromise(api.messagesAround(peerId, id, PAGE, accountSlot));
+        if (!isCurrent()) return;
+        if (Array.isArray(aroundRaw) && aroundRaw.length > 0) {
+          aroundLoaded = true;
+          const around = [...aroundRaw].reverse();
+          const mergedMap = new Map<number, Message>();
+          for (const m of messages) mergedMap.set(m.id, m);
+          for (const m of around) {
+            const prev = mergedMap.get(m.id);
+            mergedMap.set(m.id, prev ? mergeEditedMessage(prev, m) : m);
+          }
+          messages = [...mergedMap.values()].sort((a, b) => a.id - b.id);
+        }
+      } catch {
+        // Fall back to paging older history when messages_around is unavailable or fails.
+      }
+
+      if (!aroundLoaded) {
+        while (isCurrent() && !messages.some((message) => message.id === id) && !reachedStart) {
+          const previousFirst = messages[0]?.id;
+          await revocablePromise(loadOlder());
+          if (!isCurrent()) return;
+          if (!messages.some((message) => message.id === id) && messages[0]?.id === previousFirst && !reachedStart) {
+            break; // A shared/already-finished page made no progress: do not spin.
+          }
+        }
+      }
+      if (!isCurrent()) return;
+      clearRevealShowTimer();
+      scrollToTarget();
     } catch (err) {
-      if (jobLive(job) && revealState === state) {
+      if (seq === revealSeq) clearRevealShowTimer();
+      if (isCurrent()) {
         revealState = { ...state, loading: false, error: describeError(err) };
       }
+    } finally {
+      if (seq === revealSeq) clearRevealShowTimer();
     }
   }
 
@@ -2602,6 +2664,7 @@
   let pinnedHidden = $state(false);
   let localPins = $state.raw<LocalMessagePin[]>([]);
   let serverPins = $state.raw<Message[]>([]);
+  let serverPinnedTotal = $state(0);
   let serverPinnedComplete = $state(false);
   let pinsDrawerOpen = $state(false);
   let pinsDrawerLoading = $state(false);
@@ -2618,9 +2681,17 @@
       serverPinnedComplete,
     ),
   );
-  const totalPinBadgeCount = $derived(
-    mergedPins.length > 0 ? mergedPins.length : Math.max(localPins.length, pinned ? 1 : 0),
-  );
+  const localOnlyPinCount = $derived.by(() => {
+    let count = 0;
+    for (const id of localPinnedIds) {
+      if (!serverPinById.has(id)) count += 1;
+    }
+    return count;
+  });
+  const totalPinBadgeCount = $derived.by(() => {
+    const best = Math.max(mergedPins.length, serverPinnedTotal + localOnlyPinCount);
+    return best > 0 ? best : pinned ? 1 : 0;
+  });
 
   function pickNewestPinned(
     serverPin: Message | null,
@@ -2642,20 +2713,37 @@
     return bestLocalAt >= serverPin.date ? bestLocal : serverPin;
   }
 
+  async function fetchServerPinnedSummary(): Promise<PinnedSummary> {
+    try {
+      const summary = await api.pinnedSummary(peerId, accountSlot);
+      if (summary && typeof summary === "object" && typeof summary.total === "number") {
+        return summary;
+      }
+    } catch {
+      // Older backends or unit test mocks without pinned_summary fall back to sharedMedia.
+    }
+    const list = await api.sharedMedia(peerId, "pinned", null, 1, accountSlot);
+    return { total: list.length, latest: list[0] ?? null };
+  }
+
   function loadPinned(job = startAccountJob(accountSlot)) {
     if (!jobLive(job)) return;
     Promise.allSettled([
-      api.sharedMedia(peerId, "pinned", null, 1, accountSlot),
+      fetchServerPinnedSummary(),
       api.listLocalMessagePins(peerId, accountSlot),
     ]).then(
       revocable(([serverRes, localRes]) => {
         if (!jobLive(job)) return;
         if (serverRes.status === "fulfilled") {
-          if (serverRes.value.length === 0) {
+          const total = Math.max(0, serverRes.value.total ?? 0);
+          const latest = serverRes.value.latest ?? null;
+          serverPinnedTotal = total;
+          if (total === 0 && !latest) {
             serverPins = [];
             serverPinnedComplete = true;
           } else if (!pinsDrawerOpen && serverPins.length === 0) {
-            serverPins = serverRes.value;
+            serverPins = latest ? [latest] : [];
+            serverPinnedComplete = total <= (latest ? 1 : 0);
           }
         }
         if (localRes.status === "fulfilled") {
@@ -2664,7 +2752,7 @@
         if (serverRes.status === "fulfilled" || localRes.status === "fulfilled") {
           const serverCandidate =
             serverRes.status === "fulfilled"
-              ? (serverRes.value[0] ?? null)
+              ? (serverRes.value.latest ?? serverPins[0] ?? null)
               : (serverPins[0] ?? null);
           const nextPinned = pickNewestPinned(serverCandidate, localPins);
           pinned = nextPinned;
@@ -2701,6 +2789,9 @@
         serverPins = [...serverPins, ...serverPage.filter((m) => !existing.has(m.id))];
       }
       serverPinnedComplete = serverPage.length < 20;
+      serverPinnedTotal = serverPinnedComplete
+        ? serverPins.length
+        : Math.max(serverPinnedTotal, serverPins.length);
       const nextPinned = pickNewestPinned(serverPins[0] ?? null, localPins);
       pinned = nextPinned;
       setPinnedCache(`${accountSlot}:${peerId}`, nextPinned);
@@ -2813,11 +2904,15 @@
       await api.pinMessage(peerId, message.id, pin, accountSlot);
       if (!jobLive(job)) return;
       if (pin) {
+        const alreadyKnown = serverPinById.has(message.id);
         serverPins = [message, ...serverPins.filter((m) => m.id !== message.id)];
+        if (!alreadyKnown) serverPinnedTotal += 1;
         pinned = message;
         setPinnedCache(`${accountSlot}:${peerId}`, message);
       } else {
+        const wasKnown = serverPinById.has(message.id);
         serverPins = serverPins.filter((m) => m.id !== message.id);
+        if (wasKnown) serverPinnedTotal = Math.max(0, serverPinnedTotal - 1);
         const nextPinned = pickNewestPinned(serverPins[0] ?? null, localPins);
         pinned = nextPinned;
         setPinnedCache(`${accountSlot}:${peerId}`, nextPinned);
@@ -3206,6 +3301,8 @@
     closeMenuForOwner(menuOwner);
     if (draftTimer !== null) clearTimeout(draftTimer);
     draftTimer = null;
+    clearRevealShowTimer();
+    clearFloodRetryTimer();
     if (reactionBurstTimer !== null) {
       clearTimeout(reactionBurstTimer);
       reactionBurstTimer = null;
@@ -3250,6 +3347,7 @@
     audio = {};
     activeAudioId = null;
     serverPins = [];
+    serverPinnedTotal = 0;
     localPins = [];
     searchResults = [];
     saves = {};
@@ -3334,10 +3432,38 @@
     setShowSeconds(prefs.showSeconds);
   }
 
+  let floodRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let floodRetryUsed = false;
+
+  function clearFloodRetryTimer() {
+    if (floodRetryTimer !== null) {
+      clearTimeout(floodRetryTimer);
+      floodRetryTimer = null;
+    }
+  }
+
+  function floodWaitSecondsFromError(err: unknown): number {
+    if (typeof err === "object" && err !== null) {
+      const rec = err as { code?: unknown; waitSeconds?: unknown; message?: unknown };
+      const isFloodCode = rec.code === "FLOOD_WAIT" || rec.code === "FLOOD_PREMIUM_WAIT";
+      const hasWait = typeof rec.waitSeconds === "number" && Number.isFinite(rec.waitSeconds) && rec.waitSeconds > 0;
+      if (hasWait && (isFloodCode || !("code" in err) || rec.code === undefined || rec.code === null || typeof rec.code === "string")) {
+        return rec.waitSeconds as number;
+      }
+      if (isFloodCode && typeof rec.message === "string") {
+        const m = /FLOOD_(?:PREMIUM_)?WAIT[_\s:]*(\d+)/i.exec(rec.message);
+        if (m) return Number(m[1]);
+      }
+    }
+    return 0;
+  }
+
   function open() {
     closeMenuForOwner(menuOwner);
     const job = startAccountJob(accountSlot);
     if (!jobLive(job)) return;
+    floodRetryUsed = false;
+    clearFloodRetryTimer();
     loadPinned(job);
     if (!jobLive(job)) return;
     api.allowedReactions(peerId, accountSlot).then(
@@ -3387,6 +3513,7 @@
 
     const loadFresh = () => {
       if (!jobLive(job)) return;
+      clearFloodRetryTimer();
       liveEditedIds = new Set();
       headRefreshPending = true;
       if (scroller && messages.length > 0) headScroll = { top: scroller.scrollTop, moved: false };
@@ -3434,11 +3561,22 @@
           }
         }),
         revocable((err) => {
-          if (jobLive(job)) {
-            error = describeError(err);
-            headScroll = null;
-            loading = false;
+          if (!jobLive(job)) return;
+          headScroll = null;
+          const waitSec = floodWaitSecondsFromError(err);
+          if (!floodRetryUsed && waitSec > 0 && (messages.length > 0 || waitSec <= 30)) {
+            floodRetryUsed = true;
+            headRefreshPending = false;
+            if (messages.length > 0) loading = false;
+            floodRetryTimer = setTimeout(() => {
+              floodRetryTimer = null;
+              if (jobLive(job)) loadFresh();
+            }, (waitSec + 1) * 1000);
+            return;
           }
+          error = describeError(err);
+          headRefreshPending = false;
+          loading = false;
         }),
       );
     };
@@ -4757,7 +4895,7 @@
         reactionBurst?.emoji === reaction.emoji}
       title={tip}
       disabled={reaction.emoji === "" || reaction.emoji === PAID}
-      use:squish={{ scale: 0.94, disabled: reaction.emoji === "" || reaction.emoji === PAID }}
+      use:squish={{ dragPull: true, scale: 0.92, disabled: reaction.emoji === "" || reaction.emoji === PAID }}
       onclick={() => react(reactTarget, reaction.emoji)}
       ><span class="react-glyph"
         >{#if reaction.emoji.startsWith(CUSTOM)}<CustomEmoji
@@ -5016,7 +5154,7 @@
       </div>
     {/if}
     <header class="glass-surface" class:hidden={selecting}>
-      <button class="peer" onclick={oninfo} aria-label="Информация о чате">
+      <button class="peer" use:squish={{ dragPull: true, scale: 0.93 }} onclick={oninfo} aria-label="Информация о чате">
         {#if !(dialog.kind === "user" && prefs.avatarInDm && prefs.hideDmHeaderAvatar)}
           <Avatar
             peerId={dialog.id}
@@ -5050,7 +5188,19 @@
           {/if}
         </span>
       </button>
-      <button class="search-btn" onclick={openSearch} aria-label="Поиск в чате">
+      {#if onclean}
+        <button
+          type="button"
+          class="header-icon-btn cleaner-icon-btn"
+          use:squish={{ dragPull: true, scale: 0.9 }}
+          onclick={() => onclean?.()}
+          aria-label="Очистка сообщений"
+          title="Очистка сообщений в этом чате"
+        >
+          <Icon name="trash-chat" size={18} />
+        </button>
+      {/if}
+      <button class="header-icon-btn search-btn" use:squish={{ dragPull: true, scale: 0.93 }} onclick={openSearch} aria-label="Поиск в чате">
         <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
           <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4" />
         </svg>
@@ -5104,6 +5254,7 @@
         <span class="pin-accent" aria-hidden="true"></span>
         <button
           class="pin-body"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onclick={() => (pinned ? revealMessage(pinned.id) : void togglePinsDrawer())}
         >
           <span class="pin-title">{pinned ? "Закреплённое сообщение" : "Закреплённые у себя"}</span>
@@ -5115,12 +5266,14 @@
           class:active={pinsDrawerOpen}
           aria-expanded={pinsDrawerOpen}
           aria-label="Все закреплённые сообщения"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onclick={() => void togglePinsDrawer()}
         >
-          Все{#if totalPinBadgeCount > 0} ({totalPinBadgeCount}){/if}
+          Все{#if totalPinBadgeCount > 1}{` (${totalPinBadgeCount})`}{/if}
         </button>
         <button
           class="pin-x"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onclick={() => {
             pinnedHidden = true;
             pinsDrawerOpen = false;
@@ -5209,11 +5362,11 @@
 
     {#if revealState}
       <div class="reveal-state glass-surface" role={revealState.error ? "alert" : "status"}>
-        <span>{revealState.loading ? "Поиск сообщения…" : revealState.error}</span>
+        <span>{revealState.loading ? "Переход к сообщению…" : revealState.error}</span>
         {#if !revealState.loading}
           <button class="link" onclick={() => revealState && revealMessage(revealState.id)}>Повторить</button>
         {/if}
-        <button class="pin-x" onclick={() => (revealState = null)} aria-label="Закрыть"><Icon name="close" size={14} /></button>
+        <button class="pin-x" use:squish={{ dragPull: true, scale: 0.93 }} onclick={() => (revealState = null)} aria-label="Закрыть"><Icon name="close" size={14} /></button>
       </div>
     {/if}
 
@@ -5262,6 +5415,7 @@
           class="amp-play"
           aria-label={player.playing ? "Пауза" : "Воспроизвести"}
           disabled={player.loading}
+          use:squish={{ dragPull: true, scale: 0.93, disabled: player.loading }}
           onclick={() => toggleSound(msg)}
         >
           <Icon name={player.playing ? "pause" : "play"} size={15} />
@@ -5269,6 +5423,7 @@
         <button
           type="button"
           class="amp-label"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onclick={() => void revealMessage(msg.id)}
           title="Перейти к сообщению"
         >
@@ -5293,12 +5448,14 @@
           type="button"
           class="amp-speed"
           aria-label="Скорость воспроизведения"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onclick={cyclePlaybackRate}
         >{playbackRate}×</button>
         <button
           type="button"
           class="amp-close"
           aria-label="Закрыть плеер"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onclick={() => stopAudio()}
         ><Icon name="close" size={14} /></button>
       </div>
@@ -5312,6 +5469,7 @@
         class="floating-day glass-surface"
         data-day-key={floatingDayInfo.dayKey}
         aria-expanded={dateJumpOpen}
+        use:squish={{ dragPull: true, scale: 0.93 }}
         onclick={() => toggleDateJump()}
         onpointerenter={() => {
           floatingDayHovered = true;
@@ -5861,6 +6019,7 @@
               <button
                 type="button"
                 class="comments-btn"
+                use:squish={{ dragPull: true, scale: 0.93 }}
                 onclick={(event) => {
                   event.stopPropagation();
                   commentsPost = message;
@@ -6085,6 +6244,7 @@
           class="fb-btn"
           aria-label="Жирный"
           title="Жирный (Ctrl+B)"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onmousedown={(e) => e.preventDefault()}
           onclick={() => void wrapSelection("**")}
         ><Icon name="bold" size={14} /></button>
@@ -6093,6 +6253,7 @@
           class="fb-btn"
           aria-label="Курсив"
           title="Курсив (Ctrl+I)"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onmousedown={(e) => e.preventDefault()}
           onclick={() => void wrapSelection("__")}
         ><Icon name="italic" size={14} /></button>
@@ -6101,6 +6262,7 @@
           class="fb-btn"
           aria-label="Подчёркнутый"
           title="Подчёркнутый (Ctrl+U)"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onmousedown={(e) => e.preventDefault()}
           onclick={() => void wrapSelection("++")}
         ><Icon name="underline" size={14} /></button>
@@ -6109,6 +6271,7 @@
           class="fb-btn"
           aria-label="Зачёркнутый"
           title="Зачёркнутый (Ctrl+Shift+X)"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onmousedown={(e) => e.preventDefault()}
           onclick={() => void wrapSelection("~~")}
         ><Icon name="strike" size={14} /></button>
@@ -6117,6 +6280,7 @@
           class="fb-btn"
           aria-label="Моноширинный"
           title="Моноширинный (Ctrl+Shift+M)"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onmousedown={(e) => e.preventDefault()}
           onclick={() => void wrapSelection("`")}
         ><Icon name="code" size={14} /></button>
@@ -6125,6 +6289,7 @@
           class="fb-btn"
           aria-label="Скрытый"
           title="Скрытый (Ctrl+Shift+P)"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onmousedown={(e) => e.preventDefault()}
           onclick={() => void wrapSelection("||")}
         ><Icon name="spoiler" size={14} /></button>
@@ -6133,6 +6298,7 @@
           class="fb-btn"
           aria-label="Цитата"
           title="Цитата"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onmousedown={(e) => e.preventDefault()}
           onclick={() => void quoteSelection()}
         ><Icon name="quote" size={14} /></button>
@@ -6141,6 +6307,7 @@
           class="fb-btn"
           aria-label="Добавить ссылку"
           title="Добавить ссылку (Ctrl+K)"
+          use:squish={{ dragPull: true, scale: 0.93 }}
           onmousedown={(e) => e.preventDefault()}
           onclick={() => openLinkModal()}
         ><Icon name="link" size={14} /></button>
@@ -6148,7 +6315,7 @@
     {/if}
     <footer class:has-bar={editing || replyTo}>
       <div class="composer-pill glass-surface">
-        <button class="attach" onclick={() => fileInput?.click()} aria-label="Прикрепить файл" disabled={!!editing}>
+        <button class="attach" use:squish={{ dragPull: true, scale: 0.93, disabled: !!editing }} onclick={() => fileInput?.click()} aria-label="Прикрепить файл" disabled={!!editing}>
           <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
             <path
               fill="none"
@@ -6171,7 +6338,7 @@
             target.value = "";
           }}
         />
-        <button class="attach" onclick={() => (emojiOpen = !emojiOpen)} aria-label="Эмодзи">
+        <button class="attach" use:squish={{ dragPull: true, scale: 0.93 }} onclick={() => (emojiOpen = !emojiOpen)} aria-label="Эмодзи">
           <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
             <path
               fill="none"
@@ -7108,6 +7275,7 @@
     flex: none;
     display: flex;
     align-items: center;
+    gap: 4px;
     min-height: 52px;
     padding: 4px 10px;
     border-radius: 22px;
@@ -7115,6 +7283,7 @@
 
   .peer {
     min-width: 0;
+    margin-right: auto;
     display: flex;
     align-items: center;
     gap: 10px;
@@ -8826,22 +8995,32 @@
     text-align: center;
   }
 
+  .header-icon-btn,
+  .cleaner-icon-btn,
   .search-btn {
     flex: none;
-    width: 38px;
-    height: 38px;
-    margin-left: auto;
-    display: flex;
+    width: 34px;
+    height: 34px;
+    display: inline-flex;
     align-items: center;
     justify-content: center;
     padding: 0;
+    border: none;
     border-radius: 50%;
     background: transparent;
     color: var(--text-dim);
+    cursor: pointer;
+    transition:
+      background-color 150ms ease,
+      color 150ms ease,
+      box-shadow 150ms ease;
   }
 
+  .header-icon-btn:hover,
+  .cleaner-icon-btn:hover,
   .search-btn:hover {
-    background: var(--bg-hover);
+    background: color-mix(in srgb, currentColor 10%, transparent);
+    box-shadow: inset 0 0 0 1px var(--contour-edge);
     color: var(--text);
   }
 

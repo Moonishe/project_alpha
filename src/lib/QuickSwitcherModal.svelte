@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { dialogTitle, type AccountInfo, type Dialog, type Folder } from "./ipc";
-  import { createPillSpring } from "./liquidGlass";
+  import { createPillSpring, squish } from "./liquidGlass";
+  import { floatingWindow } from "./floatingWindow";
   import type { Theme } from "./theme";
   import Avatar from "./Avatar.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
@@ -417,8 +418,9 @@
     aria-label="Быстрый переход"
     tabindex="-1"
     bind:this={cardEl}
+    use:floatingWindow={{ key: "quick-switcher", minWidth: 400, minHeight: 300 }}
   >
-    <div class="qs-search">
+    <div class="qs-search" data-window-drag>
       <Icon name="search" size={18} class="qs-search-ico" />
       <input
         bind:this={inputEl}
@@ -451,6 +453,7 @@
           role="option"
           aria-selected={i === activeIndex}
           use:regItem={i}
+          use:squish={{ dragPull: true, scale: 0.94 }}
           onpointerenter={() => (activeIndex = i)}
           onclick={item.run}
         >

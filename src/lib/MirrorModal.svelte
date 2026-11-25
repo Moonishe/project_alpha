@@ -2,6 +2,8 @@
   import { onDestroy, onMount } from "svelte";
   import { api, type Dialog, type Message } from "./ipc";
   import Icon from "./Icon.svelte";
+  import { floatingWindow } from "./floatingWindow";
+  import { squish } from "./liquidGlass";
 
   let {
     dialogs,
@@ -269,10 +271,22 @@
 
 <div class="mirror-modal">
   <div class="backdrop" onclick={() => { if (!running) onclose(); }} role="presentation"></div>
-  <div class="panel glass-panel" role="dialog" aria-modal="true" aria-label="Зеркалирование чатов">
+  <div
+    class="panel glass-panel"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Зеркалирование чатов"
+    use:floatingWindow={{ key: "mirror", minWidth: 420, minHeight: 360 }}
+  >
     <header class="head">
       <h2>Зеркалирование чатов</h2>
-      <button type="button" class="close-btn" onclick={() => { stopMirror(); onclose(); }} aria-label="Закрыть">
+      <button
+        type="button"
+        class="close-btn"
+        use:squish={{ dragPull: true, scale: 0.94 }}
+        onclick={() => { stopMirror(); onclose(); }}
+        aria-label="Закрыть"
+      >
         <Icon name="close" size={16} />
       </button>
     </header>
@@ -327,12 +341,12 @@
     <div class="filters">
       <span class="filters-title">Типы сообщений:</span>
       <div class="filter-chips">
-        <label class="chip-check"><input type="checkbox" bind:checked={filterText} disabled={running} /> Текст</label>
-        <label class="chip-check"><input type="checkbox" bind:checked={filterPhoto} disabled={running} /> Фото</label>
-        <label class="chip-check"><input type="checkbox" bind:checked={filterVideo} disabled={running} /> Видео</label>
-        <label class="chip-check"><input type="checkbox" bind:checked={filterVoiceRound} disabled={running} /> Голос/Кружки</label>
-        <label class="chip-check"><input type="checkbox" bind:checked={filterStickerGif} disabled={running} /> Стикеры/GIF</label>
-        <label class="chip-check"><input type="checkbox" bind:checked={filterDocument} disabled={running} /> Файлы</label>
+        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" bind:checked={filterText} disabled={running} /> Текст</label>
+        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" bind:checked={filterPhoto} disabled={running} /> Фото</label>
+        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" bind:checked={filterVideo} disabled={running} /> Видео</label>
+        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" bind:checked={filterVoiceRound} disabled={running} /> Голос/Кружки</label>
+        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" bind:checked={filterStickerGif} disabled={running} /> Стикеры/GIF</label>
+        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" bind:checked={filterDocument} disabled={running} /> Файлы</label>
       </div>
     </div>
 
@@ -356,13 +370,19 @@
     {/if}
 
     <footer class="actions">
-      <button type="button" class="ghost" onclick={clearHistory} disabled={running || dedupCount === 0}>
+      <button
+        type="button"
+        class="ghost"
+        use:squish={{ dragPull: true, scale: 0.94 }}
+        onclick={clearHistory}
+        disabled={running || dedupCount === 0}
+      >
         Очистить историю ({dedupCount})
       </button>
       {#if running}
-        <button type="button" class="danger" onclick={stopMirror}>Стоп</button>
+        <button type="button" class="danger" use:squish={{ dragPull: true, scale: 0.94 }} onclick={stopMirror}>Стоп</button>
       {:else}
-        <button type="button" class="primary" onclick={startMirror}>Начать</button>
+        <button type="button" class="primary" use:squish={{ dragPull: true, scale: 0.94 }} onclick={startMirror}>Начать</button>
       {/if}
     </footer>
   </div>
@@ -430,7 +450,7 @@
     color: var(--text);
   }
 
-  .panel :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, button:not(.close-btn):not(.chip):not(.pill)) {
+  .panel :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, button:not(.close-btn):not(.chip):not(.pill):not(.ox-fw-zoom-btn):not(.ox-fw-zoom-val)) {
     border-radius: var(--radius-control, 12px);
   }
 

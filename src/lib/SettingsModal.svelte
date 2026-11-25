@@ -100,6 +100,7 @@
   import Avatar from "./Avatar.svelte";
   import Icon from "./Icon.svelte";
   import { liquidGlass, createPillSpring, squish } from "./liquidGlass";
+  import { floatingWindow } from "./floatingWindow";
   import { api, formatFileSize, type AppSettings, type Me, type SessionDeviceInfo } from "./ipc";
   import { overlayAboveDrawerOpen } from "./overlay";
   import NeuralTypingPreview from "./NeuralTypingPreview.svelte";
@@ -661,64 +662,74 @@
 
 <svelte:window onkeydowncapture={onkeydown} />
 
-<div class="backdrop modal-backdrop" onclick={onclose} role="presentation"></div>
-<div
-  class="modal glass-panel settings-hub"
-  role="dialog"
-  aria-modal="true"
-  aria-label={mode === "saver" ? "Экономия памяти" : "Настройки"}
-  tabindex="-1"
-  bind:this={box}
->
-  <header class="hub-head">
-    <h2>{mode === "saver" ? "Экономия памяти" : "Настройки"}</h2>
-    <div class="hub-search">
-      <svg class="hub-search-ico" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
-        <circle cx="11" cy="11" r="7" />
-        <path d="m20 20-3.5-3.5" />
-      </svg>
-      <input
-        type="text"
-        role="searchbox"
-        class="hub-search-input"
-        placeholder="Поиск по настройкам…"
-        aria-label="Поиск по настройкам"
-        bind:value={searchQuery}
-      />
-      {#if searchQuery}
-        <button
-          type="button"
-          class="hub-search-clear"
-          aria-label="Очистить поиск"
-          onclick={() => (searchQuery = "")}
-        >
-          <Icon name="close" size={14} />
-        </button>
-      {/if}
-    </div>
-    <button type="button" class="close-btn" onclick={onclose} aria-label="Закрыть">
-      <Icon name="close" size={16} />
-    </button>
-  </header>
+<div class="settings-overlay">
+  <div class="backdrop modal-backdrop" onclick={onclose} role="presentation"></div>
+  <div
+    class="modal glass-panel settings-hub"
+    role="dialog"
+    aria-modal="true"
+    aria-label={mode === "saver" ? "Экономия памяти" : "Настройки"}
+    tabindex="-1"
+    bind:this={box}
+    use:floatingWindow={{ key: "settings", minWidth: 520, minHeight: 420 }}
+  >
+    <header class="hub-head">
+      <h2>{mode === "saver" ? "Экономия памяти" : "Настройки"}</h2>
+      <div class="hub-search">
+        <svg class="hub-search-ico" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+        </svg>
+        <input
+          type="text"
+          role="searchbox"
+          class="hub-search-input"
+          placeholder="Поиск по настройкам…"
+          aria-label="Поиск по настройкам"
+          bind:value={searchQuery}
+        />
+        {#if searchQuery}
+          <button
+            type="button"
+            class="hub-search-clear"
+            aria-label="Очистить поиск"
+            use:squish={{ dragPull: true, scale: 0.94 }}
+            onclick={() => (searchQuery = "")}
+          >
+            <Icon name="close" size={14} />
+          </button>
+        {/if}
+      </div>
+      <button
+        type="button"
+        class="close-btn"
+        use:squish={{ dragPull: true, scale: 0.94 }}
+        onclick={onclose}
+        aria-label="Закрыть"
+      >
+        <Icon name="close" size={16} />
+      </button>
+    </header>
 
-  <div class="hub-body">
-    <div
-      class="hub-rail"
-      role="tablist"
-      aria-label="Разделы настроек"
-      aria-orientation={compactLayout ? "horizontal" : "vertical"}
-      bind:this={railEl}
-    >
-      <span class="rail-pill glass-surface" bind:this={railPillEl} aria-hidden="true"></span>
-      {#each TABS as tab (tab.id)}
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === tab.id}
-          class="rail-tab"
-          class:on={activeTab === tab.id}
-          onclick={() => selectTab(tab.id)}
-        >
+    <div class="hub-body">
+      <div
+        class="hub-rail"
+        role="tablist"
+        aria-label="Разделы настроек"
+        aria-orientation={compactLayout ? "horizontal" : "vertical"}
+        bind:this={railEl}
+      >
+        <span class="rail-pill glass-surface" bind:this={railPillEl} aria-hidden="true"></span>
+        {#each TABS as tab (tab.id)}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
+            class="rail-tab"
+            class:on={activeTab === tab.id}
+            use:squish={{ dragPull: true, scale: 0.94 }}
+            onclick={() => selectTab(tab.id)}
+          >
           <span class="rail-ico" aria-hidden="true">
             {#if tab.id === "privacy"}
               <svg viewBox="0 0 24 24" width="17" height="17">
@@ -885,10 +896,10 @@
                     <span class="pref-note">AdGuard URL Tracking Protection: убирает utm-метки без смены адреса.</span>
                   </span>
                   <span class="pref-actions">
-                    <button type="button" class="ghost" onclick={onrefreshFilter} disabled={filterBusy}>
+                    <button type="button" class="ghost" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onrefreshFilter} disabled={filterBusy}>
                       {filterBusy ? "…" : "Обновить"}
                     </button>
-                    <button type="button" class="ghost" onclick={onresetFilter} disabled={filterBusy}>
+                    <button type="button" class="ghost" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onresetFilter} disabled={filterBusy}>
                       Сбросить
                     </button>
                   </span>
@@ -957,6 +968,7 @@
                           type="button"
                           class="chip-pill"
                           title="Удалить из белого списка"
+                          use:squish={{ dragPull: true, scale: 0.94 }}
                           onclick={() => removeAdBlockWhitelist(peerId)}
                         >
                           <span>Канал {peerId}</span>
@@ -1019,6 +1031,7 @@
                           type="button"
                           class="chip-pill"
                           title="Удалить домен из разрешённых"
+                          use:squish={{ dragPull: true, scale: 0.94 }}
                           onclick={() => removeLinkGuardAllowlist(host)}
                         >
                           <span>{host}</span>
@@ -1078,6 +1091,7 @@
                           type="button"
                           class="ghost"
                           disabled={scamBusy}
+                          use:squish={{ dragPull: true, scale: 0.94 }}
                           onclick={() => scamFileInput?.click()}
                         >
                           {scamBusy ? "…" : "Импорт JSON"}
@@ -1088,6 +1102,7 @@
                           type="button"
                           class="ghost"
                           disabled={scamBusy || scamRegistryCount === 0}
+                          use:squish={{ dragPull: true, scale: 0.94 }}
                           onclick={handleScamClear}
                         >
                           Очистить
@@ -1275,6 +1290,7 @@
                     aria-checked={prefs.atmosphere === atm.id}
                     class="atm-pill"
                     class:on={prefs.atmosphere === atm.id}
+                    use:squish={{ dragPull: true, scale: 0.94 }}
                     onclick={() => {
                       prefs.atmosphere = atm.id;
                       commitVisual();
@@ -1353,6 +1369,7 @@
                         type="button"
                         class="ghost compact-reset"
                         disabled={prefs.textScalePct === 100}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
                         onclick={() => setTextScalePct(100)}
                       >
                         Сброс
@@ -1375,6 +1392,7 @@
                         type="button"
                         class="chip-pill"
                         class:on={prefs.textScalePct === pct}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
                         onclick={() => setTextScalePct(pct)}
                       >
                         {pct}%
@@ -1453,6 +1471,7 @@
                         type="button"
                         class="chip-pill"
                         class:on={prefs.neuralTyping.preset === preset.id}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
                         onclick={() => selectNeuralPreset(preset.id)}
                       >
                         {preset.name}
@@ -1488,6 +1507,7 @@
                         type="button"
                         class="chip-pill"
                         class:on={prefs.neuralTyping.cursorStyle === style}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
                         onclick={() => updateNeural({ cursorStyle: style as NeuralCursorStyle })}
                       >
                         {label}
@@ -2002,19 +2022,19 @@
             <div class="stage-section">
               <h3 class="group-title">Утилиты</h3>
               <div class="action-grid">
-                <button type="button" class="action-card" onclick={onopenGroupMentions}>
+                <button type="button" class="action-card" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onopenGroupMentions}>
                   <span class="action-title">Групповые упоминания (@all)</span>
                   <span class="pref-note">Уведомления и правила тегов в группах</span>
                 </button>
-                <button type="button" class="action-card" onclick={onopenCleaner}>
+                <button type="button" class="action-card" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onopenCleaner}>
                   <span class="action-title">Очистка сообщений</span>
                   <span class="pref-note">Удаление старых сообщений в выбранных чатах</span>
                 </button>
-                <button type="button" class="action-card" onclick={onrefreshDialogs}>
+                <button type="button" class="action-card" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onrefreshDialogs}>
                   <span class="action-title">Обновить список чатов</span>
                   <span class="pref-note">Принудительная синхронизация диалогов с сервером</span>
                 </button>
-                <button type="button" class="action-card" onclick={() => onopenmirror?.()} disabled={!onopenmirror}>
+                <button type="button" class="action-card" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => onopenmirror?.()} disabled={!onopenmirror}>
                   <span class="action-title">Зеркалирование чатов (Mirror)</span>
                   <span class="pref-note">Автоматическое копирование сообщений между чатами и каналами</span>
                 </button>
@@ -2072,6 +2092,7 @@
                         role="radio"
                         aria-checked={prefs.undoSendMode === modeVal}
                         class:on={prefs.undoSendMode === modeVal}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
                         onclick={() => {
                           prefs.undoSendMode = modeVal as UndoSendMode;
                           saveSettings();
@@ -2230,6 +2251,7 @@
                   <button
                     type="button"
                     class="ghost"
+                    use:squish={{ dragPull: true, scale: 0.94 }}
                     onclick={triggerAutoArchive}
                     disabled={autoArchiveRunning || !onrunautoarchive}
                   >
@@ -2258,7 +2280,7 @@
                         saveSettings();
                       }}
                     />
-                    <button type="button" class="ghost" onclick={() => (showGroqKey = !showGroqKey)}>
+                    <button type="button" class="ghost" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => (showGroqKey = !showGroqKey)}>
                       {showGroqKey ? "Скрыть" : "Показать"}
                     </button>
                   </div>
@@ -2313,7 +2335,7 @@
                     <span class="pref-title">Кэш медиа: {cacheBytes === null ? "…" : formatFileSize(cacheBytes)}</span>
                     <span class="pref-note">Что включено ниже, то занимает память и трафик. Выключенное не загружается совсем.</span>
                   </span>
-                  <button type="button" class="ghost" onclick={onclearMedia} disabled={clearingMedia || !cacheBytes}>
+                  <button type="button" class="ghost" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onclearMedia} disabled={clearingMedia || !cacheBytes}>
                     {clearingMedia ? "…" : "Очистить"}
                   </button>
                 </div>
@@ -2375,7 +2397,7 @@
                       spellcheck="false"
                       autocomplete="off"
                     />
-                    <button type="button" class="ghost" onclick={onapplyProxy} disabled={proxyBusy}>
+                    <button type="button" class="ghost" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onapplyProxy} disabled={proxyBusy}>
                       {proxyBusy ? "…" : "Сохранить"}
                     </button>
                   </div>
@@ -2424,6 +2446,7 @@
                         type="button"
                         class="chip-pill"
                         class:on={prefs.defaultJpegQuality === q}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
                         onclick={() => {
                           prefs.defaultJpegQuality = q;
                           saveSettings();
@@ -2513,18 +2536,19 @@
                 </label>
 
                 <div class="pref-actions end">
-                  <button type="button" class="ghost" disabled={deviceBusy} onclick={onresetDeviceFingerprint}>
+                  <button type="button" class="ghost" disabled={deviceBusy} use:squish={{ dragPull: true, scale: 0.94 }} onclick={onresetDeviceFingerprint}>
                     Сбросить
                   </button>
                   <button
                     type="button"
                     class="ghost"
                     disabled={checkingSessionDevice}
+                    use:squish={{ dragPull: true, scale: 0.94 }}
                     onclick={checkTelegramDevice}
                   >
                     {checkingSessionDevice ? "Проверка…" : "Проверить в Telegram"}
                   </button>
-                  <button type="button" disabled={deviceBusy} onclick={onapplyDeviceFingerprint}>
+                  <button type="button" disabled={deviceBusy} use:squish={{ dragPull: true, scale: 0.94 }} onclick={onapplyDeviceFingerprint}>
                     {deviceBusy ? "…" : "Сохранить"}
                   </button>
                 </div>
@@ -2550,11 +2574,11 @@
                 {#if confirmSignOut}
                   <span class="pref-note">Сессия и кэш на этом компьютере будут удалены.</span>
                   <div class="pref-actions end">
-                    <button type="button" class="ghost" onclick={oncancelSignOut}>Отмена</button>
-                    <button type="button" class="danger" onclick={onsignOut}>Выйти</button>
+                    <button type="button" class="ghost" use:squish={{ dragPull: true, scale: 0.94 }} onclick={oncancelSignOut}>Отмена</button>
+                    <button type="button" class="danger" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onsignOut}>Выйти</button>
                   </div>
                 {:else}
-                  <button type="button" class="ghost danger-text" onclick={onaskSignOut}>
+                  <button type="button" class="ghost danger-text" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onaskSignOut}>
                     Выйти из аккаунта
                   </button>
                 {/if}
@@ -2568,25 +2592,33 @@
       {/key}
     </div>
   </div>
+  </div>
 </div>
 
 <style>
-  .backdrop {
+  .settings-overlay {
     position: fixed;
     inset: 0;
     z-index: var(--z-modal, 50);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+
+  .backdrop {
+    position: absolute;
+    inset: 0;
     background: var(--scrim);
   }
 
   .settings-hub {
-    position: fixed;
-    inset: 50% auto auto 50%;
-    z-index: calc(var(--z-modal, 50) + 1);
+    position: relative;
+    z-index: 1;
     width: min(calc(920px * var(--ui-scale, 1)), 94vw);
     height: min(calc(720px * var(--ui-scale, 1)), 88vh);
     max-width: 94vw;
     max-height: 88vh;
-    transform: translate(-50%, -50%);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -2672,6 +2704,7 @@
   }
 
   .close-btn {
+    flex: none;
     width: 32px;
     height: 32px;
     padding: 0;
