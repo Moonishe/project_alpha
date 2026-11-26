@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { dialogTitle, type AccountInfo, type Dialog, type Folder } from "./ipc";
-  import { createPillSpring, squish } from "./liquidGlass";
+  import { createPillSpring, liquidGlass, squish } from "./liquidGlass";
   import { floatingWindow } from "./floatingWindow";
   import type { Theme } from "./theme";
   import Avatar from "./Avatar.svelte";
@@ -366,7 +366,7 @@
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
     const active = document.activeElement;
-    const outside = !cardEl.contains(active);
+    const outside = active === cardEl || !cardEl.contains(active);
     if (event.shiftKey && (active === first || outside)) {
       event.preventDefault();
       last.focus();
@@ -419,6 +419,7 @@
     tabindex="-1"
     bind:this={cardEl}
     use:floatingWindow={{ key: "quick-switcher", minWidth: 400, minHeight: 300 }}
+    use:liquidGlass={{ radius: 22, tier: "panel" }}
   >
     <div class="qs-search" data-window-drag>
       <Icon name="search" size={18} class="qs-search-ico" />
@@ -545,7 +546,7 @@
     align-items: center;
     gap: 10px;
     padding: 14px 16px;
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid rgb(255 255 255 / 9%);
   }
 
   .qs-search :global(.qs-search-ico) {
@@ -559,7 +560,7 @@
     background: transparent;
     color: var(--text);
     font: inherit;
-    font-size: 15px;
+    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
     outline: none;
   }
 
@@ -571,11 +572,14 @@
     flex: none;
     padding: 2px 7px;
     border-radius: 7px;
-    border: 1px solid var(--border);
-    background: var(--bg-input);
+    border: 1px solid rgb(255 255 255 / 12%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text-dim);
     font: inherit;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     line-height: 1.4;
   }
 
@@ -609,7 +613,7 @@
     position: relative;
     z-index: 1;
     padding: 8px 10px 4px;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     letter-spacing: 0.03em;
     text-transform: uppercase;
@@ -644,11 +648,23 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: var(--bg-input);
+    border: 1px solid rgb(255 255 255 / 11%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text-dim);
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
 
   .qs-item.active .qs-icon-wrap {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 12%) 0%, rgb(255 255 255 / 3%) 100%),
+      color-mix(in srgb, var(--accent) 18%, rgb(16 21 30 / 78%));
+    border-color: color-mix(in srgb, var(--accent) 44%, rgb(255 255 255 / 20%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 18%),
+      0 2px 8px color-mix(in srgb, var(--accent) 16%, transparent);
     color: var(--accent);
   }
 
@@ -661,7 +677,7 @@
   }
 
   .qs-title {
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -669,7 +685,7 @@
   }
 
   .qs-sub {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -682,14 +698,21 @@
     padding: 1px 7px;
     border-radius: 10px;
     background: var(--accent);
+    background-image: linear-gradient(180deg, rgb(255 255 255 / 18%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 10%) 100%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 26%),
+      0 2px 8px color-mix(in srgb, var(--accent) 24%, transparent);
     color: var(--accent-text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     text-align: center;
   }
 
   .qs-unread.muted {
-    background: var(--bg-input);
+    background: rgb(255 255 255 / 10%);
+    background-image: none;
+    border: 1px solid rgb(255 255 255 / 10%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 7%);
     color: var(--text-dim);
   }
 
@@ -697,17 +720,56 @@
     flex: none;
     padding: 2px 8px;
     border-radius: 999px;
-    background: var(--bg-input);
+    border: 1px solid color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 18%));
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 10%) 0%, rgb(255 255 255 / 2%) 100%),
+      color-mix(in srgb, var(--accent) 18%, rgb(16 21 30 / 74%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 16%);
     color: var(--accent);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
+  }
+
+  :global(:root[data-theme="light"]) .qs-search {
+    border-bottom-color: rgb(15 23 42 / 9%);
+  }
+
+  :global(:root[data-theme="light"]) .qs-hint,
+  :global(:root[data-theme="light"]) .qs-icon-wrap {
+    background: rgb(255 255 255 / 78%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .qs-item.active .qs-icon-wrap {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
+      color-mix(in srgb, var(--accent) 16%, rgb(255 255 255 / 92%));
+    border-color: color-mix(in srgb, var(--accent) 48%, rgb(15 23 42 / 14%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 96%),
+      0 2px 8px color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+
+  :global(:root[data-theme="light"]) .qs-unread.muted {
+    background: rgb(15 23 42 / 8%);
+    border-color: rgb(15 23 42 / 10%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 75%);
+  }
+
+  :global(:root[data-theme="light"]) .qs-slot-badge {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 90%) 0%, rgb(255 255 255 / 65%) 100%),
+      color-mix(in srgb, var(--accent) 15%, rgb(255 255 255 / 90%));
+    border-color: color-mix(in srgb, var(--accent) 42%, rgb(15 23 42 / 14%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 96%);
   }
 
   .qs-empty {
     margin: 24px 0;
     text-align: center;
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   @media (prefers-reduced-motion: reduce) {

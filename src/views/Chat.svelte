@@ -157,11 +157,12 @@
   import EmojiPicker from "../lib/EmojiPicker.svelte";
   import Confirm from "../lib/Confirm.svelte";
   import Icon from "../lib/Icon.svelte";
+  import { formatLookerStatus, getLookerEntry } from "../lib/theLooker.svelte";
   import VoiceRecorder from "../lib/VoiceRecorder.svelte";
   import { showToast } from "../lib/notify.svelte";
   import { closeMenuForOwner, openMenu, type MenuItem } from "../lib/menu.svelte";
   import { offWindowStrippedIds } from "../lib/ramLighten";
-  import { foreignLayerOpen, modalOpen } from "../lib/overlay";
+  import { foreignLayerOpen, modalOpen, trapFocusInContainer } from "../lib/overlay";
   import {
     cleanTextUrls,
     cleanUrlForOpen,
@@ -169,7 +170,8 @@
     setTrackingSettings,
   } from "../lib/urlCleaner";
   import { answerPercent, pollPreviewVisible } from "../lib/poll";
-  import { liquidGlass, squish, setScrolling } from "../lib/liquidGlass";
+  import { liquidGlass, overscroll, squish, setScrolling } from "../lib/liquidGlass";
+  import { floatingWindow } from "../lib/floatingWindow";
   import { collapseSpamItems, type SpamCollapsedItem } from "../lib/antiSpam";
   import { expandGroupMentions, loadGroupMentions, saveGroupMentions } from "../lib/groupMentions";
   import { detectRoundClientFromFilename, formatRoundReport } from "../lib/roundDetector";
@@ -330,6 +332,31 @@
 
   // Oldest first, the order they are drawn in.
   let messages = $state.raw<Message[]>([]);
+  let freshMsgIds = $state.raw(new Set<number>());
+  const freshTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+  function markFreshMessage(id: number) {
+    if (destroyed) return;
+    if (typeof document !== "undefined" && document.documentElement.dataset.eco === "true") return;
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+      return;
+    }
+    const existing = freshTimers.get(id);
+    if (existing !== undefined) clearTimeout(existing);
+    const next = new Set(freshMsgIds);
+    next.add(id);
+    freshMsgIds = next;
+    freshTimers.set(
+      id,
+      setTimeout(() => {
+        freshTimers.delete(id);
+        if (destroyed || !freshMsgIds.has(id)) return;
+        const copy = new Set(freshMsgIds);
+        copy.delete(id);
+        freshMsgIds = copy;
+      }, 320),
+    );
+  }
   let saveDeleted = $state(false);
   let saveTtl = $state(false);
   /** Ghost read: burning an INCOMING ephemeral still sends a read receipt
@@ -537,11 +564,11 @@
     text: string;
     reply: Message | null;
     source: string;
-    revision: number;
     sentIds: number[];
     remainingMs: number;
     totalMs: number;
   } | null>(null);
+  const pendingUndoDraft = $derived(undoSendJob?.mode === "delayed" ? undoSendJob.source : "");
   let undoSendTimer: ReturnType<typeof setInterval> | null = null;
   /** Burn confirmation for self-destructing messages (irreversible). */
   let confirmBurn = $state<{ ids: number[] } | null>(null);
@@ -592,6 +619,8 @@
   let scroller = $state<HTMLDivElement>();
   let content = $state<HTMLDivElement>();
   let input = $state<HTMLTextAreaElement>();
+  let searchBtnEl = $state<HTMLButtonElement>();
+  const sendMode = $derived(draft.trim() !== "" || Boolean(editing));
   let topChromeEl = $state<HTMLDivElement>();
   let bottomChromeEl = $state<HTMLDivElement>();
   let topInset = $state(0);
@@ -1064,14 +1093,17 @@
       rowHeights = new Map(rowHeights);
     }
     flushSync();
-    if (wasAtBottom && scroller && scroller.scrollHeight > scroller.clientHeight) {
+    const liveAtBottom = scroller
+      ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < BOTTOM_MARGIN
+      : false;
+    if (wasAtBottom && liveAtBottom && scroller && scroller.scrollHeight > scroller.clientHeight) {
       setScrollTop(scroller, scroller.scrollHeight);
       winTop = scroller.scrollTop;
       atBottom = true;
     } else if (anchor?.isConnected && scroller) {
       const delta = anchor.getBoundingClientRect().top - anchorTop;
       if (Math.abs(delta) >= 1) {
-        setScrollTop(scroller, scroller.scrollTop + delta);
+        setScrollTop(scroller, Math.max(0, scroller.scrollTop + delta));
         winTop = scroller.scrollTop;
       }
     }
@@ -1321,6 +1353,7 @@
       const bottomChanged = pendingBottom !== bottomInset;
       if (Math.abs(deltaTop) <= 0.5 && !bottomChanged) return;
       const wasAtBottom = atBottom;
+      const wasAtTop = scroller ? scroller.scrollTop <= 2 : false;
       topInset = pendingTop;
       bottomInset = pendingBottom;
       if (scroller) {
@@ -1329,7 +1362,7 @@
           setScrollTop(scroller, scroller.scrollHeight);
           winTop = scroller.scrollTop;
           atBottom = true;
-        } else if (deltaTop !== 0) {
+        } else if (deltaTop !== 0 && !wasAtTop) {
           setScrollTop(scroller, Math.max(0, scroller.scrollTop + deltaTop));
           syncScrollWindow(scroller);
         }
@@ -1363,6 +1396,7 @@
         if (!scroller) return;
         const prevHeight = lastScrollHeight || scroller.scrollHeight;
         lastScrollHeight = scroller.scrollHeight;
+        if (scrollIdleTimer !== null) return;
         if (!atBottom || scroller.scrollHeight <= scroller.clientHeight) return;
         // A window shift / row measurement also resizes the content. Only re-pin
         // when the previous geometry said we were at the end; otherwise this is
@@ -1376,8 +1410,8 @@
       }
     });
     observer.observe(content);
-    if (hasRealTop && topEl) observer.observe(topEl);
-    if (hasRealBottom && bottomEl) observer.observe(bottomEl);
+    if (topEl) observer.observe(topEl);
+    if (bottomEl) observer.observe(bottomEl);
     return () => {
       if (chromeRaf) cancelAnimationFrame(chromeRaf);
       observer.disconnect();
@@ -1554,7 +1588,7 @@
       );
       await navigator.clipboard.writeText(json);
       if (!jobLive(job) || infoSeq !== seq || messageInfo?.message.id !== msgId) return;
-      showToast("JSON скопирован");
+      showToast("JSON скопирован", "ok");
     } catch (err) {
       if (jobLive(job) && infoSeq === seq && messageInfo?.message.id === msgId) {
         showToast(describeError(err));
@@ -1600,11 +1634,12 @@
     // a download slot), which read as "the message does not open".
     const needsFile = video || preserved;
     const loadingImage = !video && !preserved && !thumbnail;
+    const unplayableVideo = video && !message.playable && !preserved;
     const opened: Viewer = {
       video,
       src: thumbnail,
-      loading: needsFile || loadingImage,
-      error: video && !message.playable && !preserved ? "Этот формат видео пока не воспроизводится." : "",
+      loading: (needsFile || loadingImage) && !unplayableVideo,
+      error: unplayableVideo ? "Этот формат видео пока не воспроизводится." : "",
       size: message.fileSize,
       message,
     };
@@ -1816,7 +1851,7 @@
         items.push({
           label: "Копировать подпись",
           icon: "copy",
-          action: () => navigator.clipboard.writeText(message.text),
+          action: () => void copyToClipboard(message.text, "Текст скопирован"),
         });
       }
     }
@@ -2280,9 +2315,15 @@
     searchInput?.focus();
   }
 
-  function closeSearch() {
+  function closeSearch(restoreFocus = false) {
     searchOpen = false;
     searchQuery = "";
+    if (restoreFocus) {
+      void tick().then(() => {
+        if (searchBtnEl?.isConnected) searchBtnEl.focus();
+        else input?.focus();
+      });
+    }
   }
 
   // Selecting several messages: "Выделить" in the menu, then clicks toggle.
@@ -2464,13 +2505,25 @@
     return selectedItems.flatMap((item) => item.parts.map((part) => part.id)).sort((a, b) => a - b);
   }
 
+  async function copyToClipboard(text: string, toastMsg = "Текст скопирован") {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(toastMsg, "ok");
+    } catch {
+      showToast("Не удалось скопировать", "error");
+    }
+  }
+
   function copySelected() {
     const text = selectedItems
       .map((item) => item.text)
       .filter((text) => text)
       .join("\n\n");
-    if (text) navigator.clipboard.writeText(text);
-    showToast(text ? "Текст скопирован" : "В выделенных сообщениях нет текста");
+    if (text) {
+      void copyToClipboard(text, "Текст скопирован");
+    } else {
+      showToast("В выделенных сообщениях нет текста");
+    }
     clearSelection();
   }
 
@@ -2588,28 +2641,7 @@
   let linkModalEl = $state<HTMLDivElement>();
 
   function trapChatModalTab(event: KeyboardEvent, container?: HTMLElement) {
-    if (event.key !== "Tab" || !container) return;
-    const items = [
-      ...container.querySelectorAll<HTMLElement>(
-        'button:not([disabled]):not([tabindex="-1"]), input:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
-      ),
-    ];
-    if (items.length === 0) {
-      event.preventDefault();
-      container.focus();
-      return;
-    }
-    const first = items[0];
-    const last = items[items.length - 1];
-    const activeEl = document.activeElement;
-    const outside = !container.contains(activeEl);
-    if (event.shiftKey && (activeEl === first || outside)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (activeEl === last || outside)) {
-      event.preventDefault();
-      first.focus();
-    }
+    trapFocusInContainer(event, container);
   }
 
   function closeRevisions() {
@@ -2928,50 +2960,85 @@
   function messageMenu(event: MouseEvent, item: Item) {
     const first = item.first;
     if (first.kind === "service") return;
-    const items: MenuItem[] = [{ label: "Ответить", icon: "reply", action: () => startReply(first) }];
+    const items: MenuItem[] = [];
+    const pushGroup = (group: MenuItem[]) => {
+      if (group.length === 0) return;
+      if (items.length > 0) {
+        group[0] = { ...group[0], separator: true };
+      }
+      items.push(...group);
+    };
+
+    // Group 1: Core message actions
+    const coreGroup: MenuItem[] = [{ label: "Ответить", icon: "reply", action: () => startReply(first) }];
+    coreGroup.push({
+      label: "Переслать",
+      icon: "forward",
+      action: () => onforward(item.parts.map((part) => part.id)),
+    });
+    const selection = window.getSelection()?.toString() ?? "";
+    if (selection) {
+      coreGroup.push({
+        label: "Копировать выделенное",
+        icon: "copy",
+        action: () => void copyToClipboard(selection, "Текст скопирован"),
+      });
+    }
+    if (item.text) {
+      coreGroup.push({
+        label: "Копировать текст",
+        icon: "copy",
+        action: () => void copyToClipboard(item.text, "Текст скопирован"),
+      });
+    }
+    if (first.outgoing && !first.deleted && first.kind === "text" && item.parts.length === 1) {
+      coreGroup.push({ label: "Изменить", icon: "edit", action: () => startEdit(first) });
+    }
+    const firstPinned = pinned?.id === first.id || serverPinById.has(first.id);
+    const canLocalPin = !first.deleted && !first.ephemeral;
+    const isLocallyPinned = localPinnedIds.has(first.id);
+    coreGroup.push({
+      label: firstPinned ? "Открепить" : "Закрепить",
+      icon: firstPinned ? "unpin" : "pin",
+      action: () => pinMessage(first, !firstPinned),
+      holdVariant: canLocalPin
+        ? {
+            label: isLocallyPinned ? "Открепить у себя" : "Закрепить у себя",
+            icon: isLocallyPinned ? "unpin" : "pin",
+            action: () => void toggleLocalPin(first, !isLocallyPinned),
+            delayMs: 450,
+          }
+        : undefined,
+    });
+    pushGroup(coreGroup);
+
+    // Group 2: Media, links, and voice tools
+    const toolsGroup: MenuItem[] = [];
     const savableParts = item.parts.filter((m) => SAVABLE.has(m.kind));
     if (savableParts.length > 0) {
       const unsaved = savableParts.filter((m) => !saves[m.id]?.path);
       if (unsaved.length === 0) {
         const done = saves[savableParts[0].id]?.path;
-        if (done) items.push({ label: "Показать в папке", icon: "folder", action: () => reveal(done) });
+        if (done) toolsGroup.push({ label: "Показать в папке", icon: "folder", action: () => reveal(done) });
       } else {
-        items.push({
+        toolsGroup.push({
           icon: "save",
           label: savableParts.length > 1 ? "Сохранить все в «Загрузки»" : "Сохранить в «Загрузки»",
           action: () => unsaved.forEach(save),
         });
       }
     }
-    const selection = window.getSelection()?.toString() ?? "";
-    if (selection) {
-      items.push({
-        label: "Копировать выделенное",
-        icon: "copy",
-        action: () => navigator.clipboard.writeText(selection),
-      });
-    }
-    if (item.text) {
-      items.push({
-        label: "Копировать текст",
-        icon: "copy",
-        action: () => navigator.clipboard.writeText(item.text),
-      });
-    }
     const anchor = (event.target as HTMLElement).closest("a");
     const link = anchor
       ? canonicalMessageLink(item.parts, anchor.textContent ?? "", anchor.getAttribute("href") ?? "")
       : null;
     if (link) {
-      items.push({
+      toolsGroup.push({
         label: "Копировать ссылку",
         icon: "link",
-        action: () => {
-          navigator.clipboard.writeText(cleanUrlForOpen(link.url));
-          showToast("Ссылка скопирована");
-        },
+        action: () => void copyToClipboard(cleanUrlForOpen(link.url), "Ссылка скопирована"),
       });
-      items.push({
+      toolsGroup.push({
         label: "Открыть ссылку",
         icon: "link",
         action: () => {
@@ -2981,50 +3048,26 @@
         },
       });
     }
-    if (first.outgoing && !first.deleted && first.kind === "text" && item.parts.length === 1) {
-      items.push({ label: "Изменить", icon: "edit", action: () => startEdit(first) });
-    }
     const transcribable = item.parts.find(isTranscribable);
     if (transcribable) {
       const cachedTr = transcripts.get(transcribable.id);
-      items.push({
+      toolsGroup.push({
         label: "Расшифровать (Groq)",
         icon: "quote",
         action: () => void runTranscribe(transcribable),
       });
       if (cachedTr) {
-        items.push({
+        toolsGroup.push({
           label: "Копировать расшифровку",
           icon: "copy",
-          action: () => {
-            navigator.clipboard.writeText(cachedTr.text);
-            showToast("Расшифровка скопирована");
-          },
+          action: () => void copyToClipboard(cachedTr.text, "Расшифровка скопирована"),
         });
-        items.push({
+        toolsGroup.push({
           label: "Расшифровать в ответ",
           icon: "reply",
           action: () => void runTranscribe(transcribable, true),
         });
       }
-    }
-    if (first.edited || item.parts.some((part) => part.edited)) {
-      const editedPart = item.parts.find((part) => part.edited) ?? first;
-      items.push({ label: "История правок", icon: "edit", action: () => openRevisions(editedPart) });
-    }
-    const firstPinned = pinned?.id === first.id;
-    items.push({
-      label: firstPinned ? "Открепить" : "Закрепить",
-      icon: "pin",
-      action: () => pinMessage(first, !firstPinned),
-    });
-    if (!first.deleted && !first.ephemeral) {
-      const isLocallyPinned = localPinnedIds.has(first.id);
-      items.push({
-        label: isLocallyPinned ? "Открепить у себя" : "Закрепить у себя",
-        icon: "pin",
-        action: () => void toggleLocalPin(first, !isLocallyPinned),
-      });
     }
     const seenMessageLinks = new Set<string>();
     const messageLinks: LinkOpenRequest[] = [];
@@ -3038,7 +3081,7 @@
       }
     }
     if (messageLinks.length > 0) {
-      items.push({
+      toolsGroup.push({
         label: "Проверить ссылки",
         icon: "link",
         action: () => {
@@ -3051,7 +3094,7 @@
           }));
         },
       });
-      items.push({
+      toolsGroup.push({
         label: "Копировать очищенные ссылки",
         icon: "copy",
         action: () => {
@@ -3059,21 +3102,27 @@
           const cleaned = messageLinks.map((req) =>
             cleaner ? cleaner.clean(req.href) : cleanUrlForOpen(req.href),
           );
-          void navigator.clipboard.writeText(cleaned.join("\n"));
-          showToast(cleaned.length === 1 ? "Ссылка скопирована" : "Очищенные ссылки скопированы");
+          void copyToClipboard(
+            cleaned.join("\n"),
+            cleaned.length === 1 ? "Ссылка скопирована" : "Очищенные ссылки скопированы",
+          );
         },
       });
     }
-    items.push({
-      label: "Переслать",
-      icon: "forward",
-      action: () => onforward(item.parts.map((part) => part.id)),
-    });
-    items.push({ label: "Выделить", icon: "select", action: () => toggleSelect(item) });
-    items.push({ label: "Информация", icon: "info", action: () => void openMessageInfo(first) });
+    pushGroup(toolsGroup);
+
+    // Group 3: Selection and inspection
+    const inspectGroup: MenuItem[] = [
+      { label: "Выделить", icon: "select", action: () => toggleSelect(item) },
+    ];
+    if (first.edited || item.parts.some((part) => part.edited)) {
+      const editedPart = item.parts.find((part) => part.edited) ?? first;
+      inspectGroup.push({ label: "История правок", icon: "edit", action: () => openRevisions(editedPart) });
+    }
+    inspectGroup.push({ label: "Информация", icon: "info", action: () => void openMessageInfo(first) });
     const roundPart = item.parts.find((p) => p.kind === "round");
     if (roundPart) {
-      items.push({
+      inspectGroup.push({
         label: "Откуда записан кружок",
         icon: "info",
         action: async () => {
@@ -3091,18 +3140,24 @@
         },
       });
     }
-    items.push({ label: "Удалить", icon: "delete", danger: true, action: () => askDelete(item) });
+    pushGroup(inspectGroup);
+
+    // Group 4: Destructive actions
+    const dangerGroup: MenuItem[] = [
+      { label: "Удалить", icon: "delete", danger: true, action: () => askDelete(item) },
+    ];
     const burnable = item.parts.filter(
       (part) => part.ephemeral && !part.deleted && (part.outgoing || dialog.kind !== "channel"),
     );
     if (burnable.length > 0) {
-      items.push({
+      dangerGroup.push({
         label: "Сжечь сейчас",
         icon: "delete",
         danger: true,
         action: () => (confirmBurn = { ids: burnable.map((part) => part.id) }),
       });
     }
+    pushGroup(dangerGroup);
 
     const target = item.parts.find((part) => part.reactions.length > 0) ?? first;
     const quick = quickReactions();
@@ -3202,7 +3257,7 @@
   type ViewportAnchor = { id: number; offset: number };
 
   function captureHeadAnchor(scroll: HTMLElement, merged: Message[]): ViewportAnchor | null {
-    const top = scroll.getBoundingClientRect().top;
+    const top = scroll.getBoundingClientRect().top + topInset;
     const survivingIds = new Set(merged.map((message) => message.id));
     for (const row of content?.querySelectorAll<HTMLElement>("[data-row-key]") ?? []) {
       const rect = row.getBoundingClientRect();
@@ -3230,7 +3285,7 @@
     let top = previousTop;
     if (anchor && index >= 0) {
       const key = String(items[index].key);
-      const viewportTop = scroll.getBoundingClientRect().top;
+      const viewportTop = scroll.getBoundingClientRect().top + topInset;
       let changed = false;
       // Seed the model from the rendered rows before syncing winTop. A large
       // height change above the anchor can otherwise window it out again
@@ -3307,6 +3362,8 @@
       clearTimeout(reactionBurstTimer);
       reactionBurstTimer = null;
     }
+    for (const t of freshTimers.values()) clearTimeout(t);
+    freshTimers.clear();
     if (flashTimer !== null) {
       clearTimeout(flashTimer);
       flashTimer = null;
@@ -3373,7 +3430,9 @@
   }
 
   const draftJob = startAccountJob(accountSlot);
+  const composerDraft = $derived(editing ? savedDraft : draft);
   let draftRevision = 0;
+  let draftPublishRevision = 0;
   let draftTimer: ReturnType<typeof setTimeout> | null = null;
 
   function publishDraft(text: string, revision: number) {
@@ -3387,12 +3446,18 @@
   function flushDraft() {
     if (draftTimer !== null) clearTimeout(draftTimer);
     draftTimer = null;
-    publishDraft(editing ? savedDraft : draft, draftRevision);
+    publishDraft(mergeDrafts(pendingUndoDraft, composerDraft), ++draftPublishRevision);
   }
 
   $effect(() => {
-    const text = editing ? savedDraft : draft;
-    const revision = ++draftRevision;
+    // Track editor changes independently so a countdown cannot invalidate a send.
+    void composerDraft;
+    draftRevision += 1;
+  });
+
+  $effect(() => {
+    const text = mergeDrafts(pendingUndoDraft, composerDraft);
+    const revision = ++draftPublishRevision;
     if (draftTimer !== null) clearTimeout(draftTimer);
     draftTimer = null;
     if (destroyed || !accountJobIsCurrent(draftJob)) return;
@@ -3686,8 +3751,8 @@
 
   function onscroll() {
     if (!scroller) return;
-    setScrolling(true);
-    if (scrollIdleTimer !== null) clearTimeout(scrollIdleTimer);
+    if (scrollIdleTimer === null) setScrolling(true);
+    else clearTimeout(scrollIdleTimer);
     scrollIdleTimer = setTimeout(() => {
       scrollIdleTimer = null;
       setScrolling(false);
@@ -3717,6 +3782,7 @@
   function append(message: Message) {
     if (messages.some((existing) => existing.id === message.id)) return false;
     messages = [...messages, message];
+    markFreshMessage(message.id);
     return true;
   }
 
@@ -4071,6 +4137,7 @@
           const msg = event.message;
           if (Math.abs(nowSec - msg.date) <= 15) {
             enqueueTypingAnimation(msg);
+            markFreshMessage(msg.id);
           }
         }
       } else if (event.type === "edited" && event.message.peerId === peerId) {
@@ -4146,52 +4213,51 @@
     }
   }
 
-  let undoSendBusy = false;
+  function mergeDrafts(earlier: string, current: string): string {
+    if (!earlier) return current;
+    return current ? `${earlier}\n\n${current}` : earlier;
+  }
 
   async function flushUndoSendNow() {
-    if (undoSendBusy) return;
     const job = undoSendJob;
     if (!job || job.mode !== "delayed") return;
-    undoSendBusy = true;
     clearUndoSendTimer();
     undoSendJob = null;
-    try {
-      await sendTextPayload(job.text, job.reply, null);
-    } finally {
-      undoSendBusy = false;
-    }
+    await sendTextPayload(job.text, job.reply, null);
   }
 
   async function cancelUndoSend() {
-    if (undoSendBusy) return;
     const job = undoSendJob;
     if (!job) return;
-    undoSendBusy = true;
     clearUndoSendTimer();
     undoSendJob = null;
-    try {
-      if (job.mode === "delayed") {
-        draft = job.source;
-        replyTo = job.reply;
-        await tick();
-        input?.focus();
-      } else if (job.sentIds.length > 0) {
-        try {
-          await api.deleteMessages(peerId, job.sentIds, true, accountSlot);
-          applyDeletion(job.sentIds);
-          showToast("Отправка отменена");
-        } catch (err) {
-          error = describeError(err);
-        }
+    if (job.mode === "delayed") {
+      if (editing) {
+        savedDraft = mergeDrafts(job.source, savedDraft);
+      } else {
+        if (!draft && !replyTo) replyTo = job.reply;
+        draft = mergeDrafts(job.source, draft);
       }
-    } finally {
-      undoSendBusy = false;
+      await tick();
+      input?.focus();
+      return;
+    }
+
+    const accountJob = startAccountJob(accountSlot);
+    if (job.sentIds.length === 0 || !jobLive(accountJob)) return;
+    try {
+      await api.deleteMessages(peerId, job.sentIds, true, accountSlot);
+      if (!jobLive(accountJob)) return;
+      applyDeletion(job.sentIds);
+      showToast("Отправка отменена");
+    } catch (err) {
+      if (jobLive(accountJob)) error = describeError(err);
     }
   }
 
   function startUndoSendCountdown(
     mode: "delayed" | "revoke",
-    payload: { text: string; reply: Message | null; source: string; revision: number; sentIds: number[] },
+    payload: { text: string; reply: Message | null; source: string; sentIds: number[] },
   ) {
     clearUndoSendTimer();
     const totalMs = Math.max(1, Math.min(60, prefs.undoSendSeconds || 5)) * 1000;
@@ -4253,8 +4319,9 @@
     try {
       const sent = await api.sendMessage(peerId, outgoingText, reply?.id ?? null, accountSlot);
       if (!jobLive(job)) return null;
-      if (clearDraft && draft === clearDraft.source && draftRevision === clearDraft.revision) draft = "";
-      if (replyTo === reply) replyTo = null;
+      const ownsDraft = clearDraft && draft === clearDraft.source && draftRevision === clearDraft.revision;
+      if (ownsDraft) draft = "";
+      if ((ownsDraft || failedId !== undefined) && replyTo === reply) replyTo = null;
       append(sent);
       if (failedId === undefined) enqueueTypingAnimation(sent);
       onsent(sent);
@@ -4333,33 +4400,35 @@
         return;
       }
       if (prefs.undoSendEnabled) {
+        const job = startAccountJob(accountSlot);
+        const reply = replyTo;
+        const revision = draftRevision;
         if (undoSendJob?.mode === "delayed") {
           await flushUndoSendNow();
+          if (!jobLive(job)) return;
         } else if (undoSendJob?.mode === "revoke") {
           clearUndoSendTimer();
           undoSendJob = null;
         }
-        const reply = replyTo;
         if (prefs.undoSendMode === "delayed") {
-          const rev = draftRevision;
-          if (draft === source && draftRevision === rev) draft = "";
-          if (replyTo === reply) replyTo = null;
+          if (draft === source && draftRevision === revision) {
+            draft = "";
+            if (replyTo === reply) replyTo = null;
+          }
           startUndoSendCountdown("delayed", {
             text: expandedText,
             reply,
             source,
-            revision: rev,
             sentIds: [],
           });
           return;
         }
-        const sent = await sendTextPayload(expandedText, reply, { source, revision: draftRevision });
-        if (sent && !destroyed) {
+        const sent = await sendTextPayload(expandedText, reply, { source, revision });
+        if (sent && sent.id > 0 && jobLive(job)) {
           startUndoSendCountdown("revoke", {
             text: expandedText,
             reply,
             source,
-            revision: draftRevision,
             sentIds: [sent.id],
           });
         }
@@ -4579,7 +4648,9 @@
         shortcut: "Ctrl+C",
         disabled: !hasSel,
         action: () => {
-          if (selectionCurrent()) navigator.clipboard?.writeText?.(source.slice(selStart, selEnd));
+          if (selectionCurrent()) {
+            void copyToClipboard(source.slice(selStart, selEnd), "Текст скопирован");
+          }
         },
       },
       {
@@ -4833,23 +4904,11 @@
       ? detectRoundClientFromFilename(message.fileName)
       : null}
   <span class="meta-line"
-    >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{#if prefs.showForwardCount && (message.forwards ?? 0) > 0}<span class="fwd-count">↗ {formatCount(message.forwards!)}</span> · {/if}{#if rc}<span class="round-client-tag" title={rc.label}>{rc.badge}</span> · {/if}{#if !skipEdited}{@render editedMark(editedTarget)}{/if}{formatTime(message.date)}{@render ticks(message)}</span
+    >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><Icon name="delete" size={11} /></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{#if prefs.showForwardCount && (message.forwards ?? 0) > 0}<span class="fwd-count">↗ {formatCount(message.forwards!)}</span> · {/if}{#if rc}<span class="round-client-tag" title={rc.label}>{rc.badge}</span> · {/if}{#if !skipEdited}{@render editedMark(editedTarget)}{/if}{formatTime(message.date)}{@render ticks(message)}</span
   >{#if rAt !== null}
     {@const fullReadLabel = `Прочитано ${formatDay(rAt)} ${formatTime(rAt)}`}
     <span class="read-sub" title={fullReadLabel} aria-label={fullReadLabel}
-      ><svg
-        class="read-eye"
-        viewBox="0 0 24 24"
-        width="11"
-        height="11"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
-        ><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6z" /><circle cx="12" cy="12" r="2.5" /></svg
-      >{dayKey(rAt) === dayKey(message.date)
+      ><Icon name="eye" size={11} class="read-eye" />{dayKey(rAt) === dayKey(message.date)
         ? formatTime(rAt)
         : formatCompactDayTime(rAt)}</span
     >
@@ -4902,7 +4961,10 @@
             id={reaction.emoji.slice(CUSTOM.length)}
             slot={accountSlot}
           />{:else if reaction.emoji === PAID}⭐{:else}{reaction.emoji || "✨"}{/if}</span
-      >{#if recent.length > 0}<span
+      >{#if reactionBurst?.msgId === reactTarget.id && reactionBurst?.emoji === reaction.emoji && !reaction.emoji.startsWith(CUSTOM) && reaction.emoji !== PAID && reaction.emoji}<span
+          class="react-float"
+          aria-hidden="true">{reaction.emoji}</span
+        >{/if}{#if recent.length > 0}<span
           class="react-avatars"
           >{#each recent.slice(0, 3) as r (r.peerId)}{@const prof = peerProfile(r.peerId)}<Avatar
               peerId={r.peerId}
@@ -5095,6 +5157,10 @@
       event.stopImmediatePropagation();
       linkModal = null;
       input?.focus();
+    } else if (confirmSpamExpand) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      confirmSpamExpand = null;
     } else if (foreignLayerOpen()) {
       // A picker, recorder… closes itself with this key.
       return;
@@ -5113,7 +5179,7 @@
     } else if (searchOpen) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      closeSearch();
+      closeSearch(true);
     } else if (selecting) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -5144,16 +5210,17 @@
     <div class="dropzone" aria-hidden="true"><span>Отпустите, чтобы отправить</span></div>
   {/if}
   <div class="chat-top-chrome" bind:this={topChromeEl}>
-    {#if selecting}
-      <div class="select-bar glass-surface">
-        <button class="sb-x" onclick={clearSelection} aria-label="Отменить выделение"><Icon name="close" size={14} /></button>
-        <span class="sb-count">Выбрано: {selectedItems.length}</span>
-        <button class="ghost" onclick={copySelected}>Копировать</button>
-        <button class="ghost" onclick={forwardSelected}>Переслать</button>
-        <button class="ghost danger-text" onclick={deleteSelected}>Удалить</button>
-      </div>
-    {/if}
-    <header class="glass-surface" class:hidden={selecting}>
+    <div class="chat-header-slot">
+      {#if selecting}
+        <div class="select-bar glass-surface" use:liquidGlass={{ radius: 22, tier: "bar", chromatic: true }}>
+          <button class="sb-x" onclick={clearSelection} aria-label="Отменить выделение"><Icon name="close" size={14} /></button>
+          <span class="sb-count">Выбрано: {selectedItems.length}</span>
+          <button class="ghost" onclick={copySelected}>Копировать</button>
+          <button class="ghost" onclick={forwardSelected}>Переслать</button>
+          <button class="ghost danger-text" onclick={deleteSelected}>Удалить</button>
+        </div>
+      {/if}
+      <header class="glass-surface" class:hidden={selecting} use:liquidGlass={{ radius: 22, tier: "bar" }}>
       <button class="peer" use:squish={{ dragPull: true, scale: 0.93 }} onclick={oninfo} aria-label="Информация о чате">
         {#if !(dialog.kind === "user" && prefs.avatarInDm && prefs.hideDmHeaderAvatar)}
           <Avatar
@@ -5188,6 +5255,20 @@
           {/if}
         </span>
       </button>
+      {#if prefs.theLookerEnabled && dialog.kind === "user"}
+        {@const lookerEntry = getLookerEntry(accountSlot, peerId)}
+        {#if lookerEntry && lookerEntry.peerId !== dialog.id}
+          <button
+            type="button"
+            class="looker-pill"
+            title="Наблюдатель (TheLooker): перейти в общий чат"
+            onclick={() => onopenchat({ id: lookerEntry.peerId })}
+          >
+            <Icon name="eye" size={12} strokeWidth={2} />
+            <span class="looker-pill-text">{formatLookerStatus(lookerEntry, now * 1000)}</span>
+          </button>
+        {/if}
+      {/if}
       {#if onclean}
         <button
           type="button"
@@ -5200,12 +5281,11 @@
           <Icon name="trash-chat" size={18} />
         </button>
       {/if}
-      <button class="header-icon-btn search-btn" use:squish={{ dragPull: true, scale: 0.93 }} onclick={openSearch} aria-label="Поиск в чате">
-        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-          <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4" />
-        </svg>
+      <button class="header-icon-btn search-btn" bind:this={searchBtnEl} use:squish={{ dragPull: true, scale: 0.93 }} onclick={openSearch} aria-label="Поиск в чате">
+        <Icon name="search" size={20} strokeWidth={2} />
       </button>
     </header>
+    </div>
 
     {#if searchOpen}
       <div class="chat-search-wrap">
@@ -5221,16 +5301,15 @@
               if (e.key === "Escape") {
                 e.preventDefault();
                 e.stopPropagation();
-                closeSearch();
-                input?.focus();
+                closeSearch(true);
               }
             }}
           />
           <span class="cs-count">{searchBusy ? "…" : searchQuery.trim() ? searchResults.length : ""}</span>
-          <button class="cs-x" onclick={closeSearch} aria-label="Закрыть поиск"><Icon name="close" size={14} /></button>
+          <button class="cs-x" onclick={() => closeSearch(true)} aria-label="Закрыть поиск"><Icon name="close" size={14} /></button>
         </div>
         {#if searchResults.length > 0}
-          <div class="cs-results glass-panel">
+          <div class="cs-results glass-panel" use:liquidGlass={{ radius: 18, tier: "panel" }}>
             {#each searchResults as hit (hit.id)}
               <button
                 class="cs-hit"
@@ -5250,7 +5329,7 @@
     {/if}
 
     {#if (pinned || localPins.length > 0) && !pinnedHidden}
-      <div class="pinned glass-surface">
+      <div class="pinned glass-surface" use:liquidGlass={{ radius: 18, tier: "bar" }}>
         <span class="pin-accent" aria-hidden="true"></span>
         <button
           class="pin-body"
@@ -5282,7 +5361,7 @@
         ><Icon name="close" size={14} /></button>
       </div>
       {#if pinsDrawerOpen}
-        <div class="pins-drawer glass-panel" role="region" aria-label="Закреплённые сообщения">
+        <div class="pins-drawer glass-panel" role="region" aria-label="Закреплённые сообщения" use:liquidGlass={{ radius: 18, tier: "panel" }}>
           <div class="pins-drawer-head">
             <span class="pins-drawer-title">Закреплённые сообщения ({mergedPins.length})</span>
             {#if localPins.length > 0}
@@ -5376,7 +5455,7 @@
       {@const total = player.duration || msg.duration}
       {@const pct = total > 0 ? Math.min(100, Math.max(0, (player.position / total) * 100)) : 0}
       {@const trackTitle = msg.fileName || senderOf(msg) || (msg.kind === "voice" ? "Голосовое сообщение" : "Аудио")}
-      <div class="audio-mini-player glass-surface" role="region" aria-label="Аудиоплеер">
+      <div class="audio-mini-player glass-surface" role="region" aria-label="Аудиоплеер" use:liquidGlass={{ radius: 18, tier: "bar" }}>
         {#if player.src && !activeAudioInWindow}
           <!-- svelte-ignore a11y_media_has_caption -->
           <audio
@@ -5469,6 +5548,7 @@
         class="floating-day glass-surface"
         data-day-key={floatingDayInfo.dayKey}
         aria-expanded={dateJumpOpen}
+        use:liquidGlass={{ radius: 16, tier: "capsule", chromatic: true }}
         use:squish={{ dragPull: true, scale: 0.93 }}
         onclick={() => toggleDateJump()}
         onpointerenter={() => {
@@ -5492,7 +5572,7 @@
       </button>
     {/if}
     {#if dateJumpOpen}
-      <div class="date-jump-popover glass-panel" role="dialog" aria-label="Перейти к дате">
+      <div class="date-jump-popover glass-panel" role="dialog" aria-label="Перейти к дате" use:liquidGlass={{ radius: 18, tier: "panel" }}>
         <div class="dj-presets">
           <button type="button" class="dj-preset" onclick={() => jumpPresetDays(0)}>Сегодня</button>
           <button type="button" class="dj-preset" onclick={() => jumpPresetDays(1)}>Вчера</button>
@@ -5529,7 +5609,7 @@
       onclickcapture={altClick}
       onpointerdowncapture={dragStart}
     >
-      <div class="content" bind:this={content}>
+      <div class="content" bind:this={content} use:overscroll={{ scroller, allowTop: reachedStart || messages.length === 0 }}>
       {#if loadingOlder}
         <p class="note">Загрузка…</p>
       {:else if reachedStart && messages.length > 0}
@@ -5547,6 +5627,7 @@
         <div
           class="row"
           class:selected={selected.has(item.key)}
+          class:fresh-in={freshMsgIds.has(item.key)}
           data-row-key={item.key}
           use:observeRow
           ondblclick={(event) => rowDblClick(event, item)}
@@ -5574,7 +5655,7 @@
 
         {#if message.kind === "service"}
           <p class="note service" class:deleted={itemDeleted}>
-            <span>{message.text || kindLabel(message.kind)}{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" /></svg></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}</span>
+            <span>{message.text || kindLabel(message.kind)}{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><Icon name="delete" size={11} /></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}</span>
           </p>
         {:else}
           {@const adCheck = isAdMessage(message, dialog, prefs)}
@@ -5882,15 +5963,15 @@
                     disabled={player?.loading}
                     onclick={() => toggleSound(file)}
                   >
-                    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-                      {#if player?.loading}
+                    {#if player?.loading}
+                      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
                         <circle class="spin" cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.5" stroke-dasharray="30 60" />
-                      {:else if player?.playing}
-                        <path fill="currentColor" d="M7 5h4v14H7zM13 5h4v14h-4z" />
-                      {:else}
-                        <path fill="currentColor" d="M8 5v14l11-7L8 5z" />
-                      {/if}
-                    </svg>
+                      </svg>
+                    {:else if player?.playing}
+                      <Icon name="pause" size={15} tone="solid" />
+                    {:else}
+                      <Icon name="play" size={15} tone="solid" />
+                    {/if}
                   </button>
                   <div class="voice-main">
                     <div class="voice-track">
@@ -5930,19 +6011,19 @@
                             ? "Сохранить в «Загрузки»"
                             : "Файл"}
                 >
-                  <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-                    {#if file.playable || (opensPreserved && (file.kind === "video" || file.kind === "gif" || file.kind === "round"))}
-                      <path fill="currentColor" d="M8 5v14l11-7L8 5z" />
-                    {:else if opensPreserved}
-                      <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" />
-                    {:else if saving?.path}
-                      <path fill="none" stroke="currentColor" stroke-width="2" d="M4 7a1 1 0 0 1 1-1h4l2 2h8a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z" />
-                    {:else if saving?.busy}
+                  {#if file.playable || (opensPreserved && (file.kind === "video" || file.kind === "gif" || file.kind === "round"))}
+                    <Icon name="play" size={15} tone="solid" />
+                  {:else if opensPreserved}
+                    <Icon name="expand" size={15} tone="solid" />
+                  {:else if saving?.path}
+                    <Icon name="folder" size={15} tone="solid" />
+                  {:else if saving?.busy}
+                    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
                       <circle class="spin" cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.5" stroke-dasharray="30 60" />
-                    {:else}
-                      <path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m-5-5 5 5 5-5M5 20h14" />
-                    {/if}
-                  </svg>
+                    </svg>
+                  {:else}
+                    <Icon name="save" size={15} tone="solid" />
+                  {/if}
                 </button>
                 <span class="file-body">
                   <span class="file-name">{file.fileName || kindLabel(file.kind)}</span>
@@ -6026,20 +6107,7 @@
                 }}
               >
                 <span class="comments-main">
-                  <svg
-                    class="comments-icon"
-                    viewBox="0 0 16 16"
-                    width="16"
-                    height="16"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.5"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M2.5 3.5h11a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5H6.6L3.2 14.7c-.4.25-.7.05-.7-.4V12.5A1.5 1.5 0 0 1 1.5 11V5a1.5 1.5 0 0 1 1-1.5z" />
-                  </svg>
+                  <Icon name="chat" size={14} class="comments-icon" />
                   <span>{commentsLabel(message.repliesCount)}</span>
                 </span>
                 <Icon name="chevron-right" size={14} class="comments-chevron" />
@@ -6079,12 +6147,7 @@
         onclick={scrollToUnreadReaction}
         aria-label="Непрочитанные реакции"
       >
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-          <path
-            fill="currentColor"
-            d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
-          />
-        </svg>
+        <Icon name="heart" size={18} filled />
         {#key dialog.unreadReactions}
           <span class="badge">{formatCount(dialog.unreadReactions)}</span>
         {/key}
@@ -6106,16 +6169,9 @@
           use:liquidGlass={{ tier: "orb", radius: 24 }}
           use:squish={{ scale: 0.9, dragPull: true }}
         >
-          <svg class="orb-chevron" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-            <path
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              d="M6 9l6 6 6-6"
-            />
-          </svg>
+          <span class="orb-chevron" aria-hidden="true">
+            <Icon name="arrow-down" size={20} strokeWidth={2} />
+          </span>
         </span>
         {#if unseen > 0}
           {#key unseen}
@@ -6238,6 +6294,7 @@
         role="toolbar"
         aria-label="Форматирование текста"
         bind:this={formatBarEl}
+        use:liquidGlass={{ radius: 16, tier: "capsule", chromatic: true }}
       >
         <button
           type="button"
@@ -6314,18 +6371,9 @@
       </div>
     {/if}
     <footer class:has-bar={editing || replyTo}>
-      <div class="composer-pill glass-surface">
+      <div class="composer-pill glass-surface" use:liquidGlass={{ radius: 24, tier: "bar" }}>
         <button class="attach" use:squish={{ dragPull: true, scale: 0.93, disabled: !!editing }} onclick={() => fileInput?.click()} aria-label="Прикрепить файл" disabled={!!editing}>
-          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-            <path
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              d="M20.5 11.5l-8.1 8.1a5.2 5.2 0 0 1-7.4-7.4l8.4-8.4a3.5 3.5 0 0 1 4.9 4.9l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4l7.7-7.7"
-            />
-          </svg>
+          <Icon name="attach" size={22} strokeWidth={1.8} />
         </button>
         <input
           bind:this={fileInput}
@@ -6339,15 +6387,7 @@
           }}
         />
         <button class="attach" use:squish={{ dragPull: true, scale: 0.93 }} onclick={() => (emojiOpen = !emojiOpen)} aria-label="Эмодзи">
-          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-            <path
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5v.5M15 9.5v.5"
-            />
-          </svg>
+          <Icon name="smile" size={22} strokeWidth={1.8} />
         </button>
         <textarea
           oninput={() => {
@@ -6369,33 +6409,25 @@
           maxlength="4096"
         ></textarea>
       </div>
-      {#if draft.trim() === "" && !editing}
-        <button
-          class="send glass-surface"
-          use:squish={{ dragPull: true }}
-          onclick={() => (recording = true)}
-          aria-label="Записать голосовое"
-        >
-          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-            <path
-              fill="currentColor"
-              d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V22h2v-3.08A7 7 0 0 0 19 12h-2z"
-            />
-          </svg>
-        </button>
-      {:else}
-        <button
-          class="send send-active glass-surface"
-          use:squish={{ dragPull: true }}
-          disabled={sending || draft.trim().length === 0}
-          onclick={send}
-          aria-label="Отправить"
-        >
-          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-            <path fill="currentColor" d="M3 20.5v-7l10-1.5-10-1.5v-7L22 12 3 20.5z" />
-          </svg>
-        </button>
-      {/if}
+      <button
+        class="send glass-surface"
+        class:send-active={sendMode}
+        use:liquidGlass={{ radius: 24, tier: "orb", chromatic: true }}
+        use:squish={{ dragPull: true }}
+        disabled={sendMode && (sending || draft.trim().length === 0)}
+        onclick={() => {
+          if (sendMode) void send();
+          else recording = true;
+        }}
+        aria-label={sendMode ? "Отправить" : "Записать голосовое"}
+      >
+        <span class="send-ico mic" class:hidden={sendMode} aria-hidden="true">
+          <Icon name="mic" size={20} strokeWidth={1.9} filled />
+        </span>
+        <span class="send-ico plane" class:hidden={!sendMode} aria-hidden="true">
+          <Icon name="send" size={20} strokeWidth={1.9} filled tone="solid" />
+        </span>
+      </button>
     </footer>
     {/if}
   </div>
@@ -6513,11 +6545,17 @@
     onkeydown={(e) => trapChatModalTab(e, revisionsBoxEl)}
   >
     <button class="revisions-backdrop" tabindex="-1" aria-label="Закрыть" onclick={closeRevisions}></button>
-    <div class="revisions-box glass-panel" tabindex="-1" bind:this={revisionsBoxEl}>
-      <div class="revisions-head">
+    <div
+      class="revisions-box glass-panel"
+      tabindex="-1"
+      bind:this={revisionsBoxEl}
+      use:floatingWindow={{ key: "revisions", minWidth: 340, minHeight: 240 }}
+      use:liquidGlass={{ radius: 22, tier: "panel" }}
+    >
+      <header class="revisions-head" data-window-drag>
         <h2>История правок</h2>
-        <button class="ghost" onclick={closeRevisions}>Закрыть</button>
-      </div>
+        <button class="ghost close-btn" onclick={closeRevisions}>Закрыть</button>
+      </header>
       {#if revisionsOverlay.loading}
         <p class="revisions-note">Загрузка…</p>
       {:else if revisionsOverlay.error}
@@ -6567,23 +6605,45 @@
         if (ret?.isConnected) void tick().then(() => ret.focus());
       }}
     ></button>
-    <div class="revisions-box glass-panel" tabindex="-1" bind:this={messageInfoBoxEl}>
-      <div class="revisions-head">
+    <div
+      class="revisions-box glass-panel"
+      tabindex="-1"
+      bind:this={messageInfoBoxEl}
+      use:floatingWindow={{ key: "message-info", minWidth: 340, minHeight: 280 }}
+      use:liquidGlass={{ radius: 22, tier: "panel" }}
+    >
+      <header class="revisions-head" data-window-drag>
         <h2>Информация</h2>
         <button
-          class="ghost"
+          class="ghost close-btn"
           onclick={() => {
             closeMessageInfo();
             const ret = chatModalInvoker;
             chatModalInvoker = null;
             if (ret?.isConnected) void tick().then(() => ret.focus());
           }}>Закрыть</button>
-      </div>
+      </header>
       <div class="msg-info">
-        <div class="msg-info-row"><span>Отправитель</span><b>{infoMsg.senderName || (infoMsg.outgoing ? "Вы" : "—")}</b></div>
+        <div class="msg-info-row">
+          <span>Отправитель</span>
+          <button
+            type="button"
+            class="msg-info-copy"
+            title="Нажмите, чтобы скопировать"
+            onclick={() => void copyToClipboard(infoMsg.senderName || (infoMsg.outgoing ? "Вы" : "—"), "Отправитель скопирован")}
+          ><b>{infoMsg.senderName || (infoMsg.outgoing ? "Вы" : "—")}</b></button>
+        </div>
         <div class="msg-info-row"><span>Отправлено</span><b>{formatDay(infoMsg.date)} · {formatTime(infoMsg.date)}</b></div>
         <div class="msg-info-row"><span>Изменено</span><b>{infoMsg.edited ? "да" : "нет"}</b></div>
-        <div class="msg-info-row"><span>ID</span><b>{infoMsg.id}</b></div>
+        <div class="msg-info-row">
+          <span>ID</span>
+          <button
+            type="button"
+            class="msg-info-copy"
+            title="Нажмите, чтобы скопировать ID"
+            onclick={() => void copyToClipboard(String(infoMsg.id), "ID скопирован")}
+          ><b>{infoMsg.id}</b></button>
+        </div>
         <div class="msg-info-row"><span>Тип</span><b>{kindLabel(infoMsg.kind) ?? "Текст"}</b></div>
         {#if infoMsg.fwdName}
           <div class="msg-info-row"><span>Переслано от</span><b>{infoMsg.fwdName}</b></div>
@@ -6621,11 +6681,22 @@
             </b>
           </div>
         {/if}
+        {#if messageInfo.loadingExtra}
+          <div class="msg-info-loading">Загрузка сведений…</div>
+        {/if}
         {#if infoMsg.fileName || infoMsg.imageW > 0 || infoMsg.fileSize > 0 || infoMsg.duration > 0 || infoMsg.mediaPath}
           <div class="msg-info-section">
             <div class="msg-info-title">Медиа</div>
             {#if infoMsg.fileName}
-              <div class="msg-info-row"><span>Файл</span><b>{infoMsg.fileName}</b></div>
+              <div class="msg-info-row">
+                <span>Файл</span>
+                <button
+                  type="button"
+                  class="msg-info-copy"
+                  title="Нажмите, чтобы скопировать имя файла"
+                  onclick={() => void copyToClipboard(infoMsg.fileName, "Имя файла скопировано")}
+                ><b>{infoMsg.fileName}</b></button>
+              </div>
             {/if}
             {#if infoMsg.imageW > 0 && infoMsg.imageH > 0}
               <div class="msg-info-row"><span>Разрешение</span><b>{infoMsg.imageW} × {infoMsg.imageH}</b></div>
@@ -6637,7 +6708,17 @@
               <div class="msg-info-row"><span>Длительность</span><b>{formatDuration(infoMsg.duration)}</b></div>
             {/if}
             {#if infoMsg.mediaPath}
-              <div class="msg-info-row"><span>Сохранено локально</span><b>{infoMsg.mediaPath}</b></div>
+              <div class="msg-info-row">
+                <span>Сохранено локально</span>
+                <button
+                  type="button"
+                  class="msg-info-copy"
+                  title="Нажмите, чтобы скопировать путь"
+                  onclick={() => {
+                    if (infoMsg.mediaPath) void copyToClipboard(infoMsg.mediaPath, "Путь скопирован");
+                  }}
+                ><b>{infoMsg.mediaPath}</b></button>
+              </div>
             {/if}
           </div>
         {/if}
@@ -6855,6 +6936,8 @@
       aria-modal="true"
       aria-label={roundReportModal.title}
       tabindex="-1"
+      use:floatingWindow={{ key: "round-report", minWidth: 320, minHeight: 200 }}
+      use:liquidGlass={{ radius: 18, tier: "panel" }}
       onclick={(e) => e.stopPropagation()}
       onkeydown={(e) => {
         if (e.key === "Escape") {
@@ -6863,10 +6946,12 @@
         }
       }}
     >
-      <h3>{roundReportModal.title}</h3>
+      <header class="revisions-head" data-window-drag>
+        <h3>{roundReportModal.title}</h3>
+      </header>
       <pre class="round-report-body">{roundReportModal.body}</pre>
       <div class="round-report-actions">
-        <button type="button" class="ghost" onclick={() => (roundReportModal = null)}>Закрыть</button>
+        <button type="button" class="ghost close-btn" onclick={() => (roundReportModal = null)}>Закрыть</button>
       </div>
     </div>
   </div>
@@ -6965,12 +7050,18 @@
         if (ret?.isConnected) void tick().then(() => ret.focus());
       }}
     ></button>
-    <div class="revisions-box glass-panel" tabindex="-1" bind:this={linkAuditBoxEl}>
-      <div class="revisions-head">
+    <div
+      class="revisions-box glass-panel"
+      tabindex="-1"
+      bind:this={linkAuditBoxEl}
+      use:floatingWindow={{ key: "link-audit", minWidth: 340, minHeight: 240 }}
+      use:liquidGlass={{ radius: 22, tier: "panel" }}
+    >
+      <header class="revisions-head" data-window-drag>
         <h2>Проверка ссылок</h2>
         <button
           type="button"
-          class="ghost"
+          class="ghost close-btn"
           onclick={() => {
             linkAuditModal = null;
             const ret = chatModalInvoker;
@@ -6978,7 +7069,7 @@
             if (ret?.isConnected) void tick().then(() => ret.focus());
           }}
         >Закрыть</button>
-      </div>
+      </header>
       <div class="revisions-list">
         {#each linkAuditModal as entry, idx (idx)}
           <div class="revision link-audit-row">
@@ -7057,18 +7148,27 @@
   .chat-top-chrome::before {
     content: "";
     position: absolute;
-    inset: 0 0 -24px 0;
+    inset: 0 0 -32px 0;
     z-index: -1;
     pointer-events: none;
-    background: linear-gradient(to bottom, rgb(0 0 0 / 26%), transparent);
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--bg) 52%, transparent) 0%,
+      color-mix(in srgb, var(--bg) 16%, transparent) 62%,
+      transparent 100%
+    );
   }
 
   :global(:root[data-theme="light"]) .chat-top-chrome::before {
-    background: linear-gradient(to bottom, rgb(255 255 255 / 32%), transparent);
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--bg) 62%, transparent) 0%,
+      color-mix(in srgb, var(--bg) 20%, transparent) 62%,
+      transparent 100%
+    );
   }
 
-  .chat-top-chrome > header,
-  .chat-top-chrome > .select-bar,
+  .chat-top-chrome > .chat-header-slot,
   .chat-top-chrome > .pinned,
   .chat-top-chrome > .pins-drawer,
   .chat-top-chrome > .reveal-state,
@@ -7077,6 +7177,10 @@
     pointer-events: auto;
     width: 100%;
     max-width: 820px;
+  }
+
+  .chat-header-slot {
+    position: relative;
   }
 
   .audio-mini-player {
@@ -7140,7 +7244,7 @@
 
   .amp-title {
     max-width: 100%;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
@@ -7148,7 +7252,7 @@
   }
 
   .amp-time {
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
   }
@@ -7195,7 +7299,7 @@
     border: 1px solid var(--contour-edge);
     background: transparent;
     color: var(--text);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     cursor: pointer;
@@ -7205,18 +7309,44 @@
     background: var(--bg-hover);
   }
 
+  header {
+    transition:
+      opacity 200ms ease,
+      transform 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+      visibility 200ms ease;
+  }
+
   header.hidden {
-    display: none;
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+    pointer-events: none;
+    visibility: hidden;
   }
 
   .select-bar {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
     flex: none;
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 6px;
     min-height: 52px;
     padding: 4px 10px;
     border-radius: 22px;
+    animation: select-bar-in 240ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes select-bar-in {
+    from {
+      opacity: 0;
+      transform: translateY(-10px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 
   .sb-x {
@@ -7226,15 +7356,35 @@
     align-items: center;
     justify-content: center;
     padding: 0;
+    border: 1px solid transparent;
     border-radius: 50%;
     background: transparent;
     color: var(--text-dim);
     font-weight: 400;
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .sb-x:hover {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
+    color: var(--accent);
+  }
+
+  :global(:root[data-theme="light"]) .sb-x:hover {
+    background: rgb(255 255 255 / 86%);
+    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
+    color: var(--accent);
   }
 
   .sb-count {
     flex: 1;
+    min-width: 72px;
     font-weight: 600;
+    white-space: nowrap;
   }
 
   .danger-text {
@@ -7254,16 +7404,13 @@
     color: var(--text-dim);
     vertical-align: -2px;
   }
-  .deleted-chip svg {
-    display: block;
-  }
 
   /* TTL chip: tinted accent so it reads differently from the grey "удалено". */
   .ephemeral-chip {
     margin-right: 5px;
     padding: 1px 4px;
     border-radius: 4px;
-    font-size: 10px;
+    font-size: calc(10px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
     background: var(--accent);
     color: var(--accent-text);
@@ -7309,6 +7456,7 @@
   }
 
   .title {
+    max-width: 100%;
     font-weight: 600;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -7330,6 +7478,7 @@
        above the viewport is measured. Disable Chromium's native scroll
        anchoring so the two do not both shift the view (double compensation). */
     overflow-anchor: none;
+    overscroll-behavior-y: contain;
     scroll-padding-top: calc(12px + var(--chat-top-inset, 0px));
     scroll-padding-bottom: calc(12px + var(--chat-bottom-inset, 0px));
   }
@@ -7352,7 +7501,7 @@
     margin: 8px 0;
     text-align: center;
     color: var(--text-dim);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
   .floating-day {
@@ -7366,7 +7515,7 @@
     border-radius: 13px;
     color: #e3eaf1;
     font-family: inherit;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.35;
     font-weight: 500;
     white-space: nowrap;
@@ -7416,7 +7565,7 @@
     border-radius: 13px;
     background: var(--pill-bg);
     color: #e3eaf1;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.35;
     font-weight: 500;
   }
@@ -7440,6 +7589,18 @@
     flex-direction: column;
     gap: 8px;
     color: var(--text);
+    animation: date-pop-in 190ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes date-pop-in {
+    from {
+      opacity: 0;
+      transform: translateX(-50%) translateY(-6px) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0) scale(1);
+    }
   }
 
   .dj-presets {
@@ -7455,7 +7616,7 @@
     border: 1px solid var(--contour-edge);
     background: transparent;
     color: var(--text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
     text-align: center;
@@ -7481,7 +7642,7 @@
     background: var(--glass-bg);
     color: var(--text);
     font: inherit;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .dj-chips {
@@ -7501,6 +7662,12 @@
     flex-direction: column;
   }
 
+  .row {
+    transition:
+      padding-left 240ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+      background-color 200ms ease;
+  }
+
   .messages.selecting .row {
     padding-left: 36px;
   }
@@ -7510,6 +7677,37 @@
   .row.selected {
     background: color-mix(in srgb, var(--accent) 10%, transparent);
     border-radius: 14px;
+  }
+
+  .row .message {
+    transition:
+      box-shadow 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+      transform 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+
+  .row.fresh-in .message {
+    animation: msg-silk-in 260ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes msg-silk-in {
+    from {
+      opacity: 0;
+      transform: translateY(10px) scale(0.975, 1.02);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  :global([data-eco="true"]) .row.fresh-in .message {
+    animation: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .row.fresh-in .message {
+      animation: none;
+    }
   }
 
   .row.selected .message {
@@ -7540,6 +7738,17 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    animation: row-check-in 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    transition:
+      background-color 180ms ease,
+      border-color 180ms ease,
+      color 180ms ease,
+      transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+
+  .row-check:hover {
+    transform: scale(1.08);
+    border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
   }
 
   .row-check::before {
@@ -7552,6 +7761,40 @@
     background: var(--accent);
     border-color: var(--accent);
     color: var(--accent-text);
+    animation: check-pop 240ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+  }
+
+  .row-check svg path {
+    stroke-dasharray: 28;
+    stroke-dashoffset: 28;
+    transition: stroke-dashoffset 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+
+  .row-check.on svg path {
+    stroke-dashoffset: 0;
+  }
+
+  @keyframes row-check-in {
+    from {
+      opacity: 0;
+      transform: translateX(-10px) scale(0.6);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes check-pop {
+    0% {
+      transform: scale(0.84);
+    }
+    60% {
+      transform: scale(1.12);
+    }
+    100% {
+      transform: scale(1);
+    }
   }
 
   /* Text selection fights a drag-select: while selecting (or dragging) the
@@ -7583,17 +7826,17 @@
   }
 
   .message.head {
-    border-bottom-left-radius: 6px;
+    border-bottom-left-radius: var(--bubble-inner-radius, 6px);
   }
 
   .message.joined {
     margin-top: 2px;
-    border-top-left-radius: 6px;
-    border-bottom-left-radius: 6px;
+    border-top-left-radius: var(--bubble-inner-radius, 6px);
+    border-bottom-left-radius: var(--bubble-inner-radius, 6px);
   }
 
   .message.tail {
-    border-bottom-left-radius: 6px;
+    border-bottom-left-radius: var(--bubble-inner-radius, 6px);
   }
 
   .message.out {
@@ -7608,19 +7851,19 @@
 
   .message.out.head {
     border-bottom-left-radius: var(--bubble-radius, 18px);
-    border-bottom-right-radius: 6px;
+    border-bottom-right-radius: var(--bubble-inner-radius, 6px);
   }
 
   .message.out.joined {
     border-top-left-radius: var(--bubble-radius, 18px);
     border-bottom-left-radius: var(--bubble-radius, 18px);
-    border-top-right-radius: 6px;
-    border-bottom-right-radius: 6px;
+    border-top-right-radius: var(--bubble-inner-radius, 6px);
+    border-bottom-right-radius: var(--bubble-inner-radius, 6px);
   }
 
   .message.out.tail {
     border-bottom-left-radius: var(--bubble-radius, 18px);
-    border-bottom-right-radius: 6px;
+    border-bottom-right-radius: var(--bubble-inner-radius, 6px);
   }
 
   .message.media {
@@ -7721,7 +7964,7 @@
     border-radius: 999px;
     background: var(--accent);
     color: var(--accent-text);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
     line-height: 1.25;
     box-shadow: 0 2px 6px rgb(0 0 0 / 28%);
@@ -7736,9 +7979,14 @@
     border-radius: 999px;
     background: rgb(255 255 255 / 8%);
     color: var(--text-dim);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
+  }
+
+  :global(:root[data-theme="light"]) .spam-collapse {
+    background: rgb(15 23 42 / 6%);
+    border-color: rgb(15 23 42 / 12%);
   }
 
   .spam-collapse:hover {
@@ -7754,10 +8002,15 @@
     border-radius: 999px;
     background: rgb(255 255 255 / 8%);
     color: var(--text-dim);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
     line-height: 1;
     cursor: pointer;
+  }
+
+  :global(:root[data-theme="light"]) .transcript-btn:not(.corner) {
+    background: rgb(15 23 42 / 6%);
+    border-color: rgb(15 23 42 / 12%);
   }
 
   .transcript-btn.on {
@@ -7792,8 +8045,13 @@
     border: 1px solid var(--border);
     border-radius: 10px;
     background: rgb(255 255 255 / 7%);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.38;
+  }
+
+  :global(:root[data-theme="light"]) .message:not(.round-bubble) .transcript-card {
+    background: rgb(15 23 42 / 5%);
+    border-color: rgb(15 23 42 / 10%);
   }
 
   .message.round-bubble .transcript-card {
@@ -7818,7 +8076,7 @@
     border-radius: 999px;
     background: transparent;
     color: var(--text-dim);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
   }
 
@@ -7829,7 +8087,7 @@
 
   .sender {
     color: var(--accent);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -7838,7 +8096,7 @@
   .fwd {
     display: block;
     color: var(--link);
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     overflow-wrap: anywhere;
   }
@@ -7846,7 +8104,8 @@
   /* Polls: question, answer buttons before the vote, result bars after
      (or as a preview when showResultsBeforeVoting allows it). */
   .poll {
-    min-width: min(320px, 100%);
+    min-width: min(240px, 100%);
+    max-width: 100%;
     gap: 6px;
   }
 
@@ -7857,7 +8116,7 @@
 
   .poll-kind {
     color: var(--text-dim);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
   .poll-answers {
@@ -7877,12 +8136,23 @@
     align-items: center;
     gap: 8px;
     padding: 6px 10px;
+    border: 1px solid rgb(255 255 255 / 12%);
     border-radius: 10px;
-    background: var(--pill-bg);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 74%, rgb(10 14 22 / 66%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     font-weight: 500;
     text-align: left;
     overflow-wrap: anywhere;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+
+  :global(:root[data-theme="light"]) .poll-answer:not(.static) {
+    background: rgb(255 255 255 / 76%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
   .poll-answer.picked {
@@ -7891,12 +8161,17 @@
 
   .poll-answer.static {
     padding: 0;
+    border-color: transparent;
     background: transparent;
+    box-shadow: none;
     font-weight: 400;
   }
 
   .poll-answer.static.picked {
-    color: var(--accent-text);
+    padding: 5px 9px;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 44%, transparent);
     font-weight: 600;
   }
 
@@ -7937,7 +8212,7 @@
 
   .poll-count {
     color: var(--text-dim);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
   .poll-vote {
@@ -7952,11 +8227,11 @@
   .poll-hint,
   .poll-total {
     color: var(--text-dim);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
   .poll-solution {
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     overflow-wrap: anywhere;
   }
 
@@ -7981,14 +8256,22 @@
     border-radius: 12px;
   }
 
-  /* A bubble with a picture is exactly as wide as the picture: the caption
-     wraps under it instead of stretching the bubble past the image. */
-  .message.media {
-    width: min-content;
+  /* Media-only bubbles wrap tightly to the image; captioned media bubbles expand
+     naturally up to bubble max-width so portrait media doesn't crush long text. */
+  .message.media.media-only {
+    width: fit-content;
+    max-width: min(440px, 78%);
+  }
+
+  .message.media:not(.media-only) {
+    width: fit-content;
+    min-width: min(260px, 100%);
+    max-width: min(440px, 78%);
   }
 
   .message.media .body {
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
+    word-break: normal;
   }
 
   .album {
@@ -8123,7 +8406,11 @@
     padding: 0;
     border-radius: 50%;
     background: var(--accent);
-    color: #fff;
+    background-image: linear-gradient(180deg, rgb(255 255 255 / 24%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 14%) 100%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 36%),
+      0 3px 10px color-mix(in srgb, var(--accent) 30%, transparent);
+    color: var(--accent-text);
   }
 
   .file-icon:disabled {
@@ -8149,7 +8436,11 @@
     padding: 0;
     border-radius: 50%;
     background: var(--accent);
-    color: #fff;
+    background-image: linear-gradient(180deg, rgb(255 255 255 / 24%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 14%) 100%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 36%),
+      0 3px 10px color-mix(in srgb, var(--accent) 30%, transparent);
+    color: var(--accent-text);
   }
   .voice-play:disabled {
     opacity: 0.7;
@@ -8157,7 +8448,7 @@
 
   .voice-main {
     flex: 1;
-    min-width: 150px;
+    min-width: 96px;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -8184,7 +8475,7 @@
     cursor: pointer;
   }
   .voice-time {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
   }
@@ -8203,7 +8494,7 @@
 
   .file-size {
     color: var(--text-dim);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
   .text {
@@ -8231,7 +8522,7 @@
 
   .web-site {
     color: var(--link);
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -8245,7 +8536,7 @@
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 4;
     line-clamp: 4;
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     white-space: pre-wrap;
   }
 
@@ -8335,7 +8626,7 @@
     padding: 0 9px;
     border-radius: 13px;
     background: rgb(255 255 255 / 9%);
-    font-size: 15px;
+    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
     user-select: none;
     transition: transform 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)), background-color 150ms ease;
@@ -8448,6 +8739,31 @@
     }
   }
 
+  .react-float {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    pointer-events: none;
+    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
+    line-height: 1;
+    animation: react-float-up 480ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) forwards;
+  }
+
+  @keyframes react-float-up {
+    0% {
+      opacity: 0.85;
+      transform: translate(-50%, -50%) scale(0.78);
+    }
+    45% {
+      opacity: 0.9;
+      transform: translate(-50%, calc(-50% - 11px)) scale(1.12);
+    }
+    100% {
+      opacity: 0;
+      transform: translate(-50%, calc(-50% - 20px)) scale(0.88);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .reaction {
       transition: none;
@@ -8455,11 +8771,13 @@
     .reaction.burst,
     .reaction.burst .react-glyph,
     .reaction.burst::before,
-    .reaction.burst::after {
+    .reaction.burst::after,
+    .react-float {
       animation: none;
     }
     .reaction.burst::before,
-    .reaction.burst::after {
+    .reaction.burst::after,
+    .react-float {
       display: none;
     }
   }
@@ -8470,7 +8788,7 @@
   }
 
   .reaction b {
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -8529,8 +8847,12 @@
   }
 
   .status {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 400;
   }
 
@@ -8538,10 +8860,47 @@
     color: var(--accent);
   }
 
+  .looker-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 240px;
+    min-width: 0;
+    flex-shrink: 1;
+    margin-top: 0;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--contour-edge));
+    background: color-mix(in srgb, var(--accent) 12%, rgb(var(--glass-rgb, 16 22 34) / 42%));
+    color: var(--text);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    line-height: 1.25;
+    cursor: pointer;
+    overflow: hidden;
+    transition: background-color 150ms ease, border-color 150ms ease;
+  }
+
+  .looker-pill-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .looker-pill:hover {
+    background: color-mix(in srgb, var(--accent) 20%, rgb(var(--glass-rgb, 16 22 34) / 56%));
+    border-color: color-mix(in srgb, var(--accent) 56%, var(--contour-edge));
+  }
+
+  :global(:root[data-theme="light"]) .looker-pill {
+    background: color-mix(in srgb, var(--accent) 10%, rgb(255 255 255 / 78%));
+    color: var(--accent);
+  }
+
   .meta {
     align-self: flex-end;
     color: var(--text-dim);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
     white-space: nowrap;
     user-select: none;
@@ -8565,12 +8924,12 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    font-size: 9.5px;
+    font-size: calc(9.5px * var(--text-scale, var(--scale, 1)));
     opacity: 0.82;
     color: inherit;
   }
 
-  .read-eye {
+  .read-sub :global(.read-eye) {
     flex: none;
     opacity: 0.9;
   }
@@ -8705,6 +9064,9 @@
   }
 
   .orb-chevron {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     transition: transform 200ms cubic-bezier(0.22, 1.4, 0.36, 1);
   }
 
@@ -8722,7 +9084,7 @@
     border-radius: 9px;
     background: var(--accent);
     color: var(--accent-text);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     box-shadow:
       0 0 0 2px var(--glass-panel-solid),
@@ -8757,7 +9119,7 @@
     border-radius: 10px;
     background: rgb(255 255 255 / 6%);
     color: inherit;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 400;
     line-height: 1.3;
     text-align: left;
@@ -8849,14 +9211,24 @@
   .chat-bottom-chrome::before {
     content: "";
     position: absolute;
-    inset: -24px 0 0 0;
+    inset: -32px 0 0 0;
     z-index: -1;
     pointer-events: none;
-    background: linear-gradient(to top, rgb(0 0 0 / 26%), transparent);
+    background: linear-gradient(
+      to top,
+      color-mix(in srgb, var(--bg) 52%, transparent) 0%,
+      color-mix(in srgb, var(--bg) 16%, transparent) 62%,
+      transparent 100%
+    );
   }
 
   :global(:root[data-theme="light"]) .chat-bottom-chrome::before {
-    background: linear-gradient(to top, rgb(255 255 255 / 32%), transparent);
+    background: linear-gradient(
+      to top,
+      color-mix(in srgb, var(--bg) 62%, transparent) 0%,
+      color-mix(in srgb, var(--bg) 20%, transparent) 62%,
+      transparent 100%
+    );
   }
 
   .chat-bottom-chrome > .error,
@@ -8883,6 +9255,7 @@
     background: var(--glass-bg-elevated);
     max-width: min(820px, calc(100% - 8px));
     overflow-x: auto;
+    animation: bar-slide-up 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .fb-btn {
@@ -8892,15 +9265,28 @@
     align-items: center;
     justify-content: center;
     padding: 0;
-    border: none;
+    border: 1px solid transparent;
     border-radius: 8px;
     background: transparent;
     color: var(--text);
     cursor: pointer;
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
   }
 
   .fb-btn:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
+    color: var(--accent);
+  }
+
+  :global(:root[data-theme="light"]) .fb-btn:hover {
+    background: rgb(255 255 255 / 86%);
+    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
+    color: var(--accent);
   }
 
   .mention-suggest {
@@ -8922,12 +9308,12 @@
   .ms-tag {
     color: var(--accent);
     font-weight: 600;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .ms-desc {
     color: var(--text-dim);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .compose-bar {
@@ -8937,6 +9323,18 @@
     gap: 8px;
     padding: 8px 12px;
     border-radius: 16px;
+    animation: bar-slide-up 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes bar-slide-up {
+    from {
+      opacity: 0;
+      transform: translateY(8px) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 
   .cb-body {
@@ -8948,7 +9346,7 @@
     border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
     border-radius: 10px;
     background: color-mix(in srgb, var(--accent) 7%, transparent);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.35;
   }
 
@@ -8972,14 +9370,28 @@
     align-items: center;
     justify-content: center;
     padding: 0;
+    border: 1px solid transparent;
     border-radius: 50%;
     background: transparent;
     color: var(--text-dim);
     font-weight: 400;
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
   }
 
   .cb-x:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
+    color: var(--accent);
+  }
+
+  :global(:root[data-theme="light"]) .cb-x:hover {
+    background: rgb(255 255 255 / 86%);
+    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
+    color: var(--accent);
   }
 
   footer.has-bar {
@@ -8988,11 +9400,23 @@
 
   .unread-divider {
     margin: 10px -16px 6px;
-    padding: 4px 0;
-    background: var(--pill-bg);
+    padding: 5px 12px;
+    border-top: 1px solid rgb(255 255 255 / 10%);
+    border-bottom: 1px solid rgb(255 255 255 / 10%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 6%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--pill-bg) 88%, rgb(10 14 22 / 60%));
+    backdrop-filter: blur(8px) saturate(1.4);
+    -webkit-backdrop-filter: blur(8px) saturate(1.4);
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     text-align: center;
+  }
+
+  :global(:root[data-theme="light"]) .unread-divider {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 80%) 0%, rgb(246 248 252 / 68%) 100%);
+    border-color: rgb(15 23 42 / 10%);
   }
 
   .header-icon-btn,
@@ -9005,13 +9429,14 @@
     align-items: center;
     justify-content: center;
     padding: 0;
-    border: none;
+    border: 1px solid transparent;
     border-radius: 50%;
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
     transition:
-      background-color 150ms ease,
+      background 150ms ease,
+      border-color 150ms ease,
       color 150ms ease,
       box-shadow 150ms ease;
   }
@@ -9019,13 +9444,37 @@
   .header-icon-btn:hover,
   .cleaner-icon-btn:hover,
   .search-btn:hover {
-    background: color-mix(in srgb, currentColor 10%, transparent);
-    box-shadow: inset 0 0 0 1px var(--contour-edge);
-    color: var(--text);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
+    color: var(--accent);
+  }
+
+  :global(:root[data-theme="light"]) .header-icon-btn:hover,
+  :global(:root[data-theme="light"]) .cleaner-icon-btn:hover,
+  :global(:root[data-theme="light"]) .search-btn:hover {
+    background: rgb(255 255 255 / 86%);
+    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
+    color: var(--accent);
   }
 
   .chat-search-wrap {
     position: relative;
+    animation: search-drop-in 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes search-drop-in {
+    from {
+      opacity: 0;
+      transform: translateY(-8px) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 
   .chat-search {
@@ -9047,7 +9496,7 @@
   .cs-count {
     min-width: 24px;
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     text-align: right;
   }
 
@@ -9058,10 +9507,28 @@
     align-items: center;
     justify-content: center;
     padding: 0;
+    border: 1px solid transparent;
     border-radius: 50%;
     background: transparent;
     color: var(--text-dim);
     font-weight: 400;
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .cs-x:hover {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
+    color: var(--accent);
+  }
+
+  :global(:root[data-theme="light"]) .cs-x:hover {
+    background: rgb(255 255 255 / 86%);
+    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
+    color: var(--accent);
   }
 
   .cs-results {
@@ -9073,6 +9540,7 @@
     max-height: 40dvh;
     overflow-y: auto;
     border-radius: 16px;
+    animation: search-drop-in 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .cs-hit {
@@ -9107,7 +9575,7 @@
 
   .cs-date {
     color: var(--text-dim);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .reveal-state {
@@ -9119,7 +9587,7 @@
     padding: 6px 10px 6px 16px;
     border-radius: 18px;
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .reveal-state span {
@@ -9135,6 +9603,7 @@
     gap: 10px;
     padding: 7px 10px 7px 14px;
     border-radius: 16px;
+    background: rgb(var(--glass-elevated-rgb, 18 24 36) / var(--glass-panel-alpha, 0.72));
     animation: pin-emerge 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
@@ -9173,19 +9642,43 @@
 
   .pin-all {
     flex: none;
+    white-space: nowrap;
     padding: 4px 10px;
     border-radius: 999px;
-    border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
-    background: color-mix(in srgb, currentColor 6%, transparent);
+    border: 1px solid rgb(255 255 255 / 12%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 74%, rgb(10 14 22 / 66%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
 
   .pin-all.active,
   .pin-all:hover {
-    background: color-mix(in srgb, var(--accent) 18%, transparent);
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 13%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
+      color-mix(in srgb, var(--accent) 20%, rgb(18 23 34 / 78%));
+    border-color: color-mix(in srgb, var(--accent) 50%, rgb(255 255 255 / 24%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 20%);
+    color: var(--accent);
+  }
+
+  :global(:root[data-theme="light"]) .pin-all {
+    background: rgb(255 255 255 / 76%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .pin-all.active,
+  :global(:root[data-theme="light"]) .pin-all:hover {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
+      color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 92%));
+    border-color: color-mix(in srgb, var(--accent) 52%, rgb(15 23 42 / 18%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 96%);
     color: var(--accent);
   }
 
@@ -9195,10 +9688,11 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    max-height: 320px;
+    max-height: min(320px, calc(100dvh - 190px));
     overflow-y: auto;
     padding: 10px 12px;
     border-radius: 16px;
+    animation: modal-sheet-in 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .pins-drawer-head {
@@ -9210,7 +9704,7 @@
   }
 
   .pins-drawer-title {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text-dim);
   }
@@ -9220,13 +9714,13 @@
     border-radius: 999px;
     background: color-mix(in srgb, var(--danger, #e5484d) 14%, transparent);
     color: var(--danger, #e5484d);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
   }
 
   .pins-drawer-empty {
     margin: 4px 0;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
 
@@ -9242,8 +9736,18 @@
     justify-content: space-between;
     gap: 8px;
     padding: 6px 8px;
+    border: 1px solid rgb(255 255 255 / 10%);
     border-radius: 10px;
-    background: color-mix(in srgb, currentColor 5%, transparent);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 76%, rgb(12 16 24 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+  }
+
+  :global(:root[data-theme="light"]) .pins-drawer-row {
+    background: rgb(255 255 255 / 72%);
+    border-color: rgb(15 23 42 / 10%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
   .pins-drawer-jump {
@@ -9268,7 +9772,7 @@
   .pin-badge {
     padding: 1px 6px;
     border-radius: 999px;
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -9287,7 +9791,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .pins-drawer-actions {
@@ -9300,16 +9804,38 @@
   .pins-row-btn,
   .pins-more-btn {
     padding: 4px 9px;
+    border: 1px solid rgb(255 255 255 / 12%);
     border-radius: 8px;
-    background: color-mix(in srgb, currentColor 8%, transparent);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text-dim);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
   }
 
   .pins-row-btn:hover,
   .pins-more-btn:hover:not(:disabled) {
     color: var(--text);
-    background: var(--bg-hover);
+    border-color: rgb(255 255 255 / 20%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+  }
+
+  :global(:root[data-theme="light"]) .pins-row-btn,
+  :global(:root[data-theme="light"]) .pins-more-btn {
+    background: rgb(255 255 255 / 76%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .pins-row-btn:hover,
+  :global(:root[data-theme="light"]) .pins-more-btn:hover:not(:disabled) {
+    color: var(--text);
+    background: rgb(255 255 255 / 94%);
+    border-color: rgb(15 23 42 / 18%);
   }
 
   .spam-confirm-backdrop {
@@ -9334,7 +9860,7 @@
 
   .spam-pop-title {
     margin: 0;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text);
   }
@@ -9349,7 +9875,7 @@
   .spam-pop-confirm {
     padding: 5px 11px;
     border-radius: 999px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
     border: 1px solid var(--contour-edge);
@@ -9372,15 +9898,20 @@
   }
 
   .pin-title {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     color: var(--accent);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
   .pin-text {
     max-width: 100%;
     overflow: hidden;
-    font-size: 13.5px;
+    color: var(--text-dim-glass, var(--text-dim));
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -9393,14 +9924,28 @@
     align-items: center;
     justify-content: center;
     padding: 0;
+    border: 1px solid transparent;
     border-radius: 50%;
     background: transparent;
     color: var(--text-dim);
     font-weight: 400;
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
   }
 
   .pin-x:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
+    color: var(--accent);
+  }
+
+  :global(:root[data-theme="light"]) .pin-x:hover {
+    background: rgb(255 255 255 / 86%);
+    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
+    color: var(--accent);
   }
 
   .dropzone {
@@ -9432,7 +9977,7 @@
     padding: 8px 12px;
     border-radius: 16px;
     color: var(--danger);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
   .failed-name {
@@ -9460,7 +10005,7 @@
     gap: 10px;
     padding: 8px 12px;
     border-radius: 16px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .up-name {
@@ -9503,14 +10048,27 @@
     align-items: center;
     justify-content: center;
     padding: 0;
+    border: 1px solid transparent;
     border-radius: 50%;
     background: transparent;
     color: var(--text-dim);
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
   }
 
   .attach:hover:not(:disabled) {
     color: var(--accent);
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
+  }
+
+  :global(:root[data-theme="light"]) .attach:hover:not(:disabled) {
+    background: rgb(255 255 255 / 86%);
+    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
+    color: var(--accent);
   }
 
   .file-input {
@@ -9524,6 +10082,18 @@
     gap: 8px;
     padding: 0;
     background: transparent;
+    animation: footer-in 210ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes footer-in {
+    from {
+      opacity: 0;
+      transform: translateY(8px) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 
   .composer-pill {
@@ -9557,6 +10127,7 @@
   }
 
   .send {
+    position: relative;
     flex: none;
     width: 48px;
     height: 48px;
@@ -9566,10 +10137,44 @@
     padding: 0;
     border-radius: 50%;
     color: var(--text);
+    animation: send-orb-in 190ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    transition: color 180ms ease;
   }
 
   .send.send-active {
     color: var(--accent);
+  }
+
+  .send-ico {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    transition:
+      opacity 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+      transform 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+
+  .send-ico.hidden {
+    opacity: 0;
+    transform: scale(0.55) rotate(-28deg);
+  }
+
+  .send-ico.plane.hidden {
+    transform: scale(0.55) rotate(24deg);
+  }
+
+  @keyframes send-orb-in {
+    from {
+      opacity: 0;
+      transform: scale(0.84);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
   }
 
   .send:disabled {
@@ -9611,31 +10216,36 @@
     border: none;
     border-radius: 0;
     background: var(--scrim);
+    animation: modal-backdrop-in 200ms ease both;
   }
 
   .revisions-box {
     position: relative;
     width: min(480px, calc(100% - 32px));
     max-height: min(560px, calc(100% - 64px));
-    overflow-y: auto;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
     gap: 12px;
     padding: 20px 22px;
     border-radius: var(--radius-card);
-    font-size: calc(14.5px * var(--ui-scale, 1));
+    font-size: calc(14.5px * var(--text-scale, var(--scale, 1)));
+    user-select: text;
+    animation: modal-sheet-in 260ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .revisions-head {
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+    user-select: none;
   }
 
   .revisions-head h2 {
     margin: 0;
-    font-size: 17px;
+    font-size: calc(17px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -9645,31 +10255,62 @@
   }
 
   .revisions-list {
+    flex: 1 1 auto;
+    min-height: 0;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 12px;
+    user-select: text;
   }
 
   .msg-info {
+    flex: 1 1 auto;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     gap: 8px;
     overflow-y: auto;
+    user-select: text;
   }
   .msg-info-row {
     display: flex;
     justify-content: space-between;
+    align-items: baseline;
     gap: 16px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
   .msg-info-row span {
     color: var(--text-dim);
+    flex: none;
   }
   .msg-info-row b {
     font-weight: 600;
     text-align: right;
     word-break: break-word;
+    user-select: text;
+  }
+  .msg-info-copy {
+    padding: 1px 6px;
+    margin: -1px -6px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: right;
+    cursor: pointer;
+    user-select: text;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .msg-info-copy:hover {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent);
+  }
+  .msg-info-loading {
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+    opacity: 0.85;
   }
   .msg-info-section {
     display: flex;
@@ -9680,7 +10321,7 @@
     border-top: 1px solid var(--border);
   }
   .msg-info-title {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text-dim);
   }
@@ -9689,7 +10330,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
   .msg-info-item-main {
     display: inline-flex;
@@ -9699,7 +10340,7 @@
   }
   .msg-info-item-time {
     color: var(--text-dim);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     white-space: nowrap;
   }
 
@@ -9713,17 +10354,49 @@
     flex-direction: column;
     gap: 6px;
     padding: 8px 10px;
-    border-radius: 10px;
-    background: var(--bg);
+    border: 1px solid rgb(255 255 255 / 11%);
+    border-radius: 12px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    animation: modal-sheet-in 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  :global(:root[data-theme="light"]) .tech-details-box {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 8px rgb(15 23 42 / 6%);
+  }
+
+  @keyframes modal-backdrop-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes modal-sheet-in {
+    from {
+      opacity: 0;
+      transform: translateY(14px) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
   .link-guard-host {
     margin: 0;
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
   }
   .link-guard-reasons {
     margin: 0;
     padding-left: 18px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     display: flex;
     flex-direction: column;
@@ -9732,10 +10405,20 @@
   .link-guard-href {
     margin: 0;
     padding: 8px 10px;
+    border: 1px solid rgb(255 255 255 / 11%);
     border-radius: 10px;
-    background: var(--bg);
-    font-size: 12.5px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     overflow-wrap: anywhere;
+  }
+
+  :global(:root[data-theme="light"]) .link-guard-href {
+    background: rgb(255 255 255 / 76%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
   .link-guard-actions {
     display: flex;
@@ -9758,7 +10441,7 @@
     gap: 8px;
   }
   .link-audit-status {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--ok, #4caf50);
   }
@@ -9779,17 +10462,22 @@
     background: rgb(255 255 255 / 7%);
     border: 1px solid var(--border);
   }
+
+  :global(:root[data-theme="light"]) .special-media {
+    background: rgb(15 23 42 / 5%);
+    border-color: rgb(15 23 42 / 10%);
+  }
   .special-badge {
     align-self: flex-start;
     padding: 2px 8px;
     border-radius: 8px;
     background: var(--accent);
     color: var(--accent-text);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
   .special-text {
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     white-space: pre-line;
     word-break: break-word;
   }
@@ -9814,7 +10502,7 @@
     background: transparent;
     color: var(--accent);
     font-family: inherit;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
     text-align: left;
@@ -9829,7 +10517,7 @@
     gap: 7px;
     min-width: 0;
   }
-  .comments-icon {
+  .comments-main :global(.comments-icon) {
     flex: none;
     opacity: 0.9;
   }
@@ -9849,12 +10537,23 @@
     flex-direction: column;
     gap: 4px;
     padding: 10px 12px;
-    border-radius: 10px;
-    background: var(--bg);
+    border: 1px solid rgb(255 255 255 / 11%);
+    border-radius: 12px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+  }
+
+  :global(:root[data-theme="light"]) .revision {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 8px rgb(15 23 42 / 6%);
   }
 
   .revision-date {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
 
@@ -9893,7 +10592,7 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .link-modal-field span {
@@ -9902,11 +10601,20 @@
 
   .link-modal-field input {
     padding: 8px 10px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--bg);
+    border: 1px solid rgb(255 255 255 / 12%);
+    border-radius: var(--radius-control, 12px);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     font: inherit;
+  }
+
+  :global(:root[data-theme="light"]) .link-modal-field input {
+    background: rgb(255 255 255 / 76%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
   .link-modal-field input:focus-visible {
@@ -9916,7 +10624,7 @@
 
   .link-modal-error {
     margin: 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--danger);
   }
 
@@ -9944,7 +10652,7 @@
     border: none;
     background: var(--glass-bg-elevated);
     color: var(--text-dim);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
     transition: color 140ms ease, transform 140ms ease;
@@ -9958,10 +10666,22 @@
   .local-channel-bar {
     display: flex;
     align-items: center;
-    margin: 0 12px 6px;
+    margin: 0 0 6px;
     padding: 4px;
     border-radius: 16px;
     background: var(--glass-bg-elevated);
+  }
+
+  @media (max-width: 520px) {
+    .select-bar {
+      padding: 4px 8px;
+      gap: 4px;
+    }
+
+    .select-bar .ghost {
+      padding: 4px 8px;
+      font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    }
   }
 
   .local-channel-bar button {
@@ -9969,7 +10689,7 @@
     border: none;
     border-radius: 12px;
     padding: 8px 12px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     cursor: pointer;
     background: transparent;
@@ -10018,7 +10738,7 @@
 
   .round-report-modal h3 {
     margin: 0;
-    font-size: 16px;
+    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
     font-weight: 650;
   }
 
@@ -10026,7 +10746,7 @@
     margin: 0;
     white-space: pre-wrap;
     font-family: inherit;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.45;
     color: var(--text-dim);
   }
@@ -10047,7 +10767,24 @@
     .badge,
     .orb-chevron,
     .ad-hidden-pill,
-    .pinned {
+    .pinned,
+    .select-bar,
+    .row,
+    .row-check,
+    .row-check.on,
+    .row .message,
+    .pins-drawer,
+    .revisions-backdrop,
+    .revisions-box,
+    .tech-details-box,
+    .date-jump-popover,
+    .chat-search-wrap,
+    .cs-results,
+    .compose-bar,
+    .format-bar,
+    footer,
+    .send,
+    header {
       animation: none !important;
       transition-duration: 0.01ms !important;
     }

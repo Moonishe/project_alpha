@@ -7,13 +7,19 @@
 //! the app. Every network wait here is bounded, and a timeout surfaces as the
 //! retryable `NETWORK` error so the permit is released by the normal `?` path.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use grammers_client::{Client, InvocationError, media::Downloadable, tl};
 use tokio::sync::Notify;
 
 use crate::error::UiError;
+
+pub(crate) const MAX_CHUNK_SIZE: i32 = 512 * 1024;
+const FILE_MIGRATE_ERROR: i32 = 303;
+const MAX_DOWNLOAD_RETRIES: usize = 8;
 
 /// Metadata round-trips (get_messages_by_id, custom-emoji documents, peer
 /// refreshes): small requests that must fail fast when the network is gone.
@@ -185,6 +191,209 @@ where
     }
 }
 
+enum SafeVariant {
+    Request(tl::functions::upload::GetFile),
+    PreDownloaded(Vec<u8>),
+    PreFailed(String),
+    Empty,
+}
+
+pub(crate) enum ChunkStep {
+    Done(Option<Vec<u8>>),
+    Next(Vec<u8>),
+    RetryPrecise,
+}
+
+/// Non-panicking replacement for `grammers_client::Client::iter_download`.
+/// Maps `upload::File::CdnRedirect` and missing migrate metadata to explicit `UiError`s
+/// instead of panicking inside `grammers_client::client::files::DownloadIter`.
+pub(crate) struct SafeDownloadIter {
+    client: Client,
+    done: bool,
+    size: Option<usize>,
+    dc: Option<i32>,
+    auth_copied: HashSet<i32>,
+    variant: SafeVariant,
+}
+
+impl SafeDownloadIter {
+    pub(crate) fn new<D: Downloadable>(client: Client, downloadable: &D) -> Self {
+        let (done, size, variant) = if let Some(data) = downloadable.to_data() {
+            (false, Some(data.len()), SafeVariant::PreDownloaded(data))
+        } else if let Some(location) = downloadable.to_raw_input_location() {
+            (
+                false,
+                downloadable.size(),
+                SafeVariant::Request(tl::functions::upload::GetFile {
+                    precise: false,
+                    cdn_supported: false,
+                    location,
+                    offset: 0,
+                    limit: MAX_CHUNK_SIZE,
+                }),
+            )
+        } else {
+            (true, None, SafeVariant::PreFailed("media not downloadable".to_owned()))
+        };
+        Self {
+            client,
+            done,
+            size,
+            dc: downloadable.dc_id(),
+            auth_copied: HashSet::new(),
+            variant,
+        }
+    }
+
+    pub(crate) fn skip_chunks(mut self, n: i32) -> Self {
+        if n > 0 {
+            if let SafeVariant::Request(request) = &mut self.variant {
+                request.offset = request
+                    .offset
+                    .saturating_add((request.limit as i64).saturating_mul(n as i64));
+            }
+        }
+        self
+    }
+
+    fn classify_response(
+        size: Option<usize>,
+        request: &mut tl::functions::upload::GetFile,
+        response: tl::enums::upload::File,
+    ) -> Result<ChunkStep, UiError> {
+        match response {
+            tl::enums::upload::File::File(f) => {
+                let reached_known_size = size.is_some_and(|known| {
+                    (request.offset.max(0) as usize).saturating_add(f.bytes.len()) >= known
+                });
+                let finished = reached_known_size || f.bytes.len() < request.limit as usize;
+                request.offset += request.limit as i64;
+                if finished {
+                    Ok(ChunkStep::Done((!f.bytes.is_empty()).then_some(f.bytes)))
+                } else {
+                    Ok(ChunkStep::Next(f.bytes))
+                }
+            }
+            tl::enums::upload::File::CdnRedirect(cdn) => {
+                if !request.precise {
+                    request.precise = true;
+                    Ok(ChunkStep::RetryPrecise)
+                } else {
+                    tracing::warn!(
+                        dc_id = cdn.dc_id,
+                        offset = request.offset,
+                        "Telegram returned upload::File::CdnRedirect despite cdn_supported = false"
+                    );
+                    Err(UiError::new(
+                        "MEDIA_CDN_REDIRECT",
+                        format!("Telegram redirected this file to CDN DC {}", cdn.dc_id),
+                    ))
+                }
+            }
+        }
+    }
+
+    async fn ensure_auth_in_dc(&mut self, target_dc: i32) -> Result<(), UiError> {
+        if !self.auth_copied.insert(target_dc) {
+            return Err(UiError::new(
+                "AUTH_KEY_UNREGISTERED",
+                format!("authorization copy to DC {target_dc} did not authenticate"),
+            ));
+        }
+        let tl::enums::auth::ExportedAuthorization::Authorization(exported) = self
+            .client
+            .invoke(&tl::functions::auth::ExportAuthorization { dc_id: target_dc })
+            .await?;
+        self.client
+            .invoke_in_dc(
+                target_dc,
+                &tl::functions::auth::ImportAuthorization {
+                    id: exported.id,
+                    bytes: exported.bytes,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn next(&mut self) -> Result<Option<Vec<u8>>, UiError> {
+        if self.done {
+            return if let SafeVariant::PreFailed(msg) =
+                std::mem::replace(&mut self.variant, SafeVariant::Empty)
+            {
+                Err(UiError::new("MEDIA_EMPTY", msg))
+            } else {
+                Ok(None)
+            };
+        }
+
+        let variant = std::mem::replace(&mut self.variant, SafeVariant::Empty);
+        let mut request = match variant {
+            SafeVariant::Request(r) => r,
+            SafeVariant::PreDownloaded(data) => {
+                self.done = true;
+                return Ok(Some(data));
+            }
+            SafeVariant::PreFailed(msg) => {
+                self.done = true;
+                return Err(UiError::new("MEDIA_EMPTY", msg));
+            }
+            SafeVariant::Empty => return Ok(None),
+        };
+
+        for _attempt in 0..MAX_DOWNLOAD_RETRIES {
+            let reply = if let Some(dc) = self.dc {
+                self.client.invoke_in_dc(dc, &request).await
+            } else {
+                self.client.invoke(&request).await
+            };
+            match reply {
+                Ok(file) => match Self::classify_response(self.size, &mut request, file)? {
+                    ChunkStep::Done(maybe_bytes) => {
+                        self.done = true;
+                        self.variant = SafeVariant::Request(request);
+                        return Ok(maybe_bytes);
+                    }
+                    ChunkStep::Next(bytes) => {
+                        self.variant = SafeVariant::Request(request);
+                        return Ok(Some(bytes));
+                    }
+                    ChunkStep::RetryPrecise => continue,
+                },
+                Err(InvocationError::Rpc(err)) if err.name == "AUTH_KEY_UNREGISTERED" => {
+                    let Some(dc) = self.dc else {
+                        self.done = true;
+                        return Err(InvocationError::Rpc(err).into());
+                    };
+                    if let Err(copy_err) = self.ensure_auth_in_dc(dc).await {
+                        self.done = true;
+                        return Err(copy_err);
+                    }
+                    continue;
+                }
+                Err(InvocationError::Rpc(err)) if err.code == FILE_MIGRATE_ERROR => {
+                    let Some(next_dc) = err.value else {
+                        self.done = true;
+                        return Err(InvocationError::Rpc(err).into());
+                    };
+                    self.dc = Some(next_dc as i32);
+                    continue;
+                }
+                Err(err) => {
+                    self.done = true;
+                    return Err(err.into());
+                }
+            }
+        }
+
+        self.done = true;
+        Err(UiError::new(
+            "NETWORK",
+            "too many DC redirects while downloading file",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +492,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value, 7);
+    }
+
+    #[test]
+    fn cdn_redirect_retries_precise_then_returns_typed_error_without_panicking() {
+        let mut req = tl::functions::upload::GetFile {
+            precise: false,
+            cdn_supported: false,
+            location: tl::types::InputFileLocation {
+                volume_id: 1,
+                local_id: 2,
+                secret: 3,
+                file_reference: vec![],
+            }
+            .into(),
+            offset: 0,
+            limit: MAX_CHUNK_SIZE,
+        };
+        let cdn = tl::enums::upload::File::CdnRedirect(tl::types::upload::FileCdnRedirect {
+            dc_id: 203,
+            file_token: vec![1, 2],
+            encryption_key: vec![0; 32],
+            encryption_iv: vec![0; 16],
+            file_hashes: vec![],
+        });
+
+        let first = SafeDownloadIter::classify_response(None, &mut req, cdn.clone());
+        assert!(matches!(first, Ok(ChunkStep::RetryPrecise)));
+        assert!(req.precise);
+
+        let err = match SafeDownloadIter::classify_response(None, &mut req, cdn) {
+            Ok(_) => panic!("second CdnRedirect must return typed error"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, "MEDIA_CDN_REDIRECT");
     }
 }

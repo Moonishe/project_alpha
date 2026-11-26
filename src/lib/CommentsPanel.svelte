@@ -5,6 +5,7 @@
   import RichText from "./RichText.svelte";
   import { formatTime, kindLabel, type Message } from "./ipc";
   import type { LinkOpenRequest } from "./linkGuard";
+  import { liquidGlass } from "./liquidGlass";
 
   const NAME_COLORS = ["#ff7a7a", "#ffa94d", "#b794f6", "#6fd388", "#4fd1d9", "#6ab3f3", "#ff85b8"];
 
@@ -231,7 +232,7 @@
     const first = items[0];
     const last = items[items.length - 1];
     const active = document.activeElement;
-    const outside = !boxEl.contains(active);
+    const outside = active === boxEl || !boxEl.contains(active);
     if (event.shiftKey && (active === first || outside)) {
       event.preventDefault();
       last.focus();
@@ -277,8 +278,8 @@
     aria-hidden="true"
     onclick={onclose}
   ></button>
-  <div class="comments-box glass-panel" tabindex="-1" bind:this={boxEl}>
-    <header class="comments-head glass-surface">
+  <div class="comments-box glass-panel" tabindex="-1" bind:this={boxEl} use:liquidGlass={{ radius: 22, tier: "panel" }}>
+    <header class="comments-head glass-surface" use:liquidGlass={{ radius: 18, tier: "bar" }}>
       <button type="button" class="close-btn" aria-label="Закрыть" onclick={onclose}>
         <Icon name="chevron-left" size={18} />
       </button>
@@ -533,14 +534,14 @@
 
   .comments-title h2 {
     margin: 0;
-    font-size: 16px;
+    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     line-height: 1.2;
   }
 
   .comments-count {
     color: var(--text-dim);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     line-height: 1.2;
   }
 
@@ -569,7 +570,7 @@
   }
 
   .post-summary-author {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--accent);
     overflow: hidden;
@@ -579,7 +580,7 @@
 
   .post-summary-text {
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -598,14 +599,14 @@
     margin: auto 0;
     padding: 16px 0;
     color: var(--text-dim);
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     text-align: center;
   }
 
   .comments-note.error,
   .send-error {
     color: var(--danger);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     margin: 0;
   }
 
@@ -617,7 +618,7 @@
     color: var(--accent);
     padding: 5px 14px;
     border-radius: 999px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
   }
@@ -687,7 +688,7 @@
   }
 
   .comment-sender {
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     line-height: 1.25;
     overflow: hidden;
@@ -703,7 +704,7 @@
     border-left: 2.5px solid var(--accent);
     background: var(--quote-tint, color-mix(in srgb, var(--accent) 10%, transparent));
     border-radius: 6px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     min-width: 0;
   }
@@ -746,7 +747,7 @@
   .comment-time {
     flex: none;
     margin-left: auto;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     line-height: 1.2;
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
@@ -805,7 +806,7 @@
     border-radius: 12px;
     background: var(--quote-tint, color-mix(in srgb, var(--accent) 10%, transparent));
     border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text);
   }
 
@@ -834,7 +835,7 @@
   }
 
   .reply-chip-preview {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -926,7 +927,7 @@
   }
 
   .send-dots {
-    font-size: 16px;
+    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
     line-height: 1;
   }

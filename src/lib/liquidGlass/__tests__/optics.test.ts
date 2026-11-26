@@ -2,13 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   _getGlassCacheSize,
   bakeDisplacementMap,
+  bakeRimMap,
+  bevelSlope,
   circleMap,
   computeMapScale,
   evictAllGlass,
   gradSdRoundedRect,
+  highlightAt,
   liquidGlass,
+  measuredOpacity,
   quantizeDim,
+  restSource,
   sdRoundedRect,
+  snellShift,
   supportsSvgBackdrop,
 } from "../optics";
 
@@ -242,109 +248,91 @@ describe("liquidGlass optics math & engine", () => {
     expect(activeCanvas.height).toBe(1);
     expect(canvasHistory[0]).toEqual({ w: 160, h: 48 });
 
-    // Large element (>200px uses 0.5x scale, and >120_000 px caps cleanly)
+    // Large element (>240px uses 0.5x/0.35x scale, and >240_000 px caps cleanly)
     const huge = bakeDisplacementMap(1200, 1000, 24, true);
-    expect(huge.cw * huge.ch).toBeLessThanOrEqual(120_000);
+    expect(huge.cw * huge.ch).toBeLessThanOrEqual(240_000);
     expect(activeCanvas.width).toBe(1);
     expect(activeCanvas.height).toBe(1);
 
-    // LRU cap is 8 entries
-    for (let i = 1; i <= 10; i++) {
+    // LRU cap is 28 entries
+    for (let i = 1; i <= 32; i++) {
       bakeDisplacementMap(80 + i * 16, 40, 12, true);
     }
-    expect(_getGlassCacheSize()).toBe(8);
+    expect(_getGlassCacheSize()).toBe(28);
   });
 
-  it("builds userSpaceOnUse SVG filter with theme matrix, tier blur, <=2.5px chromatic dispersion, and cleans up on destroy", () => {
+  it("computes Snell optics, iOS 27 resting-corner fold, measured opacity, and analytical 3D rim map", () => {
+    expect(snellShift(bevelSlope(0, 2), 1.5)).toBeCloseTo(0.9885, 3);
+    expect(snellShift(1e5, 1.5)).toBeCloseTo(1.118, 3);
+    expect(restSource(0.8, 1)).toBeCloseTo(0.8, 4);
+    expect(measuredOpacity(true, 50)).toBeCloseTo(0.451, 3);
+    expect(measuredOpacity(false, 50)).toBeCloseTo(0.565, 3);
+
+    const lit = highlightAt([0, -1], 0.5, 0, {
+      bevel: 4,
+      bevelPeak: 0,
+      bevelPower: 2,
+      specular: 0.7,
+      specularPower: 6,
+      counterLight: 0.4,
+      edgeLight: 1,
+      fresnel: 0.14,
+      glow: 0.04,
+      innerShadow: 0.1,
+      ior: 1.5,
+    });
+    expect(lit.light).toBeGreaterThan(0.2);
+
+    const rim = bakeRimMap(160, 48, 20, "realistic", "dark", 65);
+    expect(rim.rimUrl).toContain("data:image/png;base64,");
+    expect(activeCanvas.width).toBe(1);
+    expect(activeCanvas.height).toBe(1);
+  });
+
+  it("applies GPU-safe CSS glass state without broken SVG filter or raster rim overrides, and cleans up on destroy", () => {
     const node = makeFakeElement("div", { width: 200, height: 48 }) as unknown as HTMLElement;
     const handle = liquidGlass(node, { chromatic: true, tier: "capsule" });
 
-    const defsSvg = (docRoot.children[0].children.find((c) => c.id === "oxigram-lg-defs"))!;
-    expect(defsSvg).toBeTruthy();
-    const defs = defsSvg.children[0];
-    expect(defs.children).toHaveLength(1);
-    const filter = defs.children[0];
-    expect(filter.getAttribute("filterUnits")).toBe("userSpaceOnUse");
-    expect(filter.getAttribute("primitiveUnits")).toBe("userSpaceOnUse");
+    expect(node.getAttribute("data-glass-active")).toBe("on");
+    expect(node.getAttribute("data-glass-tier")).toBe("capsule");
+    expect(node.getAttribute("data-glass-chromatic")).toBe("on");
+    expect(node.getAttribute("data-lensing")).toBeNull();
+    expect(node.getAttribute("data-rim")).toBeNull();
+    expect(node.style.getPropertyValue("--lg-filter")).toBe("");
+    expect(node.style.getPropertyValue("--lg-rim-url")).toBe("");
 
-    // No feTurbulence allowed
-    expect(filter.children.some((c) => c.tagName === "feturbulence")).toBe(false);
-
-    const blur = filter.children.find((c) => c.tagName === "fegaussianblur")!;
-    expect(blur.getAttribute("stdDeviation")).toBe("1.0");
-
-    // Chromatic RGB offsets differ by <= 2.5px
-    const disps = filter.children.filter((c) => c.tagName === "fedisplacementmap");
-    expect(disps).toHaveLength(3);
-    const scales = disps.map((d) => Number(d.getAttribute("scale")));
-    expect(Math.max(...scales) - Math.min(...scales)).toBeLessThanOrEqual(2.5);
-
-    // Light theme + natural tier switches matrix and stdDeviation to 4.0 without chromatic split
-    docRoot.dataset.theme = "light";
-    docRoot.dataset.glass = "natural";
+    docRoot.dataset.glass = "soft";
     handle.update({ chromatic: true, tier: "capsule" });
-    const lightBlur = filter.children.find((c) => c.tagName === "fegaussianblur")!;
-    expect(lightBlur.getAttribute("stdDeviation")).toBe("4.0");
-    expect(filter.children.filter((c) => c.tagName === "fedisplacementmap")).toHaveLength(1);
+    expect(node.getAttribute("data-glass-active")).toBe("on");
+    expect(node.getAttribute("data-glass-chromatic")).toBeNull();
 
     handle.destroy();
-    expect(defs.children).toHaveLength(0);
-    expect(roDisconnected).toBe(true);
+    expect(node.getAttribute("data-glass-active")).toBeNull();
+    expect(node.getAttribute("data-glass-tier")).toBeNull();
+    expect(node.getAttribute("data-glass-chromatic")).toBeNull();
   });
 
-  it("skips SVG displacement on high-DPI wide panels, obeys eco/hq/soft guards, and debounces ResizeObserver by 180ms", () => {
-    vi.stubGlobal("window", { devicePixelRatio: 2 });
-    const wideRect = { width: 600, height: 60 };
-    const wideNode = makeFakeElement("div", wideRect);
-    const handle = liquidGlass(wideNode as unknown as HTMLElement);
-    expect(wideNode.style.getPropertyValue("--lg-filter")).toBe("");
-    expect(wideNode.getAttribute("data-lensing")).toBeNull();
-    expect(wideNode.style.backdropFilter).toBeUndefined();
+  it("supports panels of any size cleanly and obeys eco/hq/disabled guards", () => {
+    const barRect = { width: 1300, height: 820 };
+    const barNode = makeFakeElement("div", barRect);
+    const handle = liquidGlass(barNode as unknown as HTMLElement, { tier: "panel" });
+    expect(barNode.getAttribute("data-glass-active")).toBe("on");
+    expect(barNode.getAttribute("data-glass-tier")).toBe("panel");
+    expect(barNode.style.getPropertyValue("--lg-filter")).toBe("");
+    expect(barNode.style.getPropertyValue("--lg-rim-url")).toBe("");
 
-    // Narrow node on DPR 2 DOES get SVG lensing, and resizes debounce at 180ms
-    wideRect.width = 240;
-    roCallback?.([{ target: wideNode }]);
-    vi.advanceTimersByTime(179);
-    expect(wideNode.getAttribute("data-lensing")).toBeNull();
-    vi.advanceTimersByTime(1);
-    expect(wideNode.getAttribute("data-lensing")).toBe("on");
-
-    // Eco/hq/soft guards clear filter and never set backdropFilter directly
     docRoot.dataset.eco = "true";
-    handle.update({});
-    expect(wideNode.getAttribute("data-lensing")).toBeNull();
-    expect(wideNode.style.backdropFilter).toBeUndefined();
+    handle.update({ tier: "panel" });
+    expect(barNode.getAttribute("data-glass-active")).toBeNull();
 
     docRoot.dataset.eco = "false";
     docRoot.dataset.hq = "false";
-    handle.update({});
-    expect(wideNode.getAttribute("data-lensing")).toBeNull();
+    handle.update({ tier: "panel" });
+    expect(barNode.getAttribute("data-glass-active")).toBeNull();
 
     docRoot.dataset.hq = "true";
-    docRoot.dataset.glass = "soft";
-    handle.update({});
-    expect(wideNode.getAttribute("data-lensing")).toBeNull();
-
-    handle.destroy();
-  });
-
-  it("allows up to 420x120 capsules on standard DPR while preserving the 300px HiDPI guard", () => {
-    vi.stubGlobal("window", { devicePixelRatio: 1 });
-    const capsuleRect = { width: 380, height: 48 };
-    const capsule = makeFakeElement("div", capsuleRect);
-    const handle = liquidGlass(capsule as unknown as HTMLElement, { tier: "capsule" });
-    expect(capsule.getAttribute("data-lensing")).toBe("on");
-
-    // Exceeds MAX_LENS_WIDTH (420) even on 1x DPR
-    capsuleRect.width = 440;
-    handle.update({ tier: "capsule" });
-    expect(capsule.getAttribute("data-lensing")).toBeNull();
-
-    // Within 420px, but skipped on HiDPI (>=1.75) when >300px wide
-    capsuleRect.width = 380;
-    vi.stubGlobal("window", { devicePixelRatio: 2 });
-    handle.update({ tier: "capsule" });
-    expect(capsule.getAttribute("data-lensing")).toBeNull();
+    handle.update({ tier: "panel", disabled: true });
+    expect(barNode.getAttribute("data-glass-active")).toBeNull();
 
     handle.destroy();
   });

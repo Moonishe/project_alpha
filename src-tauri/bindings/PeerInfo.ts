@@ -5,7 +5,7 @@ import type { TelegramPeerWarnings } from "./TelegramPeerWarnings";
 /**
  * What the profile panel shows about a chat.
  */
-export type PeerInfo = { id: number, kind: "user" | "saved" | "group" | "channel", title: string, photoId: string | null, username: string | null, phone: string | null, about: string, members: number | null, 
+export type PeerInfo = { id: bigint, kind: "user" | "saved" | "group" | "channel", title: string, photoId: string | null, username: string | null, phone: string | null, about: string, members: number | null, 
 /**
  * Members online now (supergroups and channels).
  */

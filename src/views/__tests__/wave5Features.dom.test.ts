@@ -42,6 +42,7 @@ function makeFolder(id: number, title: string): Folder {
     excludeRead: false,
     excludeArchived: false,
     include: [],
+    pinnedPeers: [],
     exclude: [],
   };
 }
@@ -211,6 +212,53 @@ describe("Wave 5 anti-spam, overlay Escape, side folders, DM avatars, and Groq U
 
     expect(document.querySelector(".bday-popover")).toBeNull();
     expect(document.querySelector(".chat")).not.toBeNull();
+    unmount(bdayInst);
+  });
+
+  it("separates today and tomorrow birthdays into distinct segments with separate avatars in BirthdaysPill", async () => {
+    const today = new Date();
+    const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+    stubCommand("upcoming_birthdays", () => [
+      {
+        peerId: 101,
+        name: "Анна",
+        photoId: null,
+        day: today.getDate(),
+        month: today.getMonth() + 1,
+        year: 1998,
+      },
+      {
+        peerId: 202,
+        name: "Борис",
+        photoId: null,
+        day: tomorrow.getDate(),
+        month: tomorrow.getMonth() + 1,
+        year: 1996,
+      },
+    ]);
+
+    const bdayTarget = document.createElement("div");
+    document.body.append(bdayTarget);
+    const bdayInst = mount(BirthdaysPill, {
+      target: bdayTarget,
+      props: { slot: "111", onopenchat: vi.fn() },
+    });
+    await settle();
+
+    const segs = [...bdayTarget.querySelectorAll<HTMLElement>(".bday-seg")];
+    expect(segs).toHaveLength(2);
+    expect(bdayTarget.querySelector(".bday-sep")).not.toBeNull();
+
+    expect(segs[0].dataset.daysUntil).toBe("0");
+    expect(segs[0].querySelector(".bday-label")?.textContent?.trim()).toBe("🎂 Сегодня");
+    expect(segs[0].querySelectorAll(".bday-ava")).toHaveLength(1);
+    expect(segs[0].textContent).toContain("А");
+
+    expect(segs[1].dataset.daysUntil).toBe("1");
+    expect(segs[1].querySelector(".bday-label")?.textContent?.trim()).toBe("Завтра");
+    expect(segs[1].querySelectorAll(".bday-ava")).toHaveLength(1);
+    expect(segs[1].textContent).toContain("Б");
+
     unmount(bdayInst);
   });
 

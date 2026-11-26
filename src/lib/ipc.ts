@@ -121,6 +121,7 @@ export type AppSettings = {
   unlimitedPins: boolean;
   showSeconds: boolean;
   lazyAccounts: boolean;
+  shredBeforeDelete: boolean;
   proxyUrl: string;
   deviceModel: string;
   systemVersion: string;
@@ -459,6 +460,7 @@ export type Folder = {
   excludeRead: boolean;
   excludeArchived: boolean;
   include: number[];
+  pinnedPeers: number[];
   exclude: number[];
 };
 
@@ -864,6 +866,8 @@ export type UiEvent =
   | { type: "upload"; token: string; bytes: number }
   | { type: "typing"; peerId: number; userId: number; action: TypingAction }
   | { type: "pinned"; peerId: number }
+  | { type: "dialogPinned"; peerId: number; pinned: boolean }
+  | { type: "pinnedDialogs"; order: number[] }
   | { type: "mediaPreserved"; peerId: number; id: number; path: string }
   | { type: "forwards"; peerId: number; id: number; forwards: number };
 
@@ -1259,6 +1263,7 @@ const MESSAGES: Record<string, string> = {
   AUTH_KEY_UNREGISTERED: "Сессия завершена на сервере. Войдите заново.",
   PEER_UNKNOWN: "Этот чат пока недоступен. Обновите список диалогов.",
   MEDIA_EMPTY: "Файл недоступен.",
+  MEDIA_CDN_REDIRECT: "Telegram перенаправил этот файл на CDN-сервер (пока не поддерживается).",
   USERNAME_NOT_OCCUPIED: "Такого имени пользователя нет.",
   USERNAME_INVALID: "Неверное имя пользователя.",
   FILE_TOO_BIG: "Файл больше 512 МБ — такой пока не отправить.",

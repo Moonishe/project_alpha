@@ -26,6 +26,7 @@ function makeFolder(id: number): Folder {
     excludeRead: false,
     excludeArchived: false,
     include: [],
+    pinnedPeers: [],
     exclude: [],
   };
 }
@@ -361,6 +362,30 @@ describe("DialogList tab strip overflow", () => {
     const { left: after, right: rightAfter } = navButtons(view.target);
     expect(after).not.toBeNull();
     expect(rightAfter).toBeNull();
+    view.unmount();
+  });
+
+  it("ignores container padding when tabs reach either edge so arrows do not stay stuck", () => {
+    const view = mountList({ folders: [makeFolder(12), makeFolder(34)] });
+    const geometry = stubStripGeometry(view);
+    const tabs = [...view.target.querySelectorAll<HTMLElement>(".folders .tab")];
+    Object.defineProperty(tabs[0], "offsetLeft", { configurable: true, get: () => 5 });
+    Object.defineProperty(tabs[0], "offsetWidth", { configurable: true, get: () => 90 });
+    Object.defineProperty(tabs[tabs.length - 1], "offsetLeft", { configurable: true, get: () => 185 });
+    Object.defineProperty(tabs[tabs.length - 1], "offsetWidth", { configurable: true, get: () => 90 });
+
+    // Strip has 5px horizontal padding on each side (total scrollWidth = 280), scrolled to start
+    geometry.set({ scrollLeft: 5, clientWidth: 200, scrollWidth: 280 });
+    let arrows = navButtons(view.target);
+    expect(arrows.left).toBeNull();
+    expect(arrows.right).not.toBeNull();
+
+    // Scrolled so last tab's right edge (275) is visible even though 5px trailing padding extends to 280
+    geometry.set({ scrollLeft: 75, clientWidth: 200, scrollWidth: 280 });
+    arrows = navButtons(view.target);
+    expect(arrows.left).not.toBeNull();
+    expect(arrows.right).toBeNull();
+
     view.unmount();
   });
 

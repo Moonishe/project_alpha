@@ -3,4 +3,4 @@
 /**
  * One recent reactor on a message, when Telegram provides `recent_reactions`.
  */
-export type ReactionPeer = { peerId: number, date: number, };
+export type ReactionPeer = { peerId: bigint, date: bigint, };

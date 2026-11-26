@@ -6,6 +6,7 @@
 export type SquishOptions = {
   dragPull?: boolean;
   scale?: number;
+  tilt?: boolean;
   disabled?: boolean;
 };
 
@@ -17,12 +18,12 @@ const MAX_PILL_STRETCH = 1.22;
 const EPSILON = 0.001;
 const POS_EPSILON = 0.25;
 const VEL_EPSILON = 0.5;
-const MAX_STEP_S = 1 / 120;
 const MAX_FRAME_S = 0.05;
 const DEFAULT_PRESS_SCALE = 0.94;
 const MAX_DRAG_PULL_PX = 9;
 const MAX_JELLY_STRETCH = 1.07;
 const MIN_JELLY_SQUASH = 0.94;
+const MAX_TILT_DEG = 3.5;
 
 const activePauseCallbacks = new Set<() => void>();
 
@@ -39,7 +40,8 @@ function isEcoMode(): boolean {
   return typeof document !== "undefined" && document.documentElement.dataset.eco === "true";
 }
 
-function stepScalar(
+/** Exact closed-form analytical step for a damped harmonic oscillator. */
+export function stepScalar(
   value: number,
   velocity: number,
   target: number,
@@ -47,16 +49,41 @@ function stepScalar(
   stiffness: number,
   damping: number,
 ): [number, number] {
-  const steps = Math.max(1, Math.ceil(dt / MAX_STEP_S));
-  const h = dt / steps;
-  let x = value;
-  let v = velocity;
-  for (let i = 0; i < steps; i++) {
-    const force = -stiffness * (x - target) - damping * v;
-    v += force * h;
-    x += v * h;
+  if (dt <= 0 || stiffness <= 0) return [value, velocity];
+  const y = value - target;
+  const v = velocity;
+  const omega = Math.sqrt(stiffness);
+  const zeta = damping / (2 * omega);
+
+  if (zeta < 1 - 1e-4) {
+    const wd = omega * Math.sqrt(1 - zeta * zeta);
+    const exp = Math.exp(-zeta * omega * dt);
+    const sin = Math.sin(wd * dt);
+    const cos = Math.cos(wd * dt);
+    const b = (v + zeta * omega * y) / wd;
+    const nextY = exp * (y * cos + b * sin);
+    const nextV = exp * ((b * wd - zeta * omega * y) * cos - (y * wd + zeta * omega * b) * sin);
+    return [target + nextY, nextV];
   }
-  return [x, v];
+
+  if (zeta <= 1 + 1e-4) {
+    const exp = Math.exp(-omega * dt);
+    const b = v + omega * y;
+    const nextY = exp * (y + b * dt);
+    const nextV = exp * (b - omega * (y + b * dt));
+    return [target + nextY, nextV];
+  }
+
+  const s = omega * Math.sqrt(zeta * zeta - 1);
+  const r1 = -omega * zeta + s;
+  const r2 = -omega * zeta - s;
+  const c1 = (v - r2 * y) / (2 * s);
+  const c2 = y - c1;
+  const e1 = Math.exp(r1 * dt);
+  const e2 = Math.exp(r2 * dt);
+  const nextY = c1 * e1 + c2 * e2;
+  const nextV = c1 * r1 * e1 + c2 * r2 * e2;
+  return [target + nextY, nextV];
 }
 
 function isSettled(
@@ -69,7 +96,18 @@ function isSettled(
   return Math.abs(target - value) < posEps && Math.abs(velocity) < velEps;
 }
 
-/** Svelte 5 action giving buttons/cards tactile press squish and optional drag pull. */
+function resolveAdaptivePressScale(node: HTMLElement): number {
+  const w = node.offsetWidth || 0;
+  const h = node.offsetHeight || 0;
+  const dim = Math.max(w, h);
+  if (dim <= 0) return DEFAULT_PRESS_SCALE;
+  if (dim <= 56) return 0.93;
+  if (dim >= 240) return 0.97;
+  const t = (dim - 56) / (240 - 56);
+  return 0.93 + t * (0.97 - 0.93);
+}
+
+/** Svelte 5 action giving buttons/cards tactile press squish and optional drag pull / 3D tilt. */
 export function squish(
   node: HTMLElement,
   opts: SquishOptions = {},
@@ -96,6 +134,14 @@ export function squish(
   let velTy = 0;
   let targetTy = 0;
 
+  let rx = 0;
+  let velRx = 0;
+  let targetRx = 0;
+
+  let ry = 0;
+  let velRy = 0;
+  let targetRy = 0;
+
   let rafId: number | null = null;
   let lastTime = -1;
 
@@ -104,20 +150,27 @@ export function squish(
       Math.abs(scaleX - 1) < EPSILON &&
       Math.abs(scaleY - 1) < EPSILON &&
       Math.abs(tx) < EPSILON &&
-      Math.abs(ty) < EPSILON;
+      Math.abs(ty) < EPSILON &&
+      Math.abs(rx) < EPSILON &&
+      Math.abs(ry) < EPSILON;
     if (atRest) {
       node.style.transform = "";
       return;
     }
-    const isotropic = Math.abs(scaleX - scaleY) < EPSILON;
-    const scalePart = isotropic
-      ? `scale(${scaleX.toFixed(4)})`
-      : `scaleX(${scaleX.toFixed(4)}) scaleY(${scaleY.toFixed(4)})`;
-    if (Math.abs(tx) >= EPSILON || Math.abs(ty) >= EPSILON) {
-      node.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) ${scalePart}`;
-    } else {
-      node.style.transform = scalePart;
+    const parts: string[] = [];
+    if (Math.abs(rx) >= EPSILON || Math.abs(ry) >= EPSILON) {
+      parts.push(`perspective(600px) rotateX(${rx.toFixed(2)}deg) rotateY(${ry.toFixed(2)}deg)`);
     }
+    if (Math.abs(tx) >= EPSILON || Math.abs(ty) >= EPSILON) {
+      parts.push(`translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0)`);
+    }
+    const isotropic = Math.abs(scaleX - scaleY) < EPSILON;
+    parts.push(
+      isotropic
+        ? `scale(${scaleX.toFixed(4)})`
+        : `scaleX(${scaleX.toFixed(4)}) scaleY(${scaleY.toFixed(4)})`,
+    );
+    node.style.transform = parts.join(" ");
   }
 
   function stopLoop(): void {
@@ -146,6 +199,12 @@ export function squish(
     ty = 0;
     velTy = 0;
     targetTy = 0;
+    rx = 0;
+    velRx = 0;
+    targetRx = 0;
+    ry = 0;
+    velRy = 0;
+    targetRy = 0;
     node.style.transform = "";
   }
 
@@ -173,12 +232,18 @@ export function squish(
     );
     [tx, velTx] = stepScalar(tx, velTx, targetTx, dt, SQUISH_STIFFNESS, SQUISH_DAMPING);
     [ty, velTy] = stepScalar(ty, velTy, targetTy, dt, SQUISH_STIFFNESS, SQUISH_DAMPING);
+    if (options.tilt || Math.abs(rx) >= EPSILON || Math.abs(ry) >= EPSILON) {
+      [rx, velRx] = stepScalar(rx, velRx, targetRx, dt, SQUISH_STIFFNESS, SQUISH_DAMPING);
+      [ry, velRy] = stepScalar(ry, velRy, targetRy, dt, SQUISH_STIFFNESS, SQUISH_DAMPING);
+    }
 
     const settled =
       isSettled(scaleX, velScaleX, targetScaleX) &&
       isSettled(scaleY, velScaleY, targetScaleY) &&
       isSettled(tx, velTx, targetTx) &&
-      isSettled(ty, velTy, targetTy);
+      isSettled(ty, velTy, targetTy) &&
+      isSettled(rx, velRx, targetRx) &&
+      isSettled(ry, velRy, targetRy);
 
     if (settled) {
       scaleX = targetScaleX;
@@ -189,6 +254,10 @@ export function squish(
       velTx = 0;
       ty = targetTy;
       velTy = 0;
+      rx = targetRx;
+      velRx = 0;
+      ry = targetRy;
+      velRy = 0;
       applyTransform();
       stopLoop();
       return;
@@ -209,12 +278,30 @@ export function squish(
       velTx = 0;
       ty = targetTy;
       velTy = 0;
+      rx = targetRx;
+      velRx = 0;
+      ry = targetRy;
+      velRy = 0;
       applyTransform();
       stopLoop();
       return;
     }
     activePauseCallbacks.add(snapToRest);
     rafId = requestAnimationFrame(tick);
+  }
+
+  function updateTilt(clientX: number, clientY: number): void {
+    if (!options.tilt || typeof node.getBoundingClientRect !== "function") {
+      targetRx = 0;
+      targetRy = 0;
+      return;
+    }
+    const rect = node.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = Math.max(-1, Math.min(1, ((clientX - rect.left) / rect.width) * 2 - 1));
+    const ny = Math.max(-1, Math.min(1, ((clientY - rect.top) / rect.height) * 2 - 1));
+    targetRx = -ny * MAX_TILT_DEG;
+    targetRy = nx * MAX_TILT_DEG;
   }
 
   function onPointerDown(e: PointerEvent): void {
@@ -225,11 +312,12 @@ export function squish(
     pointerId = e.pointerId;
     startX = e.clientX;
     startY = e.clientY;
-    const pressScale = options.scale ?? DEFAULT_PRESS_SCALE;
+    const pressScale = options.scale ?? resolveAdaptivePressScale(node);
     targetScaleX = pressScale;
     targetScaleY = pressScale;
     targetTx = 0;
     targetTy = 0;
+    updateTilt(e.clientX, e.clientY);
     if (options.dragPull) {
       try {
         node.setPointerCapture?.(e.pointerId);
@@ -241,7 +329,12 @@ export function squish(
   }
 
   function onPointerMove(e: PointerEvent): void {
-    if (!pressed || !options.dragPull || options.disabled) return;
+    if (!pressed || options.disabled) return;
+    if (options.tilt) updateTilt(e.clientX, e.clientY);
+    if (!options.dragPull) {
+      if (options.tilt) scheduleFrame();
+      return;
+    }
     const dx = e.clientX - startX;
     const dy = e.clientY - startY;
     const pullX = Math.tanh(dx / 40) * MAX_DRAG_PULL_PX;
@@ -252,7 +345,7 @@ export function squish(
     const pullDist = Math.hypot(pullX, pullY);
     const pullMag = Math.min(1, pullDist / MAX_DRAG_PULL_PX);
     if (pullMag < 0.02) {
-      const pressScale = options.scale ?? DEFAULT_PRESS_SCALE;
+      const pressScale = options.scale ?? resolveAdaptivePressScale(node);
       targetScaleX = pressScale;
       targetScaleY = pressScale;
     } else {
@@ -290,6 +383,8 @@ export function squish(
     targetScaleY = 1;
     targetTx = 0;
     targetTy = 0;
+    targetRx = 0;
+    targetRy = 0;
     scheduleFrame();
   }
 
@@ -335,12 +430,17 @@ export function createPillSpring(
   container: HTMLElement,
   pill: HTMLElement,
   axis: "x" | "y" = "x",
+  options?: { trail?: HTMLElement | null },
 ): {
   sync(target: HTMLElement | null, immediate?: boolean): void;
   setDragOffset(deltaMain: number, stretchFactor?: number): void;
   clearDragOffset(): void;
+  setLift(lifted: boolean): void;
+  throwWithVelocity(velocityMain: number): void;
   destroy(): void;
 } {
+  const trail = options?.trail ?? null;
+
   let pos = 0;
   let velPos = 0;
   let targetPos = 0;
@@ -351,6 +451,13 @@ export function createPillSpring(
   let scale = 1;
   let velScale = 0;
   let targetScale = 1;
+
+  let lift = 0;
+  let velLift = 0;
+  let targetLift = 0;
+
+  let trailPos = 0;
+  let velTrail = 0;
 
   let dragOffset = 0;
   let dragStretch = 1;
@@ -364,27 +471,42 @@ export function createPillSpring(
   let lastTime = -1;
 
   pill.style.transformOrigin = "0 0";
+  if (trail) {
+    trail.style.transformOrigin = "0 0";
+    trail.style.opacity = "0";
+  }
 
   function applyPillTransform(): void {
     const effectivePos = pos + dragOffset;
     const velStretch = 1 + Math.min(MAX_PILL_STRETCH - 1, Math.abs(velPos) * 0.00038);
     const stretch = Math.min(MAX_PILL_STRETCH, Math.max(velStretch, dragStretch));
-    const totalMain = scale * stretch;
-    const crossSquash = 1 / Math.sqrt(stretch);
+    const liftMain = 1 + lift * 0.03;
+    const liftCross = 1 + lift * 0.04;
+    const totalMain = scale * stretch * liftMain;
+    const crossSquash = (1 / Math.sqrt(stretch)) * liftCross;
     const atRestScale = Math.abs(totalMain - 1) < EPSILON && Math.abs(crossSquash - 1) < EPSILON;
     if (atRestScale) {
       pill.style.transform =
         axis === "x"
           ? `translate3d(${effectivePos.toFixed(2)}px, ${crossPos.toFixed(2)}px, 0)`
           : `translate3d(${crossPos.toFixed(2)}px, ${effectivePos.toFixed(2)}px, 0)`;
-      return;
-    }
-    const mainOffset = Math.abs(scale - 1) < 0.02 ? -baseSize * (stretch - 1) * 0.5 : 0;
-    const crossOffset = targetCrossSize * (1 - crossSquash) * 0.5;
-    if (axis === "x") {
-      pill.style.transform = `translate3d(${(effectivePos + mainOffset).toFixed(2)}px, ${(crossPos + crossOffset).toFixed(2)}px, 0) scaleX(${totalMain.toFixed(4)}) scaleY(${crossSquash.toFixed(4)})`;
     } else {
-      pill.style.transform = `translate3d(${(crossPos + crossOffset).toFixed(2)}px, ${(effectivePos + mainOffset).toFixed(2)}px, 0) scaleY(${totalMain.toFixed(4)}) scaleX(${crossSquash.toFixed(4)})`;
+      const mainOffset = Math.abs(scale - 1) < 0.02 ? -baseSize * (totalMain - 1) * 0.5 : 0;
+      const crossOffset = targetCrossSize * (1 - crossSquash) * 0.5;
+      if (axis === "x") {
+        pill.style.transform = `translate3d(${(effectivePos + mainOffset).toFixed(2)}px, ${(crossPos + crossOffset).toFixed(2)}px, 0) scaleX(${totalMain.toFixed(4)}) scaleY(${crossSquash.toFixed(4)})`;
+      } else {
+        pill.style.transform = `translate3d(${(crossPos + crossOffset).toFixed(2)}px, ${(effectivePos + mainOffset).toFixed(2)}px, 0) scaleY(${totalMain.toFixed(4)}) scaleX(${crossSquash.toFixed(4)})`;
+      }
+    }
+
+    if (trail) {
+      const trailOpacity = Math.min(0.4, Math.abs(velPos) * 0.00042 + lift * 0.14);
+      trail.style.opacity = trailOpacity > 0.005 ? trailOpacity.toFixed(3) : "0";
+      trail.style.transform =
+        axis === "x"
+          ? `translate3d(${trailPos.toFixed(2)}px, ${crossPos.toFixed(2)}px, 0)`
+          : `translate3d(${crossPos.toFixed(2)}px, ${trailPos.toFixed(2)}px, 0)`;
     }
   }
 
@@ -394,9 +516,17 @@ export function createPillSpring(
       if (axis === "x") {
         pill.style.width = `${targetSize}px`;
         if (targetCrossSize > 0) pill.style.height = `${targetCrossSize}px`;
+        if (trail) {
+          trail.style.width = `${targetSize}px`;
+          if (targetCrossSize > 0) trail.style.height = `${targetCrossSize}px`;
+        }
       } else {
         pill.style.height = `${targetSize}px`;
         if (targetCrossSize > 0) pill.style.width = `${targetCrossSize}px`;
+        if (trail) {
+          trail.style.height = `${targetSize}px`;
+          if (targetCrossSize > 0) trail.style.width = `${targetCrossSize}px`;
+        }
       }
     }
     pos = targetPos;
@@ -405,10 +535,20 @@ export function createPillSpring(
     scale = 1;
     velScale = 0;
     targetScale = 1;
+    lift = targetLift;
+    velLift = 0;
+    trailPos = targetPos;
+    velTrail = 0;
     dragOffset = 0;
     dragStretch = 1;
     pill.style.willChange = "auto";
+    if (trail) {
+      trail.style.willChange = "auto";
+    }
     applyPillTransform();
+    if (trail && targetLift === 0) {
+      trail.style.opacity = "0";
+    }
   }
 
   function stopLoop(): void {
@@ -418,6 +558,10 @@ export function createPillSpring(
     rafId = null;
     lastTime = -1;
     pill.style.willChange = "auto";
+    if (trail) {
+      trail.style.willChange = "auto";
+      trail.style.opacity = "0";
+    }
     activePauseCallbacks.delete(pauseSnap);
   }
 
@@ -434,10 +578,24 @@ export function createPillSpring(
 
     [pos, velPos] = stepScalar(pos, velPos, targetPos, dt, PILL_STIFFNESS, PILL_DAMPING);
     [scale, velScale] = stepScalar(scale, velScale, targetScale, dt, PILL_STIFFNESS, PILL_DAMPING);
+    [lift, velLift] = stepScalar(lift, velLift, targetLift, dt, PILL_STIFFNESS * 0.9, PILL_DAMPING);
+    if (trail) {
+      [trailPos, velTrail] = stepScalar(
+        trailPos,
+        velTrail,
+        targetPos,
+        dt,
+        PILL_STIFFNESS * 0.58,
+        PILL_DAMPING * 0.96,
+      );
+    }
 
+    const trailSettled = !trail || isSettled(trailPos, velTrail, targetPos, POS_EPSILON, VEL_EPSILON);
     if (
       isSettled(pos, velPos, targetPos, POS_EPSILON, VEL_EPSILON) &&
-      isSettled(scale, velScale, targetScale)
+      isSettled(scale, velScale, targetScale) &&
+      isSettled(lift, velLift, targetLift) &&
+      trailSettled
     ) {
       commitRestDimensions();
       stopLoop();
@@ -456,8 +614,35 @@ export function createPillSpring(
       return;
     }
     pill.style.willChange = "transform";
+    if (trail) trail.style.willChange = "transform, opacity";
     activePauseCallbacks.add(pauseSnap);
     rafId = requestAnimationFrame(tick);
+  }
+
+  function measureViaOffset(
+    target: HTMLElement,
+    root: HTMLElement,
+  ): { x: number; y: number; w: number; h: number } | null {
+    const w = target.offsetWidth;
+    const h = target.offsetHeight;
+    if (!(w > 0 || h > 0)) return null;
+    if (target.offsetParent === root) {
+      return { x: target.offsetLeft, y: target.offsetTop, w, h };
+    }
+    let x = 0;
+    let y = 0;
+    let cur: HTMLElement | null = target;
+    for (let guard = 0; cur && guard < 16; guard += 1) {
+      x += cur.offsetLeft;
+      y += cur.offsetTop;
+      const parent = cur.offsetParent as HTMLElement | null;
+      if (!parent) return null;
+      if (parent === root) return { x, y, w, h };
+      x += parent.clientLeft - parent.scrollLeft;
+      y += parent.clientTop - parent.scrollTop;
+      cur = parent;
+    }
+    return null;
   }
 
   function measureTarget(target: HTMLElement): {
@@ -466,6 +651,13 @@ export function createPillSpring(
     mainSize: number;
     crossSize: number;
   } {
+    const viaOffset = measureViaOffset(target, container);
+    if (viaOffset) {
+      const { x, y, w, h } = viaOffset;
+      return axis === "x"
+        ? { mainPos: x, cross: y, mainSize: w, crossSize: h }
+        : { mainPos: y, cross: x, mainSize: h, crossSize: w };
+    }
     const tRect = target.getBoundingClientRect();
     const cRect = container.getBoundingClientRect();
     const hasRect = tRect.width > 0 || tRect.height > 0;
@@ -498,8 +690,13 @@ export function createPillSpring(
       if (!target) {
         dragOffset = 0;
         dragStretch = 1;
+        targetLift = 0;
+        lift = 0;
+        velLift = 0;
+        delete pill.dataset.lifted;
         stopLoop();
         pill.style.opacity = "0";
+        if (trail) trail.style.opacity = "0";
         return;
       }
 
@@ -554,7 +751,29 @@ export function createPillSpring(
         applyPillTransform();
       }
     },
+    setLift(lifted: boolean) {
+      const next = lifted ? 1 : 0;
+      if (lifted) pill.dataset.lifted = "true";
+      else delete pill.dataset.lifted;
+      if (targetLift === next) return;
+      targetLift = next;
+      if (!hasSynced) return;
+      if (prefersReducedMotion() || isEcoMode()) {
+        lift = targetLift;
+        velLift = 0;
+        applyPillTransform();
+        return;
+      }
+      scheduleFrame();
+    },
+    throwWithVelocity(velocityMain: number) {
+      if (!Number.isFinite(velocityMain) || !hasSynced) return;
+      if (prefersReducedMotion() || isEcoMode()) return;
+      velPos = Math.max(-1100, Math.min(1100, velocityMain * 0.55));
+      scheduleFrame();
+    },
     destroy() {
+      delete pill.dataset.lifted;
       stopLoop();
     },
   };

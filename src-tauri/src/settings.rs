@@ -45,6 +45,8 @@ pub struct AppSettings {
     pub show_results_before_voting: bool,
     /// Pin unlimited chats locally: no server RPC, this device only.
     pub unlimited_pins: bool,
+    /// Overwrite own text messages briefly before deleting for everyone.
+    pub shred_before_delete: bool,
     /// Connect only the active account at startup; the other signed-in
     /// accounts stay lazy (no live connection or update task) and their
     /// unread is swept from SQLite. Opt-in RAM saving: off (the default)
@@ -85,6 +87,7 @@ impl Default for AppSettings {
             date_of_forwarded_msg: true,
             show_results_before_voting: true,
             unlimited_pins: false,
+            shred_before_delete: false,
             lazy_accounts: false,
             show_seconds: true,
             proxy_url: String::new(),
@@ -127,6 +130,7 @@ impl AppSettings {
                 self.show_results_before_voting = value
             }
             "unlimited_pins" | "unlimitedPins" => self.unlimited_pins = value,
+            "shred_before_delete" | "shredBeforeDelete" => self.shred_before_delete = value,
             "lazy_accounts" | "lazyAccounts" => self.lazy_accounts = value,
             "show_seconds" | "showSeconds" => self.show_seconds = value,
             _ => return Err(UiError::new("SETTING_UNKNOWN", "unknown setting")),
@@ -616,6 +620,13 @@ mod tests {
         assert!(!lazy_off.lazy_accounts);
         let tracking = settings.set("stripTrackingOnPaste", false).expect("camelCase key");
         assert!(!tracking.strip_tracking_on_paste);
+
+        assert!(!reloaded.get().shred_before_delete);
+        let shred = settings.set("shredBeforeDelete", true).expect("camelCase key");
+        assert!(shred.shred_before_delete);
+        assert!(Settings::new(dir.clone()).get().shred_before_delete);
+        let shred_off = settings.set("shred_before_delete", false).expect("snake_case key");
+        assert!(!shred_off.shred_before_delete);
 
         let err = settings.set("no_such_key", true).expect_err("unknown key");
         assert_eq!(err.code, "SETTING_UNKNOWN");

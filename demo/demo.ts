@@ -322,6 +322,8 @@ mockIPC((cmd, args) => {
       return (dialogs.find((d) => d.id === a.peerId)?.presence as Row) ?? null;
     case "chat_receipts":
       return a.peerId === ANNA ? [{ maxId: readReceiptMsgId, at: t0 + 5 * min }] : [];
+    case "list_local_message_pins":
+      return [];
     case "inspect_round_video":
       return {
         platform: "iOS",

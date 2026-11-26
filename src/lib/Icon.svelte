@@ -59,7 +59,26 @@
     | "send"
     | "arrow-down"
     | "calendar"
-    | "volume";
+    | "volume"
+    | "menu"
+    | "mic"
+    | "attach"
+    | "smile"
+    | "shield"
+    | "wrench"
+    | "layout"
+    | "eye"
+    | "heart"
+    | "phone"
+    | "gift"
+    | "clock"
+    | "file"
+    | "broadcast"
+    | "at"
+    | "back"
+    | "pip";
+
+  export type IconTone = "auto" | "accent" | "muted" | "danger" | "solid";
 
   export const ICON_PATHS: Record<IconName, string> = {
     open: "M5 12h14M13 6l6 6-6 6",
@@ -122,45 +141,163 @@
     "arrow-down": "M12 5v14M6 13l6 6 6-6",
     calendar: "M4 6h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1zM8 3v3M16 3v3M3 10h18",
     volume: "M11 5L6 9H3v6h3l5 4V5zM15.5 8.5a5 5 0 0 1 0 7",
+    menu: "M4 7h16M4 12h16M4 17h16",
+    mic: "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 12a7 7 0 0 0 14 0M12 19v3M9 22h6",
+    attach: "M20.5 11.5l-8.1 8.1a5.2 5.2 0 0 1-7.4-7.4l8.4-8.4a3.5 3.5 0 0 1 4.9 4.9l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4l7.7-7.7",
+    smile: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5v.5M15 9.5v.5",
+    shield: "M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z",
+    wrench: "M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.2 2.2-2.2-2.2 2.2-2.2z",
+    layout: "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM9 5v14",
+    eye: "M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+    heart: "M12 20.5s-7.5-4.6-9.4-9.1C1.1 7.8 3.6 4.5 7.2 4.5c2 0 3.7 1 4.8 2.6 1.1-1.6 2.8-2.6 4.8-2.6 3.6 0 6.1 3.3 4.6 6.9-1.9 4.5-9.4 9.1-9.4 9.1z",
+    phone: "M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2z",
+    gift: "M20 12v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8M2 7h20v5H2zM12 22V7M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7zM12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z",
+    clock: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5l3 2",
+    file: "M6 3h8l5 5v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM14 3v5h5",
+    broadcast: "M12 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM8.5 15.5a5 5 0 0 1 0-7M15.5 8.5a5 5 0 0 1 0 7M5.5 18.5a9.5 9.5 0 0 1 0-13M18.5 5.5a9.5 9.5 0 0 1 0 13",
+    at: "M16 12a4 4 0 1 0-8 0 4 4 0 0 0 8 0zm0 0v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.6 7.2",
+    back: "M19 12H5M12 19l-7-7 7-7",
+    pip: "M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM13 12h6v4h-6z",
   };
 </script>
 
 <script lang="ts">
+  import { settings } from "./settings.svelte";
+  import { packIconUrl } from "./iconPacks";
+
   let {
     name,
     size = 18,
     strokeWidth = 1.75,
     filled = false,
+    tone = "auto",
     class: className = "",
   }: {
     name: IconName;
     size?: number;
     strokeWidth?: number;
     filled?: boolean;
+    tone?: IconTone;
     class?: string;
   } = $props();
 
   const d = $derived(ICON_PATHS[name]);
+  const customUrl = $derived(packIconUrl(settings.iconPack, name));
 </script>
 
-<svg
-  class="ox-icon {className}"
-  viewBox="0 0 24 24"
-  width={size}
-  height={size}
-  fill={filled ? "color-mix(in srgb, currentColor 20%, transparent)" : "none"}
-  stroke="currentColor"
-  stroke-width={strokeWidth}
-  stroke-linecap="round"
-  stroke-linejoin="round"
-  aria-hidden="true"
->
-  <path {d} />
-</svg>
+{#if customUrl}
+  <span
+    class="ox-icon ox-icon-pack ox-tone-{tone} {className}"
+    data-icon-pack={settings.iconPack}
+    style:--ox-icon-url="url('{customUrl}')"
+    style:width="{size}px"
+    style:height="{size}px"
+    aria-hidden="true"
+  ></span>
+{:else}
+  <svg
+    class="ox-icon ox-icon-svg ox-tone-{tone} {className}"
+    viewBox="0 0 24 24"
+    width={size}
+    height={size}
+    fill={filled ? "color-mix(in srgb, currentColor 20%, transparent)" : "none"}
+    stroke="currentColor"
+    stroke-width={strokeWidth}
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >
+    <path {d} />
+  </svg>
+{/if}
 
 <style>
   .ox-icon {
     display: block;
     flex: none;
+    transition: color 140ms ease, filter 160ms ease, opacity 140ms ease;
+  }
+
+  .ox-icon-pack {
+    display: inline-block;
+    background-color: currentColor;
+    background-image: var(--ox-pack-gradient, var(--icon-glass-gradient));
+    -webkit-mask-image: var(--ox-icon-url);
+    mask-image: var(--ox-icon-url);
+    -webkit-mask-size: contain;
+    mask-size: contain;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-position: center;
+    mask-position: center;
+  }
+
+  .ox-icon-pack[data-icon-pack="upixel"],
+  :global(:root[data-icon-pack="upixel"]) .ox-icon-pack {
+    image-rendering: pixelated;
+    filter: var(--icon-pixel-shadow, none);
+  }
+
+  .ox-icon.ox-tone-accent {
+    color: var(--accent);
+    filter: var(--icon-accent-glow, none);
+  }
+
+  .ox-icon-pack.ox-tone-accent {
+    --ox-pack-gradient: var(--icon-accent-gradient);
+    filter: var(--icon-accent-glow, none);
+  }
+
+  :global(:root[data-icon-tint="accent"]) .ox-icon-svg.ox-tone-auto {
+    color: color-mix(in srgb, currentColor 72%, var(--accent) 28%);
+    filter: var(--icon-accent-glow, none);
+  }
+
+  :global(:root[data-icon-tint="accent"]) .ox-icon-pack.ox-tone-auto {
+    --ox-pack-gradient: var(--icon-accent-gradient);
+    filter: var(--icon-accent-glow, none);
+  }
+
+  .ox-icon.ox-tone-muted {
+    color: var(--text-dim);
+    opacity: 0.88;
+  }
+
+  .ox-icon.ox-tone-danger {
+    color: var(--danger);
+  }
+
+  .ox-icon.ox-tone-solid,
+  .ox-icon-pack.ox-tone-solid,
+  :global(:root[data-icon-tint="accent"]) .ox-icon.ox-tone-solid,
+  :global(:root[data-icon-tint="accent"]) .ox-icon-pack.ox-tone-solid,
+  :global(:root[data-icon-pack="upixel"]) .ox-icon-pack.ox-tone-solid {
+    color: inherit;
+    background-image: none;
+    --ox-pack-gradient: none;
+    filter: none;
+  }
+
+  :global(:root[data-icon-tint="mono"]) .ox-icon-pack.ox-tone-auto,
+  :global(:root[data-icon-tint="mono"]) .ox-icon-pack.ox-tone-accent {
+    background-image: none;
+    --ox-pack-gradient: none;
+    filter: none;
+  }
+
+  :global(:root[data-icon-tint="mono"]) .ox-icon-svg.ox-tone-accent {
+    filter: none;
+  }
+
+  :global([data-eco="true"]) .ox-icon,
+  :global([data-hq="false"]) .ox-icon {
+    filter: none !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ox-icon {
+      filter: none !important;
+      transition: none;
+    }
   }
 </style>

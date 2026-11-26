@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { cleanUrlForOpen } from "../lib/urlCleaner";
   import {
     accountJobIsCurrent,
@@ -27,11 +28,15 @@
     type LinkOpenRequest,
   } from "../lib/linkGuard";
   import { settings } from "../lib/settings.svelte";
+  import { getLookerHistory, formatLookerStatus } from "../lib/theLooker.svelte";
   import Avatar from "../lib/Avatar.svelte";
   import Icon from "../lib/Icon.svelte";
   import Progress from "../lib/Progress.svelte";
   import MessageImage from "../lib/MessageImage.svelte";
-  import { createPillSpring } from "../lib/liquidGlass";
+  import { createPillSpring, squish } from "../lib/liquidGlass";
+  import { overlayAboveDrawerOpen, trapFocusInContainer } from "../lib/overlay";
+
+  const AVATAR_TINTS = ["#e17076", "#7bc862", "#e5ca77", "#65aadd", "#a695e7", "#ee7aae", "#6ec9cb"];
 
   let {
     peerId,
@@ -41,6 +46,7 @@
     now = Math.floor(Date.now() / 1000),
     onclose,
     onmuted,
+    onopenchat,
   }: {
     peerId: number;
     /** Account captured by Main when this panel was mounted. */
@@ -54,6 +60,7 @@
     onclose: () => void;
     /** Notifications for the chat were switched on or off here. */
     onmuted?: (muted: boolean) => void;
+    onopenchat?: (target: { id: number }) => void;
   } = $props();
 
   // Props can outlive an async continuation by one microtask; this immutable
@@ -83,6 +90,42 @@
   let active = $state<SharedKind | null>(null);
   let pages = $state.raw<Partial<Record<SharedKind, Page>>>({});
   let saved = $state.raw<Record<number, string>>({});
+  let panelEl = $state<HTMLElement>();
+  let overlayOpened = false;
+  let overlayReturn: HTMLElement | null = null;
+
+  function videoLifecycle(node: HTMLVideoElement) {
+    return {
+      destroy() {
+        node.pause();
+        node.removeAttribute("src");
+        node.load();
+      },
+    };
+  }
+
+  $effect(() => {
+    if (!docked && panelEl && !overlayOpened) {
+      overlayOpened = true;
+      overlayReturn = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      void tick().then(() => {
+        if (!docked && panelEl && !panelEl.contains(document.activeElement)) {
+          panelEl.focus();
+        }
+      });
+    } else if (docked && overlayOpened) {
+      overlayOpened = false;
+      overlayReturn = null;
+    }
+    return () => {
+      if (overlayOpened) {
+        overlayOpened = false;
+        const ret = overlayReturn;
+        overlayReturn = null;
+        if (ret?.isConnected) void tick().then(() => ret.focus());
+      }
+    };
+  });
   let copied = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
   let muteError = $state("");
@@ -480,28 +523,7 @@
   });
 
   function trapLinkConfirmTab(event: KeyboardEvent) {
-    if (event.key !== "Tab" || !linkConfirmBoxEl) return;
-    const focusable = [
-      ...linkConfirmBoxEl.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
-      ),
-    ];
-    if (focusable.length === 0) {
-      event.preventDefault();
-      linkConfirmBoxEl.focus();
-      return;
-    }
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    const currentActive = document.activeElement;
-    const outside = !linkConfirmBoxEl.contains(currentActive);
-    if (event.shiftKey && (currentActive === first || outside)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (currentActive === last || outside)) {
-      event.preventDefault();
-      first.focus();
-    }
+    trapFocusInContainer(event, linkConfirmBoxEl);
   }
 
   function confirmLinkNavigation(
@@ -625,15 +647,34 @@
       () => {},
     );
     if (message.playable) {
+      let downloading = true;
       messageFileUrl(message.peerId, message.id, (bytes) => live && (viewerBytes = bytes), accountSlot).then(
-        (url) => live && (full = url),
-        (err) => live && (viewerError = describeError(err)),
+        (url) => {
+          downloading = false;
+          if (live) full = url;
+        },
+        (err) => {
+          downloading = false;
+          if (live) viewerError = describeError(err);
+        },
       );
+      return () => {
+        live = false;
+        if (downloading) {
+          void api.cancelDownload(message.peerId, message.id, accountSlot).catch(() => {});
+        }
+      };
     }
     return () => (live = false);
   });
 
   function onkeydown(event: KeyboardEvent) {
+    if (event.key === "Tab") {
+      if (!docked && !viewer && !pendingLinkConfirm && !overlayAboveDrawerOpen()) {
+        trapFocusInContainer(event, panelEl);
+      }
+      return;
+    }
     if (event.key !== "Escape") return;
     // Capture + stopImmediate: a VoiceRecorder underneath also listens on the
     // window bubble phase; closing the panel must peel ONE layer, not also
@@ -734,14 +775,20 @@
 
 <svelte:window onkeydowncapture={onkeydown} {onvisibilitychange} />
 
-{#snippet icon(d: string)}
-  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path {d} /></svg>
-{/snippet}
-
 {#if !docked}
   <div class="backdrop" onclick={onclose} role="presentation"></div>
 {/if}
-<aside class="panel" class:docked class:glass-panel={!docked} aria-label="Информация о чате">
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<aside
+  class="panel"
+  class:docked
+  class:glass-panel={!docked}
+  role={docked ? undefined : "dialog"}
+  aria-modal={docked ? undefined : "true"}
+  aria-label="Информация о чате"
+  tabindex={docked ? undefined : -1}
+  bind:this={panelEl}
+>
   <header>
     <span>{profile ? "Мой профиль" : "Информация"}</span>
     <button type="button" class="close" onclick={onclose} aria-label="Закрыть">
@@ -757,7 +804,7 @@
   {:else if !info}
     <p class="dim loading">Загрузка…</p>
   {:else}
-    <div class="hero">
+    <div class="hero" style:--hero-tint={AVATAR_TINTS[Math.abs(info.id) % AVATAR_TINTS.length]}>
       <Avatar
         peerId={info.id}
         photoId={info.photoId}
@@ -801,18 +848,18 @@
     {#if canMute || (isGroupLike && shareLink)}
       <div class="actions">
         {#if canMute}
-          <button class="tile" onclick={toggleMute} disabled={muteBusy} aria-busy={muteBusy}>
+          <button class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={toggleMute} disabled={muteBusy} aria-busy={muteBusy}>
             {#if info.muted}
-              {@render icon("M18 8a6 6 0 0 0-9.3-5M6.3 6.3A6 6 0 0 0 6 8c0 7-3 9-3 9h14M10.3 21a2 2 0 0 0 3.4 0M3 3l18 18")}
+              <Icon name="mute" size={20} />
             {:else}
-              {@render icon("M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M10.3 21a2 2 0 0 0 3.4 0")}
+              <Icon name="unmute" size={20} />
             {/if}
             <span>Уведомления: {info.muted ? "Выкл." : "Вкл."}</span>
           </button>
         {/if}
         {#if isGroupLike && shareLink}
-          <button class="tile" onclick={copyLink}>
-            {@render icon("M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1")}
+          <button class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={copyLink}>
+            <Icon name="link" size={20} />
             <span>{copied ? "Скопировано" : "Ссылка"}</span>
           </button>
         {/if}
@@ -824,13 +871,13 @@
       <dl class="card">
         {#if info.phone}
           <div class="row">
-            <span class="ico">{@render icon("M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2")}</span>
+            <span class="ico"><Icon name="phone" size={18} /></span>
             <div><dd>+{info.phone}</dd><dt>Телефон</dt></div>
           </div>
         {/if}
         {#if info.username}
           <div class="row">
-            <span class="ico">{@render icon("M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1")}</span>
+            <span class="ico"><Icon name="at" size={18} /></span>
             <div>
               <dd>
                 <button
@@ -851,19 +898,19 @@
         {/if}
         {#if info.birthday}
           <div class="row">
-            <span class="ico">{@render icon("M4 11h16v9H4zM12 11V7M12 7c-1.5 0-2-1-2-2 1 0 2 .5 2 2M12 7c1.5 0 2-1 2-2-1 0-2 .5-2 2")}</span>
+            <span class="ico"><Icon name="gift" size={18} /></span>
             <div><dd>{birthdayText(info.birthday)}</dd><dt>День рождения</dt></div>
           </div>
         {/if}
         {#if info.about}
           <div class="row">
-            <span class="ico">{@render icon("M12 8h.01M11 12h1v5h1M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18")}</span>
+            <span class="ico"><Icon name="info-circle" size={18} /></span>
             <div><dd class="about">{info.about}</dd><dt>{isGroupLike ? "Описание" : "О себе"}</dt></div>
           </div>
         {/if}
         {#if seen && !isGroupLike}
           <div class="row">
-            <span class="ico">{@render icon("M12 8v4l3 3M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18")}</span>
+            <span class="ico"><Icon name="clock" size={18} /></span>
             <div>
               <dd>{presenceText({ kind: seen.kind as Presence["kind"], at: seen.at }, now)}</dd>
               <dt>Был(а) в сети</dt>
@@ -872,16 +919,40 @@
         {/if}
         {#if info.commonChats}
           <div class="row">
-            <span class="ico">{@render icon("M16 20v-1a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v1M10 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M20 20v-1a3 3 0 0 0-2-2.8M16 4.2a3.5 3.5 0 0 1 0 6.6")}</span>
+            <span class="ico"><Icon name="users" size={18} /></span>
             <div>
               <dd>{formatCount(info.commonChats)} {plural(info.commonChats, "общая группа", "общие группы", "общих групп")}</dd>
               <dt>Общие группы</dt>
             </div>
           </div>
         {/if}
+        {#if !isGroupLike && settings.theLookerEnabled}
+          {@const lookerRows = getLookerHistory(slot, peerId)}
+          {#if lookerRows.length > 0}
+            <div class="row looker-row">
+              <span class="ico"><Icon name="eye" size={18} /></span>
+              <div>
+                <dd class="looker-dd">
+                  {#each lookerRows.slice(0, 3) as item (`${item.peerId}:${item.at}`)}
+                    {#if onopenchat}
+                      <button
+                        type="button"
+                        class="link looker-jump"
+                        onclick={() => onopenchat({ id: item.peerId })}
+                      >{formatLookerStatus(item, now * 1000)}</button>
+                    {:else}
+                      <span class="looker-item">{formatLookerStatus(item, now * 1000)}</span>
+                    {/if}
+                  {/each}
+                </dd>
+                <dt>Активность в общих чатах (TheLooker)</dt>
+              </div>
+            </div>
+          {/if}
+        {/if}
         {#if info.inviteLink}
           <div class="row">
-            <span class="ico">{@render icon("M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1")}</span>
+            <span class="ico"><Icon name="link" size={18} /></span>
             <div>
               <dd>
                 <button
@@ -941,7 +1012,7 @@
             {#each current.items as message (message.id)}
               {@const links = extractUrlsFromTextAndEntities(message.text, message.entities)}
               <li class="item">
-                <span class="ico small">{@render icon("M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1")}</span>
+                <span class="ico small"><Icon name="link" size={18} /></span>
                 <div class="grow">
                   {#each links as item, idx (`${item.href}\0${item.label ?? ""}\0${idx}`)}
                     <div class="link-entry">
@@ -975,9 +1046,9 @@
                 >
                   <span class="ico small">
                     {#if active === "file"}
-                      {@render icon("M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5")}
+                      <Icon name="file" size={18} />
                     {:else}
-                      {@render icon("M9 18V6l10-2v12M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0M19 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0")}
+                      <Icon name="music" size={18} />
                     {/if}
                   </span>
                   <span class="grow">
@@ -1033,7 +1104,7 @@
     <div class="stage" onclick={(event) => event.stopPropagation()}>
       {#if viewerVideo && full}
         <!-- svelte-ignore a11y_media_has_caption -->
-        <video src={full} controls autoplay></video>
+        <video src={full} controls autoplay use:videoLifecycle></video>
       {:else if full && !viewerVideo}
         <img src={full} alt="" decoding="async" />
       {:else if viewer.playable && !viewerError}
@@ -1102,6 +1173,7 @@
     inset: 0;
     z-index: calc(var(--z-panel, 25) - 1);
     background: var(--scrim);
+    animation: info-backdrop-in 180ms ease both;
   }
 
   .panel {
@@ -1127,6 +1199,23 @@
     border: 1px solid var(--contour-edge);
     border-radius: var(--radius-sheet, 22px);
     box-shadow: var(--glass-shadow);
+    animation: info-panel-in 240ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes info-backdrop-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  @keyframes info-panel-in {
+    from {
+      opacity: 0;
+      transform: translateX(18px) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 
   :global(:root[data-eco="true"]) .panel:not(.docked),
@@ -1174,14 +1263,27 @@
     width: 34px;
     height: 34px;
     padding: 0;
+    border: 1px solid transparent;
     border-radius: 50%;
     background: transparent;
     color: var(--text-dim);
     font-weight: 400;
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
   }
 
   .close:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: rgb(255 255 255 / 16%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%);
+    color: var(--text);
+  }
+
+  :global(:root[data-theme="light"]) .close:hover {
+    background: rgb(255 255 255 / 84%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 8px rgb(15 23 42 / 8%);
     color: var(--text);
   }
 
@@ -1190,13 +1292,33 @@
     flex-direction: column;
     align-items: center;
     gap: 4px;
-    padding: 8px 16px 16px;
+    margin: 4px 12px 10px;
+    padding: 14px 12px 16px;
+    border-radius: 20px;
+    background:
+      radial-gradient(190px 120px at 50% 28%, color-mix(in srgb, var(--hero-tint, var(--accent)) 22%, transparent), transparent 72%),
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 76%, rgb(12 16 24 / 70%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 10%),
+      0 4px 14px rgb(0 0 0 / 16%);
     text-align: center;
+  }
+
+  :global(:root[data-theme="light"]) .hero {
+    background:
+      radial-gradient(190px 120px at 50% 28%, color-mix(in srgb, var(--hero-tint, var(--accent)) 18%, transparent), transparent 72%),
+      linear-gradient(180deg, rgb(255 255 255 / 86%) 0%, rgb(246 248 252 / 72%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 94%),
+      0 2px 10px rgb(15 23 42 / 6%);
   }
 
   h2 {
     margin: 10px 0 0;
-    font-size: 19px;
+    font-size: calc(19px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     overflow-wrap: anywhere;
   }
@@ -1212,19 +1334,42 @@
 
   .error.small {
     padding: 4px 16px 8px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .retry {
     margin-top: 8px;
     padding: 6px 14px;
+    border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-control, 12px);
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--accent);
+    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .retry:hover {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 40%, rgb(255 255 255 / 18%));
+  }
+
+  :global(:root[data-theme="light"]) .retry {
+    background: rgb(255 255 255 / 76%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 6px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .retry:hover {
+    background: rgb(255 255 255 / 92%);
+    border-color: color-mix(in srgb, var(--accent) 42%, rgb(15 23 42 / 16%));
   }
 
   .error.small .retry {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .center {
@@ -1247,15 +1392,36 @@
     align-items: center;
     gap: 6px;
     padding: 10px 8px;
-    border-radius: var(--radius-control, 12px);
-    background: var(--bg-input);
+    border-radius: 16px;
+    border: 1px solid rgb(255 255 255 / 11%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
     color: var(--accent);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 9%), 0 4px 12px rgb(0 0 0 / 14%);
+    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
   }
 
   .tile:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 20%));
+  }
+
+  :global(:root[data-theme="light"]) .tile {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 10px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .tile:hover {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 94%) 0%, rgb(246 248 252 / 84%) 100%);
+    border-color: color-mix(in srgb, var(--accent) 44%, rgb(15 23 42 / 14%));
   }
 
   .tile span {
@@ -1266,8 +1432,23 @@
   .card {
     margin: 0 16px 12px;
     padding: 4px 0;
-    border-radius: 12px;
-    background: var(--bg-input);
+    border-radius: 14px;
+    border: 1px solid rgb(255 255 255 / 11%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 9%),
+      0 4px 14px rgb(0 0 0 / 16%);
+  }
+
+  :global(:root[data-theme="light"]) .card {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 92%),
+      0 2px 10px rgb(15 23 42 / 6%);
   }
 
   .row {
@@ -1290,13 +1471,18 @@
     align-items: center;
     justify-content: center;
     border-radius: 10px;
-    background: color-mix(in srgb, var(--text) 7%, transparent);
+    background: var(--icon-tile-bg);
+    border: 1px solid var(--icon-tile-border);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text-dim);
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
   }
 
-  .ico :global(svg) {
-    width: 18px;
-    height: 18px;
+  .row:hover .ico,
+  .item:hover .ico {
+    background: var(--icon-tile-hover-bg);
+    border-color: var(--icon-tile-hover-border);
+    color: var(--accent);
   }
 
   .ico.small {
@@ -1318,7 +1504,7 @@
   dt {
     margin-top: 2px;
     color: var(--text-dim);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .link {
@@ -1328,6 +1514,22 @@
     font: inherit;
     text-align: left;
     overflow-wrap: anywhere;
+  }
+
+  .looker-dd {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .looker-jump {
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    cursor: pointer;
+  }
+
+  .looker-item {
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    color: var(--text);
   }
 
   .tabs {
@@ -1348,8 +1550,24 @@
     pointer-events: none;
     opacity: 0;
     border-radius: var(--radius-pill, 9999px);
-    background: color-mix(in srgb, var(--accent) 18%, transparent);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, var(--contour-edge));
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 13%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
+      color-mix(in srgb, var(--accent) 22%, rgb(18 23 34 / 78%));
+    border: 1px solid color-mix(in srgb, var(--accent) 52%, rgb(255 255 255 / 28%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 22%),
+      inset 0 -1px 0 rgb(0 0 0 / 24%),
+      0 2px 10px color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+
+  :global(:root[data-theme="light"]) .tab-pill {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
+      color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 92%));
+    border-color: color-mix(in srgb, var(--accent) 55%, rgb(15 23 42 / 18%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 96%),
+      0 2px 8px color-mix(in srgb, var(--accent) 14%, transparent);
   }
 
   .tabs button {
@@ -1360,7 +1578,7 @@
     border-radius: var(--radius-pill, 9999px);
     background: transparent;
     color: var(--text-dim);
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
   }
 
@@ -1434,11 +1652,11 @@
   }
 
   .meta {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .url {
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
   }
 
   .snippet {
@@ -1448,7 +1666,7 @@
     -webkit-box-orient: vertical;
     overflow: hidden;
     overflow-wrap: anywhere;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .sentinel {
@@ -1509,7 +1727,7 @@
     gap: 4px;
     padding: 9px 12px;
     border-radius: 12px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     line-height: 1.35;
     border: 1px solid color-mix(in srgb, var(--danger, #e5484d) 35%, transparent);
     background: color-mix(in srgb, var(--danger, #e5484d) 12%, transparent);
@@ -1527,7 +1745,7 @@
   }
 
   .warning-link {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
   .link-entry {
@@ -1575,13 +1793,13 @@
 
   .confirm-box h2 {
     margin: 0;
-    font-size: 18px;
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
   .confirm-host,
   .confirm-href {
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     overflow-wrap: anywhere;
   }
@@ -1596,17 +1814,27 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     color: var(--text);
     line-height: 1.4;
   }
 
   .confirm-href {
     padding: 8px 10px;
+    border: 1px solid rgb(255 255 255 / 12%);
     border-radius: 10px;
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+  }
+
+  :global(:root[data-theme="light"]) .confirm-href {
+    background: rgb(255 255 255 / 76%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
   .confirm-actions {

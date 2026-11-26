@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createPillSpring, pauseAllSprings, squish } from "../spring";
+import { createPillSpring, overscroll, pauseAllSprings, rubberBandOffset, squish, stepScalar } from "../index";
 
 type Listener = (event: unknown) => void;
 
@@ -17,6 +17,9 @@ function makeMockElement(rect = { left: 0, top: 0, width: 100, height: 32 }) {
     },
     scrollLeft: 0,
     scrollTop: 0,
+    clientLeft: 0,
+    clientTop: 0,
+    offsetParent: null as unknown,
     offsetLeft: rect.left,
     offsetTop: rect.top,
     offsetWidth: rect.width,
@@ -297,5 +300,125 @@ describe("liquidGlass spring physics", () => {
     vi.advanceTimersByTime(2000);
     expect(nodeV.style.transform).toBe("");
     vHandle.destroy();
+  });
+
+  it("ignores active squish/overshoot CSS transforms via offsetParent layout geometry", () => {
+    const rail = makeMockElement({ left: 40, top: 20, width: 216, height: 420 });
+    const pill = makeMockElement({ left: 0, top: 0, width: 0, height: 0 });
+    const tab1 = makeMockElement({ left: 10, top: 12, width: 196, height: 38 });
+    const tab2 = makeMockElement({ left: 10, top: 54, width: 196, height: 38 });
+    tab1.offsetParent = rail;
+    tab2.offsetParent = rail;
+    // Simulate Settings rail scrolled + tab2 shrunk by squish scale(0.94) at click time
+    rail.scrollTop = 18;
+    tab1.getBoundingClientRect = () => ({ left: 50, top: 14, width: 196, height: 38 });
+    tab2.getBoundingClientRect = () => ({ left: 55.88, top: 57.14, width: 184.24, height: 35.72 });
+
+    const ySpring = createPillSpring(
+      rail as unknown as HTMLElement,
+      pill as unknown as HTMLElement,
+      "y",
+    );
+    ySpring.sync(tab1 as unknown as HTMLElement, true);
+    expect(pill.style.width).toBe("196px");
+    expect(pill.style.height).toBe("38px");
+    expect(pill.style.transform).toBe("translate3d(10.00px, 12.00px, 0)");
+
+    ySpring.sync(tab2 as unknown as HTMLElement);
+    vi.advanceTimersByTime(2000);
+    expect(pill.style.width).toBe("196px");
+    expect(pill.style.height).toBe("38px");
+    expect(pill.style.transform).toBe("translate3d(10.00px, 54.00px, 0)");
+    ySpring.destroy();
+
+    // Horizontal axis with overshoot rect distortion (> 100%)
+    const bar = makeMockElement({ left: 10, top: 10, width: 320, height: 44 });
+    const hPill = makeMockElement({ left: 0, top: 0, width: 0, height: 0 });
+    const h1 = makeMockElement({ left: 8, top: 4, width: 88, height: 34 });
+    const h2 = makeMockElement({ left: 104, top: 4, width: 96, height: 34 });
+    h1.offsetParent = bar;
+    h2.offsetParent = bar;
+    h2.getBoundingClientRect = () => ({ left: 112, top: 13, width: 102, height: 36 });
+
+    const xSpring = createPillSpring(
+      bar as unknown as HTMLElement,
+      hPill as unknown as HTMLElement,
+      "x",
+    );
+    xSpring.sync(h1 as unknown as HTMLElement, true);
+    xSpring.sync(h2 as unknown as HTMLElement);
+    vi.advanceTimersByTime(2000);
+    expect(hPill.style.width).toBe("96px");
+    expect(hPill.style.height).toBe("34px");
+    expect(hPill.style.transform).toBe("translate3d(104.00px, 4.00px, 0)");
+    xSpring.destroy();
+  });
+
+  it("supports setLift, throwWithVelocity, and motion trail that fades out to zero idle rAF", () => {
+    const rail = makeMockElement({ left: 0, top: 0, width: 320, height: 44 });
+    const pill = makeMockElement({ left: 0, top: 0, width: 0, height: 0 });
+    const trail = makeMockElement({ left: 0, top: 0, width: 0, height: 0 });
+    const tab1 = makeMockElement({ left: 8, top: 4, width: 80, height: 34 });
+    const tab2 = makeMockElement({ left: 110, top: 4, width: 100, height: 34 });
+
+    const spring = createPillSpring(
+      rail as unknown as HTMLElement,
+      pill as unknown as HTMLElement,
+      "x",
+      { trail: trail as unknown as HTMLElement },
+    );
+    expect(trail.style.opacity).toBe("0");
+
+    spring.sync(tab1 as unknown as HTMLElement, true);
+    spring.setLift(true);
+    expect(pill.dataset.lifted).toBe("true");
+    vi.advanceTimersByTime(100);
+    expect(pill.style.transform).toContain("scaleX(");
+
+    spring.setLift(false);
+    expect(pill.dataset.lifted).toBeUndefined();
+    spring.sync(tab2 as unknown as HTMLElement);
+    spring.throwWithVelocity(600);
+    vi.advanceTimersByTime(48);
+    expect(Number(trail.style.opacity)).toBeGreaterThan(0);
+
+    vi.advanceTimersByTime(2000);
+    expect(trail.style.opacity).toBe("0");
+    const countAfterSettle = rafCount;
+    vi.advanceTimersByTime(400);
+    expect(rafCount).toBe(countAfterSettle);
+    spring.destroy();
+  });
+
+  it("steps analytical damped oscillator cleanly even with huge dt and clamps rubber-band overscroll", () => {
+    const [valUnder, velUnder] = stepScalar(0, 100, 10, 0.5, 320, 22);
+    expect(Number.isFinite(valUnder)).toBe(true);
+    expect(Number.isFinite(velUnder)).toBe(true);
+    expect(Math.abs(valUnder - 10)).toBeLessThan(0.2);
+
+    const [valCrit] = stepScalar(0, 0, 50, 0.25, 100, 20);
+    expect(valCrit).toBeCloseTo(50 * (1 - 3.5 * Math.exp(-2.5)), 4);
+
+    expect(rubberBandOffset(0, 68)).toBe(0);
+    expect(rubberBandOffset(1000, 68)).toBeLessThan(68);
+    expect(rubberBandOffset(-1000, 68)).toBeCloseTo(-rubberBandOffset(1000, 68), 6);
+
+    const content = makeMockElement({ left: 0, top: 0, width: 300, height: 600 });
+    const scroller = {
+      ...makeMockElement({ left: 0, top: 0, width: 300, height: 300 }),
+      scrollTop: 300,
+      scrollHeight: 600,
+      clientHeight: 300,
+    };
+    const handle = overscroll(content as unknown as HTMLElement, {
+      scroller: scroller as unknown as HTMLElement,
+      maxPull: 60,
+    });
+    scroller.dispatch("wheel", { deltaX: 0, deltaY: 120, ctrlKey: false, metaKey: false });
+    vi.advanceTimersByTime(16);
+    expect(content.style.transform).toContain("translate3d(0, -");
+    vi.advanceTimersByTime(1200);
+    expect(content.style.transform).toBe("");
+    handle.destroy();
   });
 });

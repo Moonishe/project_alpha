@@ -1,0 +1,196 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/core", async () => {
+  const mock = await import("../test-setup/tauri");
+  return mock.tauriCoreMock();
+});
+
+import { cleanup, fireEvent, render } from "@testing-library/svelte";
+import { flushSync, tick } from "svelte";
+import ContextMenu from "../ContextMenu.svelte";
+import Toast from "../Toast.svelte";
+import { closeMenu, contextMenu, openMenu } from "../menu.svelte";
+import { toastState } from "../notify.svelte";
+import { mountChat, openContextMenu, settle } from "../test-setup/chat";
+import { makeMessage } from "../test-setup/fixtures";
+
+async function settleMenu(): Promise<void> {
+  for (let i = 0; i < 4; i += 1) {
+    await Promise.resolve();
+    await tick();
+    flushSync();
+  }
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  closeMenu();
+  toastState.text = "";
+  toastState.kind = "info";
+  toastState.leaving = false;
+});
+
+afterEach(() => {
+  closeMenu();
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("ContextMenu hold-to-morph, ordering & copy toast", () => {
+  it("morphs a holdVariant item after hovering/holding and executes the secondary action", async () => {
+    const primary = vi.fn();
+    const secondary = vi.fn();
+    render(ContextMenu);
+
+    openMenu(new MouseEvent("contextmenu", { clientX: 40, clientY: 40 }), [
+      {
+        label: "Закрепить",
+        icon: "pin",
+        action: primary,
+        holdVariant: {
+          label: "Закрепить у себя",
+          icon: "pin",
+          action: secondary,
+          delayMs: 400,
+        },
+      },
+    ]);
+    await settleMenu();
+
+    const btn = document.querySelector<HTMLButtonElement>('button[role="menuitem"]')!;
+    expect(btn.classList.contains("morphed")).toBe(false);
+
+    // Quick click before hold completes runs primary action
+    await fireEvent.click(btn);
+    await settleMenu();
+    expect(primary).toHaveBeenCalledTimes(1);
+    expect(secondary).not.toHaveBeenCalled();
+
+    // Re-open and hold hover >= 400ms to morph into "Закрепить у себя"
+    openMenu(new MouseEvent("contextmenu", { clientX: 40, clientY: 40 }), [
+      {
+        label: "Закрепить",
+        icon: "pin",
+        action: primary,
+        holdVariant: {
+          label: "Закрепить у себя",
+          icon: "pin",
+          action: secondary,
+          delayMs: 400,
+        },
+      },
+    ]);
+    await settleMenu();
+
+    const btn2 = document.querySelector<HTMLButtonElement>('button[role="menuitem"]')!;
+    await fireEvent.pointerEnter(btn2);
+    expect(btn2.classList.contains("charging")).toBe(true);
+    vi.advanceTimersByTime(420);
+    await settleMenu();
+
+    expect(btn2.classList.contains("morphed")).toBe(true);
+    expect(btn2.getAttribute("aria-label")).toBe("Закрепить у себя");
+
+    await fireEvent.click(btn2);
+    await settleMenu();
+    expect(secondary).toHaveBeenCalledTimes(1);
+    expect(primary).toHaveBeenCalledTimes(1);
+  });
+
+  it("orders message context menu cleanly and shows animated toast when copying text", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    try {
+      render(Toast);
+      mountChat({
+        slot: "111",
+        cached: [makeMessage(10, { text: "Привет, мир!" })],
+      });
+      await settle();
+
+      openContextMenu(document.querySelector<HTMLElement>('.row[data-row-key="10"] .message')!);
+      await settle();
+
+      const labels = contextMenu.items.map((i) => i.label);
+      expect(labels).toEqual([
+        "Ответить",
+        "Переслать",
+        "Копировать текст",
+        "Закрепить",
+        "Выделить",
+        "Информация",
+        "Удалить",
+      ]);
+      expect(labels).not.toContain("Закрепить у себя");
+      expect(contextMenu.items.find((i) => i.label === "Выделить")?.separator).toBe(true);
+      expect(contextMenu.items.find((i) => i.label === "Удалить")?.separator).toBe(true);
+
+      const copyItem = contextMenu.items.find((i) => i.label === "Копировать текст")!;
+      copyItem.action();
+      await settle();
+
+      expect(writeText).toHaveBeenCalledWith("Привет, мир!");
+      expect(toastState.text).toBe("Текст скопирован");
+      expect(toastState.kind).toBe("ok");
+      expect(document.querySelector(".toast")?.textContent).toContain("Текст скопирован");
+    } finally {
+      if (prevClipboard) {
+        Object.defineProperty(navigator, "clipboard", prevClipboard);
+      } else {
+        delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+      }
+    }
+  });
+
+  it("allows wheel scrolling inside ContextMenu without closing, and closes on wheel outside", async () => {
+    render(ContextMenu);
+    openMenu(new MouseEvent("contextmenu", { clientX: 100, clientY: 100 }), [
+      { label: "Пункт 1", action: vi.fn() },
+      { label: "Пункт 2", action: vi.fn() },
+    ]);
+    await settleMenu();
+
+    const scrollEl = document.querySelector<HTMLElement>(".menu-items-scroll")!;
+    expect(scrollEl).not.toBeNull();
+    await fireEvent.wheel(scrollEl, { deltaY: 120 });
+    await settleMenu();
+    expect(contextMenu.items).toHaveLength(2);
+
+    await fireEvent.wheel(document.body, { deltaY: 120 });
+    await settleMenu();
+    expect(contextMenu.items).toHaveLength(0);
+  });
+
+  it("keeps a single stationary icon outside morph-stack during hold-to-morph", async () => {
+    render(ContextMenu);
+    openMenu(new MouseEvent("contextmenu", { clientX: 100, clientY: 100 }), [
+      {
+        label: "Закрепить",
+        icon: "pin",
+        holdVariant: { label: "Закрепить у себя", action: vi.fn() },
+        action: vi.fn(),
+      },
+    ]);
+    await settleMenu();
+
+    const btn = document.querySelector<HTMLButtonElement>("button.has-hold")!;
+    expect(btn).not.toBeNull();
+    expect(btn.querySelectorAll(".ico")).toHaveLength(1);
+    expect(btn.querySelector(".menu-morph-stack .ico")).toBeNull();
+
+    vi.useFakeTimers();
+    try {
+      await fireEvent.pointerDown(btn, { button: 0, pointerType: "mouse" });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(btn.classList.contains("morphed")).toBe(true);
+      expect(btn.querySelectorAll(".ico")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

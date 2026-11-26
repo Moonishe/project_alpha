@@ -30,7 +30,46 @@ export function pollPreviewVisible(poll: PollData, showResultsBeforeVoting: bool
   );
 }
 
+/** Normalized percentages for every poll answer; single-choice complete counts sum to 100%. */
+export function answerPercents(poll: PollData): number[] {
+  const count = poll.answers.length;
+  if (count === 0) return [];
+  if (poll.totalVoters <= 0) return poll.answers.map(() => 0);
+
+  if (poll.multipleChoice) {
+    return poll.answers.map((a) => Math.round((a.voters / poll.totalVoters) * 100));
+  }
+
+  let voterSum = 0;
+  for (const answer of poll.answers) voterSum += answer.voters;
+  if (voterSum !== poll.totalVoters) {
+    return poll.answers.map((a) => Math.round((a.voters / poll.totalVoters) * 100));
+  }
+
+  // Largest-remainder (Hamilton) method keeps single-choice percentages summing to 100%.
+  const exacts = poll.answers.map((a) => (a.voters / poll.totalVoters) * 100);
+  const pcts = exacts.map((v) => Math.floor(v));
+  let remainder = 100 - pcts.reduce((sum, v) => sum + v, 0);
+  if (remainder > 0) {
+    const order = exacts
+      .map((exact, index) => ({
+        index,
+        frac: exact - pcts[index],
+        voters: poll.answers[index].voters,
+      }))
+      .sort((a, b) => (b.frac !== a.frac ? b.frac - a.frac : b.voters !== a.voters ? b.voters - a.voters : a.index - b.index));
+    for (let i = 0; i < remainder && i < order.length; i++) {
+      pcts[order[i].index] += 1;
+    }
+  }
+  return pcts;
+}
+
 /** Share of the vote one answer holds, rounded to whole percents. */
 export function answerPercent(poll: PollData, answer: PollAnswer): number {
+  const idx = poll.answers.indexOf(answer);
+  if (idx >= 0) return answerPercents(poll)[idx];
+  const byOpt = poll.answers.findIndex((a) => a.option === answer.option);
+  if (byOpt >= 0) return answerPercents(poll)[byOpt];
   return poll.totalVoters > 0 ? Math.round((answer.voters / poll.totalVoters) * 100) : 0;
 }

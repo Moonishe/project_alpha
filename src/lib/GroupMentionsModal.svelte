@@ -9,7 +9,7 @@
   } from "./groupMentions";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
-  import { squish } from "./liquidGlass";
+  import { liquidGlass, squish } from "./liquidGlass";
 
   let { onclose }: { onclose: () => void } = $props();
 
@@ -50,7 +50,7 @@
     const first = items[0];
     const last = items[items.length - 1];
     const active = document.activeElement;
-    const outside = !box.contains(active);
+    const outside = active === box || !box.contains(active);
     if (event.shiftKey && (active === first || outside)) {
       event.preventDefault();
       last.focus();
@@ -184,6 +184,7 @@
   tabindex="-1"
   bind:this={box}
   use:floatingWindow={{ key: "group-mentions", minWidth: 400, minHeight: 340 }}
+  use:liquidGlass={{ radius: 22, tier: "panel" }}
 >
   <header class="modal-head">
     <h2>Групповые упоминания</h2>
@@ -397,7 +398,7 @@
 
   h2 {
     margin: 0;
-    font-size: 18px;
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -409,15 +410,20 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border: none;
+    border: 1px solid transparent;
     border-radius: var(--radius-pill, 9999px);
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
 
   .close-btn:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 10%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 76%, rgb(16 21 30 / 68%));
+    border-color: rgb(255 255 255 / 16%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
     color: var(--text);
   }
 
@@ -427,7 +433,7 @@
 
   .hint {
     margin: 0;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .toggles {
@@ -436,7 +442,13 @@
     gap: 8px;
     padding: 10px 12px;
     border-radius: 14px;
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 9%),
+      0 4px 14px rgb(0 0 0 / 16%);
   }
 
   .toggle-row {
@@ -450,11 +462,11 @@
     display: flex;
     flex-direction: column;
     gap: 1px;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .sub {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
   .list-head {
@@ -462,7 +474,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -478,8 +490,13 @@
     gap: 6px;
     padding: 10px 12px;
     border-radius: 14px;
-    border: 1px solid var(--contour-edge);
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 9%),
+      0 4px 14px rgb(0 0 0 / 16%);
   }
 
   .group-top {
@@ -497,12 +514,12 @@
   }
 
   .meta {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
   .users-line {
     margin: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     overflow-wrap: anywhere;
   }
 
@@ -514,7 +531,7 @@
 
   .small-btn {
     padding: 5px 10px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .danger-btn {
@@ -525,7 +542,7 @@
     margin: 0;
     padding: 14px;
     text-align: center;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .editor {
@@ -534,16 +551,24 @@
     gap: 10px;
     padding: 12px;
     border-radius: 14px;
-    border: 1px solid var(--contour-edge);
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 9%),
+      0 4px 14px rgb(0 0 0 / 16%);
   }
 
   textarea {
     width: 100%;
     padding: 9px 11px;
-    border: 1px solid var(--border);
+    border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-control, 12px);
-    background: var(--bg-raised);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 4.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 70%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     font: inherit;
     resize: vertical;
@@ -553,9 +578,30 @@
     border-color: var(--accent);
   }
 
+  :global(:root[data-theme="light"]) .close-btn:hover {
+    background: rgb(255 255 255 / 86%);
+    border-color: rgb(15 23 42 / 14%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), 0 2px 6px rgb(15 23 42 / 8%);
+    color: var(--text);
+  }
+
+  :global(:root[data-theme="light"]) .toggles,
+  :global(:root[data-theme="light"]) .group-card,
+  :global(:root[data-theme="light"]) .editor {
+    background: linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 10px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) textarea {
+    background: rgb(255 255 255 / 80%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
   .preview-line {
     margin: 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     overflow-wrap: anywhere;
   }
 
@@ -574,7 +620,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     padding-bottom: 6px;
   }
 

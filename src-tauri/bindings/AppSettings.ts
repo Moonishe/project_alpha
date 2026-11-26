@@ -50,6 +50,10 @@ showResultsBeforeVoting: boolean,
  */
 unlimitedPins: boolean, 
 /**
+ * Overwrite own text messages briefly before deleting for everyone.
+ */
+shredBeforeDelete: boolean, 
+/**
  * Connect only the active account at startup; the other signed-in
  * accounts stay lazy (no live connection or update task) and their
  * unread is swept from SQLite. Opt-in RAM saving: off (the default)

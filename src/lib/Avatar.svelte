@@ -1,6 +1,7 @@
 <script lang="ts">
   import { acquireSizedAvatar, avatarUrl } from "./ipc";
   import { settings } from "./settings.svelte";
+  import Icon from "./Icon.svelte";
 
   let {
     peerId,
@@ -65,9 +66,7 @@
   {#if src}
     <img {src} alt="" draggable="false" decoding="async" />
   {:else if saved}
-    <svg viewBox="0 0 24 24" width={size * 0.5} height={size * 0.5} aria-hidden="true">
-      <path fill="#fff" d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z" />
-    </svg>
+    <Icon name="bookmark" size={Math.round(size * 0.46)} filled tone="solid" />
   {:else}
     <span style:font-size="{size * 0.4}px">{initial}</span>
   {/if}

@@ -481,7 +481,7 @@ async fn refresh_image_source(
 
 async fn download_image(client: &Client, source: &ImageSource) -> Result<Vec<u8>, UiError> {
     let mut bytes = Vec::new();
-    let mut download = client.iter_download(source);
+    let mut download = crate::download::SafeDownloadIter::new(client.clone(), source);
     while let Some(chunk) = download.next().await? {
         bytes.extend_from_slice(&chunk);
     }
@@ -724,6 +724,7 @@ pub(crate) fn document_info_with(
     let mut image_size = None;
     let mut file_name = String::new();
     let mut duration = 0;
+    let mut video_size: Option<(i32, i32)> = None;
     for attribute in &document.attributes {
         use tl::enums::DocumentAttribute as A;
         match attribute {
@@ -736,6 +737,9 @@ pub(crate) fn document_info_with(
             A::Video(video) => {
                 is_round = video.round_message;
                 duration = video.duration.round() as i32;
+                if video.w > 0 && video.h > 0 {
+                    video_size = Some((video.w, video.h));
+                }
             }
             A::ImageSize(size) => image_size = Some((size.w, size.h)),
             A::Filename(name) => file_name = name.file_name.clone(),
@@ -743,7 +747,14 @@ pub(crate) fn document_info_with(
         }
     }
 
-    let mime = document.mime_type.as_str();
+    let mime_norm = document
+        .mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let mime = mime_norm.as_str();
     let kind = if is_sticker {
         "sticker"
     } else if is_round {
@@ -788,21 +799,26 @@ pub(crate) fn document_info_with(
             .thumbs
             .as_deref()
             .and_then(pick_thumb)
-            .map(|(thumb_size, width, height, expected_size)| ImageSource {
-                location: location(thumb_size),
-                dc_id: Some(document.dc_id),
-                refresh,
-                expected_size,
-                width,
-                height,
-                ext: "jpg",
+            .map(|(thumb_size, thumb_w, thumb_h, expected_size)| {
+                let (width, height) = video_size.unwrap_or((thumb_w, thumb_h));
+                ImageSource {
+                    location: location(thumb_size),
+                    dc_id: Some(document.dc_id),
+                    refresh,
+                    expected_size,
+                    width,
+                    height,
+                    ext: "jpg",
+                }
             })
     };
 
     // Formats the WebView can play. Anything else stays a plain file row.
     let file_ext = match (kind, mime) {
         _ if gated => None,
-        ("video" | "gif" | "round", "video/mp4") => Some("mp4"),
+        ("video" | "gif" | "round", "video/mp4" | "video/m4v" | "video/x-m4v") => Some("mp4"),
+        ("video" | "gif", "video/quicktime") => Some("mov"),
+        ("video" | "gif", "video/x-matroska") => Some("mkv"),
         ("video" | "gif", "video/webm") => Some("webm"),
         // Video stickers loop like GIFs; animated (Lottie) ones stay a frame.
         ("sticker", "video/webm") => Some("webm"),
@@ -921,6 +937,49 @@ mod tests {
         ] {
             let document = raw_document(mime, name);
             assert_eq!(document_preservation_ext(&document), expected, "MIME {mime}");
+        }
+    }
+
+    #[test]
+    fn video_extensions_and_portrait_video_size_are_normalized() {
+        for (mime, name, expected_ext) in [
+            ("video/mp4", "clip.mp4", Some("mp4")),
+            ("VIDEO/MP4; codecs=\"avc1\"", "clip.mp4", Some("mp4")),
+            ("video/quicktime", "clip.mov", Some("mov")),
+            ("video/x-matroska", "clip.mkv", Some("mkv")),
+        ] {
+            let mut document = raw_document(mime, name);
+            document.thumbs = Some(vec![size("m", 320, 180)]);
+            document.attributes.push(tl::enums::DocumentAttribute::Video(
+                tl::types::DocumentAttributeVideo {
+                    round_message: false,
+                    supports_streaming: true,
+                    nosound: false,
+                    preload_prefix_size: None,
+                    duration: 5.0,
+                    w: 1080,
+                    h: 1920,
+                    video_start_ts: None,
+                    video_codec: None,
+                },
+            ));
+            let media = tl::types::MessageMediaDocument {
+                nopremium: false,
+                spoiler: false,
+                video: true,
+                round: false,
+                voice: false,
+                document: Some(tl::enums::Document::Document(document)),
+                alt_documents: None,
+                ttl_seconds: None,
+                video_cover: None,
+                video_timestamp: None,
+            };
+            let info = document_info_with(&media, false, None);
+            assert_eq!(info.kind, "video");
+            assert_eq!(info.file_ext, expected_ext, "MIME {mime}");
+            let img = info.image.expect("video preview");
+            assert_eq!((img.width, img.height), (1080, 1920), "video dims override thumb");
         }
     }
 

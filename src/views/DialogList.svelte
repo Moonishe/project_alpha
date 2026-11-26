@@ -60,6 +60,7 @@
     ondelete,
     onclean,
     compact = false,
+    morphing = false,
     slot = undefined,
     showArchive = $bindable(false),
     folderId = $bindable<number | undefined>(),
@@ -88,6 +89,8 @@
     onclean?: (dialog: Dialog) => void;
     /** Avatar-only rows, for the narrowest sidebar. */
     compact?: boolean;
+    /** Sidebar width is actively morphing between expanded and compact rail. */
+    morphing?: boolean;
     /** Account identity for per-account folder persistence. Without it the
      * keyed account remount deliberately starts from "Все чаты". */
     slot?: string;
@@ -367,8 +370,18 @@
   let canScrollRight = $state(false);
 
   function measureScroll(strip: HTMLElement) {
-    canScrollLeft = strip.scrollLeft > 0;
-    canScrollRight = strip.scrollLeft + strip.clientWidth < strip.scrollWidth;
+    const tabs = strip.querySelectorAll<HTMLElement>(".tab");
+    const firstTab = tabs[0];
+    const lastTab = tabs[tabs.length - 1];
+    if (firstTab && lastTab && (firstTab.offsetWidth > 0 || lastTab.offsetWidth > 0)) {
+      const firstLeft = firstTab.offsetLeft;
+      const lastRight = lastTab.offsetLeft + lastTab.offsetWidth;
+      canScrollLeft = strip.scrollLeft > firstLeft + 2;
+      canScrollRight = strip.scrollLeft + strip.clientWidth < lastRight - 2;
+      return;
+    }
+    canScrollLeft = strip.scrollLeft > 2;
+    canScrollRight = strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 2;
   }
 
   // The attach-phase ResizeObserver only knows the tabs mounted with it; a
@@ -390,6 +403,9 @@
     type DragAnchor = {
       x: number;
       y: number;
+      axisPos: number;
+      vel: number;
+      lastMoveTime: number;
       left: number;
       top: number;
       vertical: boolean;
@@ -431,7 +447,7 @@
     };
     const onpointerdown = (event: PointerEvent) => {
       if (event.pointerType !== "mouse" || event.button !== 0) return;
-      const isSideAxis = settings.folderPosition === "side";
+      const isSideAxis = settings.folderPosition === "side" && !compactSearchOpen;
       const hasLayout = isSideAxis ? strip.clientHeight > 0 : strip.clientWidth > 0;
       const overflows = isSideAxis
         ? strip.scrollHeight > strip.clientHeight
@@ -447,6 +463,9 @@
       anchor = {
         x: event.clientX,
         y: event.clientY,
+        axisPos: isSideAxis ? event.clientY : event.clientX,
+        vel: 0,
+        lastMoveTime: performance.now(),
         left: strip.scrollLeft,
         top: strip.scrollTop,
         vertical,
@@ -461,6 +480,10 @@
       if (!moved) {
         if (Math.hypot(event.clientX - anchor.x, event.clientY - anchor.y) <= 4) return;
         moved = true;
+        if (anchor.mode === "scrub") {
+          pillSpring?.setLift(true);
+          lensHoveredId = anchor.lastFolderId;
+        }
         try {
           strip.setPointerCapture?.(event.pointerId);
         } catch {
@@ -469,9 +492,17 @@
       }
       event.preventDefault();
       if (anchor.mode === "scrub") {
-        const isSideAxis = settings.folderPosition === "side";
+        const isSideAxis = settings.folderPosition === "side" && !compactSearchOpen;
+        const now = performance.now();
+        const dtMs = Math.max(8, now - anchor.lastMoveTime);
+        const curAxis = isSideAxis ? event.clientY : event.clientX;
+        const instVel = ((curAxis - anchor.axisPos) / dtMs) * 1000;
+        anchor.vel = anchor.vel * 0.55 + instVel * 0.45;
+        anchor.axisPos = curAxis;
+        anchor.lastMoveTime = now;
         const hovered = findTabAt(event.clientX, event.clientY, isSideAxis);
         const hoveredId = hovered ? Number(hovered.dataset.folderId) : Number.NaN;
+        lensHoveredId = Number.isFinite(hoveredId) ? hoveredId : null;
         if (Number.isFinite(hoveredId) && hoveredId !== anchor.lastFolderId) {
           anchor.lastFolderId = hoveredId;
           anchor.x = event.clientX;
@@ -492,7 +523,9 @@
       }
     };
     const resetDrag = () => {
+      lensHoveredId = null;
       if (anchor?.mode === "scrub") {
+        pillSpring?.setLift(false);
         pillSpring?.clearDragOffset();
       }
       releaseCapture();
@@ -501,12 +534,41 @@
     };
     const onpointerup = () => {
       if (moved) {
+        if (anchor?.mode === "scrub" && Math.abs(anchor.vel) > 180) {
+          const isSideAxis = settings.folderPosition === "side" && !compactSearchOpen;
+          const stripRect = strip.getBoundingClientRect();
+          const projectedLocal = isSideAxis
+            ? anchor.axisPos - stripRect.top + strip.scrollTop + anchor.vel * 0.11
+            : anchor.axisPos - stripRect.left + strip.scrollLeft + anchor.vel * 0.11;
+          let closestId: number | null = null;
+          let bestDist = Infinity;
+          for (const tab of strip.querySelectorAll<HTMLElement>(".tab[data-folder-id]")) {
+            const c = isSideAxis
+              ? tab.offsetTop + tab.offsetHeight * 0.5
+              : tab.offsetLeft + tab.offsetWidth * 0.5;
+            const d = Math.abs(projectedLocal - c);
+            if (d < bestDist) {
+              bestDist = d;
+              const parsed = Number(tab.dataset.folderId);
+              if (Number.isFinite(parsed)) closestId = parsed;
+            }
+          }
+          const vel = anchor.vel;
+          pillSpring?.setLift(false);
+          pillSpring?.clearDragOffset();
+          if (closestId !== null && closestId !== activeFolderId) chooseFolder(closestId);
+          pillSpring?.throwWithVelocity(vel);
+          releaseCapture();
+          lensHoveredId = null;
+          anchor = null;
+          moved = false;
+        }
         // The release over a tab replays a click; eat exactly that one (the
         // flag is removed before the next interaction can matter).
         strip.addEventListener("click", swallowClick, { capture: true, once: true });
         setTimeout(() => strip.removeEventListener("click", swallowClick, { capture: true }), 0);
       }
-      resetDrag();
+      if (anchor) resetDrag();
     };
     const onlostcapture = () => {
       if (anchor) resetDrag();
@@ -597,23 +659,27 @@
     } else if (tabLeft + tabW > viewRight) {
       strip.scrollLeft = Math.max(0, tabLeft + tabW - viewW);
     }
+    measureScroll(strip);
   }
 
   let stripEl = $state<HTMLElement>();
   let pillEl = $state<HTMLElement>();
+  let trailEl = $state<HTMLElement>();
+  let lensHoveredId = $state<number | null>(null);
   let pillSpring: ReturnType<typeof createPillSpring> | null = null;
   let lastPillFolder: number | null = null;
 
   $effect(() => {
     const strip = stripEl;
     const pill = pillEl;
+    const trail = trailEl;
     const axis: "x" | "y" = settings.folderPosition === "side" ? "y" : "x";
     if (!strip || !pill) {
       pillSpring = null;
       lastPillFolder = null;
       return;
     }
-    const spring = createPillSpring(strip, pill, axis);
+    const spring = createPillSpring(strip, pill, axis, { trail });
     pillSpring = spring;
     lastPillFolder = activeFolderId;
 
@@ -666,13 +732,44 @@
     if (needle) {
       return dialogs.filter((dialog) => lowerTitle(dialog).includes(needle));
     }
-    if (activeFolderMatcher && !showArchive) return dialogs.filter(activeFolderMatcher);
+    if (activeFolderMatcher && !showArchive) {
+      const matched = dialogs.filter(activeFolderMatcher);
+      const pinnedPeers = folder?.pinnedPeers;
+      if (!pinnedPeers || pinnedPeers.length === 0) return matched;
+      const pinRank = new Map(pinnedPeers.map((id, i) => [id, i]));
+      const pinned: Dialog[] = [];
+      const rest: Dialog[] = [];
+      for (const d of matched) {
+        if (pinRank.has(d.id)) pinned.push(d);
+        else rest.push(d);
+      }
+      pinned.sort((a, b) => (pinRank.get(a.id) ?? 0) - (pinRank.get(b.id) ?? 0));
+      return [...pinned, ...rest];
+    }
     return dialogs.filter((dialog) => dialog.archived === showArchive);
   });
 
   const hasFolders = $derived(folders.length > 0 && !query.trim());
   const isSide = $derived(settings.folderPosition === "side");
-  const showFolders = $derived(hasFolders && (!compact || compactSearchOpen || !isSide));
+  const renderSide = $derived(isSide && !compactSearchOpen);
+  const showFolders = $derived(hasFolders && (!compact || compactSearchOpen));
+
+  function openCompactFolderMenu(event: MouseEvent) {
+    const items = [
+      {
+        label: "Все чаты",
+        icon: "message-circle",
+        action: () => chooseFolder(0),
+      },
+      ...folders.map((f) => ({
+        label:
+          folderUnread[f.id] > 0 ? `${f.title} (${formatCount(folderUnread[f.id])})` : f.title,
+        icon: "folder",
+        action: () => chooseFolder(f.id),
+      })),
+    ];
+    openMenu(event, items, null);
+  }
 
   $effect(() => {
     visibleDialogs = shown;
@@ -835,16 +932,9 @@
       <span class="top">
         <span class="title">{dialogTitle(dialog)}</span>
         {#if dialog.muted}
-          <svg class="muted-icon" viewBox="0 0 24 24" width="14" height="14" aria-label="Без звука">
-            <path
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              d="M11 5 6 9H3v6h3l5 4V5zM16 9l5 6M21 9l-5 6"
-            />
-          </svg>
+          <span class="muted-icon" aria-label="Без звука">
+            <Icon name="mute" size={14} strokeWidth={2} />
+          </span>
         {/if}
         {#if dialog.lastOutgoing && (dialog.kind === "user" || dialog.kind === "group")}
           {@const read = dialog.lastId > 0 && dialog.lastId <= dialog.readOutbox}
@@ -874,23 +964,16 @@
         </span>
         {#if dialog.unreadReactions > 0}
           <span class="reaction-badge" aria-label="Новые реакции">
-            <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"
-              ><path
-                fill="currentColor"
-                d="M12 21s-7.5-4.6-9.6-9.2C.9 8.4 3 4.5 6.7 4.5c2.1 0 3.6 1.2 5.3 3 1.7-1.8 3.2-3 5.3-3 3.7 0 5.8 3.9 4.3 7.3C19.5 16.4 12 21 12 21z"
-              /></svg
-            >
+            <Icon name="heart" size={11} filled tone="solid" />
+          </span>
+        {/if}
+        {#if folder && !showArchive ? (folder.pinnedPeers?.includes(dialog.id) ?? false) : dialog.pinned}
+          <span class="pin" aria-label="Закреплён">
+            <Icon name="pin" size={14} filled />
           </span>
         {/if}
         {#if dialog.unread > 0}
           <span class="unread" class:quiet={dialog.muted}>{dialog.unread > 999 ? "999+" : dialog.unread}</span>
-        {:else if dialog.pinned}
-          <svg class="pin" viewBox="0 0 24 24" width="14" height="14" aria-label="Закреплён">
-            <path
-              fill="currentColor"
-              d="M14 3l7 7-3 1-3 3 .5 4.5L14 20l-4-4-5 5v-1.5L9.5 15l-4-4 1.5-1.5L11.5 10l3-3 .5-3z"
-            />
-          </svg>
         {/if}
       </span>
     </span>
@@ -911,10 +994,10 @@
   }}
 />
 
-<div class="pane" class:compact class:searching={compact && compactSearchOpen} bind:this={paneEl}>
+<div class="pane" class:compact class:morphing class:searching={compact && compactSearchOpen} bind:this={paneEl}>
   <header>
     {#if compact && compactSearchOpen}
-      <div class="compact-search glass-panel">
+      <div class="compact-search glass-panel" use:liquidGlass={{ radius: 18, tier: "menu" }}>
         <input
           class="search"
           type="search"
@@ -942,15 +1025,7 @@
         </button>
       {:else}
         <button class="icon" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onmenu} aria-label="Меню">
-          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-            <path
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              d="M4 7h16M4 12h16M4 17h16"
-            />
-          </svg>
+          <Icon name="menu" size={20} strokeWidth={2} />
         </button>
       {/if}
       {#if !compact}
@@ -970,11 +1045,24 @@
           onclick={openCompactSearch}
           aria-label="Поиск"
         >
-          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-            <circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2" />
-            <path d="m16 16 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-          </svg>
+          <Icon name="search" size={20} strokeWidth={2} />
         </button>
+        {#if hasFolders}
+          <button
+            type="button"
+            class="icon folder-menu-btn"
+            class:filtered={activeFolderId !== 0}
+            use:squish={{ dragPull: true, scale: 0.94 }}
+            onclick={openCompactFolderMenu}
+            aria-label="Папки чатов"
+            title="Папки чатов"
+          >
+            <Icon name="folder" size={18} strokeWidth={1.9} />
+            {#if activeFolderId !== 0}
+              <span class="folder-active-dot" aria-hidden="true"></span>
+            {/if}
+          </button>
+        {/if}
       {/if}
       {#if settings.localChannelsBarButton && onopenlocalchannels}
         <button
@@ -986,17 +1074,7 @@
           title="Локальные каналы"
           aria-label="Локальные каналы"
         >
-          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
-            <path
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16"
-            />
-            <circle cx="5" cy="19" r="1.5" fill="currentColor" />
-          </svg>
+          <Icon name="broadcast" size={14} />
           {#if !compact}
             <span>Локальные</span>
           {/if}
@@ -1019,29 +1097,48 @@
     <p class="error" role="alert">{error}</p>
   {/if}
 
-  <div class="pane-body" class:side={showFolders && isSide}>
+  <div class="pane-body" class:side={showFolders && renderSide}>
     {#if showFolders}
       <div
         class="folders-wrap"
-        class:side={isSide}
-        class:top={!isSide}
+        class:side={renderSide}
+        class:top={!renderSide}
         class:can-left={canScrollLeft}
         class:can-right={canScrollRight}
       >
+        {#if !renderSide}
+          <span class="fold-nav-slot left" class:open={canScrollLeft}>
+            {#if canScrollLeft}
+              <button class="fold-nav left" onclick={() => scrollFolders(-1)} aria-label="Прокрутить влево">
+                <Icon name="chevron-left" size={14} strokeWidth={2.2} />
+              </button>
+            {:else}
+              <span class="fold-nav-exit" aria-hidden="true">
+                <Icon name="chevron-left" size={14} strokeWidth={2.2} />
+              </span>
+            {/if}
+          </span>
+        {/if}
         <div
           class="folders"
-          class:side={isSide}
-          class:top={!isSide}
+          class:side={renderSide}
+          class:top={!renderSide}
           role="tablist"
-          aria-orientation={isSide ? "vertical" : "horizontal"}
+          aria-orientation={renderSide ? "vertical" : "horizontal"}
           bind:this={stripEl}
           {@attach sideways}
           {@attach foldersDrag}
           {@attach foldersChrome}
         >
           <div
+            class="folder-pill-trail"
+            class:side={renderSide}
+            bind:this={trailEl}
+            aria-hidden="true"
+          ></div>
+          <div
             class="folder-pill glass-surface"
-            class:side={isSide}
+            class:side={renderSide}
             bind:this={pillEl}
             use:liquidGlass={{ tier: "capsule", chromatic: true }}
             aria-hidden="true"
@@ -1053,15 +1150,14 @@
             data-folder-id={0}
             aria-selected={activeFolderId === 0}
             class:on={activeFolderId === 0}
-            title={isSide ? "Все чаты" : undefined}
+            class:lens-hovered={lensHoveredId === 0}
+            title={renderSide ? "Все чаты" : undefined}
             use:squish={{ scale: 0.96 }}
             onclick={() => chooseFolder(0)}
           >
-            {#if isSide}
+            {#if renderSide}
               <span class="tab-ico" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-                </svg>
+                <Icon name="chat" size={19} strokeWidth={1.8} />
               </span>
             {/if}
             <span class="tab-label">Все чаты</span>
@@ -1074,18 +1170,17 @@
               data-folder-id={f.id}
               aria-selected={activeFolderId === f.id}
               class:on={activeFolderId === f.id}
+              class:lens-hovered={lensHoveredId === f.id}
               title={f.title}
               use:squish={{ scale: 0.96 }}
               onclick={() => chooseFolder(f.id)}
             >
-              {#if isSide}
+              {#if renderSide}
                 <span class="tab-ico" aria-hidden="true">
                   {#if f.emoticon}
                     {f.emoticon}
                   {:else}
-                    <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                      <path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" />
-                    </svg>
+                    <Icon name="folder" size={19} strokeWidth={1.8} />
                   {/if}
                 </span>
               {:else if f.emoticon}
@@ -1095,15 +1190,18 @@
             </button>
           {/each}
         </div>
-        {#if !isSide && canScrollLeft}
-          <button class="fold-nav left" onclick={() => scrollFolders(-1)} aria-label="Прокрутить влево">
-            <Icon name="chevron-left" size={16} strokeWidth={2} />
-          </button>
-        {/if}
-        {#if !isSide && canScrollRight}
-          <button class="fold-nav right" onclick={() => scrollFolders(1)} aria-label="Прокрутить вправо">
-            <Icon name="chevron-right" size={16} strokeWidth={2} />
-          </button>
+        {#if !renderSide}
+          <span class="fold-nav-slot right" class:open={canScrollRight}>
+            {#if canScrollRight}
+              <button class="fold-nav right" onclick={() => scrollFolders(1)} aria-label="Прокрутить вправо">
+                <Icon name="chevron-right" size={14} strokeWidth={2.2} />
+              </button>
+            {:else}
+              <span class="fold-nav-exit" aria-hidden="true">
+                <Icon name="chevron-right" size={14} strokeWidth={2.2} />
+              </span>
+            {/if}
+          </span>
         {/if}
       </div>
     {/if}
@@ -1112,14 +1210,9 @@
       {#if archivedCount > 0 && !showArchive && !query}
         <button class="archive" title={compact ? "Архив" : undefined} onclick={() => (showArchive = true)}>
           <span class="archive-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="22" height="22">
-              <path
-                fill="currentColor"
-                d="M4 4h16a1 1 0 0 1 1 1v3H3V5a1 1 0 0 1 1-1zm0 6h16v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9zm5 3v2h6v-2H9z"
-              />
-            </svg>
+            <Icon name="archive" size={22} filled />
           </span>
-          {#if !compact}
+          {#if !compact || compactSearchOpen}
             <span class="body">
               <span class="title">Архив</span>
               <span class="preview">{formatCount(archivedCount)} {chatsWord(archivedCount)}</span>
@@ -1224,7 +1317,7 @@
     max-width: 100%;
     display: flex;
     flex-direction: column;
-    font-size: calc(14.5px * var(--ui-scale, 1));
+    font-size: calc(14.5px * var(--text-scale, var(--scale, 1)));
   }
 
   header {
@@ -1244,13 +1337,27 @@
     align-items: center;
     justify-content: center;
     padding: 0;
+    border: 1px solid transparent;
     border-radius: 50%;
     background: transparent;
     color: var(--text-dim);
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
   }
 
   .icon:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: rgb(255 255 255 / 16%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%);
+    color: var(--text);
+  }
+
+  :global(:root[data-theme="light"]) .icon:hover {
+    background: rgb(255 255 255 / 84%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 8px rgb(15 23 42 / 8%);
+    color: var(--text);
   }
 
   .search {
@@ -1258,9 +1365,20 @@
     min-width: 0;
     height: 34px;
     padding: 0 14px;
-    border: 1px solid var(--contour-edge);
+    border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-pill, 9999px);
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    color: var(--text);
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  :global(:root[data-theme="light"]) .search {
+    background: rgb(255 255 255 / 76%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
   .search:focus {
@@ -1275,19 +1393,35 @@
     gap: 5px;
     height: 34px;
     padding: 0 10px;
-    border: 1px solid var(--contour-edge);
+    border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-pill, 9999px);
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     cursor: pointer;
-    transition: background-color 150ms ease, border-color 150ms ease;
+    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
   }
 
   .local-channels-btn:hover {
-    background: var(--bg-hover);
-    border-color: color-mix(in srgb, var(--accent) 42%, var(--contour-edge));
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 20%));
+  }
+
+  :global(:root[data-theme="light"]) .local-channels-btn {
+    background: rgb(255 255 255 / 76%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 6px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .local-channels-btn:hover {
+    background: rgb(255 255 255 / 92%);
+    border-color: color-mix(in srgb, var(--accent) 44%, rgb(15 23 42 / 14%));
   }
 
   .local-channels-btn.compact {
@@ -1302,8 +1436,12 @@
     padding: 0 5px;
     border-radius: 999px;
     background: var(--accent);
+    background-image: linear-gradient(180deg, rgb(255 255 255 / 22%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 32%),
+      0 2px 6px color-mix(in srgb, var(--accent) 32%, transparent);
     color: var(--accent-text);
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
     line-height: 17px;
     text-align: center;
@@ -1316,7 +1454,7 @@
     min-width: 15px;
     height: 15px;
     padding: 0 4px;
-    font-size: 9.5px;
+    font-size: calc(9.5px * var(--text-scale, var(--scale, 1)));
     line-height: 15px;
   }
 
@@ -1345,9 +1483,32 @@
 
   .retry {
     padding: 6px 14px;
+    border: 1px solid rgb(255 255 255 / 12%);
     border-radius: 16px;
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--accent);
+    transition: background 150ms ease, border-color 150ms ease;
+  }
+
+  .retry:hover {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 40%, rgb(255 255 255 / 18%));
+  }
+
+  :global(:root[data-theme="light"]) .retry {
+    background: rgb(255 255 255 / 76%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 6px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .retry:hover {
+    background: rgb(255 255 255 / 92%);
+    border-color: color-mix(in srgb, var(--accent) 42%, rgb(15 23 42 / 16%));
   }
 
   .offline {
@@ -1356,7 +1517,7 @@
     padding: 5px 10px;
     background: var(--warning-bg);
     color: var(--warning-fg);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     text-align: center;
   }
 
@@ -1460,8 +1621,17 @@
     align-items: center;
     justify-content: center;
     border-radius: 50%;
-    background: var(--bg-input);
+    background: var(--icon-tile-bg);
+    border: 1px solid var(--icon-tile-border);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text-dim);
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
+  }
+
+  .archive:hover .archive-icon {
+    background: var(--icon-tile-hover-bg);
+    border-color: var(--icon-tile-hover-border);
+    color: var(--accent);
   }
 
   .dialog:hover,
@@ -1513,6 +1683,8 @@
 
   .ticks {
     flex: none;
+    width: calc(16px * clamp(0.75, var(--text-scale, var(--scale, 1)), 1.5));
+    height: auto;
     margin-right: -4px;
     fill: none;
     stroke: var(--accent);
@@ -1531,7 +1703,7 @@
 
   .date {
     flex: none;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
   .you {
@@ -1562,19 +1734,108 @@
     overflow: hidden;
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    background: color-mix(in srgb, var(--bg-raised) 82%, transparent);
-    border: 1px solid var(--contour-edge);
+    border: 0;
+    background-color: rgb(var(--glass-rgb, 16 22 34) / 56%);
+    background-image:
+      radial-gradient(110% 55% at 50% -12%, rgb(255 255 255 / 14%) 0%, transparent 58%),
+      linear-gradient(
+        156deg,
+        color-mix(in srgb, var(--contour-top) 16%, transparent) 0%,
+        transparent 38%,
+        color-mix(in srgb, var(--irid-violet) 10%, transparent) 100%
+      );
+    box-shadow:
+      0 10px 24px -6px rgb(0 0 0 / 38%),
+      0 2px 6px rgb(0 0 0 / 22%),
+      0 0 0 0.5px rgb(0 0 0 / 42%),
+      inset 0 5px 12px -5px rgb(0 0 0 / 36%),
+      inset 0 1.2px 0.8px rgb(255 255 255 / 52%),
+      inset 0 -1px 0.8px rgb(190 225 255 / 18%);
+  }
+
+  .folders-wrap::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: linear-gradient(
+      138deg,
+      color-mix(in srgb, var(--contour-top) 92%, transparent) 0%,
+      color-mix(in srgb, var(--irid-cyan) 44%, var(--contour-edge)) 24%,
+      color-mix(in srgb, var(--contour-edge) 44%, transparent) 52%,
+      color-mix(in srgb, var(--irid-violet) 40%, var(--contour-edge)) 78%,
+      color-mix(in srgb, var(--contour-mid) 88%, transparent) 100%
+    );
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+    z-index: 3;
+    opacity: 0.78;
+    transition: opacity 160ms ease;
+  }
+
+  :global(:root[data-touch-glow="true"]) .folders-wrap:hover::after {
+    background:
+      radial-gradient(
+        150px circle at var(--mx, 50%) var(--my, 50%),
+        rgb(255 255 255 / 74%) 0%,
+        color-mix(in srgb, var(--irid-cyan) 46%, transparent) 38%,
+        transparent 72%
+      ),
+      linear-gradient(
+        138deg,
+        color-mix(in srgb, var(--contour-top) 92%, transparent) 0%,
+        color-mix(in srgb, var(--irid-cyan) 44%, var(--contour-edge)) 24%,
+        color-mix(in srgb, var(--contour-edge) 44%, transparent) 52%,
+        color-mix(in srgb, var(--irid-violet) 40%, var(--contour-edge)) 78%,
+        color-mix(in srgb, var(--contour-mid) 88%, transparent) 100%
+      );
+    opacity: 0.94;
   }
 
   :global(:root[data-theme="light"]) .folders-wrap {
-    background: color-mix(in srgb, var(--bg-raised) 86%, transparent);
-    border-color: var(--contour-edge);
+    background-color: color-mix(in srgb, var(--bg-raised) 86%, transparent);
+    box-shadow:
+      0 8px 20px -6px rgb(15 28 46 / 11%),
+      0 2px 6px rgb(15 28 46 / 6%),
+      0 0 0 0.5px var(--glass-outer-stroke, rgb(15 25 40 / 12%)),
+      inset 0 4px 10px -5px rgb(15 28 46 / 7%),
+      inset 0 1px 0.5px color-mix(in srgb, var(--contour-top) 95%, white 20%),
+      inset 0 -1px 0.5px color-mix(in srgb, var(--contour-mid) 82%, transparent);
+  }
+
+  :global(:root[data-theme="light"][data-touch-glow="true"]) .folders-wrap:hover::after {
+    background:
+      radial-gradient(
+        150px circle at var(--mx, 50%) var(--my, 50%),
+        rgb(255 255 255 / 92%) 0%,
+        color-mix(in srgb, var(--accent) 38%, transparent) 40%,
+        transparent 72%
+      ),
+      linear-gradient(
+        138deg,
+        color-mix(in srgb, var(--contour-top) 96%, transparent) 0%,
+        var(--irid-cyan) 24%,
+        color-mix(in srgb, var(--contour-edge) 44%, transparent) 52%,
+        var(--irid-violet) 78%,
+        color-mix(in srgb, var(--contour-mid) 92%, transparent) 100%
+      );
   }
 
   :global(:root[data-eco="true"]) .folders-wrap,
   :global(:root[data-hq="false"]) .folders-wrap {
-    background: var(--glass-panel-solid);
+    background-color: var(--glass-panel-solid);
+    background-image: none;
+    border: 1px solid var(--contour-edge);
     box-shadow: none;
+  }
+
+  :global(:root[data-eco="true"]) .folders-wrap::after,
+  :global(:root[data-hq="false"]) .folders-wrap::after {
+    display: none;
   }
 
   :global(:root[data-theme="light"][data-eco="true"]) .folders-wrap,
@@ -1584,8 +1845,14 @@
 
   @media (prefers-reduced-transparency: reduce) {
     .folders-wrap {
-      background: var(--glass-panel-solid);
+      background-color: var(--glass-panel-solid);
+      background-image: none;
+      border: 1px solid var(--contour-edge);
       box-shadow: none;
+    }
+
+    .folders-wrap::after {
+      display: none;
     }
 
     :global(:root[data-theme="light"]) .folders-wrap {
@@ -1594,10 +1861,11 @@
   }
 
   .folders-wrap.top {
+    display: flex;
+    align-items: center;
     width: auto;
-    margin: 4px 10px 6px;
+    margin: 6px 10px 8px;
     border-radius: 999px;
-    box-shadow: inset 0 1px 0 var(--contour-mid);
   }
 
   .folders-wrap.side {
@@ -1608,7 +1876,6 @@
     border-radius: 22px;
     display: flex;
     flex-direction: column;
-    box-shadow: inset 0 1px 0 var(--contour-mid);
   }
 
   .folders {
@@ -1625,13 +1892,16 @@
   }
 
   .folders.top {
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     max-width: 100%;
-    gap: 4px;
-    padding: 4px 6px;
+    align-items: center;
+    gap: 3px;
+    padding: 4px 5px;
+    scroll-padding-inline: 12px;
     overflow-x: auto;
     border-bottom: none;
-    font-size: calc(13px * var(--ui-scale, 1));
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .folders.side {
@@ -1650,53 +1920,124 @@
   }
 
   .folders-wrap.top.can-left .folders {
-    mask-image: linear-gradient(to right, transparent, #000 24px);
+    mask-image: linear-gradient(to right, transparent 0%, rgb(0 0 0 / 60%) 10px, #000 22px);
   }
 
   .folders-wrap.top.can-right .folders {
-    mask-image: linear-gradient(to left, transparent, #000 24px);
+    mask-image: linear-gradient(to left, transparent 0%, rgb(0 0 0 / 60%) 10px, #000 22px);
   }
 
   .folders-wrap.top.can-left.can-right .folders {
-    mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent);
+    mask-image: linear-gradient(
+      to right,
+      transparent 0%,
+      rgb(0 0 0 / 60%) 10px,
+      #000 22px,
+      #000 calc(100% - 22px),
+      rgb(0 0 0 / 60%) calc(100% - 10px),
+      transparent 100%
+    );
   }
 
-  /* Hover arrows over the masked edges; touch and wheel scroll natively. */
-  .fold-nav {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    z-index: 2;
+  /* Inline circular Liquid Glass chevrons flanking the scroll strip (smooth animated width slot, synchronous button unmount). */
+  .fold-nav-slot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    overflow: hidden;
+    width: 0;
+    opacity: 0;
+    transform: scale(0.72);
+    transition:
+      width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease,
+      transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .fold-nav-slot.open {
     width: 28px;
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  .fold-nav,
+  .fold-nav-exit {
+    position: relative;
+    z-index: 2;
+    flex: none;
+    width: 24px;
+    height: 24px;
     padding: 0;
-    border: none;
-    border-radius: 0;
-    background: var(--glass-panel-solid);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--glass-panel-solid) 68%, transparent);
+    border: 1px solid color-mix(in srgb, var(--contour-top) 36%, var(--contour-edge));
+    box-shadow:
+      0 2px 8px rgb(0 0 0 / 24%),
+      inset 0 1px 0 color-mix(in srgb, var(--contour-top) 60%, transparent);
     color: var(--text-dim);
-    display: none;
+    display: flex;
     align-items: center;
     justify-content: center;
   }
 
-  .fold-nav.left {
-    left: 0;
-    justify-content: flex-start;
-    padding-left: 2px;
+  .fold-nav {
+    cursor: pointer;
+    transition:
+      transform 180ms var(--ease-out-expo),
+      background-color 150ms ease,
+      color 150ms ease;
   }
 
-  .fold-nav.right {
-    right: 0;
-    justify-content: flex-end;
-    padding-right: 2px;
+  .fold-nav-exit {
+    pointer-events: none;
   }
 
-  .folders-wrap:hover .fold-nav,
-  .folders-wrap:focus-within .fold-nav {
-    display: flex;
+  :global(:root[data-theme="light"]) .fold-nav,
+  :global(:root[data-theme="light"]) .fold-nav-exit {
+    background: color-mix(in srgb, var(--glass-panel-solid) 86%, white);
+    border-color: color-mix(in srgb, var(--contour-edge) 90%, transparent);
+    box-shadow:
+      0 2px 8px rgb(15 28 46 / 10%),
+      inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
   .fold-nav:hover {
+    background: color-mix(in srgb, var(--glass-panel-solid) 92%, var(--accent) 12%);
     color: var(--text);
+    transform: scale(1.06);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .fold-nav-slot {
+      transition: none;
+    }
+  }
+
+  .folder-pill-trail {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 0;
+    pointer-events: none;
+    opacity: 0;
+    border-radius: 999px;
+    background: linear-gradient(
+      90deg,
+      var(--irid-cyan),
+      color-mix(in srgb, var(--accent) 32%, transparent),
+      var(--irid-violet)
+    );
+    filter: blur(6px);
+  }
+
+  .folder-pill-trail.side {
+    border-radius: 16px;
+  }
+
+  :global([data-eco="true"]) .folder-pill-trail,
+  :global([data-hq="false"]) .folder-pill-trail {
+    display: none;
   }
 
   .folder-pill {
@@ -1707,35 +2048,60 @@
     pointer-events: none;
     opacity: 0;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--accent) 18%, color-mix(in srgb, #fff 10%, var(--glass-bg)));
-    background-image: linear-gradient(
-      165deg,
-      color-mix(in srgb, var(--contour-top) 30%, transparent) 0%,
-      transparent 48%,
-      color-mix(in srgb, var(--irid-violet) 22%, transparent) 100%
-    );
+    background: color-mix(in srgb, var(--accent) 12%, rgb(255 255 255 / 11%));
+    background-image:
+      radial-gradient(120% 70% at 50% -18%, rgb(255 255 255 / 26%) 0%, transparent 56%),
+      linear-gradient(
+        158deg,
+        color-mix(in srgb, var(--contour-top) 28%, transparent) 0%,
+        transparent 40%,
+        color-mix(in srgb, var(--irid-violet) 16%, transparent) 100%
+      );
     box-shadow:
-      0 6px 16px rgb(0 0 0 / 18%),
-      0 0 12px color-mix(in srgb, var(--accent) 16%, transparent),
-      inset 0 1px 0.5px color-mix(in srgb, var(--contour-top) 95%, #fff 25%),
-      inset 1px 0 0.5px var(--irid-cyan),
-      inset -1px 0 0.5px var(--irid-violet),
-      inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, var(--contour-edge));
+      0 5px 14px rgb(0 0 0 / 22%),
+      0 2px 10px -2px color-mix(in srgb, var(--accent) 20%, transparent),
+      inset 0 1.2px 0.8px rgb(255 255 255 / 70%),
+      inset 1px 0 0.8px color-mix(in srgb, var(--irid-cyan) 82%, transparent),
+      inset -1px 0 0.8px color-mix(in srgb, var(--irid-violet) 82%, transparent),
+      inset 0 -1px 0.8px color-mix(in srgb, var(--contour-mid) 78%, transparent);
+    transition: background-color 180ms ease, box-shadow 200ms ease;
   }
 
   :global(:root[data-theme="light"]) .folder-pill {
-    background: color-mix(in srgb, var(--accent) 12%, rgb(255 255 255 / 90%));
+    background: color-mix(in srgb, var(--accent) 10%, rgb(255 255 255 / 88%));
     box-shadow:
-      0 5px 14px rgb(15 28 46 / 9%),
-      0 0 10px color-mix(in srgb, var(--accent) 14%, transparent),
+      0 4px 12px rgb(15 28 46 / 9%),
+      0 2px 10px -2px color-mix(in srgb, var(--accent) 16%, transparent),
       inset 0 1px 0.5px rgb(255 255 255 / 98%),
-      inset 1px 0 0.5px var(--irid-cyan),
-      inset -1px 0 0.5px var(--irid-violet),
-      inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, rgb(15 28 46 / 10%));
+      inset 1px 0 0.5px color-mix(in srgb, var(--irid-cyan) 70%, transparent),
+      inset -1px 0 0.5px color-mix(in srgb, var(--irid-violet) 70%, transparent),
+      inset 0 -1px 0.5px rgb(15 28 46 / 8%);
   }
 
   .folder-pill.side {
     border-radius: 16px;
+  }
+
+  :global(.folder-pill[data-lifted="true"]) {
+    background: color-mix(in srgb, var(--accent) 10%, rgb(255 255 255 / 16%));
+    box-shadow:
+      0 12px 26px rgb(0 0 0 / 30%),
+      0 4px 16px color-mix(in srgb, var(--accent) 24%, transparent),
+      inset 0 1.5px 1px rgb(255 255 255 / 90%),
+      inset 1.5px 0 2px var(--irid-cyan),
+      inset -1.5px 0 2px var(--irid-violet),
+      inset 0 -1px 1px color-mix(in srgb, var(--contour-mid) 90%, transparent);
+  }
+
+  :global(:root[data-theme="light"]) :global(.folder-pill[data-lifted="true"]) {
+    background: color-mix(in srgb, var(--accent) 8%, rgb(255 255 255 / 76%));
+    box-shadow:
+      0 12px 24px rgb(15 28 46 / 16%),
+      0 4px 14px color-mix(in srgb, var(--accent) 18%, transparent),
+      inset 0 1.5px 1px #ffffff,
+      inset 1.5px 0 2px var(--irid-cyan),
+      inset -1.5px 0 2px var(--irid-violet),
+      inset 0 -1px 1px rgb(15 28 46 / 10%);
   }
 
   .tab {
@@ -1748,7 +2114,12 @@
     background: transparent;
     color: var(--text-dim);
     font-weight: 600;
-    transition: color 180ms ease, background-color 180ms ease;
+    transition: color 180ms ease, background-color 180ms ease, transform 200ms var(--ease-out-expo);
+  }
+
+  .tab.lens-hovered {
+    transform: scale(1.035);
+    color: var(--text);
   }
 
   .tab:hover:not(.on) {
@@ -1767,9 +2138,11 @@
 
   .folders.top .tab {
     gap: 6px;
-    padding: 6px 10px;
+    padding: 6px 12px;
+    min-height: 30px;
     border-radius: 999px;
-    font-size: calc(13px * var(--ui-scale, 1));
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    letter-spacing: -0.01em;
     white-space: nowrap;
   }
 
@@ -1788,17 +2161,19 @@
     justify-content: center;
     width: 22px;
     height: 22px;
-    font-size: 18px;
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
     transition: transform 220ms var(--ease-out-expo), color 180ms ease;
   }
 
   .tab.on .tab-ico {
     transform: translateY(-1px) scale(1.04);
+    color: var(--accent);
+    filter: var(--icon-accent-glow);
   }
 
   .tab-ico-inline {
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
   }
 
@@ -1809,7 +2184,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     text-align: center;
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     line-height: 1.2;
   }
@@ -1824,18 +2199,28 @@
 
   .tab-badge {
     min-width: 18px;
-    padding: 0 5px;
+    padding: 0 6px;
     border-radius: var(--radius-pill, 9999px);
     background: var(--accent);
     color: var(--accent-text);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-weight: 700;
     line-height: 18px;
     text-align: center;
+    box-shadow:
+      0 2px 8px color-mix(in srgb, var(--accent) 40%, transparent),
+      inset 0 1px 0 rgb(255 255 255 / 32%);
   }
 
   .tab:not(.on) .tab-badge {
-    background: var(--text-dim);
-    color: var(--bg-raised);
+    background: color-mix(in srgb, var(--text) 14%, transparent);
+    color: var(--text-dim);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
+  }
+
+  :global(:root[data-theme="light"]) .tab:not(.on) .tab-badge {
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 55%);
   }
 
   .folders.side .tab-badge {
@@ -1846,13 +2231,17 @@
     min-width: 15px;
     height: 15px;
     padding: 0 4px;
-    font-size: 9.5px;
+    font-size: calc(9.5px * var(--text-scale, var(--scale, 1)));
     line-height: 15px;
     border-radius: 999px;
     font-weight: 700;
     background: var(--accent);
+    background-image: linear-gradient(180deg, rgb(255 255 255 / 22%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
     color: var(--accent-text);
-    box-shadow: 0 0 0 2px var(--glass-panel-solid), 0 1px 4px rgb(0 0 0 / 22%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 32%),
+      0 0 0 2px var(--glass-panel-solid),
+      0 1px 4px rgb(0 0 0 / 22%);
   }
 
   .folders.side .tab:not(.on) .tab-badge {
@@ -1877,12 +2266,23 @@
   }
 
   .section {
+    position: sticky;
+    top: 0;
+    z-index: 2;
     margin: 0;
     padding: 8px 12px 6px;
-    background: var(--bg);
+    background: color-mix(in srgb, var(--glass-bg-panel) 84%, transparent);
+    backdrop-filter: blur(10px) saturate(1.6);
+    -webkit-backdrop-filter: blur(10px) saturate(1.6);
+    border-bottom: 1px solid rgb(255 255 255 / 8%);
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
+  }
+
+  :global(:root[data-theme="light"]) .section {
+    background: color-mix(in srgb, var(--glass-bg-panel) 90%, transparent);
+    border-bottom-color: rgb(15 23 42 / 8%);
   }
 
   .typing {
@@ -1910,18 +2310,24 @@
 
   .muted-icon {
     flex: none;
+    width: calc(14px * clamp(0.75, var(--text-scale, var(--scale, 1)), 1.5));
+    height: calc(14px * clamp(0.75, var(--text-scale, var(--scale, 1)), 1.5));
     margin-left: -4px;
     color: var(--text-dim);
   }
 
   .unread {
     flex: none;
-    min-width: 22px;
-    padding: 2px 7px;
-    border-radius: 11px;
+    min-width: calc(22px * clamp(0.8, var(--text-scale, var(--scale, 1)), 1.6));
+    padding: calc(2px * clamp(0.8, var(--text-scale, var(--scale, 1)), 1.4)) calc(7px * clamp(0.8, var(--text-scale, var(--scale, 1)), 1.4));
+    border-radius: 999px;
     background: var(--accent);
+    background-image: linear-gradient(180deg, rgb(255 255 255 / 22%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 32%),
+      0 2px 6px color-mix(in srgb, var(--accent) 28%, transparent);
     color: var(--accent-text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     text-align: center;
   }
@@ -1929,6 +2335,7 @@
   .dialog.active .unread {
     background: #fff;
     color: var(--bg-active);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 90%);
   }
 
   .ava {
@@ -2003,6 +2410,10 @@
     justify-content: center;
     border-radius: 50%;
     background: #e5484d;
+    background-image: linear-gradient(180deg, rgb(255 255 255 / 22%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 32%),
+      0 2px 6px rgb(229 72 77 / 30%);
     color: #fff;
   }
 
@@ -2017,9 +2428,26 @@
     width: min(308px, calc(100vw - 12px));
     height: 100%;
     z-index: var(--z-popover, 20);
-    background: var(--glass-panel-solid);
+    background: var(--glass-bg-elevated);
+    backdrop-filter: var(--glass-panel-blur);
+    -webkit-backdrop-filter: var(--glass-panel-blur);
     border-right: 1px solid var(--contour-edge);
-    box-shadow: 0 14px 36px rgb(0 0 0 / 42%);
+    box-shadow: var(--glass-shadow);
+  }
+
+  :global(:root[data-eco="true"]) .pane.compact.searching,
+  :global(:root[data-hq="false"]) .pane.compact.searching {
+    background: var(--glass-panel-solid);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .pane.compact.searching {
+      background: var(--glass-panel-solid);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
   }
 
   .pane.compact.searching header {
@@ -2034,7 +2462,31 @@
 
   .compact:not(.searching) header {
     justify-content: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 6px 4px;
+  }
+
+  .compact:not(.searching) header .icon,
+  .compact:not(.searching) header :global(.local-channels-btn.compact) {
+    position: relative;
+    width: 32px;
+    height: 32px;
     padding: 0;
+  }
+
+  .folder-menu-btn.filtered {
+    color: var(--accent);
+  }
+
+  .folder-active-dot {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
   }
 
   .compact:not(.searching) .list :global(.viewport) {
@@ -2052,11 +2504,139 @@
     justify-content: center;
     padding: 0;
     border-radius: 16px;
+    transition:
+      padding 300ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-radius 300ms cubic-bezier(0.22, 1, 0.36, 1),
+      margin 300ms cubic-bezier(0.22, 1, 0.36, 1),
+      gap 300ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 140ms ease;
+  }
+
+  /* Choreographed morph into compact rail */
+  .pane.compact.morphing:not(.searching) header > button {
+    animation: ox-compact-icon-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .pane.compact.morphing:not(.searching) header > button:nth-child(2) {
+    animation-delay: 28ms;
+  }
+
+  .pane.compact.morphing:not(.searching) header > button:nth-child(3) {
+    animation-delay: 56ms;
+  }
+
+  .pane.compact.morphing:not(.searching) header > button:nth-child(4) {
+    animation-delay: 84ms;
+  }
+
+  .pane.compact.morphing:not(.searching) .ava,
+  .pane.compact.morphing:not(.searching) .archive-icon {
+    animation: ox-compact-ava-settle 300ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .pane.compact.morphing:not(.searching) .badge {
+    animation: ox-compact-badge-pop 280ms cubic-bezier(0.22, 1, 0.36, 1) 70ms both;
+  }
+
+  /* Choreographed morph expanding back to full sidebar */
+  .pane:not(.compact).morphing header > :is(.search, .local-channels-btn) {
+    animation: ox-expand-search-in 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .pane:not(.compact).morphing .folders-wrap,
+  .pane:not(.compact).morphing :global(.bday-wrap) {
+    animation: ox-expand-strip-in 290ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .pane:not(.compact).morphing :is(.dialog, .archive) .body {
+    animation: ox-expand-body-in 280ms cubic-bezier(0.22, 1, 0.36, 1) 40ms both;
+  }
+
+  @keyframes ox-compact-icon-in {
+    from {
+      opacity: 0;
+      transform: translateY(-6px) scale(0.84);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes ox-compact-ava-settle {
+    from {
+      transform: translateX(-8px) scale(0.94);
+    }
+    to {
+      transform: none;
+    }
+  }
+
+  @keyframes ox-compact-badge-pop {
+    0% {
+      opacity: 0;
+      transform: scale(0.35);
+    }
+    68% {
+      opacity: 1;
+      transform: scale(1.1);
+    }
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  @keyframes ox-expand-search-in {
+    from {
+      opacity: 0;
+      transform: scaleX(0.76);
+      transform-origin: left center;
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes ox-expand-strip-in {
+    from {
+      opacity: 0;
+      transform: translateY(-6px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes ox-expand-body-in {
+    from {
+      opacity: 0;
+      transform: translateX(-10px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .pane.compact.morphing:not(.searching) header > button,
+    .pane.compact.morphing:not(.searching) .ava,
+    .pane.compact.morphing:not(.searching) .archive-icon,
+    .pane.compact.morphing:not(.searching) .badge,
+    .pane:not(.compact).morphing header > :is(.search, .local-channels-btn),
+    .pane:not(.compact).morphing .folders-wrap,
+    .pane:not(.compact).morphing :global(.bday-wrap),
+    .pane:not(.compact).morphing :is(.dialog, .archive) .body {
+      animation: none !important;
+    }
   }
 
   .compact:not(.searching) .offline {
     padding: 4px 2px;
-    font-size: 10px;
+    font-size: calc(10px * var(--text-scale, var(--scale, 1)));
   }
 
   .compact:not(.searching) .error {
@@ -2064,12 +2644,12 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     padding: 6px 4px;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
   }
 
   .compact:not(.searching) .placeholder {
     padding: 20px 4px;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
   }
 
   .badge {
@@ -2079,7 +2659,7 @@
     min-width: 18px;
     padding: 1px 5px;
     border-radius: 9px;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     line-height: 16px;
     box-shadow: 0 0 0 2px var(--glass-panel-solid);
   }

@@ -35,17 +35,17 @@
     {
       id: "realistic",
       title: "Реалистичный",
-      desc: "Чёткое преломление краёв и хроматическая окантовка OriginOS 7.",
+      desc: "Физическое преломление Снелла, призматическая дисперсия и 3D-блик граней.",
     },
     {
       id: "natural",
       title: "Естественный",
-      desc: "Сбалансированное матовое стекло с мягким ореолом.",
+      desc: "Жидкое стекло iOS 27 с двухъядерным рассеиванием и мягким рельефом.",
     },
     {
       id: "soft",
       title: "Мягкий",
-      desc: "Плотная дымка без линзового искажения для максимальной читаемости.",
+      desc: "Плотное сатиновое стекло без линзового искажения для максимальной читаемости.",
     },
   ];
 
@@ -78,7 +78,7 @@
     const first = items[0];
     const last = items[items.length - 1];
     const active = document.activeElement;
-    const outside = !box.contains(active);
+    const outside = active === box || !box.contains(active);
     if (event.shiftKey && (active === first || outside)) {
       event.preventDefault();
       last.focus();
@@ -183,6 +183,7 @@
   tabindex="-1"
   bind:this={box}
   use:floatingWindow={{ key: "visual-texture", minWidth: 420, minHeight: 340 }}
+  use:liquidGlass={{ radius: 22, tier: "panel" }}
 >
   <header class="modal-head">
     <h2>Визуальная текстура</h2>
@@ -256,16 +257,7 @@
         use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}
         use:squish={{ scale: 0.96 }}
       >
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-          <path
-            d="M12 20.5s-7.5-4.6-9.4-9.1C1.1 7.8 3.6 4.5 7.2 4.5c2 0 3.7 1 4.8 2.6 1.1-1.6 2.8-2.6 4.8-2.6 3.6 0 6.1 3.3 4.6 6.9-1.9 4.5-9.4 9.1-9.4 9.1z"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.75"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
+        <Icon name="heart" size={16} strokeWidth={1.8} />
         <Icon name="edit" size={16} />
         <Icon name="search" size={16} />
       </div>
@@ -392,7 +384,7 @@
 
   h2 {
     margin: 0;
-    font-size: 18px;
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -427,7 +419,13 @@
     gap: 12px;
     padding: 10px 12px;
     border-radius: 14px;
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 9%),
+      0 4px 14px rgb(0 0 0 / 16%);
   }
 
   .row-copy,
@@ -440,12 +438,12 @@
   }
 
   .row-title {
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
   .row-note {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     line-height: 1.35;
   }
@@ -526,7 +524,7 @@
     position: absolute;
     top: 10px;
     left: 12px;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     color: var(--text);
     opacity: 0.78;
     pointer-events: none;
@@ -552,7 +550,7 @@
     align-items: center;
     justify-content: center;
     color: var(--text);
-    font-size: 15px;
+    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
     user-select: none;
   }
 
@@ -585,21 +583,34 @@
     gap: 12px;
     width: 100%;
     padding: 10px 12px;
-    border-radius: var(--radius-control, 12px);
-    background: transparent;
-    border: 1px solid var(--contour-edge);
+    border-radius: 12px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 4.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 72%, rgb(10 14 22 / 64%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 7%);
     color: var(--text);
     font-weight: 400;
     text-align: left;
+    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
   }
 
   .tier-row:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 8%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 78%, rgb(16 21 30 / 70%));
+    border-color: rgb(255 255 255 / 18%);
   }
 
   .tier-row.selected {
-    background: var(--bg-input);
-    border-color: var(--accent);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 12%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
+      color-mix(in srgb, var(--accent) 18%, rgb(18 23 34 / 78%));
+    border-color: color-mix(in srgb, var(--accent) 52%, rgb(255 255 255 / 28%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 20%),
+      inset 0 -1px 0 rgb(0 0 0 / 24%),
+      0 2px 10px color-mix(in srgb, var(--accent) 18%, transparent);
   }
 
   .atm-block {
@@ -609,7 +620,7 @@
   }
 
   .atm-label {
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text-dim);
   }
@@ -623,17 +634,64 @@
   .atm-pill {
     padding: 8px 10px;
     border-radius: var(--radius-control, 12px);
-    background: var(--bg-input);
-    border: 1px solid transparent;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
+    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .atm-pill:hover:not(.on) {
+    border-color: rgb(255 255 255 / 18%);
   }
 
   .atm-pill.on {
-    background: var(--accent);
-    color: var(--accent-text);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 14%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
+      color-mix(in srgb, var(--accent) 24%, rgb(18 23 34 / 80%));
+    border-color: color-mix(in srgb, var(--accent) 54%, rgb(255 255 255 / 28%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 22%),
+      inset 0 -1px 0 rgb(0 0 0 / 24%),
+      0 2px 10px color-mix(in srgb, var(--accent) 20%, transparent);
+    color: var(--text);
     font-weight: 600;
+  }
+
+  :global(:root[data-theme="light"]) .row-card,
+  :global(:root[data-theme="light"]) .tier-row {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 10px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .tier-row:hover {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 94%) 0%, rgb(244 247 252 / 84%) 100%);
+    border-color: rgb(15 23 42 / 18%);
+  }
+
+  :global(:root[data-theme="light"]) .atm-pill {
+    background: rgb(255 255 255 / 76%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .tier-row.selected,
+  :global(:root[data-theme="light"]) .atm-pill.on {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
+      color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 92%));
+    border-color: color-mix(in srgb, var(--accent) 55%, rgb(15 23 42 / 18%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 96%),
+      0 2px 8px color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--text);
   }
 
   .actions {

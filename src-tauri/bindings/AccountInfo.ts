@@ -3,7 +3,7 @@
 /**
  * One row of the frontend's account list.
  */
-export type AccountInfo = { slot: string, userId: number, name: string, username: string | null, phone: string | null, photoId: string | null, unread: number, 
+export type AccountInfo = { slot: string, userId: bigint, name: string, username: string | null, phone: string | null, photoId: string | null, unread: number, 
 /**
  * Whether this account's update task is alive right now.
  */

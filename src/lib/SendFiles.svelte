@@ -11,7 +11,7 @@
   import { saveSettings, settings } from "./settings.svelte";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
-  import { squish } from "./liquidGlass";
+  import { liquidGlass, squish } from "./liquidGlass";
 
   let {
     files,
@@ -64,7 +64,7 @@
     const first = items[0];
     const last = items[items.length - 1];
     const active = document.activeElement;
-    const outside = !box.contains(active);
+    const outside = active === box || !box.contains(active);
     if (event.shiftKey && (active === first || outside)) {
       event.preventDefault();
       last.focus();
@@ -685,6 +685,7 @@
     tabindex="-1"
     bind:this={box}
     use:floatingWindow={{ key: "send-files", minWidth: 380, minHeight: 320 }}
+    use:liquidGlass={{ radius: 22, tier: "panel" }}
   >
     <header class="send-head">
       <h2>{title}</h2>
@@ -713,12 +714,7 @@
             />
           {:else}
             <span class="icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="22" height="22"
-                ><path
-                  fill="currentColor"
-                  d="M6 2h8l5 5v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm7 1.5V8h4.5L13 3.5z"
-                /></svg
-              >
+              <Icon name="file" size={20} />
             </span>
           {/if}
           {#if !previews[origIndex] || !asPhoto}
@@ -916,6 +912,7 @@
     position: absolute;
     inset: 0;
     background: var(--scrim);
+    animation: send-backdrop-in 170ms ease both;
   }
 
   .sendbox {
@@ -927,8 +924,25 @@
     gap: 14px;
     padding: 20px;
     border-radius: var(--radius-sheet, 22px);
-    font-size: calc(14.5px * var(--ui-scale, 1));
+    font-size: calc(14.5px * var(--text-scale, var(--scale, 1)));
     overflow: clip;
+    animation: send-box-in 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes send-backdrop-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  @keyframes send-box-in {
+    from {
+      opacity: 0;
+      transform: translateY(10px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 
   .send-head {
@@ -940,7 +954,7 @@
 
   h2 {
     margin: 0;
-    font-size: 18px;
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -1079,7 +1093,7 @@
     border: 1px solid var(--contour-edge);
     background: var(--bg-input);
     color: var(--text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
     transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
   }
@@ -1117,7 +1131,7 @@
     background: transparent;
     color: var(--text-dim);
     padding: 6px 8px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
     transition: background-color 140ms ease, color 140ms ease;
@@ -1135,13 +1149,13 @@
   }
 
   .original-hint {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     padding: 2px 2px;
   }
 
   .remember-check {
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     user-select: none;
   }
@@ -1161,7 +1175,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .quality-est {
@@ -1187,7 +1201,7 @@
     border: 1px solid var(--contour-edge);
     background: transparent;
     color: var(--text-dim);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
   }
 
@@ -1224,14 +1238,14 @@
 
   .size {
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .check {
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
   }
 

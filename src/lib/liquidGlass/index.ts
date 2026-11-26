@@ -15,6 +15,12 @@ export {
   createPillSpring,
   pauseAllSprings,
   squish,
+  stepScalar,
   type SquishOptions,
 } from "./spring";
+export {
+  overscroll,
+  rubberBandOffset,
+  type OverscrollOptions,
+} from "./overscroll";
 export { initPerfEco, setScrolling } from "./perfEco.svelte";

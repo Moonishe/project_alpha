@@ -35,11 +35,12 @@
   import QuickSwitcherModal from "../lib/QuickSwitcherModal.svelte";
   import Icon from "../lib/Icon.svelte";
   import { evaluateAutoArchive, runAutoArchiveSweep } from "../lib/autoArchiver";
+  import { recordLookerEvent } from "../lib/theLooker.svelte";
   import SettingsModal, { DEVICE_PRESETS } from "../lib/SettingsModal.svelte";
   import { saveSettings, settings as prefs } from "../lib/settings.svelte";
   import { patchIn, liftIn } from "../lib/dialogBatch";
   import { forgetMediaUrls } from "../lib/ipc";
-  import { createPillSpring, squish } from "../lib/liquidGlass";
+  import { createPillSpring, liquidGlass, squish } from "../lib/liquidGlass";
   import { applyTheme, savedTheme, type Theme } from "../lib/theme";
   import type { Contact, Folder, FoundChat, FoundMessage } from "../lib/ipc";
   import Confirm from "../lib/Confirm.svelte";
@@ -91,11 +92,21 @@
   let unlimitedPins = $state(false);
 
   function pinOrder(list: Dialog[]): Dialog[] {
-    if (!unlimitedPins) return list;
-    const pinned = list
-      .filter((d) => d.pinned)
-      .sort((a, b) => (b.localPinOrder ?? 0) - (a.localPinOrder ?? 0));
+    const pinned = list.filter((d) => d.pinned);
+    if (unlimitedPins) {
+      pinned.sort((a, b) => (b.localPinOrder ?? 0) - (a.localPinOrder ?? 0));
+    }
     return [...pinned, ...list.filter((d) => !d.pinned)];
+  }
+
+  function insertUnpinnedByDate(list: Dialog[], updated: Dialog): Dialog[] {
+    const rest = list.filter((d) => d.id !== updated.id);
+    const pinned = rest.filter((d) => d.pinned);
+    const unpinned = rest.filter((d) => !d.pinned);
+    const idx = unpinned.findIndex((d) => d.lastDate <= updated.lastDate);
+    if (idx < 0) unpinned.push(updated);
+    else unpinned.splice(idx, 0, updated);
+    return [...pinned, ...unpinned];
   }
   let done = $state(false);
   let loading = $state(false);
@@ -124,6 +135,10 @@
   onDestroy(() => {
     destroyed = true;
     cancelPrefetchWait();
+    if (morphTimer !== null) {
+      clearTimeout(morphTimer);
+      morphTimer = null;
+    }
     unsubscribeEvents?.();
     unsubscribeEvents = null;
     closeMenu();
@@ -218,6 +233,7 @@
   }
 
   let drawer = $state(false);
+  let drawerPhoneRevealed = $state(false);
   let drawerNavEl = $state<HTMLDivElement>();
   let drawerNavPillEl = $state<HTMLSpanElement>();
   let drawerNavSpring: ReturnType<typeof createPillSpring> | null = null;
@@ -226,10 +242,30 @@
   let contactsOpen = $state(false);
   let groupMentionsOpen = $state(false);
 
+  async function copyDrawerPhone() {
+    if (!me.phone) return;
+    if (!drawerPhoneRevealed) {
+      drawerPhoneRevealed = true;
+      return;
+    }
+    try {
+      await navigator.clipboard?.writeText(`+${me.phone}`);
+      showToast("Номер скопирован");
+    } catch {
+      showToast("Не удалось скопировать номер");
+    }
+  }
+
+  $effect(() => {
+    void me.id;
+    drawerPhoneRevealed = false;
+  });
+
   $effect(() => {
     const nav = drawerNavEl;
     const pill = drawerNavPillEl;
     if (!drawer || !nav || !pill) {
+      drawerPhoneRevealed = false;
       drawerNavSpring = null;
       hoveredNavEl = null;
       return;
@@ -291,7 +327,7 @@
       bot: false,
       presence: contact.presence,
     };
-    dialogs = [stub, ...dialogs];
+    dialogs = pinOrder([stub, ...dialogs]);
     open(stub);
   }
   /** A message to scroll to once its chat opens (from the global search). */
@@ -319,7 +355,7 @@
       bot: false,
       presence: null,
     };
-    if (!known) dialogs = [target, ...dialogs];
+    if (!known) dialogs = pinOrder([target, ...dialogs]);
     jumpTo = hit.message.id;
     open(target);
   }
@@ -358,7 +394,7 @@
         bot: false,
         presence: null,
       };
-      dialogs = [stub, ...dialogs];
+      dialogs = pinOrder([stub, ...dialogs]);
       open(stub);
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
@@ -377,6 +413,8 @@
       overlayInvoker = document.activeElement;
     }
     if (kind === "drawer") {
+      hoveredNavEl = null;
+      drawerNavSpring?.sync(null, true);
       drawer = true;
     } else if (kind === "saver") {
       drawer = false;
@@ -464,7 +502,8 @@
     key:
       | "ghostRead" | "ghostTyping" | "ghostOnline" | "saveDeleted" | "saveTtl" | "cacheRemovedChats"
       | "stripTrackingOnOpen" | "stripTrackingOnPaste" | "dateOfForwardedMsg"
-      | "showResultsBeforeVoting" | "unlimitedPins" | "showSeconds" | "lazyAccounts",
+      | "showResultsBeforeVoting" | "unlimitedPins" | "showSeconds" | "lazyAccounts"
+      | "shredBeforeDelete",
     value: boolean,
     event?: Event,
   ) {
@@ -688,6 +727,8 @@
   const MAX_W = 460;
   const DEFAULT_W = 360;
   const SNAP_W = 200;
+  const SNAP_COLLAPSE_W = 190;
+  const SNAP_EXPAND_W = 216;
   const MIN_CHAT_W = 360;
   const KEY_STEP = 16;
 
@@ -709,12 +750,17 @@
   let want = $state(loadWidth());
   let winW = $state(window.innerWidth);
   let resizing = $state(false);
+  let morphing = $state(false);
+  let morphTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastCompact = loadWidth() < SNAP_W;
+  let dragInset = 0;
 
   /** Maps a requested width to a legal one: compact below the snap point or on narrow windows. */
   function fit(raw: number, room: number): number {
     const minW = minSidebarW;
     const cap = Math.min(MAX_W, room - MIN_CHAT_W);
-    if (raw < SNAP_W || cap < minW) return COMPACT_W;
+    const snap = resizing ? (lastCompact ? SNAP_EXPAND_W : SNAP_COLLAPSE_W) : SNAP_W;
+    if (raw < snap || cap < minW) return COMPACT_W;
     return Math.max(COMPACT_W, Math.min(cap, Math.max(minW, raw)));
   }
 
@@ -777,6 +823,19 @@
   const compact = $derived(sidebarW <= COMPACT_W);
   const floating = $derived(!compact && winW >= 680);
 
+  $effect(() => {
+    const currentCompact = compact;
+    if (currentCompact !== lastCompact) {
+      lastCompact = currentCompact;
+      morphing = true;
+      if (morphTimer !== null) clearTimeout(morphTimer);
+      morphTimer = setTimeout(() => {
+        morphTimer = null;
+        morphing = false;
+      }, 380);
+    }
+  });
+
   function saveWidth() {
     try {
       localStorage.setItem(SIDEBAR_KEY, String(want));
@@ -788,18 +847,23 @@
   function dragStart(event: PointerEvent) {
     if (event.button !== 0) return;
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    dragInset = floating ? 8 : 0;
     resizing = true;
   }
 
   function dragMove(event: PointerEvent) {
-    if (resizing) want = event.clientX - (floating ? 8 : 0);
+    if (resizing) want = event.clientX - dragInset;
   }
 
-  function dragEnd() {
+  function dragEnd(event?: PointerEvent) {
     if (!resizing) return;
     resizing = false;
     want = sidebarW;
     saveWidth();
+    const target = event?.currentTarget;
+    if (target instanceof HTMLElement && document.activeElement === target) {
+      target.blur();
+    }
   }
 
   function resetWidth() {
@@ -1114,8 +1178,10 @@
           updated.localPinOrder =
             dialogs.reduce((max, d) => Math.max(max, d.localPinOrder), 0) + 1;
         }
-        dialogs = [updated, ...dialogs.filter((d) => d.id !== dialog.id)];
-      } else lift(updated);
+        dialogs = pinOrder([updated, ...dialogs.filter((d) => d.id !== dialog.id)]);
+      } else {
+        dialogs = insertUnpinnedByDate(dialogs, updated);
+      }
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
     }
@@ -1468,6 +1534,17 @@
       chatEvents.push(event);
     } else if (event.type === "typing") {
       ontyping(event.peerId, event.userId, event.action);
+      if (prefs.theLookerEnabled && event.action !== "cancel" && event.userId > 0) {
+        const chatRow = readList().find((d) => d.id === event.peerId);
+        if (chatRow && chatRow.kind !== "user") {
+          recordLookerEvent(activeSlot, event.userId, {
+            peerId: event.peerId,
+            chatTitle: dialogTitle(chatRow),
+            action: event.action,
+            at: Date.now(),
+          });
+        }
+      }
     } else if (event.type === "presence") {
       const dialog = readList().find((d) => d.id === event.peerId);
       if (dialog) {
@@ -1480,11 +1557,60 @@
           listDirty = patchIn(ensureList(), event.peerId, { presence: next }) || listDirty;
         }
       }
+    } else if (event.type === "dialogPinned") {
+      const target = readList().find((d) => d.id === event.peerId);
+      if (target && target.pinned !== event.pinned) {
+        const next = ensureList();
+        const updated = { ...target, pinned: event.pinned };
+        const sorted = event.pinned
+          ? pinOrder([updated, ...next.filter((d) => d.id !== event.peerId)])
+          : insertUnpinnedByDate(next, updated);
+        next.splice(0, next.length, ...sorted);
+        listDirty = true;
+      }
+    } else if (event.type === "pinnedDialogs") {
+      const next = ensureList();
+      const orderMap = new Map(event.order.map((id, i) => [id, i]));
+      const pinnedSet = new Set(event.order);
+      const updated = next.map((d) =>
+        pinnedSet.has(d.id) !== d.pinned ? { ...d, pinned: pinnedSet.has(d.id) } : d,
+      );
+      if (!unlimitedPins) {
+        const pinned = updated
+          .filter((d) => d.pinned)
+          .sort((a, b) => (orderMap.get(a.id) ?? 9999) - (orderMap.get(b.id) ?? 9999));
+        const unpinned = updated
+          .filter((d) => !d.pinned)
+          .sort((a, b) => b.lastDate - a.lastDate);
+        next.splice(0, next.length, ...pinned, ...unpinned);
+      } else {
+        const sorted = pinOrder(updated);
+        next.splice(0, next.length, ...sorted);
+      }
+      listDirty = true;
     } else {
       if (event.type === "message") {
         showLatestIn(readList, ensureList, event.message, event);
         if (!event.message.outgoing) {
           ontyping(event.message.peerId, 0, "cancel");
+          const senderId = event.message.senderId ?? 0;
+          if (
+            prefs.theLookerEnabled &&
+            senderId > 0 &&
+            senderId !== me.id &&
+            event.message.peerId !== senderId
+          ) {
+            const chatRow = readList().find((d) => d.id === event.message.peerId);
+            const title = chatRow ? dialogTitle(chatRow) : event.peer.title;
+            if (title) {
+              recordLookerEvent(activeSlot, senderId, {
+                peerId: event.message.peerId,
+                chatTitle: title,
+                action: "message",
+                at: event.message.date * 1000,
+              });
+            }
+          }
           if (prefs.autoArchiveEnabled && Date.now() >= autoArchiveFloodUntil) {
             const candidate = readList().find((d) => d.id === event.message.peerId);
             if (candidate && evaluateAutoArchive([candidate], prefs).length > 0) {
@@ -1753,6 +1879,8 @@
   class="layout"
   class:floating
   class:resizing
+  class:morphing
+  class:compact-mode={compact}
   style:grid-template-columns="{sidebarW}px 1fr{dockId !== null ? ` ${DOCK_W}px` : ''}"
 >
   <aside class="glass-panel-static">
@@ -1762,6 +1890,7 @@
       bind:folderId
       bind:visibleDialogs
       {compact}
+      {morphing}
       {dialogs}
       {activeId}
       {now}
@@ -1888,6 +2017,7 @@
         profile={infoProfile}
         onclose={() => (infoId = null)}
         onmuted={(muted) => infoId !== null && patch(infoId, { muted })}
+        onopenchat={openChat}
       />
     {/if}
   </section>
@@ -1902,6 +2032,7 @@
           docked
           onclose={closeDock}
           onmuted={(muted) => patch(dockId, { muted })}
+          onopenchat={openChat}
         />
       {/key}
     </div>
@@ -1936,12 +2067,21 @@
 
 {#if drawer}
   <div class="backdrop" onclick={closeOverlays} role="presentation"></div>
-  <nav class="drawer glass-panel" aria-label="Меню">
+  <nav class="drawer glass-panel" aria-label="Меню" use:liquidGlass={{ radius: 22, tier: "panel" }}>
     <div class="profile-head">
       <div class="profile">
         <Avatar peerId={me.id} photoId={me.photoId} title={me.name} size={52} slot={activeSlot} />
         <span class="name">{me.name}</span>
-        {#if me.phone}<span class="dim">+{me.phone}</span>{/if}
+        {#if me.phone}
+          <button
+            type="button"
+            class="drawer-phone-btn"
+            class:blurred={!drawerPhoneRevealed}
+            title={drawerPhoneRevealed ? "Нажмите ещё раз, чтобы скопировать номер" : "Нажмите, чтобы показать номер"}
+            aria-label={drawerPhoneRevealed ? "Скопировать номер телефона" : "Показать номер телефона"}
+            onclick={() => void copyDrawerPhone()}
+          >+{me.phone}</button>
+        {/if}
       </div>
       <button
         type="button"
@@ -1963,59 +2103,66 @@
     </div>
 
     <div class="accounts" role="group" aria-label="Аккаунты">
-      <span class="accounts-title dim">Аккаунты</span>
-      {#each accounts as account (account.slot)}
-        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <div
-          class="account"
-          class:active={account.slot === activeSlot}
-          class:offline={!account.online}
-          role="button"
-          tabindex="0"
-          use:squish={{ dragPull: true, scale: 0.95 }}
-          onclick={() => switchAccount(account)}
-          onkeydown={(event) => {
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              switchAccount(account);
-            }
-          }}
-          oncontextmenu={(event) =>
-            openMenu(
-              event,
-              [
-                {
-                  label: "Выйти из аккаунта",
-                  danger: true,
-                  action: () => askLogout(account),
-                },
-              ],
-              null,
-              menuOwner,
-            )}
-        >
-          <Avatar peerId={account.userId} photoId={account.photoId} title={account.name} size={32} slot={account.slot} />
-          <span class="account-name">{account.name}</span>
-          {#if account.unread > 0}
-            <span class="account-unread">{account.unread > 999 ? "999+" : account.unread}</span>
-          {/if}
-          {#if account.slot === activeSlot}
-            <span class="account-dot" aria-label="Активный аккаунт"></span>
-          {/if}
-          <!-- The same «Выйти» as in the context menu, for discoverability. -->
-          <button
-            class="account-leave"
-            aria-label="Выйти из аккаунта"
-            title="Выйти из аккаунта"
-            onclick={(event) => {
-              event.stopPropagation();
-              askLogout(account);
-            }}>✕</button
+      <div class="accounts-head">
+        <span class="accounts-title dim">Аккаунты</span>
+        {#if accounts.length > 1}
+          <span class="accounts-count">{accounts.length}</span>
+        {/if}
+      </div>
+      <div class="accounts-list">
+        {#each accounts as account (account.slot)}
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+          <div
+            class="account"
+            class:active={account.slot === activeSlot}
+            class:offline={!account.online}
+            role="button"
+            tabindex="0"
+            use:squish={{ dragPull: true, scale: 0.96 }}
+            onclick={() => switchAccount(account)}
+            onkeydown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                switchAccount(account);
+              }
+            }}
+            oncontextmenu={(event) =>
+              openMenu(
+                event,
+                [
+                  {
+                    label: "Выйти из аккаунта",
+                    danger: true,
+                    action: () => askLogout(account),
+                  },
+                ],
+                null,
+                menuOwner,
+              )}
           >
-        </div>
-      {/each}
-      <button class="add-account" use:squish={{ dragPull: true, scale: 0.95 }} onclick={addAccount}>
-        <Icon name="plus" size={18} strokeWidth={1.8} class="menu-ico" />
+            <Avatar peerId={account.userId} photoId={account.photoId} title={account.name} size={32} slot={account.slot} />
+            <span class="account-name">{account.name}</span>
+            {#if account.unread > 0}
+              <span class="account-unread">{account.unread > 999 ? "999+" : account.unread}</span>
+            {/if}
+            {#if account.slot === activeSlot}
+              <span class="account-dot" aria-label="Активный аккаунт"></span>
+            {/if}
+            <!-- The same «Выйти» as in the context menu, for discoverability. -->
+            <button
+              class="account-leave"
+              aria-label="Выйти из аккаунта"
+              title="Выйти из аккаунта"
+              onclick={(event) => {
+                event.stopPropagation();
+                askLogout(account);
+              }}>✕</button
+            >
+          </div>
+        {/each}
+      </div>
+      <button class="add-account" use:squish={{ dragPull: true, scale: 0.96 }} onclick={addAccount}>
+        <span class="add-ico"><Icon name="plus" size={15} strokeWidth={2.1} /></span>
         <span>Добавить аккаунт</span>
       </button>
     </div>
@@ -2027,10 +2174,14 @@
       bind:this={drawerNavEl}
       onpointerleave={() => {
         hoveredNavEl = null;
+        drawerNavSpring?.sync(null);
       }}
       onfocusout={(e) => {
         const next = e.relatedTarget as Node | null;
-        if (!next || !drawerNavEl?.contains(next)) hoveredNavEl = null;
+        if (!next || !drawerNavEl?.contains(next)) {
+          hoveredNavEl = null;
+          drawerNavSpring?.sync(null);
+        }
       }}
     >
       <span
@@ -2282,6 +2433,10 @@
     display: grid;
     grid-template-columns: 336px 1fr;
     background: var(--bg);
+    transition:
+      grid-template-columns 340ms cubic-bezier(0.22, 1, 0.36, 1),
+      padding 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      gap 320ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .layout.floating {
@@ -2294,6 +2449,10 @@
     user-select: none;
   }
 
+  .layout.resizing:not(.morphing) {
+    transition: none;
+  }
+
   aside {
     position: relative;
     min-width: 0;
@@ -2303,6 +2462,28 @@
     border-bottom: none;
     border-left: none;
     border-right: 1px solid var(--border);
+    transition:
+      border-radius 340ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 280ms ease,
+      box-shadow 300ms ease;
+  }
+
+  aside::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    opacity: 0;
+    box-shadow:
+      inset 0 1px 1px rgb(255 255 255 / 42%),
+      inset -1px 0 8px color-mix(in srgb, var(--accent) 26%, transparent),
+      0 0 20px color-mix(in srgb, var(--accent) 16%, transparent);
+    transition: opacity 280ms ease;
+  }
+
+  .layout.morphing aside::after {
+    opacity: 1;
   }
 
   aside:has(:global(.compact-search)) {
@@ -2318,28 +2499,57 @@
     border-radius: inherit;
   }
 
+  @media (prefers-reduced-motion: reduce) {
+    .layout,
+    aside,
+    aside::after {
+      transition: none !important;
+    }
+  }
+
   .grip {
     position: absolute;
     top: 0;
     bottom: 0;
-    right: -4px;
+    right: -3px;
     z-index: 6;
-    width: 8px;
+    width: 6px;
     cursor: col-resize;
     touch-action: none;
-    border-radius: 4px;
+    background: transparent;
   }
 
-  .grip:hover,
-  .grip:focus-visible,
-  .layout.resizing .grip {
+  .layout.floating .grip {
+    right: -7px;
+  }
+
+  .grip::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 24px;
+    bottom: 24px;
+    width: 2px;
+    transform: translateX(-50%);
+    border-radius: 999px;
     background: var(--accent);
-    opacity: 0.55;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 150ms ease, width 150ms ease;
+  }
+
+  .grip:hover::after,
+  .layout.resizing .grip::after {
+    opacity: 0.65;
   }
 
   .grip:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
+    outline: none;
+  }
+
+  .grip:focus-visible::after {
+    width: 3px;
+    opacity: 0.85;
   }
 
   section {
@@ -2386,14 +2596,14 @@
 
   .empty-title {
     margin: 4px 0 0;
-    font-size: 18px;
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text);
   }
 
   .empty-subtitle {
     margin: 0 0 8px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.45;
     color: var(--text-dim);
   }
@@ -2412,18 +2622,55 @@
     gap: 8px;
     width: 100%;
     padding: 10px 14px;
-    border: 1px solid var(--contour-edge);
-    border-radius: 12px;
-    background: var(--bg-input);
+    border: 1px solid rgb(255 255 255 / 12%);
+    border-radius: 14px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
-    transition: background-color 140ms ease;
+    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .empty-action :global(.ox-icon) {
+    color: var(--text-dim);
+    transition: color 150ms ease, filter 150ms ease;
   }
 
   .empty-action:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 20%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 14%),
+      0 4px 12px rgb(0 0 0 / 16%);
+  }
+
+  .empty-action:hover :global(.ox-icon) {
+    color: var(--accent);
+    filter: var(--icon-accent-glow);
+  }
+
+  :global(:root[data-theme="light"]) .empty-action {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 86%) 0%, rgb(246 248 252 / 72%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 94%),
+      0 2px 8px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .empty-action:hover {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 96%) 0%, rgb(246 248 252 / 86%) 100%);
+    border-color: color-mix(in srgb, var(--accent) 44%, rgb(15 23 42 / 14%));
+    box-shadow:
+      inset 0 1px 0 #ffffff,
+      0 4px 12px rgb(15 23 42 / 9%);
   }
 
   .backdrop {
@@ -2431,32 +2678,44 @@
     inset: 0;
     z-index: var(--z-drawer, 30);
     background: var(--scrim);
+    animation: drawer-backdrop-in 180ms ease both;
+  }
+
+  @keyframes drawer-backdrop-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
   }
 
   .drawer {
     position: fixed;
     inset: 12px auto 12px 12px;
     z-index: calc(var(--z-drawer, 30) + 1);
-    width: 280px;
+    width: min(280px, calc(100vw - 24px));
     display: flex;
     flex-direction: column;
     overflow-y: auto;
     border-radius: var(--radius-card);
-    background: color-mix(in srgb, var(--glass-bg-elevated) 92%, var(--glass-panel-solid));
-    backdrop-filter: blur(26px) saturate(1.9);
-    -webkit-backdrop-filter: blur(26px) saturate(1.9);
-    border: 1px solid var(--contour-edge);
-    box-shadow:
-      var(--glass-shadow),
-      inset 0 1px 0 var(--contour-top),
-      inset 0 0 0 1px color-mix(in srgb, var(--contour-top) 22%, transparent);
-    animation: drawer-in 220ms var(--ease-out-expo) both;
+    animation: drawer-in 250ms var(--ease-out-expo) both;
+  }
+
+  .drawer:focus {
+    outline: none;
+  }
+
+  .drawer.glass-panel {
+    background: rgb(var(--glass-elevated-rgb, 16 22 34) / var(--glass-drawer-alpha, 0.82));
+    backdrop-filter: var(--glass-panel-blur, blur(26px) saturate(1.85));
+    -webkit-backdrop-filter: var(--glass-panel-blur, blur(26px) saturate(1.85));
   }
 
   @keyframes drawer-in {
     from {
       opacity: 0;
-      transform: translateX(-14px) scale(0.985);
+      transform: translateX(-20px) scale(0.985);
     }
     to {
       opacity: 1;
@@ -2469,15 +2728,30 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: 10px;
-    padding: 18px 16px 14px 18px;
-    border-bottom: 1px solid var(--border);
-    margin-bottom: 6px;
+    margin: 8px 8px 6px;
+    padding: 14px 14px 12px;
+    border-radius: 16px;
+    border: 1px solid color-mix(in srgb, var(--contour-edge) 85%, transparent);
+    background:
+      radial-gradient(180px 80px at 14% 0%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 72%),
+      color-mix(in srgb, var(--bg-input) 58%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
+  }
+
+  :global(:root[data-theme="light"]) .profile-head {
+    background:
+      radial-gradient(180px 80px at 14% 0%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 72%),
+      linear-gradient(180deg, rgb(255 255 255 / 86%) 0%, rgb(246 248 252 / 72%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 94%),
+      0 2px 10px rgb(15 23 42 / 6%);
   }
 
   .profile {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 3px;
     min-width: 0;
   }
 
@@ -2490,9 +2764,11 @@
     height: 34px;
     padding: 0;
     border-radius: var(--radius-pill);
-    background: var(--bg-input);
+    border: 1px solid color-mix(in srgb, var(--contour-edge) 85%, transparent);
+    background: color-mix(in srgb, var(--bg-input) 80%, transparent);
     color: var(--text);
-    transition: background-color 160ms ease;
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%);
+    transition: background-color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
   }
 
   .drawer .theme-pill:hover {
@@ -2500,26 +2776,122 @@
   }
 
   .drawer .theme-pill.dark {
-    background: var(--accent);
+    background: color-mix(in srgb, var(--accent) 88%, #fff 12%);
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
     color: var(--accent-text);
+    box-shadow:
+      0 6px 16px -6px color-mix(in srgb, var(--accent) 65%, transparent),
+      inset 0 1px 0 rgb(255 255 255 / 35%);
+  }
+
+  :global(:root[data-theme="light"]) .drawer .theme-pill {
+    background: rgb(255 255 255 / 78%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 94%),
+      0 2px 6px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .drawer .theme-pill:hover {
+    background: rgb(255 255 255 / 94%);
+    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
+  }
+
+  :global(:root[data-theme="light"]) .drawer .theme-pill.dark {
+    background: color-mix(in srgb, var(--accent) 92%, #fff 8%);
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    color: var(--accent-text);
+    box-shadow:
+      0 6px 14px -6px color-mix(in srgb, var(--accent) 52%, transparent),
+      inset 0 1px 0 rgb(255 255 255 / 45%);
   }
 
   .name {
-    margin-top: 10px;
+    margin-top: 8px;
+    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
+    letter-spacing: -0.01em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .drawer .profile .drawer-phone-btn {
+    align-self: flex-start;
+    padding: 1px 4px;
+    margin: -1px -4px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-dim-glass, var(--text-dim));
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    transition: filter 220ms var(--ease-out-expo), color 150ms ease, background-color 150ms ease;
+  }
+
+  .drawer .profile .drawer-phone-btn.blurred {
+    filter: blur(5px);
+    user-select: none;
+  }
+
+  .drawer .profile .drawer-phone-btn:hover {
+    color: var(--text);
+    background: color-mix(in srgb, var(--text) 6%, transparent);
   }
 
   .accounts {
     display: flex;
     flex-direction: column;
-    padding-bottom: 6px;
-    border-bottom: 1px solid var(--border);
-    margin-bottom: 6px;
+    padding: 0 0 8px;
+    border-bottom: 1px solid color-mix(in srgb, var(--contour-edge) 70%, transparent);
+    margin-bottom: 4px;
+    min-height: 0;
+  }
+
+  .accounts-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 16px 4px;
   }
 
   .accounts-title {
-    padding: 8px 18px 4px;
-    font-size: 12px;
+    color: var(--text-dim-glass, var(--text-dim));
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+  }
+
+  .accounts-count {
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 6%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 74%, rgb(10 14 22 / 68%));
+    border: 1px solid rgb(255 255 255 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    color: var(--text-dim-glass, var(--text-dim));
+  }
+
+  :global(:root[data-theme="light"]) .accounts-count {
+    background: rgb(255 255 255 / 78%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  .accounts-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 210px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
   }
 
   .account {
@@ -2527,12 +2899,15 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 7px 18px;
+    margin: 1px 8px;
+    padding: 8px 10px;
+    border-radius: 14px;
     cursor: pointer;
+    transition: background-color 160ms ease, box-shadow 180ms ease;
   }
 
   .account:hover {
-    background: var(--bg-hover);
+    background: color-mix(in srgb, var(--text) 6%, transparent);
   }
 
   .account:focus-visible {
@@ -2541,8 +2916,30 @@
   }
 
   .account.active {
-    background: var(--bg-active);
-    color: #fff;
+    background: rgb(var(--glass-rgb, 16 22 34) / 52%);
+    background-image:
+      radial-gradient(120% 70% at 50% -18%, rgb(255 255 255 / 18%) 0%, transparent 60%),
+      linear-gradient(
+        156deg,
+        color-mix(in srgb, var(--contour-top) 18%, transparent) 0%,
+        transparent 44%,
+        color-mix(in srgb, var(--irid-violet) 12%, transparent) 100%
+      );
+    color: var(--text);
+    box-shadow:
+      0 6px 18px -6px rgb(0 0 0 / 42%),
+      inset 0 1.2px 0.8px rgb(255 255 255 / 54%),
+      inset 0 0 0 1px color-mix(in srgb, var(--contour-top) 44%, var(--irid-cyan) 30%),
+      inset 0 -1px 0.8px rgb(190 225 255 / 20%);
+  }
+
+  :global(:root[data-theme="light"]) .account.active {
+    background: rgb(255 255 255 / 88%);
+    color: var(--text);
+    box-shadow:
+      0 6px 16px -6px rgb(15 28 46 / 12%),
+      inset 0 1px 0 #ffffff,
+      inset 0 0 0 1px color-mix(in srgb, var(--accent) 34%, rgb(15 28 46 / 10%));
   }
 
   /* Offline accounts stay clickable (switch reconnects them) but look asleep. */
@@ -2556,36 +2953,50 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+  }
+
+  .account.active .account-name {
+    font-weight: 600;
   }
 
   .account-unread {
     flex: none;
     min-width: 20px;
-    padding: 1px 6px;
-    border-radius: 10px;
-    background: var(--accent);
-    color: var(--accent-text);
-    font-size: 12px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 20%, rgb(var(--glass-rgb, 16 22 34) / 36%));
+    border: 1px solid color-mix(in srgb, var(--accent) 38%, transparent);
+    color: var(--text);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     text-align: center;
   }
 
   .account.active .account-unread {
-    background: #fff;
-    color: var(--bg-active);
+    background: color-mix(in srgb, var(--accent) 26%, rgb(255 255 255 / 10%));
+    border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+    color: var(--text);
+  }
+
+  :global(:root[data-theme="light"]) .account-unread,
+  :global(:root[data-theme="light"]) .account.active .account-unread {
+    background: color-mix(in srgb, var(--accent) 14%, #ffffff);
+    color: var(--accent);
   }
 
   .account-dot {
     flex: none;
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     background: var(--accent);
   }
 
   .account.active .account-dot {
-    background: #fff;
+    background: var(--accent);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 70%, transparent);
   }
 
   /* Scoped under `.drawer` so these beat the generic `.drawer button` rule. */
@@ -2597,7 +3008,7 @@
     border-radius: 6px;
     background: transparent;
     color: inherit;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
   }
 
@@ -2612,16 +3023,57 @@
   }
 
   .drawer .add-account {
-    padding: 9px 18px;
-    border: none;
-    background: transparent;
-    color: var(--accent);
-    font-weight: 400;
+    margin: 6px 8px 2px;
+    padding: 8px 10px;
+    gap: 10px;
+    border: 1px solid color-mix(in srgb, var(--contour-top) 24%, var(--contour-edge));
+    border-radius: 14px;
+    background: rgb(var(--glass-rgb, 16 22 34) / 28%);
+    color: var(--text-dim);
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
     text-align: left;
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
+    transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease, box-shadow 160ms ease;
+  }
+
+  .add-ico {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--icon-tile-bg);
+    border: 1px solid var(--icon-tile-border);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    color: var(--accent);
+    flex: none;
+    transition: background 150ms ease, border-color 150ms ease;
+  }
+
+  .drawer .add-account:hover .add-ico {
+    background: var(--icon-tile-hover-bg);
+    border-color: var(--icon-tile-hover-border);
   }
 
   .drawer .add-account:hover {
-    background: var(--bg-hover);
+    background: rgb(var(--glass-rgb, 16 22 34) / 48%);
+    border-color: color-mix(in srgb, var(--contour-top) 42%, var(--contour-edge));
+    color: var(--text);
+    box-shadow:
+      0 4px 12px rgb(0 0 0 / 24%),
+      inset 0 1px 0 rgb(255 255 255 / 22%);
+  }
+
+  :global(:root[data-theme="light"]) .drawer .add-account {
+    background: rgb(255 255 255 / 64%);
+    color: var(--text-dim);
+  }
+
+  :global(:root[data-theme="light"]) .drawer .add-account:hover {
+    background: rgb(255 255 255 / 90%);
+    color: var(--text);
   }
 
   .drawer button {
@@ -2630,7 +3082,7 @@
     gap: 12px;
     padding: 10px 18px;
     border: none;
-    border-radius: 0;
+    border-radius: 12px;
     background: transparent;
     color: var(--text);
     font-weight: 400;
@@ -2640,6 +3092,7 @@
   .drawer :global(.menu-ico) {
     flex: none;
     opacity: 0.84;
+    transition: color 150ms ease, opacity 150ms ease;
   }
 
   .drawer-nav {
@@ -2655,11 +3108,8 @@
     left: 0;
     top: 0;
     border-radius: 12px;
-    background: color-mix(in srgb, var(--accent) 18%, transparent);
-    border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--contour-edge));
-    box-shadow:
-      inset 0 1px 0 color-mix(in srgb, var(--contour-top) 72%, transparent),
-      0 4px 14px color-mix(in srgb, var(--accent) 12%, transparent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
     pointer-events: none;
     opacity: 0;
     transition: opacity 150ms ease;
@@ -2675,10 +3125,19 @@
     z-index: 1;
     border-radius: 12px;
     padding: 10px 12px;
+    outline: none;
   }
 
-  .drawer .drawer-nav-item:hover {
+  .drawer .drawer-nav-item:hover,
+  .drawer .drawer-nav-item:focus-visible {
     background: transparent;
+    outline: none;
+  }
+
+  .drawer .drawer-nav-item:hover :global(.menu-ico),
+  .drawer .drawer-nav-item:focus-visible :global(.menu-ico) {
+    color: var(--accent);
+    opacity: 1;
   }
 
   .drawer-footer {
@@ -2687,7 +3146,7 @@
     flex-direction: column;
     gap: 8px;
     padding: 12px 12px 12px;
-    border-top: 1px solid var(--border);
+    border-top: 1px solid color-mix(in srgb, var(--contour-edge) 70%, transparent);
   }
 
   .drawer-footer-actions {
@@ -2699,14 +3158,18 @@
   .drawer .settings-btn {
     flex: 1;
     min-width: 0;
-    border-radius: 12px;
+    border-radius: 14px;
     padding: 10px 12px;
-    background: var(--bg-input);
+    background: rgb(var(--glass-rgb, 16 22 34) / 34%);
+    border: 1px solid color-mix(in srgb, var(--contour-top) 24%, var(--contour-edge));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 18%);
     font-weight: 500;
+    transition: background-color 150ms ease, border-color 150ms ease;
   }
 
   .drawer .settings-btn:hover {
-    background: var(--bg-hover);
+    background: rgb(var(--glass-rgb, 16 22 34) / 52%);
+    border-color: color-mix(in srgb, var(--contour-top) 38%, var(--contour-edge));
   }
 
   .drawer .saver-icon-btn {
@@ -2715,12 +3178,27 @@
     height: 40px;
     justify-content: center;
     padding: 0;
-    border-radius: 12px;
-    background: var(--bg-input);
+    border-radius: 14px;
+    background: rgb(var(--glass-rgb, 16 22 34) / 34%);
+    border: 1px solid color-mix(in srgb, var(--contour-top) 24%, var(--contour-edge));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 18%);
+    transition: background-color 150ms ease, border-color 150ms ease;
   }
 
   .drawer .saver-icon-btn:hover {
-    background: var(--bg-hover);
+    background: rgb(var(--glass-rgb, 16 22 34) / 52%);
+    border-color: color-mix(in srgb, var(--contour-top) 38%, var(--contour-edge));
+  }
+
+  :global(:root[data-theme="light"]) .drawer .settings-btn,
+  :global(:root[data-theme="light"]) .drawer .saver-icon-btn {
+    background: rgb(255 255 255 / 72%);
+    box-shadow: inset 0 1px 0 #ffffff;
+  }
+
+  :global(:root[data-theme="light"]) .drawer .settings-btn:hover,
+  :global(:root[data-theme="light"]) .drawer .saver-icon-btn:hover {
+    background: rgb(255 255 255 / 92%);
   }
 
   .version {
@@ -2728,10 +3206,11 @@
     align-items: center;
     gap: 6px;
     padding: 0 6px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .backdrop,
     .drawer {
       animation: none !important;
     }

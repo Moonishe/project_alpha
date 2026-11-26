@@ -23,7 +23,7 @@ pub fn target_path(cache_dir: &Path, peer_id: i64, id: i32, ext: &str) -> PathBu
 }
 
 /// Extensions a cached full file carries, most likely media kind first.
-const FILE_EXTS: [&str; 6] = ["mp4", "webm", "ogg", "mp3", "m4a", "jpg"];
+const FILE_EXTS: [&str; 8] = ["mp4", "mov", "mkv", "webm", "ogg", "mp3", "m4a", "jpg"];
 /// Extensions a cached compressed thumbnail carries.
 const THUMB_EXTS: [&str; 2] = ["jpg", "webp"];
 

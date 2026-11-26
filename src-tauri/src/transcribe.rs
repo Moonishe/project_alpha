@@ -143,6 +143,7 @@ fn write_multipart_suffix(
 }
 
 /// Encodes an RFC 2046 `multipart/form-data` body for Groq audio transcription.
+#[cfg(test)]
 pub fn build_multipart_body(
     boundary: &str,
     filename: &str,

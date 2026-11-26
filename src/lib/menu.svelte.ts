@@ -1,3 +1,10 @@
+export type MenuHoldVariant = {
+  label: string;
+  icon?: string;
+  action: () => void;
+  delayMs?: number;
+};
+
 export type MenuItem = {
   label: string;
   action: () => void;
@@ -10,6 +17,8 @@ export type MenuItem = {
   separator?: boolean;
   /** Disable the item (unclickable, skipped by keyboard navigation). */
   disabled?: boolean;
+  /** Optional secondary action revealed smoothly after hovering/holding the item. */
+  holdVariant?: MenuHoldVariant;
 };
 
 /** A row of quick reactions shown at the top of the menu. */

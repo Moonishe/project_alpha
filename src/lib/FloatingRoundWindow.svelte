@@ -3,6 +3,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import type { RoundWindowCommand, RoundWindowSession } from "./generated-types";
   import { api, formatDuration } from "./ipc";
+  import Icon from "./Icon.svelte";
 
   type RoundApiExt = {
     roundWindowCommand?: (command: RoundWindowCommand) => Promise<void>;
@@ -252,12 +253,7 @@
         title="Вернуться в чат"
         onclick={returnToChat}
       >
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-          <path
-            fill="currentColor"
-            d="M19 7v4H5.83l3.58-3.59L8 6l-6 6 6 6 1.41-1.41L5.83 13H21V7z"
-          />
-        </svg>
+        <Icon name="back" size={16} />
       </button>
 
       <button
@@ -269,13 +265,9 @@
         onclick={togglePlay}
       >
         {#if playing}
-          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-            <path fill="currentColor" d="M7 5h4v14H7zM13 5h4v14h-4z" />
-          </svg>
+          <Icon name="pause" size={16} tone="solid" />
         {:else}
-          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-            <path fill="currentColor" d="M8 5v14l11-7L8 5z" />
-          </svg>
+          <Icon name="play" size={16} tone="solid" />
         {/if}
       </button>
 
@@ -286,12 +278,7 @@
         title="Закрыть"
         onclick={closeFloating}
       >
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-          <path
-            fill="currentColor"
-            d="M18.3 5.71 12 12l6.3 6.29-1.41 1.42L10.59 13.4 4.29 19.71 2.88 18.29 9.17 12 2.88 5.71 4.29 4.29l6.3 6.3 6.29-6.3z"
-          />
-        </svg>
+        <Icon name="close" size={16} />
       </button>
     </div>
 
@@ -342,7 +329,7 @@
     align-items: center;
     justify-content: center;
     color: #fff;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     background: radial-gradient(circle at 30% 25%, rgb(94 165 232 / 0.2), rgb(10 14 22 / 0.92));
   }
@@ -442,7 +429,7 @@
     border-radius: 9999px;
     background: rgb(10 16 24 / 0.72);
     color: #fff;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     line-height: 1.3;

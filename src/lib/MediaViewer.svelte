@@ -16,6 +16,7 @@
   import Icon from "./Icon.svelte";
   import Progress from "./Progress.svelte";
   import { formatFileSize } from "./ipc";
+  import { liquidGlass } from "./liquidGlass";
 
   let {
     viewer,
@@ -60,6 +61,7 @@
 
   let openedAt = 0;
   let lastMessageId = $state<number | null>(null);
+  let playbackError = $state("");
   let invoker: HTMLElement | null = null;
   let viewerEl = $state<HTMLDivElement>();
 
@@ -126,14 +128,22 @@
     rotate = 0;
   }
 
-  // Reset transform automatically when switching to a different message.
+  // Reset transform and any previous decoder error when switching messages.
   $effect(() => {
     const id = viewer.message.id;
+    void viewer.src;
+    playbackError = "";
     if (lastMessageId !== null && id !== lastMessageId) {
       resetTransform();
     }
     lastMessageId = id;
   });
+
+  const displayError = $derived(viewer.error || playbackError);
+
+  function handleVideoError() {
+    playbackError = "Этот формат видео пока не воспроизводится.";
+  }
 
   function releaseVideo(el: HTMLVideoElement | undefined) {
     if (!el) return;
@@ -312,7 +322,7 @@
     const first = items[0];
     const last = items[items.length - 1];
     const active = document.activeElement;
-    const outside = !viewerEl.contains(active);
+    const outside = active === viewerEl || !viewerEl.contains(active);
     if (event.shiftKey && (active === first || outside)) {
       event.preventDefault();
       last.focus();
@@ -323,6 +333,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
+    if (document.querySelector(".menu[role=menu]") !== null) return;
     if (event.key === "Tab") {
       trapTab(event);
       return;
@@ -390,7 +401,7 @@
   bind:this={viewerEl}
   {oncontextmenu}
 >
-  <div class="viewer-toolbar">
+  <div class="viewer-toolbar glass-surface" use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}>
     <button type="button" class="viewer-tool" onclick={zoomOut} disabled={scale <= MIN_SCALE} aria-label="Уменьшить">−</button>
     <button type="button" class="viewer-tool viewer-zoom-label" onclick={resetZoom} aria-label="Сбросить масштаб">{Math.round(scale * 100)}%</button>
     <button type="button" class="viewer-tool" onclick={zoomIn} disabled={scale >= MAX_SCALE} aria-label="Увеличить">+</button>
@@ -417,25 +428,25 @@
   </div>
 
   {#if hasPrev}
-    <button type="button" class="viewer-nav viewer-prev" onclick={() => onprev?.()} aria-label="Предыдущее">
+    <button type="button" class="viewer-nav viewer-prev glass-surface" use:liquidGlass={{ radius: 22, tier: "orb", chromatic: true }} onclick={() => onprev?.()} aria-label="Предыдущее">
       <Icon name="chevron-left" size={20} />
     </button>
   {/if}
   {#if hasNext}
-    <button type="button" class="viewer-nav viewer-next" onclick={() => onnext?.()} aria-label="Следующее">
+    <button type="button" class="viewer-nav viewer-next glass-surface" use:liquidGlass={{ radius: 22, tier: "orb", chromatic: true }} onclick={() => onnext?.()} aria-label="Следующее">
       <Icon name="chevron-right" size={20} />
     </button>
   {/if}
 
   <div class="viewer-viewport" bind:this={viewportEl} onwheel={handleWheel}>
-    {#if viewer.loading}
+    {#if viewer.loading && !displayError}
       <div class="viewer-loading">
         <Progress done={bytes} total={viewer.size} size={84} />
         {#if viewer.size > 0}
           <span>{formatFileSize(bytes)} из {formatFileSize(viewer.size)}</span>
         {/if}
       </div>
-    {:else if viewer.video && !viewer.error}
+    {:else if viewer.video && !displayError}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         class="viewer-stage"
@@ -450,15 +461,15 @@
           {#if isRound}
             <div class="round-frame">
               <!-- svelte-ignore a11y_media_has_caption -->
-              <video use:videoLifecycle bind:this={videoEl} src={viewer.src} controls autoplay></video>
+              <video use:videoLifecycle bind:this={videoEl} src={viewer.src} controls autoplay onerror={handleVideoError}></video>
             </div>
           {:else}
             <!-- svelte-ignore a11y_media_has_caption -->
-            <video use:videoLifecycle bind:this={videoEl} src={viewer.src} controls autoplay></video>
+            <video use:videoLifecycle bind:this={videoEl} src={viewer.src} controls autoplay onerror={handleVideoError}></video>
           {/if}
         {/key}
       </div>
-    {:else if viewer.src}
+    {:else if viewer.src && !displayError}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         class="viewer-stage"
@@ -473,8 +484,8 @@
       </div>
     {/if}
 
-    {#if viewer.error}
-      <p class="viewer-state error">{viewer.error}</p>
+    {#if displayError}
+      <p class="viewer-state error">{displayError}</p>
     {/if}
   </div>
 
@@ -513,10 +524,8 @@
     gap: 6px;
     padding: 4px 6px;
     border-radius: 22px;
-    background: rgb(15 20 28 / 68%);
-    border: 1px solid rgb(255 255 255 / 14%);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    background: rgb(15 20 28 / 62%);
+    border: 1px solid rgb(255 255 255 / 16%);
   }
 
   :global(:root[data-eco="true"]) .viewer-toolbar,
@@ -548,7 +557,7 @@
     height: 34px;
     padding: 0 10px;
     border-radius: 17px;
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
   }
 
@@ -561,7 +570,7 @@
     height: 34px;
     padding: 0 14px;
     border-radius: 17px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
   }
 
@@ -603,7 +612,7 @@
     border-radius: 50%;
     background: rgb(15 20 28 / 60%);
     color: #fff;
-    font-size: 26px;
+    font-size: calc(26px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
     cursor: pointer;
   }
@@ -694,7 +703,7 @@
     border-radius: 12px;
     background: rgb(0 0 0 / 60%);
     color: #fff;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     pointer-events: auto;
   }
 
@@ -710,7 +719,7 @@
     align-items: center;
     gap: 12px;
     color: rgb(255 255 255 / 75%);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     pointer-events: none;
   }
 </style>

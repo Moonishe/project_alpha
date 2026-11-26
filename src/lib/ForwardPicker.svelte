@@ -3,7 +3,7 @@
   import { dialogTitle, type Dialog } from "./ipc";
   import Avatar from "./Avatar.svelte";
   import { floatingWindow } from "./floatingWindow";
-  import { squish } from "./liquidGlass";
+  import { liquidGlass, squish } from "./liquidGlass";
 
   let {
     dialogs,
@@ -57,7 +57,7 @@
     const first = items[0];
     const last = items[items.length - 1];
     const active = document.activeElement;
-    const outside = !box.contains(active);
+    const outside = active === box || !box.contains(active);
     if (event.shiftKey && (active === first || outside)) {
       event.preventDefault();
       last.focus();
@@ -93,6 +93,7 @@
     tabindex="-1"
     bind:this={box}
     use:floatingWindow={{ key: "forward-picker", minWidth: 340, minHeight: 320 }}
+    use:liquidGlass={{ radius: 22, tier: "panel" }}
   >
     <header class="picker-head" data-window-drag>
       <h2>Переслать</h2>
@@ -175,7 +176,7 @@
 
   h2 {
     margin: 0 8px;
-    font-size: 18px;
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -186,9 +187,12 @@
     margin: 0 8px;
     height: 36px;
     padding: 0 14px;
-    border: 1px solid var(--contour-edge);
+    border: 1px solid rgb(255 255 255 / 12%);
     border-radius: 18px;
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
   }
 
   input[type="search"]:focus {
@@ -201,7 +205,7 @@
     gap: 8px;
     margin: 0 8px;
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     user-select: none;
     cursor: pointer;
   }
@@ -230,17 +234,33 @@
     align-items: center;
     gap: 12px;
     padding: 8px 10px;
-    border: none;
+    border: 1px solid transparent;
     border-radius: 12px;
     background: transparent;
     color: var(--text);
     font-weight: 400;
     text-align: left;
-    transition: background-color 140ms ease;
+    transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
   }
 
   .row:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 7%) 0%, rgb(255 255 255 / 2%) 100%),
+      color-mix(in srgb, var(--bg-hover) 76%, rgb(16 21 30 / 62%));
+    border-color: rgb(255 255 255 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%);
+  }
+
+  :global(:root[data-theme="light"]) input[type="search"] {
+    background: rgb(255 255 255 / 78%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .row:hover {
+    background: rgb(15 23 42 / 5.5%);
+    border-color: rgb(15 23 42 / 9%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 80%);
   }
 
   .name {

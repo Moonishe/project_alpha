@@ -515,7 +515,7 @@ mod tests {
     }
 }
 
-/// Unread for the title bar and the tray tooltip. The window's list is the
+/// Unread for the title bar, tray and taskbar. The window's list is the
 /// real-time truth for ITS (active) account; the tray shows every account,
 /// so the other slots' counters are added from the cache (live handles /
 /// light opens, no quick_check). The backend's own recompute (`on_unread`)
@@ -534,8 +534,30 @@ pub async fn set_unread(window: tauri::Window, app: tauri::AppHandle, unread: u3
     .await
     .unwrap_or(unread);
     crate::mem::UNREAD.store(total, std::sync::atomic::Ordering::Relaxed);
-    crate::tray::set_unread(&app, total);
+    crate::tray::refresh_unread(&app);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn set_desktop_appearance(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    accent: String,
+    light: bool,
+    icon: String,
+) -> Done {
+    ensure_main_window(&window)?;
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || crate::tray::set_appearance(&app, &accent, light, &icon))
+            .await
+            .map_err(|error| UiError::internal(error.to_string()))?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, accent, light, icon);
+        Ok(())
+    }
 }
 
 /// The chat open in the window (or none), so its messages do not ring.

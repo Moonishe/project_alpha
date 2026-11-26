@@ -3,4 +3,4 @@
 /**
  * A public channel followed locally without subscribing on Telegram.
  */
-export type LocalChannelRow = { peerId: number, accessHash: number, username: string, title: string, photoId: number | null, lastMsgId: number, unreadCount: number, lastText: string, lastDate: number, addedAt: number, };
+export type LocalChannelRow = { peerId: bigint, accessHash: bigint, username: string, title: string, photoId: bigint | null, lastMsgId: number, unreadCount: number, lastText: string, lastDate: bigint, addedAt: bigint, };
