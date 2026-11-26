@@ -99,22 +99,37 @@
   import { onMount, tick } from "svelte";
   import Avatar from "./Avatar.svelte";
   import Icon from "./Icon.svelte";
+  import Logo from "./Logo.svelte";
   import { liquidGlass, createPillSpring, squish } from "./liquidGlass";
   import { floatingWindow } from "./floatingWindow";
+  import { ICON_PACK_OPTIONS, packIconUrl } from "./iconPacks";
+  import { isWindowsDesktop, resolveDesktopIcon } from "./desktopAppearance";
+  import gearIcon from "../../src-tauri/icons/system/32x32.png";
+  import flightIcon from "../../src-tauri/icons/system/flight.png";
+  import monogramIcon from "../../src-tauri/icons/system/monogram.png";
+  import nothingIcon from "../../src-tauri/icons/system/nothing.png";
+  import upixelIcon from "../../src-tauri/icons/system/upixel.png";
   import { api, formatFileSize, type AppSettings, type Me, type SessionDeviceInfo } from "./ipc";
-  import { overlayAboveDrawerOpen } from "./overlay";
+  import { showToast } from "./notify.svelte";
+  import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import NeuralTypingPreview from "./NeuralTypingPreview.svelte";
   import { CUSTOM_NEURAL_PRESET_ID, NEURAL_PRESETS, applyNeuralPreset } from "./neuralTyping";
   import {
+    applyTextSize,
     applyVisualSettings,
+    bubblePctToPx,
+    normalizeHexColor,
+    pctToBubbleRadius,
     pctToTextSize,
     saveSettings,
+    saveSettingsDebounced,
     settings as prefs,
     type AccentPalette,
     type Atmosphere,
     type BubbleRadius,
     type ChatWeekdayMode,
     type GlassTier,
+    type IconTintMode,
     type LinkGuardMode,
     type ListDensity,
     type NeuralCursorStyle,
@@ -122,6 +137,16 @@
     type UndoSendMode,
   } from "./settings.svelte";
   import type { Theme } from "./theme";
+
+  const desktopIcons = [
+    { id: "auto", name: "По набору" },
+    { id: "gear", name: "Шестерня" },
+    { id: "flight", name: "Самолёт" },
+    { id: "monogram", name: "Монограмма" },
+    { id: "nothing", name: "NOTHING" },
+    { id: "upixel", name: "UPixel" },
+  ] as const;
+  const desktopIconImages = { gear: gearIcon, flight: flightIcon, monogram: monogramIcon, nothing: nothingIcon, upixel: upixelIcon };
 
   export type SettingsTab =
     | "privacy"
@@ -144,7 +169,8 @@
     | "showResultsBeforeVoting"
     | "unlimitedPins"
     | "showSeconds"
-    | "lazyAccounts";
+    | "lazyAccounts"
+    | "shredBeforeDelete";
 
   const SAVER = [
     {
@@ -187,17 +213,17 @@
     {
       id: "realistic",
       title: "Реалистичный",
-      desc: "Чёткое преломление краёв и хроматическая окантовка OriginOS 7.",
+      desc: "Физическое преломление Снелла, призматическая дисперсия и 3D-блик граней.",
     },
     {
       id: "natural",
       title: "Естественный",
-      desc: "Сбалансированное матовое стекло с мягким ореолом.",
+      desc: "Жидкое стекло iOS 27 с двухъядерным рассеиванием и мягким рельефом.",
     },
     {
       id: "soft",
       title: "Мягкий",
-      desc: "Плотная дымка без линзового искажения для максимальной читаемости.",
+      desc: "Плотное сатиновое стекло без линзового искажения для максимальной читаемости.",
     },
   ];
 
@@ -216,16 +242,65 @@
     { id: "graphite", label: "Графит", swatch: "#b6c2cf" },
   ];
 
-  const BUBBLE_RADIUS_OPTIONS: { id: BubbleRadius; label: string }[] = [
-    { id: "rounded", label: "Округлые" },
-    { id: "modern", label: "Современные" },
-    { id: "compact", label: "Компактные" },
+  const CUSTOM_QUICK_COLORS = ["#00d2ff", "#ff5e7e", "#84cc16", "#e879f9", "#f97316", "#14b8a6"] as const;
+
+  const BUBBLE_RADIUS_PRESETS: { pct: number; label: string }[] = [
+    { pct: 0, label: "Строгие" },
+    { pct: 30, label: "Компактные" },
+    { pct: 50, label: "Современные" },
+    { pct: 70, label: "Округлые" },
+    { pct: 100, label: "Капсулы" },
   ];
 
   const LIST_DENSITY_OPTIONS: { id: ListDensity; label: string }[] = [
     { id: "comfortable", label: "Комфортная" },
     { id: "compact", label: "Компактная" },
   ];
+
+  const ICON_TINT_OPTIONS: { id: IconTintMode; label: string }[] = [
+    { id: "adaptive", label: "Адаптивный" },
+    { id: "accent", label: "Акцент" },
+    { id: "mono", label: "Монохром" },
+  ];
+
+  function applyPrivacyPreset(preset: "normal" | "stealth" | "max") {
+    const plan: Record<
+      "ghostRead" | "ghostTyping" | "ghostOnline" | "saveDeleted" | "saveTtl" | "cacheRemovedChats" | "shredBeforeDelete",
+      boolean
+    > =
+      preset === "normal"
+        ? {
+            ghostRead: false,
+            ghostTyping: false,
+            ghostOnline: false,
+            saveDeleted: false,
+            saveTtl: false,
+            cacheRemovedChats: false,
+            shredBeforeDelete: false,
+          }
+        : preset === "stealth"
+          ? {
+              ghostRead: true,
+              ghostTyping: true,
+              ghostOnline: true,
+              saveDeleted: true,
+              saveTtl: false,
+              cacheRemovedChats: true,
+              shredBeforeDelete: false,
+            }
+          : {
+              ghostRead: true,
+              ghostTyping: true,
+              ghostOnline: true,
+              saveDeleted: true,
+              saveTtl: true,
+              cacheRemovedChats: true,
+              shredBeforeDelete: true,
+            };
+    for (const [key, value] of Object.entries(plan) as [keyof typeof plan, boolean][]) {
+      if (Boolean(privacy?.[key]) !== value) ontoggleSetting(key, value);
+    }
+  }
 
   let {
     mode = "settings",
@@ -373,11 +448,68 @@
     saveSettings();
   }
 
-  function setTextScalePct(raw: number) {
+  let customHexDraft = $state(prefs.customAccentColor);
+  $effect(() => {
+    customHexDraft = prefs.customAccentColor;
+  });
+
+  function setCustomAccentColor(rawHex: string, persist = true) {
+    const clean = normalizeHexColor(rawHex, prefs.customAccentColor);
+    prefs.accentPalette = "custom";
+    prefs.customAccentColor = clean;
+    customHexDraft = clean;
+    if (persist) {
+      saveSettings();
+    } else {
+      applyVisualSettings();
+      saveSettingsDebounced();
+    }
+  }
+
+  function handleCustomHexInput(rawValue: string) {
+    customHexDraft = rawValue;
+    const candidate = rawValue.startsWith("#") ? rawValue : `#${rawValue}`;
+    if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(candidate.trim())) {
+      const clean = normalizeHexColor(candidate, prefs.customAccentColor);
+      prefs.accentPalette = "custom";
+      prefs.customAccentColor = clean;
+      applyVisualSettings();
+      saveSettingsDebounced();
+    }
+  }
+
+  function setTextScalePct(raw: number, persist = true) {
     const pct = Math.max(0, Math.min(200, Math.round(raw)));
     prefs.textScalePct = pct;
     prefs.textSize = pctToTextSize(pct);
-    saveSettings();
+    if (persist) {
+      saveSettings();
+    } else {
+      applyTextSize();
+      saveSettingsDebounced();
+    }
+  }
+
+  function setBubbleRadiusPct(raw: number, persist = true) {
+    const pct = Math.max(0, Math.min(100, Math.round(raw)));
+    prefs.bubbleRadiusPct = pct;
+    prefs.bubbleRadius = pctToBubbleRadius(pct);
+    if (persist) {
+      saveSettings();
+    } else {
+      applyVisualSettings();
+      saveSettingsDebounced();
+    }
+  }
+
+  function setGlassTransparency(raw: number, persist = true) {
+    prefs.glassTransparency = Math.max(0, Math.min(100, Math.round(raw)));
+    if (persist) {
+      saveSettings();
+    } else {
+      applyVisualSettings();
+      saveSettingsDebounced();
+    }
   }
 
   const MAX_SCAM_REGISTRY_BYTES = 2 * 1024 * 1024;
@@ -429,6 +561,21 @@
       autoArchiveSummary = "Не удалось выполнить архивацию";
     } finally {
       autoArchiveRunning = false;
+    }
+  }
+
+  let phoneRevealed = $state(false);
+  $effect(() => {
+    void me.id;
+    phoneRevealed = false;
+  });
+
+  async function copyAccountText(text: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(label, "ok");
+    } catch {
+      showToast("Не удалось скопировать", "error");
     }
   }
 
@@ -551,31 +698,6 @@
     searchMatchCount = count;
   });
 
-  function trapTab(event: KeyboardEvent) {
-    if (!box) return;
-    const items = [
-      ...box.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
-      ),
-    ];
-    if (items.length === 0) {
-      event.preventDefault();
-      box.focus();
-      return;
-    }
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    const outside = !box.contains(active);
-    if (event.shiftKey && (active === first || outside)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (active === last || outside)) {
-      event.preventDefault();
-      first.focus();
-    }
-  }
-
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape" && !event.repeat) {
       if (overlayAboveDrawerOpen()) return;
@@ -584,18 +706,16 @@
       event.stopImmediatePropagation();
       onclose();
     } else if (event.key === "Tab") {
-      trapTab(event);
+      if (overlayAboveDrawerOpen()) return;
+      trapFocusInContainer(event, box);
     }
   }
 
   function commitVisual() {
-    applyVisualSettings();
     saveSettings();
   }
 
-  const previewBubbleRadius = $derived(
-    prefs.bubbleRadius === "compact" ? "10px" : prefs.bubbleRadius === "modern" ? "14px" : "18px",
-  );
+  const previewBubbleRadius = $derived(`${bubblePctToPx(prefs.bubbleRadiusPct).outer}px`);
 
   // Draggable Crystal Glass Preview Stage state (Appearance tab).
   let stageEl = $state<HTMLDivElement>();
@@ -672,14 +792,14 @@
     tabindex="-1"
     bind:this={box}
     use:floatingWindow={{ key: "settings", minWidth: 520, minHeight: 420 }}
+    use:liquidGlass={{ radius: 24, tier: "panel" }}
   >
     <header class="hub-head">
       <h2>{mode === "saver" ? "Экономия памяти" : "Настройки"}</h2>
       <div class="hub-search">
-        <svg class="hub-search-ico" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
-          <circle cx="11" cy="11" r="7" />
-          <path d="m20 20-3.5-3.5" />
-        </svg>
+        <span class="hub-search-ico" aria-hidden="true">
+          <Icon name="search" size={15} strokeWidth={1.9} />
+        </span>
         <input
           type="text"
           role="searchbox"
@@ -719,7 +839,7 @@
         aria-orientation={compactLayout ? "horizontal" : "vertical"}
         bind:this={railEl}
       >
-        <span class="rail-pill glass-surface" bind:this={railPillEl} aria-hidden="true"></span>
+        <span class="rail-pill glass-surface" bind:this={railPillEl} use:liquidGlass={{ radius: 12, tier: "capsule" }} aria-hidden="true"></span>
         {#each TABS as tab (tab.id)}
           <button
             type="button"
@@ -731,36 +851,21 @@
             onclick={() => selectTab(tab.id)}
           >
           <span class="rail-ico" aria-hidden="true">
-            {#if tab.id === "privacy"}
-              <svg viewBox="0 0 24 24" width="17" height="17">
-                <path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z" />
-              </svg>
-            {:else if tab.id === "appearance"}
-              <svg viewBox="0 0 24 24" width="17" height="17">
-                <path d="M12 3l2.4 5.2L20 10.6l-5.6 2.4L12 18.2 9.6 13 4 10.6l5.6-2.4z" />
-              </svg>
-            {:else if tab.id === "interface"}
-              <svg viewBox="0 0 24 24" width="17" height="17">
-                <rect x="3" y="4" width="18" height="16" rx="3" />
-                <path d="M9 4v16" />
-              </svg>
-            {:else if tab.id === "tools"}
-              <svg viewBox="0 0 24 24" width="17" height="17">
-                <path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.2 2.2-2.2-2.2 2.2-2.2z" />
-              </svg>
-            {:else if tab.id === "memory"}
-              <svg viewBox="0 0 24 24" width="17" height="17">
-                <rect x="3" y="7" width="18" height="10" rx="2" />
-                <rect x="7" y="10" width="3" height="4" rx="0.5" />
-                <rect x="14" y="10" width="3" height="4" rx="0.5" />
-                <path d="M7 4v3M12 4v3M17 4v3M7 17v3M12 17v3M17 17v3" />
-              </svg>
-            {:else}
-              <svg viewBox="0 0 24 24" width="17" height="17">
-                <circle cx="12" cy="8" r="3.5" />
-                <path d="M5 19.5a7 7 0 0 1 14 0" />
-              </svg>
-            {/if}
+            <Icon
+              name={tab.id === "privacy"
+                ? "shield"
+                : tab.id === "appearance"
+                  ? "sparkle"
+                  : tab.id === "interface"
+                    ? "layout"
+                    : tab.id === "tools"
+                      ? "wrench"
+                      : tab.id === "memory"
+                        ? "cpu"
+                        : "user"}
+              size={17}
+              strokeWidth={1.8}
+            />
           </span>
           <span class="rail-label">{tab.label}</span>
         </button>
@@ -776,7 +881,32 @@
         >
           {#if isSearching || activeTab === "privacy"}
             <div class="stage-section">
-              <h3 class="group-title">Режим невидимки</h3>
+              <div class="privacy-head-bar">
+                <h3 class="group-title">Режим невидимки</h3>
+                <div class="privacy-presets" role="group" aria-label="Профили приватности">
+                  <button
+                    type="button"
+                    class="preset-chip"
+                    class:on={!privacy?.ghostRead && !privacy?.ghostTyping && !privacy?.ghostOnline && !privacy?.saveDeleted && !privacy?.saveTtl}
+                    use:squish={{ dragPull: true, scale: 0.94 }}
+                    onclick={() => applyPrivacyPreset("normal")}
+                  >Обычный</button>
+                  <button
+                    type="button"
+                    class="preset-chip"
+                    class:on={Boolean(privacy?.ghostRead && privacy?.ghostTyping && privacy?.ghostOnline && privacy?.saveDeleted && !privacy?.saveTtl)}
+                    use:squish={{ dragPull: true, scale: 0.94 }}
+                    onclick={() => applyPrivacyPreset("stealth")}
+                  >Скрытный</button>
+                  <button
+                    type="button"
+                    class="preset-chip"
+                    class:on={Boolean(privacy?.ghostRead && privacy?.ghostTyping && privacy?.ghostOnline && privacy?.saveDeleted && privacy?.saveTtl && privacy?.shredBeforeDelete)}
+                    use:squish={{ dragPull: true, scale: 0.94 }}
+                    onclick={() => applyPrivacyPreset("max")}
+                  >Максимум</button>
+                </div>
+              </div>
               <div class="card-group">
                 <label class="pref-row">
                   <span class="pref-copy">
@@ -818,36 +948,38 @@
             </div>
 
             <div class="stage-section">
-              <h3 class="group-title">Anti-Delete и кэш</h3>
+              <h3 class="group-title">Anti-Delete и безопасное удаление</h3>
               <div class="card-group">
-                <label class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Сохранять удалённые сообщения</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={privacy?.saveDeleted ?? false}
-                    onchange={(event) => ontoggleSetting("saveDeleted", event.currentTarget.checked, event)}
-                  />
-                  <span class="os-switch" class:on={privacy?.saveDeleted ?? false} aria-hidden="true"></span>
-                </label>
-                <label class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Сохранять исчезающие медиа</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={privacy?.saveTtl ?? false}
-                    onchange={(event) => ontoggleSetting("saveTtl", event.currentTarget.checked, event)}
-                  />
-                  <span class="os-switch" class:on={privacy?.saveTtl ?? false} aria-hidden="true"></span>
-                </label>
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Сохранять удалённые сообщения</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={privacy?.saveDeleted ?? false}
+                      onchange={(event) => ontoggleSetting("saveDeleted", event.currentTarget.checked, event)}
+                    />
+                    <span class="os-switch" class:on={privacy?.saveDeleted ?? false} aria-hidden="true"></span>
+                  </label>
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Сохранять исчезающие медиа</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={privacy?.saveTtl ?? false}
+                      onchange={(event) => ontoggleSetting("saveTtl", event.currentTarget.checked, event)}
+                    />
+                    <span class="os-switch" class:on={privacy?.saveTtl ?? false} aria-hidden="true"></span>
+                  </label>
+                </div>
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Кэшировать удалённые чаты</span>
-                    <span class="pref-note">При кике или удалении история остаётся доступной в архиве.</span>
+                    <span class="pref-note">При кике или удалении история остаётся в архиве.</span>
                   </span>
                   <input
                     type="checkbox"
@@ -857,6 +989,19 @@
                   />
                   <span class="os-switch" class:on={privacy?.cacheRemovedChats ?? false} aria-hidden="true"></span>
                 </label>
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Затирать свои сообщения перед удалением</span>
+                    <span class="pref-note">При удалении у всех пытается по очереди заменить текст на точку, запятую и «777» в личных чатах и обычных группах.</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={privacy?.shredBeforeDelete ?? false}
+                    onchange={(event) => ontoggleSetting("shredBeforeDelete", event.currentTarget.checked, event)}
+                  />
+                  <span class="os-switch" class:on={privacy?.shredBeforeDelete ?? false} aria-hidden="true"></span>
+                </label>
               </div>
               <p class="dim hint">
                 Эти режимы нарушают условия Telegram API и могут привести к бану аккаунта.
@@ -864,33 +1009,90 @@
             </div>
 
             <div class="stage-section">
-              <h3 class="group-title">Очищать трекинг в ссылках</h3>
+              <h3 class="group-title">Наблюдатель (TheLooker)</h3>
               <div class="card-group">
                 <label class="pref-row">
                   <span class="pref-copy">
-                    <span class="pref-title">Убирать трекинг при открытии</span>
+                    <span class="pref-title">Наблюдатель за чатами (TheLooker)</span>
+                    <span class="pref-note">Показывает в профиле и шапке ЛС, в каком общем чате собеседник печатает или был активен.</span>
                   </span>
                   <input
                     type="checkbox"
                     class="sr-only-input"
-                    checked={privacy?.stripTrackingOnOpen ?? true}
-                    onchange={(event) => ontoggleSetting("stripTrackingOnOpen", event.currentTarget.checked, event)}
+                    bind:checked={prefs.theLookerEnabled}
+                    onchange={saveSettings}
                   />
-                  <span class="os-switch" class:on={privacy?.stripTrackingOnOpen ?? true} aria-hidden="true"></span>
+                  <span class="os-switch" class:on={prefs.theLookerEnabled} aria-hidden="true"></span>
                 </label>
-                <label class="pref-row">
+              </div>
+            </div>
+
+            <div class="stage-section">
+              <h3 class="group-title">Ссылки и защита</h3>
+              <div class="card-group">
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Убирать трекинг при открытии</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={privacy?.stripTrackingOnOpen ?? true}
+                      onchange={(event) => ontoggleSetting("stripTrackingOnOpen", event.currentTarget.checked, event)}
+                    />
+                    <span class="os-switch" class:on={privacy?.stripTrackingOnOpen ?? true} aria-hidden="true"></span>
+                  </label>
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Убирать трекинг при вставке</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={privacy?.stripTrackingOnPaste ?? true}
+                      onchange={(event) => ontoggleSetting("stripTrackingOnPaste", event.currentTarget.checked, event)}
+                    />
+                    <span class="os-switch" class:on={privacy?.stripTrackingOnPaste ?? true} aria-hidden="true"></span>
+                  </label>
+                </div>
+
+                <label class="pref-row compact">
                   <span class="pref-copy">
-                    <span class="pref-title">Убирать трекинг при вставке</span>
+                    <span class="pref-title">Очищать ссылки перед отправкой</span>
                   </span>
                   <input
                     type="checkbox"
                     class="sr-only-input"
-                    checked={privacy?.stripTrackingOnPaste ?? true}
-                    onchange={(event) => ontoggleSetting("stripTrackingOnPaste", event.currentTarget.checked, event)}
+                    checked={prefs.cleanUrlsOnSend}
+                    onchange={(event) => {
+                      prefs.cleanUrlsOnSend = event.currentTarget.checked;
+                      saveSettings();
+                    }}
                   />
-                  <span class="os-switch" class:on={privacy?.stripTrackingOnPaste ?? true} aria-hidden="true"></span>
+                  <span class="os-switch" class:on={prefs.cleanUrlsOnSend} aria-hidden="true"></span>
                 </label>
-                <div class="pref-row">
+
+                <label class="pref-row link-setting-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Режим проверки ссылок</span>
+                    <span class="pref-note">Предупреждает о подозрительных доменах, подмене символов и сокращателях.</span>
+                  </span>
+                  <select
+                    class="os-select"
+                    value={prefs.linkGuardMode}
+                    onchange={(event) => {
+                      prefs.linkGuardMode = event.currentTarget.value as LinkGuardMode;
+                      saveSettings();
+                    }}
+                  >
+                    <option value="off">Выключено</option>
+                    <option value="warn">Предупреждать</option>
+                    <option value="strict">Строгий</option>
+                  </select>
+                </label>
+
+                <div class="pref-row link-setting-row">
                   <span class="pref-copy">
                     <span class="pref-title">Фильтр трекинга{filterDate ? ` от ${filterDate}` : ""}</span>
                     <span class="pref-note">AdGuard URL Tracking Protection: убирает utm-метки без смены адреса.</span>
@@ -904,6 +1106,7 @@
                     </button>
                   </span>
                 </div>
+
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Автообновление при запуске Telegram</span>
@@ -920,16 +1123,42 @@
                   />
                   <span class="os-switch" class:on={prefs.autoUpdateTrackingFilter} aria-hidden="true"></span>
                 </label>
+
+                <details class="pref-details" open={isSearching || prefs.linkGuardAllowlist.length > 0}>
+                  <summary class="pref-details-summary">
+                    <span>Разрешённые домены ({prefs.linkGuardAllowlist.length})</span>
+                  </summary>
+                  <div class="pref-stack compact-stack">
+                    {#if prefs.linkGuardAllowlist.length > 0}
+                      <div class="chip-row">
+                        {#each prefs.linkGuardAllowlist as host (host)}
+                          <button
+                            type="button"
+                            class="chip-pill"
+                            title="Удалить домен из разрешённых"
+                            use:squish={{ dragPull: true, scale: 0.94 }}
+                            onclick={() => removeLinkGuardAllowlist(host)}
+                          >
+                            <span>{host}</span>
+                            <Icon name="close" size={14} />
+                          </button>
+                        {/each}
+                      </div>
+                    {:else}
+                      <span class="pref-note">Список разрешённых доменов пуст.</span>
+                    {/if}
+                  </div>
+                </details>
               </div>
             </div>
 
             <div class="stage-section">
-              <h3 class="group-title">AdBlock (Фильтр рекламы в каналах)</h3>
+              <h3 class="group-title">AdBlock и реестр мошенников</h3>
               <div class="card-group">
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Скрывать рекламные посты в каналах</span>
-                    <span class="pref-note">Определяет промо-посты по ключевым словам, хештегам и рекламным ссылкам.</span>
+                    <span class="pref-note">Фильтрация по ключевым словам, хештегам и рекламным ссылкам.</span>
                   </span>
                   <input
                     type="checkbox"
@@ -943,116 +1172,49 @@
                   <span class="os-switch" class:on={prefs.adBlockEnabled} aria-hidden="true"></span>
                 </label>
 
-                <div class="pref-stack">
-                  <label for="adblock-keywords" class="pref-title">Ключевые слова фильтра</label>
-                  <textarea
-                    id="adblock-keywords"
-                    class="flex-textarea"
-                    rows="3"
-                    value={prefs.adBlockKeywords}
-                    placeholder="#реклама, erid:, промокод…"
-                    oninput={(event) => {
-                      prefs.adBlockKeywords = event.currentTarget.value;
-                      saveSettings();
-                    }}
-                  ></textarea>
-                  <span class="pref-note">Через запятую или с новой строки.</span>
-                </div>
+                <details class="pref-details" open={isSearching || prefs.adBlockEnabled}>
+                  <summary class="pref-details-summary">
+                    <span>Ключевые слова и белый список ({prefs.adBlockWhitelist.length})</span>
+                  </summary>
+                  <div class="pref-stack compact-stack">
+                    <label for="adblock-keywords" class="pref-title">Ключевые слова фильтра</label>
+                    <textarea
+                      id="adblock-keywords"
+                      class="flex-textarea"
+                      rows="2"
+                      value={prefs.adBlockKeywords}
+                      placeholder="#реклама, erid:, промокод…"
+                      oninput={(event) => {
+                        prefs.adBlockKeywords = event.currentTarget.value;
+                        saveSettings();
+                      }}
+                    ></textarea>
+                    <span class="pref-title">Белый список каналов</span>
+                    {#if prefs.adBlockWhitelist.length > 0}
+                      <div class="chip-row">
+                        {#each prefs.adBlockWhitelist as peerId (peerId)}
+                          <button
+                            type="button"
+                            class="chip-pill"
+                            title="Удалить из белого списка"
+                            use:squish={{ dragPull: true, scale: 0.94 }}
+                            onclick={() => removeAdBlockWhitelist(peerId)}
+                          >
+                            <span>Канал {peerId}</span>
+                            <Icon name="close" size={14} />
+                          </button>
+                        {/each}
+                      </div>
+                    {:else}
+                      <span class="pref-note">Белый список пуст.</span>
+                    {/if}
+                  </div>
+                </details>
 
-                <div class="pref-stack">
-                  <span class="pref-title">Белый список каналов</span>
-                  {#if prefs.adBlockWhitelist.length > 0}
-                    <div class="chip-row">
-                      {#each prefs.adBlockWhitelist as peerId (peerId)}
-                        <button
-                          type="button"
-                          class="chip-pill"
-                          title="Удалить из белого списка"
-                          use:squish={{ dragPull: true, scale: 0.94 }}
-                          onclick={() => removeAdBlockWhitelist(peerId)}
-                        >
-                          <span>Канал {peerId}</span>
-                          <Icon name="close" size={14} />
-                        </button>
-                      {/each}
-                    </div>
-                  {:else}
-                    <span class="pref-note">Список пуст — добавьте каналы вручную или управляйте фильтром здесь.</span>
-                  {/if}
-                </div>
-              </div>
-            </div>
-
-            <div class="stage-section">
-              <h3 class="group-title">Link Guard (Защита ссылок)</h3>
-              <div class="card-group">
-                <label class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Режим проверки ссылок</span>
-                    <span class="pref-note">Предупреждает о подозрительных доменах, подмене символов и сокращателях.</span>
-                  </span>
-                  <select
-                    class="os-select"
-                    value={prefs.linkGuardMode}
-                    onchange={(event) => {
-                      prefs.linkGuardMode = event.currentTarget.value as LinkGuardMode;
-                      saveSettings();
-                    }}
-                  >
-                    <option value="off">Выкл</option>
-                    <option value="warn">Предупреждать</option>
-                    <option value="strict">Строгий</option>
-                  </select>
-                </label>
-
-                <label class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Очищать ссылки перед отправкой</span>
-                    <span class="pref-note">Удаляет параметры отслеживания (utm, fbclid и др.) из исходящих сообщений.</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.cleanUrlsOnSend}
-                    onchange={(event) => {
-                      prefs.cleanUrlsOnSend = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.cleanUrlsOnSend} aria-hidden="true"></span>
-                </label>
-
-                <div class="pref-stack">
-                  <span class="pref-title">Разрешённые домены</span>
-                  {#if prefs.linkGuardAllowlist.length > 0}
-                    <div class="chip-row">
-                      {#each prefs.linkGuardAllowlist as host (host)}
-                        <button
-                          type="button"
-                          class="chip-pill"
-                          title="Удалить домен из разрешённых"
-                          use:squish={{ dragPull: true, scale: 0.94 }}
-                          onclick={() => removeLinkGuardAllowlist(host)}
-                        >
-                          <span>{host}</span>
-                          <Icon name="close" size={14} />
-                        </button>
-                      {/each}
-                    </div>
-                  {:else}
-                    <span class="pref-note">Список разрешённых доменов пуст.</span>
-                  {/if}
-                </div>
-              </div>
-            </div>
-
-            <div class="stage-section">
-              <h3 class="group-title">Метки и реестр мошенников</h3>
-              <div class="card-group">
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Проверять локальную базу мошенников</span>
-                    <span class="pref-note">Проверка выполняется локально без фоновых запросов в сеть.</span>
+                    <span class="pref-note">Проверка выполняется оффлайн без запросов в сеть.</span>
                   </span>
                   <input
                     type="checkbox"
@@ -1075,7 +1237,7 @@
                       {#if scamStatus}
                         <span class="pref-note">{scamStatus}</span>
                       {:else}
-                        <span class="pref-note">Импортируйте JSON-реестр для оффлайн-проверки аккаунтов и каналов.</span>
+                        <span class="pref-note">Импорт JSON-реестра для оффлайн-проверки аккаунтов и каналов.</span>
                       {/if}
                     </span>
                     <span class="pref-actions">
@@ -1121,6 +1283,7 @@
                 data-atm={prefs.atmosphere}
                 data-accent={prefs.accentPalette}
                 style:--bubble-radius={previewBubbleRadius}
+                style:--stage-accent={prefs.accentPalette === "custom" ? prefs.customAccentColor : undefined}
                 bind:this={stageEl}
               >
                 <svg class="wave-bg" viewBox="0 0 380 148" preserveAspectRatio="none" aria-hidden="true">
@@ -1144,7 +1307,25 @@
                     fill="url(#hub-wave-b)"
                     opacity="0.72"
                   />
+                  <g opacity="0.22" stroke="currentColor" stroke-width="1.5">
+                    <line x1="36" y1="0" x2="36" y2="148" />
+                    <line x1="72" y1="0" x2="72" y2="148" />
+                    <line x1="108" y1="0" x2="108" y2="148" />
+                    <line x1="144" y1="0" x2="144" y2="148" />
+                    <line x1="180" y1="0" x2="180" y2="148" />
+                    <line x1="216" y1="0" x2="216" y2="148" />
+                    <line x1="252" y1="0" x2="252" y2="148" />
+                    <line x1="288" y1="0" x2="288" y2="148" />
+                    <line x1="324" y1="0" x2="324" y2="148" />
+                    <line x1="360" y1="0" x2="360" y2="148" />
+                  </g>
+                  <circle cx="96" cy="52" r="22" fill="var(--wave-a1)" opacity="0.45" />
+                  <circle cx="268" cy="48" r="26" fill="var(--wave-b1)" opacity="0.4" />
                 </svg>
+                <div class="preview-backdrop-lines" aria-hidden="true">
+                  <span>OXIGRAM · LIQUID GLASS 2.0</span>
+                  <span>Преломление Снелла · Хроматическая дисперсия</span>
+                </div>
                 <span class="preview-hint">Перетащите кристаллы</span>
 
                 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -1158,31 +1339,13 @@
                 >
                   <div
                     class="crystal-capsule glass-surface"
-                    use:liquidGlass={{ radius: 22, tier: "capsule" }}
+                    data-glow-active={activeDrag?.target === "capsule" ? "true" : undefined}
+                    use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}
                     use:squish={{ scale: 0.96 }}
                   >
-                    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-                      <path
-                        d="M12 20.5s-7.5-4.6-9.4-9.1C1.1 7.8 3.6 4.5 7.2 4.5c2 0 3.7 1 4.8 2.6 1.1-1.6 2.8-2.6 4.8-2.6 3.6 0 6.1 3.3 4.6 6.9-1.9 4.5-9.4 9.1-9.4 9.1z"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.8"
-                        stroke-linejoin="round"
-                      />
-                    </svg>
-                    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-                      <path
-                        d="M4 20h4l10.5-10.5a2 2 0 0 0-2.8-2.8L5.2 17.2 4 20z"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.8"
-                        stroke-linejoin="round"
-                      />
-                    </svg>
-                    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-                      <circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8" />
-                      <path d="M16 16l4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-                    </svg>
+                    <Icon name="heart" size={16} strokeWidth={1.8} />
+                    <Icon name="edit" size={16} strokeWidth={1.8} />
+                    <Icon name="search" size={16} strokeWidth={1.8} />
                   </div>
                 </div>
 
@@ -1197,19 +1360,11 @@
                 >
                   <div
                     class="crystal-orb glass-surface"
+                    data-glow-active={activeDrag?.target === "orb" ? "true" : undefined}
                     use:liquidGlass={{ radius: 22, tier: "orb", chromatic: true }}
                     use:squish={{ scale: 0.94 }}
                   >
-                    <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
-                      <path
-                        d="M3.5 11.5l16.5-7-4.5 16-4.2-5.3-5.3-3.7h-.5zm7.8 3.7l8.7-10.7"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.8"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      />
-                    </svg>
+                    <Icon name="send" size={17} strokeWidth={1.8} />
                   </div>
                 </div>
               </div>
@@ -1281,6 +1436,54 @@
             </div>
 
             <div class="stage-section">
+              <div class="card-group" class:dimmed={!prefs.highQuality}>
+                <div class="pref-stack">
+                  <div class="range-head">
+                    <label for="glass-transparency-pct" class="pref-title">Прозрачность стекла</label>
+                    <span class="text-scale-meta">
+                      <span class="pref-note">{prefs.glassTransparency}%</span>
+                      <button
+                        type="button"
+                        class="ghost compact-reset"
+                        disabled={!prefs.highQuality || prefs.glassTransparency === 65}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
+                        onclick={() => setGlassTransparency(65)}
+                      >
+                        Сброс
+                      </button>
+                    </span>
+                  </div>
+                  <input
+                    id="glass-transparency-pct"
+                    class="os-range"
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="1"
+                    disabled={!prefs.highQuality}
+                    value={prefs.glassTransparency}
+                    oninput={(event) => setGlassTransparency(Number(event.currentTarget.value), false)}
+                    onchange={(event) => setGlassTransparency(Number(event.currentTarget.value), true)}
+                  />
+                  <div class="chip-row">
+                    {#each [20, 50, 65, 85, 100] as pct (pct)}
+                      <button
+                        type="button"
+                        class="chip-pill"
+                        class:on={prefs.glassTransparency === pct}
+                        disabled={!prefs.highQuality}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
+                        onclick={() => setGlassTransparency(pct)}
+                      >
+                        {pct}%
+                      </button>
+                    {/each}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="stage-section">
               <h3 class="group-title">Атмосфера фона</h3>
               <div class="atm-group" role="radiogroup" aria-label="Атмосфера фона">
                 {#each ATMOSPHERES as atm (atm.id)}
@@ -1321,27 +1524,195 @@
                     <span class="palette-label">{p.label}</span>
                   </button>
                 {/each}
+                <button
+                  type="button"
+                  class="palette-swatch"
+                  class:on={prefs.accentPalette === "custom"}
+                  aria-pressed={prefs.accentPalette === "custom"}
+                  use:squish={{ scale: 0.92 }}
+                  onclick={() => {
+                    prefs.accentPalette = "custom";
+                    commitVisual();
+                  }}
+                >
+                  <span
+                    class="palette-dot custom-dot"
+                    style:background={prefs.accentPalette === "custom" ? prefs.customAccentColor : undefined}
+                    aria-hidden="true"
+                  ></span>
+                  <span class="palette-label">Свой цвет</span>
+                </button>
               </div>
+              {#if prefs.accentPalette === "custom"}
+                <div class="custom-palette-bar">
+                  <label class="custom-color-pick" aria-label="Палитра своего цвета">
+                    <input
+                      id="custom-accent-color"
+                      type="color"
+                      value={prefs.customAccentColor}
+                      aria-label="Выбрать свой цвет акцента"
+                      oninput={(e) => setCustomAccentColor(e.currentTarget.value, false)}
+                      onchange={(e) => setCustomAccentColor(e.currentTarget.value, true)}
+                    />
+                    <span class="custom-color-chip" style:background={prefs.customAccentColor} aria-hidden="true"></span>
+                  </label>
+                  <input
+                    type="text"
+                    class="custom-hex-input"
+                    value={customHexDraft}
+                    maxlength="7"
+                    spellcheck="false"
+                    aria-label="HEX цвет акцента"
+                    oninput={(e) => handleCustomHexInput(e.currentTarget.value)}
+                    onblur={() => (customHexDraft = prefs.customAccentColor)}
+                  />
+                  <div class="custom-quick-row">
+                    {#each CUSTOM_QUICK_COLORS as hex (hex)}
+                      <button
+                        type="button"
+                        class="custom-quick-dot"
+                        class:on={prefs.customAccentColor === hex}
+                        style:background={hex}
+                        aria-label={`Цвет ${hex}`}
+                        onclick={() => setCustomAccentColor(hex, true)}
+                      ></button>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
             </div>
 
             <div class="stage-section">
-              <h3 class="group-title">Стиль пузырей</h3>
-              <div class="segmented segmented-full" role="radiogroup" aria-label="Стиль пузырей">
-                {#each BUBBLE_RADIUS_OPTIONS as opt (opt.id)}
+              <h3 class="group-title">Набор иконок</h3>
+              <div class="icon-pack-grid" role="radiogroup" aria-label="Набор иконок">
+                {#each ICON_PACK_OPTIONS as pack (pack.id)}
                   <button
                     type="button"
                     role="radio"
-                    aria-checked={prefs.bubbleRadius === opt.id}
-                    class:on={prefs.bubbleRadius === opt.id}
-                    use:squish={{ scale: 0.96 }}
+                    aria-checked={prefs.iconPack === pack.id}
+                    class="icon-pack-card"
+                    class:on={prefs.iconPack === pack.id}
                     onclick={() => {
-                      prefs.bubbleRadius = opt.id;
+                      prefs.iconPack = pack.id;
                       commitVisual();
                     }}
                   >
-                    {opt.label}
+                    <div class="icon-pack-preview" aria-hidden="true">
+                      {#each ["settings", "search", "chat", "heart"] as const as sampleName (sampleName)}
+                        {@const sampleUrl = packIconUrl(pack.id, sampleName)}
+                        {#if sampleUrl}
+                          <span
+                            class="icon-pack-sample ox-icon-pack"
+                            class:pixelated={pack.id === "upixel"}
+                            style:--ox-icon-url={`url("${sampleUrl}")`}
+                          ></span>
+                        {:else}
+                          <Icon name={sampleName} size={16} strokeWidth={1.8} />
+                        {/if}
+                      {/each}
+                    </div>
+                    <span class="icon-pack-title">{pack.label}</span>
+                    <span class="icon-pack-note">{pack.caption}</span>
                   </button>
                 {/each}
+              </div>
+              <div class="card-group">
+                <div class="pref-row wrap">
+                  <span class="pref-copy">
+                    <span class="pref-title">Оттенок иконок</span>
+                  </span>
+                  <div class="segmented" role="radiogroup" aria-label="Оттенок иконок">
+                    {#each ICON_TINT_OPTIONS as opt (opt.id)}
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={prefs.iconTint === opt.id}
+                        class:on={prefs.iconTint === opt.id}
+                        use:squish={{ scale: 0.96 }}
+                        onclick={() => {
+                          prefs.iconTint = opt.id;
+                          commitVisual();
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    {/each}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {#if isWindowsDesktop()}
+              <div class="stage-section">
+                <h3 class="group-title">Значок Windows</h3>
+                <p class="dim hint" style="margin: 0 0 8px;">
+                  Значок окна и трея Windows; «По набору» синхронизируется с выбранным набором иконок.
+                </p>
+                <div class="desktop-icon-grid" role="radiogroup" aria-label="Форма значка Windows">
+                  {#each desktopIcons as icon (icon.id)}
+                    <button
+                      type="button"
+                      role="radio"
+                      class="icon-pack-card desktop-icon-option"
+                      class:on={prefs.desktopIcon === icon.id}
+                      aria-checked={prefs.desktopIcon === icon.id}
+                      onclick={() => {
+                        prefs.desktopIcon = icon.id;
+                        commitVisual();
+                      }}
+                    >
+                      <img src={desktopIconImages[resolveDesktopIcon(icon.id, prefs.iconPack)]} width="32" height="32" alt="" />
+                      <span class="icon-pack-title">{icon.name}</span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <div class="stage-section">
+              <h3 class="group-title">Стиль пузырей</h3>
+              <div class="card-group">
+                <div class="pref-stack">
+                  <div class="range-head">
+                    <label for="bubble-radius-pct" class="pref-title">Скругление пузырей</label>
+                    <span class="text-scale-meta">
+                      <span class="pref-note">{prefs.bubbleRadiusPct}% · {bubblePctToPx(prefs.bubbleRadiusPct).outer}px</span>
+                      <button
+                        type="button"
+                        class="ghost compact-reset"
+                        disabled={prefs.bubbleRadiusPct === 70}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
+                        onclick={() => setBubbleRadiusPct(70)}
+                      >
+                        Сброс
+                      </button>
+                    </span>
+                  </div>
+                  <input
+                    id="bubble-radius-pct"
+                    class="os-range"
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="1"
+                    value={prefs.bubbleRadiusPct}
+                    oninput={(event) => setBubbleRadiusPct(Number(event.currentTarget.value), false)}
+                    onchange={(event) => setBubbleRadiusPct(Number(event.currentTarget.value), true)}
+                  />
+                  <div class="chip-row">
+                    {#each BUBBLE_RADIUS_PRESETS as opt (opt.pct)}
+                      <button
+                        type="button"
+                        class="chip-pill"
+                        class:on={prefs.bubbleRadiusPct === opt.pct}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
+                        onclick={() => setBubbleRadiusPct(opt.pct)}
+                      >
+                        {opt.label}
+                      </button>
+                    {/each}
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -1384,7 +1755,8 @@
                     max="200"
                     step="1"
                     value={prefs.textScalePct}
-                    oninput={(event) => setTextScalePct(Number(event.currentTarget.value))}
+                    oninput={(event) => setTextScalePct(Number(event.currentTarget.value), false)}
+                    onchange={(event) => setTextScalePct(Number(event.currentTarget.value), true)}
                   />
                   <div class="chip-row">
                     {#each [75, 100, 125, 150, 200] as pct (pct)}
@@ -1427,39 +1799,41 @@
                   <span class="os-switch" class:on={prefs.neuralTyping.enabled} aria-hidden="true"></span>
                 </label>
 
-                <label class="pref-row" class:dimmed={!prefs.neuralTyping.enabled}>
-                  <span class="pref-copy">
-                    <span class="pref-title">Для собеседников (кто пишет)</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    disabled={!prefs.neuralTyping.enabled}
-                    checked={prefs.neuralTyping.animateIncoming}
-                    onchange={(event) => {
-                      prefs.neuralTyping = { ...prefs.neuralTyping, animateIncoming: event.currentTarget.checked };
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.neuralTyping.animateIncoming} aria-hidden="true"></span>
-                </label>
+                <div class="pref-grid-2">
+                  <label class="pref-row compact" class:dimmed={!prefs.neuralTyping.enabled}>
+                    <span class="pref-copy">
+                      <span class="pref-title">Для собеседников (кто пишет)</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      disabled={!prefs.neuralTyping.enabled}
+                      checked={prefs.neuralTyping.animateIncoming}
+                      onchange={(event) => {
+                        prefs.neuralTyping = { ...prefs.neuralTyping, animateIncoming: event.currentTarget.checked };
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.neuralTyping.animateIncoming} aria-hidden="true"></span>
+                  </label>
 
-                <label class="pref-row" class:dimmed={!prefs.neuralTyping.enabled}>
-                  <span class="pref-copy">
-                    <span class="pref-title">Для вас (ваши сообщения)</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    disabled={!prefs.neuralTyping.enabled}
-                    checked={prefs.neuralTyping.animateOutgoing}
-                    onchange={(event) => {
-                      prefs.neuralTyping = { ...prefs.neuralTyping, animateOutgoing: event.currentTarget.checked };
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.neuralTyping.animateOutgoing} aria-hidden="true"></span>
-                </label>
+                  <label class="pref-row compact" class:dimmed={!prefs.neuralTyping.enabled}>
+                    <span class="pref-copy">
+                      <span class="pref-title">Для вас (ваши сообщения)</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      disabled={!prefs.neuralTyping.enabled}
+                      checked={prefs.neuralTyping.animateOutgoing}
+                      onchange={(event) => {
+                        prefs.neuralTyping = { ...prefs.neuralTyping, animateOutgoing: event.currentTarget.checked };
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.neuralTyping.animateOutgoing} aria-hidden="true"></span>
+                  </label>
+                </div>
 
                 <div class="pref-stack">
                   <span class="pref-title">
@@ -1480,126 +1854,127 @@
                   </div>
                 </div>
 
-                <div class="pref-stack">
-                  <div class="range-head">
-                    <label for="neural-cps" class="pref-title">Скорость печати</label>
-                    <span class="pref-note">{prefs.neuralTyping.cps} симв/с</span>
+                <div class="pref-grid-2">
+                  <div class="pref-stack">
+                    <div class="range-head">
+                      <label for="neural-cps" class="pref-title">Скорость печати</label>
+                      <span class="pref-note">{prefs.neuralTyping.cps} симв/с</span>
+                    </div>
+                    <input
+                      id="neural-cps"
+                      class="os-range"
+                      type="range"
+                      min="15"
+                      max="120"
+                      step="1"
+                      value={prefs.neuralTyping.cps}
+                      oninput={(event) => updateNeural({ cps: Number(event.currentTarget.value) })}
+                    />
                   </div>
-                  <input
-                    id="neural-cps"
-                    class="os-range"
-                    type="range"
-                    min="15"
-                    max="120"
-                    step="1"
-                    value={prefs.neuralTyping.cps}
-                    oninput={(event) => updateNeural({ cps: Number(event.currentTarget.value) })}
-                  />
+
+                  <div class="pref-stack">
+                    <div class="range-head">
+                      <label for="neural-glow" class="pref-title">Свечение (Ink Bloom)</label>
+                      <span class="pref-note">{Math.round(prefs.neuralTyping.glow * 100)}%</span>
+                    </div>
+                    <input
+                      id="neural-glow"
+                      class="os-range"
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      value={prefs.neuralTyping.glow}
+                      oninput={(event) => updateNeural({ glow: Number(event.currentTarget.value) })}
+                    />
+                  </div>
                 </div>
 
-                <div class="pref-row wrap">
+                <div class="pref-row wrap compact">
                   <span class="pref-copy">
-                    <span class="pref-title">Курсор</span>
+                    <span class="pref-title">Курсор и цвет</span>
                   </span>
-                  <div class="chip-row">
-                    {#each [["orb", "Сфера"], ["bar", "Черта"], ["underline", "Линия"], ["dot", "Точка"], ["none", "Нет"]] as [style, label] (style)}
-                      <button
-                        type="button"
-                        class="chip-pill"
-                        class:on={prefs.neuralTyping.cursorStyle === style}
-                        use:squish={{ dragPull: true, scale: 0.94 }}
-                        onclick={() => updateNeural({ cursorStyle: style as NeuralCursorStyle })}
-                      >
-                        {label}
-                      </button>
-                    {/each}
+                  <div class="neural-cursor-bar">
+                    <div class="chip-row">
+                      {#each [["orb", "Сфера"], ["bar", "Черта"], ["underline", "Линия"], ["dot", "Точка"], ["none", "Нет"]] as [style, label] (style)}
+                        <button
+                          type="button"
+                          class="chip-pill"
+                          class:on={prefs.neuralTyping.cursorStyle === style}
+                          use:squish={{ dragPull: true, scale: 0.94 }}
+                          onclick={() => updateNeural({ cursorStyle: style as NeuralCursorStyle })}
+                        >
+                          {label}
+                        </button>
+                      {/each}
+                    </div>
+                    <select
+                      class="os-select compact-select"
+                      aria-label="Цвет свечения"
+                      value={prefs.neuralTyping.glowColor}
+                      onchange={(event) => updateNeural({ glowColor: event.currentTarget.value as NeuralGlowColor })}
+                    >
+                      <option value="iridescent">Иридесцентный</option>
+                      <option value="accent">Акцент темы</option>
+                      <option value="cyan">Бирюзовый</option>
+                      <option value="violet">Фиолетовый</option>
+                    </select>
                   </div>
                 </div>
 
-                <div class="pref-stack">
-                  <div class="range-head">
-                    <label for="neural-glow" class="pref-title">Свечение (Ink Bloom)</label>
-                    <span class="pref-note">{Math.round(prefs.neuralTyping.glow * 100)}%</span>
-                  </div>
-                  <input
-                    id="neural-glow"
-                    class="os-range"
-                    type="range"
-                    min="0"
-                    max="1"
-                    step="0.05"
-                    value={prefs.neuralTyping.glow}
-                    oninput={(event) => updateNeural({ glow: Number(event.currentTarget.value) })}
-                  />
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Плавный рост пузыря</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.neuralTyping.growBubble}
+                      onchange={(event) => updateNeural({ growBubble: event.currentTarget.checked })}
+                    />
+                    <span class="os-switch" class:on={prefs.neuralTyping.growBubble} aria-hidden="true"></span>
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Эффект расшифровки</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.neuralTyping.scramble}
+                      onchange={(event) => updateNeural({ scramble: event.currentTarget.checked })}
+                    />
+                    <span class="os-switch" class:on={prefs.neuralTyping.scramble} aria-hidden="true"></span>
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Проявлять по словам</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.neuralTyping.byWords}
+                      onchange={(event) => updateNeural({ byWords: event.currentTarget.checked })}
+                    />
+                    <span class="os-switch" class:on={prefs.neuralTyping.byWords} aria-hidden="true"></span>
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Только в личных чатах</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.neuralTyping.onlyPrivate}
+                      onchange={(event) => updateNeural({ onlyPrivate: event.currentTarget.checked })}
+                    />
+                    <span class="os-switch" class:on={prefs.neuralTyping.onlyPrivate} aria-hidden="true"></span>
+                  </label>
                 </div>
-
-                <label class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Цвет свечения</span>
-                  </span>
-                  <select
-                    class="os-select"
-                    value={prefs.neuralTyping.glowColor}
-                    onchange={(event) => updateNeural({ glowColor: event.currentTarget.value as NeuralGlowColor })}
-                  >
-                    <option value="iridescent">Иридесцентный</option>
-                    <option value="accent">Акцент темы</option>
-                    <option value="cyan">Бирюзовый</option>
-                    <option value="violet">Фиолетовый</option>
-                  </select>
-                </label>
-
-                <label class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Плавный рост пузыря</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.neuralTyping.growBubble}
-                    onchange={(event) => updateNeural({ growBubble: event.currentTarget.checked })}
-                  />
-                  <span class="os-switch" class:on={prefs.neuralTyping.growBubble} aria-hidden="true"></span>
-                </label>
-
-                <label class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Эффект расшифровки (Scramble)</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.neuralTyping.scramble}
-                    onchange={(event) => updateNeural({ scramble: event.currentTarget.checked })}
-                  />
-                  <span class="os-switch" class:on={prefs.neuralTyping.scramble} aria-hidden="true"></span>
-                </label>
-
-                <label class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Проявлять по словам</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.neuralTyping.byWords}
-                    onchange={(event) => updateNeural({ byWords: event.currentTarget.checked })}
-                  />
-                  <span class="os-switch" class:on={prefs.neuralTyping.byWords} aria-hidden="true"></span>
-                </label>
-
-                <label class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Только в личных чатах</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.neuralTyping.onlyPrivate}
-                    onchange={(event) => updateNeural({ onlyPrivate: event.currentTarget.checked })}
-                  />
-                  <span class="os-switch" class:on={prefs.neuralTyping.onlyPrivate} aria-hidden="true"></span>
-                </label>
               </div>
             </div>
           {/if}
@@ -1654,6 +2029,7 @@
                     <span class="wire-list">
                       <span class="wire-row"></span>
                       <span class="wire-row short"></span>
+                      <span class="wire-row"></span>
                     </span>
                   </span>
                   <span class="layout-title">Сверху · Капсула</span>
@@ -2042,12 +2418,12 @@
             </div>
 
             <div class="stage-section">
-              <h3 class="group-title">Отмена отправки (Undo)</h3>
+              <h3 class="group-title">Отмена отправки</h3>
               <div class="card-group">
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Включить отмену отправки</span>
-                    <span class="pref-note">Даёт время отменить сообщение перед или сразу после отправки.</span>
+                    <span class="pref-note">Показывает кнопку отмены при отправке текста.</span>
                   </span>
                   <input
                     type="checkbox"
@@ -2061,19 +2437,21 @@
                   <span class="os-switch" class:on={prefs.undoSendEnabled} aria-hidden="true"></span>
                 </label>
 
-                <div class="pref-stack">
+                <div class="pref-stack undo-options" class:dimmed={!prefs.undoSendEnabled}>
                   <div class="range-head">
                     <label for="undo-send-sec" class="pref-title">Время на отмену</label>
-                    <span class="pref-note">{prefs.undoSendSeconds} с</span>
+                    <output for="undo-send-sec" class="undo-duration" aria-live="off">{prefs.undoSendSeconds} с</output>
                   </div>
                   <input
                     id="undo-send-sec"
-                    class="os-range"
+                    class="os-range undo-range"
                     type="range"
                     min="1"
                     max="60"
                     step="1"
                     value={prefs.undoSendSeconds}
+                    disabled={!prefs.undoSendEnabled}
+                    style:--undo-progress={`${((prefs.undoSendSeconds - 1) / 59) * 100}%`}
                     oninput={(event) => {
                       prefs.undoSendSeconds = Math.max(1, Math.min(60, Number(event.currentTarget.value) || 5));
                       saveSettings();
@@ -2081,38 +2459,55 @@
                   />
                 </div>
 
-                <div class="pref-row wrap">
-                  <span class="pref-copy">
-                    <span class="pref-title">Режим работы</span>
-                  </span>
-                  <div class="segmented" role="radiogroup" aria-label="Режим отмены отправки">
-                    {#each [["delayed", "Задержка"], ["revoke", "Удаление"]] as [modeVal, label] (modeVal)}
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={prefs.undoSendMode === modeVal}
-                        class:on={prefs.undoSendMode === modeVal}
-                        use:squish={{ dragPull: true, scale: 0.94 }}
-                        onclick={() => {
-                          prefs.undoSendMode = modeVal as UndoSendMode;
-                          saveSettings();
-                        }}
-                      >
-                        {label}
-                      </button>
+                <div class="pref-stack undo-options" class:dimmed={!prefs.undoSendEnabled}>
+                  <span id="undo-send-mode-label" class="pref-title">Режим отмены</span>
+                  <div class="segmented undo-modes" role="radiogroup" aria-labelledby="undo-send-mode-label" aria-describedby="undo-send-mode-note">
+                    {#each [["delayed", "До отправки"], ["revoke", "После отправки"]] as [modeVal, label] (modeVal)}
+                      <label class="undo-mode-option">
+                        <input
+                          type="radio"
+                          name="undo-send-mode"
+                          class="sr-only-input"
+                          disabled={!prefs.undoSendEnabled}
+                          checked={prefs.undoSendMode === modeVal}
+                          onchange={() => {
+                            prefs.undoSendMode = modeVal as UndoSendMode;
+                            saveSettings();
+                          }}
+                        />
+                        <span>{label}</span>
+                      </label>
                     {/each}
                   </div>
+                  <span id="undo-send-mode-note" class="pref-note">
+                    {prefs.undoSendMode === "delayed"
+                      ? "Сообщение отправится, когда закончится отсчёт."
+                      : "Сообщение отправится сразу. Пока идёт отсчёт, его можно удалить у всех."}
+                  </span>
                 </div>
               </div>
             </div>
 
             <div class="stage-section">
-              <h3 class="group-title">Умный авто-архив</h3>
+              <div class="privacy-head-bar">
+                <h3 class="group-title">Умный авто-архив</h3>
+                <button
+                  type="button"
+                  class="ghost"
+                  use:squish={{ dragPull: true, scale: 0.94 }}
+                  onclick={triggerAutoArchive}
+                  disabled={autoArchiveRunning || !onrunautoarchive}
+                >
+                  {autoArchiveRunning ? "Архивация…" : "Архивировать сейчас"}
+                </button>
+              </div>
               <div class="card-group">
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Автоматический архив</span>
-                    <span class="pref-note">Периодически убирает неактивные и беззвучные чаты в архив.</span>
+                    <span class="pref-note">
+                      {autoArchiveSummary || "Периодически убирает неактивные и беззвучные чаты в архив."}
+                    </span>
                   </span>
                   <input
                     type="checkbox"
@@ -2126,108 +2521,142 @@
                   <span class="os-switch" class:on={prefs.autoArchiveEnabled} aria-hidden="true"></span>
                 </label>
 
-                <label class="pref-row">
-                  <span class="pref-copy"><span class="pref-title">Беззвучные чаты</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.autoArchiveMuted}
-                    onchange={(event) => {
-                      prefs.autoArchiveMuted = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.autoArchiveMuted} aria-hidden="true"></span>
-                </label>
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Беззвучные чаты</span></span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.autoArchiveMuted}
+                      onchange={(event) => {
+                        prefs.autoArchiveMuted = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.autoArchiveMuted} aria-hidden="true"></span>
+                  </label>
 
-                <label class="pref-row">
-                  <span class="pref-copy"><span class="pref-title">Не из контактов</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.autoArchiveNonContacts}
-                    onchange={(event) => {
-                      prefs.autoArchiveNonContacts = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.autoArchiveNonContacts} aria-hidden="true"></span>
-                </label>
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Не из контактов</span></span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.autoArchiveNonContacts}
+                      onchange={(event) => {
+                        prefs.autoArchiveNonContacts = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.autoArchiveNonContacts} aria-hidden="true"></span>
+                  </label>
 
-                <label class="pref-row">
-                  <span class="pref-copy"><span class="pref-title">Боты</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.autoArchiveBots}
-                    onchange={(event) => {
-                      prefs.autoArchiveBots = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.autoArchiveBots} aria-hidden="true"></span>
-                </label>
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Боты</span></span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.autoArchiveBots}
+                      onchange={(event) => {
+                        prefs.autoArchiveBots = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.autoArchiveBots} aria-hidden="true"></span>
+                  </label>
 
-                <label class="pref-row">
-                  <span class="pref-copy"><span class="pref-title">Неактивные чаты</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.autoArchiveInactive}
-                    onchange={(event) => {
-                      prefs.autoArchiveInactive = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.autoArchiveInactive} aria-hidden="true"></span>
-                </label>
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Неактивные чаты</span></span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.autoArchiveInactive}
+                      onchange={(event) => {
+                        prefs.autoArchiveInactive = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.autoArchiveInactive} aria-hidden="true"></span>
+                  </label>
+                </div>
 
-                <label class="pref-row">
-                  <span class="pref-copy">
+                <div class="pref-row compact wrap">
+                  <label class="pref-copy" for="auto-archive-hours">
                     <span class="pref-title">Порог неактивности (часов)</span>
-                  </span>
-                  <input
-                    class="os-number"
-                    type="number"
-                    min="1"
-                    max="2160"
-                    value={prefs.autoArchiveInactiveHours}
-                    onchange={(event) => {
-                      prefs.autoArchiveInactiveHours = Math.max(1, Math.min(2160, Number(event.currentTarget.value) || 168));
-                      saveSettings();
-                    }}
-                  />
-                </label>
+                  </label>
+                  <div class="archive-inline-hours">
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:on={prefs.autoArchiveInactiveHours === 24}
+                      onclick={() => {
+                        prefs.autoArchiveInactiveHours = 24;
+                        saveSettings();
+                      }}
+                    >24ч</button>
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:on={prefs.autoArchiveInactiveHours === 168}
+                      onclick={() => {
+                        prefs.autoArchiveInactiveHours = 168;
+                        saveSettings();
+                      }}
+                    >7д</button>
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:on={prefs.autoArchiveInactiveHours === 720}
+                      onclick={() => {
+                        prefs.autoArchiveInactiveHours = 720;
+                        saveSettings();
+                      }}
+                    >30д</button>
+                    <input
+                      id="auto-archive-hours"
+                      class="os-number"
+                      type="number"
+                      min="1"
+                      max="2160"
+                      value={prefs.autoArchiveInactiveHours}
+                      onchange={(event) => {
+                        prefs.autoArchiveInactiveHours = Math.max(1, Math.min(2160, Number(event.currentTarget.value) || 168));
+                        saveSettings();
+                      }}
+                    />
+                  </div>
+                </div>
 
-                <label class="pref-row">
-                  <span class="pref-copy"><span class="pref-title">Не трогать закреплённые</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.autoArchiveSkipPinned}
-                    onchange={(event) => {
-                      prefs.autoArchiveSkipPinned = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.autoArchiveSkipPinned} aria-hidden="true"></span>
-                </label>
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Не трогать закреплённые</span></span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.autoArchiveSkipPinned}
+                      onchange={(event) => {
+                        prefs.autoArchiveSkipPinned = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.autoArchiveSkipPinned} aria-hidden="true"></span>
+                  </label>
 
-                <label class="pref-row">
-                  <span class="pref-copy"><span class="pref-title">Не трогать с непрочитанными</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.autoArchiveSkipUnread}
-                    onchange={(event) => {
-                      prefs.autoArchiveSkipUnread = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.autoArchiveSkipUnread} aria-hidden="true"></span>
-                </label>
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Не трогать с непрочитанными</span></span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.autoArchiveSkipUnread}
+                      onchange={(event) => {
+                        prefs.autoArchiveSkipUnread = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.autoArchiveSkipUnread} aria-hidden="true"></span>
+                  </label>
+                </div>
 
-                <label class="pref-row">
+                <label class="pref-row compact">
                   <span class="pref-copy"><span class="pref-title">Только личные чаты</span></span>
                   <input
                     type="checkbox"
@@ -2240,24 +2669,6 @@
                   />
                   <span class="os-switch" class:on={prefs.autoArchiveOnlyPrivate} aria-hidden="true"></span>
                 </label>
-
-                <div class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Разовая проверка</span>
-                    {#if autoArchiveSummary}
-                      <span class="pref-note">{autoArchiveSummary}</span>
-                    {/if}
-                  </span>
-                  <button
-                    type="button"
-                    class="ghost"
-                    use:squish={{ dragPull: true, scale: 0.94 }}
-                    onclick={triggerAutoArchive}
-                    disabled={autoArchiveRunning || !onrunautoarchive}
-                  >
-                    {autoArchiveRunning ? "Архивация…" : "Архивировать сейчас"}
-                  </button>
-                </div>
               </div>
             </div>
 
@@ -2466,11 +2877,43 @@
                 <Avatar peerId={me.id} photoId={me.photoId} title={me.name} size={46} />
                 <div class="account-meta">
                   <span class="account-title">{me.name}</span>
-                  <span class="pref-note">
-                    {me.username ? `@${me.username}` : ""}{me.username && me.phone ? " · " : ""}{me.phone ? `+${me.phone}` : ""}
-                  </span>
+                  {#if me.username || me.phone}
+                    <div class="account-contact-row">
+                      {#if me.username}
+                        <button
+                          type="button"
+                          class="account-copy-btn"
+                          title="Нажмите, чтобы скопировать юзернейм"
+                          onclick={() => void copyAccountText(`@${me.username}`, "Юзернейм скопирован")}
+                        >
+                          @{me.username}
+                        </button>
+                      {/if}
+                      {#if me.username && me.phone}
+                        <span class="pref-note" aria-hidden="true">·</span>
+                      {/if}
+                      {#if me.phone}
+                        <button
+                          type="button"
+                          class="account-copy-btn account-phone-btn"
+                          class:blurred={!phoneRevealed}
+                          aria-label={phoneRevealed ? "Скопировать номер телефона" : "Показать номер телефона"}
+                          title={phoneRevealed ? "Нажмите ещё раз, чтобы скопировать номер" : "Нажмите, чтобы показать номер"}
+                          onclick={() => {
+                            if (!phoneRevealed) {
+                              phoneRevealed = true;
+                              return;
+                            }
+                            void copyAccountText(`+${me.phone}`, "Номер скопирован");
+                          }}
+                        >
+                          +{me.phone}
+                        </button>
+                      {/if}
+                    </div>
+                  {/if}
                 </div>
-                <span class="version-pill">Oxigram {version || "—"}</span>
+                <span class="version-pill"><Logo size={18} /> Oxigram {version || "—"}</span>
               </div>
               <p class="dim hint" style="margin-top: 8px; margin-bottom: 0;">
                 Ключи API: встроенные ключи Telegram Desktop; свои можно задать после выхода из аккаунта.
@@ -2610,6 +3053,7 @@
     position: absolute;
     inset: 0;
     background: var(--scrim);
+    animation: settings-backdrop-in 170ms ease both;
   }
 
   .settings-hub {
@@ -2624,22 +3068,39 @@
     overflow: hidden;
     border-radius: var(--radius-sheet, 22px);
     color: var(--text);
-    font-size: calc(14px * var(--ui-scale, 1));
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
+    animation: settings-hub-in 220ms var(--ease-out-expo) both;
+  }
+
+  @keyframes settings-backdrop-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  @keyframes settings-hub-in {
+    from {
+      opacity: 0;
+      transform: translateY(10px) scale(0.975);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 
   .hub-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 12px 18px;
-    border-bottom: 1px solid var(--border);
+    gap: 10px;
+    padding: 10px 16px;
+    border-bottom: 1px solid rgb(255 255 255 / 9%);
     flex: none;
   }
 
   .hub-head h2 {
     margin: 0;
-    font-size: calc(18px * var(--ui-scale, 1));
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     flex: none;
   }
@@ -2657,11 +3118,10 @@
   .hub-search-ico {
     position: absolute;
     left: 10px;
-    fill: none;
-    stroke: var(--text-dim);
-    stroke-width: 1.9;
-    stroke-linecap: round;
-    stroke-linejoin: round;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-dim);
     pointer-events: none;
   }
 
@@ -2669,11 +3129,14 @@
     width: 100%;
     padding: 6px 28px 6px 30px;
     border-radius: var(--radius-pill);
-    border: 1px solid var(--contour-edge);
-    background: var(--bg-input);
+    border: 1px solid rgb(255 255 255 / 12%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     font: inherit;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     min-width: 0;
   }
 
@@ -2691,15 +3154,19 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    border: 1px solid rgb(255 255 255 / 10%);
     border-radius: var(--radius-pill);
-    background: transparent;
+    background: rgb(255 255 255 / 6%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%);
     color: var(--text-dim);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
 
   .hub-search-clear:hover {
-    background: var(--bg-hover);
+    background: rgb(255 255 255 / 14%);
+    border-color: rgb(255 255 255 / 20%);
     color: var(--text);
   }
 
@@ -2711,13 +3178,21 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    border: 1px solid rgb(255 255 255 / 10%);
     border-radius: var(--radius-pill);
-    background: transparent;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 6%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 64%, rgb(12 16 24 / 58%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%);
     color: var(--text-dim);
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
 
   .close-btn:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 11%) 0%, rgb(255 255 255 / 3%) 100%),
+      color-mix(in srgb, var(--bg-hover) 78%, rgb(18 23 34 / 70%));
+    border-color: rgb(255 255 255 / 20%);
     color: var(--text);
   }
 
@@ -2736,7 +3211,7 @@
     flex-direction: column;
     gap: 4px;
     padding: 12px 10px;
-    border-right: 1px solid var(--border);
+    border-right: 1px solid rgb(255 255 255 / 9%);
     overflow-y: auto;
   }
 
@@ -2761,7 +3236,7 @@
     border-radius: var(--radius-control, 12px);
     background: transparent;
     color: var(--text-dim);
-    font-size: calc(13.5px * var(--ui-scale, 1));
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     text-align: left;
     transition: color 160ms ease;
@@ -2771,9 +3246,18 @@
     color: var(--text);
   }
 
+  .rail-tab:hover .rail-ico {
+    color: var(--accent);
+  }
+
   .rail-tab.on {
     color: var(--text);
     font-weight: 600;
+  }
+
+  .rail-tab.on .rail-ico {
+    color: var(--accent);
+    filter: var(--icon-accent-glow);
   }
 
   .rail-ico {
@@ -2784,6 +3268,7 @@
     stroke-width: 1.8;
     stroke-linecap: round;
     stroke-linejoin: round;
+    transition: color 160ms ease, filter 160ms ease;
   }
 
   .rail-label {
@@ -2798,13 +3283,13 @@
     min-width: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    padding: 16px 20px 20px;
+    padding: 12px 16px 16px;
   }
 
   .stage-panel {
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 12px;
     min-width: 0;
     animation: stage-enter-y 180ms var(--ease-out-expo) both;
   }
@@ -2838,19 +3323,19 @@
   .stage-section {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
   }
 
   .search-empty {
     margin: 24px 0;
     text-align: center;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .group-title {
     margin: 0;
-    font-size: 12.5px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     letter-spacing: 0.02em;
     color: var(--text-dim);
@@ -2862,18 +3347,23 @@
     flex-direction: column;
     gap: 0;
     min-width: 0;
-    border-radius: 16px;
-    background: var(--bg-input);
-    border: 1px solid var(--contour-edge);
+    border-radius: 14px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 9%),
+      0 4px 14px rgb(0 0 0 / 16%);
     overflow: hidden;
   }
 
   .card-group > * + * {
-    border-top: 1px solid var(--border);
+    border-top: 1px solid rgb(255 255 255 / 8%);
   }
 
   .card-group > .pref-actions {
-    padding: 9px 14px;
+    padding: 8px 12px;
   }
 
   .pref-row {
@@ -2881,12 +3371,16 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 9px 14px;
+    gap: 10px;
+    padding: 7px 12px;
     border-radius: 0;
     background: transparent;
     cursor: pointer;
     min-width: 0;
+  }
+
+  .pref-row.compact {
+    padding: 6px 12px;
   }
 
   .pref-row.wrap {
@@ -2897,15 +3391,136 @@
   .pref-stack {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding: 9px 14px;
+    gap: 5px;
+    padding: 7px 12px;
     border-radius: 0;
     background: transparent;
     min-width: 0;
   }
 
+  .pref-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .pref-grid-2 > :nth-child(2n + 1) {
+    border-right: 1px solid rgb(255 255 255 / 9%);
+  }
+
+  .pref-grid-2 > :nth-child(n + 3) {
+    border-top: 1px solid rgb(255 255 255 / 9%);
+  }
+
+  .privacy-head-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .privacy-presets {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .preset-chip,
+  .mini-chip {
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid rgb(255 255 255 / 12%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(12 16 24 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    color: var(--text-dim);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  .preset-chip:hover,
+  .mini-chip:hover {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: rgb(255 255 255 / 18%);
+    color: var(--text);
+  }
+
+  .preset-chip.on,
+  .mini-chip.on {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 13%) 0%, rgb(255 255 255 / 3%) 50%, rgb(0 0 0 / 8%) 100%),
+      color-mix(in srgb, var(--accent) 22%, rgb(18 23 34 / 78%));
+    border-color: color-mix(in srgb, var(--accent) 52%, rgb(255 255 255 / 28%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 22%),
+      inset 0 -1px 0 rgb(0 0 0 / 24%),
+      0 2px 10px color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .pref-details-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 12px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    color: var(--text-dim);
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+  }
+
+  .pref-details-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .pref-details-summary::after {
+    content: "▾";
+    font-size: 11px;
+    opacity: 0.7;
+    transition: transform 160ms ease;
+  }
+
+  .pref-details[open] > .pref-details-summary::after {
+    transform: rotate(180deg);
+  }
+
+  .compact-stack {
+    padding-top: 2px;
+    border-top: 1px solid rgb(255 255 255 / 9%);
+  }
+
+  .archive-inline-hours {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .neural-cursor-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    flex: 1;
+    justify-content: flex-end;
+    min-width: 0;
+  }
+
+  .compact-select {
+    max-width: 170px;
+    padding: 4px 8px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+  }
+
   .device-report {
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     color: var(--accent);
     overflow-wrap: anywhere;
@@ -2920,13 +3535,13 @@
   }
 
   .pref-title {
-    font-size: calc(14px * var(--ui-scale, 1));
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     overflow-wrap: anywhere;
   }
 
   .pref-note {
-    font-size: calc(12px * var(--ui-scale, 1));
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     line-height: 1.35;
     overflow-wrap: anywhere;
@@ -2956,7 +3571,7 @@
 
   .hint {
     margin: 2px 0 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     line-height: 1.35;
   }
 
@@ -2984,9 +3599,12 @@
 
   .os-select {
     padding: 7px 10px;
-    border: 1px solid var(--border);
+    border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-control, 12px);
-    background: var(--bg);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 70%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     font: inherit;
     max-width: 210px;
@@ -2998,42 +3616,169 @@
     outline-offset: 1px;
   }
 
+  .link-setting-row {
+    flex-wrap: wrap;
+  }
+
+  .link-setting-row .pref-copy {
+    flex: 1 1 14rem;
+  }
+
+  .link-setting-row .os-select {
+    flex: none;
+    width: max-content;
+    max-width: 100%;
+  }
+
+  .link-setting-row .pref-actions {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
   .segmented {
     display: flex;
-    border-radius: var(--radius-control, 12px);
-    background: var(--bg);
+    padding: 2px;
+    gap: 2px;
+    border-radius: var(--radius-pill);
+    background:
+      linear-gradient(180deg, rgb(0 0 0 / 16%) 0%, rgb(255 255 255 / 3%) 100%),
+      color-mix(in srgb, var(--bg-raised) 76%, rgb(8 11 18 / 78%));
     overflow: hidden;
-    border: 1px solid var(--border);
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / 28%);
   }
 
   .segmented button {
-    padding: 5px 10px;
-    border: none;
-    border-radius: 0;
+    padding: 5px 11px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-pill);
     background: transparent;
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
   }
 
-  .segmented.segmented-full {
-    width: 100%;
-  }
-
-  .segmented.segmented-full button {
-    flex: 1;
-    padding: 7px 10px;
+  .segmented button:hover:not(.on) {
+    color: var(--text);
+    background: rgb(255 255 255 / 5%);
   }
 
   .segmented button.on {
-    background: var(--accent);
-    color: var(--accent-text);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 14%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 10%) 100%),
+      color-mix(in srgb, var(--accent) 24%, rgb(18 23 34 / 82%));
+    border-color: color-mix(in srgb, var(--accent) 48%, rgb(255 255 255 / 26%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 22%),
+      inset 0 -1px 0 rgb(0 0 0 / 25%),
+      0 2px 8px color-mix(in srgb, var(--accent) 20%, transparent);
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .undo-options {
+    gap: 8px;
+    padding-block: 10px;
+  }
+
+  .undo-duration {
+    color: var(--accent);
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .undo-options .undo-range {
+    height: 20px;
+    margin: 0;
+    padding: 0;
+    border: none;
+    box-shadow: none;
+    background: linear-gradient(
+      to right,
+      color-mix(in srgb, var(--accent) 76%, rgb(255 255 255 / 16%)) 0 var(--undo-progress),
+      rgb(255 255 255 / 12%) var(--undo-progress) 100%
+    ) center / 100% 6px no-repeat;
+  }
+
+  :global(:root[data-theme="light"]) .undo-options .undo-range {
+    background: linear-gradient(
+      to right,
+      color-mix(in srgb, var(--accent) 82%, white 10%) 0 var(--undo-progress),
+      rgb(15 23 42 / 12%) var(--undo-progress) 100%
+    ) center / 100% 6px no-repeat;
+  }
+
+  .undo-modes {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+  }
+
+  .undo-mode-option {
+    position: relative;
+    display: grid;
+    place-items: center;
+    padding: 6px 8px;
+    border: 1px solid transparent;
+    border-radius: max(4px, calc(var(--radius-control, 12px) - 4px));
+    color: var(--text-dim);
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    text-align: center;
+    overflow-wrap: anywhere;
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .undo-mode-option:has(:enabled) {
+    cursor: pointer;
+  }
+
+  .undo-mode-option:has(:enabled):hover {
+    color: var(--text);
+    background: rgb(255 255 255 / 5%);
+  }
+
+  .undo-mode-option:has(:checked) {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 14%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 10%) 100%),
+      color-mix(in srgb, var(--accent) 24%, rgb(18 23 34 / 82%));
+    border-color: color-mix(in srgb, var(--accent) 48%, rgb(255 255 255 / 26%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 22%),
+      inset 0 -1px 0 rgb(0 0 0 / 25%),
+      0 2px 8px color-mix(in srgb, var(--accent) 20%, transparent);
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  :global(:root[data-theme="light"]) .undo-mode-option:has(:enabled):hover {
+    background: rgb(15 23 42 / 5%);
+  }
+
+  :global(:root[data-theme="light"]) .undo-mode-option:has(:checked) {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
+      color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 92%));
+    border-color: color-mix(in srgb, var(--accent) 55%, rgb(15 23 42 / 18%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 96%),
+      0 2px 8px color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--text);
+  }
+
+  .undo-mode-option:has(:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 
   /* Crystal Glass Preview Stage */
   .preview-stage {
     position: relative;
-    height: 148px;
+    height: 118px;
     flex-shrink: 0;
     border-radius: var(--bubble-radius, 18px);
     overflow: hidden;
@@ -3105,11 +3850,33 @@
     pointer-events: none;
   }
 
+  .preview-backdrop-lines {
+    position: absolute;
+    inset: auto 14px 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    pointer-events: none;
+    opacity: 0.72;
+  }
+
+  .preview-backdrop-lines span:first-child {
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 800;
+    letter-spacing: 0.1em;
+    color: var(--text);
+  }
+
+  .preview-backdrop-lines span:last-child {
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+  }
+
   .preview-hint {
     position: absolute;
     top: 10px;
     left: 12px;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     color: var(--text);
     opacity: 0.78;
     pointer-events: none;
@@ -3135,7 +3902,7 @@
     align-items: center;
     justify-content: center;
     color: var(--text);
-    font-size: 15px;
+    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
     user-select: none;
   }
 
@@ -3163,18 +3930,38 @@
     --stage-accent: #b6c2cf;
   }
 
+  .preview-stage[data-accent="custom"] {
+    border-color: color-mix(in srgb, var(--stage-accent, var(--accent)) 40%, var(--contour-edge));
+    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--stage-accent, var(--accent)) 28%, transparent);
+  }
+
+  .crystal-capsule :global(.ox-icon),
+  .crystal-orb :global(.ox-icon) {
+    filter: var(--icon-accent-glow);
+  }
+
   .crystal-capsule {
     gap: 14px;
     height: 44px;
     padding: 0 18px;
     border-radius: calc(var(--bubble-radius, 18px) + 4px);
-    transition: border-radius 180ms var(--ease-out-expo);
+    box-shadow:
+      0 14px 30px -10px color-mix(in srgb, var(--stage-accent, var(--accent)) 28%, transparent),
+      var(--glass-shadow),
+      inset 0 1px 0.5px color-mix(in srgb, var(--contour-top) 92%, white 18%),
+      inset 0 -1px 0.5px color-mix(in srgb, var(--contour-mid) 84%, transparent);
+    transition: border-radius 180ms var(--ease-out-expo), box-shadow 180ms ease;
   }
 
   .crystal-orb {
     width: 44px;
     height: 44px;
     border-radius: 50%;
+    box-shadow:
+      0 12px 26px -8px color-mix(in srgb, var(--stage-accent, var(--accent)) 32%, transparent),
+      var(--glass-shadow),
+      inset 0 1px 0.5px color-mix(in srgb, var(--contour-top) 92%, white 18%),
+      inset 0 -1px 0.5px color-mix(in srgb, var(--contour-mid) 84%, transparent);
   }
 
   .dimmed {
@@ -3182,32 +3969,45 @@
   }
 
   .tier-list {
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 6px;
   }
 
   .tier-row {
     display: flex;
-    align-items: center;
-    gap: 12px;
+    align-items: flex-start;
+    gap: 8px;
     width: 100%;
-    padding: 10px 12px;
-    border-radius: 14px;
-    background: transparent;
-    border: 1px solid var(--contour-edge);
+    padding: 8px 10px;
+    border-radius: 12px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 4.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 72%, rgb(10 14 22 / 64%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 7%);
     color: var(--text);
     font-weight: 400;
     text-align: left;
+    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
   }
 
   .tier-row:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 8%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 78%, rgb(16 21 30 / 70%));
+    border-color: rgb(255 255 255 / 18%);
   }
 
   .tier-row.selected {
-    background: var(--bg-input);
-    border-color: var(--accent);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 12%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
+      color-mix(in srgb, var(--accent) 18%, rgb(18 23 34 / 78%));
+    border-color: color-mix(in srgb, var(--accent) 52%, rgb(255 255 255 / 28%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 20%),
+      inset 0 -1px 0 rgb(0 0 0 / 24%),
+      0 2px 10px color-mix(in srgb, var(--accent) 18%, transparent);
   }
 
   .atm-group {
@@ -3217,38 +4017,56 @@
   }
 
   .atm-pill {
-    padding: 8px 10px;
+    padding: 7px 10px;
     border-radius: var(--radius-control, 12px);
-    background: var(--bg-input);
-    border: 1px solid transparent;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
+    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .atm-pill:hover:not(.on) {
+    border-color: rgb(255 255 255 / 18%);
   }
 
   .atm-pill.on {
-    background: var(--accent);
-    color: var(--accent-text);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 14%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
+      color-mix(in srgb, var(--accent) 24%, rgb(18 23 34 / 80%));
+    border-color: color-mix(in srgb, var(--accent) 54%, rgb(255 255 255 / 28%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 22%),
+      inset 0 -1px 0 rgb(0 0 0 / 24%),
+      0 2px 10px color-mix(in srgb, var(--accent) 20%, transparent);
+    color: var(--text);
     font-weight: 600;
   }
 
   .palette-grid {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
+    grid-template-columns: repeat(auto-fit, minmax(134px, 1fr));
+    gap: 6px;
   }
 
   .palette-swatch {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     min-width: 0;
-    padding: 8px 10px;
+    padding: 7px 9px;
     border-radius: var(--radius-control, 12px);
-    background: var(--bg-input);
-    border: 1px solid var(--contour-edge);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
     transition:
@@ -3258,13 +4076,21 @@
   }
 
   .palette-swatch:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 8.5%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 80%, rgb(16 21 30 / 72%));
+    border-color: rgb(255 255 255 / 18%);
   }
 
   .palette-swatch.on {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, var(--bg-input));
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 55%, rgb(255 255 255 / 30%));
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 13%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
+      color-mix(in srgb, var(--accent) 20%, rgb(18 23 34 / 80%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 22%),
+      inset 0 -1px 0 rgb(0 0 0 / 24%),
+      0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
     font-weight: 600;
   }
 
@@ -3278,10 +4104,101 @@
       0 1px 3px rgb(0 0 0 / 25%);
   }
 
+  .palette-dot.custom-dot {
+    background: conic-gradient(#ff5e7e, #f0a43c, #84cc16, #00d2ff, #a78bfa, #ff5e7e);
+  }
+
   .palette-label {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .custom-palette-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 12px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    animation: stage-enter-y 160ms var(--ease-out-expo) both;
+  }
+
+  .custom-color-pick {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    overflow: hidden;
+    cursor: pointer;
+    border: 1px solid rgb(255 255 255 / 14%);
+  }
+
+  .custom-color-pick input[type="color"] {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    padding: 0;
+    border: 0;
+    cursor: pointer;
+  }
+
+  .custom-color-chip {
+    width: 100%;
+    height: 100%;
+    border-radius: inherit;
+    pointer-events: none;
+  }
+
+  .custom-hex-input {
+    width: 96px;
+    padding: 5px 8px;
+    border-radius: 9px;
+    border: 1px solid rgb(255 255 255 / 12%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 4%) 0%, rgb(255 255 255 / 1%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 72%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 7%);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    text-transform: lowercase;
+  }
+
+  .custom-quick-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+  }
+
+  .custom-quick-dot {
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border-radius: 999px;
+    border: 2px solid transparent;
+    cursor: pointer;
+    transition: transform 130ms ease, border-color 130ms ease;
+  }
+
+  .custom-quick-dot:hover {
+    transform: scale(1.12);
+  }
+
+  .custom-quick-dot.on {
+    border-color: var(--text);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
   }
 
   /* 2-card Liquid Glass Folder Layout Picker */
@@ -3298,72 +4215,128 @@
     align-items: center;
     gap: 10px;
     padding: 12px;
-    border-radius: 16px;
-    background: color-mix(in srgb, var(--bg-input) 72%, transparent);
-    border: 1px solid var(--contour-edge);
+    border-radius: 18px;
+    background: rgb(var(--glass-rgb, 16 22 34) / 36%);
     color: var(--text);
+    cursor: pointer;
     transition:
-      border-color 180ms ease,
       box-shadow 220ms ease,
-      background 180ms ease,
+      background-color 180ms ease,
       transform 180ms var(--ease-out-expo);
   }
 
   .layout-card:hover {
-    background: color-mix(in srgb, var(--bg-hover) 82%, transparent);
+    background: rgb(var(--glass-rgb, 16 22 34) / 48%);
   }
 
   .layout-card.on {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 10%, var(--bg-input));
-    box-shadow: 0 8px 22px -12px color-mix(in srgb, var(--accent) 55%, transparent);
+    background: color-mix(in srgb, var(--accent) 12%, rgb(var(--glass-rgb, 16 22 34) / 54%));
+    box-shadow:
+      0 0 0 1.5px color-mix(in srgb, var(--accent) 78%, transparent),
+      0 10px 26px -12px color-mix(in srgb, var(--accent) 52%, transparent),
+      var(--glass-shadow),
+      inset 0 1px 0.5px color-mix(in srgb, var(--contour-top) 92%, white 18%),
+      inset 0 -1px 0.5px var(--contour-mid);
+  }
+
+  :global(:root[data-theme="light"]) .layout-card {
+    background: rgb(255 255 255 / 66%);
+  }
+
+  :global(:root[data-theme="light"]) .layout-card:hover {
+    background: rgb(255 255 255 / 82%);
+  }
+
+  :global(:root[data-theme="light"]) .layout-card.on {
+    background: color-mix(in srgb, var(--accent) 8%, rgb(255 255 255 / 90%));
   }
 
   .layout-wire {
     position: relative;
     width: 100%;
-    height: 60px;
-    border-radius: 12px;
+    height: 78px;
+    border-radius: 13px;
     background:
-      radial-gradient(120px 60px at 16% 18%, color-mix(in srgb, var(--accent) 26%, transparent), transparent 72%),
-      radial-gradient(120px 60px at 86% 84%, rgb(139 92 246 / 20%), transparent 74%),
-      color-mix(in srgb, var(--bg) 78%, transparent);
-    border: 1px solid color-mix(in srgb, var(--contour-edge) 85%, transparent);
+      radial-gradient(120px 68px at 18% 20%, color-mix(in srgb, var(--accent) 34%, transparent), transparent 70%),
+      radial-gradient(110px 64px at 86% 84%, rgb(139 92 246 / 26%), transparent 72%),
+      radial-gradient(70px 44px at 56% 42%, color-mix(in srgb, var(--irid-cyan) 22%, transparent), transparent 76%),
+      color-mix(in srgb, var(--bg) 82%, transparent);
+    border: 1px solid color-mix(in srgb, var(--contour-top) 30%, var(--contour-edge));
     display: flex;
-    padding: 6px;
-    gap: 6px;
+    padding: 7px;
+    gap: 7px;
     overflow: hidden;
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, var(--contour-top) 55%, transparent),
+      inset 0 4px 12px -6px rgb(0 0 0 / 35%);
+  }
+
+  .layout-wire::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(138deg, rgb(255 255 255 / 8%) 0%, transparent 42%);
+    pointer-events: none;
+  }
+
+  :global(:root[data-theme="light"]) .layout-wire {
+    background:
+      radial-gradient(120px 68px at 18% 20%, color-mix(in srgb, var(--accent) 20%, transparent), transparent 70%),
+      radial-gradient(110px 64px at 86% 84%, rgb(139 92 246 / 16%), transparent 72%),
+      linear-gradient(160deg, #e7f0fb 0%, #eff5fb 100%);
+    border-color: color-mix(in srgb, var(--contour-edge) 95%, transparent);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 92%),
+      inset 0 3px 10px -6px rgb(15 28 46 / 14%);
   }
 
   .layout-wire.top {
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
   }
 
   .wire-rail {
-    width: 20px;
+    position: relative;
+    z-index: 1;
+    width: 22px;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 4px;
-    padding: 4px 3px;
-    border-radius: 9px;
-    background: color-mix(in srgb, var(--bg-raised, var(--bg-input)) 86%, transparent);
-    border: 1px solid var(--contour-edge);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 18%);
+    justify-content: center;
+    gap: 5px;
+    padding: 5px 3px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--bg-raised, var(--bg-input)) 80%, transparent);
+    border: 1px solid color-mix(in srgb, var(--contour-top) 32%, var(--contour-edge));
+    box-shadow:
+      0 3px 8px rgb(0 0 0 / 24%),
+      inset 0 1px 0.5px color-mix(in srgb, var(--contour-top) 70%, transparent),
+      inset 0 3px 6px -4px rgb(0 0 0 / 30%);
   }
 
   .wire-bar {
-    height: 15px;
+    position: relative;
+    z-index: 1;
+    height: 17px;
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     padding: 0 5px;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--bg-raised, var(--bg-input)) 86%, transparent);
-    border: 1px solid var(--contour-edge);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 18%);
+    background: color-mix(in srgb, var(--bg-raised, var(--bg-input)) 80%, transparent);
+    border: 1px solid color-mix(in srgb, var(--contour-top) 32%, var(--contour-edge));
+    box-shadow:
+      0 3px 8px rgb(0 0 0 / 22%),
+      inset 0 1px 0.5px color-mix(in srgb, var(--contour-top) 70%, transparent),
+      inset 0 3px 6px -4px rgb(0 0 0 / 28%);
+  }
+
+  :global(:root[data-theme="light"]) .wire-rail,
+  :global(:root[data-theme="light"]) .wire-bar {
+    background: rgb(255 255 255 / 84%);
+    box-shadow:
+      0 3px 8px rgb(15 28 46 / 10%),
+      inset 0 1px 0.5px #ffffff;
   }
 
   .wire-pill {
@@ -3373,53 +4346,95 @@
   }
 
   .wire-rail .wire-pill {
-    width: 10px;
-    height: 10px;
+    width: 11px;
+    height: 11px;
   }
 
   .wire-bar .wire-pill {
-    width: 18px;
-    height: 7px;
+    width: 20px;
+    height: 8px;
   }
 
   .wire-pill.active {
-    background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 68%, #fff));
-    box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 55%, transparent);
+    background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 66%, #fff));
+    box-shadow:
+      0 2px 8px color-mix(in srgb, var(--accent) 55%, transparent),
+      inset 0 1px 0 rgb(255 255 255 / 72%);
   }
 
   .wire-bar .wire-pill.active {
-    width: 24px;
+    width: 28px;
   }
 
   .wire-list {
+    position: relative;
+    z-index: 1;
     flex: 1;
     min-width: 0;
     min-height: 0;
     display: flex;
     flex-direction: column;
     justify-content: center;
-    gap: 5px;
-    padding: 5px 7px;
-    border-radius: 9px;
-    background: color-mix(in srgb, var(--bg-hover) 58%, transparent);
-    border: 1px solid rgb(255 255 255 / 8%);
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--bg-hover) 52%, transparent);
+    border: 1px solid rgb(255 255 255 / 10%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%);
+  }
+
+  :global(:root[data-theme="light"]) .wire-list {
+    background: rgb(255 255 255 / 68%);
+    border-color: rgb(15 28 46 / 8%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 90%);
   }
 
   .wire-row {
+    position: relative;
     display: block;
     height: 6px;
-    width: 82%;
+    width: 74%;
+    margin-left: 12px;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--text-dim) 22%, transparent);
+    background: color-mix(in srgb, var(--text-dim) 24%, transparent);
+  }
+
+  .wire-row::before {
+    content: "";
+    position: absolute;
+    left: -12px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--accent) 34%, var(--text-dim) 32%);
   }
 
   .wire-row.short {
-    width: 56%;
+    width: 48%;
   }
 
   .layout-title {
-    font-size: calc(13px * var(--ui-scale, 1));
-    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .layout-card.on .layout-title {
+    color: var(--accent);
+  }
+
+  .layout-card.on .layout-title::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 65%, transparent);
   }
 
   .text-scale-meta {
@@ -3430,7 +4445,7 @@
 
   .compact-reset {
     padding: 3px 9px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     border-radius: 999px;
   }
 
@@ -3449,18 +4464,25 @@
     width: 100%;
     padding: 11px 14px;
     border-radius: 14px;
-    background: var(--bg-input);
-    border: 1px solid var(--contour-edge);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     text-align: left;
+    transition: background 150ms ease, border-color 150ms ease;
   }
 
   .action-card:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 8.5%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 74%));
+    border-color: rgb(255 255 255 / 18%);
   }
 
   .action-title {
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -3471,7 +4493,11 @@
     gap: 12px;
     padding: 12px 14px;
     border-radius: 16px;
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 6%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    border: 1px solid rgb(255 255 255 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 9%), 0 4px 14px rgb(0 0 0 / 16%);
     min-width: 0;
   }
 
@@ -3484,20 +4510,67 @@
   }
 
   .account-title {
-    font-size: 15px;
+    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
+  .account-contact-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .account-copy-btn {
+    padding: 1px 6px;
+    margin-left: -6px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease, filter 180ms ease;
+  }
+
+  .account-copy-btn + .pref-note + .account-phone-btn {
+    margin-left: 0;
+  }
+
+  .account-copy-btn:hover {
+    background: rgb(255 255 255 / 8%);
+    color: var(--text);
+  }
+
+  .account-phone-btn.blurred {
+    filter: blur(5px);
+    opacity: 0.72;
+    user-select: none;
+  }
+
+  .account-phone-btn.blurred:hover {
+    filter: blur(3px);
+    opacity: 0.9;
+  }
+
   .version-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     flex: none;
     padding: 4px 10px;
     border-radius: var(--radius-pill);
-    background: var(--bg);
-    border: 1px solid var(--border);
-    font-size: 12px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 6%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
+    border: 1px solid rgb(255 255 255 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
 
@@ -3509,7 +4582,11 @@
     flex-wrap: wrap;
     padding: 10px 12px;
     border-radius: 14px;
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
   }
 
   .danger {
@@ -3529,21 +4606,130 @@
   }
 
   .os-range {
+    -webkit-appearance: none;
+    appearance: none;
     width: 100%;
-    accent-color: var(--accent);
+    height: 6px;
+    margin: 6px 0;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--text) 14%, transparent);
+    border: 0.5px solid var(--contour-edge);
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / 22%);
+    outline: none;
     cursor: pointer;
+  }
+
+  :global(:root[data-theme="light"]) .os-range {
+    background: color-mix(in srgb, var(--text) 11%, transparent);
+    box-shadow: inset 0 1px 2px rgb(15 23 42 / 10%);
+  }
+
+  .os-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 20px;
+    height: 14px;
+    border-radius: 999px;
+    background: linear-gradient(160deg, rgb(255 255 255 / 96%), rgb(232 240 252 / 86%));
+    border: 1px solid rgb(255 255 255 / 92%);
+    box-shadow:
+      0 2px 8px rgb(0 0 0 / 28%),
+      0 0 0 0.5px rgb(0 0 0 / 14%),
+      inset 0 1px 0.5px #ffffff;
+    cursor: grab;
+    transition:
+      transform 240ms var(--ease-bloom, cubic-bezier(0.34, 1.32, 0.64, 1)),
+      background 180ms ease,
+      box-shadow 180ms ease;
+  }
+
+  .os-range:hover:not(:disabled)::-webkit-slider-thumb {
+    transform: scale(1.08);
+    box-shadow:
+      0 3px 10px color-mix(in srgb, var(--accent) 26%, rgb(0 0 0 / 28%)),
+      0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent),
+      inset 0 1px 0.5px #ffffff;
+  }
+
+  .os-range:active:not(:disabled)::-webkit-slider-thumb {
+    cursor: grabbing;
+    transform: scale(1.22, 1.14);
+    background: linear-gradient(160deg, rgb(255 255 255 / 72%), rgb(230 242 255 / 34%));
+    backdrop-filter: blur(3px) saturate(1.8);
+    -webkit-backdrop-filter: blur(3px) saturate(1.8);
+    box-shadow:
+      0 6px 16px rgb(0 0 0 / 32%),
+      inset 0 1.5px 1px #ffffff,
+      inset 1px 0 1.5px var(--irid-cyan),
+      inset -1px 0 1.5px var(--irid-violet);
+  }
+
+  .os-range::-moz-range-thumb {
+    width: 20px;
+    height: 14px;
+    border-radius: 999px;
+    background: linear-gradient(160deg, rgb(255 255 255 / 96%), rgb(232 240 252 / 86%));
+    border: 1px solid rgb(255 255 255 / 92%);
+    box-shadow:
+      0 2px 8px rgb(0 0 0 / 28%),
+      inset 0 1px 0.5px #ffffff;
+    cursor: grab;
+    transition:
+      transform 240ms var(--ease-bloom, cubic-bezier(0.34, 1.32, 0.64, 1)),
+      background 180ms ease,
+      box-shadow 180ms ease;
+  }
+
+  .os-range:hover:not(:disabled)::-moz-range-thumb {
+    transform: scale(1.08);
+  }
+
+  .os-range:active:not(:disabled)::-moz-range-thumb {
+    cursor: grabbing;
+    transform: scale(1.22, 1.14);
+  }
+
+  .os-range:focus-visible::-webkit-slider-thumb {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .os-range:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .os-range:disabled::-webkit-slider-thumb,
+  .os-range:disabled::-moz-range-thumb {
+    cursor: not-allowed;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .os-range::-webkit-slider-thumb,
+    .os-range::-moz-range-thumb {
+      transition: none;
+    }
+    .os-range:hover:not(:disabled)::-webkit-slider-thumb,
+    .os-range:active:not(:disabled)::-webkit-slider-thumb,
+    .os-range:hover:not(:disabled)::-moz-range-thumb,
+    .os-range:active:not(:disabled)::-moz-range-thumb {
+      transform: none;
+    }
   }
 
   .os-number {
     width: 82px;
     padding: 5px 8px;
     border-radius: var(--radius-control, 12px);
-    border: 1px solid var(--border);
-    background: var(--bg-input);
+    border: 1px solid rgb(255 255 255 / 12%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 70%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     text-align: right;
     font: inherit;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .flex-textarea {
@@ -3552,11 +4738,14 @@
     resize: vertical;
     padding: 8px 10px;
     border-radius: var(--radius-control, 12px);
-    border: 1px solid var(--border);
-    background: var(--bg-input);
+    border: 1px solid rgb(255 255 255 / 12%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 4.5%) 0%, rgb(255 255 255 / 1%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 70%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 7%);
     color: var(--text);
     font: inherit;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.4;
   }
 
@@ -3572,23 +4761,231 @@
     gap: 5px;
     padding: 4px 10px;
     border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--bg-input);
+    border: 1px solid rgb(255 255 255 / 12%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     font: inherit;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
-    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
 
   .chip-pill:hover {
-    border-color: var(--accent);
+    border-color: rgb(255 255 255 / 20%);
   }
 
   .chip-pill.on {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--accent-text);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 13%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
+      color-mix(in srgb, var(--accent) 22%, rgb(18 23 34 / 78%));
+    border-color: color-mix(in srgb, var(--accent) 52%, rgb(255 255 255 / 28%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 22%),
+      inset 0 -1px 0 rgb(0 0 0 / 24%),
+      0 2px 8px color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .icon-pack-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .desktop-icon-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .desktop-icon-option {
+    align-items: center;
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+
+  .icon-pack-card {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    min-width: 0;
+    padding: 10px 11px;
+    border-radius: 14px;
+    border: 1px solid rgb(255 255 255 / 11%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .icon-pack-card:hover {
+    border-color: rgb(255 255 255 / 18%);
+  }
+
+  .icon-pack-card.on {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 14%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
+      color-mix(in srgb, var(--accent) 22%, rgb(18 23 34 / 80%));
+    border-color: color-mix(in srgb, var(--accent) 54%, rgb(255 255 255 / 30%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 22%),
+      inset 0 -1px 0 rgb(0 0 0 / 24%),
+      0 2px 10px color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+
+  .icon-pack-preview {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--text);
+    margin-bottom: 2px;
+  }
+
+  .icon-pack-sample {
+    width: 16px;
+    height: 16px;
+    display: inline-block;
+    flex: none;
+    background-color: currentColor;
+    background-image: var(--icon-glass-gradient);
+    -webkit-mask-image: var(--ox-icon-url);
+    mask-image: var(--ox-icon-url);
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-position: center;
+    mask-position: center;
+    -webkit-mask-size: contain;
+    mask-size: contain;
+    transition: background-image 150ms ease, filter 150ms ease;
+  }
+
+  .icon-pack-card:hover .icon-pack-sample,
+  .icon-pack-card.on .icon-pack-sample {
+    background-image: var(--icon-accent-gradient);
+    filter: var(--icon-accent-glow);
+  }
+
+  .icon-pack-sample.pixelated {
+    image-rendering: pixelated;
+  }
+
+  .icon-pack-title {
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+  }
+
+  .icon-pack-note {
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+    line-height: 1.3;
+  }
+
+  :global(:root[data-theme="light"]) .card-group,
+  :global(:root[data-theme="light"]) .action-card,
+  :global(:root[data-theme="light"]) .account-badge,
+  :global(:root[data-theme="light"]) .signout-box,
+  :global(:root[data-theme="light"]) .custom-palette-bar,
+  :global(:root[data-theme="light"]) .icon-pack-card,
+  :global(:root[data-theme="light"]) .tier-row {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 10px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .icon-pack-card:hover {
+    border-color: rgb(15 23 42 / 24%);
+  }
+
+  :global(:root[data-theme="light"]) .card-group > * + * {
+    border-top-color: rgb(15 23 42 / 8%);
+  }
+
+  :global(:root[data-theme="light"]) .hub-head,
+  :global(:root[data-theme="light"]) .compact-stack,
+  :global(:root[data-theme="light"]) .pref-grid-2 > :nth-child(n + 3) {
+    border-color: rgb(15 23 42 / 9%);
+  }
+
+  :global(:root[data-theme="light"]) .hub-rail,
+  :global(:root[data-theme="light"]) .pref-grid-2 > :nth-child(2n + 1) {
+    border-right-color: rgb(15 23 42 / 9%);
+  }
+
+  :global(:root[data-theme="light"]) .hub-search-clear {
+    background: rgb(15 23 42 / 6%);
+    border-color: rgb(15 23 42 / 10%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 70%);
+  }
+
+  :global(:root[data-theme="light"]) .hub-search-clear:hover {
+    background: rgb(15 23 42 / 12%);
+    border-color: rgb(15 23 42 / 18%);
+  }
+
+  :global(:root[data-theme="light"]) .close-btn {
+    background: rgb(255 255 255 / 72%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 90%);
+  }
+
+  :global(:root[data-theme="light"]) .close-btn:hover {
+    background: rgb(255 255 255 / 92%);
+    border-color: rgb(15 23 42 / 20%);
+    color: var(--text);
+  }
+
+  :global(:root[data-theme="light"]) .hub-search-input,
+  :global(:root[data-theme="light"]) .os-select,
+  :global(:root[data-theme="light"]) .os-number,
+  :global(:root[data-theme="light"]) .flex-textarea,
+  :global(:root[data-theme="light"]) .custom-hex-input,
+  :global(:root[data-theme="light"]) .version-pill,
+  :global(:root[data-theme="light"]) .atm-pill,
+  :global(:root[data-theme="light"]) .palette-swatch,
+  :global(:root[data-theme="light"]) .preset-chip,
+  :global(:root[data-theme="light"]) .mini-chip,
+  :global(:root[data-theme="light"]) .chip-pill {
+    background: rgb(255 255 255 / 76%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .segmented {
+    background: rgb(15 23 42 / 6%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 2px rgb(15 23 42 / 8%);
+  }
+
+  :global(:root[data-theme="light"]) .segmented button.on,
+  :global(:root[data-theme="light"]) .atm-pill.on,
+  :global(:root[data-theme="light"]) .palette-swatch.on,
+  :global(:root[data-theme="light"]) .preset-chip.on,
+  :global(:root[data-theme="light"]) .mini-chip.on,
+  :global(:root[data-theme="light"]) .chip-pill.on,
+  :global(:root[data-theme="light"]) .tier-row.selected,
+  :global(:root[data-theme="light"]) .icon-pack-card.on {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
+      color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 92%));
+    border-color: color-mix(in srgb, var(--accent) 55%, rgb(15 23 42 / 18%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 96%),
+      0 2px 8px color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--text);
+  }
+
+  :global(:root[data-theme="light"]) .account-copy-btn:hover {
+    background: rgb(15 23 42 / 6%);
   }
 
   @media (max-width: 740px) {
@@ -3614,7 +5011,7 @@
       overflow-x: auto;
       overflow-y: hidden;
       border-right: none;
-      border-bottom: 1px solid var(--border);
+      border-bottom: 1px solid rgb(255 255 255 / 9%);
       padding: 8px 10px;
       scrollbar-width: none;
     }
@@ -3634,12 +5031,33 @@
       padding: 14px 14px 18px;
     }
 
-    .layout-picker {
+    .layout-picker,
+    .tier-list,
+    .pref-grid-2 {
       grid-template-columns: 1fr;
+    }
+
+    .pref-grid-2 > :nth-child(2n + 1) {
+      border-right: none;
+    }
+
+    .pref-grid-2 > * + * {
+      border-top: 1px solid rgb(255 255 255 / 9%);
+    }
+
+    :global(:root[data-theme="light"]) .hub-rail {
+      border-bottom-color: rgb(15 23 42 / 9%);
+    }
+
+    :global(:root[data-theme="light"]) .pref-grid-2 > * + * {
+      border-top-color: rgb(15 23 42 / 9%);
     }
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .backdrop,
+    .settings-hub,
+    .custom-palette-bar,
     .stage-panel {
       animation: none !important;
     }

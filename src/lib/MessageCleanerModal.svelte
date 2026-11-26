@@ -16,7 +16,7 @@
   import Confirm from "./Confirm.svelte";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
-  import { squish } from "./liquidGlass";
+  import { liquidGlass, squish } from "./liquidGlass";
 
   let {
     dialogs,
@@ -103,7 +103,7 @@
     const first = items[0];
     const last = items[items.length - 1];
     const active = document.activeElement;
-    const outside = !box.contains(active);
+    const outside = active === box || !box.contains(active);
     if (event.shiftKey && (active === first || outside)) {
       event.preventDefault();
       last.focus();
@@ -255,6 +255,7 @@
     tabindex="-1"
     bind:this={box}
     use:floatingWindow={{ key: "cleaner", minWidth: 420, minHeight: 360 }}
+    use:liquidGlass={{ radius: 22, tier: "panel" }}
   >
     <header class="modal-head">
       <h2>Очистка сообщений</h2>
@@ -451,7 +452,7 @@
 
   h2 {
     margin: 0;
-    font-size: 18px;
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -463,52 +464,77 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border: none;
+    border: 1px solid transparent;
     border-radius: var(--radius-pill, 9999px);
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
 
   .close-btn:hover:not(:disabled) {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 10%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 76%, rgb(16 21 30 / 68%));
+    border-color: rgb(255 255 255 / 16%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
     color: var(--text);
   }
 
-  .cleaner-modal :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.close-btn):not(.chip):not(.pill):not(.ox-fw-zoom-btn):not(.ox-fw-zoom-val)) {
+  .cleaner-modal :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.close-btn):not(.chip):not(.pill)) {
     border-radius: var(--radius-control, 12px);
   }
 
   .search {
     height: 36px;
+    padding: 0 12px;
+    border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-control, 12px);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    color: var(--text);
+  }
+
+  .search:focus {
+    border-color: var(--accent);
   }
 
   .dialog-list {
     display: flex;
     flex-direction: column;
+    gap: 2px;
+    padding: 4px;
     max-height: 200px;
     overflow-y: auto;
-    border: 1px solid var(--contour-edge);
+    border: 1px solid rgb(255 255 255 / 11%);
     border-radius: 14px;
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 4.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 74%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 7%);
   }
 
   .dialog-row {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 7px 12px;
+    padding: 7px 10px;
+    border: 1px solid transparent;
+    border-radius: 10px;
     cursor: pointer;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
+    transition: background 140ms ease, border-color 140ms ease;
   }
 
   .dialog-row:hover {
-    background: var(--bg-hover);
+    background: rgb(255 255 255 / 6%);
   }
 
   .dialog-row.checked {
-    background: rgb(94 165 232 / 14%);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 44%, rgb(255 255 255 / 16%));
   }
 
   .row-title {
@@ -520,7 +546,7 @@
   }
 
   .row-count {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-variant-numeric: tabular-nums;
   }
 
@@ -528,7 +554,7 @@
     margin: 0;
     padding: 16px;
     text-align: center;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .summary-bar {
@@ -536,19 +562,19 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .small-btn {
     padding: 6px 10px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .revoke-row {
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
   }
 
@@ -562,7 +588,9 @@
     width: 100%;
     height: 6px;
     border-radius: var(--radius-pill);
-    background: var(--bg-input);
+    border: 0.5px solid rgb(255 255 255 / 12%);
+    background: rgb(255 255 255 / 10%);
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / 24%);
     overflow: hidden;
   }
 
@@ -578,7 +606,7 @@
   .progress-text,
   .status-note {
     margin: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .leave-bar {
@@ -587,18 +615,53 @@
   }
 
   .danger-btn {
-    color: #ff7b80;
+    color: var(--danger);
     background: color-mix(in srgb, var(--danger) 12%, transparent);
-    border: 1px solid color-mix(in srgb, var(--danger) 38%, var(--border));
+    border: 1px solid color-mix(in srgb, var(--danger) 38%, rgb(255 255 255 / 12%));
   }
 
   .danger-btn:hover:not(:disabled) {
     background: color-mix(in srgb, var(--danger) 20%, transparent);
   }
 
+  :global(:root[data-theme="light"]) .close-btn:hover:not(:disabled) {
+    background: rgb(255 255 255 / 86%);
+    border-color: rgb(15 23 42 / 14%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), 0 2px 6px rgb(15 23 42 / 8%);
+    color: var(--text);
+  }
+
+  :global(:root[data-theme="light"]) .search {
+    background: rgb(255 255 255 / 78%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .dialog-list {
+    background: linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .dialog-row:hover {
+    background: rgb(15 23 42 / 5%);
+  }
+
+  :global(:root[data-theme="light"]) .dialog-row.checked {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 46%, rgb(15 23 42 / 14%));
+  }
+
+  :global(:root[data-theme="light"]) .progress-track {
+    border-color: rgb(15 23 42 / 10%);
+    background: rgb(15 23 42 / 10%);
+    box-shadow: inset 0 1px 2px rgb(15 23 42 / 10%);
+  }
+
   :global(:root[data-theme="light"]) .danger-btn {
-    color: #b91c1c;
+    color: var(--danger);
     background: color-mix(in srgb, var(--danger) 10%, transparent);
+    border-color: color-mix(in srgb, var(--danger) 34%, rgb(15 23 42 / 10%));
   }
 
   .danger {

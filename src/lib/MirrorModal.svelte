@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { api, type Dialog, type Message } from "./ipc";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
   import { squish } from "./liquidGlass";
+  import { trapFocusInContainer } from "./overlay";
 
   let {
     dialogs,
@@ -40,6 +41,8 @@
   let scannedCount = $state(0);
   let dedupCount = $state(0);
   let abortController: AbortController | null = null;
+  let panelEl = $state<HTMLDivElement>();
+  let invokerEl: HTMLElement | null = null;
 
   const slotKey = $derived(String(accountSlot));
 
@@ -246,20 +249,31 @@
       event.stopImmediatePropagation();
       if (running) stopMirror();
       onclose();
+    } else if (event.key === "Tab") {
+      trapFocusInContainer(event, panelEl);
     }
   }
 
   onMount(() => {
+    invokerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (sourcePeerId === 0 && dialogs.length > 0) {
       sourcePeerId = dialogs[0].id;
     }
     if (targetPeerId === 0 && dialogs.length > 0) {
       targetPeerId = dialogs[1]?.id ?? dialogs[0].id;
     }
+    void tick().then(() => {
+      if (panelEl && !panelEl.contains(document.activeElement)) {
+        panelEl.focus();
+      }
+    });
   });
 
   onDestroy(() => {
     abortController?.abort();
+    const ret = invokerEl;
+    invokerEl = null;
+    if (ret?.isConnected) void tick().then(() => ret.focus());
   });
 
   const progressPct = $derived(
@@ -276,6 +290,8 @@
     role="dialog"
     aria-modal="true"
     aria-label="Зеркалирование чатов"
+    tabindex="-1"
+    bind:this={panelEl}
     use:floatingWindow={{ key: "mirror", minWidth: 420, minHeight: 360 }}
   >
     <header class="head">
@@ -426,7 +442,7 @@
 
   h2 {
     margin: 0;
-    font-size: 18px;
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -439,18 +455,23 @@
     align-items: center;
     justify-content: center;
     border-radius: var(--radius-pill, 9999px);
-    border: none;
+    border: 1px solid transparent;
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
 
   .close-btn:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 10%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 76%, rgb(16 21 30 / 68%));
+    border-color: rgb(255 255 255 / 16%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
     color: var(--text);
   }
 
-  .panel :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, button:not(.close-btn):not(.chip):not(.pill):not(.ox-fw-zoom-btn):not(.ox-fw-zoom-val)) {
+  .panel :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, button:not(.close-btn):not(.chip):not(.pill)) {
     border-radius: var(--radius-control, 12px);
   }
 
@@ -464,7 +485,7 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
 
@@ -472,10 +493,19 @@
   input[type="date"] {
     padding: 8px 10px;
     border-radius: var(--radius-control, 12px);
-    border: 1px solid var(--contour-edge);
-    background: var(--bg-input);
+    border: 1px solid rgb(255 255 255 / 12%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 70%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     font: inherit;
+  }
+
+  select:focus-visible,
+  input[type="date"]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   input[type="range"] {
@@ -487,7 +517,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
   }
 
@@ -498,7 +528,7 @@
   }
 
   .filters-title {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
 
@@ -512,12 +542,32 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 4px 9px;
+    padding: 4px 10px;
     border-radius: 999px;
-    border: 1px solid var(--contour-edge);
-    background: var(--bg-input);
-    font-size: 12px;
+    border: 1px solid rgb(255 255 255 / 12%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+  }
+
+  .chip-check:hover {
+    border-color: rgb(255 255 255 / 20%);
+  }
+
+  .chip-check:has(:checked) {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 13%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
+      color-mix(in srgb, var(--accent) 22%, rgb(18 23 34 / 78%));
+    border-color: color-mix(in srgb, var(--accent) 52%, rgb(255 255 255 / 28%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 22%),
+      inset 0 -1px 0 rgb(0 0 0 / 24%),
+      0 2px 8px color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--text);
   }
 
   .status-box {
@@ -525,16 +575,23 @@
     flex-direction: column;
     gap: 6px;
     padding: 10px 12px;
-    border-radius: 12px;
-    background: var(--bg-input);
-    border: 1px solid var(--contour-edge);
-    font-size: 12.5px;
+    border-radius: 14px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 9%),
+      0 4px 14px rgb(0 0 0 / 16%);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .progress-track {
-    height: 5px;
+    height: 6px;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--text) 12%, transparent);
+    border: 0.5px solid rgb(255 255 255 / 12%);
+    background: rgb(255 255 255 / 10%);
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / 24%);
     overflow: hidden;
   }
 
@@ -569,12 +626,54 @@
 
   .primary {
     background: var(--accent);
+    background-image: linear-gradient(180deg, rgb(255 255 255 / 18%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 26%),
+      0 2px 10px color-mix(in srgb, var(--accent) 26%, transparent);
     color: var(--accent-text);
   }
 
   .danger {
     background: var(--danger);
     color: var(--danger-text);
+  }
+
+  :global(:root[data-theme="light"]) .close-btn:hover {
+    background: rgb(255 255 255 / 86%);
+    border-color: rgb(15 23 42 / 14%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), 0 2px 6px rgb(15 23 42 / 8%);
+    color: var(--text);
+  }
+
+  :global(:root[data-theme="light"]) select,
+  :global(:root[data-theme="light"]) input[type="date"],
+  :global(:root[data-theme="light"]) .chip-check {
+    background: rgb(255 255 255 / 78%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .chip-check:has(:checked) {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
+      color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 92%));
+    border-color: color-mix(in srgb, var(--accent) 55%, rgb(15 23 42 / 18%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 96%),
+      0 2px 8px color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--text);
+  }
+
+  :global(:root[data-theme="light"]) .status-box {
+    background: linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 10px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .progress-track {
+    border-color: rgb(15 23 42 / 10%);
+    background: rgb(15 23 42 / 10%);
+    box-shadow: inset 0 1px 2px rgb(15 23 42 / 10%);
   }
 
   @keyframes mirror-indet {

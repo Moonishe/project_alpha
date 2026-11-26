@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import { api, formatDay, formatTime, type LocalChannelRow } from "./ipc";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
   import { squish } from "./liquidGlass";
+  import { trapFocusInContainer } from "./overlay";
 
   let {
     open,
@@ -56,9 +57,27 @@
     }
   }
 
+  let panelEl = $state<HTMLDivElement>();
+  let invokerEl: HTMLElement | null = null;
+  let wasOpen = false;
+
   $effect(() => {
     if (open) {
+      if (!wasOpen) {
+        wasOpen = true;
+        invokerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        void tick().then(() => {
+          if (open && panelEl && !panelEl.contains(document.activeElement)) {
+            panelEl.focus();
+          }
+        });
+      }
       void loadChannels();
+    } else if (wasOpen) {
+      wasOpen = false;
+      const ret = invokerEl;
+      invokerEl = null;
+      if (ret?.isConnected) void tick().then(() => ret.focus());
     }
   });
 
@@ -143,10 +162,13 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
-    if (open && event.key === "Escape") {
+    if (!open) return;
+    if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
       onclose();
+    } else if (event.key === "Tab") {
+      trapFocusInContainer(event, panelEl);
     }
   }
 </script>
@@ -161,6 +183,8 @@
       role="dialog"
       aria-modal="true"
       aria-label="Локальные каналы"
+      tabindex="-1"
+      bind:this={panelEl}
       use:floatingWindow={{ key: "local-channels", minWidth: 400, minHeight: 320 }}
     >
       <header class="head">
@@ -305,17 +329,18 @@
 
   h2 {
     margin: 0;
-    font-size: 18px;
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
   .warn-badge {
     padding: 2px 8px;
     border-radius: 999px;
-    background: color-mix(in srgb, #f59e0b 20%, transparent);
-    border: 1px solid color-mix(in srgb, #f59e0b 45%, transparent);
-    color: #f59e0b;
-    font-size: 11px;
+    background: color-mix(in srgb, var(--warning-bg) 72%, transparent);
+    border: 1px solid color-mix(in srgb, var(--warning-border) 76%, rgb(255 255 255 / 14%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%);
+    color: var(--warning-fg);
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -328,7 +353,7 @@
 
   .refresh-btn {
     padding: 6px 10px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     white-space: nowrap;
   }
 
@@ -341,18 +366,23 @@
     align-items: center;
     justify-content: center;
     border-radius: var(--radius-pill, 9999px);
-    border: none;
+    border: 1px solid transparent;
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
 
   .close-btn:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 10%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 76%, rgb(16 21 30 / 68%));
+    border-color: rgb(255 255 255 / 16%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
     color: var(--text);
   }
 
-  .panel :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.close-btn):not(.chip):not(.pill):not(.del-btn):not(.ox-fw-zoom-btn):not(.ox-fw-zoom-val)) {
+  .panel :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.close-btn):not(.chip):not(.pill):not(.del-btn)) {
     border-radius: var(--radius-control, 12px);
   }
 
@@ -366,31 +396,46 @@
     min-width: 0;
     padding: 9px 12px;
     border-radius: var(--radius-control, 12px);
-    border: 1px solid var(--contour-edge);
-    background: var(--bg-input);
+    border: 1px solid rgb(255 255 255 / 12%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     font: inherit;
   }
 
+  .add-form input:focus {
+    border-color: var(--accent);
+  }
+
   .primary {
     background: var(--accent);
+    background-image: linear-gradient(180deg, rgb(255 255 255 / 18%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 26%),
+      0 2px 10px color-mix(in srgb, var(--accent) 26%, transparent);
     color: var(--accent-text);
   }
 
   .notice {
     padding: 8px 10px;
     border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--accent) 28%, rgb(255 255 255 / 10%));
     background: color-mix(in srgb, var(--accent) 14%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .error {
     padding: 8px 10px;
     border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--danger, #e5484d) 30%, rgb(255 255 255 / 10%));
     background: color-mix(in srgb, var(--danger, #e5484d) 14%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--danger, #e5484d);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .list {
@@ -406,7 +451,7 @@
     padding: 24px 12px;
     text-align: center;
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.45;
   }
 
@@ -414,10 +459,16 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    border-radius: 12px;
-    background: var(--bg-input);
-    border: 1px solid var(--contour-edge);
+    border-radius: 14px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    border: 1px solid rgb(255 255 255 / 11%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 9%),
+      0 2px 10px rgb(0 0 0 / 14%);
     padding: 4px 6px 4px 4px;
+    transition: border-color 140ms ease, background 140ms ease;
   }
 
   .row-main {
@@ -425,7 +476,7 @@
     min-width: 0;
     padding: 6px 8px;
     border: none;
-    border-radius: 8px;
+    border-radius: 10px;
     background: transparent;
     color: var(--text);
     text-align: left;
@@ -433,10 +484,11 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
+    transition: background 140ms ease;
   }
 
   .row-main:hover {
-    background: var(--bg-hover);
+    background: rgb(255 255 255 / 6%);
   }
 
   .row-top,
@@ -449,7 +501,7 @@
 
   .row-title {
     font-weight: 600;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -457,13 +509,13 @@
 
   .row-date {
     flex: none;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
 
   .row-preview {
     min-width: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -477,8 +529,12 @@
     padding: 0 5px;
     border-radius: 999px;
     background: var(--accent);
+    background-image: linear-gradient(180deg, rgb(255 255 255 / 18%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 10%) 100%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 26%),
+      0 2px 8px color-mix(in srgb, var(--accent) 24%, transparent);
     color: var(--accent-text);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
     display: inline-flex;
     align-items: center;
@@ -503,5 +559,32 @@
   .del-btn:hover {
     background: color-mix(in srgb, var(--danger, #e5484d) 16%, transparent);
     color: var(--danger, #e5484d);
+  }
+
+  :global(:root[data-theme="light"]) .close-btn:hover {
+    background: rgb(255 255 255 / 86%);
+    border-color: rgb(15 23 42 / 14%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), 0 2px 6px rgb(15 23 42 / 8%);
+    color: var(--text);
+  }
+
+  :global(:root[data-theme="light"]) .add-form input {
+    background: rgb(255 255 255 / 78%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .row {
+    background: linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 10px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .row-main:hover {
+    background: rgb(15 23 42 / 5%);
+  }
+
+  :global(:root[data-theme="light"]) .warn-badge {
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 75%);
   }
 </style>

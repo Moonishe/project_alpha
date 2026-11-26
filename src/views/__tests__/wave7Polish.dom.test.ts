@@ -63,11 +63,69 @@ describe("Wave 7 chat polish", () => {
     await settle();
     expect(document.querySelector(".undo-bar")).not.toBeNull();
 
+    await fireEvent.input(textarea, { target: { value: "New text" } });
     await fireEvent.click(screen.getByRole("button", { name: "Отменить" }));
     await settle();
     expect(document.querySelector(".undo-bar")).toBeNull();
-    expect((document.querySelector("textarea") as HTMLTextAreaElement).value).toBe("Restore me");
+    expect(textarea.value).toBe("Restore me\n\nNew text");
     expect(callsOf("send_message")).toHaveLength(1);
+  });
+
+  it("keeps the queued text and a newer draft when leaving the chat", async () => {
+    settings.undoSendEnabled = true;
+    const chat = mountChat({ cached: [makeMessage(1)] });
+    await settle(12);
+
+    const textarea = document.querySelector("textarea")!;
+    await fireEvent.input(textarea, { target: { value: "Queued text" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await fireEvent.input(textarea, { target: { value: "New draft" } });
+    await settle();
+    chat.unmount();
+
+    expect(chat.handlers.ondraft).toHaveBeenLastCalledWith("Queued text\n\nNew draft", expect.anything());
+    expect(callsOf("send_message")).toHaveLength(0);
+  });
+
+  it("revokes the sent message for everyone in the originating account", async () => {
+    settings.undoSendEnabled = true;
+    settings.undoSendMode = "revoke";
+    stubCommand("send_message", () => makeMessage(901, { outgoing: true, text: "Revoke me" }));
+    stubCommand("delete_messages", () => undefined);
+
+    const chat = mountChat({ cached: [makeMessage(1)] });
+    await settle(12);
+
+    await fireEvent.input(document.querySelector("textarea")!, { target: { value: "Revoke me" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await settle(12);
+    expect(callsOf("send_message")).toHaveLength(1);
+
+    await fireEvent.click(screen.getByRole("button", { name: "Отменить" }));
+    await settle();
+    expect(callsOf("delete_messages").map((call) => call.args[0])).toEqual([
+      { slot: chat.slot, peerId: chat.dialog.id, ids: [901], forEveryone: true },
+    ]);
+  });
+
+  it("queues a second delayed message without leaving a duplicate in the composer", async () => {
+    settings.undoSendEnabled = true;
+    stubCommand("send_message", () => makeMessage(901, { outgoing: true, text: "First" }));
+    mountChat({ cached: [makeMessage(1)] });
+    await settle(12);
+
+    const textarea = document.querySelector("textarea")!;
+    for (const value of ["First", "Second"]) {
+      await fireEvent.input(textarea, { target: { value } });
+      await fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+      await settle(12);
+    }
+
+    expect(callsOf("send_message")).toHaveLength(1);
+    expect(document.querySelector(".undo-bar")?.textContent).toContain("Second");
+    expect(textarea.value).toBe("");
+    await fireEvent.click(screen.getByRole("button", { name: "Отменить" }));
+    expect(textarea.value).toBe("Second");
   });
 
   it("shows compact anchored .spam-confirm-pop for 33-sticker run", async () => {

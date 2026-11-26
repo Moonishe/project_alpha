@@ -10,7 +10,7 @@
   } from "./birthdays";
   import { upcomingBirthdays } from "./ipc";
   import { liquidGlass, squish } from "./liquidGlass";
-  import { layerAboveBirthdaysOpen } from "./overlay";
+  import { layerAboveBirthdaysOpen, trapFocusInContainer } from "./overlay";
   import { settings } from "./settings.svelte";
 
   let {
@@ -25,7 +25,18 @@
   let refDate = $state<Date>(new Date());
   let open = $state(false);
   let wrapEl = $state<HTMLDivElement>();
+  let popoverEl = $state<HTMLDivElement>();
   let pillBtn = $state<HTMLButtonElement>();
+
+  $effect(() => {
+    if (open && popoverEl) {
+      void tick().then(() => {
+        if (open && popoverEl && !popoverEl.contains(document.activeElement)) {
+          popoverEl.focus();
+        }
+      });
+    }
+  });
 
   $effect(() => {
     const activeSlot = slot;
@@ -99,10 +110,7 @@
     return out;
   });
 
-  const pillText = $derived.by(() => {
-    if (upcoming.length === 0) return "";
-    return `🎂 ${formatDateHeading(upcoming[0], refDate)}`;
-  });
+  const pillGroups = $derived(groups.slice(0, 2));
 
   function openPerson(peerId: number) {
     open = false;
@@ -117,8 +125,13 @@
   }
 
   function onWindowKeydown(event: KeyboardEvent) {
-    if (!open || event.key !== "Escape") return;
+    if (!open) return;
     if (layerAboveBirthdaysOpen()) return;
+    if (event.key === "Tab") {
+      trapFocusInContainer(event, popoverEl);
+      return;
+    }
+    if (event.key !== "Escape") return;
     event.preventDefault();
     event.stopImmediatePropagation();
     open = false;
@@ -129,31 +142,40 @@
 <svelte:document onpointerdowncapture={onDocPointerDown} />
 <svelte:window onkeydowncapture={onWindowKeydown} />
 
-{#if settings.showBirthdaysPill && upcoming.length > 0}
+{#if settings.showBirthdaysPill && pillGroups.length > 0}
   <div class="bday-wrap" bind:this={wrapEl}>
     <button
       type="button"
       class="bday-pill glass-surface"
       class:open
       bind:this={pillBtn}
-      use:liquidGlass={{ tier: "capsule", radius: 18 }}
+      use:liquidGlass={{ tier: "capsule", radius: 18, chromatic: true }}
       use:squish={{ scale: 0.96 }}
       aria-haspopup="dialog"
       aria-expanded={open}
       onclick={() => (open = !open)}
     >
-      <span class="bday-label">{pillText}</span>
-      <span class="bday-avas" aria-hidden="true">
-        {#each upcoming.slice(0, 3) as person (person.peerId)}
-          <span class="bday-ava">
-            <Avatar peerId={person.peerId} photoId={person.photoId} title={person.name} size={18} />
+      {#each pillGroups as group, i (group.key)}
+        {#if i > 0}
+          <span class="bday-sep" aria-hidden="true"></span>
+        {/if}
+        <span class="bday-seg" data-days-until={group.key}>
+          <span class="bday-label" class:secondary={i > 0}>
+            {i === 0 ? `🎂 ${group.dateLabel}` : group.dateLabel}
           </span>
-        {/each}
-      </span>
+          <span class="bday-avas" aria-hidden="true">
+            {#each group.items.slice(0, pillGroups.length > 1 ? 2 : 3) as person (person.peerId)}
+              <span class="bday-ava">
+                <Avatar peerId={person.peerId} photoId={person.photoId} title={person.name} size={18} />
+              </span>
+            {/each}
+          </span>
+        </span>
+      {/each}
     </button>
 
     {#if open}
-      <div class="bday-popover glass-panel" role="dialog" tabindex="-1" aria-label="Ближайшие дни рождения">
+      <div class="bday-popover glass-panel" role="dialog" tabindex="-1" bind:this={popoverEl} aria-label="Ближайшие дни рождения">
         <div class="bday-head">Дни рождения</div>
         <div class="bday-list">
           {#each groups as group (group.key)}
@@ -197,35 +219,23 @@
     gap: 8px;
     max-width: 100%;
     padding: 5px 10px;
-    border: 1px solid var(--contour-edge);
     border-radius: var(--radius-pill, 9999px);
-    background: var(--bg-input);
     color: var(--text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     line-height: 1.2;
-    transition: background-color 150ms ease, border-color 150ms ease;
+    transition: background-color 150ms ease, box-shadow 150ms ease;
   }
 
   .bday-pill:hover,
   .bday-pill.open {
-    background: var(--bg-hover);
-    border-color: var(--contour-top);
-  }
-
-  .bday-pill.glass-surface {
-    background: color-mix(in srgb, var(--glass-bg-elevated) 72%, transparent);
-  }
-
-  .bday-pill.glass-surface:hover,
-  .bday-pill.glass-surface.open {
-    background: color-mix(in srgb, var(--glass-bg-elevated) 88%, transparent);
-    border-color: var(--contour-top);
+    background-color: rgb(var(--glass-rgb, 16 22 34) / calc(var(--glass-surface-alpha, 0.3) + 0.14));
   }
 
   :global(:root[data-eco="true"]) .bday-pill.glass-surface,
   :global(:root[data-hq="false"]) .bday-pill.glass-surface {
     background: var(--bg-input);
+    border: 1px solid var(--contour-edge);
   }
 
   :global(:root[data-eco="true"]) .bday-pill.glass-surface:hover,
@@ -238,6 +248,7 @@
   @media (prefers-reduced-transparency: reduce) {
     .bday-pill.glass-surface {
       background: var(--bg-input);
+      border: 1px solid var(--contour-edge);
     }
 
     .bday-pill.glass-surface:hover,
@@ -246,10 +257,29 @@
     }
   }
 
+  .bday-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .bday-sep {
+    width: 1px;
+    height: 14px;
+    flex: none;
+    background: color-mix(in srgb, var(--contour-top) 48%, transparent);
+  }
+
   .bday-label {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .bday-label.secondary {
+    color: var(--text-dim-glass, var(--text-dim));
+    font-weight: 600;
   }
 
   .bday-avas {
@@ -291,7 +321,7 @@
   .bday-head {
     flex: none;
     padding: 12px 14px 8px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
     color: var(--text);
     border-bottom: 1px solid var(--contour-edge);
@@ -313,7 +343,7 @@
 
   .bday-date {
     padding: 4px 8px 2px;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text-dim-glass, var(--text-dim));
   }
@@ -348,12 +378,12 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
   .bday-age {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim-glass, var(--text-dim));
   }
 </style>

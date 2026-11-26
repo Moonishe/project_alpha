@@ -9,7 +9,7 @@
  * handler cancels the compose bar and stops the key before the panel's own
  * bubble handler can close it (final-accept HIGH-1). */
 const LAYERS =
-  ".menu[role=menu], .viewer, .confirm, .picker, .compose-bar, .sendbox, .select-bar, .emoji-panel, .chat-search, .recorder, .revisions, .compact-search, .link-modal, .comments-panel, .bday-popover, .panel:not(.docked)";
+  ".menu[role=menu], .viewer, .confirm, .picker, .compose-bar, .sendbox, .select-bar, .emoji-panel, .chat-search, .recorder, .revisions, .compact-search, .link-modal, .comments-panel, .bday-popover, .panel:not(.docked), .round-report-modal, .spam-confirm-pop, .date-jump-popover, .pins-drawer";
 
 /** Layers foreign to Chat: it must not cancel its compose bar under them.
  * Chat's own viewer/revisions are peeled before this guard is consulted. */
@@ -61,4 +61,58 @@ export function layerAboveCompactSearchOpen(): boolean {
 /** Whether a layer above BirthdaysPill popover owns Escape. */
 export function layerAboveBirthdaysOpen(): boolean {
   return document.querySelector(LAYER_ABOVE_BIRTHDAYS) !== null;
+}
+
+const TABBABLE_SELECTOR =
+  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], video[controls], [tabindex]:not([tabindex="-1"])';
+
+function isElementVisibleInContainer(el: HTMLElement, root: HTMLElement): boolean {
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (cur.hidden || cur.style.display === "none" || cur.style.visibility === "hidden") {
+      return false;
+    }
+    if (typeof getComputedStyle === "function") {
+      const cs = getComputedStyle(cur);
+      if (cs.display === "none" || cs.visibility === "hidden") return false;
+    }
+    if (cur === root) break;
+    cur = cur.parentElement;
+  }
+  if (root.getClientRects().length > 0 && el.getClientRects().length === 0) {
+    return false;
+  }
+  return true;
+}
+
+/** Returns keyboard-tabbable visible controls inside `root`. */
+export function visibleTabbables(root: HTMLElement): HTMLElement[] {
+  const candidates = Array.from(root.querySelectorAll<HTMLElement>(TABBABLE_SELECTOR));
+  return candidates.filter((el) => {
+    if (el.tabIndex < 0) return false;
+    return isElementVisibleInContainer(el, root);
+  });
+}
+
+/** Traps Tab/Shift+Tab inside `root` among visible focusable elements. */
+export function trapFocusInContainer(event: KeyboardEvent, root: HTMLElement | undefined): boolean {
+  if (event.key !== "Tab" || !root) return false;
+  const items = visibleTabbables(root);
+  if (items.length === 0) {
+    event.preventDefault();
+    root.focus();
+    return true;
+  }
+  const first = items[0];
+  const last = items[items.length - 1];
+  const active = document.activeElement;
+  const outside = active === root || !root.contains(active) || !(active instanceof HTMLElement && items.includes(active));
+  if (event.shiftKey && (active === first || outside)) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && (active === last || outside)) {
+    event.preventDefault();
+    first.focus();
+  }
+  return true;
 }

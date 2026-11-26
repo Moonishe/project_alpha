@@ -77,7 +77,7 @@
   }
 
   .dim {
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     line-height: 1.45;
   }
 

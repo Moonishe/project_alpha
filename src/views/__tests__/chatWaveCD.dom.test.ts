@@ -608,7 +608,9 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     await settle();
 
     openContextMenu(messageElement(1));
-    runMenuAction("Закрепить у себя");
+    const pinItem = contextMenu.items.find((i) => i.label === "Закрепить");
+    expect(pinItem?.holdVariant?.label).toBe("Закрепить у себя");
+    pinItem!.holdVariant!.action();
     await settle();
 
     expect(callsOf("set_local_message_pin")).toHaveLength(1);
@@ -660,5 +662,23 @@ describe("Chat Stage 2 (Wave C & D)", () => {
       b.textContent?.trim(),
     );
     expect(serverRowButtons).toEqual(["Открепить у всех"]);
+  });
+
+  it("makes Message Info modal draggable and resizable via floatingWindow handles", async () => {
+    mountChat({
+      slot: "111",
+      cached: [makeMessage(5, { text: "Inspect me", senderName: "Alice" })],
+    });
+    await settle();
+
+    openContextMenu(messageElement(5));
+    runMenuAction("Информация");
+    await settle();
+
+    const box = document.querySelector<HTMLElement>(".revisions-box");
+    expect(box).not.toBeNull();
+    expect(box!.querySelectorAll(".ox-fw-handle")).toHaveLength(8);
+    expect(box!.querySelector("[data-window-drag]")).not.toBeNull();
+    expect(box!.querySelector(".ox-fw-zoom")).toBeNull();
   });
 });

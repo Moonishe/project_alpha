@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" type="image/png" sizes="32x32" href="../../src-tauri/icons/32x32.png" />
   <title>Oxigram · OriginOS 7 Crystal Glass v6</title>
   <style>
     /* =========================================================================
@@ -797,15 +798,7 @@
     .brand-mark {
       width: 22px;
       height: 22px;
-      border-radius: 7px;
-      background: linear-gradient(135deg, #4da3ff 0%, #1d6bd1 100%);
-      color: #ffffff;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 12px;
-      font-weight: 700;
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4);
+      flex: none;
     }
 
     .lab-trigger {
@@ -2770,7 +2763,7 @@
 
       <div class="sidebar-footer">
         <div class="sidebar-footer-brand">
-          <span class="brand-mark">O</span>
+          <img class="brand-mark" src="../../src-tauri/icons/64x64.png" alt="" width="22" height="22" />
           <span>Oxigram</span>
         </div>
         <button type="button" class="lab-trigger glass-sheen" id="btn-lab" aria-label="Открыть Glass Lab">

@@ -3063,7 +3063,7 @@ impl Accounts {
     /// the per-caller token inside `FileFlight`; the registry survives for the
     /// cancel-registry unit test and as the legacy fallback shape.
     #[cfg(test)]
-    pub fn register_download(
+    pub(crate) fn register_download(
         &self,
         slot: &str,
         peer_id: i64,
@@ -3082,7 +3082,7 @@ impl Accounts {
     /// cleanup (the same ptr_eq rule as the dialog cursors). Test-only since
     /// 4.1, matching `register_download`.
     #[cfg(test)]
-    pub fn finish_download(
+    pub(crate) fn finish_download(
         &self,
         slot: &str,
         peer_id: i64,
@@ -4720,7 +4720,7 @@ impl Accounts {
     fn apply_unread_total(&self, total: u32) {
         crate::mem::UNREAD.store(total, std::sync::atomic::Ordering::Relaxed);
         if let Some(app) = self.app_handle() {
-            crate::tray::set_unread(&app, total);
+            crate::tray::refresh_unread(&app);
         }
     }
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { liquidGlass } from "./liquidGlass";
   let {
     mode,
     remainingMs,
@@ -28,9 +29,9 @@
   const cleanPreview = $derived(previewText.replace(/\s+/g, " ").trim());
 </script>
 
-<div class="undo-bar glass-surface" role="status" aria-live="polite">
-  <div class="ring-wrap" aria-hidden="true">
-    <svg viewBox="0 0 26 26" width="26" height="26">
+<div class="undo-bar glass-surface" use:liquidGlass={{ radius: 18, tier: "bar" }}>
+  <div class="ring-wrap" role="timer" aria-label={`Осталось ${secondsLeft} с`}>
+    <svg viewBox="0 0 26 26" width="26" height="26" aria-hidden="true">
       <circle class="ring-track" cx="13" cy="13" r={RADIUS} />
       <circle
         class="ring-fill"
@@ -41,13 +42,12 @@
         stroke-dashoffset={dashOffset}
       />
     </svg>
-    <span class="sec">{secondsLeft}</span>
+    <span class="sec" aria-hidden="true">{secondsLeft}</span>
   </div>
 
   <div class="copy">
-    <span class="label">
-      {mode === "delayed" ? "Отправка через" : "Можно отменить отправку"}
-      <strong>{secondsLeft} с</strong>
+    <span class="label" role="status">
+      {mode === "delayed" ? "Ожидает отправки" : "Можно отменить отправку"}
     </span>
     {#if cleanPreview}
       <span class="preview">{cleanPreview}</span>
@@ -58,7 +58,7 @@
     {#if mode === "delayed"}
       <button type="button" class="send-now" onclick={onsendnow}>Отправить сейчас</button>
     {/if}
-    <button type="button" class="cancel-btn" onclick={oncancel}>Отменить</button>
+    <button type="button" class="cancel-btn" class:revoke={mode === "revoke"} onclick={oncancel}>Отменить</button>
   </div>
 </div>
 
@@ -74,6 +74,7 @@
 
   .undo-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     margin: 0;
@@ -118,7 +119,7 @@
 
   .sec {
     position: absolute;
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
     font-variant-numeric: tabular-nums;
     color: var(--text);
@@ -126,20 +127,21 @@
 
   .copy {
     min-width: 0;
-    flex: 1;
+    flex: 1 1 130px;
     display: flex;
     flex-direction: column;
     gap: 1px;
   }
 
   .label {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text);
-    white-space: nowrap;
+    line-height: 1.3;
+    overflow-wrap: anywhere;
   }
 
   .preview {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -148,17 +150,25 @@
 
   .actions {
     display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     align-items: center;
     gap: 6px;
-    flex: none;
+    margin-inline-start: auto;
+    max-width: 100%;
   }
 
   .send-now,
   .cancel-btn {
+    background: transparent;
+    color: var(--text);
+  }
+
+  .cancel-btn.revoke {
     padding: 6px 11px;
     border-radius: 999px;
     border: 1px solid var(--contour-edge);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
     transition:
@@ -187,6 +197,10 @@
   }
 
   .cancel-btn:hover {
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+  }
+
+  .cancel-btn.revoke:hover {
     background: color-mix(in srgb, var(--danger, #e5484d) 24%, transparent);
     transform: translateY(-0.5px);
   }
@@ -194,6 +208,11 @@
   .send-now:active,
   .cancel-btn:active {
     transform: scale(0.97);
+  }
+
+  .actions button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   @media (prefers-reduced-motion: reduce) {

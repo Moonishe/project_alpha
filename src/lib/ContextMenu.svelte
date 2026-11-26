@@ -16,6 +16,32 @@
   let originY = $state<"top" | "bottom">("top");
   /** Index of the focused actionable button, shared by menu items and emojis. */
   let active = $state(0);
+  let morphedIndex = $state<number | null>(null);
+  let chargingIndex = $state<number | null>(null);
+  let chargeMs = $state(450);
+  let pressedIndex = $state<number | null>(null);
+  let holdTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearHoldMorph() {
+    if (holdTimer !== null) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+    chargingIndex = null;
+    morphedIndex = null;
+    pressedIndex = null;
+  }
+
+  function startHoldTimer(index: number, delayMs: number) {
+    if (holdTimer !== null) clearTimeout(holdTimer);
+    chargingIndex = index;
+    chargeMs = delayMs;
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      chargingIndex = null;
+      morphedIndex = index;
+    }, delayMs);
+  }
 
   // Keep the menu inside the window when opened near an edge.
   $effect(() => {
@@ -63,6 +89,7 @@
     target.tabIndex = 0;
     target.focus({ preventScroll: true });
     if (scrollEl?.contains(target)) {
+      target.scrollIntoView?.({ block: "nearest" });
       hoveredDanger = target.classList.contains("danger");
       hoverSpring?.sync(target);
     } else {
@@ -79,11 +106,14 @@
   // Focus enters on open and returns to the invoking row on close. The effect
   // depends on the menu state only, not on `active` (which arrows change).
   $effect(() => {
-    if (contextMenu.items.length === 0 && !contextMenu.strip) return;
+    const hasMenu = contextMenu.items.length > 0 || Boolean(contextMenu.strip);
+    clearHoldMorph();
+    if (!hasMenu) return;
     const previous = document.activeElement as HTMLElement | null;
     active = 0;
     tick().then(() => focusButton(0));
     return () => {
+      clearHoldMorph();
       if (contextMenu.items.length === 0 && !contextMenu.strip && previous) {
         previous.focus({ preventScroll: true });
       }
@@ -94,16 +124,31 @@
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       move(event.key === "ArrowDown" ? 1 : -1);
-    } else if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && contextMenu.strip) {
-      const emojis = stripButtons();
-      if (emojis.length > 0) {
-        const current = document.activeElement as HTMLButtonElement | null;
-        const idx = current ? emojis.indexOf(current) : -1;
-        const inStrip = idx >= 0 ? idx : active < emojis.length ? active : -1;
-        if (inStrip >= 0) {
-          event.preventDefault();
-          const next = nextMenuIndex(inStrip, event.key === "ArrowRight" ? 1 : -1, emojis.length);
-          if (next >= 0) focusButton(next);
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const stripCount = contextMenu.strip ? stripButtons().length : 0;
+      const itemIdx = active - stripCount;
+      const focusedItem = itemIdx >= 0 ? contextMenu.items[itemIdx] : undefined;
+      if (focusedItem?.holdVariant) {
+        event.preventDefault();
+        if (holdTimer !== null) {
+          clearTimeout(holdTimer);
+          holdTimer = null;
+        }
+        chargingIndex = null;
+        morphedIndex = event.key === "ArrowRight" ? itemIdx : null;
+        return;
+      }
+      if (contextMenu.strip) {
+        const emojis = stripButtons();
+        if (emojis.length > 0) {
+          const current = document.activeElement as HTMLButtonElement | null;
+          const idx = current ? emojis.indexOf(current) : -1;
+          const inStrip = idx >= 0 ? idx : active < emojis.length ? active : -1;
+          if (inStrip >= 0) {
+            event.preventDefault();
+            const next = nextMenuIndex(inStrip, event.key === "ArrowRight" ? 1 : -1, emojis.length);
+            if (next >= 0) focusButton(next);
+          }
         }
       }
     } else if (event.key === "Home" || event.key === "End") {
@@ -120,13 +165,16 @@
     }
   }
 
-  async function run(item: MenuItem) {
+  async function run(item: MenuItem, index: number) {
     if (item.disabled) return;
+    const useHold = morphedIndex === index && Boolean(item.holdVariant);
+    const fn = useHold ? item.holdVariant!.action : item.action;
+    clearHoldMorph();
     closeMenu();
     // Let the menu's focus-restoration cleanup finish BEFORE the action
     // mounts a Confirm: otherwise the old invoker steals its initial focus.
     await tick();
-    item.action();
+    fn();
   }
 
   const enabledIndices = $derived.by(() => {
@@ -137,15 +185,41 @@
   function clearHoverPill() {
     hoveredDanger = false;
     hoverSpring?.sync(null);
+    if (pressedIndex === null) {
+      clearHoldMorph();
+    }
   }
 
-  function hoverItem(item: MenuItem, target: HTMLElement) {
+  function hoverItem(item: MenuItem, index: number, target: HTMLElement) {
     if (item.disabled) {
       clearHoverPill();
       return;
     }
     hoveredDanger = Boolean(item.danger);
     hoverSpring?.sync(target);
+    if (item.holdVariant) {
+      if (morphedIndex !== index) {
+        morphedIndex = null;
+        startHoldTimer(index, item.holdVariant.delayMs ?? 450);
+      }
+    } else if (pressedIndex === null) {
+      clearHoldMorph();
+    }
+  }
+
+  function pointerDownItem(event: PointerEvent, item: MenuItem, index: number) {
+    if (event.button !== 0 || item.disabled || !item.holdVariant) return;
+    pressedIndex = index;
+    if (morphedIndex !== index) {
+      startHoldTimer(index, Math.min(340, item.holdVariant.delayMs ?? 450));
+    }
+  }
+
+  function pointerLeaveItem(index: number) {
+    if (pressedIndex === index) return;
+    if (chargingIndex === index || morphedIndex === index) {
+      clearHoldMorph();
+    }
   }
 
   function pick(emoji: string) {
@@ -169,7 +243,11 @@
 <!-- `capture`: a USER scroll (wheel/touch) dismisses the menu. Not the `scroll`
      event: the chat writes scrollTop programmatically (windowing anchor, auto-pin,
      incoming messages), which fired `scroll` and instantly closed the menu. -->
-<svelte:document onpointerdowncapture={(event) => !box?.contains(event.target as Node) && closeMenu()} onwheelcapture={closeMenu} ontouchmovecapture={closeMenu} />
+<svelte:document
+  onpointerdowncapture={(event) => !box?.contains(event.target as Node) && closeMenu()}
+  onwheelcapture={(event) => !box?.contains(event.target as Node) && closeMenu()}
+  ontouchmovecapture={(event) => !box?.contains(event.target as Node) && closeMenu()}
+/>
 
 {#if contextMenu.items.length > 0 || contextMenu.strip}
   <div
@@ -196,7 +274,7 @@
       </div>
     {/if}
     {#if contextMenu.items.length > 0}
-      <div class="menu-items glass-surface">
+      <div class="menu-items glass-surface" use:liquidGlass={{ radius: 18, tier: "menu", chromatic: true }}>
         <div
           class="menu-items-scroll"
           role="none"
@@ -205,23 +283,66 @@
         >
           <div class="menu-hover-pill" class:danger={hoveredDanger} bind:this={hoverPillEl} aria-hidden="true"></div>
           {#each contextMenu.items as item, index}
+            {@const isMorphed = Boolean(item.holdVariant) && morphedIndex === index}
+            {@const isCharging = Boolean(item.holdVariant) && chargingIndex === index}
             {#if item.separator}
               <div class="sep" role="separator"></div>
             {/if}
             <button
               role="menuitem"
               class:danger={item.danger}
+              class:has-hold={Boolean(item.holdVariant)}
+              class:morphed={isMorphed}
+              class:charging={isCharging}
+              style:--charge-ms="{chargeMs}ms"
               disabled={item.disabled}
               tabindex={!item.disabled && active === enabledIndices[index] ? 0 : -1}
-              onpointerenter={(event) => hoverItem(item, event.currentTarget)}
-              onclick={() => run(item)}
+              aria-label={isMorphed && item.holdVariant ? item.holdVariant.label : item.label}
+              onpointerenter={(event) => hoverItem(item, index, event.currentTarget)}
+              onpointerdown={(event) => pointerDownItem(event, item, index)}
+              onpointerup={() => (pressedIndex = null)}
+              onpointerleave={() => pointerLeaveItem(index)}
+              onclick={() => run(item, index)}
             >
-              <span class="ico" aria-hidden="true">
-                {#if item.icon && item.icon in ICON_PATHS}
-                  <Icon name={item.icon as IconName} size={17} />
+              {#if item.holdVariant}
+                {@const altIcon = item.holdVariant.icon ?? item.icon}
+                <span class="ico hold-ico" class:swapped={altIcon !== item.icon} aria-hidden="true">
+                  {#if altIcon === item.icon}
+                    {#if item.icon && item.icon in ICON_PATHS}
+                      <Icon name={item.icon as IconName} size={17} />
+                    {/if}
+                  {:else}
+                    <span class="ico-layer primary">
+                      {#if item.icon && item.icon in ICON_PATHS}
+                        <Icon name={item.icon as IconName} size={17} />
+                      {/if}
+                    </span>
+                    <span class="ico-layer alt">
+                      {#if altIcon && altIcon in ICON_PATHS}
+                        <Icon name={altIcon as IconName} size={17} />
+                      {/if}
+                    </span>
+                  {/if}
+                </span>
+                <span class="menu-morph-stack">
+                  <span class="morph-layer primary" aria-hidden={isMorphed}>
+                    <span class="morph-label">{item.label}</span>
+                  </span>
+                  <span class="morph-layer alt" aria-hidden={!isMorphed}>
+                    <span class="morph-label">{item.holdVariant.label}</span>
+                  </span>
+                </span>
+                {#if isCharging || isMorphed}
+                  <span class="morph-charge" class:done={isMorphed} aria-hidden="true"></span>
                 {/if}
-              </span>
-              {item.label}
+              {:else}
+                <span class="ico" aria-hidden="true">
+                  {#if item.icon && item.icon in ICON_PATHS}
+                    <Icon name={item.icon as IconName} size={17} />
+                  {/if}
+                </span>
+                {item.label}
+              {/if}
               {#if item.shortcut}
                 <span class="shortcut">{item.shortcut}</span>
               {/if}
@@ -282,13 +403,17 @@
   .sep {
     height: 1px;
     margin: 4px 6px;
-    background: var(--border);
+    background: rgb(255 255 255 / 9%);
+  }
+
+  :global(:root[data-theme="light"]) .sep {
+    background: rgb(15 23 42 / 9%);
   }
 
   .shortcut {
     margin-left: auto;
     padding-left: 16px;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
 
@@ -325,7 +450,7 @@
     justify-content: center;
     padding: 4px 5px;
     border-radius: 8px;
-    font-size: 20px;
+    font-size: calc(20px * var(--text-scale, var(--scale, 1)));
     line-height: 1.2;
   }
 
@@ -353,15 +478,6 @@
     border: none;
     border-radius: 22px;
     background: var(--glass-bg-elevated);
-    backdrop-filter: var(--lg-filter, blur(26px) saturate(1.95));
-    -webkit-backdrop-filter: var(--lg-filter, blur(26px) saturate(1.95));
-    box-shadow:
-      var(--glass-shadow),
-      inset 0 1px 0.5px var(--contour-top),
-      inset 1px 0 0.5px var(--irid-cyan),
-      inset -1px 0 0.5px var(--irid-violet),
-      inset 0 -1px 0.5px var(--contour-edge),
-      inset 0 0 0 1px var(--contour-edge);
     transform-origin: var(--menu-origin, top left);
     animation: menu-pop 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
@@ -379,15 +495,6 @@
     padding: 0;
     border-radius: 18px;
     background: var(--glass-bg-elevated);
-    backdrop-filter: var(--lg-filter, blur(26px) saturate(1.95));
-    -webkit-backdrop-filter: var(--lg-filter, blur(26px) saturate(1.95));
-    box-shadow:
-      var(--glass-shadow),
-      inset 0 1px 0.5px var(--contour-top),
-      inset 1px 0 0.5px var(--irid-cyan),
-      inset -1px 0 0.5px var(--irid-violet),
-      inset 0 -1px 0.5px var(--contour-edge),
-      inset 0 0 0 1px var(--contour-edge);
     transform-origin: var(--menu-origin, top left);
     animation: menu-pop 170ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) 14ms both;
   }
@@ -411,7 +518,8 @@
     left: 0;
     z-index: 0;
     border-radius: 12px;
-    background: color-mix(in srgb, var(--text) 10%, transparent);
+    background: color-mix(in srgb, var(--text) 11%, transparent);
+    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--contour-top) 45%, transparent);
     pointer-events: none;
     opacity: 0;
     transition: opacity 120ms ease, background-color 140ms ease;
@@ -419,6 +527,126 @@
 
   .menu-hover-pill.danger {
     background: color-mix(in srgb, var(--danger) 15%, transparent);
+  }
+
+  :global(:root[data-theme="light"]) .menu-hover-pill {
+    background: rgb(15 23 42 / 7%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 80%),
+      0 1px 4px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .menu-hover-pill.danger {
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+  }
+
+  button.has-hold {
+    overflow: hidden;
+  }
+
+  .hold-ico {
+    position: relative;
+    transition: color 180ms ease, transform 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+
+  button.morphed .hold-ico {
+    color: var(--accent);
+  }
+
+  .hold-ico.swapped .ico-layer {
+    position: absolute;
+    inset: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: opacity 200ms ease;
+  }
+
+  .hold-ico.swapped .ico-layer.alt {
+    opacity: 0;
+    color: var(--accent);
+  }
+
+  button.morphed .hold-ico.swapped .ico-layer.primary {
+    opacity: 0;
+  }
+
+  button.morphed .hold-ico.swapped .ico-layer.alt {
+    opacity: 1;
+  }
+
+  .menu-morph-stack {
+    position: relative;
+    flex: 1 1 auto;
+    min-width: 0;
+    display: grid;
+    align-items: center;
+    overflow: hidden;
+  }
+
+  .morph-layer {
+    grid-area: 1 / 1;
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    transform-origin: left center;
+    transition:
+      opacity 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+      transform 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+
+  .morph-layer.alt {
+    opacity: 0;
+    transform: translateY(4px);
+    color: var(--accent);
+    pointer-events: none;
+  }
+
+  button.morphed .morph-layer.primary {
+    opacity: 0;
+    transform: translateY(-4px);
+    pointer-events: none;
+  }
+
+  button.morphed .morph-layer.alt {
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+
+  .morph-label {
+    white-space: nowrap;
+  }
+
+  .morph-charge {
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: 2px;
+    height: 2px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent), var(--irid-cyan, var(--accent)));
+    transform-origin: left center;
+    animation: morph-charge-fill var(--charge-ms, 450ms) cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    pointer-events: none;
+  }
+
+  .morph-charge.done {
+    opacity: 0.45;
+    animation: none;
+    transform: scaleX(1);
+    transition: opacity 220ms ease;
+  }
+
+  @keyframes morph-charge-fill {
+    from {
+      transform: scaleX(0);
+      opacity: 0.65;
+    }
+    to {
+      transform: scaleX(1);
+      opacity: 0.95;
+    }
   }
 
   .menu-items-scroll button {
@@ -439,11 +667,16 @@
   }
 
   .menu.glass-wrap .ico {
-    transition: transform 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+    transition: transform 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)), color 140ms ease;
   }
 
-  .menu.glass-wrap button:hover:not(:disabled) .ico,
-  .menu.glass-wrap button:focus-visible .ico {
+  .menu.glass-wrap button:hover:not(:disabled):not(.danger) .ico,
+  .menu.glass-wrap button:focus-visible:not(.danger) .ico {
+    color: var(--accent);
+  }
+
+  .menu.glass-wrap button:hover:not(:disabled):not(.charging):not(.morphed) .ico,
+  .menu.glass-wrap button:focus-visible:not(.charging):not(.morphed) .ico {
     transform: translateX(2px) scale(1.08);
   }
 

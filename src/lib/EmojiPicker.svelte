@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { createPillSpring } from "./liquidGlass";
+  import { createPillSpring, liquidGlass } from "./liquidGlass";
 
   /**
    * A small emoji panel. The glyphs come from the system emoji font, so
@@ -191,6 +191,12 @@
   let lastPillCat: string | null = null;
   let suppressScrollUntil = 0;
 
+  const PARSED_GROUPS = GROUPS.map((g) => ({
+    id: g.id,
+    title: g.title,
+    emojis: g.list.split(" "),
+  }));
+
   const trimmedQuery = $derived(query.trim().toLowerCase());
 
   const categories = $derived.by(() => {
@@ -202,13 +208,11 @@
   });
 
   const filteredGroups = $derived.by(() => {
-    if (!trimmedQuery) {
-      return GROUPS.map((g) => ({ id: g.id, title: g.title, emojis: g.list.split(" ") }));
-    }
+    if (!trimmedQuery) return PARSED_GROUPS;
     const results: { id: string; title: string; emojis: string[] }[] = [];
-    for (const g of GROUPS) {
+    for (const g of PARSED_GROUPS) {
       const titleMatch = g.title.toLowerCase().includes(trimmedQuery);
-      const emojis = g.list.split(" ").filter((emoji) => {
+      const emojis = g.emojis.filter((emoji) => {
         if (titleMatch || emoji.includes(trimmedQuery)) return true;
         return (KEYWORDS[emoji] ?? "").includes(trimmedQuery);
       });
@@ -216,6 +220,14 @@
     }
     return results;
   });
+
+  const defaultFocusEmoji = $derived.by(() => {
+    if (!trimmedQuery && recent.length > 0) return recent[0];
+    return filteredGroups[0]?.emojis[0] ?? null;
+  });
+
+  let activeEmojiEl: HTMLButtonElement | null = null;
+  let scrollGroupRaf = 0;
 
   $effect(() => {
     if (!categories.some((c) => c.id === activeCat)) {
@@ -232,18 +244,12 @@
   }
 
   function makeCurrent(target: HTMLButtonElement) {
-    for (const button of emojiButtons()) button.tabIndex = button === target ? 0 : -1;
-  }
-
-  // Keep one active grid stop after search filtering replaces buttons.
-  $effect(() => {
-    void trimmedQuery;
-    void recent;
-    const buttons = emojiButtons();
-    if (buttons.length > 0 && !buttons.some((b) => b.tabIndex === 0)) {
-      buttons[0].tabIndex = 0;
+    if (activeEmojiEl && activeEmojiEl !== target && activeEmojiEl.isConnected) {
+      activeEmojiEl.tabIndex = -1;
     }
-  });
+    target.tabIndex = 0;
+    activeEmojiEl = target;
+  }
 
   // Sliding pill spring along the horizontal category bar.
   $effect(() => {
@@ -301,16 +307,19 @@
 
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const first = emojiButtons()[0];
-    if (first) makeCurrent(first);
     if (searchInput) {
       searchInput.focus();
-    } else if (first) {
-      first.focus();
     } else {
-      panel?.focus();
+      const first = panel?.querySelector<HTMLButtonElement>(".grid button[data-emoji]");
+      if (first) {
+        makeCurrent(first);
+        first.focus();
+      } else {
+        panel?.focus();
+      }
     }
     return () => {
+      if (scrollGroupRaf) cancelAnimationFrame(scrollGroupRaf);
       if (invoker?.isConnected) invoker.focus();
     };
   });
@@ -369,22 +378,28 @@
   function onScrollGroups() {
     if (!scrollEl || trimmedQuery) return;
     if (performance.now() < suppressScrollUntil) return;
-    const headings = [...scrollEl.querySelectorAll<HTMLElement>("[data-group]")];
-    if (headings.length === 0) return;
-    if (scrollEl.scrollTop + scrollEl.clientHeight >= scrollEl.scrollHeight - 4) {
-      const currentTarget = scrollEl.querySelector<HTMLElement>(`[data-group="${activeCat}"]`);
-      if (currentTarget && currentTarget.offsetTop >= scrollEl.scrollTop - 4) return;
-    }
-    const topThreshold = scrollEl.scrollTop + 12;
-    let current = headings[0].dataset.group ?? activeCat;
-    for (const heading of headings) {
-      if (heading.offsetTop <= topThreshold) {
-        current = heading.dataset.group ?? current;
-      } else {
-        break;
+    if (scrollGroupRaf) return;
+    scrollGroupRaf = requestAnimationFrame(() => {
+      scrollGroupRaf = 0;
+      if (!scrollEl || trimmedQuery) return;
+      if (performance.now() < suppressScrollUntil) return;
+      const headings = [...scrollEl.querySelectorAll<HTMLElement>("[data-group]")];
+      if (headings.length === 0) return;
+      if (scrollEl.scrollTop + scrollEl.clientHeight >= scrollEl.scrollHeight - 4) {
+        const currentTarget = scrollEl.querySelector<HTMLElement>(`[data-group="${activeCat}"]`);
+        if (currentTarget && currentTarget.offsetTop >= scrollEl.scrollTop - 4) return;
       }
-    }
-    if (current && current !== activeCat) activeCat = current;
+      const topThreshold = scrollEl.scrollTop + 12;
+      let current = headings[0].dataset.group ?? activeCat;
+      for (const heading of headings) {
+        if (heading.offsetTop <= topThreshold) {
+          current = heading.dataset.group ?? current;
+        } else {
+          break;
+        }
+      }
+      if (current && current !== activeCat) activeCat = current;
+    });
   }
 
   function navigate(event: KeyboardEvent) {
@@ -479,6 +494,7 @@
   aria-label="Эмодзи"
   tabindex="-1"
   bind:this={panel}
+  use:liquidGlass={{ radius: 20, tier: "panel" }}
   onkeydown={navigate}
 >
   <div class="emoji-head">
@@ -525,33 +541,37 @@
 
   <div class="emoji-scroll" bind:this={scrollEl} onscroll={onScrollGroups}>
     {#if !trimmedQuery && recent.length > 0}
-      <p class="group" data-group="recent">Недавние</p>
-      <div class="grid">
-        {#each recent as emoji (emoji)}
-          <button
-            data-emoji={emoji}
-            aria-label={`Эмодзи ${emoji}`}
-            title={`Вставить ${emoji}`}
-            tabindex={-1}
-            onfocus={(event) => makeCurrent(event.currentTarget)}
-            onclick={() => pick(emoji)}
-          >{emoji}</button>
-        {/each}
+      <div class="emoji-group-block">
+        <p class="group" data-group="recent">Недавние</p>
+        <div class="grid">
+          {#each recent as emoji (emoji)}
+            <button
+              data-emoji={emoji}
+              aria-label={`Эмодзи ${emoji}`}
+              title={`Вставить ${emoji}`}
+              tabindex={emoji === defaultFocusEmoji ? 0 : -1}
+              onfocus={(event) => makeCurrent(event.currentTarget)}
+              onclick={() => pick(emoji)}
+            >{emoji}</button>
+          {/each}
+        </div>
       </div>
     {/if}
-    {#each filteredGroups as group (group.id)}
-      <p class="group" data-group={group.id}>{group.title}</p>
-      <div class="grid">
-        {#each group.emojis as emoji, index (index)}
-          <button
-            data-emoji={emoji}
-            aria-label={`Эмодзи ${emoji}`}
-            title={`Вставить ${emoji}`}
-            tabindex={-1}
-            onfocus={(event) => makeCurrent(event.currentTarget)}
-            onclick={() => pick(emoji)}
-          >{emoji}</button>
-        {/each}
+    {#each filteredGroups as group, groupIdx (group.id)}
+      <div class="emoji-group-block">
+        <p class="group" data-group={group.id}>{group.title}</p>
+        <div class="grid">
+          {#each group.emojis as emoji, index (index)}
+            <button
+              data-emoji={emoji}
+              aria-label={`Эмодзи ${emoji}`}
+              title={`Вставить ${emoji}`}
+              tabindex={trimmedQuery || recent.length === 0 ? (groupIdx === 0 && index === 0 ? 0 : -1) : -1}
+              onfocus={(event) => makeCurrent(event.currentTarget)}
+              onclick={() => pick(emoji)}
+            >{emoji}</button>
+          {/each}
+        </div>
       </div>
     {:else}
       <p class="empty">Ничего не найдено</p>
@@ -605,9 +625,16 @@
     height: 32px;
     padding: 4px 12px;
     border-radius: var(--radius-pill, 9999px);
-    border: 1px solid var(--contour-edge);
-    background: color-mix(in srgb, var(--bg-input) 72%, transparent);
-    font-size: 13px;
+    border: 1px solid rgb(255 255 255 / 12%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .emoji-search:focus {
+    border-color: var(--accent);
   }
 
   .emoji-cats {
@@ -632,8 +659,30 @@
     pointer-events: none;
     opacity: 0;
     border-radius: var(--radius-pill, 9999px);
-    background: color-mix(in srgb, var(--accent) 18%, transparent);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, var(--contour-edge));
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 14%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
+      color-mix(in srgb, var(--accent) 22%, rgb(18 23 34 / 78%));
+    border: 1px solid color-mix(in srgb, var(--accent) 50%, rgb(255 255 255 / 26%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 22%),
+      inset 0 -1px 0 rgb(0 0 0 / 24%),
+      0 2px 8px color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+
+  :global(:root[data-theme="light"]) .emoji-search {
+    background: rgb(255 255 255 / 78%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .cats-pill {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
+      color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 92%));
+    border-color: color-mix(in srgb, var(--accent) 52%, rgb(15 23 42 / 18%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 96%),
+      0 2px 8px color-mix(in srgb, var(--accent) 14%, transparent);
   }
 
   .emoji-cats button[role="tab"] {
@@ -675,7 +724,7 @@
   .group {
     margin: 8px 4px 4px;
     color: var(--text-dim);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -683,12 +732,18 @@
     margin: 24px 8px;
     text-align: center;
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .emoji-group-block {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 180px;
   }
 
   .grid {
     display: grid;
     grid-template-columns: repeat(8, 1fr);
+    contain: layout style;
   }
 
   .grid button {
@@ -697,7 +752,7 @@
     border: none;
     border-radius: 10px;
     background: transparent;
-    font-size: 22px;
+    font-size: calc(22px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
   }
 

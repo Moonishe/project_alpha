@@ -19,6 +19,8 @@ mod store;
 mod tg;
 mod transcribe;
 mod tray;
+#[cfg(any(windows, test))]
+mod tray_badge;
 mod updates;
 mod voice;
 mod webview;
@@ -67,7 +69,7 @@ pub fn run() {
             std::fs::create_dir_all(&log_dir)?;
             let (file_writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
                 .buffered_lines_limit(8192)
-                .finish(tracing_appender::rolling::daily(log_dir, "oxigram.log"));
+                .finish(tracing_appender::rolling::daily(&log_dir, "oxigram.log"));
             use tracing_subscriber::layer::SubscriberExt;
             use tracing_subscriber::util::SubscriberInitExt;
             let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -89,6 +91,39 @@ pub fn run() {
             // purpose; storing it in managed state would buy nothing,
             // process exit does not run destructors either way.
             std::mem::forget(guard);
+            let panic_log_path = log_dir.join("panic.log");
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let msg = info
+                    .payload()
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("<non-string panic payload>");
+                let location = info
+                    .location()
+                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                    .unwrap_or_else(|| "<unknown location>".to_owned());
+                let thread = std::thread::current()
+                    .name()
+                    .unwrap_or("<unnamed>")
+                    .to_owned();
+                tracing::error!(thread = %thread, location = %location, panic = %msg, "fatal panic");
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&panic_log_path)
+                {
+                    use std::io::Write;
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let _ = writeln!(file, "[{ts}] thread={thread} location={location} panic={msg}");
+                    let _ = file.flush();
+                }
+                prev_hook(info);
+            }));
             let paths = app.path();
             // A pre-multi-account install moves into its account slot before
             // the manager reads the directories; a failed move must not keep
@@ -272,6 +307,7 @@ pub fn run() {
             commands::contacts,
             commands::set_active_chat,
             commands::set_unread,
+            commands::set_desktop_appearance,
             commands::send_file,
             commands::send_voice,
             commands::upload_file,

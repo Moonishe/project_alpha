@@ -10,6 +10,15 @@ use tauri::{
     menu::{MenuBuilder, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
+#[cfg(windows)]
+use {
+    crate::tray_badge::{self, Appearance, SIDE, TrayStatus},
+    std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    },
+    tauri::image::Image,
+};
 
 /// Set once the icon is up; without it closing the window must quit.
 static AVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -24,8 +33,44 @@ pub const MINIMIZED_ARG: &str = "--minimized";
 /// Label of the main window, as given by the first entry in `tauri.conf.json`.
 const MAIN: &str = "main";
 
+#[cfg(windows)]
+const APPEARANCE_FILE: &str = "desktop-appearance.json";
+
+#[cfg(windows)]
+struct DesktopStatus {
+    tray: Mutex<TrayStatus>,
+    appearance_write: Mutex<()>,
+}
+
+#[cfg(windows)]
+#[derive(serde::Deserialize, serde::Serialize)]
+struct AppearanceFile {
+    accent: String,
+    light: bool,
+    icon: String,
+}
+
+#[cfg(windows)]
+fn restore_appearance<R: Runtime>(app: &AppHandle<R>) -> Option<Appearance> {
+    let path = app.path().app_config_dir().ok()?.join(APPEARANCE_FILE);
+    let bytes = std::fs::read(path).ok()?;
+    let saved: AppearanceFile = serde_json::from_slice(&bytes).ok()?;
+    Appearance::parse(&saved.accent, saved.light, &saved.icon)
+}
+
 /// Creates the one and only tray icon. Called once from `setup`.
 pub fn init<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    let unread = unread_total();
+    #[cfg(windows)]
+    let status = {
+        let mut status = TrayStatus::new(unread);
+        status.appearance = restore_appearance(app).unwrap_or_default();
+        app.manage(DesktopStatus {
+            tray: Mutex::new(status),
+            appearance_write: Mutex::new(()),
+        });
+        status
+    };
     let open = MenuItem::with_id(app, "open", "Открыть Oxigram", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
     let menu = MenuBuilder::new(app)
@@ -34,8 +79,8 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .item(&quit)
         .build()?;
 
-    let mut tray = TrayIconBuilder::with_id(MAIN)
-        .tooltip("Oxigram")
+    let tray = TrayIconBuilder::with_id(MAIN)
+        .tooltip(tooltip(unread))
         .menu(&menu)
         // Left click opens the window; the menu is for the right button only.
         .show_menu_on_left_click(false)
@@ -55,9 +100,18 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                 show_main(tray.app_handle());
             }
         });
-    if let Some(icon) = app.default_window_icon() {
-        tray = tray.icon(icon.clone());
-    }
+    #[cfg(windows)]
+    let tray = tray.icon(native_image(tray_badge::tray_pixels(
+        status.unread,
+        status.frame,
+        status.appearance,
+    )));
+    #[cfg(not(windows))]
+    let tray = if let Some(icon) = app.default_window_icon() {
+        tray.icon(icon.clone())
+    } else {
+        tray
+    };
     tray.build(app)?;
     AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
@@ -79,11 +133,204 @@ fn unread_tip(n: u32) -> String {
     format!("Oxigram — {n} {adj} {noun}")
 }
 
-/// Shows the unread count in the tray tooltip.
-pub fn set_unread<R: Runtime>(app: &AppHandle<R>, unread: u32) {
+fn unread_total() -> u32 {
+    crate::mem::UNREAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn tooltip(unread: u32) -> String {
+    if unread == 0 {
+        "Oxigram".to_owned()
+    } else {
+        unread_tip(unread)
+    }
+}
+
+/// The database-backed total is shared by the tray and the taskbar.
+pub fn refresh_unread<R: Runtime>(app: &AppHandle<R>) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let unread = unread_total();
+        #[cfg(windows)]
+        {
+            if let Some(status) = change_status(&handle, |status| status.set_unread(unread)) {
+                set_tray_pixels(&handle, status);
+                if let Some(window) = handle.get_webview_window(MAIN) {
+                    apply_taskbar_badge(&window, status);
+                }
+            } else {
+                return;
+            }
+        }
+        if let Some(tray) = handle.tray_by_id(MAIN) {
+            let _ = tray.set_tooltip(Some(tooltip(unread)));
+        }
+    });
+}
+
+#[cfg(windows)]
+fn change_status<R: Runtime>(
+    app: &AppHandle<R>,
+    change: impl FnOnce(&mut TrayStatus) -> bool,
+) -> Option<TrayStatus> {
+    let state = app.try_state::<DesktopStatus>()?;
+    let mut status = state
+        .tray
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    change(&mut status).then_some(*status)
+}
+
+#[cfg(windows)]
+fn native_image(pixels: Vec<u8>) -> Image<'static> {
+    Image::new_owned(pixels, SIDE as u32, SIDE as u32)
+}
+
+#[cfg(windows)]
+fn set_tray_pixels<R: Runtime>(app: &AppHandle<R>, status: TrayStatus) {
     if let Some(tray) = app.tray_by_id(MAIN) {
-        let tip = if unread == 0 { "Oxigram".to_owned() } else { unread_tip(unread) };
-        let _ = tray.set_tooltip(Some(tip));
+        let image = native_image(tray_badge::tray_pixels(
+            status.unread,
+            status.frame,
+            status.appearance,
+        ));
+        let _ = tray.set_icon(Some(image));
+    }
+}
+
+#[cfg(windows)]
+fn apply_taskbar_badge<R: Runtime>(window: &tauri::WebviewWindow<R>, status: TrayStatus) {
+    let _ = window.set_overlay_icon(
+        tray_badge::overlay_pixels(status.unread, status.appearance).map(native_image),
+    );
+}
+
+#[cfg(windows)]
+fn set_window_pixels<R: Runtime>(window: &tauri::WebviewWindow<R>, status: TrayStatus) {
+    let _ = window.set_icon(native_image(tray_badge::window_pixels(status.appearance)));
+}
+
+/// Saves the applied CSS accent and icon shape for the next tray-only start.
+/// The command invokes this off the UI thread because config writes are durable.
+#[cfg(windows)]
+pub fn set_appearance<R: Runtime>(
+    app: &AppHandle<R>,
+    accent: &str,
+    light: bool,
+    icon: &str,
+) -> Result<(), crate::error::UiError> {
+    use crate::error::UiError;
+
+    let appearance = Appearance::parse(accent, light, icon)
+        .ok_or_else(|| UiError::new("BAD_REQUEST", "invalid desktop appearance"))?;
+    let Some(state) = app.try_state::<DesktopStatus>() else {
+        return Ok(());
+    };
+    let write = state
+        .appearance_write
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if change_status(app, |status| status.appearance != appearance).is_none() {
+        return Ok(());
+    }
+    let path = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| UiError::internal(error.to_string()))?
+        .join(APPEARANCE_FILE);
+    let saved = AppearanceFile {
+        accent: appearance.hex(),
+        light: appearance.light,
+        icon: appearance.icon.name().to_owned(),
+    };
+    let bytes = serde_json::to_vec(&saved).map_err(|error| UiError::internal(error.to_string()))?;
+    crate::config::write_private_json(&path, &bytes)
+        .map_err(|error| UiError::internal(error.to_string()))?;
+    change_status(app, |status| {
+        status.appearance = appearance;
+        true
+    });
+    drop(write);
+
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        if let Some(status) = change_status(&handle, |_| true) {
+            set_tray_pixels(&handle, status);
+            if let Some(window) = handle.get_webview_window(MAIN) {
+                set_window_pixels(&window, status);
+                apply_taskbar_badge(&window, status);
+            }
+        }
+    })
+    .map_err(|error| UiError::internal(error.to_string()))
+}
+
+#[cfg(windows)]
+fn animations_enabled() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut enabled: i32 = 0;
+    // SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL into the supplied pointer.
+    let success = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        )
+    };
+    success != 0 && enabled != 0
+}
+
+/// One short tray pulse for a fresh notification, including in tray-only mode.
+#[cfg(windows)]
+pub fn pulse<R: Runtime>(app: &AppHandle<R>) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !available() || !animations_enabled() {
+            return;
+        }
+        let Some(status) = change_status(&handle, |status| status.begin_pulse(Instant::now()))
+        else {
+            return;
+        };
+        set_tray_pixels(&handle, status);
+        tauri::async_runtime::spawn(async move {
+            for delay in [130, 180] {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let frame_handle = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    if let Some(status) = change_status(&frame_handle, TrayStatus::advance_pulse) {
+                        set_tray_pixels(&frame_handle, status);
+                    }
+                });
+            }
+        });
+    });
+}
+
+fn show_window<R: Runtime>(window: &tauri::WebviewWindow<R>) {
+    #[cfg(windows)]
+    if let Some(status) = change_status(window.app_handle(), |_| true) {
+        set_window_pixels(window, status);
+    }
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    crate::mem::wake();
+    #[cfg(windows)]
+    if unread_total() != 0 {
+        // The taskbar button is registered asynchronously when a new window is shown.
+        let window = window.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let badge_window = window.clone();
+            let _ = window.run_on_main_thread(move || {
+                if let Some(status) = change_status(badge_window.app_handle(), |_| true) {
+                    apply_taskbar_badge(&badge_window, status);
+                }
+            });
+        });
     }
 }
 
@@ -114,10 +361,7 @@ mod tests {
 /// and the builder-level window-event hook applies to the new window as well.
 pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window(MAIN) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        crate::mem::wake();
+        show_window(&window);
         return;
     }
     let Some(config) = app.config().app.windows.first() else {
@@ -126,9 +370,7 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     // The config window starts with `create: false` and `visible: false`, so build and show it.
     if let Ok(builder) = tauri::WebviewWindowBuilder::from_config(app, config) {
         if let Ok(window) = builder.build() {
-            let _ = window.show();
-            let _ = window.set_focus();
-            crate::mem::wake();
+            show_window(&window);
         }
     }
 }

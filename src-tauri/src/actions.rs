@@ -347,6 +347,7 @@ pub async fn pin_dialog(tg: &Telegram, slot: Option<&str>, peer_id: i64, pinned:
         peer: dialog_peer(&peer),
     };
     handles.client.invoke(&request).await?;
+    let _ = with_db(&handles.db, |conn| cache::set_server_pin(conn, peer_id, pinned));
     Ok(())
 }
 
@@ -724,6 +725,77 @@ pub async fn edit_message(
     })
 }
 
+fn shred_edit_requests(peer: &PeerRef, id: i32) -> [tl::functions::messages::EditMessage; 3] {
+    [".", ",", "777"].map(|text| tl::functions::messages::EditMessage {
+        no_webpage: true,
+        invert_media: false,
+        peer: peer.into(),
+        id,
+        message: Some(text.to_owned()),
+        media: None,
+        reply_markup: None,
+        entities: Some(Vec::new()),
+        schedule_date: None,
+        schedule_repeat_period: None,
+        quick_reply_shortcut_id: None,
+        rich_message: None,
+    })
+}
+
+async fn shred_before_delete(handles: &crate::tg::Handles, peer: &PeerRef, peer_id: i64, ids: &[i32]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<i32> = ids.iter().copied().filter(|&id| id > 0 && seen.insert(id)).collect();
+    let (mut targets, missing) = with_db(&handles.db, |conn| {
+        let mut targets = Vec::new();
+        let mut missing = Vec::new();
+        for &id in &ids {
+            match cache::get_message_checked(conn, peer_id, id)? {
+                Some(row) if row.outgoing && !row.deleted && row.kind == "text" && !row.text.is_empty() => {
+                    targets.push(id);
+                }
+                Some(_) => (),
+                None => missing.push(id),
+            }
+        }
+        Ok((targets, missing))
+    })
+    .unwrap_or_else(|_| (Vec::new(), ids));
+
+    for chunk in missing.chunks(100) {
+        // get_messages_by_id filters account-wide IDs by the resolved peer.
+        let Ok(messages) = handles.client.get_messages_by_id(peer.clone(), chunk).await else {
+            break;
+        };
+        for message in messages.into_iter().flatten() {
+            if let tl::enums::Message::Message(raw) = message.raw
+                && raw.out
+                && !raw.message.is_empty()
+                && matches!(raw.media, None | Some(tl::enums::MessageMedia::Empty | tl::enums::MessageMedia::WebPage(_)))
+            {
+                targets.push(raw.id);
+            }
+        }
+    }
+
+    let mut attempted = false;
+    'messages: for id in targets {
+        for request in shred_edit_requests(peer, id) {
+            if attempted {
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            }
+            attempted = true;
+            match handles.client.invoke(&request).await {
+                Ok(_) => (),
+                Err(grammers_client::InvocationError::Rpc(err)) if err.name == "MESSAGE_NOT_MODIFIED" => (),
+                // Skip the remaining edits on this message after a rejection.
+                Err(grammers_client::InvocationError::Rpc(err)) if err.code != 420 => continue 'messages,
+                Err(_) => break 'messages,
+            }
+        }
+    }
+    attempted
+}
+
 /// Deletes messages, for everyone or only for the user. In channels and
 /// supergroups deletion is always for everyone.
 pub async fn delete_messages(
@@ -735,6 +807,15 @@ pub async fn delete_messages(
 ) -> Result<(), UiError> {
     let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
+    let snapshot = tg.settings.get();
+    if snapshot.shred_before_delete
+        && for_everyone
+        && matches!(peer.id.kind(), PeerKind::User | PeerKind::Chat)
+        && shred_before_delete(&handles, &peer, peer_id, ids).await
+        && snapshot.ghost_online
+    {
+        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
+    }
     if peer.id.kind() == PeerKind::Channel {
         handles.client.delete_messages(peer, ids).await?;
     } else {
@@ -2381,6 +2462,24 @@ mod tests {
         stage_chunk, staging_path, upload_metadata, validate_album_items,
         OutgoingFile,
     };
+
+    #[test]
+    fn shred_edits_follow_the_requested_order_and_clear_formatting() {
+        let peer = grammers_session::types::PeerRef {
+            id: grammers_session::types::PeerId::user(42).unwrap(),
+            auth: grammers_session::types::PeerAuth::default(),
+        };
+        let requests = super::shred_edit_requests(&peer, 7);
+        assert_eq!(
+            requests.each_ref().map(|request| request.message.as_deref()),
+            [Some("."), Some(","), Some("777")],
+        );
+        for request in requests {
+            assert_eq!(request.id, 7);
+            assert_eq!(request.entities, Some(Vec::new()));
+            assert!(request.no_webpage);
+        }
+    }
 
     #[test]
     fn forwards_restricted_matches_only_the_restricted_error() {

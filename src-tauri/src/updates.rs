@@ -108,6 +108,15 @@ pub enum UiEvent {
     Pinned {
         peer_id: i64,
     },
+    /// A dialog's server-side pin flag changed remotely.
+    DialogPinned {
+        peer_id: i64,
+        pinned: bool,
+    },
+    /// The server-side pinned dialogs order changed remotely.
+    PinnedDialogs {
+        order: Vec<i64>,
+    },
     /// Bytes of an outgoing file uploaded so far.
     Upload {
         token: String,
@@ -222,6 +231,8 @@ impl UiSink {
         if muted.unwrap_or(message.peer_id < 0) {
             return;
         }
+        #[cfg(windows)]
+        crate::tray::pulse(app);
         // Updates do not always carry the chat's details; the list has its
         // name, and in a private chat the sender is the chat.
         let mut title = if peer.kind == "saved" {
@@ -963,6 +974,28 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
         U::PinnedChannelMessages(pinned) => Some(UiEvent::Pinned {
             peer_id: chats::dialog_id(PeerId::channel(pinned.channel_id)?),
         }),
+        U::DialogPinned(upd) if upd.folder_id.unwrap_or(0) == 0 && !settings.get().unlimited_pins => {
+            if let tl::enums::DialogPeer::Peer(dp) = upd.peer {
+                let peer_id = chats::dialog_id(PeerId::from(dp.peer));
+                ops.push(CacheOp::ServerPin { peer_id, pinned: upd.pinned });
+                Some(UiEvent::DialogPinned { peer_id, pinned: upd.pinned })
+            } else {
+                None
+            }
+        }
+        U::PinnedDialogs(upd) if upd.folder_id.unwrap_or(0) == 0 && !settings.get().unlimited_pins => {
+            let order: Vec<i64> = upd
+                .order
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|p| match p {
+                    tl::enums::DialogPeer::Peer(dp) => Some(chats::dialog_id(PeerId::from(dp.peer))),
+                    _ => None,
+                })
+                .collect();
+            ops.push(CacheOp::ServerPinnedOrder { order: order.clone() });
+            Some(UiEvent::PinnedDialogs { order })
+        }
         U::UserStatus(status) => {
             let peer_id = chats::dialog_id(PeerId::user(status.user_id)?);
             let presence = chats::presence(&status.status);
@@ -1099,6 +1132,8 @@ enum CacheOp {
     BumpUnread { peer_id: i64, delta: i32 },
     ReadInbox { peer_id: i64, still_unread: i32 },
     Archive { peer_id: i64 },
+    ServerPin { peer_id: i64, pinned: bool },
+    ServerPinnedOrder { order: Vec<i64> },
     Receipt { peer_id: i64, max_id: i64, at: i64 },
     LastSeen { peer_id: i64, kind: String, at: i64 },
     /// Captures the previous version of an edited message at replay time
@@ -1401,6 +1436,8 @@ fn replay_cache_op(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result
         CacheOp::BumpUnread { peer_id, delta } => cache::bump_unread(conn, peer_id, delta),
         CacheOp::ReadInbox { peer_id, still_unread } => cache::note_read_inbox(conn, peer_id, still_unread),
         CacheOp::Archive { peer_id } => cache::mark_dialog_removed(conn, peer_id),
+        CacheOp::ServerPin { peer_id, pinned } => cache::set_server_pin(conn, peer_id, pinned),
+        CacheOp::ServerPinnedOrder { order } => cache::sync_server_pinned_order(conn, &order),
         CacheOp::Receipt { peer_id, max_id, at } => cache::log_read_receipt(conn, peer_id, max_id, at),
         CacheOp::LastSeen { peer_id, kind, at } => cache::note_last_seen(conn, peer_id, &kind, at),
         CacheOp::CaptureRevision { peer_id, message_id, new_text, new_entities } => {

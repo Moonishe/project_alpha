@@ -5,7 +5,7 @@
   import Icon from "../lib/Icon.svelte";
   import VirtualList from "../lib/VirtualList.svelte";
   import { floatingWindow } from "../lib/floatingWindow";
-  import { squish } from "../lib/liquidGlass";
+  import { liquidGlass, squish } from "../lib/liquidGlass";
 
   let {
     now,
@@ -75,7 +75,7 @@
     const first = items[0];
     const last = items[items.length - 1];
     const active = document.activeElement;
-    const outside = !box.contains(active);
+    const outside = active === box || !box.contains(active);
     if (event.shiftKey && (active === first || outside)) {
       event.preventDefault();
       last.focus();
@@ -110,6 +110,7 @@
     tabindex="-1"
     bind:this={box}
     use:floatingWindow={{ key: "contacts", minWidth: 360, minHeight: 360 }}
+    use:liquidGlass={{ radius: 22, tier: "panel" }}
   >
     <header class="contacts-head">
       <h2>Контакты</h2>
@@ -178,12 +179,12 @@
     justify-content: space-between;
     gap: 12px;
     padding: 14px 12px 10px 18px;
-    border-bottom: 1px solid var(--contour-edge);
+    border-bottom: 1px solid rgb(255 255 255 / 9%);
   }
 
   h2 {
     margin: 0;
-    font-size: 17px;
+    font-size: calc(17px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
@@ -195,16 +196,20 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border: none;
+    border: 1px solid transparent;
     border-radius: var(--radius-pill, 9999px);
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
-    transition: background-color 140ms ease, color 140ms ease;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
 
   .close:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 10%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 76%, rgb(16 21 30 / 68%));
+    border-color: rgb(255 255 255 / 16%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
     color: var(--text);
   }
 
@@ -213,9 +218,12 @@
     margin: 10px 14px;
     height: 36px;
     padding: 0 12px;
-    border: 1px solid var(--contour-edge);
+    border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-control, 12px);
-    background: var(--bg-input);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
   }
 
   .search:focus {
@@ -242,15 +250,41 @@
     gap: 12px;
     padding: 0 14px;
     border: none;
-    border-radius: 0;
+    border-radius: 12px;
     background: transparent;
     color: var(--text);
     font-weight: 400;
     text-align: left;
+    transition: background 140ms ease, box-shadow 140ms ease;
   }
 
   .contact:hover {
-    background: var(--bg-hover);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 6%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 72%, rgb(16 21 30 / 60%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 9%);
+  }
+
+  :global(:root[data-theme="light"]) .contacts-head {
+    border-bottom-color: rgb(15 23 42 / 9%);
+  }
+
+  :global(:root[data-theme="light"]) .close:hover {
+    background: rgb(255 255 255 / 86%);
+    border-color: rgb(15 23 42 / 14%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), 0 2px 6px rgb(15 23 42 / 8%);
+    color: var(--text);
+  }
+
+  :global(:root[data-theme="light"]) .search {
+    background: rgb(255 255 255 / 78%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .contact:hover {
+    background: rgb(15 23 42 / 5.5%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 80%);
   }
 
   .body {
@@ -268,7 +302,7 @@
 
   .status {
     color: var(--text-dim);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .status.online {

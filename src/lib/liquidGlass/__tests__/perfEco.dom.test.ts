@@ -28,6 +28,7 @@ describe("perfEco coordinator", () => {
     tauriListeners.clear();
     unlistenSpy.mockClear();
     delete document.documentElement.dataset.eco;
+    delete document.documentElement.dataset.hq;
     delete document.documentElement.dataset.touchGlow;
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   });
@@ -111,5 +112,66 @@ describe("perfEco coordinator", () => {
     expect(glowEl.style.getPropertyValue("--my")).toBe("20px");
 
     stop();
+  });
+
+  it("spawns and cleans up clipped click ripples on .glass-surface buttons when touchGlow is enabled", async () => {
+    vi.useFakeTimers();
+    const { initPerfEco } = await import("../perfEco.svelte");
+    document.documentElement.dataset.touchGlow = "true";
+    document.documentElement.dataset.hq = "true";
+    const stop = initPerfEco();
+
+    const btn = document.createElement("button");
+    btn.className = "glass-surface";
+    btn.getBoundingClientRect = () =>
+      ({ left: 10, top: 20, width: 120, height: 40, right: 130, bottom: 60, x: 10, y: 20, toJSON() {} });
+    document.body.appendChild(btn);
+
+    btn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse", clientX: 50, clientY: 36 }));
+    const wave = btn.querySelector<HTMLElement>(".ox-glass-ripple-host .ox-glass-ripple");
+    expect(wave).not.toBeNull();
+    expect(wave?.style.left).toBe("40px");
+    expect(wave?.style.top).toBe("16px");
+
+    vi.advanceTimersByTime(550);
+    expect(btn.querySelector(".ox-glass-ripple-host")).toBeNull();
+
+    // Suppressed when touchGlow is off
+    document.documentElement.dataset.touchGlow = "false";
+    btn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse", clientX: 50, clientY: 36 }));
+    expect(btn.querySelector(".ox-glass-ripple-host")).toBeNull();
+
+    stop();
+    btn.remove();
+    vi.useRealTimers();
+  });
+
+  it("tracks cursor --mx/--my rim coordinates on .folders-wrap without spawning a container ripple", async () => {
+    vi.useFakeTimers();
+    const { initPerfEco } = await import("../perfEco.svelte");
+    document.documentElement.dataset.touchGlow = "true";
+    document.documentElement.dataset.hq = "true";
+    const stop = initPerfEco();
+
+    const wrap = document.createElement("div");
+    wrap.className = "folders-wrap top";
+    wrap.getBoundingClientRect = () =>
+      ({ left: 10, top: 8, width: 200, height: 38, right: 210, bottom: 46, x: 10, y: 8, toJSON() {} });
+    const tab = document.createElement("button");
+    tab.className = "tab";
+    wrap.appendChild(tab);
+    document.body.appendChild(wrap);
+
+    tab.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 75, clientY: 24 }));
+    vi.advanceTimersByTime(16);
+    expect(wrap.style.getPropertyValue("--mx")).toBe("65px");
+    expect(wrap.style.getPropertyValue("--my")).toBe("16px");
+
+    tab.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse", clientX: 75, clientY: 24 }));
+    expect(wrap.querySelector(".ox-glass-ripple-host")).toBeNull();
+
+    stop();
+    wrap.remove();
+    vi.useRealTimers();
   });
 });

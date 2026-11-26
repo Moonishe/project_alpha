@@ -1,5 +1,7 @@
 <script lang="ts">
   import { formatDuration } from "./ipc";
+  import { liquidGlass, squish } from "./liquidGlass";
+  import Icon from "./Icon.svelte";
 
   /**
    * The voice-note panel that replaces the chat footer while recording.
@@ -18,8 +20,11 @@
 
   /** Telegram cuts a voice note at 10 minutes; stop there on our own. */
   const MAX_SECONDS = 10 * 60;
-  const WAVE_BARS = 24;
-  const RESTING_BARS = Array.from({ length: WAVE_BARS }, () => 0.18);
+  const WAVE_BARS = 28;
+  const RESTING_BARS = Array.from(
+    { length: WAVE_BARS },
+    (_, i) => 0.28 + 0.16 * Math.abs(Math.sin(i * 0.65 + 0.4)),
+  );
   /** The mime the recorder settled on, remembered for the final Blob. */
   let type = "audio/webm";
   /** Set by «Отправить»: the blob is handed over once `onstop` fired. */
@@ -174,6 +179,7 @@
           }
           level = Math.min(1, Math.sqrt(sum / data.length) / 64);
 
+          const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
           if (freq) {
             node.getByteFrequencyData(freq);
             const usable = Math.max(WAVE_BARS, Math.floor(freq.length * 0.25));
@@ -186,7 +192,8 @@
               for (let j = start; j < end; j++) {
                 if (freq[j] > peak) peak = freq[j];
               }
-              next[i] = Math.max(0.16, Math.min(1, peak / 220));
+              const floor = 0.24 + 0.12 * Math.abs(Math.sin(nowMs * 0.005 + i * 0.55));
+              next[i] = Math.max(floor, Math.min(1, peak / 200));
             }
             bars = next;
           } else {
@@ -200,7 +207,8 @@
                 const amp = Math.abs(data[j] - 128);
                 if (amp > peak) peak = amp;
               }
-              next[i] = Math.max(0.16, Math.min(1, peak / 64));
+              const floor = 0.24 + 0.12 * Math.abs(Math.sin(nowMs * 0.005 + i * 0.55));
+              next[i] = Math.max(floor, Math.min(1, peak / 60));
             }
             bars = next;
           }
@@ -243,19 +251,15 @@
   class="recorder glass-surface"
   role="group"
   aria-label="Запись голосового сообщения"
+  use:liquidGlass={{ radius: 26, tier: "bar", chromatic: true }}
 >
   {#if error}
     <p class="error" role="alert">{error}</p>
     <span class="spacer"></span>
-    <button class="ghost" onclick={oncancel}>Закрыть</button>
+    <button class="ghost" use:squish={{ scale: 0.94 }} onclick={oncancel}>Закрыть</button>
   {:else}
-    <span class="mic" style:transform="scale({1 + level * 0.45})">
-      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-        <path
-          fill="currentColor"
-          d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V22h2v-3.08A7 7 0 0 0 19 12h-2z"
-        />
-      </svg>
+    <span class="mic" class:active={recording} style:transform="scale({1 + level * 0.45})">
+      <Icon name="mic" size={18} tone="solid" />
     </span>
     <span class="time">{formatDuration(seconds)}</span>
     {#if recording}
@@ -266,8 +270,13 @@
         <span class="wave-bar" style:transform="scaleY({bar.toFixed(3)})"></span>
       {/each}
     </div>
-    <button class="ghost" onclick={oncancel}>Отмена</button>
-    <button class="primary" disabled={sent || (recording && !ready)} onclick={submit}>Отправить</button>
+    <button class="ghost" use:squish={{ scale: 0.94 }} onclick={oncancel}>Отмена</button>
+    <button
+      class="primary"
+      use:squish={{ scale: 0.94 }}
+      disabled={sent || (recording && !ready)}
+      onclick={submit}
+    >Отправить</button>
   {/if}
 </div>
 
@@ -277,28 +286,63 @@
     width: 100%;
     display: flex;
     align-items: center;
-    gap: 12px;
-    min-height: 56px;
-    padding: 8px 14px;
-    border-radius: 24px;
+    gap: 10px;
+    min-height: 54px;
+    padding: 7px 10px 7px 9px;
+    border-radius: 27px;
     background: var(--bg-raised);
+    animation: recorder-in 240ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .recorder.glass-surface {
-    background: var(--glass-bg);
+    background: rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.44));
+  }
+
+  @keyframes recorder-in {
+    from {
+      opacity: 0;
+      transform: translateY(10px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 
   .mic {
+    position: relative;
     flex: none;
-    width: 40px;
-    height: 40px;
+    width: 34px;
+    height: 34px;
     display: flex;
     align-items: center;
     justify-content: center;
     border-radius: 50%;
     background: var(--danger);
     color: var(--danger-text);
+    box-shadow: 0 0 14px color-mix(in srgb, var(--danger) 40%, transparent);
     transition: transform 80ms ease-out;
+  }
+
+  .mic.active::after {
+    content: "";
+    position: absolute;
+    inset: -3px;
+    border-radius: 50%;
+    border: 2px solid color-mix(in srgb, var(--danger) 65%, transparent);
+    pointer-events: none;
+    animation: mic-pulse 1.5s ease-out infinite;
+  }
+
+  @keyframes mic-pulse {
+    0% {
+      transform: scale(0.96);
+      opacity: 0.85;
+    }
+    100% {
+      transform: scale(1.36);
+      opacity: 0;
+    }
   }
 
   .time {
@@ -308,8 +352,8 @@
 
   .dot {
     flex: none;
-    width: 9px;
-    height: 9px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
     background: var(--danger);
     animation: blink 1.4s ease-in-out infinite;
@@ -323,7 +367,7 @@
 
   .wave {
     flex: 1;
-    min-width: 48px;
+    min-width: 24px;
     height: 28px;
     display: flex;
     align-items: center;
@@ -335,11 +379,11 @@
   .wave-bar {
     flex: 0 1 3px;
     width: 3px;
-    height: 24px;
+    height: 22px;
     border-radius: 9999px;
-    background: color-mix(in srgb, var(--accent) 72%, var(--text-dim));
+    background: color-mix(in srgb, var(--accent) 82%, var(--text));
     transform-origin: center;
-    transition: transform 60ms linear;
+    transition: transform 70ms linear;
   }
 
   .spacer {
@@ -347,26 +391,57 @@
   }
 
   .ghost {
+    padding: 7px 14px;
     border-radius: var(--radius-pill, 9999px);
-    background: transparent;
-    border-color: var(--contour-edge, var(--border));
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    border: 1px solid color-mix(in srgb, var(--contour-edge) 85%, transparent);
     color: var(--text);
-    font-weight: 400;
+    font-weight: 500;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .ghost:hover {
+    background: color-mix(in srgb, var(--text) 13%, transparent);
   }
 
   .primary {
+    padding: 7px 16px;
     border-radius: var(--radius-pill, 9999px);
     background: var(--accent);
     color: var(--accent-text);
+    box-shadow: 0 3px 10px color-mix(in srgb, var(--accent) 28%, transparent);
+    transition: filter 140ms ease, opacity 140ms ease;
+  }
+
+  .primary:hover:not(:disabled) {
+    filter: brightness(1.06);
   }
 
   .error {
     margin: 0;
     color: var(--danger);
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
+  }
+
+  @media (max-width: 520px) {
+    .recorder {
+      gap: 6px;
+      padding: 6px 8px;
+    }
+
+    .ghost,
+    .primary {
+      padding: 6px 10px;
+      font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    }
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .recorder,
+    .mic.active::after {
+      animation: none;
+    }
+
     .mic {
       transition: none;
     }

@@ -253,4 +253,70 @@ describe("settings storage sanitization", () => {
     applyVisualSettings();
     expect(document.documentElement.style.getPropertyValue("--bubble-radius")).toBe("10px");
   });
+
+  it("supports continuous bubbleRadiusPct 0..100 and glassTransparency 0..100", async () => {
+    localStorage.setItem(
+      KEY,
+      JSON.stringify({
+        bubbleRadiusPct: 100,
+        glassTransparency: 140,
+      }),
+    );
+    vi.resetModules();
+
+    const { settings, applyVisualSettings, bubblePctToPx } = await import("./settings.svelte");
+    expect(settings.bubbleRadiusPct).toBe(100);
+    expect(settings.bubbleRadius).toBe("rounded");
+    expect(settings.glassTransparency).toBe(100);
+    expect(bubblePctToPx(0)).toEqual({ outer: 4, inner: 2 });
+    expect(bubblePctToPx(100)).toEqual({ outer: 24, inner: 8 });
+
+    applyVisualSettings();
+    expect(document.documentElement.style.getPropertyValue("--bubble-radius")).toBe("24px");
+    expect(document.documentElement.style.getPropertyValue("--bubble-inner-radius")).toBe("8px");
+    expect(document.documentElement.dataset.glassTransparency).toBe("100");
+    expect(document.documentElement.style.getPropertyValue("--glass-transparency")).toBe("1");
+
+    settings.bubbleRadiusPct = 0;
+    settings.bubbleRadius = "compact";
+    settings.glassTransparency = 20;
+    applyVisualSettings();
+    expect(document.documentElement.style.getPropertyValue("--bubble-radius")).toBe("4px");
+    expect(document.documentElement.dataset.glassTransparency).toBe("20");
+    expect(document.documentElement.style.getPropertyValue("--glass-transparency")).toBe("0.2");
+  });
+
+  it("supports custom accent palette with contrast-safe token derivation and cleanup", async () => {
+    localStorage.setItem(
+      KEY,
+      JSON.stringify({
+        accentPalette: "custom",
+        customAccentColor: "not-a-color",
+      }),
+    );
+    vi.resetModules();
+
+    const { settings, applyVisualSettings, deriveCustomAccentTokens, saveSettings } = await import("./settings.svelte");
+    expect(settings.accentPalette).toBe("custom");
+    expect(settings.customAccentColor).toBe("#5ea5e8");
+
+    for (const hex of ["#050505", "#ffff00", "#ff5e7e", "#14b8a6"]) {
+      const dark = deriveCustomAccentTokens(hex, "dark");
+      const light = deriveCustomAccentTokens(hex, "light");
+      expect(dark.accent).toMatch(/^#[0-9a-f]{6}$/);
+      expect(dark.bubbleOut).toMatch(/^#[0-9a-f]{6}$/);
+      expect(light.accent).toMatch(/^#[0-9a-f]{6}$/);
+      expect(light.link).toMatch(/^#[0-9a-f]{6}$/);
+    }
+
+    settings.customAccentColor = "#ff5e7e";
+    saveSettings();
+    expect(document.documentElement.dataset.accent).toBe("custom");
+    expect(document.documentElement.style.getPropertyValue("--accent")).toMatch(/^#[0-9a-f]{6}$/);
+
+    settings.accentPalette = "glacier";
+    applyVisualSettings();
+    expect(document.documentElement.dataset.accent).toBe("glacier");
+    expect(document.documentElement.style.getPropertyValue("--accent")).toBe("");
+  });
 });

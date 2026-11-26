@@ -96,6 +96,8 @@ beforeEach(() => {
   settings.textSize = "normal";
   settings.accentPalette = "glacier";
   settings.bubbleRadius = "rounded";
+  settings.bubbleRadiusPct = 70;
+  settings.glassTransparency = 65;
   settings.listDensity = "comfortable";
   settings.neuralTyping = {
     ...settings.neuralTyping,
@@ -213,7 +215,8 @@ describe("SettingsModal", () => {
     expect(document.documentElement.style.getPropertyValue("--scale")).toBe("0.35");
     expect(document.documentElement.style.getPropertyValue("--text-scale")).toBe("0.35");
 
-    const chip200 = [...panel.querySelectorAll<HTMLButtonElement>("button.chip-pill")].find(
+    const textScaleStack = slider.closest(".pref-stack")!;
+    const chip200 = [...textScaleStack.querySelectorAll<HTMLButtonElement>("button.chip-pill")].find(
       (btn) => btn.textContent?.trim() === "200%",
     );
     expect(chip200).toBeDefined();
@@ -223,7 +226,7 @@ describe("SettingsModal", () => {
     expect(document.documentElement.style.getPropertyValue("--scale")).toBe("2");
     expect(document.documentElement.style.getPropertyValue("--text-scale")).toBe("2");
 
-    const chip100 = [...panel.querySelectorAll<HTMLButtonElement>("button.chip-pill")].find(
+    const chip100 = [...textScaleStack.querySelectorAll<HTMLButtonElement>("button.chip-pill")].find(
       (btn) => btn.textContent?.trim() === "100%",
     );
     expect(chip100).toBeDefined();
@@ -257,16 +260,34 @@ describe("SettingsModal", () => {
     expect(document.documentElement.dataset.accent).toBe("emerald");
     expect(preview.getAttribute("data-accent")).toBe("emerald");
 
-    const compactBubbleBtn = [
-      ...panel.querySelectorAll<HTMLButtonElement>('[aria-label="Стиль пузырей"] button[role="radio"]'),
-    ].find((btn) => btn.textContent?.trim() === "Компактные");
+    const bubbleSlider = panel.querySelector<HTMLInputElement>("#bubble-radius-pct")!;
+    expect(bubbleSlider).not.toBeNull();
+    expect(bubbleSlider.min).toBe("0");
+    expect(bubbleSlider.max).toBe("100");
+    await fireEvent.input(bubbleSlider, { target: { value: "0" } });
+    await settle();
+    expect(settings.bubbleRadiusPct).toBe(0);
+    expect(settings.bubbleRadius).toBe("compact");
+    expect(document.documentElement.style.getPropertyValue("--bubble-radius")).toBe("4px");
+    expect(preview.style.getPropertyValue("--bubble-radius")).toBe("4px");
+
+    const compactBubbleBtn = [...panel.querySelectorAll<HTMLButtonElement>("button.chip-pill")].find(
+      (btn) => btn.textContent?.trim() === "Компактные",
+    );
     expect(compactBubbleBtn).toBeDefined();
     await fireEvent.click(compactBubbleBtn!);
     await settle();
+    expect(settings.bubbleRadiusPct).toBe(30);
     expect(settings.bubbleRadius).toBe("compact");
-    expect(compactBubbleBtn!.getAttribute("aria-checked")).toBe("true");
     expect(document.documentElement.style.getPropertyValue("--bubble-radius")).toBe("10px");
     expect(preview.style.getPropertyValue("--bubble-radius")).toBe("10px");
+
+    const glassSlider = panel.querySelector<HTMLInputElement>("#glass-transparency-pct")!;
+    expect(glassSlider).not.toBeNull();
+    await fireEvent.input(glassSlider, { target: { value: "90" } });
+    await settle();
+    expect(settings.glassTransparency).toBe(90);
+    expect(document.documentElement.dataset.glassTransparency).toBe("90");
 
     await fireEvent.click(findTab("Интерфейс и папки"));
     await settle();
@@ -287,6 +308,7 @@ describe("SettingsModal", () => {
     for (const [query, expectedTitle] of [
       ["палитра", "Акцентная палитра"],
       ["пузыр", "Стиль пузырей"],
+      ["прозрач", "Прозрачность стекла"],
       ["плотност", "Плотность списка чатов"],
     ] as const) {
       await fireEvent.input(searchInput, { target: { value: query } });
@@ -323,5 +345,187 @@ describe("SettingsModal", () => {
     expect(textSpy).not.toHaveBeenCalled();
     expect(onimportScamRegistry).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain("Файл реестра превышает 2 МиБ");
+  });
+
+  it("switches to custom accent palette and applies custom color picker values", async () => {
+    mountSettingsModal("settings");
+    await settle();
+
+    await fireEvent.click(findTab("Оформление"));
+    await settle();
+
+    const panel = document.querySelector<HTMLElement>('[role="tabpanel"]')!;
+    const customBtn = [...panel.querySelectorAll<HTMLButtonElement>("button.palette-swatch")].find((btn) =>
+      btn.textContent?.includes("Свой цвет"),
+    );
+    expect(customBtn).toBeDefined();
+    await fireEvent.click(customBtn!);
+    await settle();
+
+    expect(settings.accentPalette).toBe("custom");
+    const colorInput = panel.querySelector<HTMLInputElement>("#custom-accent-color")!;
+    expect(colorInput).not.toBeNull();
+    await fireEvent.input(colorInput, { target: { value: "#ff5e7e" } });
+    await settle();
+
+    expect(settings.customAccentColor).toBe("#ff5e7e");
+    expect(document.documentElement.dataset.accent).toBe("custom");
+    expect(document.documentElement.style.getPropertyValue("--accent")).toMatch(/^#[0-9a-f]{6}$/);
+  });
+
+  it("traps Tab strictly inside visible Settings controls when filtering by search", async () => {
+    mountSettingsModal("settings");
+    await settle();
+
+    const modal = document.querySelector<HTMLElement>(".settings-hub")!;
+    const searchInput = document.querySelector<HTMLInputElement>('input[role="searchbox"]')!;
+    await fireEvent.input(searchInput, { target: { value: "Прозрачность" } });
+    await settle();
+
+    const glassSlider = document.querySelector<HTMLInputElement>("#glass-transparency-pct")!;
+    const lastChip = glassSlider
+      .closest(".pref-stack")!
+      .querySelector<HTMLButtonElement>("button.chip-pill:last-of-type")!;
+    lastChip.focus();
+
+    await fireEvent.keyDown(modal, { key: "Tab" });
+    await settle();
+
+    expect(modal.contains(document.activeElement)).toBe(true);
+    const activeSection = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>(".stage-section");
+    expect(activeSection?.style.display).not.toBe("none");
+  });
+
+  it("supports Privacy quick presets, shredBeforeDelete toggle, and compact Auto-Archive hour chips", async () => {
+    const toggled: [string, boolean][] = [];
+    let currentPrivacy = makeSettings();
+    const view = mountSettingsModal("settings", {
+      privacy: currentPrivacy,
+      ontoggleSetting: (key: string, val: boolean) => {
+        toggled.push([key, val]);
+        currentPrivacy = { ...currentPrivacy, [key]: val };
+        void view.rerender({ privacy: currentPrivacy });
+      },
+    });
+    await settle();
+
+    const stealthBtn = [...document.querySelectorAll<HTMLButtonElement>("button.preset-chip")].find(
+      (b) => b.textContent?.trim() === "Скрытный",
+    )!;
+    await fireEvent.click(stealthBtn);
+    await settle();
+    expect(toggled).toContainEqual(["ghostRead", true]);
+    expect(toggled).toContainEqual(["saveDeleted", true]);
+    expect(toggled).toContainEqual(["cacheRemovedChats", true]);
+
+    const shredSwitch = findSwitchByTitle("Затирать свои сообщения перед удалением");
+    await fireEvent.click(shredSwitch);
+    await settle();
+    expect(toggled).toContainEqual(["shredBeforeDelete", true]);
+
+    await fireEvent.click(findTab("Инструменты"));
+    await settle();
+    const chip30d = [...document.querySelectorAll<HTMLButtonElement>("button.mini-chip")].find(
+      (b) => b.textContent?.trim() === "30д",
+    )!;
+    await fireEvent.click(chip30d);
+    await settle();
+    expect(settings.autoArchiveInactiveHours).toBe(720);
+  });
+
+  it("blurs account phone until first click, copies phone on second click, copies username, and switches icon pack", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      settings.iconPack = "default";
+      settings.desktopIcon = "auto";
+      settings.theLookerEnabled = true;
+
+      mountSettingsModal("settings", {
+        me: {
+          id: 1,
+          name: "Test User",
+          username: "testuser",
+          phone: "70000000000",
+          photoId: null,
+        },
+      });
+      await settle();
+
+      const lookerSwitch = findSwitchByTitle("Наблюдатель за чатами (TheLooker)");
+      expect(lookerSwitch.checked).toBe(true);
+      await fireEvent.click(lookerSwitch);
+      await settle();
+      expect(settings.theLookerEnabled).toBe(false);
+
+      await fireEvent.click(findTab("Оформление"));
+      await settle();
+      const upixelRadio = [
+        ...document.querySelectorAll<HTMLButtonElement>('[aria-label="Набор иконок"] [role="radio"]'),
+      ].find((btn) => btn.textContent?.includes("UPixel"))!;
+      await fireEvent.click(upixelRadio);
+      await settle();
+      expect(settings.iconPack).toBe("upixel");
+      expect(document.documentElement.dataset.iconPack).toBe("upixel");
+
+      const desktopRadio = [
+        ...document.querySelectorAll<HTMLButtonElement>('[aria-label="Форма значка Windows"] [role="radio"]'),
+      ].find((btn) => btn.textContent?.includes("Монограмма"));
+      if (desktopRadio) {
+        await fireEvent.click(desktopRadio);
+        await settle();
+        expect(settings.desktopIcon).toBe("monogram");
+      }
+
+      const tintButtons = [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Оттенок иконок"] button')];
+      const accentTintBtn = tintButtons.find((btn) => btn.textContent?.trim() === "Акцент")!;
+      const monoTintBtn = tintButtons.find((btn) => btn.textContent?.trim() === "Монохром")!;
+      expect(accentTintBtn).toBeDefined();
+      expect(monoTintBtn).toBeDefined();
+
+      await fireEvent.click(accentTintBtn);
+      await settle();
+      expect(settings.iconTint).toBe("accent");
+      expect(document.documentElement.dataset.iconTint).toBe("accent");
+
+      await fireEvent.click(monoTintBtn);
+      await settle();
+      expect(settings.iconTint).toBe("mono");
+      expect(document.documentElement.dataset.iconTint).toBe("mono");
+
+      await fireEvent.click(findTab("Аккаунт и устройство"));
+      await settle();
+
+      const phoneBtn = document.querySelector<HTMLButtonElement>("button.account-phone-btn")!;
+      expect(phoneBtn.classList.contains("blurred")).toBe(true);
+      await fireEvent.click(phoneBtn);
+      await settle();
+      expect(phoneBtn.classList.contains("blurred")).toBe(false);
+      expect(writeText).not.toHaveBeenCalled();
+
+      await fireEvent.click(phoneBtn);
+      await settle();
+      expect(writeText).toHaveBeenCalledWith("+70000000000");
+
+      const usernameBtn = [...document.querySelectorAll<HTMLButtonElement>("button.account-copy-btn")].find((btn) =>
+        btn.textContent?.includes("@testuser"),
+      )!;
+      await fireEvent.click(usernameBtn);
+      await settle();
+      expect(writeText).toHaveBeenCalledWith("@testuser");
+    } finally {
+      settings.iconPack = "default";
+      settings.iconTint = "adaptive";
+      settings.desktopIcon = "auto";
+      settings.theLookerEnabled = true;
+      if (prevClipboard) {
+        Object.defineProperty(navigator, "clipboard", prevClipboard);
+      }
+    }
   });
 });

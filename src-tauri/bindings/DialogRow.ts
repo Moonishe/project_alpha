@@ -5,7 +5,7 @@ import type { Presence } from "./Presence";
  * One row of the chat list. `id` is the Bot-API style dialog ID, which is
  * unique across users, groups and channels.
  */
-export type DialogRow = { id: number, kind: "user" | "saved" | "group" | "channel", title: string, lastText: string, lastDate: number, lastOutgoing: boolean, 
+export type DialogRow = { id: bigint, kind: "user" | "saved" | "group" | "channel", title: string, lastText: string, lastDate: bigint, lastOutgoing: boolean, 
 /**
  * ID of the last message, to tell whether an own one was read.
  */

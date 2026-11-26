@@ -343,8 +343,11 @@
 
   /** Tallest a single picture is drawn, in CSS pixels. */
   const MAX_HEIGHT = 420;
-  /** Narrow pictures are not drawn thinner than this (unless smaller already). */
-  const MIN_WIDTH = 160;
+  /** Widest a single picture is drawn, in CSS pixels. */
+  const MAX_WIDTH = 420;
+  /** Narrow stickers stay compact while portrait photos/videos keep readable width. */
+  const MIN_STICKER_WIDTH = 160;
+  const MIN_MEDIA_WIDTH = 220;
 
   /**
    * The drawn width, decided up front: limiting the height afterwards would
@@ -353,8 +356,9 @@
   const width = $derived.by(() => {
     const w = message.imageW || 320;
     const h = message.imageH || 240;
-    const fitted = Math.min(w, (MAX_HEIGHT * w) / h);
-    const naturalWidth = Math.round(Math.max(fitted, Math.min(MIN_WIDTH, w)));
+    const minW = message.kind === "sticker" ? MIN_STICKER_WIDTH : MIN_MEDIA_WIDTH;
+    const fitted = Math.min(w, MAX_WIDTH, (MAX_HEIGHT * w) / h);
+    const naturalWidth = Math.round(Math.max(fitted, minW));
     return targetWidth && targetWidth > 0
       ? Math.round(Math.min(naturalWidth, targetWidth))
       : naturalWidth;
@@ -461,7 +465,7 @@
     border-radius: 9px;
     background: rgb(0 0 0 / 50%);
     color: #fff;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     pointer-events: none;
   }
@@ -481,7 +485,7 @@
     justify-content: center;
     padding: 6px;
     color: var(--text-dim);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 400;
     text-align: center;
   }
@@ -499,6 +503,6 @@
     border-radius: 50%;
     background: rgb(0 0 0 / 55%);
     color: #fff;
-    font-size: 16px;
+    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
   }
 </style>

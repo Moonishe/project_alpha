@@ -92,9 +92,9 @@
   .nt-preview {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 12px 14px;
-    border-radius: 16px;
+    gap: 7px;
+    padding: 9px 12px;
+    border-radius: 14px;
   }
 
   .nt-preview-head {
@@ -106,7 +106,7 @@
   }
 
   .nt-preview-label {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text-dim);
   }
@@ -131,7 +131,7 @@
     border-radius: 999px;
     background: transparent;
     color: var(--text-dim);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
     transition: background-color 140ms ease, color 140ms ease;
   }
@@ -147,7 +147,7 @@
     border: 1px solid var(--contour-edge);
     background: var(--bg-input);
     color: var(--text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
     transition: background-color 140ms ease, border-color 140ms ease;
   }
@@ -169,23 +169,24 @@
   .nt-bubble {
     max-width: 100%;
     padding: 9px 12px;
-    border-radius: 14px 14px 14px 5px;
+    border-radius: var(--bubble-radius, 18px) var(--bubble-radius, 18px) var(--bubble-radius, 18px) var(--bubble-inner-radius, 6px);
     background: var(--bubble-in, var(--bg-input));
     color: var(--text);
     font-size: calc(15.5px * var(--text-scale, var(--scale, 1)));
     line-height: 1.42;
     box-shadow: inset 0 0 0 1px var(--contour-edge);
+    transition: border-radius 180ms var(--ease-out-expo);
   }
 
   .nt-bubble.out {
-    border-radius: 14px 14px 5px 14px;
+    border-radius: var(--bubble-radius, 18px) var(--bubble-radius, 18px) var(--bubble-inner-radius, 6px) var(--bubble-radius, 18px);
     background: var(--bubble-out, #2b5278);
   }
 
   .nt-meta {
     display: inline-block;
     margin-left: 8px;
-    font-size: calc(11px * max(0.85, var(--text-scale, var(--scale, 1))));
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     vertical-align: bottom;
   }

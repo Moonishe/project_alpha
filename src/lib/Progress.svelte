@@ -89,7 +89,7 @@
   span {
     position: relative;
     color: rgb(255 255 255 / 95%);
-    font-size: 15px;
+    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     text-shadow: 0 1px 2px rgb(0 0 0 / 28%);

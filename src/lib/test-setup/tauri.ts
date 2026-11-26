@@ -54,6 +54,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   unlimitedPins: false,
   showSeconds: false,
   lazyAccounts: false,
+  shredBeforeDelete: false,
   proxyUrl: "",
   deviceModel: "",
   systemVersion: "",

@@ -1,12 +1,16 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import Logo from "../lib/Logo.svelte";
 
   let { title, children }: { title: string; children: Snippet } = $props();
 </script>
 
 <section class="wrap">
   <div class="card glass-panel-static">
-    <h1>{title}</h1>
+    <header>
+      <Logo size={36} />
+      <h1>{title}</h1>
+    </header>
     {@render children()}
   </div>
 </section>
@@ -33,9 +37,15 @@
     border-radius: var(--radius-card, 22px);
   }
 
+  header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
   h1 {
     margin: 0;
-    font-size: 18px;
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 </style>

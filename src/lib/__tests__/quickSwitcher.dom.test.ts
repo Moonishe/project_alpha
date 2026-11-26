@@ -33,6 +33,7 @@ function makeFolder(id: number, title: string): Folder {
     excludeRead: false,
     excludeArchived: false,
     include: [],
+    pinnedPeers: [],
     exclude: [],
   };
 }

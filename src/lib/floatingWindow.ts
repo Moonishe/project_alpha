@@ -23,23 +23,13 @@ const STORAGE_PREFIX = "oxigram.win.";
 const RESIZE_DIRS: readonly ResizeDir[] = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
 const DEFAULT_MIN_WIDTH = 280;
 const DEFAULT_MIN_HEIGHT = 180;
-const MIN_SCALE = 0.7;
-const MAX_SCALE = 1.5;
-const SCALE_STEP = 0.1;
 const MIN_HEADER_VISIBLE_X = 8;
 const MIN_HEADER_VISIBLE_Y = 8;
 const INTERACTIVE_SELECTOR =
-  "button, input, textarea, select, a, label, [role='button'], .ox-fw-zoom, .ox-fw-handle";
+  "button, input, textarea, select, a, label, [role='button'], .ox-fw-handle";
 
 function clamp(n: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, n));
-}
-
-function normalizeScale(raw: unknown, fallback = 1): number {
-  if (typeof raw !== "number" || !Number.isFinite(raw)) {
-    return clamp(Math.round(fallback * 10) / 10, MIN_SCALE, MAX_SCALE);
-  }
-  return clamp(Math.round(raw * 10) / 10, MIN_SCALE, MAX_SCALE);
 }
 
 function viewportSize(): { vw: number; vh: number } {
@@ -60,17 +50,18 @@ function readStoredState(key: string): StoredWindowState | null {
   }
 }
 
-function writeStoredState(key: string, rect: Rect | null, scale: number): void {
+function writeStoredState(key: string, rect: Rect | null): void {
   try {
-    const payload: StoredWindowState = rect
-      ? {
-          x: Math.round(rect.x),
-          y: Math.round(rect.y),
-          w: Math.round(rect.w),
-          h: Math.round(rect.h),
-          scale,
-        }
-      : { scale };
+    if (!rect) {
+      localStorage.removeItem(`${STORAGE_PREFIX}${key}`);
+      return;
+    }
+    const payload: StoredWindowState = {
+      x: Math.round(rect.x),
+      y: Math.round(rect.y),
+      w: Math.round(rect.w),
+      h: Math.round(rect.h),
+    };
     localStorage.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(payload));
   } catch {
     // Ignore storage quota or disabled storage errors.
@@ -106,7 +97,6 @@ export function floatingWindow(
     maxHeight: node.style.maxHeight,
   };
 
-  let scale = normalizeScale(options.defaultScale ?? 1);
   let rect: Rect | null = null;
 
   let activeMode: "drag" | "resize" | null = null;
@@ -118,11 +108,6 @@ export function floatingWindow(
 
   let dragHead: HTMLElement | null = null;
   const handles: HTMLDivElement[] = [];
-
-  let zoomPill: HTMLDivElement | null = null;
-  let zoomMinusBtn: HTMLButtonElement | null = null;
-  let zoomValBtn: HTMLButtonElement | null = null;
-  let zoomPlusBtn: HTMLButtonElement | null = null;
 
   function sizeBounds(): { minW: number; minH: number; maxW: number; maxH: number } {
     const { vw, vh } = viewportSize();
@@ -158,29 +143,14 @@ export function floatingWindow(
     };
   }
 
-  function applyScale(): void {
-    node.style.setProperty("--win-scale", String(scale));
-    (node.style as unknown as { zoom?: string }).zoom = scale === 1 ? "" : String(scale);
-    node.dataset.winScale = String(scale);
-    if (zoomValBtn) {
-      zoomValBtn.textContent = `${Math.round(scale * 100)}%`;
-    }
-    if (zoomMinusBtn) {
-      zoomMinusBtn.disabled = scale <= MIN_SCALE;
-    }
-    if (zoomPlusBtn) {
-      zoomPlusBtn.disabled = scale >= MAX_SCALE;
-    }
-  }
-
   function applyRect(): void {
     if (!rect) return;
     node.style.position = "fixed";
     node.style.margin = "0";
-    node.style.left = `${rect.x / scale}px`;
-    node.style.top = `${rect.y / scale}px`;
-    node.style.width = `${rect.w / scale}px`;
-    node.style.height = `${rect.h / scale}px`;
+    node.style.left = `${rect.x}px`;
+    node.style.top = `${rect.y}px`;
+    node.style.width = `${rect.w}px`;
+    node.style.height = `${rect.h}px`;
     node.style.maxWidth = "none";
     node.style.maxHeight = "none";
   }
@@ -220,46 +190,22 @@ export function floatingWindow(
   }
 
   function persist(): void {
-    writeStoredState(options.key, rect, scale);
-  }
-
-  function setScale(next: number): void {
-    const normalized = normalizeScale(next);
-    if (normalized === scale) return;
-    scale = normalized;
-    applyScale();
-    if (rect) applyRect();
-    persist();
-  }
-
-  function stepScale(deltaSteps: number): void {
-    setScale(scale + deltaSteps * SCALE_STEP);
+    writeStoredState(options.key, rect);
   }
 
   function resetAll(): void {
     rect = null;
-    scale = normalizeScale(options.defaultScale ?? 1);
     clearRectStyles();
-    applyScale();
-    if (scale === 1) {
-      removeStoredState(options.key);
-    } else {
-      persist();
-    }
+    removeStoredState(options.key);
   }
 
   function loadFromStorage(key: string): void {
     const stored = readStoredState(key);
-    const defaultScale = normalizeScale(options.defaultScale ?? 1);
     if (!stored) {
       rect = null;
-      scale = defaultScale;
       clearRectStyles();
-      applyScale();
       return;
     }
-    scale = normalizeScale(stored.scale, defaultScale);
-    applyScale();
     if (
       typeof stored.x === "number" &&
       Number.isFinite(stored.x) &&
@@ -280,84 +226,6 @@ export function floatingWindow(
 
   function findDragHead(): HTMLElement | null {
     return node.querySelector<HTMLElement>("[data-window-drag], header");
-  }
-
-  function mountZoomPill(): void {
-    if (options.allowScale === false || zoomPill) return;
-    const pill = document.createElement("div");
-    pill.className = "ox-fw-zoom glass-surface";
-
-    const minus = document.createElement("button");
-    minus.type = "button";
-    minus.className = "ox-fw-zoom-btn";
-    minus.dataset.zoomDir = "-1";
-    minus.setAttribute("aria-label", "Уменьшить масштаб окна");
-    minus.title = "Уменьшить масштаб";
-    minus.textContent = "−";
-
-    const val = document.createElement("button");
-    val.type = "button";
-    val.className = "ox-fw-zoom-val";
-    val.setAttribute("aria-label", "Сбросить масштаб окна");
-    val.title = "Сбросить масштаб (100%)";
-    val.textContent = `${Math.round(scale * 100)}%`;
-
-    const plus = document.createElement("button");
-    plus.type = "button";
-    plus.className = "ox-fw-zoom-btn";
-    plus.dataset.zoomDir = "1";
-    plus.setAttribute("aria-label", "Увеличить масштаб окна");
-    plus.title = "Увеличить масштаб";
-    plus.textContent = "+";
-
-    minus.addEventListener("click", (e) => {
-      e.stopPropagation();
-      stepScale(-1);
-    });
-    val.addEventListener("click", (e) => {
-      e.stopPropagation();
-      setScale(1);
-    });
-    val.addEventListener("dblclick", (e) => {
-      e.stopPropagation();
-      setScale(1);
-    });
-    plus.addEventListener("click", (e) => {
-      e.stopPropagation();
-      stepScale(1);
-    });
-
-    pill.append(minus, val, plus);
-
-    const head = dragHead;
-    if (head) {
-      const closeBtn = head.querySelector<HTMLElement>(
-        ".close-btn, .close, .btn-close, [aria-label='Закрыть']",
-      );
-      if (closeBtn && closeBtn.parentElement) {
-        closeBtn.parentElement.insertBefore(pill, closeBtn);
-      } else {
-        head.appendChild(pill);
-      }
-    } else {
-      pill.classList.add("ox-fw-zoom-floating");
-      node.appendChild(pill);
-    }
-
-    zoomPill = pill;
-    zoomMinusBtn = minus;
-    zoomValBtn = val;
-    zoomPlusBtn = plus;
-    applyScale();
-  }
-
-  function unmountZoomPill(): void {
-    if (!zoomPill) return;
-    zoomPill.remove();
-    zoomPill = null;
-    zoomMinusBtn = null;
-    zoomValBtn = null;
-    zoomPlusBtn = null;
   }
 
   function beginDrag(e: PointerEvent): void {
@@ -432,12 +300,6 @@ export function floatingWindow(
     if (dragHead && dragHead.contains(target)) {
       resetAll();
     }
-  }
-
-  function onNodeWheel(e: WheelEvent): void {
-    if (options.allowScale === false || !e.ctrlKey) return;
-    e.preventDefault();
-    stepScale(e.deltaY < 0 ? 1 : -1);
   }
 
   function onWindowPointerMove(e: PointerEvent): void {
@@ -528,17 +390,16 @@ export function floatingWindow(
   dragHead = findDragHead();
   dragHead?.classList.add("ox-fw-drag-head");
 
-  mountZoomPill();
   loadFromStorage(options.key);
   ensurePositionedForHandles();
 
+  const onLostPointerCapture = () => finishPointerInteraction();
   node.addEventListener("pointerdown", onNodePointerDown);
   node.addEventListener("dblclick", onNodeDblClick);
-  node.addEventListener("wheel", onNodeWheel, { passive: false });
   window.addEventListener("pointermove", onWindowPointerMove);
   window.addEventListener("pointerup", finishPointerInteraction);
   window.addEventListener("pointercancel", finishPointerInteraction);
-  node.addEventListener("lostpointercapture", () => finishPointerInteraction());
+  node.addEventListener("lostpointercapture", onLostPointerCapture);
   window.addEventListener("resize", onWindowResize);
 
   return {
@@ -554,12 +415,6 @@ export function floatingWindow(
         dragHead?.classList.add("ox-fw-drag-head");
       }
 
-      if (options.allowScale === false) {
-        unmountZoomPill();
-      } else {
-        mountZoomPill();
-      }
-
       if (options.key !== prevKey) {
         loadFromStorage(options.key);
       } else if (rect) {
@@ -571,21 +426,16 @@ export function floatingWindow(
       finishPointerInteraction();
       node.removeEventListener("pointerdown", onNodePointerDown);
       node.removeEventListener("dblclick", onNodeDblClick);
-      node.removeEventListener("wheel", onNodeWheel);
       window.removeEventListener("pointermove", onWindowPointerMove);
       window.removeEventListener("pointerup", finishPointerInteraction);
       window.removeEventListener("pointercancel", finishPointerInteraction);
+      node.removeEventListener("lostpointercapture", onLostPointerCapture);
       window.removeEventListener("resize", onWindowResize);
 
       dragHead?.classList.remove("ox-fw-drag-head");
       node.classList.remove("ox-fw-dragging");
-      unmountZoomPill();
       for (const h of handles) h.remove();
       handles.length = 0;
-
-      node.style.removeProperty("--win-scale");
-      (node.style as unknown as { zoom?: string }).zoom = "";
-      delete node.dataset.winScale;
 
       node.style.position = origStyle.position;
       node.style.margin = origStyle.margin;

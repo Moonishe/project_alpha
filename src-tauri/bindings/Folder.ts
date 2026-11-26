@@ -7,4 +7,8 @@ export type Folder = { id: number, title: string, emoticon: string | null, conta
 /**
  * Chats always in the folder, pinned ones first.
  */
-include: Array<number>, exclude: Array<number>, };
+include: Array<bigint>, 
+/**
+ * Chats explicitly pinned inside this folder (subset of `include`, in pin order).
+ */
+pinnedPeers: Array<bigint>, exclude: Array<bigint>, };

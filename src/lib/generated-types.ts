@@ -63,6 +63,10 @@ showResultsBeforeVoting: boolean,
  */
 unlimitedPins: boolean,
 /**
+ * Overwrite own text messages briefly before deleting for everyone.
+ */
+shredBeforeDelete: boolean,
+/**
  * Connect only the active account at startup; the other signed-in
  * accounts stay lazy (no live connection or update task) and their
  * unread is swept from SQLite. Opt-in RAM saving: off (the default)
@@ -205,7 +209,11 @@ export type Folder = { id: number, title: string, emoticon: string | null, conta
 /**
  * Chats always in the folder, pinned ones first.
  */
-include: Array<number>, exclude: Array<number>, };
+include: Array<number>,
+/**
+ * Chats explicitly pinned inside this folder (subset of `include`, in pin order).
+ */
+pinnedPeers: Array<number>, exclude: Array<number>, };
 
 /**
  * Outcome of a forward. `rows` are the messages that landed; `skipped` is
@@ -498,7 +506,7 @@ export type UiEvent = { "type": "message", message: MessageRow,
 /**
  * Enough to show a chat that is not in the list yet.
  */
-peer: PeerSummary, } | { "type": "edited", message: MessageRow, } | { "type": "deleted", peerId: number | null, ids: Array<number>, } | { "type": "connection", online: boolean, } | { "type": "readOutbox", peerId: number, maxId: number, source: ReadOutboxSource, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, } | { "type": "forwards", peerId: number, id: number, forwards: number, };
+peer: PeerSummary, } | { "type": "edited", message: MessageRow, } | { "type": "deleted", peerId: number | null, ids: Array<number>, } | { "type": "connection", online: boolean, } | { "type": "readOutbox", peerId: number, maxId: number, source: ReadOutboxSource, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "dialogPinned", peerId: number, pinned: boolean, } | { "type": "pinnedDialogs", order: Array<number>, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, } | { "type": "forwards", peerId: number, id: number, forwards: number, };
 
 /**
  * One live event, tagged with the account (slot) it belongs to. The window

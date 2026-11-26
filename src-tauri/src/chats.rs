@@ -173,6 +173,8 @@ pub async fn load_dialogs(
         return Err(UiError::new("DIALOGS_SUPERSEDED", "dialog generation changed"));
     }
     let start = cursor.loaded;
+    let server_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    let server_count = server_ids.len();
     // Save each page, but do NOT mass-delete or mass-mark the previous list.
     // A full reconcile is valid only after the server iterator is exhausted.
     if let Err(err) = with_db(&db, |conn| {
@@ -182,6 +184,14 @@ pub async fn load_dialogs(
             // preserved DB pin state, or local pins vanish from the UI on
             // every full resync even though the store kept them.
             cache::overlay_local_pins(conn, &mut rows)?;
+            if start == 0 {
+                let present: std::collections::HashSet<i64> = rows.iter().map(|r| r.id).collect();
+                let mut extra = cache::load_missing_local_pinned_dialogs(conn, &present)?;
+                if !extra.is_empty() {
+                    extra.append(&mut rows);
+                    rows = extra;
+                }
+            }
         }
         Ok(())
     }) {
@@ -190,8 +200,8 @@ pub async fn load_dialogs(
         forget_cursor(tg, &account_slot, &cursor_arc);
         return Err(err);
     }
-    cursor.loaded += rows.len();
-    cursor.seen.extend(rows.iter().map(|row| row.id));
+    cursor.loaded += server_count;
+    cursor.seen.extend(server_ids);
 
     if done {
         if let Err(err) = with_db(&db, |conn| {
@@ -839,7 +849,7 @@ pub async fn message_file(
 ) -> Result<String, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     let dir = tg.cache_dir_for(&handles.slot).join("files");
-    for ext in ["mp4", "webm", "ogg", "mp3", "m4a", "jpg"] {
+    for ext in ["mp4", "mov", "mkv", "webm", "ogg", "mp3", "m4a", "jpg"] {
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
         if path.is_file() {
             // A hit is a use: `trim_cache` evicts by mtime, so reads must
@@ -864,7 +874,7 @@ pub async fn message_file(
     call.run_leader(|| async move {
         // A flight that finished between the cache check above and the registry
         // lookup already produced the file; do not fetch it again.
-        for ext in ["mp4", "webm", "ogg", "mp3", "m4a", "jpg"] {
+        for ext in ["mp4", "mov", "mkv", "webm", "ogg", "mp3", "m4a", "jpg"] {
             let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
             if path.is_file() {
                 spawn_touch(path.clone());
@@ -1360,7 +1370,7 @@ pub(crate) async fn download_to(
                 .map_err(UiError::internal)??
         };
         let file = std::sync::Arc::new(file);
-        let mut download = client.iter_download(media);
+        let mut download = crate::download::SafeDownloadIter::new(client.clone(), media);
         let mut done = 0u64;
         loop {
             if let Some(token) = &cancel {
@@ -1423,12 +1433,10 @@ pub(crate) async fn download_to(
                 cancel.as_deref(),
                 crate::download::FILE_CHUNK_TIMEOUT,
                 async {
-                    client
-                        .iter_download(media)
+                    crate::download::SafeDownloadIter::new(client.clone(), media)
                         .skip_chunks(index)
                         .next()
                         .await
-                        .map_err(UiError::from)
                 },
             )
             .await?
@@ -1555,7 +1563,7 @@ fn local_attachment(db: &Db, cache_dir: &Path, peer_id: i64, message_id: i32) ->
             }
         }
         let files = cache_dir.join("files");
-        for ext in ["mp4", "webm", "ogg", "mp3", "m4a", "jpg"] {
+        for ext in ["mp4", "mov", "mkv", "webm", "ogg", "mp3", "m4a", "jpg"] {
             let path = files.join(format!("{peer_id}_{message_id}.{ext}"));
             if path.is_file() {
                 return Some((path, ephemeral));
@@ -2286,6 +2294,8 @@ pub struct Folder {
     pub exclude_archived: bool,
     /// Chats always in the folder, pinned ones first.
     pub include: Vec<i64>,
+    /// Chats explicitly pinned inside this folder (subset of `include`, in pin order).
+    pub pinned_peers: Vec<i64>,
     pub exclude: Vec<i64>,
 }
 
@@ -2320,7 +2330,8 @@ pub async fn folders(tg: &Telegram, slot: Option<&str>, self_id: i64) -> Result<
         .filter_map(|filter| match filter {
             tl::enums::DialogFilter::Filter(f) => {
                 let tl::enums::TextWithEntities::Entities(title) = f.title;
-                let mut include = ids(&f.pinned_peers);
+                let pinned_peers = ids(&f.pinned_peers);
+                let mut include = pinned_peers.clone();
                 include.extend(ids(&f.include_peers));
                 Some(Folder {
                     id: f.id,
@@ -2335,12 +2346,14 @@ pub async fn folders(tg: &Telegram, slot: Option<&str>, self_id: i64) -> Result<
                     exclude_read: f.exclude_read,
                     exclude_archived: f.exclude_archived,
                     include,
+                    pinned_peers,
                     exclude: ids(&f.exclude_peers),
                 })
             }
             tl::enums::DialogFilter::Chatlist(f) => {
                 let tl::enums::TextWithEntities::Entities(title) = f.title;
-                let mut include = ids(&f.pinned_peers);
+                let pinned_peers = ids(&f.pinned_peers);
+                let mut include = pinned_peers.clone();
                 include.extend(ids(&f.include_peers));
                 Some(Folder {
                     id: f.id,
@@ -2355,6 +2368,7 @@ pub async fn folders(tg: &Telegram, slot: Option<&str>, self_id: i64) -> Result<
                     exclude_read: false,
                     exclude_archived: false,
                     include,
+                    pinned_peers,
                     exclude: Vec::new(),
                 })
             }
@@ -3165,7 +3179,7 @@ fn find_cached_media_file(
         }
     }
     let dir = tg.cache_dir_for(slot).join("files");
-    for ext in ["mp4", "webm", "ogg", "mp3", "m4a", "jpg"] {
+    for ext in ["mp4", "mov", "mkv", "webm", "ogg", "mp3", "m4a", "jpg"] {
         let p = dir.join(format!("{peer_id}_{message_id}.{ext}"));
         if p.is_file() {
             return Some(p);

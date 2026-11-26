@@ -68,8 +68,8 @@ describe("floatingWindow action", () => {
     localStorage.clear();
   });
 
-  it("injects 8 resize handles and zoom pill before close button, and cleans up on destroy", () => {
-    const { node, header, closeBtn } = buildModal(true);
+  it("injects 8 resize handles without any zoom pill, and cleans up on destroy", () => {
+    const { node, header } = buildModal(true);
     const action = floatingWindow(node, { key: "settings" });
 
     const handles = [...node.querySelectorAll<HTMLElement>(".ox-fw-handle")];
@@ -79,20 +79,15 @@ describe("floatingWindow action", () => {
       expect(h.getAttribute("aria-hidden")).toBe("true");
     }
 
-    const zoomPill = header.querySelector(".ox-fw-zoom");
-    expect(zoomPill).not.toBeNull();
-    expect(zoomPill?.nextElementSibling).toBe(closeBtn);
+    expect(node.querySelector(".ox-fw-zoom")).toBeNull();
     expect(header.classList.contains("ox-fw-drag-head")).toBe(true);
-    expect(node.style.getPropertyValue("--win-scale")).toBe("1");
-    expect(node.dataset.winScale).toBe("1");
+    expect(node.dataset.winScale).toBeUndefined();
 
     action.destroy();
 
     expect(node.querySelectorAll(".ox-fw-handle")).toHaveLength(0);
     expect(node.querySelector(".ox-fw-zoom")).toBeNull();
     expect(header.classList.contains("ox-fw-drag-head")).toBe(false);
-    expect(node.style.getPropertyValue("--win-scale")).toBe("");
-    expect(node.dataset.winScale).toBeUndefined();
   });
 
   it("drags by header, ignores interactive controls, and clamps inside viewport", () => {
@@ -163,87 +158,27 @@ describe("floatingWindow action", () => {
     action.destroy();
   });
 
-  it("adjusts scale 70%-150% via buttons and Ctrl+Wheel, resets on badge click, and persists", () => {
-    const { node, header } = buildModal(true);
-    const action = floatingWindow(node, { key: "scale-test" });
-
-    const minus = header.querySelector<HTMLButtonElement>("[data-zoom-dir='-1']")!;
-    const plus = header.querySelector<HTMLButtonElement>("[data-zoom-dir='1']")!;
-    const val = header.querySelector<HTMLButtonElement>(".ox-fw-zoom-val")!;
-
-    plus.click();
-    expect(val.textContent).toBe("110%");
-    expect(node.style.getPropertyValue("--win-scale")).toBe("1.1");
-    expect(node.dataset.winScale).toBe("1.1");
-
-    // Ctrl + Wheel up increases scale
-    const ctrlWheel = new WheelEvent("wheel", { deltaY: -100, ctrlKey: true, cancelable: true });
-    Object.defineProperty(ctrlWheel, "ctrlKey", { value: true });
-    node.dispatchEvent(ctrlWheel);
-    expect(val.textContent).toBe("120%");
-
-    // Plain wheel without Ctrl does not change scale
-    node.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, ctrlKey: false, cancelable: true }));
-    expect(val.textContent).toBe("120%");
-
-    // Clamp at 150%
-    for (let i = 0; i < 6; i++) plus.click();
-    expect(val.textContent).toBe("150%");
-    expect(plus.disabled).toBe(true);
-
-    // Clamp at 70%
-    for (let i = 0; i < 12; i++) minus.click();
-    expect(val.textContent).toBe("70%");
-    expect(minus.disabled).toBe(true);
-
-    // Click badge resets to 100%
-    val.click();
-    expect(val.textContent).toBe("100%");
-    expect(node.dataset.winScale).toBe("1");
-
-    // Persist 130% and restore in a fresh mount
-    plus.click();
-    plus.click();
-    plus.click();
-    expect(val.textContent).toBe("130%");
-    action.destroy();
-
-    const { node: node2, header: header2 } = buildModal(true);
-    const action2 = floatingWindow(node2, { key: "scale-test" });
-    expect(header2.querySelector(".ox-fw-zoom-val")?.textContent).toBe("130%");
-    expect(node2.dataset.winScale).toBe("1.3");
-    action2.destroy();
-  });
-
   it("restores persisted rect clamped to current viewport and resets on header dblclick", () => {
     localStorage.setItem(
       "oxigram.win.restore-test",
-      JSON.stringify({ x: 2500, y: 1500, w: 700, h: 500, scale: 1.2 }),
+      JSON.stringify({ x: 2500, y: 1500, w: 700, h: 500 }),
     );
     const { node, header } = buildModal(true);
     const action = floatingWindow(node, { key: "restore-test" });
 
     expect(node.style.position).toBe("fixed");
-    expect(node.dataset.winScale).toBe("1.2");
+    expect(node.querySelector(".ox-fw-zoom")).toBeNull();
     // Viewport is 1280x800, so restored rect is clamped back into view
-    const visualLeft = parseFloat(node.style.left) * 1.2;
-    const visualTop = parseFloat(node.style.top) * 1.2;
+    const visualLeft = parseFloat(node.style.left);
+    const visualTop = parseFloat(node.style.top);
     expect(visualLeft).toBeLessThanOrEqual(1280 - 8);
     expect(visualTop).toBeLessThanOrEqual(800 - 8);
 
-    // Double-clicking header resets position/size and scale
+    // Double-clicking header resets position/size
     header.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
-    expect(node.dataset.winScale).toBe("1");
     expect(node.style.left).toBe("");
     expect(localStorage.getItem("oxigram.win.restore-test")).toBeNull();
 
-    action.destroy();
-  });
-
-  it("omits zoom pill when allowScale is false", () => {
-    const { node } = buildModal(true);
-    const action = floatingWindow(node, { key: "no-scale", allowScale: false });
-    expect(node.querySelector(".ox-fw-zoom")).toBeNull();
     action.destroy();
   });
 });

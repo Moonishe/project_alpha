@@ -11,7 +11,7 @@ import {
   type Message,
 } from "./ipc";
 import { liftIn, patchIn } from "./dialogBatch";
-import { answerPercent, pollPreviewVisible } from "./poll";
+import { answerPercent, answerPercents, pollPreviewVisible } from "./poll";
 import { strippedBytes, strippedToJpegUrl } from "./stripped";
 import type { PollData } from "./ipc";
 
@@ -53,6 +53,7 @@ function folder(over: Partial<Folder> = {}): Folder {
     excludeRead: false,
     excludeArchived: false,
     include: [],
+    pinnedPeers: [],
     exclude: [],
     ...over,
   };
@@ -281,6 +282,45 @@ describe("answerPercent", () => {
   });
   it("zero voters means 0, not NaN", () => {
     expect(answerPercent({ ...poll, totalVoters: 0 }, { text: "a", option: "AA==", voters: 0, chosen: false, correct: false })).toBe(0);
+  });
+  it("normalizes single-choice poll percentages to 100% with largest remainder", () => {
+    const equal3: PollData = {
+      ...poll,
+      totalVoters: 3,
+      answers: [
+        { text: "a", option: "QQ==", voters: 1, chosen: false, correct: false },
+        { text: "b", option: "Qg==", voters: 1, chosen: false, correct: false },
+        { text: "c", option: "Qw==", voters: 1, chosen: false, correct: false },
+      ],
+    };
+    const pcts3 = answerPercents(equal3);
+    expect(pcts3).toEqual([34, 33, 33]);
+    expect(pcts3.reduce((s, n) => s + n, 0)).toBe(100);
+    expect(answerPercent(equal3, equal3.answers[0])).toBe(34);
+    expect(answerPercent(equal3, equal3.answers[1])).toBe(33);
+
+    const split6: PollData = {
+      ...poll,
+      totalVoters: 6,
+      answers: [
+        { text: "a", option: "QQ==", voters: 1, chosen: false, correct: false },
+        { text: "b", option: "Qg==", voters: 1, chosen: false, correct: false },
+        { text: "c", option: "Qw==", voters: 4, chosen: false, correct: false },
+      ],
+    };
+    expect(answerPercents(split6)).toEqual([17, 17, 66]);
+  });
+  it("keeps multiple-choice poll percentages independent (can exceed 100%)", () => {
+    const multi: PollData = {
+      ...poll,
+      totalVoters: 10,
+      multipleChoice: true,
+      answers: [
+        { text: "a", option: "QQ==", voters: 8, chosen: false, correct: false },
+        { text: "b", option: "Qg==", voters: 7, chosen: false, correct: false },
+      ],
+    };
+    expect(answerPercents(multi)).toEqual([80, 70]);
   });
 });
 

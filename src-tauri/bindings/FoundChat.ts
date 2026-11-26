@@ -3,4 +3,4 @@
 /**
  * A chat found by its public @username.
  */
-export type FoundChat = { id: number, kind: "user" | "saved" | "group" | "channel", title: string, photoId: string | null, };
+export type FoundChat = { id: bigint, kind: "user" | "saved" | "group" | "channel", title: string, photoId: string | null, };

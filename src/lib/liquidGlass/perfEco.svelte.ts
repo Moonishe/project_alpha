@@ -28,6 +28,7 @@ export function setScrolling(active: boolean): void {
     scrolling = true;
     return;
   }
+  if (!scrolling) return;
   scrollTimer = setTimeout(() => {
     scrollTimer = null;
     scrolling = false;
@@ -58,7 +59,7 @@ function findGlowTarget(eventTarget: EventTarget | null): HTMLElement | null {
     return explicit.dataset.touchGlow === "true" ? explicit : null;
   }
   if (rootGlow === "true") {
-    return eventTarget.closest<HTMLElement>(".glass-surface");
+    return eventTarget.closest<HTMLElement>(".glass-surface, .folders-wrap");
   }
   return null;
 }
@@ -114,6 +115,8 @@ export function initPerfEco(): () => void {
     pendingTarget = null;
   }
 
+  const activeRipples = new Set<() => void>();
+
   function onPointerMove(event: PointerEvent): void {
     if (disposed || currentEco || scrolling) return;
     const target = findGlowTarget(event.target);
@@ -126,8 +129,51 @@ export function initPerfEco(): () => void {
     }
   }
 
+  function onPointerDown(event: PointerEvent): void {
+    if (disposed || currentEco || scrolling) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    const root = document.documentElement;
+    if (root.dataset.touchGlow !== "true" || root.dataset.hq === "false") return;
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+      return;
+    }
+    if (!(event.target instanceof Element)) return;
+    if (event.target.closest("input, textarea, select")) return;
+    const direct = event.target.closest<HTMLElement>(
+      "button.glass-surface:not(:disabled), .glass-surface[role='button'], button:not(:disabled) .orb-surface.glass-surface",
+    );
+    if (!direct || direct.closest("button:disabled, [aria-disabled='true']")) return;
+
+    const rect = direct.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) return;
+
+    const host = document.createElement("span");
+    host.className = "ox-glass-ripple-host";
+    host.setAttribute("aria-hidden", "true");
+    const wave = document.createElement("span");
+    wave.className = "ox-glass-ripple";
+    const size = Math.max(rect.width, rect.height, 40) * 1.15;
+    wave.style.width = `${size.toFixed(1)}px`;
+    wave.style.height = `${size.toFixed(1)}px`;
+    wave.style.left = `${(event.clientX - rect.left).toFixed(1)}px`;
+    wave.style.top = `${(event.clientY - rect.top).toFixed(1)}px`;
+    host.appendChild(wave);
+    direct.appendChild(host);
+
+    const cleanup = () => {
+      activeRipples.delete(cleanup);
+      clearTimeout(fallbackTimer);
+      wave.removeEventListener("animationend", cleanup);
+      host.remove();
+    };
+    const fallbackTimer = setTimeout(cleanup, 520);
+    wave.addEventListener("animationend", cleanup, { once: true });
+    activeRipples.add(cleanup);
+  }
+
   if (typeof document !== "undefined") {
     document.addEventListener("pointermove", onPointerMove, { passive: true });
+    document.addEventListener("pointerdown", onPointerDown, { passive: true });
   }
 
   return () => {
@@ -135,7 +181,10 @@ export function initPerfEco(): () => void {
     stopEffect();
     if (typeof document !== "undefined") {
       document.removeEventListener("pointermove", onPointerMove);
+      document.removeEventListener("pointerdown", onPointerDown);
     }
+    for (const cleanup of [...activeRipples]) cleanup();
+    activeRipples.clear();
     if (rafId !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(rafId);
       rafId = null;

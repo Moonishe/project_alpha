@@ -70,6 +70,7 @@ export function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings 
     unlimitedPins: false,
     showSeconds: false,
     lazyAccounts: false,
+    shredBeforeDelete: false,
     proxyUrl: "",
     deviceModel: "",
     systemVersion: "",

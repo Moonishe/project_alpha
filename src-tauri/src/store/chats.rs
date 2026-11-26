@@ -799,7 +799,72 @@ pub fn set_local_pin(conn: &Connection, peer_id: i64, pinned: bool) -> rusqlite:
     })
 }
 
+/// Persists server-mode dialog pin changes into the SQLite cache immediately so
+/// restarts and account switches keep pinned state before the next resync.
+pub fn set_server_pin(conn: &Connection, peer_id: i64, pinned: bool) -> rusqlite::Result<()> {
+    atomic_write(conn, |conn| {
+        if pinned {
+            let min_pos: i64 = conn.query_row(
+                "SELECT COALESCE(MIN(position), 0) - 1 FROM dialogs",
+                [],
+                |row| row.get(0),
+            )?;
+            conn.prepare_cached("UPDATE dialogs SET pinned = 1, position = ?2 WHERE peer_id = ?1")?
+                .execute(params![peer_id, min_pos])?;
+        } else {
+            conn.prepare_cached("UPDATE dialogs SET pinned = 0 WHERE peer_id = ?1")?
+                .execute([peer_id])?;
+        }
+        Ok(())
+    })
+}
+
+/// Reconciles server-mode pinned dialogs order from Telegram's `UpdatePinnedDialogs`.
+pub fn sync_server_pinned_order(conn: &Connection, ordered_ids: &[i64]) -> rusqlite::Result<()> {
+    atomic_write(conn, |conn| {
+        conn.execute("UPDATE dialogs SET pinned = 0 WHERE archived = 0", [])?;
+        if ordered_ids.is_empty() {
+            return Ok(());
+        }
+        let base_pos: i64 = conn.query_row(
+            "SELECT COALESCE(MIN(position), 0) - ?1 - 1 FROM dialogs",
+            [ordered_ids.len() as i64],
+            |row| row.get(0),
+        )?;
+        let mut stmt = conn.prepare_cached(
+            "UPDATE dialogs SET pinned = 1, position = ?2 WHERE peer_id = ?1 AND removed = 0",
+        )?;
+        for (idx, &peer_id) in ordered_ids.iter().enumerate() {
+            stmt.execute(params![peer_id, base_pos + idx as i64])?;
+        }
+        Ok(())
+    })
+}
+
+/// Loads cached non-removed locally pinned dialogs that were not part of the first
+/// network page so `unlimitedPins` resync never drops pinned chats from the top.
+pub fn load_missing_local_pinned_dialogs(
+    conn: &Connection,
+    present: &std::collections::HashSet<i64>,
+) -> rusqlite::Result<Vec<DialogRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {DIALOG_COLUMNS}
+         FROM dialogs
+         WHERE removed = 0 AND peer_id IN (SELECT peer_id FROM local_pins)
+         ORDER BY local_pin_order DESC"
+    ))?;
+    let mut out = Vec::new();
+    for row in stmt.query_map([], map_dialog_row)? {
+        let d = row?;
+        if !present.contains(&d.id) && d.pinned {
+            out.push(d);
+        }
+    }
+    Ok(out)
+}
+
 /// The stored pin state of one dialog, if the row exists.
+#[cfg(test)]
 pub fn dialog_pin_state(conn: &Connection, peer_id: i64) -> rusqlite::Result<Option<(bool, i32)>> {
     conn.prepare_cached("SELECT pinned, local_pin_order FROM dialogs WHERE peer_id = ?1")?
         .query_row([peer_id], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -2398,6 +2463,35 @@ mod tests {
         // The next pin takes max+1, not the freed slot.
         set_local_pin(&conn, 4, true).unwrap();
         assert_eq!(order(4), 4);
+    }
+
+    #[test]
+    fn server_pins_persist_sync_order_and_fill_missing_local_pins() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(
+            &mut conn,
+            0,
+            &[dialog(1, "a"), dialog(2, "b"), dialog(3, "c")],
+            false,
+        )
+        .unwrap();
+
+        set_server_pin(&conn, 2, true).unwrap();
+        assert!(load_dialogs(&conn).unwrap().iter().find(|d| d.id == 2).unwrap().pinned);
+        set_server_pin(&conn, 2, false).unwrap();
+        assert!(!load_dialogs(&conn).unwrap().iter().find(|d| d.id == 2).unwrap().pinned);
+
+        sync_server_pinned_order(&conn, &[3, 1]).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        assert!(rows.iter().find(|d| d.id == 3).unwrap().pinned);
+        assert!(rows.iter().find(|d| d.id == 1).unwrap().pinned);
+        assert!(!rows.iter().find(|d| d.id == 2).unwrap().pinned);
+
+        set_local_pin(&conn, 2, true).unwrap();
+        let present = std::collections::HashSet::from([1_i64, 3_i64]);
+        let missing = load_missing_local_pinned_dialogs(&conn, &present).unwrap();
+        assert_eq!(missing.iter().map(|d| d.id).collect::<Vec<_>>(), vec![2]);
     }
 
     #[test]
