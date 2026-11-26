@@ -8,4 +8,4 @@ export type Contact = {
 /**
  * Also the ID of the private chat with them.
  */
-id: bigint, title: string, photoId: string | null, presence: Presence | null, };
+id: number, title: string, photoId: string | null, presence: Presence | null, };

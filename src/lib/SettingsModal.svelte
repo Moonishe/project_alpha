@@ -3219,6 +3219,7 @@
     position: absolute;
     left: 0;
     top: 0;
+    opacity: 0;
     border-radius: var(--radius-control, 12px);
     pointer-events: none;
     z-index: 0;

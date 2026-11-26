@@ -3,4 +3,4 @@
 /**
  * One logged read receipt: the other side read our messages up to `max_id`.
  */
-export type ReadReceipt = { maxId: bigint, at: bigint, };
+export type ReadReceipt = { maxId: number, at: number, };

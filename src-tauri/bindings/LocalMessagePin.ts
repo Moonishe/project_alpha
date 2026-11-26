@@ -4,4 +4,4 @@ import type { MessageRow } from "./MessageRow";
 /**
  * One locally pinned message in a chat (device-only, unlimited).
  */
-export type LocalMessagePin = { peerId: bigint, messageId: number, pinnedAt: bigint, message: MessageRow | null, };
+export type LocalMessagePin = { peerId: number, messageId: number, pinnedAt: number, message: MessageRow | null, };

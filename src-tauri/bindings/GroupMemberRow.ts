@@ -3,4 +3,4 @@
 /**
  * One member row returned by the `@all` group/supergroup scanner.
  */
-export type GroupMemberRow = { id: bigint, username: string | null, firstName: string, lastName: string, isBot: boolean, isSelf: boolean, };
+export type GroupMemberRow = { id: number, username: string | null, firstName: string, lastName: string, isBot: boolean, isSelf: boolean, };
