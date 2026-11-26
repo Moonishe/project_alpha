@@ -4,7 +4,7 @@ import type { PollData } from "./PollData";
 import type { Reaction } from "./Reaction";
 import type { WebPreview } from "./WebPreview";
 
-export type MessageRow = { id: number, peerId: bigint, senderId: bigint | null, senderName: string, date: bigint, text: string, 
+export type MessageRow = { id: number, peerId: number, senderId: number | null, senderName: string, date: number, text: string, 
 /**
  * "text", or what stands in for content the client does not render yet.
  */
@@ -12,7 +12,7 @@ kind: string, outgoing: boolean, edited: boolean,
 /**
  * Size of the picture `message_image` can fetch; 0 when there is none.
  */
-imageW: number, imageH: number, fileName: string, fileSize: bigint, 
+imageW: number, imageH: number, fileName: string, fileSize: number, 
 /**
  * The full file can be fetched with `message_file` and played or shown.
  */
@@ -46,7 +46,7 @@ deleted: boolean,
 /**
  * Unix time when the deletion was observed locally.
  */
-deletedAt: bigint | null, 
+deletedAt: number | null, 
 /**
  * Path the media file was preserved to before the message was deleted.
  */
@@ -68,7 +68,7 @@ fwdName?: string,
 /**
  * Original date of the forwarded message; 0 when unknown.
  */
-fwdDate?: bigint, 
+fwdDate?: number, 
 /**
  * Poll/quiz payload when `kind` is "poll"; stored as poll_json.
  */

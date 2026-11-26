@@ -4,7 +4,7 @@ import type { PollAnswer } from "./PollAnswer";
 /**
  * A poll or quiz and its current results, as the window renders it.
  */
-export type PollData = { pollId: bigint, question: string, answers: Array<PollAnswer>, totalVoters: number, closed: boolean, publicVoters: boolean, multipleChoice: boolean, quiz: boolean, 
+export type PollData = { pollId: number, question: string, answers: Array<PollAnswer>, totalVoters: number, closed: boolean, publicVoters: boolean, multipleChoice: boolean, quiz: boolean, 
 /**
  * Results stay hidden until the poll closes (creators excepted).
  */

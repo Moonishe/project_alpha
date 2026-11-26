@@ -6,4 +6,4 @@ import type { Entity } from "./Entity";
  * edit history). `date` is the message's own date at that version;
  * `savedAt` is when the edit was observed locally.
  */
-export type Revision = { text: string, entities: Array<Entity>, date: bigint, savedAt: bigint, };
+export type Revision = { text: string, entities: Array<Entity>, date: number, savedAt: number, };

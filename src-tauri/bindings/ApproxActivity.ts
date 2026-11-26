@@ -4,4 +4,4 @@
  * Approximate user activity inferred from local messages, read receipts, and
  * last-seen records when Telegram only reveals a fuzzy "recently" status.
  */
-export type ApproxActivity = { at: bigint, source: string, chatTitle: string | null, };
+export type ApproxActivity = { at: number, source: string, chatTitle: string | null, };

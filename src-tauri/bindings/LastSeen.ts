@@ -3,4 +3,4 @@
 /**
  * A contact's last recorded online status (AyuMode last-seen tracker).
  */
-export type LastSeen = { kind: string, at: bigint, };
+export type LastSeen = { kind: string, at: number, };

@@ -11,4 +11,4 @@ kind: "online" | "offline" | "recently" | "week" | "month" | "hidden",
 /**
  * Unix time: until when "online" holds, or when "offline" began.
  */
-at: bigint, };
+at: number, };

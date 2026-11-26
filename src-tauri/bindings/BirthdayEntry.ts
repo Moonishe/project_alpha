@@ -3,4 +3,4 @@
 /**
  * One contact's birthday entry from `contacts.getBirthdays`.
  */
-export type BirthdayEntry = { peerId: bigint, name: string, photoId: string | null, day: number, month: number, year: number | null, };
+export type BirthdayEntry = { peerId: number, name: string, photoId: string | null, day: number, month: number, year: number | null, };

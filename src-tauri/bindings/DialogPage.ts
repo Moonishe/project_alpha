@@ -14,4 +14,4 @@ start: number,
  * Monotonic generation ID; a new full resync must replace, not merge,
  * the previous generation's list in the window.
  */
-resync_id: bigint, };
+resync_id: number, };

@@ -558,10 +558,15 @@
     min-width: 0;
     border: none;
     background: transparent;
+    box-shadow: none;
     color: var(--text);
     font: inherit;
     font-size: calc(15px * var(--text-scale, var(--scale, 1)));
     outline: none;
+  }
+
+  .qs-search input[type="search"]:focus {
+    box-shadow: none;
   }
 
   .qs-search input[type="search"]::placeholder {
