@@ -156,6 +156,22 @@ pub struct LocalMessagePin {
     pub message: Option<MessageRow>,
 }
 
+/// Compact reply/quote preview for a message in the local cache: carries only
+/// the header/snippet columns needed to render a quote bar without loading
+/// entities, reactions, web previews, or poll payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct QuotePreview {
+    pub id: i32,
+    pub sender_id: Option<i64>,
+    pub sender_name: String,
+    pub outgoing: bool,
+    pub text: String,
+    pub kind: String,
+    pub deleted: bool,
+}
+
 /// One answer of a poll, with its live result counters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -2208,6 +2224,74 @@ pub fn message_read_at(conn: &Connection, peer_id: i64, message_id: i64) -> rusq
 /// indistinguishable SQL failure.
 pub fn get_message(conn: &Connection, peer_id: i64, id: i32) -> Option<MessageRow> {
     get_message_checked(conn, peer_id, id).ok().flatten()
+}
+
+const MAX_QUOTE_PREVIEWS: usize = 64;
+const MAX_QUOTE_TEXT_CHARS: usize = 220;
+
+fn compact_quote_text(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", " ").replace(['\n', '\r'], " ");
+    if let Some((cutoff, _)) = normalized.char_indices().nth(MAX_QUOTE_TEXT_CHARS) {
+        let keep_until = normalized
+            .char_indices()
+            .nth(MAX_QUOTE_TEXT_CHARS - 1)
+            .map_or(cutoff, |(idx, _)| idx);
+        let mut out = normalized[..keep_until].to_owned();
+        out.push('…');
+        out
+    } else {
+        normalized
+    }
+}
+
+/// Loads compact quote previews for up to 64 deduplicated message IDs in one
+/// chat without fetching heavy JSON columns.
+pub fn load_quote_previews(
+    conn: &Connection,
+    peer_id: i64,
+    ids: &[i32],
+) -> rusqlite::Result<Vec<QuotePreview>> {
+    let mut seen = std::collections::HashSet::with_capacity(ids.len().min(MAX_QUOTE_PREVIEWS));
+    let mut unique = Vec::with_capacity(ids.len().min(MAX_QUOTE_PREVIEWS));
+    for &id in ids {
+        if seen.insert(id) {
+            unique.push(id);
+            if unique.len() >= MAX_QUOTE_PREVIEWS {
+                break;
+            }
+        }
+    }
+    if unique.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders: String = (0..unique.len())
+        .map(|idx| format!("?{}", idx + 2))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT id, sender_id, sender_name, outgoing, text, kind, deleted
+         FROM messages
+         WHERE peer_id = ?1 AND id IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let query_params = std::iter::once(rusqlite::types::Value::Integer(peer_id)).chain(
+        unique
+            .into_iter()
+            .map(|id| rusqlite::types::Value::Integer(i64::from(id))),
+    );
+    stmt.query_map(rusqlite::params_from_iter(query_params), |row| {
+        let raw_text: String = row.get(4)?;
+        Ok(QuotePreview {
+            id: row.get(0)?,
+            sender_id: row.get(1)?,
+            sender_name: row.get(2)?,
+            outgoing: row.get(3)?,
+            text: compact_quote_text(&raw_text),
+            kind: row.get(5)?,
+            deleted: row.get(6)?,
+        })
+    })?
+    .collect()
 }
 
 /// Replaces the poll payload of one cached message (live poll updates and
@@ -4669,5 +4753,55 @@ mod tests {
         assert_eq!(row.unread_count, 3);
         assert_eq!(row.last_text, "newest");
         assert_eq!(row.last_date, 300);
+    }
+
+    #[test]
+    fn load_quote_previews_dedups_caps_normalizes_and_truncates() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        assert!(load_quote_previews(&conn, 7, &[]).unwrap().is_empty());
+
+        let mut rows: Vec<MessageRow> = (1..=80)
+            .map(|id| MessageRow {
+                sender_id: Some(100 + i64::from(id)),
+                sender_name: format!("User {id}"),
+                outgoing: id % 2 == 0,
+                text: format!("msg {id}"),
+                ..message(id)
+            })
+            .collect();
+        rows[0].text = "line1\r\nline2\nline3\rline4".into();
+        rows[0].deleted = true;
+        rows[1].text = "é".repeat(220);
+        rows[2].text = "😀".repeat(225);
+        rows.push(MessageRow {
+            peer_id: 99,
+            text: "other chat".into(),
+            ..message(1)
+        });
+        save_messages(&mut conn, &rows).unwrap();
+
+        let mut requested = vec![1, 1, 2, 3, 2];
+        requested.extend(4..=80);
+        let previews = load_quote_previews(&conn, 7, &requested).unwrap();
+        assert_eq!(previews.len(), 64, "unique IDs must be capped at 64");
+
+        let p1 = previews.iter().find(|p| p.id == 1).unwrap();
+        assert_eq!(p1.text, "line1 line2 line3 line4");
+        assert_eq!(p1.sender_id, Some(101));
+        assert_eq!(p1.sender_name, "User 1");
+        assert!(!p1.outgoing);
+        assert_eq!(p1.kind, "text");
+        assert!(p1.deleted);
+
+        let p2 = previews.iter().find(|p| p.id == 2).unwrap();
+        assert_eq!(p2.text.chars().count(), 220);
+        assert!(!p2.text.ends_with('…'), "exact 220-char text is not truncated");
+        assert!(p2.outgoing);
+
+        let p3 = previews.iter().find(|p| p.id == 3).unwrap();
+        assert_eq!(p3.text.chars().count(), 220);
+        assert!(p3.text.ends_with('…'), "overlong multi-byte text ends with ellipsis");
+        assert_eq!(p3.text.chars().filter(|&c| c == '😀').count(), 219);
     }
 }

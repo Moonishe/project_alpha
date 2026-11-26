@@ -1,0 +1,272 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/core", async () => {
+  const mock = await import("../test-setup/tauri");
+  return mock.tauriCoreMock();
+});
+
+import { cleanup, fireEvent, render } from "@testing-library/svelte";
+import { flushSync, tick } from "svelte";
+import PhotoPickerModal, { formatRussianDatePill } from "../PhotoPickerModal.svelte";
+import type { LocalMediaFolder, LocalMediaItem } from "../ipc";
+import { settings } from "../settings.svelte";
+import { callsOf, resetTauriMock, stubCommand } from "../test-setup/tauri";
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+    await tick();
+    flushSync();
+  }
+}
+
+function makeFolders(customPaths: string[] = []): LocalMediaFolder[] {
+  const base: LocalMediaFolder[] = [
+    { id: "pictures", name: "Изображения", path: "C:\\Users\\Me\\Pictures", kind: "pictures", count: 2 },
+    { id: "downloads", name: "Загрузки", path: "C:\\Users\\Me\\Downloads", kind: "downloads", count: 1 },
+  ];
+  const custom = customPaths.map((path, idx) => ({
+    id: `custom-${idx}`,
+    name: path.split(/[\\/]/).filter(Boolean).pop() || path,
+    path,
+    kind: "custom",
+    count: 1,
+  }));
+  return [...base, ...custom];
+}
+
+function makeItems(): LocalMediaItem[] {
+  const now = Date.now();
+  return [
+    {
+      path: "C:\\Users\\Me\\Pictures\\a.jpg",
+      name: "a.jpg",
+      ext: "jpg",
+      mime: "image/jpeg",
+      size: 2048,
+      modifiedMs: now,
+      isVideo: false,
+      folderName: "Изображения",
+    },
+    {
+      path: "C:\\Users\\Me\\Pictures\\b.png",
+      name: "b.png",
+      ext: "png",
+      mime: "image/png",
+      size: 4096,
+      modifiedMs: now - 86_400_000,
+      isVideo: false,
+      folderName: "Изображения",
+    },
+    {
+      path: "C:\\Users\\Me\\Pictures\\clip.mp4",
+      name: "clip.mp4",
+      ext: "mp4",
+      mime: "video/mp4",
+      size: 1_500_000,
+      modifiedMs: now - 5 * 86_400_000,
+      isVideo: true,
+      folderName: "Изображения",
+    },
+  ];
+}
+
+function mountPicker() {
+  const onpick = vi.fn<(files: File[]) => void>();
+  const onbrowse = vi.fn();
+  const onclose = vi.fn();
+  const view = render(PhotoPickerModal, {
+    props: { onpick, onbrowse, onclose },
+  });
+  return { view, onpick, onbrowse, onclose };
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  resetTauriMock();
+  settings.photoPickerDatePill = true;
+  settings.photoPickerCustomFolders = [];
+
+  stubCommand("list_local_media_folders", (args: unknown[]) => {
+    const payload = (args[0] ?? {}) as { customFolders?: string[] };
+    return makeFolders(payload.customFolders ?? []);
+  });
+  stubCommand("list_local_media", (args: unknown[]) => {
+    const payload = (args[0] ?? {}) as { folderPaths?: string[]; filter?: string };
+    const paths = payload.folderPaths ?? [];
+    const filter = payload.filter ?? "all";
+    const all = makeItems();
+    if (paths.length === 1 && paths[0] === "C:\\Users\\Me\\Downloads") {
+      return [
+        {
+          path: "C:\\Users\\Me\\Downloads\\doc.png",
+          name: "doc.png",
+          ext: "png",
+          mime: "image/png",
+          size: 1024,
+          modifiedMs: Date.now(),
+          isVideo: false,
+          folderName: "Загрузки",
+        },
+      ];
+    }
+    return all.filter((item) => {
+      if (filter === "images") return !item.isVideo;
+      if (filter === "videos") return item.isVideo;
+      return true;
+    });
+  });
+  stubCommand("read_local_media_bytes", (args: unknown[]) => {
+    const payload = (args[0] ?? {}) as { path?: string };
+    const bytes = new TextEncoder().encode(payload.path ?? "bytes");
+    return bytes.buffer;
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  cleanup();
+});
+
+describe("PhotoPickerModal", () => {
+  it("renders folder chips from listLocalMediaFolders and switches active folder calling listLocalMedia", async () => {
+    mountPicker();
+    await settle();
+
+    const tabs = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    expect(tabs.map((t) => t.textContent?.replace(/\s+/g, " ").trim())).toEqual([
+      "Все",
+      "Изображения 2",
+      "Загрузки 1",
+    ]);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+
+    const initialCalls = callsOf("list_local_media");
+    expect(initialCalls.length).toBe(1);
+    expect(initialCalls[0].args[0]).toEqual({
+      folderPaths: ["C:\\Users\\Me\\Pictures", "C:\\Users\\Me\\Downloads"],
+      filter: "all",
+      limit: undefined,
+    });
+
+    await fireEvent.click(tabs[2]);
+    await settle();
+
+    expect(tabs[2].getAttribute("aria-selected")).toBe("true");
+    const mediaCalls = callsOf("list_local_media");
+    expect(mediaCalls.length).toBe(2);
+    expect(mediaCalls[1].args[0]).toEqual({
+      folderPaths: ["C:\\Users\\Me\\Downloads"],
+      filter: "all",
+      limit: undefined,
+    });
+    expect(document.querySelectorAll(".pp-tile")).toHaveLength(1);
+  });
+
+  it("adds and removes custom folders, updating settings.photoPickerCustomFolders", async () => {
+    mountPicker();
+    await settle();
+
+    const addBtn = document.querySelector<HTMLButtonElement>(".pp-add-folder-btn")!;
+    await fireEvent.click(addBtn);
+    await settle();
+
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Путь к папке"]')!;
+    await fireEvent.input(input, { target: { value: "  C:\\Photos  " } });
+    await fireEvent.submit(document.querySelector("form.pp-add-folder-form")!);
+    await settle();
+
+    expect(settings.photoPickerCustomFolders).toEqual(["C:\\Photos"]);
+    const customTab = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((t) =>
+      t.textContent?.includes("Photos"),
+    );
+    expect(customTab).toBeTruthy();
+    expect(customTab?.getAttribute("aria-selected")).toBe("true");
+
+    const removeBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Удалить папку Photos"]')!;
+    await fireEvent.click(removeBtn);
+    await settle();
+
+    expect(settings.photoPickerCustomFolders).toEqual([]);
+    expect(document.querySelector('button[aria-label="Удалить папку Photos"]')).toBeNull();
+  });
+
+  it("assigns numbered selection order pills and passes constructed File[] to onpick", async () => {
+    const { onpick } = mountPicker();
+    await settle();
+
+    const tiles = [...document.querySelectorAll<HTMLButtonElement>(".pp-tile")];
+    expect(tiles).toHaveLength(3);
+
+    // Click second tile first, then first tile -> order pills should be 2 and 1
+    await fireEvent.click(tiles[1]);
+    await fireEvent.click(tiles[0]);
+    await settle();
+
+    expect(tiles[1].querySelector(".pp-order-pill")?.textContent?.trim()).toBe("1");
+    expect(tiles[0].querySelector(".pp-order-pill")?.textContent?.trim()).toBe("2");
+    expect(tiles[0].querySelector(".pp-info-pill")?.textContent?.trim()).toContain("JPG");
+    expect(document.querySelector(".pp-sel-summary")?.textContent).toContain("Выбрано: 2");
+
+    const confirmBtn = document.querySelector<HTMLButtonElement>(".pp-foot-right button.primary")!;
+    expect(confirmBtn.textContent?.trim()).toBe("Выбрать (2)");
+    await fireEvent.click(confirmBtn);
+    await settle();
+
+    expect(onpick).toHaveBeenCalledTimes(1);
+    const picked = onpick.mock.calls[0][0];
+    expect(picked).toHaveLength(2);
+    expect(picked[0]).toBeInstanceOf(File);
+    expect(picked[0].name).toBe("b.png");
+    expect(picked[0].type).toBe("image/png");
+    expect(picked[1].name).toBe("a.jpg");
+    expect(picked[1].type).toBe("image/jpeg");
+
+    const readCalls = callsOf("read_local_media_bytes").map((c) => (c.args[0] as { path: string }).path);
+    expect(readCalls).toContain("C:\\Users\\Me\\Pictures\\b.png");
+    expect(readCalls).toContain("C:\\Users\\Me\\Pictures\\a.jpg");
+  });
+
+  it("calls onbrowse on 'Обзор файлов…' and onclose on Escape", async () => {
+    const { onbrowse, onclose } = mountPicker();
+    await settle();
+
+    const browseBtn = document.querySelector<HTMLButtonElement>(".pp-browse")!;
+    await fireEvent.click(browseBtn);
+    expect(onbrowse).toHaveBeenCalledTimes(1);
+
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(onclose).toHaveBeenCalledTimes(1);
+  });
+
+  it("reveals .pp-date-pill with formatted date when scrolling the grid", async () => {
+    vi.useFakeTimers();
+    const now = new Date(2026, 10, 26, 12, 0, 0).getTime();
+    vi.setSystemTime(now);
+
+    expect(formatRussianDatePill(now, now)).toBe("Сегодня");
+    expect(formatRussianDatePill(now - 86_400_000, now)).toBe("Вчера");
+    expect(formatRussianDatePill(new Date(2026, 4, 15).getTime(), now)).toBe("15 мая");
+    expect(formatRussianDatePill(new Date(2025, 9, 3).getTime(), now)).toBe("Октябрь 2025");
+
+    mountPicker();
+    await settle();
+
+    expect(document.querySelector(".pp-date-pill")).toBeNull();
+
+    const scroller = document.querySelector<HTMLDivElement>(".pp-grid-scroll")!;
+    Object.defineProperty(scroller, "scrollHeight", { value: 900, configurable: true });
+    Object.defineProperty(scroller, "clientHeight", { value: 300, configurable: true });
+    scroller.scrollTop = 250;
+    await fireEvent.scroll(scroller);
+    await settle();
+
+    const pill = document.querySelector<HTMLElement>(".pp-date-pill");
+    expect(pill).not.toBeNull();
+    expect(pill?.textContent?.trim()).toBe("Вчера");
+
+    await vi.advanceTimersByTimeAsync(1150);
+    await settle();
+    expect(document.querySelector(".pp-date-pill")).toBeNull();
+  });
+});

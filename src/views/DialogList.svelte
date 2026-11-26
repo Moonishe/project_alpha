@@ -24,12 +24,19 @@
 </script>
 
 <script lang="ts">
-  import { tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { formatCount, formatListDate, isOnline, previewText, typingText, type TypingState, api, kindLabel, type FoundMessage, type FoundChat, describeError } from "../lib/ipc";
+  import { applyChatOrder, clearChatOrder, loadChatOrder, moveChatInOrder, saveChatOrder } from "../lib/chatOrder";
+  import { applyFolderOrder, loadFolderOrder, moveFolderInOrder, saveFolderOrder } from "../lib/folderOrder";
   import { openMenu } from "../lib/menu.svelte";
   import { layerAboveCompactSearchOpen, modalOpen } from "../lib/overlay";
-  import { settings } from "../lib/settings.svelte";
-  import { createPillSpring, liquidGlass, squish } from "../lib/liquidGlass";
+  import {
+    listDensityPctToMetrics,
+    listDensityToPct,
+    pctToListDensity,
+    settings,
+  } from "../lib/settings.svelte";
+  import { createPillSpring, squish } from "../lib/liquidGlass";
   import VirtualList from "../lib/VirtualList.svelte";
   import Avatar from "../lib/Avatar.svelte";
   import BirthdaysPill from "../lib/BirthdaysPill.svelte";
@@ -68,6 +75,8 @@
     onvisiblechange,
     localChannelsUnread = 0,
     onopenlocalchannels,
+    onmanagefolders,
+    onreorderfolders,
   }: {
     onpin: (dialog: Dialog) => void;
     onunread: (dialog: Dialog) => void;
@@ -103,6 +112,8 @@
     onvisiblechange?: (dialogs: Dialog[]) => void;
     localChannelsUnread?: number;
     onopenlocalchannels?: () => void;
+    onmanagefolders?: () => void;
+    onreorderfolders?: (order: number[]) => void;
     dialogs: Dialog[];
     activeId: number | null;
     /** Unix seconds, for expiring online dots. */
@@ -118,12 +129,15 @@
     oninfo: (dialog: Dialog) => void;
   } = $props();
 
-  const avatarSize = $derived(settings.listDensity === "compact" ? 40 : 48);
+  const effectiveDensityPct = $derived(
+    pctToListDensity(settings.listDensityPct) !== settings.listDensity
+      ? listDensityToPct(settings.listDensity)
+      : settings.listDensityPct,
+  );
+  const densityMetrics = $derived(listDensityPctToMetrics(effectiveDensityPct));
+  const avatarSize = $derived(densityMetrics.avatarSize);
   const rowHeight = $derived(
-    Math.round(
-      (settings.listDensity === "compact" ? 54 : 66) *
-        Math.max(1, Math.min(1.45, settings.textScalePct / 100)),
-    ),
+    Math.round(densityMetrics.rowHeight * Math.max(1, Math.min(1.45, settings.textScalePct / 100))),
   );
 
   /** The Archive folder is a separate list, as in official clients. */
@@ -199,13 +213,25 @@
     if (restoreFocus) void tick().then(() => compactSearchButton?.focus());
   }
 
-  /** Handles Ctrl+1..9 folder switching and Escape closing compact search. */
+  /** Handles drag-cancel Escape, Ctrl+1..9 folder switching, and Escape closing compact search. */
   function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape" && folderReorderActive) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      cancelFolderReorder(true);
+      return;
+    }
+    if (event.key === "Escape" && dragActive) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      cancelChatDrag();
+      return;
+    }
     if (
       (event.ctrlKey || event.metaKey) &&
       !event.altKey &&
       !event.shiftKey &&
-      folders.length > 0 &&
+      orderedFolders.length > 0 &&
       /^Digit[1-9]$/.test(event.code) &&
       !modalOpen()
     ) {
@@ -215,7 +241,7 @@
         chooseFolder(0);
         return;
       }
-      const targetFolder = folders[index - 1];
+      const targetFolder = orderedFolders[index - 1];
       if (targetFolder) {
         event.preventDefault();
         chooseFolder(targetFolder.id);
@@ -297,6 +323,11 @@
   // with no slot prop that remount resets safely to "Все чаты". Supplying a
   // slot additionally restores only that account's own persisted choice.
   const activeFolderId = $derived(folderId ?? 0);
+  let folderOrderIds = $state.raw<number[]>([]);
+  $effect(() => {
+    folderOrderIds = loadFolderOrder(slot);
+  });
+  const orderedFolders = $derived(applyFolderOrder(folders, folderOrderIds));
   function loadFolder(accountSlot: string | undefined): number {
     const key = folderPreferenceKey(accountSlot);
     if (key === null) return 0;
@@ -396,6 +427,181 @@
     measureScroll(strip);
   });
 
+  const FOLDER_REORDER_HOLD_MS = 3000;
+  const FOLDER_REORDER_CHARGE_MS = 450;
+  const FOLDER_REORDER_CANCEL_DIST = 6;
+
+  let folderReorderActive = $state(false);
+  let folderDragId = $state<number | null>(null);
+  let folderDragFromIdx = $state(-1);
+  let folderDragTargetIdx = $state(-1);
+  let folderHoldChargingId = $state<number | null>(null);
+
+  let folderHoldId: number | null = null;
+  let folderHoldPointerId: number | null = null;
+  let folderHoldStartX = 0;
+  let folderHoldStartY = 0;
+  let folderHoldTimer: ReturnType<typeof setTimeout> | null = null;
+  let folderChargeTimer: ReturnType<typeof setTimeout> | null = null;
+  let suppressFolderDragClick = false;
+  let folderSuppressResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let cancelFoldersStripDrag: (() => void) | null = null;
+
+  function swallowFolderClick(event: MouseEvent) {
+    event.stopImmediatePropagation();
+    event.preventDefault();
+    suppressFolderDragClick = false;
+  }
+
+  function cleanupFolderReorderListeners() {
+    if (folderHoldTimer !== null) {
+      clearTimeout(folderHoldTimer);
+      folderHoldTimer = null;
+    }
+    if (folderChargeTimer !== null) {
+      clearTimeout(folderChargeTimer);
+      folderChargeTimer = null;
+    }
+    window.removeEventListener("pointermove", onFolderPointerMove);
+    window.removeEventListener("pointerup", onFolderPointerUp);
+    window.removeEventListener("pointercancel", onFolderPointerCancel);
+  }
+
+  function cancelFolderReorder(suppressTrailing = false) {
+    cleanupFolderReorderListeners();
+    folderHoldId = null;
+    folderHoldPointerId = null;
+    folderHoldChargingId = null;
+    folderReorderActive = false;
+    folderDragId = null;
+    folderDragFromIdx = -1;
+    folderDragTargetIdx = -1;
+    if (suppressTrailing) {
+      suppressFolderDragClick = true;
+      stripEl?.addEventListener("click", swallowFolderClick, { capture: true, once: true });
+      if (folderSuppressResetTimer !== null) clearTimeout(folderSuppressResetTimer);
+      folderSuppressResetTimer = setTimeout(() => {
+        suppressFolderDragClick = false;
+        stripEl?.removeEventListener("click", swallowFolderClick, { capture: true });
+        folderSuppressResetTimer = null;
+      }, 0);
+    }
+  }
+
+  function updateFolderDragTarget(clientX: number, clientY: number) {
+    const strip = stripEl;
+    if (!strip || !folderReorderActive) return;
+    const isSideAxis = settings.folderPosition === "side" && !compactSearchOpen;
+    const customTabs = [...strip.querySelectorAll<HTMLElement>(".tab[data-folder-id]")].filter(
+      (tab) => Number(tab.dataset.folderId) !== 0,
+    );
+    if (customTabs.length === 0) return;
+    const pointerCoord = isSideAxis ? clientY : clientX;
+    let bestIdx = folderDragTargetIdx >= 0 ? folderDragTargetIdx : 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < customTabs.length; i += 1) {
+      const rect = customTabs[i].getBoundingClientRect();
+      const w = rect.width || Math.max(0, rect.right - rect.left);
+      const h = rect.height || Math.max(0, rect.bottom - rect.top);
+      if (w <= 0 && h <= 0) continue;
+      const center = isSideAxis ? rect.top + h / 2 : rect.left + w / 2;
+      const dist = Math.abs(pointerCoord - center);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    if (bestDist < Infinity) {
+      folderDragTargetIdx = Math.max(0, Math.min(customTabs.length - 1, bestIdx));
+    }
+  }
+
+  function activateFolderReorder() {
+    folderHoldTimer = null;
+    folderChargeTimer = null;
+    folderHoldChargingId = null;
+    if (folderHoldId === null) {
+      cancelFolderReorder();
+      return;
+    }
+    const fromIdx = orderedFolders.findIndex((f) => f.id === folderHoldId);
+    if (fromIdx < 0) {
+      cancelFolderReorder();
+      return;
+    }
+    folderReorderActive = true;
+    folderDragId = folderHoldId;
+    folderDragFromIdx = fromIdx;
+    folderDragTargetIdx = fromIdx;
+    cancelFoldersStripDrag?.();
+  }
+
+  function onFolderPointerMove(event: PointerEvent) {
+    if (folderHoldPointerId === null || event.pointerId !== folderHoldPointerId) return;
+    if (!folderReorderActive) {
+      if (
+        Math.hypot(event.clientX - folderHoldStartX, event.clientY - folderHoldStartY) >
+        FOLDER_REORDER_CANCEL_DIST
+      ) {
+        cancelFolderReorder();
+      }
+      return;
+    }
+    event.preventDefault();
+    updateFolderDragTarget(event.clientX, event.clientY);
+  }
+
+  function onFolderPointerUp(event: PointerEvent) {
+    if (folderHoldPointerId === null || event.pointerId !== folderHoldPointerId) return;
+    if (!folderReorderActive) {
+      cancelFolderReorder();
+      return;
+    }
+    const movedId = folderDragId;
+    const fromIdx = folderDragFromIdx;
+    const targetIdx = folderDragTargetIdx;
+    const currentIds = orderedFolders.map((f) => f.id);
+    cancelFolderReorder(true);
+    if (movedId !== null && targetIdx >= 0 && targetIdx !== fromIdx) {
+      const nextIds = moveFolderInOrder(currentIds, movedId, targetIdx);
+      folderOrderIds = nextIds;
+      saveFolderOrder(slot, nextIds);
+      onreorderfolders?.(nextIds);
+    }
+  }
+
+  function onFolderPointerCancel(event: PointerEvent) {
+    if (folderHoldPointerId === null || event.pointerId !== folderHoldPointerId) return;
+    cancelFolderReorder(folderReorderActive);
+  }
+
+  function handleFolderTabPointerDown(event: PointerEvent, id: number) {
+    if (event.button !== 0 || id === 0) return;
+    cancelFolderReorder();
+    folderHoldId = id;
+    folderHoldPointerId = event.pointerId;
+    folderHoldStartX = event.clientX;
+    folderHoldStartY = event.clientY;
+    window.addEventListener("pointermove", onFolderPointerMove);
+    window.addEventListener("pointerup", onFolderPointerUp);
+    window.addEventListener("pointercancel", onFolderPointerCancel);
+    folderChargeTimer = setTimeout(() => {
+      folderChargeTimer = null;
+      if (folderHoldId === id && !folderReorderActive) {
+        folderHoldChargingId = id;
+      }
+    }, FOLDER_REORDER_CHARGE_MS);
+    folderHoldTimer = setTimeout(activateFolderReorder, FOLDER_REORDER_HOLD_MS);
+  }
+
+  $effect(() => {
+    void slot;
+    void compactSearchOpen;
+    untrack(() => {
+      if (folderReorderActive || folderHoldId !== null) cancelFolderReorder();
+    });
+  });
+
   /** Drag-to-scroll when overflowing from non-active space, or elastic Liquid
    *  Glass pill pull + magnetic tab scrubbing when dragging the active pill or
    *  when the strip does not overflow on the main axis. */
@@ -446,6 +652,7 @@
       return null;
     };
     const onpointerdown = (event: PointerEvent) => {
+      if (folderReorderActive) return;
       if (event.pointerType !== "mouse" || event.button !== 0) return;
       const isSideAxis = settings.folderPosition === "side" && !compactSearchOpen;
       const hasLayout = isSideAxis ? strip.clientHeight > 0 : strip.clientWidth > 0;
@@ -476,6 +683,10 @@
       pointerId = event.pointerId;
     };
     const onpointermove = (event: PointerEvent) => {
+      if (folderReorderActive) {
+        if (anchor) resetDrag();
+        return;
+      }
       if (!anchor) return;
       if (!moved) {
         if (Math.hypot(event.clientX - anchor.x, event.clientY - anchor.y) <= 4) return;
@@ -511,8 +722,16 @@
           return;
         }
         const rawDelta = isSideAxis ? event.clientY - anchor.y : event.clientX - anchor.x;
-        const dampedDelta = Math.tanh(rawDelta / 60) * 28;
-        const stretch = 1 + Math.min(0.22, Math.abs(rawDelta) * 0.004);
+        const tabs = strip.querySelectorAll<HTMLElement>(".tab[data-folder-id]");
+        const firstId = tabs.length > 0 ? Number(tabs[0].dataset.folderId) : Number.NaN;
+        const lastId = tabs.length > 0 ? Number(tabs[tabs.length - 1].dataset.folderId) : Number.NaN;
+        const atEdge =
+          (anchor.lastFolderId === firstId && rawDelta < 0) ||
+          (anchor.lastFolderId === lastId && rawDelta > 0);
+        const dampedDelta = atEdge ? Math.tanh(rawDelta / 45) * 3 : Math.tanh(rawDelta / 60) * 28;
+        const stretch = atEdge
+          ? 1 + Math.min(0.05, Math.abs(rawDelta) * 0.001)
+          : 1 + Math.min(0.22, Math.abs(rawDelta) * 0.004);
         pillSpring?.setDragOffset(dampedDelta, stretch);
         return;
       }
@@ -533,6 +752,10 @@
       moved = false;
     };
     const onpointerup = () => {
+      if (folderReorderActive) {
+        if (anchor) resetDrag();
+        return;
+      }
       if (moved) {
         if (anchor?.mode === "scrub" && Math.abs(anchor.vel) > 180) {
           const isSideAxis = settings.folderPosition === "side" && !compactSearchOpen;
@@ -573,12 +796,14 @@
     const onlostcapture = () => {
       if (anchor) resetDrag();
     };
+    cancelFoldersStripDrag = resetDrag;
     strip.addEventListener("pointerdown", onpointerdown);
     strip.addEventListener("pointermove", onpointermove);
     strip.addEventListener("pointerup", onpointerup);
     strip.addEventListener("pointercancel", resetDrag);
     strip.addEventListener("lostpointercapture", onlostcapture);
     return () => {
+      if (cancelFoldersStripDrag === resetDrag) cancelFoldersStripDrag = null;
       resetDrag();
       strip.removeEventListener("pointerdown", onpointerdown);
       strip.removeEventListener("pointermove", onpointermove);
@@ -587,6 +812,17 @@
       strip.removeEventListener("lostpointercapture", onlostcapture);
       strip.removeEventListener("click", swallowClick, { capture: true });
     };
+  }
+
+  function observeFolderTabs(observer: ResizeObserver, strip: HTMLElement) {
+    $effect(() => {
+      void orderedFolders;
+      const tabs = [...strip.querySelectorAll<HTMLElement>(".tab")];
+      for (const tab of tabs) observer.observe(tab);
+      return () => {
+        for (const tab of tabs) observer.unobserve(tab);
+      };
+    });
   }
 
   function foldersChrome(strip: HTMLElement) {
@@ -602,7 +838,7 @@
     strip.addEventListener("scroll", onscroll, { passive: true });
     const observer = new ResizeObserver(scheduleMeasure);
     observer.observe(strip);
-    for (const tab of strip.querySelectorAll<HTMLElement>(".tab")) observer.observe(tab);
+    observeFolderTabs(observer, strip);
     measureScroll(strip);
     return () => {
       if (measureRaf) cancelAnimationFrame(measureRaf);
@@ -664,7 +900,6 @@
 
   let stripEl = $state<HTMLElement>();
   let pillEl = $state<HTMLElement>();
-  let trailEl = $state<HTMLElement>();
   let lensHoveredId = $state<number | null>(null);
   let pillSpring: ReturnType<typeof createPillSpring> | null = null;
   let lastPillFolder: number | null = null;
@@ -672,14 +907,13 @@
   $effect(() => {
     const strip = stripEl;
     const pill = pillEl;
-    const trail = trailEl;
     const axis: "x" | "y" = settings.folderPosition === "side" ? "y" : "x";
     if (!strip || !pill) {
       pillSpring = null;
       lastPillFolder = null;
       return;
     }
-    const spring = createPillSpring(strip, pill, axis, { trail });
+    const spring = createPillSpring(strip, pill, axis);
     pillSpring = spring;
     lastPillFolder = activeFolderId;
 
@@ -700,7 +934,7 @@
 
     const observer = new ResizeObserver(scheduleSync);
     observer.observe(strip);
-    for (const tab of strip.querySelectorAll<HTMLElement>(".tab")) observer.observe(tab);
+    observeFolderTabs(observer, strip);
 
     return () => {
       if (syncRaf) cancelAnimationFrame(syncRaf);
@@ -713,18 +947,32 @@
   $effect(() => {
     const currentFolder = activeFolderId;
     void folders;
+    void orderedFolders;
     void folderUnread;
     const strip = stripEl;
     const spring = pillSpring;
     if (!strip || !spring) return;
-    const immediate = lastPillFolder === currentFolder;
-    lastPillFolder = currentFolder;
-    spring.sync(strip.querySelector<HTMLElement>(".tab.on"), immediate);
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || pillSpring !== spring) return;
+      const immediate = lastPillFolder === currentFolder;
+      lastPillFolder = currentFolder;
+      spring.sync(strip.querySelector<HTMLElement>(".tab.on"), immediate);
+    });
+    return () => {
+      cancelled = true;
+    };
   });
 
   /** Compiled once per selected folder, shared by the list filter. Null while
    * "Все чаты" is active. */
   const activeFolderMatcher = $derived(folder ? folderMatcher(folder) : null);
+
+  let manualOrder = $state.raw<number[]>([]);
+
+  $effect(() => {
+    manualOrder = loadChatOrder(slot, activeFolderId);
+  });
 
   const shown = $derived.by(() => {
     const needle = query.trim().toLocaleLowerCase();
@@ -732,36 +980,351 @@
     if (needle) {
       return dialogs.filter((dialog) => lowerTitle(dialog).includes(needle));
     }
+    let baseList: Dialog[];
     if (activeFolderMatcher && !showArchive) {
       const matched = dialogs.filter(activeFolderMatcher);
       const pinnedPeers = folder?.pinnedPeers;
-      if (!pinnedPeers || pinnedPeers.length === 0) return matched;
-      const pinRank = new Map(pinnedPeers.map((id, i) => [id, i]));
-      const pinned: Dialog[] = [];
-      const rest: Dialog[] = [];
-      for (const d of matched) {
-        if (pinRank.has(d.id)) pinned.push(d);
-        else rest.push(d);
+      if (!pinnedPeers || pinnedPeers.length === 0) {
+        baseList = matched;
+      } else {
+        const pinRank = new Map(pinnedPeers.map((id, i) => [id, i]));
+        const pinned: Dialog[] = [];
+        const rest: Dialog[] = [];
+        for (const d of matched) {
+          if (pinRank.has(d.id)) pinned.push(d);
+          else rest.push(d);
+        }
+        pinned.sort((a, b) => (pinRank.get(a.id) ?? 0) - (pinRank.get(b.id) ?? 0));
+        baseList = [...pinned, ...rest];
       }
-      pinned.sort((a, b) => (pinRank.get(a.id) ?? 0) - (pinRank.get(b.id) ?? 0));
-      return [...pinned, ...rest];
+    } else {
+      baseList = dialogs.filter((dialog) => dialog.archived === showArchive);
     }
-    return dialogs.filter((dialog) => dialog.archived === showArchive);
+    if (!showArchive && manualOrder.length > 0) {
+      return applyChatOrder(baseList, manualOrder);
+    }
+    return baseList;
   });
 
   const hasFolders = $derived(folders.length > 0 && !query.trim());
   const isSide = $derived(settings.folderPosition === "side");
   const renderSide = $derived(isSide && !compactSearchOpen);
-  const showFolders = $derived(hasFolders && (!compact || compactSearchOpen));
+
+  // --- Press-and-hold drag-to-reorder chats -------------------------------
+  const DRAG_HOLD_MS = 260;
+  const DRAG_CANCEL_DIST = 6;
+  const AUTO_SCROLL_EDGE = 44;
+
+  let listStageEl = $state<HTMLElement>();
+  let dragActive = $state(false);
+  let dragDialog = $state<Dialog | null>(null);
+  let dragFromIndex = $state(-1);
+  let dragTargetIndex = $state(-1);
+  let dragGhostY = $state(0);
+  let dragScrollTop = $state(0);
+  let suppressDragClick = false;
+  let suppressDragContextMenu = false;
+
+  type PendingChatDrag = {
+    dialog: Dialog;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    grabOffsetY: number;
+  };
+  let pendingDrag: PendingChatDrag | null = null;
+  let holdTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoScrollRaf = 0;
+  let activeScrollViewport: HTMLElement | null = null;
+  let suppressResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function getDragViewport(): HTMLElement | null {
+    return listStageEl?.querySelector<HTMLElement>(".viewport") ?? null;
+  }
+
+  function updateDragPosition(clientY: number) {
+    if (!dragActive || !pendingDrag || !listStageEl) return;
+    const stageRect = listStageEl.getBoundingClientRect();
+    const viewport = getDragViewport();
+    const viewportRect = viewport?.getBoundingClientRect() ?? stageRect;
+    const scrollTop = viewport?.scrollTop ?? 0;
+    dragScrollTop = scrollTop;
+    const rawGhostY = clientY - stageRect.top - pendingDrag.grabOffsetY;
+    const maxGhostY =
+      stageRect.height > rowHeight ? stageRect.height - rowHeight : Number.POSITIVE_INFINITY;
+    dragGhostY = Math.max(0, Math.min(maxGhostY, rawGhostY));
+
+    const contentCenterY =
+      clientY - viewportRect.top + scrollTop - pendingDrag.grabOffsetY + rowHeight / 2;
+    dragTargetIndex = Math.max(
+      0,
+      Math.min(shown.length - 1, Math.floor(contentCenterY / rowHeight)),
+    );
+  }
+
+  function onDragViewportScroll() {
+    if (!dragActive || !pendingDrag) return;
+    updateDragPosition(pendingDrag.lastY);
+  }
+
+  function stepAutoScroll() {
+    autoScrollRaf = 0;
+    if (!dragActive || !pendingDrag) return;
+    const viewport = getDragViewport();
+    if (!viewport) return;
+    const rect = viewport.getBoundingClientRect();
+    if (rect.height <= rowHeight) return;
+    const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    if (maxScroll <= 0) return;
+
+    let speed = 0;
+    const distTop = pendingDrag.lastY - rect.top;
+    const distBottom = rect.bottom - pendingDrag.lastY;
+    if (distTop < AUTO_SCROLL_EDGE && viewport.scrollTop > 0) {
+      speed = -Math.max(
+        2,
+        Math.ceil(((AUTO_SCROLL_EDGE - Math.max(0, distTop)) / AUTO_SCROLL_EDGE) * 10),
+      );
+    } else if (distBottom < AUTO_SCROLL_EDGE && viewport.scrollTop < maxScroll) {
+      speed = Math.max(
+        2,
+        Math.ceil(((AUTO_SCROLL_EDGE - Math.max(0, distBottom)) / AUTO_SCROLL_EDGE) * 10),
+      );
+    }
+    if (speed !== 0) {
+      viewport.scrollTop = Math.max(0, Math.min(maxScroll, viewport.scrollTop + speed));
+      updateDragPosition(pendingDrag.lastY);
+      autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+    }
+  }
+
+  function ensureAutoScroll() {
+    if (autoScrollRaf !== 0 || !dragActive || !pendingDrag) return;
+    const viewport = getDragViewport();
+    if (!viewport) return;
+    const rect = viewport.getBoundingClientRect();
+    if (rect.height <= rowHeight) return;
+    const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    if (maxScroll <= 0) return;
+    const nearTop = pendingDrag.lastY - rect.top < AUTO_SCROLL_EDGE && viewport.scrollTop > 0;
+    const nearBottom =
+      rect.bottom - pendingDrag.lastY < AUTO_SCROLL_EDGE && viewport.scrollTop < maxScroll;
+    if (nearTop || nearBottom) {
+      autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+    }
+  }
+
+  function cleanupChatDragResources() {
+    if (holdTimer !== null) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+    if (autoScrollRaf !== 0) {
+      cancelAnimationFrame(autoScrollRaf);
+      autoScrollRaf = 0;
+    }
+    if (activeScrollViewport) {
+      activeScrollViewport.removeEventListener("scroll", onDragViewportScroll);
+      activeScrollViewport = null;
+    }
+    if (pendingDrag) {
+      try {
+        if (listStageEl?.hasPointerCapture?.(pendingDrag.pointerId)) {
+          listStageEl.releasePointerCapture(pendingDrag.pointerId);
+        }
+      } catch {
+        // Synthetic test events may omit pointer capture.
+      }
+    }
+    window.removeEventListener("pointermove", onDragPointerMove);
+    window.removeEventListener("pointerup", onDragPointerUp);
+    window.removeEventListener("pointercancel", onDragPointerCancel);
+  }
+
+  function finishChatDrag(suppressTrailing: boolean) {
+    cleanupChatDragResources();
+    dragActive = false;
+    dragDialog = null;
+    dragFromIndex = -1;
+    dragTargetIndex = -1;
+    dragGhostY = 0;
+    dragScrollTop = 0;
+    pendingDrag = null;
+    if (suppressTrailing) {
+      suppressDragClick = true;
+      suppressDragContextMenu = true;
+      if (suppressResetTimer !== null) clearTimeout(suppressResetTimer);
+      suppressResetTimer = setTimeout(() => {
+        suppressDragClick = false;
+        suppressDragContextMenu = false;
+        suppressResetTimer = null;
+      }, 0);
+    }
+  }
+
+  function cancelChatDrag() {
+    finishChatDrag(dragActive);
+  }
+
+  function activateChatDrag() {
+    holdTimer = null;
+    if (!pendingDrag || query.trim() || showArchive || shown.length <= 1) {
+      cancelChatDrag();
+      return;
+    }
+    const fromIdx = shown.findIndex((d) => d.id === pendingDrag!.dialog.id);
+    if (fromIdx === -1) {
+      cancelChatDrag();
+      return;
+    }
+    dragActive = true;
+    dragDialog = pendingDrag.dialog;
+    dragFromIndex = fromIdx;
+    dragTargetIndex = fromIdx;
+    try {
+      listStageEl?.setPointerCapture?.(pendingDrag.pointerId);
+    } catch {
+      // Synthetic test events may omit pointer capture.
+    }
+    const viewport = getDragViewport();
+    if (viewport) {
+      activeScrollViewport = viewport;
+      viewport.addEventListener("scroll", onDragViewportScroll, { passive: true });
+    }
+    updateDragPosition(pendingDrag.lastY);
+    ensureAutoScroll();
+  }
+
+  function onDragPointerMove(event: PointerEvent) {
+    if (!pendingDrag || event.pointerId !== pendingDrag.pointerId) return;
+    pendingDrag.lastX = event.clientX;
+    pendingDrag.lastY = event.clientY;
+    if (!dragActive) {
+      if (
+        Math.hypot(event.clientX - pendingDrag.startX, event.clientY - pendingDrag.startY) >
+        DRAG_CANCEL_DIST
+      ) {
+        cancelChatDrag();
+      }
+      return;
+    }
+    event.preventDefault();
+    updateDragPosition(event.clientY);
+    ensureAutoScroll();
+  }
+
+  function onDragPointerUp(event: PointerEvent) {
+    if (!pendingDrag || event.pointerId !== pendingDrag.pointerId) return;
+    if (!dragActive) {
+      cancelChatDrag();
+      return;
+    }
+    const movedId = dragDialog?.id;
+    const fromIdx = dragFromIndex;
+    const targetIdx = dragTargetIndex;
+    const currentIds = shown.map((d) => d.id);
+    finishChatDrag(true);
+    if (movedId !== undefined && targetIdx >= 0 && targetIdx !== fromIdx) {
+      const nextOrder = moveChatInOrder(currentIds, movedId, targetIdx);
+      manualOrder = nextOrder;
+      saveChatOrder(slot, activeFolderId, nextOrder);
+    }
+  }
+
+  function onDragPointerCancel(event: PointerEvent) {
+    if (!pendingDrag || event.pointerId !== pendingDrag.pointerId) return;
+    cancelChatDrag();
+  }
+
+  function handleRowPointerDown(event: PointerEvent, dialog: Dialog) {
+    if (event.button !== 0) return;
+    if (query.trim() || showArchive || shown.length <= 1) return;
+    cancelChatDrag();
+    const btnRect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const offset = btnRect.height > 0 ? event.clientY - btnRect.top : rowHeight / 2;
+    pendingDrag = {
+      dialog,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      grabOffsetY: Math.max(0, Math.min(rowHeight, offset)),
+    };
+    window.addEventListener("pointermove", onDragPointerMove);
+    window.addEventListener("pointerup", onDragPointerUp);
+    window.addEventListener("pointercancel", onDragPointerCancel);
+    holdTimer = setTimeout(activateChatDrag, DRAG_HOLD_MS);
+  }
+
+  $effect(() => {
+    void slot;
+    void activeFolderId;
+    void showArchive;
+    void query.trim();
+    untrack(() => {
+      if (dragActive || pendingDrag) cancelChatDrag();
+    });
+  });
+
+  $effect(() => {
+    const stage = listStageEl;
+    if (!stage) return;
+    if (!dragActive || !dragDialog) {
+      for (const row of stage.querySelectorAll<HTMLElement>(".row")) {
+        row.style.transform = "";
+        row.style.transition = "";
+      }
+      return;
+    }
+    const fromIdx = dragFromIndex;
+    const targetIdx = dragTargetIndex;
+    const height = rowHeight;
+    const indexById = new Map<number, number>();
+    for (let i = 0; i < shown.length; i += 1) {
+      indexById.set(shown[i].id, i);
+    }
+    void dragScrollTop;
+    for (const row of stage.querySelectorAll<HTMLElement>(".row")) {
+      const btn = row.querySelector<HTMLElement>(".dialog[data-dialog-id]");
+      const id = btn ? Number(btn.dataset.dialogId) : Number.NaN;
+      const idx = indexById.get(id);
+      let shift = 0;
+      if (idx !== undefined && idx !== fromIdx) {
+        if (targetIdx > fromIdx && idx > fromIdx && idx <= targetIdx) {
+          shift = -height;
+        } else if (targetIdx < fromIdx && idx >= targetIdx && idx < fromIdx) {
+          shift = height;
+        }
+      }
+      row.style.transition = "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
+      row.style.transform = shift === 0 ? "" : `translate3d(0, ${shift}px, 0)`;
+    }
+  });
+
+  onDestroy(() => {
+    cancelChatDrag();
+    cancelFolderReorder();
+    if (suppressResetTimer !== null) {
+      clearTimeout(suppressResetTimer);
+      suppressResetTimer = null;
+    }
+    if (folderSuppressResetTimer !== null) {
+      clearTimeout(folderSuppressResetTimer);
+      folderSuppressResetTimer = null;
+    }
+  });
 
   function openCompactFolderMenu(event: MouseEvent) {
     const items = [
       {
         label: "Все чаты",
-        icon: "message-circle",
+        icon: "chat",
         action: () => chooseFolder(0),
       },
-      ...folders.map((f) => ({
+      ...orderedFolders.map((f) => ({
         label:
           folderUnread[f.id] > 0 ? `${f.title} (${formatCount(folderUnread[f.id])})` : f.title,
         icon: "folder",
@@ -870,6 +1433,18 @@
         },
       },
       { label: "Информация", icon: "info", action: () => oninfo(dialog) },
+      ...(manualOrder.length > 0 && !showArchive && !query.trim()
+        ? [
+            {
+              label: "Сбросить порядок чатов",
+              icon: "rotate",
+              action: () => {
+                clearChatOrder(slot, activeFolderId);
+                manualOrder = [];
+              },
+            },
+          ]
+        : []),
       {
         label: "Очистить мои сообщения",
         icon: "clear",
@@ -901,17 +1476,31 @@
 </script>
 
 {#snippet dialogRow(dialog: Dialog)}
+  {@const active = dialog.id === activeId}
   <button
     type="button"
     class="dialog"
-    class:active={dialog.id === activeId}
-    aria-current={dialog.id === activeId ? "true" : undefined}
+    class:active
+    class:drag-origin={dragActive && dragDialog?.id === dialog.id}
+    data-dialog-id={dialog.id}
+    aria-current={active ? "true" : undefined}
     title={compact && !compactSearchOpen ? dialogTitle(dialog) : undefined}
+    onpointerdown={(event) => handleRowPointerDown(event, dialog)}
     onclick={() => {
+      if (suppressDragClick) {
+        suppressDragClick = false;
+        return;
+      }
       onopen(dialog);
       if (compactSearchOpen) closeCompactSearch(false);
     }}
-    oncontextmenu={(event) => menuFor(event, dialog)}
+    oncontextmenu={(event) => {
+      if (dragActive || suppressDragContextMenu) {
+        event.preventDefault();
+        return;
+      }
+      menuFor(event, dialog);
+    }}
   >
     <span class="ava">
       <Avatar
@@ -927,13 +1516,12 @@
         <span class="unread badge">{dialog.unread > 99 ? "99+" : dialog.unread}</span>
       {/if}
     </span>
-    {#if !compact || compactSearchOpen}
-    <span class="body">
+    <span class="body" aria-hidden={compact && !compactSearchOpen}>
       <span class="top">
         <span class="title">{dialogTitle(dialog)}</span>
         {#if dialog.muted}
           <span class="muted-icon" aria-label="Без звука">
-            <Icon name="mute" size={14} strokeWidth={2} />
+            <Icon name="mute" size={14} strokeWidth={2} tone={active ? "solid" : "auto"} />
           </span>
         {/if}
         {#if dialog.lastOutgoing && (dialog.kind === "user" || dialog.kind === "group")}
@@ -969,7 +1557,7 @@
         {/if}
         {#if folder && !showArchive ? (folder.pinnedPeers?.includes(dialog.id) ?? false) : dialog.pinned}
           <span class="pin" aria-label="Закреплён">
-            <Icon name="pin" size={14} filled />
+            <Icon name="pin" size={14} filled tone={active ? "solid" : "auto"} />
           </span>
         {/if}
         {#if dialog.unread > 0}
@@ -977,7 +1565,6 @@
         {/if}
       </span>
     </span>
-    {/if}
   </button>
 {/snippet}
 
@@ -997,7 +1584,7 @@
 <div class="pane" class:compact class:morphing class:searching={compact && compactSearchOpen} bind:this={paneEl}>
   <header>
     {#if compact && compactSearchOpen}
-      <div class="compact-search glass-panel" use:liquidGlass={{ radius: 18, tier: "menu" }}>
+      <div class="compact-search glass-panel-static">
         <input
           class="search"
           type="search"
@@ -1086,8 +1673,12 @@
     {/if}
   </header>
 
-  {#if !compact && !query.trim() && settings.showBirthdaysPill}
-    <BirthdaysPill {slot} onopenchat={(id) => onopenchat?.(id)} />
+  {#if !query.trim() && settings.showBirthdaysPill}
+    <div class="collapse-chrome" class:collapsed={compact}>
+      <div class="collapse-chrome-inner">
+        <BirthdaysPill {slot} onopenchat={(id) => onopenchat?.(id)} />
+      </div>
+    </div>
   {/if}
 
   {#if !online}
@@ -1097,50 +1688,26 @@
     <p class="error" role="alert">{error}</p>
   {/if}
 
-  <div class="pane-body" class:side={showFolders && renderSide}>
-    {#if showFolders}
+  <div class="pane-body" class:side={hasFolders && renderSide}>
+    {#if hasFolders && renderSide}
       <div
-        class="folders-wrap"
-        class:side={renderSide}
-        class:top={!renderSide}
+        class="folders-wrap side"
+        class:collapsed={compact && !compactSearchOpen}
         class:can-left={canScrollLeft}
         class:can-right={canScrollRight}
       >
-        {#if !renderSide}
-          <span class="fold-nav-slot left" class:open={canScrollLeft}>
-            {#if canScrollLeft}
-              <button class="fold-nav left" onclick={() => scrollFolders(-1)} aria-label="Прокрутить влево">
-                <Icon name="chevron-left" size={14} strokeWidth={2.2} />
-              </button>
-            {:else}
-              <span class="fold-nav-exit" aria-hidden="true">
-                <Icon name="chevron-left" size={14} strokeWidth={2.2} />
-              </span>
-            {/if}
-          </span>
-        {/if}
         <div
-          class="folders"
-          class:side={renderSide}
-          class:top={!renderSide}
+          class="folders side"
           role="tablist"
-          aria-orientation={renderSide ? "vertical" : "horizontal"}
+          aria-orientation="vertical"
           bind:this={stripEl}
           {@attach sideways}
           {@attach foldersDrag}
           {@attach foldersChrome}
         >
           <div
-            class="folder-pill-trail"
-            class:side={renderSide}
-            bind:this={trailEl}
-            aria-hidden="true"
-          ></div>
-          <div
-            class="folder-pill glass-surface"
-            class:side={renderSide}
+            class="folder-pill side"
             bind:this={pillEl}
-            use:liquidGlass={{ tier: "capsule", chromatic: true }}
             aria-hidden="true"
           ></div>
           <button
@@ -1151,18 +1718,16 @@
             aria-selected={activeFolderId === 0}
             class:on={activeFolderId === 0}
             class:lens-hovered={lensHoveredId === 0}
-            title={renderSide ? "Все чаты" : undefined}
+            title="Все чаты"
             use:squish={{ scale: 0.96 }}
             onclick={() => chooseFolder(0)}
           >
-            {#if renderSide}
-              <span class="tab-ico" aria-hidden="true">
-                <Icon name="chat" size={19} strokeWidth={1.8} />
-              </span>
-            {/if}
+            <span class="tab-ico" aria-hidden="true">
+              <Icon name="chat" size={18} strokeWidth={1.8} />
+            </span>
             <span class="tab-label">Все чаты</span>
           </button>
-          {#each folders as f (f.id)}
+          {#each orderedFolders as f, idx (f.id)}
             <button
               type="button"
               class="tab"
@@ -1171,38 +1736,141 @@
               aria-selected={activeFolderId === f.id}
               class:on={activeFolderId === f.id}
               class:lens-hovered={lensHoveredId === f.id}
+              class:folder-hold-charging={folderHoldChargingId === f.id}
+              class:folder-dragging={folderReorderActive && folderDragId === f.id}
+              class:folder-drop-before={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx < folderDragFromIdx}
+              class:folder-drop-after={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx > folderDragFromIdx}
               title={f.title}
               use:squish={{ scale: 0.96 }}
-              onclick={() => chooseFolder(f.id)}
+              onpointerdown={(event) => handleFolderTabPointerDown(event, f.id)}
+              onclick={() => {
+                if (suppressFolderDragClick) {
+                  suppressFolderDragClick = false;
+                  return;
+                }
+                chooseFolder(f.id);
+              }}
             >
-              {#if renderSide}
-                <span class="tab-ico" aria-hidden="true">
-                  {#if f.emoticon}
-                    {f.emoticon}
-                  {:else}
-                    <Icon name="folder" size={19} strokeWidth={1.8} />
-                  {/if}
-                </span>
-              {:else if f.emoticon}
-                <span class="tab-ico-inline" aria-hidden="true">{f.emoticon}</span>
-              {/if}
+              <span class="tab-ico" aria-hidden="true">
+                {#if f.emoticon}
+                  {f.emoticon}
+                {:else}
+                  <Icon name="folder" size={18} strokeWidth={1.8} />
+                {/if}
+              </span>
               <span class="tab-label">{f.title}</span>{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatCount(folderUnread[f.id])}</span>{/if}
             </button>
           {/each}
         </div>
-        {#if !renderSide}
-          <span class="fold-nav-slot right" class:open={canScrollRight}>
-            {#if canScrollRight}
-              <button class="fold-nav right" onclick={() => scrollFolders(1)} aria-label="Прокрутить вправо">
-                <Icon name="chevron-right" size={14} strokeWidth={2.2} />
+        <button
+          type="button"
+          class="folders-manage-btn side"
+          title="Настроить папки"
+          aria-label="Настроить папки"
+          onclick={() => onmanagefolders?.()}
+        >
+          <Icon name="settings" size={16} />
+        </button>
+      </div>
+    {:else if hasFolders}
+      <div class="collapse-chrome" class:collapsed={compact && !compactSearchOpen}>
+        <div class="collapse-chrome-inner">
+          <div
+            class="folders-wrap top"
+            class:can-left={canScrollLeft}
+            class:can-right={canScrollRight}
+          >
+            <span class="fold-nav-slot left" class:open={canScrollLeft}>
+              {#if canScrollLeft}
+                <button class="fold-nav left" onclick={() => scrollFolders(-1)} aria-label="Прокрутить влево">
+                  <Icon name="chevron-left" size={14} strokeWidth={2.2} />
+                </button>
+              {:else}
+                <span class="fold-nav-exit" aria-hidden="true">
+                  <Icon name="chevron-left" size={14} strokeWidth={2.2} />
+                </span>
+              {/if}
+            </span>
+            <div
+              class="folders top"
+              role="tablist"
+              aria-orientation="horizontal"
+              bind:this={stripEl}
+              {@attach sideways}
+              {@attach foldersDrag}
+              {@attach foldersChrome}
+            >
+              <div
+                class="folder-pill"
+                bind:this={pillEl}
+                aria-hidden="true"
+              ></div>
+              <button
+                type="button"
+                class="tab"
+                role="tab"
+                data-folder-id={0}
+                aria-selected={activeFolderId === 0}
+                class:on={activeFolderId === 0}
+                class:lens-hovered={lensHoveredId === 0}
+                use:squish={{ scale: 0.96 }}
+                onclick={() => chooseFolder(0)}
+              >
+                <span class="tab-label">Все чаты</span>
               </button>
-            {:else}
-              <span class="fold-nav-exit" aria-hidden="true">
-                <Icon name="chevron-right" size={14} strokeWidth={2.2} />
-              </span>
-            {/if}
-          </span>
-        {/if}
+              {#each orderedFolders as f, idx (f.id)}
+                <button
+                  type="button"
+                  class="tab"
+                  role="tab"
+                  data-folder-id={f.id}
+                  aria-selected={activeFolderId === f.id}
+                  class:on={activeFolderId === f.id}
+                  class:lens-hovered={lensHoveredId === f.id}
+                  class:folder-hold-charging={folderHoldChargingId === f.id}
+                  class:folder-dragging={folderReorderActive && folderDragId === f.id}
+                  class:folder-drop-before={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx < folderDragFromIdx}
+                  class:folder-drop-after={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx > folderDragFromIdx}
+                  title={f.title}
+                  use:squish={{ scale: 0.96 }}
+                  onpointerdown={(event) => handleFolderTabPointerDown(event, f.id)}
+                  onclick={() => {
+                    if (suppressFolderDragClick) {
+                      suppressFolderDragClick = false;
+                      return;
+                    }
+                    chooseFolder(f.id);
+                  }}
+                >
+                  {#if f.emoticon}
+                    <span class="tab-ico-inline" aria-hidden="true">{f.emoticon}</span>
+                  {/if}
+                  <span class="tab-label">{f.title}</span>{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatCount(folderUnread[f.id])}</span>{/if}
+                </button>
+              {/each}
+            </div>
+            <span class="fold-nav-slot right" class:open={canScrollRight}>
+              {#if canScrollRight}
+                <button class="fold-nav right" onclick={() => scrollFolders(1)} aria-label="Прокрутить вправо">
+                  <Icon name="chevron-right" size={14} strokeWidth={2.2} />
+                </button>
+              {:else}
+                <span class="fold-nav-exit" aria-hidden="true">
+                  <Icon name="chevron-right" size={14} strokeWidth={2.2} />
+                </span>
+              {/if}
+            </span>
+            <button
+              type="button"
+              class="folders-manage-btn top"
+              title="Настроить папки"
+              aria-label="Настроить папки"
+              onclick={() => onmanagefolders?.()}
+            >
+              <Icon name="settings" size={15} />
+            </button>
+          </div>
+        </div>
       </div>
     {/if}
 
@@ -1212,12 +1880,10 @@
           <span class="archive-icon" aria-hidden="true">
             <Icon name="archive" size={22} filled />
           </span>
-          {#if !compact || compactSearchOpen}
-            <span class="body">
-              <span class="title">Архив</span>
-              <span class="preview">{formatCount(archivedCount)} {chatsWord(archivedCount)}</span>
-            </span>
-          {/if}
+          <span class="body" aria-hidden={compact && !compactSearchOpen}>
+            <span class="title">Архив</span>
+            <span class="preview">{formatCount(archivedCount)} {chatsWord(archivedCount)}</span>
+          </span>
         </button>
       {/if}
 
@@ -1296,10 +1962,57 @@
           </p>
         {:else}
           {#key `${slot ?? "account-remount"}:${activeFolderId}:${showArchive}`}
-            <div class="list-stage">
+            <div class="list-stage" class:dragging={dragActive} bind:this={listStageEl}>
               <VirtualList items={shown} {rowHeight} key={(dialog) => dialog.id} {onend}>
                 {#snippet row(dialog)}{@render dialogRow(dialog)}{/snippet}
               </VirtualList>
+              {#if dragActive && dragDialog}
+                <div
+                  class="drag-drop-indicator"
+                  style:height="{rowHeight}px"
+                  style:transform="translate3d(0, {dragTargetIndex * rowHeight - dragScrollTop}px, 0)"
+                  aria-hidden="true"
+                ></div>
+                <div
+                  class="drag-ghost glass-surface"
+                  class:compact-row={compact && !compactSearchOpen}
+                  style:height="{rowHeight}px"
+                  style:transform="translate3d(0, {dragGhostY}px, 0) scale(1.02)"
+                  aria-hidden="true"
+                >
+                  <span class="ava">
+                    <Avatar
+                      peerId={dragDialog.id}
+                      photoId={dragDialog.photoId}
+                      title={dialogTitle(dragDialog)}
+                      saved={dragDialog.kind === "saved"}
+                      size={avatarSize}
+                      {slot}
+                    />
+                    {#if isOnline(dragDialog.presence, now)}<span class="online"></span>{/if}
+                    {#if compact && !compactSearchOpen && dragDialog.unread > 0}
+                      <span class="unread badge">{dragDialog.unread > 99 ? "99+" : dragDialog.unread}</span>
+                    {/if}
+                  </span>
+                  <span class="body" aria-hidden={compact && !compactSearchOpen}>
+                    <span class="top">
+                      <span class="title">{dialogTitle(dragDialog)}</span>
+                      <span class="date">{formatListDate(dragDialog.lastDate)}</span>
+                    </span>
+                    <span class="bottom">
+                      <span class="preview">
+                        {#if typing[dragDialog.id]}
+                          <span class="typing">{typingText(typing[dragDialog.id].action)}</span>
+                        {:else if drafts[dragDialog.id] && dragDialog.id !== activeId}
+                          <span class="draft">Черновик: </span>{drafts[dragDialog.id].replace(/\s+/g, " ")}
+                        {:else}
+                          {previewText(dragDialog.lastText)}
+                        {/if}
+                      </span>
+                    </span>
+                  </span>
+                </div>
+              {/if}
             </div>
           {/key}
         {/if}
@@ -1326,7 +2039,10 @@
     align-items: center;
     gap: 8px;
     min-height: 52px;
-    padding: 8px 10px;
+    padding: 8px 12px;
+    transition:
+      padding 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      gap 260ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .icon {
@@ -1341,7 +2057,13 @@
     border-radius: 50%;
     background: transparent;
     color: var(--text-dim);
-    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
+    transition:
+      width 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      height 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      background 150ms ease,
+      border-color 150ms ease,
+      color 150ms ease,
+      box-shadow 150ms ease;
   }
 
   .icon:hover {
@@ -1363,7 +2085,7 @@
   .search {
     flex: 1;
     min-width: 0;
-    height: 34px;
+    height: 36px;
     padding: 0 14px;
     border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-pill, 9999px);
@@ -1390,8 +2112,8 @@
     flex: none;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 34px;
+    gap: 6px;
+    height: 36px;
     padding: 0 10px;
     border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-pill, 9999px);
@@ -1425,7 +2147,7 @@
   }
 
   .local-channels-btn.compact {
-    width: 34px;
+    width: 36px;
     padding: 0;
     justify-content: center;
   }
@@ -1436,10 +2158,6 @@
     padding: 0 5px;
     border-radius: 999px;
     background: var(--accent);
-    background-image: linear-gradient(180deg, rgb(255 255 255 / 22%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 32%),
-      0 2px 6px color-mix(in srgb, var(--accent) 32%, transparent);
     color: var(--accent-text);
     font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
@@ -1527,6 +2245,32 @@
     padding: 6px 12px;
   }
 
+  .collapse-chrome {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 1fr;
+    opacity: 1;
+    transition:
+      grid-template-rows 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease;
+  }
+
+  .collapse-chrome.collapsed {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .collapse-chrome > .collapse-chrome-inner {
+    min-height: 0;
+    overflow: visible;
+  }
+
+  .collapse-chrome.collapsed > .collapse-chrome-inner,
+  .pane.morphing .collapse-chrome > .collapse-chrome-inner {
+    overflow: hidden;
+  }
+
   .pane-body {
     flex: 1;
     min-width: 0;
@@ -1556,9 +2300,63 @@
   }
 
   .list-stage {
+    position: relative;
     height: 100%;
     min-height: 0;
+    overflow: hidden;
     animation: folder-list-in 150ms var(--ease-out-expo) both;
+  }
+
+  .list-stage.dragging {
+    user-select: none;
+    cursor: grabbing;
+  }
+
+  .drag-drop-indicator {
+    position: absolute;
+    top: 0;
+    left: 6px;
+    right: 6px;
+    z-index: 1;
+    pointer-events: none;
+    border-radius: 14px;
+    border: 1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
+    box-sizing: border-box;
+    transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .drag-ghost {
+    position: absolute;
+    top: 0;
+    left: 6px;
+    right: 6px;
+    z-index: 5;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 10px;
+    border-radius: 14px;
+    color: var(--text);
+    box-shadow:
+      0 12px 28px rgb(0 0 0 / 34%),
+      0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+    will-change: transform;
+  }
+
+  .drag-ghost.compact-row {
+    justify-content: flex-start;
+    gap: 0;
+    padding: 0 8px;
+    border-radius: 16px;
+  }
+
+  .drag-ghost.compact-row .body {
+    opacity: 0;
+    width: 0;
+    flex: 0 0 0;
+    overflow: hidden;
   }
 
   @keyframes folder-list-in {
@@ -1577,6 +2375,8 @@
       animation: none;
     }
 
+    .collapse-chrome,
+    .drag-drop-indicator,
     .tab-ico {
       transition: none;
     }
@@ -1591,32 +2391,44 @@
   .dialog,
   .archive {
     width: calc(100% - 12px);
-    margin: 0 6px;
+    margin: 1px 6px;
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 0 10px;
+    justify-content: flex-start;
+    gap: var(--list-row-gap, 12px);
+    padding: 0 var(--list-row-pad-x, 10px);
     border: none;
-    border-radius: 14px;
+    border-radius: var(--list-row-radius, 14px);
     background: transparent;
     color: var(--text);
     font-weight: 400;
     text-align: left;
+    transition:
+      padding 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      margin 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-radius 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 180ms ease;
   }
 
   .dialog {
-    height: 100%;
+    height: calc(100% - 2px);
+    overflow: hidden;
+  }
+
+  .dialog.drag-origin {
+    opacity: 0.22;
+    transform: scale(0.98);
   }
 
   .archive {
     flex: none;
-    height: 66px;
+    height: var(--list-row-height, 66px);
   }
 
   .archive-icon {
     flex: none;
-    width: 48px;
-    height: 48px;
+    width: var(--list-avatar-size, 48px);
+    height: var(--list-avatar-size, 48px);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1654,10 +2466,15 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
+    transition:
+      opacity 150ms ease,
+      transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .top,
   .bottom {
+    min-width: 0;
+    max-width: 100%;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -1670,6 +2487,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .title {
@@ -1777,25 +2595,6 @@
     transition: opacity 160ms ease;
   }
 
-  :global(:root[data-touch-glow="true"]) .folders-wrap:hover::after {
-    background:
-      radial-gradient(
-        150px circle at var(--mx, 50%) var(--my, 50%),
-        rgb(255 255 255 / 74%) 0%,
-        color-mix(in srgb, var(--irid-cyan) 46%, transparent) 38%,
-        transparent 72%
-      ),
-      linear-gradient(
-        138deg,
-        color-mix(in srgb, var(--contour-top) 92%, transparent) 0%,
-        color-mix(in srgb, var(--irid-cyan) 44%, var(--contour-edge)) 24%,
-        color-mix(in srgb, var(--contour-edge) 44%, transparent) 52%,
-        color-mix(in srgb, var(--irid-violet) 40%, var(--contour-edge)) 78%,
-        color-mix(in srgb, var(--contour-mid) 88%, transparent) 100%
-      );
-    opacity: 0.94;
-  }
-
   :global(:root[data-theme="light"]) .folders-wrap {
     background-color: color-mix(in srgb, var(--bg-raised) 86%, transparent);
     box-shadow:
@@ -1805,24 +2604,6 @@
       inset 0 4px 10px -5px rgb(15 28 46 / 7%),
       inset 0 1px 0.5px color-mix(in srgb, var(--contour-top) 95%, white 20%),
       inset 0 -1px 0.5px color-mix(in srgb, var(--contour-mid) 82%, transparent);
-  }
-
-  :global(:root[data-theme="light"][data-touch-glow="true"]) .folders-wrap:hover::after {
-    background:
-      radial-gradient(
-        150px circle at var(--mx, 50%) var(--my, 50%),
-        rgb(255 255 255 / 92%) 0%,
-        color-mix(in srgb, var(--accent) 38%, transparent) 40%,
-        transparent 72%
-      ),
-      linear-gradient(
-        138deg,
-        color-mix(in srgb, var(--contour-top) 96%, transparent) 0%,
-        var(--irid-cyan) 24%,
-        color-mix(in srgb, var(--contour-edge) 44%, transparent) 52%,
-        var(--irid-violet) 78%,
-        color-mix(in srgb, var(--contour-mid) 92%, transparent) 100%
-      );
   }
 
   :global(:root[data-eco="true"]) .folders-wrap,
@@ -1861,6 +2642,7 @@
   }
 
   .folders-wrap.top {
+    position: relative;
     display: flex;
     align-items: center;
     width: auto;
@@ -1876,6 +2658,18 @@
     border-radius: 22px;
     display: flex;
     flex-direction: column;
+    transition:
+      width 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      margin 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease;
+  }
+
+  .folders-wrap.side.collapsed {
+    width: 0;
+    margin: 0;
+    opacity: 0;
+    overflow: hidden;
+    pointer-events: none;
   }
 
   .folders {
@@ -1896,10 +2690,12 @@
     min-width: 0;
     max-width: 100%;
     align-items: center;
-    gap: 3px;
-    padding: 4px 5px;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 999px;
     scroll-padding-inline: 12px;
     overflow-x: auto;
+    overflow-y: hidden;
     border-bottom: none;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
@@ -1920,45 +2716,52 @@
   }
 
   .folders-wrap.top.can-left .folders {
-    mask-image: linear-gradient(to right, transparent 0%, rgb(0 0 0 / 60%) 10px, #000 22px);
+    mask-image: linear-gradient(to right, transparent 0%, rgb(0 0 0 / 55%) 16px, #000 32px);
   }
 
   .folders-wrap.top.can-right .folders {
-    mask-image: linear-gradient(to left, transparent 0%, rgb(0 0 0 / 60%) 10px, #000 22px);
+    mask-image: linear-gradient(to left, transparent 0%, rgb(0 0 0 / 55%) 16px, #000 32px);
   }
 
   .folders-wrap.top.can-left.can-right .folders {
     mask-image: linear-gradient(
       to right,
       transparent 0%,
-      rgb(0 0 0 / 60%) 10px,
-      #000 22px,
-      #000 calc(100% - 22px),
-      rgb(0 0 0 / 60%) calc(100% - 10px),
+      rgb(0 0 0 / 55%) 16px,
+      #000 32px,
+      #000 calc(100% - 32px),
+      rgb(0 0 0 / 55%) calc(100% - 16px),
       transparent 100%
     );
   }
 
-  /* Inline circular Liquid Glass chevrons flanking the scroll strip (smooth animated width slot, synchronous button unmount). */
+  /* Overlaid circular Liquid Glass chevrons inside the top scroll strip (fade via opacity without resizing the flex strip). */
   .fold-nav-slot {
+    position: absolute;
+    top: 50%;
+    z-index: 2;
+    transform: translateY(-50%);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    flex: none;
-    overflow: hidden;
-    width: 0;
+    width: 24px;
+    height: 24px;
     opacity: 0;
-    transform: scale(0.72);
-    transition:
-      width 220ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 180ms ease,
-      transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    pointer-events: none;
+    transition: opacity 180ms ease;
   }
 
   .fold-nav-slot.open {
-    width: 28px;
     opacity: 1;
-    transform: scale(1);
+    pointer-events: auto;
+  }
+
+  .fold-nav-slot.left {
+    left: 4px;
+  }
+
+  .fold-nav-slot.right {
+    right: 36px;
   }
 
   .fold-nav,
@@ -1970,11 +2773,13 @@
     height: 24px;
     padding: 0;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--glass-panel-solid) 68%, transparent);
-    border: 1px solid color-mix(in srgb, var(--contour-top) 36%, var(--contour-edge));
+    background: color-mix(in srgb, var(--glass-panel-solid) 78%, rgb(255 255 255 / 8%));
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border: 1px solid rgb(255 255 255 / 16%);
     box-shadow:
       0 2px 8px rgb(0 0 0 / 24%),
-      inset 0 1px 0 color-mix(in srgb, var(--contour-top) 60%, transparent);
+      inset 0 1px 0 rgb(255 255 255 / 16%);
     color: var(--text-dim);
     display: flex;
     align-items: center;
@@ -1984,7 +2789,7 @@
   .fold-nav {
     cursor: pointer;
     transition:
-      transform 180ms var(--ease-out-expo),
+      opacity 150ms ease,
       background-color 150ms ease,
       color 150ms ease;
   }
@@ -1995,8 +2800,8 @@
 
   :global(:root[data-theme="light"]) .fold-nav,
   :global(:root[data-theme="light"]) .fold-nav-exit {
-    background: color-mix(in srgb, var(--glass-panel-solid) 86%, white);
-    border-color: color-mix(in srgb, var(--contour-edge) 90%, transparent);
+    background: color-mix(in srgb, #ffffff 82%, transparent);
+    border-color: rgb(15 23 42 / 12%);
     box-shadow:
       0 2px 8px rgb(15 28 46 / 10%),
       inset 0 1px 0 rgb(255 255 255 / 92%);
@@ -2005,39 +2810,12 @@
   .fold-nav:hover {
     background: color-mix(in srgb, var(--glass-panel-solid) 92%, var(--accent) 12%);
     color: var(--text);
-    transform: scale(1.06);
   }
 
   @media (prefers-reduced-motion: reduce) {
     .fold-nav-slot {
       transition: none;
     }
-  }
-
-  .folder-pill-trail {
-    position: absolute;
-    top: 0;
-    left: 0;
-    z-index: 0;
-    pointer-events: none;
-    opacity: 0;
-    border-radius: 999px;
-    background: linear-gradient(
-      90deg,
-      var(--irid-cyan),
-      color-mix(in srgb, var(--accent) 32%, transparent),
-      var(--irid-violet)
-    );
-    filter: blur(6px);
-  }
-
-  .folder-pill-trail.side {
-    border-radius: 16px;
-  }
-
-  :global([data-eco="true"]) .folder-pill-trail,
-  :global([data-hq="false"]) .folder-pill-trail {
-    display: none;
   }
 
   .folder-pill {
@@ -2048,34 +2826,36 @@
     pointer-events: none;
     opacity: 0;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--accent) 12%, rgb(255 255 255 / 11%));
-    background-image:
-      radial-gradient(120% 70% at 50% -18%, rgb(255 255 255 / 26%) 0%, transparent 56%),
-      linear-gradient(
-        158deg,
-        color-mix(in srgb, var(--contour-top) 28%, transparent) 0%,
-        transparent 40%,
-        color-mix(in srgb, var(--irid-violet) 16%, transparent) 100%
-      );
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: color-mix(in srgb, var(--accent) 16%, rgb(255 255 255 / 12%));
+    background-image: linear-gradient(
+      180deg,
+      rgb(255 255 255 / 16%) 0%,
+      transparent 48%,
+      rgb(0 0 0 / 12%) 100%
+    );
     box-shadow:
-      0 5px 14px rgb(0 0 0 / 22%),
-      0 2px 10px -2px color-mix(in srgb, var(--accent) 20%, transparent),
-      inset 0 1.2px 0.8px rgb(255 255 255 / 70%),
-      inset 1px 0 0.8px color-mix(in srgb, var(--irid-cyan) 82%, transparent),
-      inset -1px 0 0.8px color-mix(in srgb, var(--irid-violet) 82%, transparent),
-      inset 0 -1px 0.8px color-mix(in srgb, var(--contour-mid) 78%, transparent);
+      0 4px 12px rgb(0 0 0 / 22%),
+      0 1px 8px -2px color-mix(in srgb, var(--accent) 20%, transparent),
+      inset 0 1px 0 rgb(255 255 255 / 44%),
+      inset 0 -1px 0 rgb(0 0 0 / 24%);
     transition: background-color 180ms ease, box-shadow 200ms ease;
   }
 
   :global(:root[data-theme="light"]) .folder-pill {
-    background: color-mix(in srgb, var(--accent) 10%, rgb(255 255 255 / 88%));
+    background: color-mix(in srgb, var(--accent) 12%, rgb(255 255 255 / 88%));
+    background-image: linear-gradient(
+      180deg,
+      rgb(255 255 255 / 72%) 0%,
+      transparent 55%,
+      rgb(15 28 46 / 4%) 100%
+    );
     box-shadow:
       0 4px 12px rgb(15 28 46 / 9%),
       0 2px 10px -2px color-mix(in srgb, var(--accent) 16%, transparent),
-      inset 0 1px 0.5px rgb(255 255 255 / 98%),
-      inset 1px 0 0.5px color-mix(in srgb, var(--irid-cyan) 70%, transparent),
-      inset -1px 0 0.5px color-mix(in srgb, var(--irid-violet) 70%, transparent),
-      inset 0 -1px 0.5px rgb(15 28 46 / 8%);
+      inset 0 1px 0 rgb(255 255 255 / 96%),
+      inset 0 -1px 0 rgb(15 28 46 / 10%);
   }
 
   .folder-pill.side {
@@ -2083,25 +2863,21 @@
   }
 
   :global(.folder-pill[data-lifted="true"]) {
-    background: color-mix(in srgb, var(--accent) 10%, rgb(255 255 255 / 16%));
+    background: color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 18%));
     box-shadow:
-      0 12px 26px rgb(0 0 0 / 30%),
-      0 4px 16px color-mix(in srgb, var(--accent) 24%, transparent),
-      inset 0 1.5px 1px rgb(255 255 255 / 90%),
-      inset 1.5px 0 2px var(--irid-cyan),
-      inset -1.5px 0 2px var(--irid-violet),
-      inset 0 -1px 1px color-mix(in srgb, var(--contour-mid) 90%, transparent);
+      0 10px 22px rgb(0 0 0 / 28%),
+      0 4px 14px color-mix(in srgb, var(--accent) 24%, transparent),
+      inset 0 1px 0 rgb(255 255 255 / 60%),
+      inset 0 -1px 0 rgb(0 0 0 / 28%);
   }
 
   :global(:root[data-theme="light"]) :global(.folder-pill[data-lifted="true"]) {
-    background: color-mix(in srgb, var(--accent) 8%, rgb(255 255 255 / 76%));
+    background: color-mix(in srgb, var(--accent) 12%, rgb(255 255 255 / 94%));
     box-shadow:
-      0 12px 24px rgb(15 28 46 / 16%),
+      0 10px 22px rgb(15 28 46 / 15%),
       0 4px 14px color-mix(in srgb, var(--accent) 18%, transparent),
-      inset 0 1.5px 1px #ffffff,
-      inset 1.5px 0 2px var(--irid-cyan),
-      inset -1.5px 0 2px var(--irid-violet),
-      inset 0 -1px 1px rgb(15 28 46 / 10%);
+      inset 0 1px 0 #ffffff,
+      inset 0 -1px 0 rgb(15 28 46 / 12%);
   }
 
   .tab {
@@ -2114,7 +2890,7 @@
     background: transparent;
     color: var(--text-dim);
     font-weight: 600;
-    transition: color 180ms ease, background-color 180ms ease, transform 200ms var(--ease-out-expo);
+    transition: color 180ms ease, background-color 180ms ease;
   }
 
   .tab.lens-hovered {
@@ -2127,13 +2903,10 @@
     background: color-mix(in srgb, var(--text) 6%, transparent);
   }
 
-  .folders .tab:focus-visible {
-    outline: none;
-    box-shadow: inset 0 0 0 1.5px var(--accent);
-  }
-
+  .folders .tab:focus-visible,
   .folders .tab.on:focus-visible {
-    box-shadow: none;
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 
   .folders.top .tab {
@@ -2150,7 +2923,7 @@
     width: 100%;
     flex-direction: column;
     justify-content: center;
-    gap: 3px;
+    gap: 4px;
     padding: 8px 4px;
     border-radius: 16px;
   }
@@ -2169,12 +2942,22 @@
   .tab.on .tab-ico {
     transform: translateY(-1px) scale(1.04);
     color: var(--accent);
-    filter: var(--icon-accent-glow);
   }
 
   .tab-ico-inline {
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
+  }
+
+  .tab-label {
+    unicode-bidi: isolate;
+  }
+
+  .folders.top .tab-label {
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .folders.side .tab-label {
@@ -2187,6 +2970,109 @@
     font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     line-height: 1.2;
+  }
+
+  .tab.folder-hold-charging {
+    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 65%, transparent);
+    animation: ox-folder-charge 2.55s linear forwards;
+  }
+
+  .tab.folder-dragging {
+    opacity: 0.92;
+    transform: scale(1.04);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    box-shadow:
+      0 4px 14px rgb(0 0 0 / 24%),
+      inset 0 0 0 1.5px var(--accent);
+    cursor: grabbing;
+    z-index: 2;
+  }
+
+  .folders.side .tab.folder-drop-before::before,
+  .folders.side .tab.folder-drop-after::after {
+    content: "";
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    height: 2px;
+    border-radius: 999px;
+    background: var(--accent);
+    pointer-events: none;
+    z-index: 3;
+  }
+
+  .folders.side .tab.folder-drop-before::before {
+    top: -3px;
+  }
+
+  .folders.side .tab.folder-drop-after::after {
+    bottom: -3px;
+  }
+
+  .folders.top .tab.folder-drop-before::before,
+  .folders.top .tab.folder-drop-after::after {
+    content: "";
+    position: absolute;
+    top: 5px;
+    bottom: 5px;
+    width: 2px;
+    border-radius: 999px;
+    background: var(--accent);
+    pointer-events: none;
+    z-index: 3;
+  }
+
+  .folders.top .tab.folder-drop-before::before {
+    left: -3px;
+  }
+
+  .folders.top .tab.folder-drop-after::after {
+    right: -3px;
+  }
+
+  @keyframes ox-folder-charge {
+    0% {
+      transform: scale(1);
+    }
+    50% {
+      transform: scale(0.97);
+    }
+    100% {
+      transform: scale(1.02);
+    }
+  }
+
+  .folders-manage-btn {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    transition: color 150ms ease, background-color 150ms ease;
+  }
+
+  .folders-manage-btn:hover {
+    color: var(--text);
+    background: color-mix(in srgb, var(--text) 8%, transparent);
+  }
+
+  .folders-manage-btn.side {
+    width: calc(100% - 12px);
+    height: 34px;
+    margin: 2px 6px 6px;
+    border-radius: 14px;
+    border-top: 1px solid color-mix(in srgb, var(--contour-edge) 55%, transparent);
+  }
+
+  .folders-manage-btn.top {
+    width: 28px;
+    height: 28px;
+    margin-right: 5px;
+    border-radius: 999px;
   }
 
   .tab.on {
@@ -2207,26 +3093,21 @@
     font-weight: 700;
     line-height: 18px;
     text-align: center;
-    box-shadow:
-      0 2px 8px color-mix(in srgb, var(--accent) 40%, transparent),
-      inset 0 1px 0 rgb(255 255 255 / 32%);
   }
 
   .tab:not(.on) .tab-badge {
     background: color-mix(in srgb, var(--text) 14%, transparent);
     color: var(--text-dim);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
   }
 
   :global(:root[data-theme="light"]) .tab:not(.on) .tab-badge {
     background: color-mix(in srgb, var(--text) 10%, transparent);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 55%);
   }
 
   .folders.side .tab-badge {
     position: absolute;
-    top: 4px;
-    right: 5px;
+    top: 2px;
+    right: 3px;
     z-index: 2;
     min-width: 15px;
     height: 15px;
@@ -2236,20 +3117,14 @@
     border-radius: 999px;
     font-weight: 700;
     background: var(--accent);
-    background-image: linear-gradient(180deg, rgb(255 255 255 / 22%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
     color: var(--accent-text);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 32%),
-      0 0 0 2px var(--glass-panel-solid),
-      0 1px 4px rgb(0 0 0 / 22%);
+    box-shadow: 0 0 0 2px var(--glass-panel-solid);
   }
 
   .folders.side .tab:not(.on) .tab-badge {
     background: color-mix(in srgb, var(--text) 14%, var(--glass-bg-elevated));
     color: var(--text);
-    box-shadow:
-      0 0 0 2px var(--glass-panel-solid),
-      0 1px 4px rgb(0 0 0 / 20%);
+    box-shadow: 0 0 0 2px var(--glass-panel-solid);
   }
 
   .results {
@@ -2258,11 +3133,11 @@
   }
 
   .result-row {
-    height: 66px;
+    height: var(--list-row-height, 66px);
   }
 
   .hit {
-    height: 66px;
+    height: var(--list-row-height, 66px);
   }
 
   .section {
@@ -2270,10 +3145,8 @@
     top: 0;
     z-index: 2;
     margin: 0;
-    padding: 8px 12px 6px;
-    background: color-mix(in srgb, var(--glass-bg-panel) 84%, transparent);
-    backdrop-filter: blur(10px) saturate(1.6);
-    -webkit-backdrop-filter: blur(10px) saturate(1.6);
+    padding: 8px 12px;
+    background: var(--glass-panel-solid);
     border-bottom: 1px solid rgb(255 255 255 / 8%);
     color: var(--text-dim);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
@@ -2281,7 +3154,7 @@
   }
 
   :global(:root[data-theme="light"]) .section {
-    background: color-mix(in srgb, var(--glass-bg-panel) 90%, transparent);
+    background: var(--glass-panel-solid);
     border-bottom-color: rgb(15 23 42 / 8%);
   }
 
@@ -2310,10 +3183,18 @@
 
   .muted-icon {
     flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     width: calc(14px * clamp(0.75, var(--text-scale, var(--scale, 1)), 1.5));
     height: calc(14px * clamp(0.75, var(--text-scale, var(--scale, 1)), 1.5));
     margin-left: -4px;
     color: var(--text-dim);
+  }
+
+  .muted-icon :global(.ox-icon) {
+    width: 100% !important;
+    height: 100% !important;
   }
 
   .unread {
@@ -2322,10 +3203,6 @@
     padding: calc(2px * clamp(0.8, var(--text-scale, var(--scale, 1)), 1.4)) calc(7px * clamp(0.8, var(--text-scale, var(--scale, 1)), 1.4));
     border-radius: 999px;
     background: var(--accent);
-    background-image: linear-gradient(180deg, rgb(255 255 255 / 22%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 32%),
-      0 2px 6px color-mix(in srgb, var(--accent) 28%, transparent);
     color: var(--accent-text);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
@@ -2335,32 +3212,39 @@
   .dialog.active .unread {
     background: #fff;
     color: var(--bg-active);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 90%);
+  }
+
+  :global(:root[data-theme="light"]) .dialog.active .unread {
+    color: var(--accent);
   }
 
   .ava {
     position: relative;
     flex: none;
     display: flex;
+    width: var(--list-avatar-size, 48px);
+    height: var(--list-avatar-size, 48px);
+    align-items: center;
+    justify-content: center;
   }
 
   :global(:root[data-density="compact"]) .dialog,
   :global(:root[data-density="compact"]) .archive {
-    gap: 10px;
-    padding: 2px 8px;
-    border-radius: 12px;
+    gap: var(--list-row-gap, 10px);
+    padding: 2px var(--list-row-pad-x, 8px);
+    border-radius: var(--list-row-radius, 12px);
   }
 
   :global(:root[data-density="compact"]) .archive,
   :global(:root[data-density="compact"]) .result-row,
   :global(:root[data-density="compact"]) .hit {
-    height: 54px;
+    height: var(--list-row-height, 54px);
   }
 
   :global(:root[data-density="compact"]) .ava,
   :global(:root[data-density="compact"]) .archive-icon {
-    width: 40px;
-    height: 40px;
+    width: var(--list-avatar-size, 40px);
+    height: var(--list-avatar-size, 40px);
   }
 
   :global(:root[data-density="compact"]) .ava {
@@ -2410,10 +3294,6 @@
     justify-content: center;
     border-radius: 50%;
     background: #e5484d;
-    background-image: linear-gradient(180deg, rgb(255 255 255 / 22%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 32%),
-      0 2px 6px rgb(229 72 77 / 30%);
     color: #fff;
   }
 
@@ -2428,9 +3308,9 @@
     width: min(308px, calc(100vw - 12px));
     height: 100%;
     z-index: var(--z-popover, 20);
-    background: var(--glass-bg-elevated);
-    backdrop-filter: var(--glass-panel-blur);
-    -webkit-backdrop-filter: var(--glass-panel-blur);
+    background: var(--glass-panel-solid);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
     border-right: 1px solid var(--contour-edge);
     box-shadow: var(--glass-shadow);
   }
@@ -2452,7 +3332,7 @@
 
   .pane.compact.searching header {
     justify-content: flex-start;
-    padding: 8px 10px;
+    padding: 8px 12px;
   }
 
   .pane.compact.searching .compact-search {
@@ -2461,17 +3341,17 @@
   }
 
   .compact:not(.searching) header {
-    justify-content: center;
+    justify-content: flex-start;
     flex-wrap: wrap;
     gap: 4px;
-    padding: 6px 4px;
+    padding: 8px 4px;
   }
 
   .compact:not(.searching) header .icon,
   .compact:not(.searching) header :global(.local-channels-btn.compact) {
     position: relative;
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
     padding: 0;
   }
 
@@ -2500,16 +3380,24 @@
   .compact:not(.searching) .dialog,
   .compact:not(.searching) .archive {
     width: calc(100% - 12px);
-    margin: 0 6px;
-    justify-content: center;
-    padding: 0;
+    margin: 2px 6px;
+    justify-content: flex-start;
+    gap: 0;
+    padding: 0 8px;
     border-radius: 16px;
-    transition:
-      padding 300ms cubic-bezier(0.22, 1, 0.36, 1),
-      border-radius 300ms cubic-bezier(0.22, 1, 0.36, 1),
-      margin 300ms cubic-bezier(0.22, 1, 0.36, 1),
-      gap 300ms cubic-bezier(0.22, 1, 0.36, 1),
-      background-color 140ms ease;
+  }
+
+  .compact:not(.searching) .dialog {
+    height: calc(100% - 4px);
+  }
+
+  .compact:not(.searching) .body {
+    opacity: 0;
+    pointer-events: none;
+    width: 0;
+    flex: 0 0 0;
+    overflow: hidden;
+    transform: translateX(-6px);
   }
 
   /* Choreographed morph into compact rail */
@@ -2529,11 +3417,6 @@
     animation-delay: 84ms;
   }
 
-  .pane.compact.morphing:not(.searching) .ava,
-  .pane.compact.morphing:not(.searching) .archive-icon {
-    animation: ox-compact-ava-settle 300ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
   .pane.compact.morphing:not(.searching) .badge {
     animation: ox-compact-badge-pop 280ms cubic-bezier(0.22, 1, 0.36, 1) 70ms both;
   }
@@ -2543,15 +3426,6 @@
     animation: ox-expand-search-in 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
-  .pane:not(.compact).morphing .folders-wrap,
-  .pane:not(.compact).morphing :global(.bday-wrap) {
-    animation: ox-expand-strip-in 290ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  }
-
-  .pane:not(.compact).morphing :is(.dialog, .archive) .body {
-    animation: ox-expand-body-in 280ms cubic-bezier(0.22, 1, 0.36, 1) 40ms both;
-  }
-
   @keyframes ox-compact-icon-in {
     from {
       opacity: 0;
@@ -2559,15 +3433,6 @@
     }
     to {
       opacity: 1;
-      transform: none;
-    }
-  }
-
-  @keyframes ox-compact-ava-settle {
-    from {
-      transform: translateX(-8px) scale(0.94);
-    }
-    to {
       transform: none;
     }
   }
@@ -2599,37 +3464,28 @@
     }
   }
 
-  @keyframes ox-expand-strip-in {
-    from {
-      opacity: 0;
-      transform: translateY(-6px) scale(0.97);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
-  }
-
-  @keyframes ox-expand-body-in {
-    from {
-      opacity: 0;
-      transform: translateX(-10px);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
-  }
-
   @media (prefers-reduced-motion: reduce) {
+    header,
+    .icon,
+    .search,
+    .local-channels-btn,
+    .retry,
+    .archive-icon,
+    .fold-nav,
+    .folder-pill,
+    .tab,
+    .folders-manage-btn,
+    .folders-wrap.side,
+    .dialog,
+    .archive,
+    .body {
+      transition: none !important;
+    }
+
+    .tab.folder-hold-charging,
     .pane.compact.morphing:not(.searching) header > button,
-    .pane.compact.morphing:not(.searching) .ava,
-    .pane.compact.morphing:not(.searching) .archive-icon,
     .pane.compact.morphing:not(.searching) .badge,
-    .pane:not(.compact).morphing header > :is(.search, .local-channels-btn),
-    .pane:not(.compact).morphing .folders-wrap,
-    .pane:not(.compact).morphing :global(.bday-wrap),
-    .pane:not(.compact).morphing :is(.dialog, .archive) .body {
+    .pane:not(.compact).morphing header > :is(.search, .local-channels-btn) {
       animation: none !important;
     }
   }

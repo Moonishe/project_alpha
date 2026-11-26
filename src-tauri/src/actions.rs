@@ -1189,7 +1189,7 @@ async fn send_text_copy(
 /// A unique temp path for one downloaded copy.
 fn copy_temp_path(id: i64, ext: &str) -> std::path::PathBuf {
     let token = generate_random_ids(1)[0].unsigned_abs();
-    std::env::temp_dir().join(format!("oxigram-copy-{id}-{token}.{ext}"))
+    std::env::temp_dir().join(format!("kyus-copy-{id}-{token}.{ext}"))
 }
 
 /// `messages.sendMedia` carrying the copied caption and its exact entities.
@@ -1699,7 +1699,7 @@ pub fn staging_path(slot: &str, token: &str) -> Result<std::path::PathBuf, UiErr
     if !safe(slot) || !safe(token) {
         return Err(UiError::new("BAD_REQUEST", "invalid upload staging key"));
     }
-    Ok(std::env::temp_dir().join(format!("oxigram-upload-{slot}-{token}.part")))
+    Ok(std::env::temp_dir().join(format!("kyus-upload-{slot}-{token}.part")))
 }
 
 /// Appends one chunk to a staged upload, returning the accumulated size. The
@@ -1743,9 +1743,9 @@ pub fn prune_staging() {
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let staging = name.starts_with("oxigram-upload-") && name.ends_with(".part");
+        let staging = name.starts_with("kyus-upload-") && name.ends_with(".part");
         // Copy-resend also stages a full media file in the temp dir.
-        let copy = name.starts_with("oxigram-copy-");
+        let copy = name.starts_with("kyus-copy-");
         if !staging && !copy {
             continue;
         }
@@ -2451,6 +2451,201 @@ pub async fn search_global(
     Ok(found)
 }
 
+/// Parameters for creating or updating a Telegram chat folder.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveFolderInput {
+    pub id: Option<i32>,
+    pub title: String,
+    pub emoticon: Option<String>,
+    pub contacts: bool,
+    pub non_contacts: bool,
+    pub groups: bool,
+    pub channels: bool,
+    pub bots: bool,
+    pub exclude_muted: bool,
+    pub exclude_read: bool,
+    pub exclude_archived: bool,
+    pub include: Vec<i64>,
+    pub pinned_peers: Vec<i64>,
+    pub exclude: Vec<i64>,
+}
+
+fn normalize_folder_title(raw: &str) -> Result<String, UiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(UiError::new(
+            "INVALID_FOLDER",
+            "Название папки не может быть пустым",
+        ));
+    }
+    Ok(trimmed.chars().take(12).collect())
+}
+
+fn normalize_folder_emoticon(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn dedup_i64(ids: &[i64]) -> Vec<i64> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if seen.insert(id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn partition_folder_peers(pinned_peers: &[i64], include: &[i64]) -> (Vec<i64>, Vec<i64>) {
+    let pinned = dedup_i64(pinned_peers);
+    let pinned_set: std::collections::HashSet<i64> = pinned.iter().copied().collect();
+    let mut seen_include = std::collections::HashSet::new();
+    let mut rest = Vec::with_capacity(include.len());
+    for &id in include {
+        if !pinned_set.contains(&id) && seen_include.insert(id) {
+            rest.push(id);
+        }
+    }
+    (pinned, rest)
+}
+
+fn next_available_folder_id(existing: &[chats::Folder]) -> Result<i32, UiError> {
+    let used: std::collections::HashSet<i32> = existing.iter().map(|f| f.id).collect();
+    (2..=255)
+        .find(|id| !used.contains(id))
+        .ok_or_else(|| UiError::new("INVALID_FOLDER", "Достигнут лимит папок"))
+}
+
+fn build_dialog_filters_order(order: &[i32]) -> Vec<i32> {
+    let mut full_order = Vec::with_capacity(1 + order.len());
+    full_order.push(0);
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(0);
+    for &id in order {
+        if id >= 2 && seen.insert(id) {
+            full_order.push(id);
+        }
+    }
+    full_order
+}
+
+async fn resolve_folder_peers(
+    handles: &crate::tg::Handles,
+    self_id: i64,
+    ids: &[i64],
+) -> Vec<tl::enums::InputPeer> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &pid in ids {
+        if pid == self_id {
+            out.push(tl::enums::InputPeer::PeerSelf);
+        } else if let Ok(peer) = resolve_peer(handles, pid).await {
+            out.push((&peer).into());
+        }
+    }
+    out
+}
+
+/// Creates or updates a Telegram chat folder and returns the refreshed folder list.
+pub async fn save_folder(
+    tg: &Telegram,
+    slot: Option<&str>,
+    self_id: i64,
+    input: SaveFolderInput,
+) -> Result<Vec<chats::Folder>, UiError> {
+    let title = normalize_folder_title(&input.title)?;
+    let clean_emoticon = normalize_folder_emoticon(input.emoticon.as_deref());
+    let id = match input.id {
+        Some(id) if id >= 2 => id,
+        Some(_) => {
+            return Err(UiError::new(
+                "INVALID_FOLDER",
+                "Некорректный идентификатор папки",
+            ));
+        }
+        None => {
+            let existing = chats::folders(tg, slot, self_id).await?;
+            next_available_folder_id(&existing)?
+        }
+    };
+
+    let (pinned_ids, include_ids) = partition_folder_peers(&input.pinned_peers, &input.include);
+    let exclude_ids = dedup_i64(&input.exclude);
+
+    let handles = handles_for_action(tg, slot).await?;
+    let pinned_peers = resolve_folder_peers(&handles, self_id, &pinned_ids).await;
+    let include_peers = resolve_folder_peers(&handles, self_id, &include_ids).await;
+    let exclude_peers = resolve_folder_peers(&handles, self_id, &exclude_ids).await;
+
+    let filter = tl::types::DialogFilter {
+        contacts: input.contacts,
+        non_contacts: input.non_contacts,
+        groups: input.groups,
+        broadcasts: input.channels,
+        bots: input.bots,
+        exclude_muted: input.exclude_muted,
+        exclude_read: input.exclude_read,
+        exclude_archived: input.exclude_archived,
+        title_noanimate: false,
+        id,
+        title: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
+            text: title,
+            entities: Vec::new(),
+        }),
+        emoticon: clean_emoticon,
+        color: None,
+        pinned_peers,
+        include_peers,
+        exclude_peers,
+    };
+
+    handles
+        .client
+        .invoke(&tl::functions::messages::UpdateDialogFilter {
+            id,
+            filter: Some(tl::enums::DialogFilter::Filter(filter)),
+        })
+        .await?;
+
+    chats::folders(tg, slot, self_id).await
+}
+
+/// Deletes a Telegram chat folder and returns the refreshed folder list.
+pub async fn delete_folder(
+    tg: &Telegram,
+    slot: Option<&str>,
+    self_id: i64,
+    folder_id: i32,
+) -> Result<Vec<chats::Folder>, UiError> {
+    let handles = handles_for_action(tg, slot).await?;
+    handles
+        .client
+        .invoke(&tl::functions::messages::UpdateDialogFilter {
+            id: folder_id,
+            filter: None,
+        })
+        .await?;
+    chats::folders(tg, slot, self_id).await
+}
+
+/// Updates the server-side order of Telegram chat folders and returns the refreshed list.
+pub async fn reorder_folders(
+    tg: &Telegram,
+    slot: Option<&str>,
+    self_id: i64,
+    order: Vec<i32>,
+) -> Result<Vec<chats::Folder>, UiError> {
+    let handles = handles_for_action(tg, slot).await?;
+    let full_order = build_dialog_filters_order(&order);
+    handles
+        .client
+        .invoke(&tl::functions::messages::UpdateDialogFiltersOrder { order: full_order })
+        .await?;
+    chats::folders(tg, slot, self_id).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2611,7 +2806,7 @@ mod tests {
 
     #[test]
     fn discard_uploads_removes_metadata_only_for_the_requested_slot() {
-        let dir = std::env::temp_dir().join(format!("oxigram-upload-discard-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-upload-discard-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         let now = std::time::Instant::now();
@@ -2637,7 +2832,7 @@ mod tests {
 
     #[test]
     fn album_job_states_control_upload_cleanup() {
-        let dir = std::env::temp_dir().join(format!("oxigram-album-job-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-album-job-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
@@ -2989,7 +3184,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn forward_clear_and_edit_honor_the_explicit_slot() {
-        let dir = std::env::temp_dir().join(format!("oxigram-action-slot-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-action-slot-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
@@ -3015,7 +3210,7 @@ mod tests {
     /// exactly like forward/clear/edit above.
     #[tokio::test(flavor = "multi_thread")]
     async fn dialog_and_message_actions_honor_the_explicit_slot() {
-        let dir = std::env::temp_dir().join(format!("oxigram-action-slot2-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-action-slot2-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
@@ -3041,7 +3236,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn edit_rejects_markup_whose_plain_text_is_empty() {
-        let dir = std::env::temp_dir().join(format!("oxigram-edit-empty-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-edit-empty-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         // M-1 keeps an empty marker pair ("****") literal, so the delimiters
@@ -3056,7 +3251,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn edit_checks_the_utf16_length_of_plain_text() {
-        let dir = std::env::temp_dir().join(format!("oxigram-edit-length-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-edit-length-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         let too_long = "😀".repeat(2049);
@@ -3070,7 +3265,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn file_caption_length_counts_plain_text_not_markup() {
-        let dir = std::env::temp_dir().join(format!("oxigram-caption-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-caption-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         let file = OutgoingFile {
@@ -3097,7 +3292,7 @@ mod tests {
     async fn send_voice_rejects_empty_bytes() {
         // A never-connected Telegram fails `handles()` with NOT_AUTHORIZED,
         // so reaching VOICE_EMPTY first proves the check precedes the dial.
-        let dir = std::env::temp_dir().join(format!("oxigram-voice-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-voice-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         let err = send_voice(&tg, "0", 1, None, &[])
@@ -3114,7 +3309,7 @@ mod tests {
     /// so this seam proves the ordering without a live Telegram connection.
     #[tokio::test(flavor = "multi_thread")]
     async fn send_voice_checks_out_slot_before_transcode() {
-        let dir = std::env::temp_dir().join(format!("oxigram-voice-slot-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-voice-slot-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         let err = send_voice(&tg, "missing", 1, None, b"not an opus recording")
@@ -3319,7 +3514,7 @@ mod tests {
             .unwrap()
             .to_str()
             .unwrap()
-            .starts_with("oxigram-upload-"));
+            .starts_with("kyus-upload-"));
     }
 
     #[test]
@@ -3350,5 +3545,28 @@ mod tests {
     fn raw_fallback_cap_rejects_oversized_bodies() {
         assert!(super::raw_body_within_cap(&[0u8; 1024]).is_ok());
         assert!(super::raw_body_within_cap(&vec![0u8; super::RAW_FALLBACK_CAP + 1]).is_err());
+    }
+
+    #[test]
+    fn folder_helpers_validate_title_partition_peers_and_build_order() {
+        assert_eq!(super::normalize_folder_title("   ").unwrap_err().code, "INVALID_FOLDER");
+        assert_eq!(
+            super::normalize_folder_title("  Работа и дом и ещё  ").unwrap(),
+            "Работа и дом"
+        );
+        assert_eq!(super::normalize_folder_emoticon(Some("   ")), None);
+        assert_eq!(
+            super::normalize_folder_emoticon(Some(" 📁 ")),
+            Some("📁".to_owned())
+        );
+
+        let (pinned, include) = super::partition_folder_peers(&[10, 20, 10], &[20, 30, 10, 40, 30]);
+        assert_eq!(pinned, vec![10, 20]);
+        assert_eq!(include, vec![30, 40]);
+
+        assert_eq!(
+            super::build_dialog_filters_order(&[0, 1, 5, 2, 5, 3, -4]),
+            vec![0, 5, 2, 3]
+        );
     }
 }

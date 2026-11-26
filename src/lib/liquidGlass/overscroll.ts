@@ -1,3 +1,4 @@
+import { settings, type OverscrollPreset } from "../settings.svelte";
 import { stepScalar } from "./spring";
 
 export type OverscrollOptions = {
@@ -6,15 +7,105 @@ export type OverscrollOptions = {
   allowTop?: boolean;
   allowBottom?: boolean;
   disabled?: boolean;
+  preset?: OverscrollPreset;
+  bounce?: boolean;
+  zoom?: boolean;
+};
+
+export type OverscrollPhysics = {
+  preset: OverscrollPreset;
+  intensity: number;
+  fling: number;
+  omega: number;
+  zeta: number;
+  stiffness: number;
+  damping: number;
+  zoom: number;
+  maxPull: number;
 };
 
 const DEFAULT_MAX_PULL = 68;
-const SPRING_STIFFNESS = 320;
-const SPRING_DAMPING = 28;
 const SETTLE_PX = 0.25;
 const SETTLE_VEL = 0.5;
 const WHEEL_IDLE_MS = 95;
 const MAX_FRAME_S = 0.05;
+const FLING_VEL_THRESHOLD = 260;
+const FLING_VEL_SCALE = 0.22;
+const FLING_VEL_CAP = 520;
+const FLING_COOLDOWN_MS = 160;
+
+/** Resolves spring, resistance, fling, and depth-zoom physics for an overscroll preset. */
+export function resolveOverscrollPhysics(
+  preset: OverscrollPreset = "default",
+  bounce = true,
+  zoom = true,
+): OverscrollPhysics {
+  const safePreset: OverscrollPreset =
+    preset === "minimal" || preset === "strong" || preset === "off" || preset === "default"
+      ? preset
+      : "default";
+
+  let intensity: number;
+  let fling: number;
+  let omega: number;
+  let zeta: number;
+  let zoomScale: number;
+  let maxPull: number;
+
+  switch (safePreset) {
+    case "minimal":
+      intensity = 0.6;
+      fling = 0.6;
+      omega = 23.0;
+      zeta = bounce ? 0.85 : 1.0;
+      zoomScale = zoom ? 0.45 : 0;
+      maxPull = 44;
+      break;
+    case "strong":
+      intensity = 1.4;
+      fling = 1.35;
+      omega = 16.0;
+      zeta = bounce ? 0.58 : 1.0;
+      zoomScale = zoom ? 1.5 : 0;
+      maxPull = 86;
+      break;
+    case "off":
+      intensity = 0;
+      fling = 0;
+      omega = 23.0;
+      zeta = 1.0;
+      zoomScale = 0;
+      maxPull = 0;
+      break;
+    case "default":
+    default:
+      intensity = 1.0;
+      fling = 1.0;
+      omega = 19.5;
+      zeta = bounce ? 0.72 : 1.0;
+      zoomScale = zoom ? 1.0 : 0;
+      maxPull = DEFAULT_MAX_PULL;
+      break;
+  }
+
+  return {
+    preset: safePreset,
+    intensity,
+    fling,
+    omega,
+    zeta,
+    stiffness: omega * omega,
+    damping: 2 * zeta * omega,
+    zoom: zoomScale,
+    maxPull,
+  };
+}
+
+function nowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
 
 function prefersReducedMotion(): boolean {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
@@ -52,13 +143,36 @@ export function overscroll(
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let lastTime = -1;
   let touchY: number | null = null;
+  let lastScrollTop = scroller ? scroller.scrollTop : 0;
+  let lastScrollAt = nowMs();
+  let lastFlingAt = -Infinity;
 
-  function apply(): void {
-    if (Math.abs(offset) < SETTLE_PX && Math.abs(targetOffset) < SETTLE_PX) {
+  function getPhysics(): OverscrollPhysics {
+    const preset = options.preset ?? settings?.overscrollPreset ?? "default";
+    const bounce = options.bounce ?? settings?.overscrollBounce ?? true;
+    const zoom = options.zoom ?? settings?.overscrollZoom ?? true;
+    return resolveOverscrollPhysics(preset, bounce, zoom);
+  }
+
+  function apply(physics = getPhysics()): void {
+    if (
+      options.disabled ||
+      physics.maxPull <= 0 ||
+      (Math.abs(offset) < SETTLE_PX && Math.abs(targetOffset) < SETTLE_PX)
+    ) {
       if (node.style.transform) node.style.transform = "";
+      if (node.style.transformOrigin) node.style.transformOrigin = "";
       return;
     }
-    node.style.transform = `translate3d(0, ${offset.toFixed(2)}px, 0)`;
+    const maxPull = options.maxPull ?? physics.maxPull;
+    if (physics.zoom > 0 && Math.abs(offset) >= SETTLE_PX) {
+      const scale = Math.max(0.972, 1 - (Math.abs(offset) / Math.max(1, maxPull)) * 0.02 * physics.zoom);
+      node.style.transformOrigin = offset > 0 ? "50% 0%" : "50% 100%";
+      node.style.transform = `translate3d(0, ${offset.toFixed(2)}px, 0) scale(${scale.toFixed(4)})`;
+    } else {
+      if (node.style.transformOrigin) node.style.transformOrigin = "";
+      node.style.transform = `translate3d(0, ${offset.toFixed(2)}px, 0)`;
+    }
   }
 
   function clearTimers(): void {
@@ -80,6 +194,7 @@ export function overscroll(
     velocity = 0;
     targetOffset = 0;
     if (node.style.transform) node.style.transform = "";
+    if (node.style.transformOrigin) node.style.transformOrigin = "";
   }
 
   function releasePull(): void {
@@ -90,30 +205,42 @@ export function overscroll(
 
   function tick(now: number): void {
     rafId = null;
+    const physics = getPhysics();
+    if (options.disabled || physics.maxPull <= 0) {
+      snapZero();
+      return;
+    }
     const dt =
       lastTime < 0 ? 1 / 60 : Math.min(MAX_FRAME_S, Math.max(0.001, (now - lastTime) / 1000));
     lastTime = now;
 
-    [offset, velocity] = stepScalar(offset, velocity, targetOffset, dt, SPRING_STIFFNESS, SPRING_DAMPING);
+    [offset, velocity] = stepScalar(offset, velocity, targetOffset, dt, physics.stiffness, physics.damping);
     if (
       Math.abs(targetOffset - offset) < SETTLE_PX &&
       Math.abs(velocity) < SETTLE_VEL
     ) {
       offset = targetOffset;
       velocity = 0;
-      apply();
+      apply(physics);
       if (Math.abs(offset) < SETTLE_PX) {
         clearTimers();
       }
       return;
     }
-    apply();
+    apply(physics);
     scheduleFrame();
   }
 
   function scheduleFrame(): void {
     if (rafId !== null) return;
-    if (options.disabled || prefersReducedMotion() || isEcoMode() || typeof requestAnimationFrame !== "function") {
+    const physics = getPhysics();
+    if (
+      options.disabled ||
+      physics.maxPull <= 0 ||
+      prefersReducedMotion() ||
+      isEcoMode() ||
+      typeof requestAnimationFrame !== "function"
+    ) {
       snapZero();
       return;
     }
@@ -121,14 +248,16 @@ export function overscroll(
   }
 
   function onWheel(event: WheelEvent): void {
-    if (options.disabled || prefersReducedMotion() || isEcoMode() || !scroller) return;
+    const physics = getPhysics();
+    if (options.disabled || physics.maxPull <= 0 || prefersReducedMotion() || isEcoMode() || !scroller) return;
     if (event.ctrlKey || event.metaKey) return;
     if (Math.abs(event.deltaX) > Math.abs(event.deltaY) || Math.abs(event.deltaY) < 0.5) return;
     const maxScroll = scroller.scrollHeight - scroller.clientHeight;
     if (maxScroll <= 2) return;
 
-    const maxPull = options.maxPull ?? DEFAULT_MAX_PULL;
-    const dy = event.deltaY;
+    const maxPull = options.maxPull ?? physics.maxPull;
+    if (maxPull <= 0) return;
+    const dy = event.deltaY * physics.intensity;
     const atTop = scroller.scrollTop <= 1;
     const atBottom = scroller.scrollTop >= maxScroll - 2;
 
@@ -152,8 +281,11 @@ export function overscroll(
       return;
     }
 
-    targetOffset = rubberBandOffset(rawPull, maxPull);
-    scheduleFrame();
+    const nextOffset = rubberBandOffset(rawPull, maxPull);
+    if (targetOffset !== nextOffset) {
+      targetOffset = nextOffset;
+      scheduleFrame();
+    }
     if (idleTimer !== null) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       idleTimer = null;
@@ -162,7 +294,8 @@ export function overscroll(
   }
 
   function onTouchStart(event: TouchEvent): void {
-    if (options.disabled || event.touches.length !== 1) return;
+    const physics = getPhysics();
+    if (options.disabled || physics.maxPull <= 0 || event.touches.length !== 1) return;
     touchY = event.touches[0].clientY;
     if (idleTimer !== null) {
       clearTimeout(idleTimer);
@@ -172,13 +305,15 @@ export function overscroll(
 
   function onTouchMove(event: TouchEvent): void {
     if (touchY === null || event.touches.length !== 1 || !scroller) return;
-    if (options.disabled || prefersReducedMotion() || isEcoMode()) return;
+    const physics = getPhysics();
+    if (options.disabled || physics.maxPull <= 0 || prefersReducedMotion() || isEcoMode()) return;
     const maxScroll = scroller.scrollHeight - scroller.clientHeight;
     if (maxScroll <= 2) return;
+    const maxPull = options.maxPull ?? physics.maxPull;
+    if (maxPull <= 0) return;
     const y = event.touches[0].clientY;
-    const dy = y - touchY;
+    const dy = (y - touchY) * physics.intensity;
     touchY = y;
-    const maxPull = options.maxPull ?? DEFAULT_MAX_PULL;
     const atTop = scroller.scrollTop <= 1;
     const atBottom = scroller.scrollTop >= maxScroll - 2;
 
@@ -187,13 +322,13 @@ export function overscroll(
       targetOffset = rubberBandOffset(rawPull, maxPull);
       offset = targetOffset;
       velocity = 0;
-      apply();
+      apply(physics);
     } else if (rawPull !== 0) {
       if ((rawPull > 0 && dy < 0) || (rawPull < 0 && dy > 0)) {
         rawPull = rawPull > 0 ? Math.max(0, rawPull + dy) : Math.min(0, rawPull + dy);
         targetOffset = rubberBandOffset(rawPull, maxPull);
         offset = targetOffset;
-        apply();
+        apply(physics);
       }
     }
   }
@@ -203,13 +338,64 @@ export function overscroll(
     if (rawPull !== 0 || Math.abs(offset) >= SETTLE_PX) releasePull();
   }
 
+  function onScroll(): void {
+    if (!scroller) return;
+    const now = nowMs();
+    const scrollTop = scroller.scrollTop;
+    const prevScrollTop = lastScrollTop;
+    const dtMs = now - lastScrollAt;
+    lastScrollTop = scrollTop;
+    lastScrollAt = now;
+
+    const physics = getPhysics();
+    if (
+      options.disabled ||
+      physics.maxPull <= 0 ||
+      physics.fling <= 0 ||
+      prefersReducedMotion() ||
+      isEcoMode()
+    ) {
+      return;
+    }
+    if (touchY !== null || rawPull !== 0) return;
+    const maxScroll = scroller.scrollHeight - scroller.clientHeight;
+    if (maxScroll <= 2) return;
+    if (now - lastFlingAt < FLING_COOLDOWN_MS) return;
+
+    const dtS = Math.max(0.004, (dtMs > 0 ? dtMs : 16) / 1000);
+    const scrollVel = (scrollTop - prevScrollTop) / dtS;
+
+    if (
+      prevScrollTop > 1 &&
+      scrollTop <= 1 &&
+      scrollVel < -FLING_VEL_THRESHOLD &&
+      options.allowTop !== false
+    ) {
+      velocity += physics.fling * Math.min(FLING_VEL_CAP, Math.abs(scrollVel) * FLING_VEL_SCALE);
+      lastFlingAt = now;
+      scheduleFrame();
+    } else if (
+      prevScrollTop < maxScroll - 2 &&
+      scrollTop >= maxScroll - 2 &&
+      scrollVel > FLING_VEL_THRESHOLD &&
+      options.allowBottom !== false
+    ) {
+      velocity -= physics.fling * Math.min(FLING_VEL_CAP, Math.abs(scrollVel) * FLING_VEL_SCALE);
+      lastFlingAt = now;
+      scheduleFrame();
+    }
+  }
+
   function bindScroller(target: HTMLElement | null) {
     if (!target) return;
+    lastScrollTop = target.scrollTop;
+    lastScrollAt = nowMs();
     target.addEventListener("wheel", onWheel, { passive: true });
     target.addEventListener("touchstart", onTouchStart, { passive: true });
     target.addEventListener("touchmove", onTouchMove, { passive: true });
     target.addEventListener("touchend", onTouchEnd, { passive: true });
     target.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    target.addEventListener("scroll", onScroll, { passive: true });
   }
 
   function unbindScroller(target: HTMLElement | null) {
@@ -219,6 +405,7 @@ export function overscroll(
     target.removeEventListener("touchmove", onTouchMove);
     target.removeEventListener("touchend", onTouchEnd);
     target.removeEventListener("touchcancel", onTouchEnd);
+    target.removeEventListener("scroll", onScroll);
   }
 
   bindScroller(scroller);
@@ -233,7 +420,7 @@ export function overscroll(
         bindScroller(scroller);
       }
       options = { ...next };
-      if (options.disabled) snapZero();
+      if (options.disabled || getPhysics().maxPull <= 0) snapZero();
     },
     destroy() {
       unbindScroller(scroller);

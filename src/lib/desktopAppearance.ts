@@ -1,12 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { IconPack } from "./iconPacks";
 
-export const DESKTOP_ICON_STYLES = ["auto", "gear", "flight", "monogram", "nothing", "upixel"] as const;
-export type DesktopIconStyle = (typeof DESKTOP_ICON_STYLES)[number];
-type NativeIconStyle = Exclude<DesktopIconStyle, "auto">;
+type NativeIconStyle = Exclude<IconPack, "default"> | "gear";
 
-export function resolveDesktopIcon(icon: DesktopIconStyle, pack: IconPack): NativeIconStyle {
-  if (icon !== "auto") return icon;
+export function resolveDesktopIcon(pack: IconPack): NativeIconStyle {
   return pack === "default" ? "gear" : pack;
 }
 

@@ -1,6 +1,13 @@
 <script lang="ts">
-  import { acquireSizedAvatar, avatarUrl } from "./ipc";
+  import {
+    acquireSizedAvatar,
+    avatarUrl,
+    getCurrentAccountSlot,
+    invalidateAvatar,
+    subscribeMediaInvalidation,
+  } from "./ipc";
   import { settings } from "./settings.svelte";
+  import { safeInitial } from "./textSanitize";
   import Icon from "./Icon.svelte";
 
   let {
@@ -22,7 +29,36 @@
 
   const COLORS = ["#e17076", "#7bc862", "#e5ca77", "#65aadd", "#a695e7", "#ee7aae", "#6ec9cb"];
 
+  let rootEl = $state<HTMLSpanElement>();
   let src = $state<string | null>(null);
+  let reloadTick = $state(0);
+  let retriedError = false;
+  let lastSourceKey = "";
+  let lastAssetUrl: string | undefined;
+
+  $effect(() => {
+    const effectiveSlot = slot ?? getCurrentAccountSlot();
+    return subscribeMediaInvalidation((invSlot) => {
+      if (rootEl && !rootEl.isConnected) return;
+      if (invSlot === null || invSlot === effectiveSlot) {
+        retriedError = false;
+        reloadTick += 1;
+      }
+    });
+  });
+
+  function handleImgError() {
+    if (retriedError) {
+      src = null;
+      return;
+    }
+    retriedError = true;
+    src = null;
+    if (photoId) {
+      invalidateAvatar(peerId, photoId, slot ?? getCurrentAccountSlot(), lastAssetUrl);
+    }
+    reloadTick += 1;
+  }
 
   // Rows are virtualized, so being mounted means being on screen: the photo
   // is requested only for chats the user actually sees. The sized blob is
@@ -30,13 +66,25 @@
   // unmounting this one must only release its reference, never revoke the
   // blob while the chat header still displays it.
   $effect(() => {
+    void reloadTick;
+    const effectiveSlot = slot ?? getCurrentAccountSlot();
+    const sourceKey = `${effectiveSlot}|${peerId}|${photoId ?? ""}|${size}|${saved}|${settings.avatars}`;
+    if (sourceKey !== lastSourceKey) {
+      lastSourceKey = sourceKey;
+      retriedError = false;
+      lastAssetUrl = undefined;
+    }
     src = null;
     if (saved || !photoId || !settings.avatars) return;
     let current = true;
     let release: (() => void) | null = null;
     const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 1;
     avatarUrl(peerId, photoId, slot)
-      .then((url) => (current ? acquireSizedAvatar(url, size * dpr) : null))
+      .then((url) => {
+        if (!current) return null;
+        lastAssetUrl = url;
+        return acquireSizedAvatar(url, size * dpr, effectiveSlot);
+      })
       .then(
         (avatar) => {
           if (!avatar) return;
@@ -58,13 +106,13 @@
     };
   });
 
-  const initial = $derived((Array.from(title.trim())[0] ?? "?").toUpperCase());
+  const initial = $derived(safeInitial(title));
   const color = $derived(saved ? "#4c9ffe" : COLORS[Math.abs(peerId) % COLORS.length]);
 </script>
 
-<span class="avatar" style:width="{size}px" style:height="{size}px" style:background={color}>
+<span class="avatar" bind:this={rootEl} style:width="{size}px" style:height="{size}px" style:background={color}>
   {#if src}
-    <img {src} alt="" draggable="false" decoding="async" />
+    <img {src} alt="" draggable="false" decoding="async" onerror={handleImgError} />
   {:else if saved}
     <Icon name="bookmark" size={Math.round(size * 0.46)} filled tone="solid" />
   {:else}

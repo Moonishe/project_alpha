@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { dialogTitle, type AccountInfo, type Dialog, type Folder } from "./ipc";
-  import { createPillSpring, liquidGlass, squish } from "./liquidGlass";
+  import { createPillSpring, squish } from "./liquidGlass";
   import { floatingWindow } from "./floatingWindow";
   import type { Theme } from "./theme";
   import Avatar from "./Avatar.svelte";
@@ -13,6 +13,7 @@
         section: "commands";
         label: string;
         subtitle?: string;
+        keywords?: string[];
         icon: IconName;
         run: () => void;
       }
@@ -21,6 +22,7 @@
         section: "folders";
         label: string;
         subtitle?: string;
+        keywords?: string[];
         icon: IconName;
         run: () => void;
       }
@@ -147,7 +149,7 @@
     return best;
   }
 
-  const commandItems = $derived<QuickSwitcherItem[]>([
+  const commandItems = $derived<Array<Extract<QuickSwitcherItem, { section: "commands" }>>>([
     {
       key: "cmd:saved",
       section: "commands",
@@ -160,7 +162,7 @@
       key: "cmd:settings",
       section: "commands",
       label: "Настройки",
-      subtitle: "Параметры приложения",
+      keywords: ["Параметры приложения"],
       icon: "settings",
       run: () => runAction(onopensettings),
     },
@@ -168,7 +170,7 @@
       key: "cmd:contacts",
       section: "commands",
       label: "Контакты",
-      subtitle: "Список контактов",
+      keywords: ["Список контактов"],
       icon: "users",
       run: () => runAction(onopencontacts),
     },
@@ -176,7 +178,7 @@
       key: "cmd:cleaner",
       section: "commands",
       label: "Очистка сообщений",
-      subtitle: "Удаление собственных сообщений",
+      keywords: ["Удаление собственных сообщений"],
       icon: "trash-chat",
       run: () => runAction(onopencleaner),
     },
@@ -190,12 +192,12 @@
     },
   ]);
 
-  const folderItems = $derived.by<QuickSwitcherItem[]>(() => [
+  const folderItems = $derived.by<Array<Extract<QuickSwitcherItem, { section: "folders" }>>>(() => [
     {
       key: "folder:all",
       section: "folders",
       label: "Все чаты",
-      subtitle: "Папка",
+      keywords: ["Папка"],
       icon: "folder",
       run: () => runAction(() => onselectfolder(null)),
     },
@@ -203,7 +205,7 @@
       key: `folder:${folder.id}`,
       section: "folders" as const,
       label: folder.title,
-      subtitle: "Папка",
+      keywords: ["Папка"],
       icon: "folder" as const,
       run: () => runAction(() => onselectfolder(folder.id)),
     })),
@@ -246,12 +248,12 @@
 
     const matchedCommands = needle
       ? commandItems.filter(
-          (item) => bestFieldScore([item.label, item.subtitle], needle) >= 0,
+          (item) => bestFieldScore([item.label, item.subtitle, ...(item.keywords ?? [])], needle) >= 0,
         )
       : commandItems;
 
     const matchedFolders = needle
-      ? folderItems.filter((item) => bestFieldScore([item.label], needle) >= 0)
+      ? folderItems.filter((item) => bestFieldScore([item.label, ...(item.keywords ?? [])], needle) >= 0)
       : folderItems;
 
     const showAccounts = accounts.length > 1 || needle.length > 0;
@@ -412,14 +414,13 @@
 <div class="qs-overlay">
   <div class="qs-backdrop" onclick={cancel} role="presentation"></div>
   <div
-    class="qs-card glass-panel modal"
+    class="qs-card glass-panel-static modal"
     role="dialog"
     aria-modal="true"
     aria-label="Быстрый переход"
     tabindex="-1"
     bind:this={cardEl}
     use:floatingWindow={{ key: "quick-switcher", minWidth: 400, minHeight: 300 }}
-    use:liquidGlass={{ radius: 22, tier: "panel" }}
   >
     <div class="qs-search" data-window-drag>
       <Icon name="search" size={18} class="qs-search-ico" />
@@ -437,7 +438,7 @@
 
     <div class="qs-list" role="listbox" aria-label="Результаты" bind:this={listEl}>
       <span
-        class="qs-active-pill glass-surface"
+        class="qs-active-pill"
         class:visible={results.length > 0}
         bind:this={pillEl}
         aria-hidden="true"
@@ -545,8 +546,13 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 14px 16px;
+    padding: 12px 16px;
     border-bottom: 1px solid rgb(255 255 255 / 9%);
+  }
+
+  .qs-search:has(input:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 
   .qs-search :global(.qs-search-ico) {
@@ -562,11 +568,15 @@
     color: var(--text);
     font: inherit;
     font-size: calc(15px * var(--text-scale, var(--scale, 1)));
-    outline: none;
   }
 
   .qs-search input[type="search"]:focus {
     box-shadow: none;
+  }
+
+  .qs-search input[type="search"]:focus:not(:focus-visible),
+  .qs-search input[type="search"]:focus-visible {
+    outline: none;
   }
 
   .qs-search input[type="search"]::placeholder {
@@ -575,8 +585,8 @@
 
   .qs-hint {
     flex: none;
-    padding: 2px 7px;
-    border-radius: 7px;
+    padding: 2px 6px;
+    border-radius: 6px;
     border: 1px solid rgb(255 255 255 / 12%);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
@@ -603,11 +613,27 @@
     position: absolute;
     left: 0;
     top: 0;
-    border-radius: 12px;
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid rgb(255 255 255 / 14%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 8%) 0%, rgb(255 255 255 / 2%) 100%),
+      rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.30));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 18%),
+      0 2px 8px rgb(0 0 0 / 18%);
     pointer-events: none;
     opacity: 0;
     transition: opacity 140ms ease;
     z-index: 0;
+  }
+
+  :global(:root[data-theme="light"]) .qs-active-pill {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 88%) 0%, rgb(255 255 255 / 66%) 100%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 95%),
+      0 2px 8px rgb(15 23 42 / 8%);
   }
 
   .qs-active-pill.visible {
@@ -617,11 +643,9 @@
   .qs-section {
     position: relative;
     z-index: 1;
-    padding: 8px 10px 4px;
+    padding: 8px 8px 4px;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
-    letter-spacing: 0.03em;
-    text-transform: uppercase;
     color: var(--text-dim);
   }
 
@@ -632,9 +656,11 @@
     align-items: center;
     gap: 10px;
     width: 100%;
-    padding: 8px 10px;
+    min-width: 0;
+    overflow: hidden;
+    padding: 8px;
     border: none;
-    border-radius: 12px;
+    border-radius: var(--radius-control, 12px);
     background: transparent;
     color: var(--text);
     text-align: left;
@@ -667,9 +693,7 @@
       linear-gradient(180deg, rgb(255 255 255 / 12%) 0%, rgb(255 255 255 / 3%) 100%),
       color-mix(in srgb, var(--accent) 18%, rgb(16 21 30 / 78%));
     border-color: color-mix(in srgb, var(--accent) 44%, rgb(255 255 255 / 20%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 18%),
-      0 2px 8px color-mix(in srgb, var(--accent) 16%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 18%);
     color: var(--accent);
   }
 
@@ -678,35 +702,37 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
   }
 
   .qs-title {
+    max-width: 100%;
     font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .qs-sub {
+    max-width: 100%;
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .qs-unread {
     flex: none;
     min-width: 20px;
-    padding: 1px 7px;
-    border-radius: 10px;
+    padding: 2px 6px;
+    border-radius: var(--radius-pill, 9999px);
     background: var(--accent);
     background-image: linear-gradient(180deg, rgb(255 255 255 / 18%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 10%) 100%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 26%),
-      0 2px 8px color-mix(in srgb, var(--accent) 24%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 26%);
     color: var(--accent-text);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
@@ -724,7 +750,7 @@
   .qs-slot-badge {
     flex: none;
     padding: 2px 8px;
-    border-radius: 999px;
+    border-radius: var(--radius-pill, 9999px);
     border: 1px solid color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 18%));
     background:
       linear-gradient(180deg, rgb(255 255 255 / 10%) 0%, rgb(255 255 255 / 2%) 100%),
@@ -751,9 +777,7 @@
       linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
       color-mix(in srgb, var(--accent) 16%, rgb(255 255 255 / 92%));
     border-color: color-mix(in srgb, var(--accent) 48%, rgb(15 23 42 / 14%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 96%),
-      0 2px 8px color-mix(in srgb, var(--accent) 12%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 96%);
   }
 
   :global(:root[data-theme="light"]) .qs-unread.muted {
@@ -780,6 +804,10 @@
   @media (prefers-reduced-motion: reduce) {
     .qs-card {
       animation: none !important;
+    }
+    .qs-active-pill,
+    .qs-icon-wrap {
+      transition: none;
     }
   }
 </style>

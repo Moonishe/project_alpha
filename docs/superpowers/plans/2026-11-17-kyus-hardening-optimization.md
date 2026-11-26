@@ -1,4 +1,4 @@
-# Oxigram Hardening + Optimization Implementation Plan
+# kyus Hardening + Optimization Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development (recommended) or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024, grammers-client/session 0.12 (raw TL), rusqlite 0.42 bundled, tokio, Tauri 2 IPC (serde camelCase), Svelte 5 + TypeScript, symphonia/opus/ogg.
 
-**Spec:** the dual-agent audit (memory `oxigram-optimization-audit`, `oxigram-qr-proxy-cache-scope` FIX-LATER + plan gaps) and `oxigram/docs/superpowers/specs/2026-11-16-qr-proxy-chatcache-design.md`. This plan lives OUTSIDE the repo while the parallel session works; move it to `oxigram/docs/superpowers/plans/` after that session finishes.
+**Spec:** the dual-agent audit (memory `kyus-optimization-audit`, `kyus-qr-proxy-cache-scope` FIX-LATER + plan gaps) and `kyus/docs/superpowers/specs/2026-11-16-qr-proxy-chatcache-design.md`. This plan lives OUTSIDE the repo while the parallel session works; move it to `kyus/docs/superpowers/plans/` after that session finishes.
 
 ## Global Constraints
 
@@ -331,7 +331,7 @@ Hybrid per the user's ruling: `[C]` tasks controller-direct; `[A]` tasks via ONE
 - Irreversible-action features (TTL burn) and private-data features (spy reads): controller-direct OR agent + mandatory controller diff review before commit acceptance.
 - Gates green per task; pathspec commits; NO amend/rebase/reset (shared-repo rule, even solo — the pinned watcher session may inspect).
 - Blocked on live-network verification → mark PENDING-LIVE-TEST in the ledger and move on; never wake the user.
-- After EACH wave: gates + review agent; after ALL waves: whole-branch audit by a general-purpose agent on the session model, move this plan into `oxigram/docs/superpowers/plans/`, update memory.
+- After EACH wave: gates + review agent; after ALL waves: whole-branch audit by a general-purpose agent on the session model, move this plan into `kyus/docs/superpowers/plans/`, update memory.
 - Already DONE before these waves (do not redo): clear_cache spares deleted_media (T22), media_copy local-first (T2), Ctrl+V/drag&drop (already wired in Chat.svelte), folder tabs (already wired in DialogList).
 
 # WAVE A — cheap wins (after phase 3 + current-wave final review)

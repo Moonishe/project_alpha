@@ -7,6 +7,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 
 import { click, maybeMessageElement, mountChat, query, settle } from "../../lib/test-setup/chat";
 import { makeMessage } from "../../lib/test-setup/fixtures";
+import { EST_ROW_H } from "../../lib/windowing";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -27,6 +28,39 @@ function captureScrollTargets(): HTMLElement[] {
 }
 
 describe("Chat reveal without full-list mount (T3.2)", () => {
+  it("skips viewport geometry reads when the observed row height is unchanged", async () => {
+    const observers = new Map<Element, ResizeObserverCallback>();
+    class RowObserver {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe(el: Element) { observers.set(el, this.callback); }
+      unobserve(el: Element) { observers.delete(el); }
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", RowObserver);
+    const { target } = mountChat({ cached: [makeMessage(1), makeMessage(2)] });
+    await settle();
+
+    const row = target.querySelector<HTMLElement>("[data-row-key]")!;
+    const scroll = target.querySelector<HTMLElement>(".messages")!;
+    const readViewport = vi.spyOn(scroll, "getBoundingClientRect");
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+    const size = [{ blockSize: EST_ROW_H, inlineSize: 200 }];
+    observers.get(row)!(
+      [{
+        target: row,
+        borderBoxSize: size,
+        contentBoxSize: size,
+        devicePixelContentBoxSize: size,
+        contentRect: new DOMRect(0, 0, 200, EST_ROW_H),
+      }],
+      {} as ResizeObserver,
+    );
+    expect(frames.length).toBeGreaterThan(0);
+    for (const frame of frames) frame(16);
+    expect(readViewport).not.toHaveBeenCalled();
+  });
+
   it("re-windows to mount a quote target that is outside the current window", async () => {
     const many = Array.from({ length: 120 }, (_, i) => makeMessage(i + 1, { text: `m${i}` }));
     // An early, in-window holder quotes a deep target (id 100, index 99).

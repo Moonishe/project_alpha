@@ -1,16 +1,23 @@
 <script lang="ts">
+  import type { Snippet } from "svelte";
   import { api, describeError, errorCode, type UiState } from "../lib/ipc";
   import Card from "./Card.svelte";
   import Confirm from "../lib/Confirm.svelte";
+  import Icon from "../lib/Icon.svelte";
+  import { createPillSpring, squish } from "../lib/liquidGlass";
 
   type LoginState = Extract<UiState, { stage: "needPhone" | "needQr" | "needCode" | "needPassword" }>;
 
-  let { state: login, onstate }: { state: LoginState; onstate: (next: UiState) => void } =
-    $props();
+  let {
+    state: login,
+    onstate,
+    top,
+  }: { state: LoginState; onstate: (next: UiState) => void; top?: Snippet } = $props();
 
   let phone = $state("");
   let code = $state("");
   let password = $state("");
+  let showPassword = $state(false);
   let busy = $state(false);
   let error = $state("");
   /** Connection hint from the QR poller. Kept apart from run()'s errors so a
@@ -21,11 +28,34 @@
   /** Changing API keys erases every local account — confirm before doing it. */
   let confirmKeys = $state(false);
 
+  let qrRefreshing = $state(false);
+  let qrPulse = $state(false);
+  let qrHint = $state("");
+  let pulseTimer: ReturnType<typeof setTimeout> | null = null;
+  let hintTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let switchEl = $state<HTMLDivElement>();
+  let switchPillEl = $state<HTMLSpanElement>();
+  let switchSpring: ReturnType<typeof createPillSpring> | null = null;
+  let lastSwitchStage: LoginState["stage"] | null = null;
+
+  function clearFeedbackTimers() {
+    if (pulseTimer) {
+      clearTimeout(pulseTimer);
+      pulseTimer = null;
+    }
+    if (hintTimer) {
+      clearTimeout(hintTimer);
+      hintTimer = null;
+    }
+  }
+
   /** The component is gone once App switches to the main screen; a late
    * answer must not pull the signed-in user back to a login form. */
   let alive = true;
   $effect(() => () => {
     alive = false;
+    clearFeedbackTimers();
   });
 
   /** Bumped by every applied state, so results from an older generation can
@@ -83,6 +113,91 @@
     }
   }
 
+  async function refreshQr() {
+    if (busy) return;
+    qrRefreshing = true;
+    qrHint = "";
+    if (hintTimer) {
+      clearTimeout(hintTimer);
+      hintTimer = null;
+    }
+    const prevToken = login.stage === "needQr" ? login.token : "";
+    try {
+      await run(api.qrRefresh);
+    } finally {
+      qrRefreshing = false;
+      if (alive && login.stage === "needQr" && !error) {
+        if (pulseTimer) clearTimeout(pulseTimer);
+        qrPulse = true;
+        pulseTimer = setTimeout(() => {
+          qrPulse = false;
+          pulseTimer = null;
+        }, 360);
+
+        if (login.token === prevToken) {
+          qrHint = "Текущий код ещё действует";
+          hintTimer = setTimeout(() => {
+            qrHint = "";
+            hintTimer = null;
+          }, 2500);
+        }
+      }
+    }
+  }
+
+  // Mount and clean up the spring pill on the segmented mode switcher.
+  $effect(() => {
+    const el = switchEl;
+    const pill = switchPillEl;
+    if (!el || !pill) {
+      switchSpring = null;
+      lastSwitchStage = null;
+      return;
+    }
+    const spring = createPillSpring(el, pill, "x");
+    switchSpring = spring;
+    lastSwitchStage = null;
+
+    const observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            spring.sync(el.querySelector<HTMLElement>("button.on"), true);
+          })
+        : null;
+    observer?.observe(el);
+
+    return () => {
+      observer?.disconnect();
+      spring.destroy();
+      if (switchSpring === spring) switchSpring = null;
+    };
+  });
+
+  // Sync the spring pill whenever the active mode changes (immediate on mount, spring afterwards).
+  $effect(() => {
+    const stage = login.stage;
+    const el = switchEl;
+    const spring = switchSpring;
+    if (!el || !spring || (stage !== "needQr" && stage !== "needPhone")) {
+      lastSwitchStage = null;
+      return;
+    }
+    const immediate = lastSwitchStage === null;
+    lastSwitchStage = stage;
+    spring.sync(el.querySelector<HTMLElement>("button.on"), immediate);
+  });
+
+  // Clear the non-alert QR hint whenever a fresh token arrives or the stage leaves needQr.
+  $effect(() => {
+    const currentToken = login.stage === "needQr" ? login.token : "";
+    void currentToken;
+    qrHint = "";
+    if (hintTimer) {
+      clearTimeout(hintTimer);
+      hintTimer = null;
+    }
+  });
+
   // A new login stage invalidates the leftovers of the previous screen: an
   // error raised there, the API-key hint and a typed password. The effect
   // fires only on an actual stage change, so an error from run() on the same
@@ -100,29 +215,34 @@
     error = "";
     pollError = "";
     keysRejected = false;
+    qrRefreshing = false;
+    qrPulse = false;
+    qrHint = "";
+    clearFeedbackTimers();
     code = "";
     password = "";
+    showPassword = false;
   });
 
   // Seconds until the on-screen QR token expires; a plain countdown, the
   // refresh itself happens when the next check brings back a fresh QR.
   let secondsLeft = $state(0);
 
-  // While a QR is on screen, poll for the scan: the backend's watcher flips
-  // its flag and the next check finishes the login. The same tick advances
-  // the countdown; when it hits 0 the backend re-exports the expired token,
-  // so the next check returns a fresh QR and the effect starts it over.
+  // While a QR is on screen, poll for the scan every 2000ms and tick the
+  // visual countdown smoothly every 1000ms. When it hits 0 the backend
+  // re-exports the expired token, so the next check returns a fresh QR.
   $effect(() => {
     if (login.stage !== "needQr") return;
+    const { token, expires } = login;
     let live = true;
     // One QR check in flight per effect generation: the old tick could
     // resolve after the user switched stages and drag the screen back.
     let qrCheckBusy = false;
     /** Consecutive check failures; a successful answer restores the count. */
     let failures = 0;
-    const left = () => Math.max(0, login.expires - Math.floor(Date.now() / 1000));
-    secondsLeft = left();
-    const timer = setInterval(() => {
+    let unlistenQr: (() => void) | null = null;
+    const left = () => Math.max(0, expires - Math.floor(Date.now() / 1000));
+    const checkNow = () => {
       secondsLeft = left();
       // A user command is in flight: the backend has already committed to its
       // answer, so a poll sent now would only race that answer. `busy` is read
@@ -142,6 +262,8 @@
             pollError = "";
             // The command's answer is authoritative; just drop this poll.
             if (busy) return;
+            // An unchanged QR must keep its original countdown baseline.
+            if (next.stage === "needQr" && next.token === token && next.expires === expires) return;
             applyState(next);
           },
           () => {
@@ -157,9 +279,29 @@
         .finally(() => {
           qrCheckBusy = false;
         });
-    }, 2000);
+    };
+    secondsLeft = left();
+    const clock = setInterval(() => {
+      secondsLeft = left();
+    }, 1000);
+    const timer = setInterval(checkNow, 2000);
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      import("@tauri-apps/api/event")
+        .then(({ listen }) =>
+          listen("kyus:qr-scanned", () => {
+            if (live) checkNow();
+          }),
+        )
+        .then((unlisten) => {
+          if (!live) unlisten();
+          else unlistenQr = unlisten;
+        })
+        .catch(() => {});
+    }
     return () => {
       live = false;
+      unlistenQr?.();
+      clearInterval(clock);
       clearInterval(timer);
     };
   });
@@ -176,117 +318,213 @@
   }
 </script>
 
-<Card {title}>
-  {#if login.stage === "needQr"}
-    <div class="qr" role="img" aria-label="QR-код для входа в Telegram" tabindex="-1" use:focus>
-      <div class="qr-card">
-        <!-- The backend renders the SVG; it is our own output, not user input. -->
-        {@html login.token}
-      </div>
-    </div>
-    <p class="dim">
-      Откройте Telegram на телефоне: Настройки → Устройства → Подключить устройство и наведите
-      камеру на код.
-    </p>
-    {#if login.expires > 0}
-      <p class="dim">
-        {secondsLeft === 0
-          ? "Код истёк — обновится автоматически…"
-          : `Код обновится через ${secondsLeft} с`}
-      </p>
-    {/if}
-    <div class="links">
-      <button class="link" type="button" disabled={busy} onclick={() => run(api.qrRefresh)}>
-        Обновить код
-      </button>
-      <button class="link" type="button" disabled={busy} onclick={() => run(api.backToPhone)}>
-        Войти по номеру
-      </button>
-    </div>
-  {:else}
-    <form onsubmit={submit}>
-      {#if login.stage === "needPhone"}
-        <label class="field">
-          <span>Номер телефона в международном формате</span>
-          <input
-            bind:value={phone}
-            use:focus
-            type="tel"
-            autocomplete="off"
-            placeholder="+7 900 000 00 00"
-          />
-        </label>
-      {:else if login.stage === "needCode"}
-        <p class="dim">
-          Код отправлен на {login.phone} — в приложение Telegram на другом устройстве или по SMS.
-        </p>
-        <label class="field">
-          <span>Код</span>
-          <input
-            bind:value={code}
-            use:focus
-            inputmode="numeric"
-            autocomplete="one-time-code"
-            placeholder="12345"
-          />
-        </label>
-      {:else}
-        <p class="dim">На аккаунте включена двухэтапная проверка.</p>
-        <label class="field">
-          <span>Пароль{login.hint ? ` (подсказка: ${login.hint})` : ""}</span>
-          <input bind:value={password} use:focus type="password" autocomplete="off" />
-        </label>
-      {/if}
+{#snippet modeSwitch()}
+  <div class="mode-switch segmented" role="group" aria-label="Способ входа" bind:this={switchEl}>
+    <span class="switch-pill" aria-hidden="true" bind:this={switchPillEl}></span>
+    <button
+      type="button"
+      class:on={login.stage === "needQr"}
+      aria-pressed={login.stage === "needQr"}
+      aria-label="Войти по QR-коду"
+      disabled={busy}
+      onclick={() => {
+        if (login.stage !== "needQr") run(api.loginQr);
+      }}
+    >
+      QR-код
+    </button>
+    <button
+      type="button"
+      class:on={login.stage === "needPhone"}
+      aria-pressed={login.stage === "needPhone"}
+      aria-label="Войти по номеру"
+      disabled={busy}
+      onclick={() => {
+        if (login.stage !== "needPhone") run(api.backToPhone);
+      }}
+    >
+      По номеру
+    </button>
+  </div>
+{/snippet}
 
-      <button
-        type="submit"
-        aria-busy={busy}
-        disabled={busy ||
-          (login.stage === "needPhone" && phone.trim().length < 5) ||
-          (login.stage === "needCode" && code.trim().length === 0) ||
-          (login.stage === "needPassword" && password.length === 0)}
-      >
-        {busy ? "Подождите…" : login.stage === "needPhone" ? "Получить код" : "Войти"}
-      </button>
-    </form>
-  {/if}
+<Card
+  title={login.stage === "needQr" ? "" : title}
+  wide={login.stage === "needQr"}
+  {top}
+  headerRight={login.stage === "needQr" || login.stage === "needPhone" ? modeSwitch : undefined}
+>
+  {#key login.stage}
+    <div class="stage-body">
+      {#if login.stage === "needQr"}
+        <div class="qr-layout">
+          <div class="qr-col">
+            <div class="qr" role="img" aria-label="QR-код для входа в Telegram" tabindex="-1" use:focus>
+              <div class="qr-card" class:pulse={qrPulse}>
+                {#key login.token}
+                  <div class="qr-svg">
+                    <!-- The backend renders the SVG; it is our own output, not user input. -->
+                    {@html login.token}
+                  </div>
+                {/key}
+              </div>
+            </div>
+          </div>
+
+          <div class="qr-info">
+            <h1 class="qr-title">{title}</h1>
+
+            <ol class="qr-steps">
+              <li>
+                <span class="step-num" aria-hidden="true">1.</span>
+                <span>Откройте Telegram на телефоне</span>
+              </li>
+              <li>
+                <span class="step-num" aria-hidden="true">2.</span>
+                <span>Настройки → Устройства → Подключить устройство</span>
+              </li>
+              <li>
+                <span class="step-num" aria-hidden="true">3.</span>
+                <span>Наведите камеру на код</span>
+              </li>
+            </ol>
+
+            {#if login.expires > 0}
+              <p class="qr-timer" class:expiring={secondsLeft <= 5}>
+                {secondsLeft === 0
+                  ? "Код истёк — обновится автоматически…"
+                  : `Код обновится через ${secondsLeft} с`}
+              </p>
+            {/if}
+
+            {#if qrHint}
+              <p class="qr-hint">{qrHint}</p>
+            {/if}
+
+            <button
+              class="action-btn qr-refresh-btn"
+              type="button"
+              disabled={busy}
+              onclick={refreshQr}
+              use:squish={{ scale: 0.97 }}
+            >
+              <Icon name="rotate" size={14} class={qrRefreshing ? "spinning" : ""} />
+              <span>Обновить код</span>
+            </button>
+          </div>
+        </div>
+      {:else}
+        <form onsubmit={submit}>
+          {#if login.stage === "needPhone"}
+            <label class="field">
+              <span>Номер телефона в международном формате</span>
+              <input
+                bind:value={phone}
+                use:focus
+                type="tel"
+                autocomplete="off"
+                placeholder="+7 900 000 00 00"
+              />
+            </label>
+          {:else if login.stage === "needCode"}
+            <p class="stage-note">
+              Код отправлен на <strong>{login.phone}</strong> — в Telegram на другом устройстве или по SMS.
+            </p>
+            <label class="field">
+              <span>Код</span>
+              <input
+                class="otp-input"
+                bind:value={code}
+                use:focus
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                placeholder="12345"
+              />
+            </label>
+          {:else}
+            <p class="stage-note">На аккаунте включена двухэтапная проверка.</p>
+            <label class="field">
+              <span>Пароль{login.hint ? ` (подсказка: ${login.hint})` : ""}</span>
+              <div class="pw-wrap">
+                <input
+                  bind:value={password}
+                  use:focus
+                  type={showPassword ? "text" : "password"}
+                  autocomplete="off"
+                />
+                <button
+                  type="button"
+                  class="pw-toggle"
+                  aria-label={showPassword ? "Скрыть пароль" : "Показать пароль"}
+                  aria-pressed={showPassword}
+                  onclick={() => (showPassword = !showPassword)}
+                >
+                  <Icon name="eye" size={16} />
+                </button>
+              </div>
+            </label>
+          {/if}
+
+          <button
+            class="primary-btn"
+            type="submit"
+            aria-busy={busy}
+            disabled={busy ||
+              (login.stage === "needPhone" && phone.trim().length < 5) ||
+              (login.stage === "needCode" && code.trim().length === 0) ||
+              (login.stage === "needPassword" && password.length === 0)}
+            use:squish={{ scale: 0.97 }}
+          >
+            {busy ? "Подождите…" : login.stage === "needPhone" ? "Получить код" : "Войти"}
+          </button>
+        </form>
+
+        {#if login.stage === "needCode" || login.stage === "needPassword"}
+          <button
+            class="action-btn"
+            type="button"
+            disabled={busy}
+            onclick={() => run(api.backToPhone)}
+            use:squish={{ scale: 0.97 }}
+          >
+            <Icon name="back" size={14} />
+            <span>Другой номер</span>
+          </button>
+        {/if}
+      {/if}
+    </div>
+  {/key}
 
   {#if error}
-    <p class="error" role="alert">{error}</p>
+    <div class="alert-banner error" role="alert"><Icon name="alert-triangle" size={16} tone="solid" /><span>{error}</span></div>
   {/if}
 
   {#if pollError}
-    <p class="error" role="alert">{pollError}</p>
+    <div class="alert-banner error" role="alert"><Icon name="alert-triangle" size={16} tone="solid" /><span>{pollError}</span></div>
   {/if}
 
   {#if keysRejected}
-    <p class="dim">
-      Telegram заблокировал встроенный ключ. Возьмите свой на
-      <span class="mono">my.telegram.org/apps</span> и вставьте через «Сменить ключи API» —
-      после этого QR и номер заработают.
-    </p>
+    <div class="keys-hint">
+      <p>
+        Telegram заблокировал встроенный ключ. Возьмите свой на
+        <span class="mono">my.telegram.org/apps</span> и вставьте через «Сменить ключи API» —
+        после этого QR и номер заработают.
+      </p>
+    </div>
   {/if}
 
-  <div class="links">
-    {#if login.stage === "needPhone"}
-      <button class="link" type="button" disabled={busy} onclick={() => run(api.loginQr)}>
-        Войти по QR-коду
-      </button>
-    {:else if login.stage !== "needQr"}
-      <button class="link" type="button" disabled={busy} onclick={() => run(api.backToPhone)}>
-        Другой номер
-      </button>
-    {/if}
+  {#snippet footer()}
     <button
-      class="link"
+      class="footer-link"
       class:attention={keysRejected}
       type="button"
       disabled={busy}
       onclick={() => (confirmKeys = true)}
+      use:squish={{ scale: 0.97 }}
     >
       Сменить ключи API
     </button>
-  </div>
+  {/snippet}
 </Card>
 
 {#if confirmKeys}
@@ -307,24 +545,264 @@
     margin: 0;
   }
 
+  .mode-switch.segmented {
+    position: relative;
+    display: inline-grid;
+    grid-template-columns: 1fr 1fr;
+    padding: 3px;
+    gap: 4px;
+    border-radius: 11px;
+    background: rgb(255 255 255 / 5%);
+    overflow: hidden;
+    border: 1px solid rgb(255 255 255 / 10%);
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / 22%);
+  }
+
+  .switch-pill {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 0;
+    pointer-events: none;
+    box-sizing: border-box;
+    border-radius: 8px;
+    background: linear-gradient(180deg, rgb(255 255 255 / 14%) 0%, rgb(255 255 255 / 6%) 100%);
+    border: 1px solid rgb(255 255 255 / 18%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 16%),
+      0 1px 3px rgb(0 0 0 / 24%);
+  }
+
+  .segmented button {
+    position: relative;
+    z-index: 1;
+    padding: 4px 12px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    white-space: nowrap;
+    transition: color 150ms ease;
+  }
+
+  .segmented button:hover:not(.on):not(:disabled) {
+    color: var(--text);
+  }
+
+  .segmented button.on {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .stage-body {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    animation: stage-in 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes stage-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .qr-layout {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 28px;
+    align-items: center;
+  }
+
+  .qr-col {
+    display: flex;
+    justify-content: center;
+  }
+
   .qr {
     display: flex;
     justify-content: center;
-    padding: 4px;
+    outline: none;
   }
 
   .qr-card {
     display: inline-flex;
+    align-items: center;
+    justify-content: center;
     padding: 12px;
     border-radius: 16px;
-    background: #fff;
-    box-shadow: 0 4px 16px rgb(0 0 0 / 16%);
+    background: #ffffff;
+    box-shadow: 0 8px 24px rgb(0 0 0 / 26%);
+  }
+
+  .qr-card.pulse {
+    animation: qr-pulse 360ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+
+  @keyframes qr-pulse {
+    0% {
+      transform: scale(1);
+    }
+    45% {
+      transform: scale(1.018);
+      box-shadow:
+        0 10px 28px rgb(0 0 0 / 32%),
+        0 0 0 3px rgb(255 255 255 / 16%);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+
+  .qr-svg {
+    display: inline-flex;
+    animation: qr-swap 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes qr-swap {
+    from {
+      opacity: 0;
+      transform: scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 
   .qr :global(svg) {
     display: block;
-    width: 224px;
-    height: 224px;
+    width: 200px;
+    height: 200px;
+  }
+
+  .qr-info {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 16px;
+    min-width: 0;
+  }
+
+  .qr-title {
+    margin: 0;
+    font-size: calc(19px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    line-height: 1.25;
+    color: var(--text);
+  }
+
+  .qr-steps {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .qr-steps li {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    color: var(--text-dim);
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.45;
+  }
+
+  .step-num {
+    flex: none;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .qr-timer {
+    color: var(--text-dim);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-variant-numeric: tabular-nums;
+    transition: color 200ms ease;
+  }
+
+  .qr-timer.expiring {
+    color: var(--warning-fg, #f59e0b);
+  }
+
+  .qr-hint {
+    color: var(--text-dim);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    animation: stage-in 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  .action-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    padding: 8px 14px;
+    border: 1px solid rgb(255 255 255 / 12%);
+    border-radius: 12px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    color: var(--text);
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background 150ms ease,
+      border-color 150ms ease,
+      box-shadow 150ms ease;
+  }
+
+  .qr-refresh-btn {
+    width: auto;
+    align-self: flex-start;
+  }
+
+  .action-btn :global(.ox-icon) {
+    color: var(--text-dim);
+    transition:
+      color 150ms ease,
+      filter 150ms ease;
+  }
+
+  .action-btn:hover:not(:disabled) {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 20%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 14%),
+      0 4px 12px rgb(0 0 0 / 16%);
+  }
+
+  .action-btn:hover:not(:disabled) :global(.ox-icon) {
+    color: var(--accent);
+    filter: var(--icon-accent-glow);
+  }
+
+  :global(.ox-icon.spinning) {
+    animation: spin-rotate 0.8s linear infinite;
+  }
+
+  @keyframes spin-rotate {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   form {
@@ -333,19 +811,293 @@
     gap: 12px;
   }
 
-  .links {
+  .field {
     display: flex;
-    justify-content: space-between;
-    gap: 12px;
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    flex-direction: column;
+    gap: 8px;
   }
 
-  .links .attention {
+  .field > span {
+    color: var(--text-dim);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+  }
+
+  .stage-body input {
+    width: 100%;
+    border-radius: 12px;
+    padding: 10px 12px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 4%) 0%, rgb(255 255 255 / 1%) 100%),
+      color-mix(in srgb, var(--bg-input) 74%, rgb(10 14 22 / 64%));
+    border: 1px solid rgb(255 255 255 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%);
+    transition:
+      border-color 150ms ease,
+      box-shadow 150ms ease;
+  }
+
+  .stage-body input:focus {
+    border-color: color-mix(in srgb, var(--accent) 68%, rgb(255 255 255 / 24%));
+    box-shadow:
+      0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent),
+      inset 0 1px 0 rgb(255 255 255 / 8%);
+  }
+
+  .pw-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    border-radius: 12px;
+  }
+
+  .pw-wrap input {
+    padding-right: 40px;
+  }
+
+  .pw-toggle {
+    position: absolute;
+    right: 6px;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-dim);
+    transition:
+      color 150ms ease,
+      background-color 150ms ease;
+  }
+
+  .pw-toggle:hover:not(:disabled) {
+    color: var(--text);
+    background: rgb(255 255 255 / 8%);
+  }
+
+  .stage-note {
+    color: var(--text-dim);
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.45;
+  }
+
+  .stage-note strong {
+    color: var(--text);
     font-weight: 600;
-    text-decoration: underline;
+  }
+
+  .stage-body .otp-input {
+    text-align: center;
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    letter-spacing: 0.24em;
+    font-variant-numeric: tabular-nums;
+    padding: 10px 12px;
+  }
+
+  .primary-btn {
+    width: 100%;
+    padding: 10px 16px;
+    border-radius: 12px;
+    border: 1px solid color-mix(in srgb, var(--accent) 52%, rgb(255 255 255 / 24%));
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 18%) 0%, rgb(255 255 255 / 4%) 100%),
+      var(--accent);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 28%),
+      0 4px 14px color-mix(in srgb, var(--accent) 24%, transparent);
+    color: var(--accent-text);
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    transition:
+      filter 150ms ease,
+      opacity 150ms ease,
+      box-shadow 150ms ease;
+  }
+
+  .primary-btn:hover:not(:disabled) {
+    filter: brightness(1.06);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 34%),
+      0 6px 18px color-mix(in srgb, var(--accent) 32%, transparent);
+  }
+
+  .alert-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-height: 0;
+    padding: 12px;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--danger) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--danger) 38%, transparent);
+    line-height: 1.4;
+  }
+
+  .alert-banner :global(.ox-icon) {
+    margin-top: 2px;
+  }
+
+  .keys-hint {
+    padding: 12px;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--warning-bg) 78%, transparent);
+    border: 1px solid var(--warning-border);
+    color: var(--warning-fg);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.45;
   }
 
   .mono {
     font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+
+  .footer-link {
+    padding: 6px 12px;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      color 150ms ease,
+      background-color 150ms ease,
+      border-color 150ms ease;
+  }
+
+  .footer-link:hover:not(:disabled) {
+    color: var(--text);
+    background: rgb(255 255 255 / 5%);
+  }
+
+  .footer-link.attention {
+    color: var(--warning-fg);
+    background: color-mix(in srgb, var(--warning-bg) 55%, transparent);
+    border-color: var(--warning-border);
+    font-weight: 600;
+  }
+
+  @media (max-width: 600px) {
+    .qr-layout {
+      grid-template-columns: 1fr;
+      gap: 20px;
+      justify-items: center;
+    }
+
+    .qr-info {
+      align-items: center;
+      text-align: center;
+    }
+
+    .qr-steps {
+      text-align: left;
+    }
+
+    .qr-refresh-btn {
+      align-self: center;
+    }
+  }
+
+  :global(:root[data-theme="light"]) .mode-switch.segmented {
+    background: rgb(15 23 42 / 6%);
+    border-color: rgb(15 23 42 / 10%);
+    box-shadow: inset 0 1px 2px rgb(15 23 42 / 7%);
+  }
+
+  :global(:root[data-theme="light"]) .switch-pill {
+    background: linear-gradient(180deg, #ffffff 0%, rgb(248 250 252 / 94%) 100%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow:
+      inset 0 1px 0 #ffffff,
+      0 1px 3px rgb(15 23 42 / 10%);
+  }
+
+  :global(:root[data-theme="light"]) .qr-card {
+    box-shadow:
+      0 6px 20px rgb(15 23 42 / 10%),
+      0 0 0 1px rgb(15 23 42 / 8%);
+  }
+
+  :global(:root[data-theme="light"]) .qr-card.pulse {
+    animation-name: qr-pulse-light;
+  }
+
+  @keyframes qr-pulse-light {
+    0% {
+      transform: scale(1);
+    }
+    45% {
+      transform: scale(1.018);
+      box-shadow:
+        0 8px 24px rgb(15 23 42 / 14%),
+        0 0 0 3px rgb(15 23 42 / 10%);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+
+  :global(:root[data-theme="light"]) .stage-body input {
+    background: linear-gradient(180deg, rgb(255 255 255 / 88%) 0%, rgb(246 248 252 / 76%) 100%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%);
+  }
+
+  :global(:root[data-theme="light"]) .stage-body input:focus {
+    border-color: var(--accent);
+    box-shadow:
+      0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent),
+      inset 0 1px 0 #ffffff;
+  }
+
+  :global(:root[data-theme="light"]) .action-btn {
+    background: linear-gradient(180deg, rgb(255 255 255 / 86%) 0%, rgb(246 248 252 / 72%) 100%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 94%),
+      0 2px 8px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .action-btn:hover:not(:disabled) {
+    background: linear-gradient(180deg, rgb(255 255 255 / 96%) 0%, rgb(246 248 252 / 86%) 100%);
+    border-color: color-mix(in srgb, var(--accent) 44%, rgb(15 23 42 / 14%));
+    box-shadow:
+      inset 0 1px 0 #ffffff,
+      0 4px 12px rgb(15 23 42 / 9%);
+  }
+
+  :global(:root[data-theme="light"]) .pw-toggle:hover:not(:disabled) {
+    background: rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .footer-link:hover:not(:disabled) {
+    background: rgb(15 23 42 / 5%);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .stage-body,
+    .qr-svg,
+    .qr-card.pulse,
+    .qr-hint,
+    :global(.ox-icon.spinning) {
+      animation: none;
+    }
+
+    .segmented button,
+    .qr-timer,
+    .pw-toggle,
+    .primary-btn,
+    .action-btn,
+    .action-btn :global(.ox-icon),
+    .footer-link,
+    .stage-body input {
+      transition: none;
+    }
   }
 </style>

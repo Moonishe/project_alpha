@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, onMount, setContext, tick } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
   import {
     api,
@@ -29,18 +29,21 @@
   import InfoPanel from "./InfoPanel.svelte";
   import Contacts from "./Contacts.svelte";
   import GroupMentionsModal from "../lib/GroupMentionsModal.svelte";
+  import FolderManagerModal from "../lib/FolderManagerModal.svelte";
   import MessageCleanerModal from "../lib/MessageCleanerModal.svelte";
   import LocalChannelsModal from "../lib/LocalChannelsModal.svelte";
   import MirrorModal from "../lib/MirrorModal.svelte";
   import QuickSwitcherModal from "../lib/QuickSwitcherModal.svelte";
   import Icon from "../lib/Icon.svelte";
+  import { applyFolderOrder, saveFolderOrder } from "../lib/folderOrder";
+  import { sanitizeDisplayLabel } from "../lib/textSanitize";
   import { evaluateAutoArchive, runAutoArchiveSweep } from "../lib/autoArchiver";
   import { recordLookerEvent } from "../lib/theLooker.svelte";
   import SettingsModal, { DEVICE_PRESETS } from "../lib/SettingsModal.svelte";
   import { saveSettings, settings as prefs } from "../lib/settings.svelte";
   import { patchIn, liftIn } from "../lib/dialogBatch";
   import { forgetMediaUrls } from "../lib/ipc";
-  import { createPillSpring, liquidGlass, squish } from "../lib/liquidGlass";
+  import { createPillSpring, squish } from "../lib/liquidGlass";
   import { applyTheme, savedTheme, type Theme } from "../lib/theme";
   import type { Contact, Folder, FoundChat, FoundMessage } from "../lib/ipc";
   import Confirm from "../lib/Confirm.svelte";
@@ -57,8 +60,16 @@
   import { closeMenu, openMenu } from "../lib/menu.svelte";
   import { layerOpen, modalOpen, overlayAboveDrawerOpen } from "../lib/overlay";
   import { roundPlayback } from "../lib/roundPlayback.svelte";
+  import { LOCAL_KYUS_ACCOUNTS, refreshExteraBadges } from "../lib/badgeDirectory.svelte";
 
   let { me, onstate }: { me: Me; onstate: (next: UiState) => void } = $props();
+
+  onMount(() => {
+    const refresh = () => void refreshExteraBadges();
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  });
 
   /**
    * The account whose events this window shows. The slot is the user id as a
@@ -73,6 +84,8 @@
   activateAccount(activeSlot);
   /** Rows of the drawer's «Аккаунты» section, refreshed on demand. */
   let accounts = $state.raw<AccountInfo[]>([]);
+  const localKyusAccounts = $derived(new Set([me.id, ...accounts.map((account) => account.userId)]));
+  setContext(LOCAL_KYUS_ACCOUNTS, () => localKyusAccounts);
 
   async function loadAccounts() {
     const job = startAccountJob(activeSlot);
@@ -119,7 +132,7 @@
   /** The "Экономия памяти" window. */
   let saver = $state(false);
 
-  const DRAFTS_KEY = "oxigram.drafts";
+  const DRAFTS_KEY = "kyus.drafts";
   /** How many chats from the top get their history fetched ahead of time. */
   const PREFETCH_CHATS = 4;
   /** Initial delay before background prefetching starts, avoiding startup bursts. */
@@ -242,17 +255,18 @@
   let contactsOpen = $state(false);
   let groupMentionsOpen = $state(false);
 
-  async function copyDrawerPhone() {
+  async function copyDrawerPhone(e: MouseEvent) {
     if (!me.phone) return;
     if (!drawerPhoneRevealed) {
       drawerPhoneRevealed = true;
       return;
     }
+    const anchor = { x: e.clientX, y: e.clientY };
     try {
       await navigator.clipboard?.writeText(`+${me.phone}`);
-      showToast("Номер скопирован");
+      showToast("Номер скопирован", "ok", 1450, anchor);
     } catch {
-      showToast("Не удалось скопировать номер");
+      showToast("Не удалось скопировать номер", "error", 2400, anchor);
     }
   }
 
@@ -671,12 +685,13 @@
   async function clearMedia() {
     if (clearingMedia) return;
     clearingMedia = true;
-    const job = startAccountJob(activeSlot);
+    const targetSlot = activeSlot;
+    const job = startAccountJob(targetSlot);
     try {
-      const bytes = await api.clearCache();
+      const bytes = await api.clearCache(targetSlot);
+      forgetMediaUrls(targetSlot);
       if (destroyed || !accountJobIsCurrent(job)) return;
       cacheBytes = bytes;
-      forgetMediaUrls();
       showToast("Кэш очищен");
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err));
@@ -720,7 +735,7 @@
 
   // Resizable chat list. `want` is what the user asked for; the shown width
   // is derived from it so a narrow window never loses the preference.
-  const SIDEBAR_KEY = "oxigram.sidebarWidth";
+  const SIDEBAR_KEY = "kyus.sidebarWidth";
   const COMPACT_W = 76;
   const MIN_W = 280;
   const SIDE_RAIL_MIN_W = 340;
@@ -733,6 +748,41 @@
   const KEY_STEP = 16;
 
   let folders = $state.raw<Folder[]>([]);
+  let folderManagerOpen = $state(false);
+  let foldersGen = 0;
+
+  async function loadFolders(userId = me.id, targetSlot = activeSlot) {
+    const gen = ++foldersGen;
+    const job = startAccountJob(targetSlot);
+    try {
+      const list = await api.folders(userId, targetSlot);
+      if (destroyed || gen !== foldersGen || targetSlot !== activeSlot || !accountJobIsCurrent(job)) {
+        return;
+      }
+      folders = list;
+    } catch {
+      // Optional folders refresh: preserve existing tabs on failure.
+    }
+  }
+
+  async function handleReorderFolders(order: number[]) {
+    const targetSlot = activeSlot;
+    const job = startAccountJob(targetSlot);
+    folders = applyFolderOrder(folders, order);
+    saveFolderOrder(targetSlot, order);
+    try {
+      const updated = await api.reorderFolders(me.id, order, targetSlot);
+      if (destroyed || targetSlot !== activeSlot || !accountJobIsCurrent(job)) return;
+      if (Array.isArray(updated) && updated.length > 0) {
+        folders = applyFolderOrder(updated, order);
+      }
+    } catch (err) {
+      if (!destroyed && targetSlot === activeSlot && accountJobIsCurrent(job)) {
+        showToast(describeError(err));
+      }
+    }
+  }
+
   const minSidebarW = $derived(
     prefs.folderPosition === "side" && folders.length > 0 ? SIDE_RAIL_MIN_W : MIN_W,
   );
@@ -753,7 +803,6 @@
   let morphing = $state(false);
   let morphTimer: ReturnType<typeof setTimeout> | null = null;
   let lastCompact = loadWidth() < SNAP_W;
-  let dragInset = 0;
 
   /** Maps a requested width to a legal one: compact below the snap point or on narrow windows. */
   function fit(raw: number, room: number): number {
@@ -766,7 +815,7 @@
 
   // Wide windows keep the chat's profile as a third column, as Telegram
   // Desktop does; closing it there is remembered.
-  const DOCK_KEY = "oxigram.infoDocked";
+  const DOCK_KEY = "kyus.infoDocked";
   const DOCK_MIN_WINDOW = 1360;
   const DOCK_W = 340;
 
@@ -832,7 +881,7 @@
       morphTimer = setTimeout(() => {
         morphTimer = null;
         morphing = false;
-      }, 380);
+      }, 280);
     }
   });
 
@@ -847,12 +896,13 @@
   function dragStart(event: PointerEvent) {
     if (event.button !== 0) return;
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-    dragInset = floating ? 8 : 0;
     resizing = true;
   }
 
   function dragMove(event: PointerEvent) {
-    if (resizing) want = event.clientX - dragInset;
+    if (!resizing) return;
+    const inset = floating ? 8 : 0;
+    want = event.clientX - inset;
   }
 
   function dragEnd(event?: PointerEvent) {
@@ -1026,12 +1076,7 @@
     await loadPage(true);
     if (destroyed || activeSlot !== startSlot) return;
     if (subscriptionError) error = subscriptionError;
-    api.folders(me.id, startSlot).then(
-      (list) => {
-        if (!destroyed && activeSlot === startSlot) folders = list;
-      },
-      () => {},
-    );
+    void loadFolders(me.id, startSlot);
     prefetch();
   }
 
@@ -1151,6 +1196,7 @@
     closeOverlays();
     activeId = null;
     dialogs = [];
+    foldersGen++;
     folders = [];
     // The timers belong to the account being left: a callback must not fire
     // into the state the next account is about to build.
@@ -1217,6 +1263,13 @@
   const unreadTotal = $derived(
     dialogs.reduce((sum, dialog) => (dialog.muted || dialog.archived ? sum : sum + dialog.unread), 0),
   );
+  const otherUnreadCount = $derived(
+    dialogs.reduce((sum, d) => (d.id === active?.id || d.muted || d.archived ? sum : sum + d.unread), 0),
+  );
+  function openNextUnread() {
+    const next = dialogs.find((d) => !d.muted && !d.archived && d.id !== active?.id && d.unread > 0);
+    if (next) void openChat({ id: next.id });
+  }
   $effect(() => {
     api.setUnread(unreadTotal).catch(() => {});
   });
@@ -1627,6 +1680,7 @@
     drawer = false;
     settings = false;
     saver = false;
+    folderManagerOpen = false;
     groupMentionsOpen = false;
     cleanerOpen = false;
     cleanerPeerId = null;
@@ -1710,7 +1764,8 @@
       groupMentionsOpen ||
       cleanerOpen ||
       localChannelsOpen ||
-      mirrorOpen
+      mirrorOpen ||
+      folderManagerOpen
     ) {
       return;
     }
@@ -1780,13 +1835,7 @@
       loadAccounts();
       loadPage(true);
       if (next.stage === "ready") {
-        const switchSlot = activeSlot;
-        api.folders(next.me.id, activeSlot).then(
-          (list) => {
-            if (!destroyed && activeSlot === switchSlot) folders = list;
-          },
-          () => {},
-        );
+        void loadFolders(next.me.id, activeSlot);
       }
     } catch (err) {
       if (destroyed) return;
@@ -1847,17 +1896,14 @@
         // already cleared by resetForAccountChange.
         if (next.stage === "ready") loadPage(true);
         if (next.stage === "ready") {
-          const logoutSlot = activeSlot;
-          api.folders(next.me.id, activeSlot).then(
-            (list) => {
-              if (!destroyed && activeSlot === logoutSlot) folders = list;
-            },
-            () => {},
-          );
+          void loadFolders(next.me.id, activeSlot);
         }
-      } else if (roundPlayback.session?.slot === account.slot) {
-        roundPlayback.clearSession("switch");
-        void api.roundWindowClose().catch(() => {});
+      } else {
+        forgetMediaUrls(account.slot);
+        if (roundPlayback.session?.slot === account.slot) {
+          roundPlayback.clearSession("switch");
+          void api.roundWindowClose().catch(() => {});
+        }
       }
       if (!destroyed) loadAccounts();
     } catch (err) {
@@ -1920,6 +1966,8 @@
         cleanerPeerId = dialog.id;
         cleanerOpen = true;
       }}
+      onmanagefolders={() => (folderManagerOpen = true)}
+      onreorderfolders={handleReorderFolders}
     />
     {/key}
     <!-- A focusable separator is a WAI-ARIA "window splitter" widget. -->
@@ -1951,6 +1999,8 @@
           appSettings={privacy}
           {now}
           typing={typing[active.id] ?? null}
+          {otherUnreadCount}
+          onnextunread={openNextUnread}
           {onread}
           {onsent}
           oninfo={toggleInfo}
@@ -1974,8 +2024,7 @@
       <div class="empty-stage">
         <div class="empty-card glass-panel-static">
           <Logo size={48} />
-          <h2 class="empty-title">Привет, {me.name}</h2>
-          <p class="empty-subtitle">Выберите чат слева или используйте быстрый переход</p>
+          <h2 class="empty-title">Привет, {sanitizeDisplayLabel(me.name)}</h2>
           <div class="empty-actions">
             <button
               type="button"
@@ -2067,11 +2116,11 @@
 
 {#if drawer}
   <div class="backdrop" onclick={closeOverlays} role="presentation"></div>
-  <nav class="drawer glass-panel" aria-label="Меню" use:liquidGlass={{ radius: 22, tier: "panel" }}>
+  <nav class="drawer glass-panel-static" aria-label="Меню">
     <div class="profile-head">
       <div class="profile">
         <Avatar peerId={me.id} photoId={me.photoId} title={me.name} size={52} slot={activeSlot} />
-        <span class="name">{me.name}</span>
+        <span class="name">{sanitizeDisplayLabel(me.name)}</span>
         {#if me.phone}
           <button
             type="button"
@@ -2079,7 +2128,7 @@
             class:blurred={!drawerPhoneRevealed}
             title={drawerPhoneRevealed ? "Нажмите ещё раз, чтобы скопировать номер" : "Нажмите, чтобы показать номер"}
             aria-label={drawerPhoneRevealed ? "Скопировать номер телефона" : "Показать номер телефона"}
-            onclick={() => void copyDrawerPhone()}
+            onclick={(e) => void copyDrawerPhone(e)}
           >+{me.phone}</button>
         {/if}
       </div>
@@ -2095,7 +2144,7 @@
         onclick={toggleTheme}
       >
         {#if theme === "dark"}
-          <Icon name="sun" size={16} strokeWidth={1.8} class="menu-ico" />
+          <Icon name="sun" size={16} strokeWidth={1.8} class="menu-ico" tone="solid" />
         {:else}
           <Icon name="moon" size={16} strokeWidth={1.8} class="menu-ico" />
         {/if}
@@ -2141,7 +2190,7 @@
               )}
           >
             <Avatar peerId={account.userId} photoId={account.photoId} title={account.name} size={32} slot={account.slot} />
-            <span class="account-name">{account.name}</span>
+            <span class="account-name">{sanitizeDisplayLabel(account.name)}</span>
             {#if account.unread > 0}
               <span class="account-unread">{account.unread > 999 ? "999+" : account.unread}</span>
             {/if}
@@ -2156,7 +2205,7 @@
               onclick={(event) => {
                 event.stopPropagation();
                 askLogout(account);
-              }}>✕</button
+              }}><Icon name="close" size={13} tone="solid" /></button
             >
           </div>
         {/each}
@@ -2244,6 +2293,21 @@
         <Icon name="users" size={18} strokeWidth={1.8} class="menu-ico" />
         <span>Контакты</span>
       </button>
+      <button
+        type="button"
+        class="drawer-nav-item"
+        use:squish={{ dragPull: true, scale: 0.95 }}
+        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
+        onfocusin={(e) => hoverNavItem(e.currentTarget)}
+        onclick={() => {
+          drawer = false;
+          overlayInvoker = null;
+          folderManagerOpen = true;
+        }}
+      >
+        <Icon name="folder" size={18} strokeWidth={1.8} class="menu-ico" />
+        <span>Папки</span>
+      </button>
     </div>
 
     <div class="drawer-footer">
@@ -2272,7 +2336,7 @@
           <Icon name="cpu" size={18} strokeWidth={1.8} class="menu-ico" />
         </button>
       </div>
-      <span class="version dim"><Logo size={18} /> Oxigram {version}</span>
+      <span class="version dim"><Logo size={18} /> kyus {version}</span>
     </div>
   </nav>
 {/if}
@@ -2427,6 +2491,20 @@
   />
 {/if}
 
+{#if folderManagerOpen}
+  <FolderManagerModal
+    {folders}
+    {dialogs}
+    selfId={me.id}
+    slot={activeSlot}
+    onupdated={(next?: Folder[]) => {
+      if (Array.isArray(next)) folders = next;
+      else void loadFolders();
+    }}
+    onclose={() => (folderManagerOpen = false)}
+  />
+{/if}
+
 <style>
   .layout {
     height: 100%;
@@ -2434,9 +2512,9 @@
     grid-template-columns: 336px 1fr;
     background: var(--bg);
     transition:
-      grid-template-columns 340ms cubic-bezier(0.22, 1, 0.36, 1),
-      padding 320ms cubic-bezier(0.22, 1, 0.36, 1),
-      gap 320ms cubic-bezier(0.22, 1, 0.36, 1);
+      grid-template-columns 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      padding 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      gap 280ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .layout.floating {
@@ -2447,9 +2525,6 @@
   .layout.resizing {
     cursor: col-resize;
     user-select: none;
-  }
-
-  .layout.resizing:not(.morphing) {
     transition: none;
   }
 
@@ -2463,9 +2538,9 @@
     border-left: none;
     border-right: 1px solid var(--border);
     transition:
-      border-radius 340ms cubic-bezier(0.22, 1, 0.36, 1),
-      border-color 280ms ease,
-      box-shadow 300ms ease;
+      border-radius 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 260ms ease,
+      box-shadow 280ms ease;
   }
 
   aside::after {
@@ -2476,9 +2551,8 @@
     pointer-events: none;
     opacity: 0;
     box-shadow:
-      inset 0 1px 1px rgb(255 255 255 / 42%),
-      inset -1px 0 8px color-mix(in srgb, var(--accent) 26%, transparent),
-      0 0 20px color-mix(in srgb, var(--accent) 16%, transparent);
+      inset 0 1px 1px rgb(255 255 255 / 24%),
+      0 0 12px rgb(0 0 0 / 14%);
     transition: opacity 280ms ease;
   }
 
@@ -2502,7 +2576,8 @@
   @media (prefers-reduced-motion: reduce) {
     .layout,
     aside,
-    aside::after {
+    aside::after,
+    section {
       transition: none !important;
     }
   }
@@ -2558,6 +2633,9 @@
     min-height: 0;
     overflow: hidden;
     background: var(--chat-bg);
+    transition:
+      border-radius 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 260ms ease;
   }
 
   .layout.floating section {
@@ -2585,27 +2663,32 @@
 
   .empty-card {
     width: min(380px, 100%);
-    padding: 28px 24px 24px;
+    min-width: 0;
+    overflow: hidden;
+    padding: 24px;
     border-radius: var(--radius-sheet, 22px);
     display: flex;
     flex-direction: column;
     align-items: center;
     text-align: center;
-    gap: 10px;
+    gap: 12px;
   }
 
   .empty-title {
+    max-width: 100%;
+    min-width: 0;
     margin: 4px 0 0;
     font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text);
-  }
-
-  .empty-subtitle {
-    margin: 0 0 8px;
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    line-height: 1.45;
-    color: var(--text-dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    unicode-bidi: isolate;
   }
 
   .empty-actions {
@@ -2623,7 +2706,7 @@
     width: 100%;
     padding: 10px 14px;
     border: 1px solid rgb(255 255 255 / 12%);
-    border-radius: 14px;
+    border-radius: var(--radius-control, 12px);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
       color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
@@ -2637,7 +2720,7 @@
 
   .empty-action :global(.ox-icon) {
     color: var(--text-dim);
-    transition: color 150ms ease, filter 150ms ease;
+    transition: color 150ms ease;
   }
 
   .empty-action:hover {
@@ -2652,7 +2735,6 @@
 
   .empty-action:hover :global(.ox-icon) {
     color: var(--accent);
-    filter: var(--icon-accent-glow);
   }
 
   :global(:root[data-theme="light"]) .empty-action {
@@ -2706,12 +2788,6 @@
     outline: none;
   }
 
-  .drawer.glass-panel {
-    background: rgb(var(--glass-elevated-rgb, 16 22 34) / var(--glass-drawer-alpha, 0.82));
-    backdrop-filter: var(--glass-panel-blur, blur(26px) saturate(1.85));
-    -webkit-backdrop-filter: var(--glass-panel-blur, blur(26px) saturate(1.85));
-  }
-
   @keyframes drawer-in {
     from {
       opacity: 0;
@@ -2728,20 +2804,17 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: 10px;
-    margin: 8px 8px 6px;
-    padding: 14px 14px 12px;
+    overflow: hidden;
+    margin: 8px;
+    padding: 12px;
     border-radius: 16px;
     border: 1px solid color-mix(in srgb, var(--contour-edge) 85%, transparent);
-    background:
-      radial-gradient(180px 80px at 14% 0%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 72%),
-      color-mix(in srgb, var(--bg-input) 58%, transparent);
+    background: color-mix(in srgb, var(--bg-input) 58%, transparent);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
   }
 
   :global(:root[data-theme="light"]) .profile-head {
-    background:
-      radial-gradient(180px 80px at 14% 0%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 72%),
-      linear-gradient(180deg, rgb(255 255 255 / 86%) 0%, rgb(246 248 252 / 72%) 100%);
+    background: linear-gradient(180deg, rgb(255 255 255 / 86%) 0%, rgb(246 248 252 / 72%) 100%);
     border-color: rgb(15 23 42 / 11%);
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 94%),
@@ -2751,7 +2824,7 @@
   .profile {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
     min-width: 0;
   }
 
@@ -2780,7 +2853,7 @@
     border-color: color-mix(in srgb, var(--accent) 55%, transparent);
     color: var(--accent-text);
     box-shadow:
-      0 6px 16px -6px color-mix(in srgb, var(--accent) 65%, transparent),
+      0 1px 3px rgb(0 0 0 / 24%),
       inset 0 1px 0 rgb(255 255 255 / 35%);
   }
 
@@ -2802,11 +2875,12 @@
     border-color: color-mix(in srgb, var(--accent) 55%, transparent);
     color: var(--accent-text);
     box-shadow:
-      0 6px 14px -6px color-mix(in srgb, var(--accent) 52%, transparent),
+      0 1px 3px rgb(15 23 42 / 14%),
       inset 0 1px 0 rgb(255 255 255 / 45%);
   }
 
   .name {
+    max-width: 100%;
     margin-top: 8px;
     font-size: calc(15px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
@@ -2814,6 +2888,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .drawer .profile .drawer-phone-btn {
@@ -2854,15 +2929,13 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 6px 16px 4px;
+    padding: 8px 16px 4px;
   }
 
   .accounts-title {
     color: var(--text-dim-glass, var(--text-dim));
-    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
-    letter-spacing: 0.03em;
-    text-transform: uppercase;
   }
 
   .accounts-count {
@@ -2887,7 +2960,7 @@
   .accounts-list {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
     max-height: 210px;
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -2899,9 +2972,9 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    margin: 1px 8px;
+    margin: 0 8px;
     padding: 8px 10px;
-    border-radius: 14px;
+    border-radius: var(--radius-control, 12px);
     cursor: pointer;
     transition: background-color 160ms ease, box-shadow 180ms ease;
   }
@@ -2950,9 +3023,11 @@
   .account-name {
     flex: 1;
     min-width: 0;
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
     font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
   }
@@ -2996,14 +3071,13 @@
 
   .account.active .account-dot {
     background: var(--accent);
-    box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 70%, transparent);
   }
 
   /* Scoped under `.drawer` so these beat the generic `.drawer button` rule. */
   .drawer .account-leave {
     flex: none;
     display: none;
-    padding: 2px 6px;
+    padding: 3px;
     border: none;
     border-radius: 6px;
     background: transparent;
@@ -3014,7 +3088,9 @@
 
   .account:hover .account-leave,
   .account:focus-visible .account-leave {
-    display: block;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
 
   .drawer .account-leave:hover {
@@ -3027,7 +3103,7 @@
     padding: 8px 10px;
     gap: 10px;
     border: 1px solid color-mix(in srgb, var(--contour-top) 24%, var(--contour-edge));
-    border-radius: 14px;
+    border-radius: var(--radius-control, 12px);
     background: rgb(var(--glass-rgb, 16 22 34) / 28%);
     color: var(--text-dim);
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
@@ -3068,11 +3144,19 @@
 
   :global(:root[data-theme="light"]) .drawer .add-account {
     background: rgb(255 255 255 / 64%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 92%),
+      0 1px 3px rgb(15 23 42 / 6%);
     color: var(--text-dim);
   }
 
   :global(:root[data-theme="light"]) .drawer .add-account:hover {
     background: rgb(255 255 255 / 90%);
+    border-color: rgb(15 23 42 / 20%);
+    box-shadow:
+      0 2px 8px rgb(15 23 42 / 8%),
+      inset 0 1px 0 rgb(255 255 255 / 96%);
     color: var(--text);
   }
 
@@ -3080,9 +3164,9 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 10px 18px;
+    padding: 10px 12px;
     border: none;
-    border-radius: 12px;
+    border-radius: var(--radius-control, 12px);
     background: transparent;
     color: var(--text);
     font-weight: 400;
@@ -3107,7 +3191,7 @@
     position: absolute;
     left: 0;
     top: 0;
-    border-radius: 12px;
+    border-radius: var(--radius-control, 12px);
     background: color-mix(in srgb, var(--accent) 14%, transparent);
     border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
     pointer-events: none;
@@ -3123,15 +3207,20 @@
   .drawer .drawer-nav-item {
     position: relative;
     z-index: 1;
-    border-radius: 12px;
+    border-radius: var(--radius-control, 12px);
     padding: 10px 12px;
     outline: none;
   }
 
-  .drawer .drawer-nav-item:hover,
-  .drawer .drawer-nav-item:focus-visible {
+  .drawer .drawer-nav-item:hover {
     background: transparent;
     outline: none;
+  }
+
+  .drawer .drawer-nav-item:focus-visible {
+    background: transparent;
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 
   .drawer .drawer-nav-item:hover :global(.menu-ico),
@@ -3145,7 +3234,7 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    padding: 12px 12px 12px;
+    padding: 12px;
     border-top: 1px solid color-mix(in srgb, var(--contour-edge) 70%, transparent);
   }
 
@@ -3158,7 +3247,7 @@
   .drawer .settings-btn {
     flex: 1;
     min-width: 0;
-    border-radius: 14px;
+    border-radius: var(--radius-control, 12px);
     padding: 10px 12px;
     background: rgb(var(--glass-rgb, 16 22 34) / 34%);
     border: 1px solid color-mix(in srgb, var(--contour-top) 24%, var(--contour-edge));
@@ -3178,7 +3267,7 @@
     height: 40px;
     justify-content: center;
     padding: 0;
-    border-radius: 14px;
+    border-radius: var(--radius-control, 12px);
     background: rgb(var(--glass-rgb, 16 22 34) / 34%);
     border: 1px solid color-mix(in srgb, var(--contour-top) 24%, var(--contour-edge));
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 18%);
@@ -3193,19 +3282,21 @@
   :global(:root[data-theme="light"]) .drawer .settings-btn,
   :global(:root[data-theme="light"]) .drawer .saver-icon-btn {
     background: rgb(255 255 255 / 72%);
+    border-color: rgb(15 23 42 / 12%);
     box-shadow: inset 0 1px 0 #ffffff;
   }
 
   :global(:root[data-theme="light"]) .drawer .settings-btn:hover,
   :global(:root[data-theme="light"]) .drawer .saver-icon-btn:hover {
     background: rgb(255 255 255 / 92%);
+    border-color: rgb(15 23 42 / 20%);
   }
 
   .version {
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 0 6px;
+    padding: 0 8px;
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
@@ -3213,6 +3304,21 @@
     .backdrop,
     .drawer {
       animation: none !important;
+    }
+
+    .grip::after,
+    .empty-action,
+    .empty-action :global(.ox-icon),
+    .drawer .theme-pill,
+    .drawer .profile .drawer-phone-btn,
+    .account,
+    .drawer .add-account,
+    .add-ico,
+    .drawer :global(.menu-ico),
+    .drawer-nav-pill,
+    .drawer .settings-btn,
+    .drawer .saver-icon-btn {
+      transition: none !important;
     }
   }
 </style>

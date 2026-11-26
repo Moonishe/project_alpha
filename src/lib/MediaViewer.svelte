@@ -16,7 +16,7 @@
   import Icon from "./Icon.svelte";
   import Progress from "./Progress.svelte";
   import { formatFileSize } from "./ipc";
-  import { liquidGlass } from "./liquidGlass";
+  import { liquidGlass, squish } from "./liquidGlass";
 
   let {
     viewer,
@@ -402,16 +402,23 @@
   {oncontextmenu}
 >
   <div class="viewer-toolbar glass-surface" use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}>
-    <button type="button" class="viewer-tool" onclick={zoomOut} disabled={scale <= MIN_SCALE} aria-label="Уменьшить">−</button>
-    <button type="button" class="viewer-tool viewer-zoom-label" onclick={resetZoom} aria-label="Сбросить масштаб">{Math.round(scale * 100)}%</button>
-    <button type="button" class="viewer-tool" onclick={zoomIn} disabled={scale >= MAX_SCALE} aria-label="Увеличить">+</button>
-    <button type="button" class="viewer-tool" onclick={rotateRight} aria-label="Повернуть">↻</button>
+    <button type="button" class="viewer-tool" onclick={zoomOut} disabled={scale <= MIN_SCALE} aria-label="Уменьшить" use:squish={{ dragPull: true, scale: 0.92 }}>
+      <Icon name="minus" size={16} tone="solid" />
+    </button>
+    <button type="button" class="viewer-tool viewer-zoom-label" onclick={resetZoom} aria-label="Сбросить масштаб" use:squish={{ dragPull: true, scale: 0.92 }}>{Math.round(scale * 100)}%</button>
+    <button type="button" class="viewer-tool" onclick={zoomIn} disabled={scale >= MAX_SCALE} aria-label="Увеличить" use:squish={{ dragPull: true, scale: 0.92 }}>
+      <Icon name="plus" size={16} tone="solid" />
+    </button>
+    <button type="button" class="viewer-tool" onclick={rotateRight} aria-label="Повернуть" use:squish={{ dragPull: true, scale: 0.92 }}>
+      <Icon name="rotate" size={16} tone="solid" />
+    </button>
     {#if canSave}
       <button
         type="button"
         class="viewer-save"
         disabled={saveState?.busy}
         onclick={() => onsave?.()}
+        use:squish={{ dragPull: true, scale: 0.94 }}
       >
         {saveState?.busy
           ? "Сохранение…"
@@ -422,19 +429,19 @@
               : "Сохранить"}
       </button>
     {/if}
-    <button type="button" class="viewer-close" onclick={onclose} aria-label="Закрыть">
-      <Icon name="close" size={18} />
+    <button type="button" class="viewer-close" onclick={onclose} aria-label="Закрыть" use:squish={{ dragPull: true, scale: 0.92 }}>
+      <Icon name="close" size={18} tone="solid" />
     </button>
   </div>
 
   {#if hasPrev}
-    <button type="button" class="viewer-nav viewer-prev glass-surface" use:liquidGlass={{ radius: 22, tier: "orb", chromatic: true }} onclick={() => onprev?.()} aria-label="Предыдущее">
-      <Icon name="chevron-left" size={20} />
+    <button type="button" class="viewer-nav viewer-prev glass-surface" use:liquidGlass={{ radius: 22, tier: "orb", chromatic: true }} use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => onprev?.()} aria-label="Предыдущее">
+      <Icon name="chevron-left" size={20} tone="solid" />
     </button>
   {/if}
   {#if hasNext}
-    <button type="button" class="viewer-nav viewer-next glass-surface" use:liquidGlass={{ radius: 22, tier: "orb", chromatic: true }} onclick={() => onnext?.()} aria-label="Следующее">
-      <Icon name="chevron-right" size={20} />
+    <button type="button" class="viewer-nav viewer-next glass-surface" use:liquidGlass={{ radius: 22, tier: "orb", chromatic: true }} use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => onnext?.()} aria-label="Следующее">
+      <Icon name="chevron-right" size={20} tone="solid" />
     </button>
   {/if}
 
@@ -514,6 +521,31 @@
     cursor: zoom-out;
   }
 
+  .viewer-toolbar.glass-surface,
+  .viewer-nav.glass-surface {
+    --glass-rgb: 18 24 36;
+    --glass-surface-alpha: 0.36;
+    --glass-panel-solid: #151c26;
+    --contour-top: rgb(255 255 255 / 72%);
+    --contour-edge: rgb(255 255 255 / 22%);
+    --contour-bottom: rgb(0 0 0 / 48%);
+    --irid-cyan: rgb(110 225 255 / 38%);
+    --irid-violet: rgb(192 146 255 / 32%);
+  }
+
+  :global(:root[data-theme="light"]) .viewer-toolbar.glass-surface,
+  :global(:root[data-theme="light"]) .viewer-nav.glass-surface {
+    --glass-rgb: 18 24 36;
+    --glass-surface-alpha: 0.36;
+    --glass-panel-solid: #151c26;
+    --contour-top: rgb(255 255 255 / 72%);
+    --contour-edge: rgb(255 255 255 / 22%);
+    --contour-bottom: rgb(0 0 0 / 48%);
+    --irid-cyan: rgb(110 225 255 / 38%);
+    --irid-violet: rgb(192 146 255 / 32%);
+    --glass-outer-stroke: rgb(0 0 0 / 48%);
+  }
+
   .viewer-toolbar {
     position: absolute;
     top: 12px;
@@ -524,39 +556,27 @@
     gap: 6px;
     padding: 4px 6px;
     border-radius: 22px;
-    background: rgb(15 20 28 / 62%);
-    border: 1px solid rgb(255 255 255 / 16%);
-  }
-
-  :global(:root[data-eco="true"]) .viewer-toolbar,
-  :global(:root[data-hq="false"]) .viewer-toolbar {
-    background: rgb(15 20 28 / 94%);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
-
-  @media (prefers-reduced-transparency: reduce) {
-    .viewer-toolbar {
-      background: rgb(15 20 28 / 94%);
-      backdrop-filter: none;
-      -webkit-backdrop-filter: none;
-    }
   }
 
   .viewer-tool,
   .viewer-save,
   .viewer-close {
     border: none;
-    background: rgb(255 255 255 / 12%);
+    background: rgb(255 255 255 / 10%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 16%);
     color: #fff;
     cursor: pointer;
+    transition: background-color 140ms ease, opacity 140ms ease;
   }
 
   .viewer-tool {
     min-width: 34px;
     height: 34px;
     padding: 0 10px;
-    border-radius: 17px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-pill, 9999px);
     font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
   }
@@ -569,7 +589,10 @@
   .viewer-save {
     height: 34px;
     padding: 0 14px;
-    border-radius: 17px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-pill, 9999px);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
   }
@@ -599,26 +622,24 @@
 
   .viewer-nav {
     position: absolute;
-    top: 50%;
+    top: calc(50% - 22px);
     z-index: 3;
-    transform: translateY(-50%);
     width: 44px;
     height: 44px;
     padding: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border: 1px solid rgb(255 255 255 / 14%);
     border-radius: 50%;
-    background: rgb(15 20 28 / 60%);
     color: #fff;
     font-size: calc(26px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
     cursor: pointer;
+    transition: background-color 140ms ease;
   }
 
-  .viewer-nav:hover {
-    background: rgb(255 255 255 / 22%);
+  .viewer-nav.glass-surface:hover {
+    --glass-surface-alpha: 0.52;
   }
 
   .viewer-prev {
@@ -721,5 +742,14 @@
     color: rgb(255 255 255 / 75%);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     pointer-events: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .viewer-tool,
+    .viewer-save,
+    .viewer-close,
+    .viewer-nav {
+      transition: none;
+    }
   }
 </style>

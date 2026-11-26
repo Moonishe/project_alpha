@@ -3,13 +3,42 @@
 
 import { refreshAllGlass } from "./liquidGlass/optics";
 import { ICON_PACKS, type IconPack } from "./iconPacks";
-import { DESKTOP_ICON_STYLES, resolveDesktopIcon, syncDesktopAppearance, type DesktopIconStyle } from "./desktopAppearance";
+import { resolveDesktopIcon, syncDesktopAppearance } from "./desktopAppearance";
 
-const KEY = "oxigram.settings";
+const KEY = "kyus.settings";
 
 export type TextSize = "small" | "normal" | "large";
 export type GlassTier = "realistic" | "natural" | "soft";
-export type Atmosphere = "classic" | "aurora" | "amber";
+export type Atmosphere =
+  | "classic"
+  | "aurora"
+  | "amber"
+  | "glacier"
+  | "emerald"
+  | "amethyst"
+  | "rose"
+  | "graphite"
+  | "accent"
+  | "fog"
+  | "apricot"
+  | "moss"
+  | "dusk";
+
+export const ATMOSPHERE_OPTIONS: readonly { id: Atmosphere; label: string; swatch: string }[] = [
+  { id: "aurora", label: "Аврора", swatch: "linear-gradient(135deg, #2a63ad, #29a38d)" },
+  { id: "classic", label: "Ночь", swatch: "linear-gradient(135deg, #1b2838, #0e1621)" },
+  { id: "glacier", label: "Ледник", swatch: "linear-gradient(135deg, #9ad2ff, #567ec2)" },
+  { id: "amber", label: "Янтарь", swatch: "linear-gradient(135deg, #e09c5a, #693822)" },
+  { id: "emerald", label: "Изумруд", swatch: "linear-gradient(135deg, #52b788, #1b4332)" },
+  { id: "amethyst", label: "Аметист", swatch: "linear-gradient(135deg, #a78bfa, #3b1d6a)" },
+  { id: "rose", label: "Рубин", swatch: "linear-gradient(135deg, #f472b6, #5e1b3b)" },
+  { id: "graphite", label: "Графит", swatch: "linear-gradient(135deg, #64748b, #1e293b)" },
+  { id: "accent", label: "Акцент", swatch: "linear-gradient(135deg, var(--accent), var(--bg-active))" },
+  { id: "fog", label: "Туман", swatch: "linear-gradient(135deg, #eef1f6, #a9b4c6)" },
+  { id: "apricot", label: "Абрикос", swatch: "linear-gradient(135deg, #ffe3cc, #ee7d52)" },
+  { id: "moss", label: "Мох", swatch: "linear-gradient(135deg, #e3e9d6, #5f7a52)" },
+  { id: "dusk", label: "Сумерки", swatch: "linear-gradient(135deg, #8d99ae, #23253a)" },
+] as const;
 export type FolderPosition = "top" | "side";
 export const ACCENT_PALETTES = ["glacier", "emerald", "violet", "amber", "rose", "graphite", "custom"] as const;
 export type AccentPalette = (typeof ACCENT_PALETTES)[number];
@@ -24,6 +53,10 @@ export const CHAT_WEEKDAY_MODES = ["off", "long", "short", "iso"] as const;
 export type ChatWeekdayMode = (typeof CHAT_WEEKDAY_MODES)[number];
 export const LINK_GUARD_MODES = ["off", "warn", "strict"] as const;
 export type LinkGuardMode = (typeof LINK_GUARD_MODES)[number];
+export const OVERSCROLL_PRESETS = ["default", "minimal", "strong", "off"] as const;
+export type OverscrollPreset = (typeof OVERSCROLL_PRESETS)[number];
+export const CHAT_HEADER_STYLES = ["capsule", "bar"] as const;
+export type ChatHeaderStyle = (typeof CHAT_HEADER_STYLES)[number];
 export type NeuralMoveDir = "up" | "down" | "left" | "right" | "none";
 export type NeuralGlowColor = "iridescent" | "accent" | "cyan" | "violet";
 export type NeuralCursorStyle = "orb" | "bar" | "underline" | "dot" | "none";
@@ -72,17 +105,16 @@ type Stored = {
   highQuality: boolean;
   glassTier: GlassTier;
   glassTransparency: number;
-  touchGlow: boolean;
   atmosphere: Atmosphere;
   folderPosition: FolderPosition;
   accentPalette: AccentPalette;
   customAccentColor: string;
   iconPack: IconPack;
   iconTint: IconTintMode;
-  desktopIcon: DesktopIconStyle;
   bubbleRadius: BubbleRadius;
   bubbleRadiusPct: number;
   listDensity: ListDensity;
+  listDensityPct: number;
   // Chat & media ergonomics.
   antiSpamCollapse: boolean;
   avatarInDm: boolean;
@@ -132,6 +164,16 @@ type Stored = {
   floatingRoundVideo: boolean;
   floatingRoundScale: number;
   theLookerEnabled: boolean;
+  // iOS Overscroll 2.0, chat header & photo picker.
+  overscrollPreset: OverscrollPreset;
+  overscrollBounce: boolean;
+  overscrollZoom: boolean;
+  chatHeaderStyle: ChatHeaderStyle;
+  chatHeaderUnreadBadge: boolean;
+  chatEnterAnim: boolean;
+  photoPickerPlus: boolean;
+  photoPickerDatePill: boolean;
+  photoPickerCustomFolders: string[];
 };
 
 const DEFAULT_NEURAL_TYPING: NeuralTypingSettings = {
@@ -171,17 +213,16 @@ const DEFAULTS: Stored = {
   highQuality: true,
   glassTier: "realistic",
   glassTransparency: 65,
-  touchGlow: true,
   atmosphere: "aurora",
   folderPosition: "side",
   accentPalette: "glacier",
   customAccentColor: "#5ea5e8",
   iconPack: "default",
   iconTint: "adaptive",
-  desktopIcon: "auto",
   bubbleRadius: "rounded",
   bubbleRadiusPct: 70,
   listDensity: "comfortable",
+  listDensityPct: 50,
   antiSpamCollapse: true,
   avatarInDm: true,
   hideDmHeaderAvatar: false,
@@ -227,11 +268,34 @@ const DEFAULTS: Stored = {
   floatingRoundVideo: false,
   floatingRoundScale: 130,
   theLookerEnabled: true,
+  overscrollPreset: "default",
+  overscrollBounce: true,
+  overscrollZoom: true,
+  chatHeaderStyle: "capsule",
+  chatHeaderUnreadBadge: true,
+  chatEnterAnim: true,
+  photoPickerPlus: true,
+  photoPickerDatePill: true,
+  photoPickerCustomFolders: [],
 };
 
 const SIZES: readonly TextSize[] = ["small", "normal", "large"];
 const GLASS_TIERS: readonly GlassTier[] = ["realistic", "natural", "soft"];
-const ATMOSPHERES: readonly Atmosphere[] = ["classic", "aurora", "amber"];
+const ATMOSPHERES: readonly Atmosphere[] = [
+  "classic",
+  "aurora",
+  "amber",
+  "glacier",
+  "emerald",
+  "amethyst",
+  "rose",
+  "graphite",
+  "accent",
+  "fog",
+  "apricot",
+  "moss",
+  "dusk",
+];
 const FOLDER_POSITIONS: readonly FolderPosition[] = ["top", "side"];
 const UNDO_MODES: readonly UndoSendMode[] = ["delayed", "revoke"];
 const NEURAL_MOVE_DIRS: readonly NeuralMoveDir[] = ["up", "down", "left", "right", "none"];
@@ -245,7 +309,6 @@ const BOOL_KEYS = [
   "customEmoji",
   "prefetchChats",
   "highQuality",
-  "touchGlow",
   "antiSpamCollapse",
   "avatarInDm",
   "hideDmHeaderAvatar",
@@ -275,6 +338,12 @@ const BOOL_KEYS = [
   "scamRegistryEnabled",
   "floatingRoundVideo",
   "theLookerEnabled",
+  "overscrollBounce",
+  "overscrollZoom",
+  "chatHeaderUnreadBadge",
+  "chatEnterAnim",
+  "photoPickerPlus",
+  "photoPickerDatePill",
 ] as const;
 
 function pickEnum<T extends string>(raw: unknown, allowed: readonly T[], fallback: T): T {
@@ -521,6 +590,51 @@ export function bubblePctToPx(pct: number): { outer: number; inner: number } {
   return { outer, inner };
 }
 
+const LIST_DENSITY_PCT: Record<ListDensity, number> = {
+  compact: 0,
+  comfortable: 50,
+};
+
+export function listDensityToPct(d: ListDensity): number {
+  return LIST_DENSITY_PCT[d] ?? 50;
+}
+
+export function pctToListDensity(pct: number): ListDensity {
+  return pct <= 25 ? "compact" : "comfortable";
+}
+
+function lerpRounded(a: number, b: number, t: number): number {
+  return Math.round(a + (b - a) * t);
+}
+
+export function listDensityPctToMetrics(pct: number): {
+  rowHeight: number;
+  avatarSize: number;
+  padX: number;
+  gap: number;
+  radius: number;
+} {
+  const p = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 50));
+  if (p <= 50) {
+    const t = p / 50;
+    return {
+      rowHeight: lerpRounded(54, 66, t),
+      avatarSize: lerpRounded(40, 48, t),
+      padX: lerpRounded(8, 10, t),
+      gap: lerpRounded(10, 12, t),
+      radius: lerpRounded(12, 14, t),
+    };
+  }
+  const t = (p - 50) / 50;
+  return {
+    rowHeight: lerpRounded(66, 76, t),
+    avatarSize: lerpRounded(48, 52, t),
+    padX: lerpRounded(10, 12, t),
+    gap: lerpRounded(12, 14, t),
+    radius: lerpRounded(14, 16, t),
+  };
+}
+
 function load(): Stored {
   try {
     const raw = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Record<string, unknown>;
@@ -528,6 +642,7 @@ function load(): Stored {
       ...DEFAULTS,
       adBlockWhitelist: [...DEFAULTS.adBlockWhitelist],
       linkGuardAllowlist: [...DEFAULTS.linkGuardAllowlist],
+      photoPickerCustomFolders: [...DEFAULTS.photoPickerCustomFolders],
       neuralTyping: { ...DEFAULT_NEURAL_TYPING },
     };
     // Corrupt/foreign values must not reach CSS: an unknown textSize used to
@@ -548,7 +663,6 @@ function load(): Stored {
     out.customAccentColor = normalizeHexColor(raw.customAccentColor, DEFAULTS.customAccentColor);
     out.iconPack = pickEnum(raw.iconPack, ICON_PACKS, DEFAULTS.iconPack);
     out.iconTint = pickEnum(raw.iconTint, ICON_TINT_MODES, DEFAULTS.iconTint);
-    out.desktopIcon = pickEnum(raw.desktopIcon, DESKTOP_ICON_STYLES, DEFAULTS.desktopIcon);
     out.bubbleRadius = pickEnum(raw.bubbleRadius, BUBBLE_RADII, DEFAULTS.bubbleRadius);
     if (typeof raw.bubbleRadiusPct === "number" && Number.isFinite(raw.bubbleRadiusPct)) {
       out.bubbleRadiusPct = Math.round(pickNum(raw.bubbleRadiusPct, 0, 100, DEFAULTS.bubbleRadiusPct));
@@ -557,9 +671,17 @@ function load(): Stored {
       out.bubbleRadiusPct = bubbleRadiusToPct(out.bubbleRadius);
     }
     out.listDensity = pickEnum(raw.listDensity, LIST_DENSITIES, DEFAULTS.listDensity);
+    if (typeof raw.listDensityPct === "number" && Number.isFinite(raw.listDensityPct)) {
+      out.listDensityPct = Math.round(pickNum(raw.listDensityPct, 0, 100, DEFAULTS.listDensityPct));
+      out.listDensity = pctToListDensity(out.listDensityPct);
+    } else {
+      out.listDensityPct = listDensityToPct(out.listDensity);
+    }
     out.undoSendMode = pickEnum(raw.undoSendMode, UNDO_MODES, DEFAULTS.undoSendMode);
     out.chatWeekdayMode = pickEnum(raw.chatWeekdayMode, CHAT_WEEKDAY_MODES, DEFAULTS.chatWeekdayMode);
     out.linkGuardMode = pickEnum(raw.linkGuardMode, LINK_GUARD_MODES, DEFAULTS.linkGuardMode);
+    out.overscrollPreset = pickEnum(raw.overscrollPreset, OVERSCROLL_PRESETS, DEFAULTS.overscrollPreset);
+    out.chatHeaderStyle = pickEnum(raw.chatHeaderStyle, CHAT_HEADER_STYLES, DEFAULTS.chatHeaderStyle);
     for (const key of BOOL_KEYS) {
       if (typeof raw[key] === "boolean") out[key] = raw[key] as boolean;
     }
@@ -587,6 +709,13 @@ function load(): Stored {
         .filter((item) => item.length > 0)
         .slice(0, 500);
     }
+    if (Array.isArray(raw.photoPickerCustomFolders)) {
+      out.photoPickerCustomFolders = raw.photoPickerCustomFolders
+        .filter((item): item is string => typeof item === "string")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && s.length <= 512)
+        .slice(0, 20);
+    }
     out.neuralTyping = loadNeuralTyping(raw.neuralTyping);
     if (typeof raw.groqApiKey === "string" && raw.groqApiKey.length <= 256) {
       out.groqApiKey = raw.groqApiKey.trim();
@@ -607,6 +736,7 @@ function load(): Stored {
       ...DEFAULTS,
       adBlockWhitelist: [...DEFAULTS.adBlockWhitelist],
       linkGuardAllowlist: [...DEFAULTS.linkGuardAllowlist],
+      photoPickerCustomFolders: [...DEFAULTS.photoPickerCustomFolders],
       neuralTyping: { ...DEFAULT_NEURAL_TYPING },
     };
   }
@@ -671,7 +801,6 @@ export function applyVisualSettings() {
   style.setProperty("--glass-drawer-alpha", drawerAlpha.toFixed(3));
   style.setProperty("--glass-blur", `blur(${blurPx}px) saturate(${sat})${contrastPart} brightness(${bright})`);
   style.setProperty("--glass-panel-blur", `blur(${panelBlurPx}px) saturate(${Math.max(1.1, sat - 0.1).toFixed(2)})${contrastPart} brightness(${bright})`);
-  ds.touchGlow = settings.touchGlow ? "true" : "false";
   ds.atmosphere = pickEnum(settings.atmosphere, ATMOSPHERES, DEFAULTS.atmosphere);
   ds.folders = pickEnum(settings.folderPosition, FOLDER_POSITIONS, DEFAULTS.folderPosition);
   const iconPack = pickEnum(settings.iconPack, ICON_PACKS, DEFAULTS.iconPack);
@@ -704,8 +833,20 @@ export function applyVisualSettings() {
   const { outer, inner } = bubblePctToPx(bubblePct);
   style.setProperty("--bubble-radius", `${outer}px`);
   style.setProperty("--bubble-inner-radius", `${inner}px`);
-  ds.density = pickEnum(settings.listDensity, LIST_DENSITIES, DEFAULTS.listDensity);
-  syncDesktopAppearance(document.documentElement, resolveDesktopIcon(settings.desktopIcon, iconPack));
+  const enumDensity = pickEnum(settings.listDensity, LIST_DENSITIES, DEFAULTS.listDensity);
+  let densityPct = Math.round(pickNum(settings.listDensityPct, 0, 100, listDensityToPct(enumDensity)));
+  if (pctToListDensity(densityPct) !== enumDensity) {
+    densityPct = listDensityToPct(enumDensity);
+    settings.listDensityPct = densityPct;
+  }
+  ds.density = enumDensity;
+  const densityMetrics = listDensityPctToMetrics(densityPct);
+  style.setProperty("--list-row-height", `${densityMetrics.rowHeight}px`);
+  style.setProperty("--list-avatar-size", `${densityMetrics.avatarSize}px`);
+  style.setProperty("--list-row-pad-x", `${densityMetrics.padX}px`);
+  style.setProperty("--list-row-gap", `${densityMetrics.gap}px`);
+  style.setProperty("--list-row-radius", `${densityMetrics.radius}px`);
+  syncDesktopAppearance(document.documentElement, resolveDesktopIcon(iconPack));
   refreshAllGlass();
 }
 

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPillSpring, overscroll, pauseAllSprings, rubberBandOffset, squish, stepScalar } from "../index";
+import { resolveOverscrollPhysics } from "../overscroll";
 
 type Listener = (event: unknown) => void;
 
@@ -419,6 +420,228 @@ describe("liquidGlass spring physics", () => {
     expect(content.style.transform).toContain("translate3d(0, -");
     vi.advanceTimersByTime(1200);
     expect(content.style.transform).toBe("");
+    expect(content.style.transformOrigin).toBe("");
     handle.destroy();
+  });
+
+  it("rests at the bottom while the wheel keeps pulling against the overscroll limit", () => {
+    const content = makeMockElement();
+    const scroller = { ...makeMockElement(), scrollTop: 300, scrollHeight: 600, clientHeight: 300 };
+    const pull = overscroll(content as unknown as HTMLElement, { scroller: scroller as unknown as HTMLElement });
+    const wheel = () => scroller.dispatch("wheel", { deltaX: 0, deltaY: 2000, ctrlKey: false, metaKey: false });
+    for (let i = 0; i < 80; i++) {
+      wheel();
+      vi.advanceTimersByTime(16);
+    }
+    expect(content.style.transform).toContain("translate3d(0, -");
+    const settledFrames = rafCount;
+    for (let i = 0; i < 5; i++) {
+      wheel();
+      vi.advanceTimersByTime(16);
+    }
+    expect(rafCount).toBe(settledFrames);
+
+    vi.advanceTimersByTime(1200);
+    expect(content.style.transform).toBe("");
+    pull.destroy();
+  });
+
+  it("resolves overscroll physics across presets and bounce/zoom flags", () => {
+    const def = resolveOverscrollPhysics("default", true, true);
+    expect(def.intensity).toBe(1.0);
+    expect(def.fling).toBe(1.0);
+    expect(def.omega).toBe(19.5);
+    expect(def.zeta).toBe(0.72);
+    expect(def.stiffness).toBeCloseTo(19.5 * 19.5, 6);
+    expect(def.damping).toBeCloseTo(2 * 0.72 * 19.5, 6);
+    expect(def.zoom).toBe(1.0);
+    expect(def.maxPull).toBe(68);
+
+    const defNoBounce = resolveOverscrollPhysics("default", false, false);
+    expect(defNoBounce.zeta).toBe(1.0);
+    expect(defNoBounce.damping).toBeCloseTo(2 * 1.0 * 19.5, 6);
+    expect(defNoBounce.zoom).toBe(0);
+
+    const min = resolveOverscrollPhysics("minimal", true, true);
+    expect(min.intensity).toBe(0.6);
+    expect(min.fling).toBe(0.6);
+    expect(min.omega).toBe(23.0);
+    expect(min.zeta).toBe(0.85);
+    expect(min.stiffness).toBeCloseTo(23.0 * 23.0, 6);
+    expect(min.damping).toBeCloseTo(2 * 0.85 * 23.0, 6);
+    expect(min.zoom).toBe(0.45);
+    expect(min.maxPull).toBe(44);
+    expect(resolveOverscrollPhysics("minimal", false, true).zeta).toBe(1.0);
+
+    const strong = resolveOverscrollPhysics("strong", true, true);
+    expect(strong.intensity).toBe(1.4);
+    expect(strong.fling).toBe(1.35);
+    expect(strong.omega).toBe(16.0);
+    expect(strong.zeta).toBe(0.58);
+    expect(strong.stiffness).toBeCloseTo(16.0 * 16.0, 6);
+    expect(strong.damping).toBeCloseTo(2 * 0.58 * 16.0, 6);
+    expect(strong.zoom).toBe(1.5);
+    expect(strong.maxPull).toBe(86);
+    expect(resolveOverscrollPhysics("strong", false, true).zeta).toBe(1.0);
+
+    const off = resolveOverscrollPhysics("off", true, true);
+    expect(off.intensity).toBe(0);
+    expect(off.fling).toBe(0);
+    expect(off.omega).toBe(23.0);
+    expect(off.zeta).toBe(1.0);
+    expect(off.stiffness).toBeCloseTo(23.0 * 23.0, 6);
+    expect(off.damping).toBeCloseTo(2 * 1.0 * 23.0, 6);
+    expect(off.zoom).toBe(0);
+    expect(off.maxPull).toBe(0);
+  });
+
+  it("overscroll with preset 'off' does not transform on wheel or touch", () => {
+    const content = makeMockElement({ left: 0, top: 0, width: 300, height: 600 });
+    const scroller = {
+      ...makeMockElement({ left: 0, top: 0, width: 300, height: 300 }),
+      scrollTop: 0,
+      scrollHeight: 600,
+      clientHeight: 300,
+    };
+    const handle = overscroll(content as unknown as HTMLElement, {
+      scroller: scroller as unknown as HTMLElement,
+      preset: "off",
+    });
+
+    scroller.dispatch("wheel", { deltaX: 0, deltaY: -120, ctrlKey: false, metaKey: false });
+    vi.advanceTimersByTime(32);
+    expect(content.style.transform).toBe("");
+    expect(content.style.transformOrigin).toBe("");
+
+    scroller.dispatch("touchstart", { touches: [{ clientY: 100 }] });
+    scroller.dispatch("touchmove", { touches: [{ clientY: 160 }] });
+    expect(content.style.transform).toBe("");
+    expect(content.style.transformOrigin).toBe("");
+
+    handle.destroy();
+  });
+
+  it("overscroll with zoom applies edge-anchored scale and transformOrigin, clearing both on settle and destroy", () => {
+    const content = makeMockElement({ left: 0, top: 0, width: 300, height: 600 });
+    const scroller = {
+      ...makeMockElement({ left: 0, top: 0, width: 300, height: 300 }),
+      scrollTop: 0,
+      scrollHeight: 600,
+      clientHeight: 300,
+    };
+    const handle = overscroll(content as unknown as HTMLElement, {
+      scroller: scroller as unknown as HTMLElement,
+      preset: "default",
+      zoom: true,
+    });
+
+    // Top edge pull -> positive offset, top anchor (50% 0%), scale(...)
+    scroller.dispatch("wheel", { deltaX: 0, deltaY: -140, ctrlKey: false, metaKey: false });
+    vi.advanceTimersByTime(16);
+    expect(content.style.transform).toContain("translate3d(0, ");
+    expect(content.style.transform).toContain("scale(");
+    expect(content.style.transformOrigin).toBe("50% 0%");
+
+    vi.advanceTimersByTime(1400);
+    expect(content.style.transform).toBe("");
+    expect(content.style.transformOrigin).toBe("");
+
+    // Bottom edge touch pull -> negative offset, bottom anchor (50% 100%), scale(...)
+    scroller.scrollTop = 300;
+    scroller.dispatch("touchstart", { touches: [{ clientY: 200 }] });
+    scroller.dispatch("touchmove", { touches: [{ clientY: 130 }] });
+    expect(content.style.transform).toContain("translate3d(0, -");
+    expect(content.style.transform).toContain("scale(");
+    expect(content.style.transformOrigin).toBe("50% 100%");
+
+    // Destroying mid-pull clears both transform and transformOrigin.
+    handle.destroy();
+    expect(content.style.transform).toBe("");
+    expect(content.style.transformOrigin).toBe("");
+  });
+
+  it("overscroll edge-hit scroll fling injects velocity impulse and settles back to rest", () => {
+    const content = makeMockElement({ left: 0, top: 0, width: 300, height: 900 });
+    const scroller = {
+      ...makeMockElement({ left: 0, top: 0, width: 300, height: 300 }),
+      scrollTop: 220,
+      scrollHeight: 900,
+      clientHeight: 300,
+    };
+    const handle = overscroll(content as unknown as HTMLElement, {
+      scroller: scroller as unknown as HTMLElement,
+      preset: "default",
+      bounce: true,
+      zoom: true,
+    });
+
+    // Fast upward scroll hitting top edge (220 -> 0 in 20ms => -11000 px/s)
+    scroller.scrollTop = 0;
+    vi.advanceTimersByTime(20);
+    scroller.dispatch("scroll");
+    vi.advanceTimersByTime(16);
+    expect(content.style.transform).toContain("translate3d(0, ");
+    expect(content.style.transform).not.toContain("translate3d(0, -");
+    expect(content.style.transformOrigin).toBe("50% 0%");
+
+    vi.advanceTimersByTime(1400);
+    expect(content.style.transform).toBe("");
+    expect(content.style.transformOrigin).toBe("");
+
+    // Re-dispatching scroll while resting at top edge must not re-trigger fling.
+    vi.advanceTimersByTime(200);
+    scroller.dispatch("scroll");
+    vi.advanceTimersByTime(32);
+    expect(content.style.transform).toBe("");
+    expect(content.style.transformOrigin).toBe("");
+
+    // Fast downward scroll hitting bottom edge (0 -> 600 in 20ms)
+    scroller.scrollTop = 600;
+    vi.advanceTimersByTime(20);
+    scroller.dispatch("scroll");
+    vi.advanceTimersByTime(16);
+    expect(content.style.transform).toContain("translate3d(0, -");
+    expect(content.style.transformOrigin).toBe("50% 100%");
+
+    vi.advanceTimersByTime(1400);
+    expect(content.style.transform).toBe("");
+    expect(content.style.transformOrigin).toBe("");
+
+    handle.destroy();
+  });
+
+  it("transitions pill width without a 0.02 scale mainOffset jump and settles cleanly", () => {
+    const container = makeMockElement({ left: 0, top: 0, width: 400, height: 44 });
+    const pill = makeMockElement({ left: 0, top: 0, width: 0, height: 0 });
+    const tab1 = makeMockElement({ left: 10, top: 4, width: 80, height: 32 });
+    const tab2 = makeMockElement({ left: 10, top: 4, width: 160, height: 32 });
+
+    const xSpring = createPillSpring(
+      container as unknown as HTMLElement,
+      pill as unknown as HTMLElement,
+      "x",
+    );
+    xSpring.sync(tab1 as unknown as HTMLElement, true);
+    xSpring.setLift(true);
+    vi.advanceTimersByTime(400);
+
+    // Changing width from 80 to 160 while lifted keeps stretch * liftMain > 1 across scale = 0.98.
+    xSpring.sync(tab2 as unknown as HTMLElement);
+    const xs: number[] = [];
+    for (let i = 0; i < 45; i++) {
+      vi.advanceTimersByTime(16);
+      const match = pill.style.transform.match(/translate3d\(([-\d.]+)px/);
+      if (match) xs.push(Number(match[1]));
+    }
+    expect(xs.length).toBeGreaterThan(10);
+    for (let i = 1; i < xs.length; i++) {
+      expect(Math.abs(xs[i] - xs[i - 1])).toBeLessThan(0.5);
+    }
+
+    xSpring.setLift(false);
+    vi.advanceTimersByTime(2000);
+    expect(pill.style.width).toBe("160px");
+    expect(pill.style.transform).toBe("translate3d(10.00px, 4.00px, 0)");
+    xSpring.destroy();
   });
 });

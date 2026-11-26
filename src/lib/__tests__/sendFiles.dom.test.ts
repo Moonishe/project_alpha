@@ -499,6 +499,162 @@ describe("SendFiles image compression controls", () => {
       vi.useRealTimers();
     }
   });
+
+  it("ignores stale reencode completion after file removal and re-add without clearing newer job", async () => {
+    vi.useFakeTimers();
+    const pending: Array<{ resolve: (res: jpegQuality.ReencodeResult) => void }> = [];
+    const reencodeSpy = vi
+      .spyOn(jpegQuality, "reencodeImageFile")
+      .mockImplementation(() => {
+        return new Promise<jpegQuality.ReencodeResult>((resolve) => {
+          pending.push({ resolve });
+        });
+      });
+
+    try {
+      const file = makePngFile();
+      const onsend = vi.fn<(files: File[], caption: string, asPhoto: boolean) => void>();
+      const baseProps = {
+        onsend,
+        onadd: vi.fn(),
+        onpick: vi.fn(),
+        onremove: vi.fn(),
+        onclose: vi.fn(),
+      };
+      const view = render(SendFiles, { props: { ...baseProps, files: [file] } });
+
+      // Trigger first estimator reencode for `file`.
+      await vi.advanceTimersByTimeAsync(130);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(reencodeSpy).toHaveBeenCalledTimes(1);
+      expect(pending.length).toBe(1);
+
+      // Remove `file` (triggers clearFileCache) and re-add the exact same `File` instance.
+      await view.rerender({ ...baseProps, files: [] });
+      await settle();
+      await view.rerender({ ...baseProps, files: [file] });
+      await settle();
+
+      // Trigger the newer estimator reencode for the re-added `file`.
+      await vi.advanceTimersByTimeAsync(130);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(reencodeSpy).toHaveBeenCalledTimes(2);
+      expect(pending.length).toBe(2);
+
+      // Resolve the stale first job BEFORE the newer second job finishes.
+      const staleFile = new File(["stale"], "stale.jpg", { type: "image/jpeg" });
+      pending[0].resolve({
+        file: staleFile,
+        originalBytes: file.size,
+        compressedBytes: 999,
+        width: 100,
+        height: 100,
+      });
+      await settle();
+
+      // Clicking Send while the second job is still in-flight must reuse that in-flight
+      // job (0 extra reencodeImageFile calls), proving the stale `.finally()` did not clear it
+      // and the stale `.then()` did not pollute reencodeCache with `staleFile`.
+      const sendBtn = document.querySelector<HTMLButtonElement>(".actions button.primary")!;
+      await fireEvent.click(sendBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(reencodeSpy).toHaveBeenCalledTimes(2);
+      expect(onsend).not.toHaveBeenCalled();
+
+      // Resolve the newer second job -> submit sends `freshFile`, never `staleFile`.
+      const freshFile = new File(["fresh"], "fresh.jpg", { type: "image/jpeg" });
+      pending[1].resolve({
+        file: freshFile,
+        originalBytes: file.size,
+        compressedBytes: 123,
+        width: 100,
+        height: 100,
+      });
+      await settle();
+
+      expect(reencodeSpy).toHaveBeenCalledTimes(2);
+      expect(onsend).toHaveBeenCalledTimes(1);
+      const [sentFiles] = onsend.mock.calls[0];
+      expect(sentFiles).toEqual([freshFile]);
+    } finally {
+      reencodeSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("evicts oldest non-current cached variants beyond 24 MiB while preserving active variants", async () => {
+    vi.useFakeTimers();
+    const calls: Array<{ name: string; quality: number }> = [];
+    const TEN_MIB = 10 * 1024 * 1024;
+    const reencodeSpy = vi
+      .spyOn(jpegQuality, "reencodeImageFile")
+      .mockImplementation(async (file, opts) => {
+        calls.push({ name: file.name, quality: opts.quality });
+        return {
+          file: new File([`${file.name}-q${opts.quality}`], file.name.replace(/\.png$/, ".jpg"), {
+            type: "image/jpeg",
+          }),
+          originalBytes: file.size,
+          compressedBytes: TEN_MIB,
+          width: 100,
+          height: 100,
+        };
+      });
+
+    try {
+      const f1 = new File(["one"], "one.png", { type: "image/png" });
+      const f2 = new File(["two"], "two.png", { type: "image/png" });
+      const { onsend } = mountSendFiles([f1, f2]);
+
+      // Populate quality=88 cache for both files (20 MiB total <= 24 MiB).
+      await vi.advanceTimersByTimeAsync(130);
+      await settle();
+      expect(calls).toEqual([
+        { name: "one.png", quality: 88 },
+        { name: "two.png", quality: 88 },
+      ]);
+
+      // Switch to quality=60 (adds 20 MiB -> exceeds 24 MiB, so quality=88 variants are evicted
+      // while quality=60 active variants remain cached).
+      const chip60 = [...document.querySelectorAll<HTMLButtonElement>(".quality-chips button.chip")].find(
+        (c) => c.textContent?.trim() === "60%",
+      )!;
+      await fireEvent.click(chip60);
+      await vi.advanceTimersByTimeAsync(130);
+      await settle();
+      expect(calls).toHaveLength(4);
+
+      // Switch to quality=80 and verify quality=60 was evicted when total exceeded 24 MiB,
+      // then switch back to quality=60 -> must re-encode at least the evicted variant.
+      const chip80 = [...document.querySelectorAll<HTMLButtonElement>(".quality-chips button.chip")].find(
+        (c) => c.textContent?.trim() === "80%",
+      )!;
+      await fireEvent.click(chip80);
+      await vi.advanceTimersByTimeAsync(130);
+      await settle();
+      expect(calls).toHaveLength(6);
+
+      // Active quality=80 variants must still be preserved for submit() with 0 extra reencodes.
+      const beforeSubmitCalls = calls.length;
+      const sendBtn = document.querySelector<HTMLButtonElement>(".actions button.primary")!;
+      await fireEvent.click(sendBtn);
+      await settle();
+      expect(calls).toHaveLength(beforeSubmitCalls);
+      expect(onsend).toHaveBeenCalledTimes(1);
+
+      // Switching back to quality=60 must re-encode because those non-current variants were evicted.
+      await fireEvent.click(chip60);
+      await vi.advanceTimersByTimeAsync(130);
+      await settle();
+      expect(calls.length).toBeGreaterThan(beforeSubmitCalls);
+    } finally {
+      reencodeSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("reencodeImageFile rotation and flip transform order", () => {

@@ -179,7 +179,7 @@
   <div class="local-modal">
     <div class="backdrop" onclick={onclose} role="presentation"></div>
     <div
-      class="panel glass-panel"
+      class="panel glass-panel-static"
       role="dialog"
       aria-modal="true"
       aria-label="Локальные каналы"
@@ -208,7 +208,7 @@
           </button>
           <button
             type="button"
-            class="close-btn"
+            class="sheet-close-btn"
             use:squish={{ dragPull: true, scale: 0.94 }}
             onclick={onclose}
             aria-label="Закрыть"
@@ -247,7 +247,7 @@
           <div class="empty">Загрузка…</div>
         {:else if channels.length === 0}
           <div class="empty">
-            Добавьте публичный канал по @username — его посты будут обновляться локально без подписки.
+            Добавьте публичный канал по @username. Его посты будут обновляться локально без подписки.
           </div>
         {:else}
           {#each channels as ch (ch.peerId)}
@@ -317,7 +317,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 12px;
   }
 
   .title-wrap {
@@ -335,7 +335,7 @@
 
   .warn-badge {
     padding: 2px 8px;
-    border-radius: 999px;
+    border-radius: var(--radius-pill, 9999px);
     background: color-mix(in srgb, var(--warning-bg) 72%, transparent);
     border: 1px solid color-mix(in srgb, var(--warning-border) 76%, rgb(255 255 255 / 14%));
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%);
@@ -347,7 +347,7 @@
   .head-actions {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     flex-shrink: 0;
   }
 
@@ -357,32 +357,7 @@
     white-space: nowrap;
   }
 
-  .close-btn {
-    flex: none;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: var(--radius-pill, 9999px);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
-  }
-
-  .close-btn:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 10%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 76%, rgb(16 21 30 / 68%));
-    border-color: rgb(255 255 255 / 16%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-    color: var(--text);
-  }
-
-  .panel :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.close-btn):not(.chip):not(.pill):not(.del-btn)) {
+  .panel :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.sheet-close-btn):not(.chip):not(.pill):not(.del-btn)) {
     border-radius: var(--radius-control, 12px);
   }
 
@@ -394,7 +369,7 @@
   .add-form input {
     flex: 1;
     min-width: 0;
-    padding: 9px 12px;
+    padding: 8px 12px;
     border-radius: var(--radius-control, 12px);
     border: 1px solid rgb(255 255 255 / 12%);
     background:
@@ -412,15 +387,13 @@
   .primary {
     background: var(--accent);
     background-image: linear-gradient(180deg, rgb(255 255 255 / 18%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 26%),
-      0 2px 10px color-mix(in srgb, var(--accent) 26%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 26%);
     color: var(--accent-text);
   }
 
   .notice {
-    padding: 8px 10px;
-    border-radius: 10px;
+    padding: 8px 12px;
+    border-radius: var(--radius-control, 12px);
     border: 1px solid color-mix(in srgb, var(--accent) 28%, rgb(255 255 255 / 10%));
     background: color-mix(in srgb, var(--accent) 14%, transparent);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
@@ -429,8 +402,8 @@
   }
 
   .error {
-    padding: 8px 10px;
-    border-radius: 10px;
+    padding: 8px 12px;
+    border-radius: var(--radius-control, 12px);
     border: 1px solid color-mix(in srgb, var(--danger, #e5484d) 30%, rgb(255 255 255 / 10%));
     background: color-mix(in srgb, var(--danger, #e5484d) 14%, transparent);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
@@ -444,7 +417,7 @@
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
   }
 
   .empty {
@@ -458,8 +431,8 @@
   .row {
     display: flex;
     align-items: center;
-    gap: 6px;
-    border-radius: 14px;
+    gap: 8px;
+    border-radius: var(--radius-control, 12px);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
       color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
@@ -467,7 +440,7 @@
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 9%),
       0 2px 10px rgb(0 0 0 / 14%);
-    padding: 4px 6px 4px 4px;
+    padding: 4px 8px 4px 4px;
     transition: border-color 140ms ease, background 140ms ease;
   }
 
@@ -476,14 +449,14 @@
     min-width: 0;
     padding: 6px 8px;
     border: none;
-    border-radius: 10px;
+    border-radius: var(--radius-control, 12px);
     background: transparent;
     color: var(--text);
     text-align: left;
     cursor: pointer;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
     transition: background 140ms ease;
   }
 
@@ -526,13 +499,11 @@
     flex: none;
     min-width: 18px;
     height: 18px;
-    padding: 0 5px;
-    border-radius: 999px;
+    padding: 0 6px;
+    border-radius: var(--radius-pill, 9999px);
     background: var(--accent);
     background-image: linear-gradient(180deg, rgb(255 255 255 / 18%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 10%) 100%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 26%),
-      0 2px 8px color-mix(in srgb, var(--accent) 24%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 26%);
     color: var(--accent-text);
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
@@ -561,17 +532,20 @@
     color: var(--danger, #e5484d);
   }
 
-  :global(:root[data-theme="light"]) .close-btn:hover {
-    background: rgb(255 255 255 / 86%);
-    border-color: rgb(15 23 42 / 14%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), 0 2px 6px rgb(15 23 42 / 8%);
-    color: var(--text);
-  }
-
   :global(:root[data-theme="light"]) .add-form input {
     background: rgb(255 255 255 / 78%);
     border-color: rgb(15 23 42 / 12%);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .notice {
+    border-color: color-mix(in srgb, var(--accent) 32%, rgb(15 23 42 / 14%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 75%);
+  }
+
+  :global(:root[data-theme="light"]) .error {
+    border-color: color-mix(in srgb, var(--danger, #e5484d) 34%, rgb(15 23 42 / 14%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 75%);
   }
 
   :global(:root[data-theme="light"]) .row {
@@ -586,5 +560,13 @@
 
   :global(:root[data-theme="light"]) .warn-badge {
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 75%);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .row,
+    .row-main,
+    button {
+      transition: none;
+    }
   }
 </style>

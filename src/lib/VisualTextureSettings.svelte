@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import {
+    ATMOSPHERE_OPTIONS,
     applyVisualSettings,
     saveSettings,
     settings,
@@ -35,24 +36,18 @@
     {
       id: "realistic",
       title: "Реалистичный",
-      desc: "Физическое преломление Снелла, призматическая дисперсия и 3D-блик граней.",
+      desc: "Выраженный объёмный блик по краям",
     },
     {
       id: "natural",
       title: "Естественный",
-      desc: "Жидкое стекло iOS 27 с двухъядерным рассеиванием и мягким рельефом.",
+      desc: "Полупрозрачное стекло с мягким размытием",
     },
     {
       id: "soft",
       title: "Мягкий",
-      desc: "Плотное сатиновое стекло без линзового искажения для максимальной читаемости.",
+      desc: "Плотное матовое стекло без искажения",
     },
-  ];
-
-  const ATMOSPHERES: { id: Atmosphere; label: string }[] = [
-    { id: "classic", label: "Классика" },
-    { id: "aurora", label: "Аврора" },
-    { id: "amber", label: "Янтарь" },
   ];
 
   onMount(() => {
@@ -114,11 +109,6 @@
     commitVisual();
   }
 
-  function toggleTouchGlow() {
-    settings.touchGlow = !settings.touchGlow;
-    commitVisual();
-  }
-
   function setAtmosphere(atmosphere: Atmosphere) {
     settings.atmosphere = atmosphere;
     commitVisual();
@@ -176,20 +166,19 @@
 
 <div class="backdrop" onclick={onclose} role="presentation"></div>
 <div
-  class="modal glass-panel texture-modal"
+  class="modal glass-panel-static texture-modal"
   role="dialog"
   aria-modal="true"
   aria-label="Визуальная текстура"
   tabindex="-1"
   bind:this={box}
   use:floatingWindow={{ key: "visual-texture", minWidth: 420, minHeight: 340 }}
-  use:liquidGlass={{ radius: 22, tier: "panel" }}
 >
   <header class="modal-head">
     <h2>Визуальная текстура</h2>
     <button
       type="button"
-      class="close-btn"
+      class="sheet-close-btn"
       onclick={onclose}
       aria-label="Закрыть"
       use:squish={{ dragPull: true, scale: 0.94 }}
@@ -253,7 +242,6 @@
     >
       <div
         class="crystal-capsule glass-surface"
-        data-glow-active={activeDrag?.target === "capsule" ? "true" : undefined}
         use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}
         use:squish={{ scale: 0.96 }}
       >
@@ -274,7 +262,6 @@
     >
       <div
         class="crystal-orb glass-surface"
-        data-glow-active={activeDrag?.target === "orb" ? "true" : undefined}
         use:liquidGlass={{ radius: 22, tier: "orb", chromatic: true }}
         use:squish={{ scale: 0.94 }}
       >
@@ -304,28 +291,10 @@
     {/each}
   </div>
 
-  <div class="row-card" class:dimmed={!settings.highQuality}>
-    <div class="row-copy">
-      <span class="row-title">Подсветка при наведении</span>
-      <span class="row-note">Световой блик по краю стеклянных элементов под курсором.</span>
-    </div>
-    <button
-      type="button"
-      role="switch"
-      aria-checked={settings.touchGlow}
-      aria-label="Подсветка при наведении"
-      disabled={!settings.highQuality}
-      class="os-switch"
-      class:on={settings.touchGlow}
-      onclick={toggleTouchGlow}
-      use:squish={{ dragPull: true, scale: 0.94 }}
-    ></button>
-  </div>
-
   <div class="atm-block">
     <span class="atm-label">Атмосфера фона</span>
     <div class="atm-group" role="radiogroup" aria-label="Атмосфера фона">
-      {#each ATMOSPHERES as atm (atm.id)}
+      {#each ATMOSPHERE_OPTIONS as atm (atm.id)}
         <button
           type="button"
           role="radio"
@@ -335,7 +304,8 @@
           onclick={() => setAtmosphere(atm.id)}
           use:squish={{ dragPull: true, scale: 0.94 }}
         >
-          {atm.label}
+          <span class="atm-swatch" style:background={atm.swatch} aria-hidden="true"></span>
+          <span>{atm.label}</span>
         </button>
       {/each}
     </div>
@@ -369,8 +339,8 @@
     transform: translate(-50%, -50%);
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 16px 18px;
+    gap: 12px;
+    padding: 16px 20px;
     border-radius: var(--radius-sheet, 22px);
     color: var(--text);
   }
@@ -388,36 +358,12 @@
     font-weight: 600;
   }
 
-  .close-btn {
-    flex: none;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: none;
-    border-radius: var(--radius-pill, 9999px);
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-  }
-
-  .close-btn:hover {
-    background: var(--bg-hover);
-    color: var(--text);
-  }
-
-  .texture-modal button:not(.close-btn):not(.chip):not(.pill):not(.os-switch) {
-    border-radius: var(--radius-control, 12px);
-  }
-
   .row-card {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 10px 12px;
+    padding: 12px;
     border-radius: 14px;
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
@@ -491,6 +437,138 @@
       linear-gradient(135deg, #101b30 0%, #181430 100%);
   }
 
+  .preview-stage[data-atm="glacier"] {
+    --wave-a1: #4aa9ff;
+    --wave-a2: #38bdf8;
+    --wave-a3: #1d4ed8;
+    --wave-b1: #93c5fd;
+    --wave-b2: #0284c7;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(74 169 255 / 44%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(56 210 245 / 34%), transparent 72%),
+      linear-gradient(135deg, #071320 0%, #0d253d 100%);
+  }
+
+  .preview-stage[data-atm="emerald"] {
+    --wave-a1: #34d399;
+    --wave-a2: #14b8a6;
+    --wave-a3: #059669;
+    --wave-b1: #6ee7b7;
+    --wave-b2: #0d9488;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(52 211 153 / 40%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(20 184 166 / 34%), transparent 72%),
+      linear-gradient(135deg, #061813 0%, #0c2c23 100%);
+  }
+
+  .preview-stage[data-atm="amethyst"] {
+    --wave-a1: #a78bfa;
+    --wave-a2: #60a5fa;
+    --wave-a3: #7c3aed;
+    --wave-b1: #c4b5fd;
+    --wave-b2: #6366f1;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(167 139 250 / 44%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(96 165 250 / 38%), transparent 72%),
+      linear-gradient(135deg, #0e0b1f 0%, #1d1538 100%);
+  }
+
+  .preview-stage[data-atm="rose"] {
+    --wave-a1: #f47296;
+    --wave-a2: #e879f9;
+    --wave-a3: #be185d;
+    --wave-b1: #fda4af;
+    --wave-b2: #a855f7;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(244 114 150 / 44%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(192 132 252 / 36%), transparent 72%),
+      linear-gradient(135deg, #190b16 0%, #2b1224 100%);
+  }
+
+  .preview-stage[data-atm="graphite"] {
+    --wave-a1: #94a3b8;
+    --wave-a2: #64748b;
+    --wave-a3: #475569;
+    --wave-b1: #cbd5e1;
+    --wave-b2: #334155;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(182 194 207 / 24%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(120 136 154 / 22%), transparent 72%),
+      linear-gradient(135deg, #0d1015 0%, #171c24 100%);
+  }
+
+  .preview-stage[data-atm="amber"] {
+    --wave-a1: #f59e0b;
+    --wave-a2: #d97706;
+    --wave-a3: #92400e;
+    --wave-b1: #fcd34d;
+    --wave-b2: #b45309;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(245 158 11 / 42%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(217 119 6 / 34%), transparent 72%),
+      linear-gradient(135deg, #211408 0%, #120b05 100%);
+  }
+
+  .preview-stage[data-atm="fog"] {
+    --wave-a1: #cbd5e1;
+    --wave-a2: #94a3b8;
+    --wave-a3: #475569;
+    --wave-b1: #e2e8f0;
+    --wave-b2: #64748b;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(238 241 246 / 24%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(169 180 198 / 26%), transparent 72%),
+      linear-gradient(155deg, #131820 0%, #0a0d13 100%);
+  }
+
+  .preview-stage[data-atm="apricot"] {
+    --wave-a1: #ffb380;
+    --wave-a2: #ee7d52;
+    --wave-a3: #b05244;
+    --wave-b1: #ffe3cc;
+    --wave-b2: #d96b43;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(255 227 204 / 24%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(238 125 82 / 38%), transparent 72%),
+      linear-gradient(155deg, #1c110e 0%, #0d0807 100%);
+  }
+
+  .preview-stage[data-atm="moss"] {
+    --wave-a1: #a3b18a;
+    --wave-a2: #5f7a52;
+    --wave-a3: #3a5a40;
+    --wave-b1: #ccd5ae;
+    --wave-b2: #4a6b4e;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(227 233 214 / 20%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(95 122 82 / 40%), transparent 72%),
+      linear-gradient(155deg, #0d150e 0%, #070c08 100%);
+  }
+
+  .preview-stage[data-atm="dusk"] {
+    --wave-a1: #8d99ae;
+    --wave-a2: #68729c;
+    --wave-a3: #383c60;
+    --wave-b1: #b8c0d4;
+    --wave-b2: #4a4e7a;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(141 153 174 / 34%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(104 114 156 / 34%), transparent 72%),
+      linear-gradient(155deg, #23253a 0%, #121422 100%);
+  }
+
+  .preview-stage[data-atm="accent"] {
+    --wave-a1: var(--stage-accent, var(--accent));
+    --wave-a2: color-mix(in srgb, var(--stage-accent, var(--accent)) 72%, #38bdf8 28%);
+    --wave-a3: color-mix(in srgb, var(--stage-accent, var(--accent)) 65%, #8b5cf6 35%);
+    --wave-b1: color-mix(in srgb, var(--stage-accent, var(--accent)) 76%, #ffffff 24%);
+    --wave-b2: color-mix(in srgb, var(--stage-accent, var(--accent)) 60%, #1e293b 40%);
+    background:
+      radial-gradient(240px 120px at 18% 20%, color-mix(in srgb, var(--stage-accent, var(--accent)) 42%, transparent), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, var(--irid-cyan), transparent 72%),
+      linear-gradient(135deg, color-mix(in srgb, var(--stage-accent, var(--accent)) 20%, #0d1420) 0%, #0b1019 100%);
+  }
+
   :global(:root[data-theme="light"]) .preview-stage {
     background:
       radial-gradient(240px 120px at 18% 24%, rgb(255 186 122 / 65%), transparent 72%),
@@ -510,6 +588,113 @@
       radial-gradient(240px 120px at 18% 20%, rgb(146 204 255 / 72%), transparent 72%),
       radial-gradient(220px 120px at 84% 82%, rgb(144 236 220 / 68%), transparent 72%),
       linear-gradient(135deg, #dfeeff 0%, #e4e2fc 100%);
+  }
+
+  :global(:root[data-theme="light"]) .preview-stage[data-atm="glacier"] {
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(174 216 255 / 78%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(182 232 252 / 72%), transparent 72%),
+      linear-gradient(135deg, #eef6ff 0%, #ddeeff 100%);
+  }
+
+  :global(:root[data-theme="light"]) .preview-stage[data-atm="emerald"] {
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(167 243 208 / 76%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(153 246 228 / 70%), transparent 72%),
+      linear-gradient(135deg, #ecfdf5 0%, #daf5ea 100%);
+  }
+
+  :global(:root[data-theme="light"]) .preview-stage[data-atm="amethyst"] {
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(221 214 254 / 80%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(191 219 254 / 74%), transparent 72%),
+      linear-gradient(135deg, #f4f1ff 0%, #eae3ff 100%);
+  }
+
+  :global(:root[data-theme="light"]) .preview-stage[data-atm="rose"] {
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(254 205 211 / 78%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(243 216 254 / 72%), transparent 72%),
+      linear-gradient(135deg, #fff1f6 0%, #fde3ec 100%);
+  }
+
+  :global(:root[data-theme="light"]) .preview-stage[data-atm="graphite"] {
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(218 225 234 / 76%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(208 217 228 / 70%), transparent 72%),
+      linear-gradient(135deg, #f2f4f7 0%, #e6eaf0 100%);
+  }
+
+  :global(:root[data-theme="light"]) .preview-stage[data-atm="amber"] {
+    --wave-a1: #f59e0b;
+    --wave-a2: #fbbf24;
+    --wave-a3: #d97706;
+    --wave-b1: #fde68a;
+    --wave-b2: #f59e0b;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(253 224 140 / 78%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(251 191 36 / 54%), transparent 72%),
+      linear-gradient(135deg, #fff8eb 0%, #fce8c8 100%);
+  }
+
+  :global(:root[data-theme="light"]) .preview-stage[data-atm="fog"] {
+    --wave-a1: #cbd5e1;
+    --wave-a2: #a9b4c6;
+    --wave-a3: #7a8aa4;
+    --wave-b1: #eef1f6;
+    --wave-b2: #94a3b8;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(247 249 252 / 86%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(169 180 198 / 58%), transparent 72%),
+      linear-gradient(150deg, #eef1f6 0%, #c2ccd9 100%);
+  }
+
+  :global(:root[data-theme="light"]) .preview-stage[data-atm="apricot"] {
+    --wave-a1: #f5a680;
+    --wave-a2: #ee7d52;
+    --wave-a3: #d96b43;
+    --wave-b1: #ffe3cc;
+    --wave-b2: #f4a27d;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(255 227 204 / 86%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(238 125 82 / 50%), transparent 72%),
+      linear-gradient(150deg, #fff1e5 0%, #f9d1b8 100%);
+  }
+
+  :global(:root[data-theme="light"]) .preview-stage[data-atm="moss"] {
+    --wave-a1: #b5c79f;
+    --wave-a2: #84a070;
+    --wave-a3: #5f7a52;
+    --wave-b1: #e3e9d6;
+    --wave-b2: #769364;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(227 233 214 / 88%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(181 199 159 / 68%), transparent 72%),
+      linear-gradient(150deg, #eff3e7 0%, #d2ddc2 100%);
+  }
+
+  :global(:root[data-theme="light"]) .preview-stage[data-atm="dusk"] {
+    --wave-a1: #a5aebf;
+    --wave-a2: #8d99ae;
+    --wave-a3: #68729c;
+    --wave-b1: #eef1f7;
+    --wave-b2: #7c87a3;
+    background:
+      radial-gradient(240px 120px at 18% 20%, rgb(238 241 247 / 82%), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, rgb(141 153 174 / 52%), transparent 72%),
+      linear-gradient(150deg, #eceff5 0%, #cfd6e4 100%);
+  }
+
+  :global(:root[data-theme="light"]) .preview-stage[data-atm="accent"] {
+    --wave-a1: var(--stage-accent, var(--accent));
+    --wave-a2: color-mix(in srgb, var(--stage-accent, var(--accent)) 68%, #60a5fa 32%);
+    --wave-a3: color-mix(in srgb, var(--stage-accent, var(--accent)) 62%, #a78bfa 38%);
+    --wave-b1: color-mix(in srgb, var(--stage-accent, var(--accent)) 52%, #ffffff 48%);
+    --wave-b2: color-mix(in srgb, var(--stage-accent, var(--accent)) 70%, #cbd5e1 30%);
+    background:
+      radial-gradient(240px 120px at 18% 20%, color-mix(in srgb, var(--stage-accent, var(--accent)) 30%, transparent), transparent 72%),
+      radial-gradient(220px 120px at 84% 82%, var(--irid-cyan), transparent 72%),
+      linear-gradient(135deg, color-mix(in srgb, var(--stage-accent, var(--accent)) 18%, #f4f8fd) 0%, color-mix(in srgb, var(--stage-accent, var(--accent)) 24%, #e8eff8) 100%);
   }
 
   .wave-bg {
@@ -559,9 +744,9 @@
   }
 
   .crystal-capsule {
-    gap: 14px;
+    gap: 12px;
     height: 44px;
-    padding: 0 18px;
+    padding: 0 16px;
     border-radius: 22px;
   }
 
@@ -574,7 +759,7 @@
   .tier-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
   }
 
   .tier-row {
@@ -609,8 +794,7 @@
     border-color: color-mix(in srgb, var(--accent) 52%, rgb(255 255 255 / 28%));
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 20%),
-      inset 0 -1px 0 rgb(0 0 0 / 24%),
-      0 2px 10px color-mix(in srgb, var(--accent) 18%, transparent);
+      inset 0 -1px 0 rgb(0 0 0 / 24%);
   }
 
   .atm-block {
@@ -628,11 +812,14 @@
   .atm-group {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px;
+    gap: 8px;
   }
 
   .atm-pill {
-    padding: 8px 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 8px 12px;
     border-radius: var(--radius-control, 12px);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
@@ -643,6 +830,22 @@
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .atm-swatch {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    flex: none;
+    box-shadow:
+      inset 0 0 0 1px rgb(255 255 255 / 26%),
+      0 1px 2px rgb(0 0 0 / 28%);
+  }
+
+  :global(:root[data-theme="light"]) .atm-swatch {
+    box-shadow:
+      inset 0 0 0 1px rgb(15 23 42 / 18%),
+      0 1px 2px rgb(15 23 42 / 12%);
   }
 
   .atm-pill:hover:not(.on) {
@@ -656,8 +859,7 @@
     border-color: color-mix(in srgb, var(--accent) 54%, rgb(255 255 255 / 28%));
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 22%),
-      inset 0 -1px 0 rgb(0 0 0 / 24%),
-      0 2px 10px color-mix(in srgb, var(--accent) 20%, transparent);
+      inset 0 -1px 0 rgb(0 0 0 / 24%);
     color: var(--text);
     font-weight: 600;
   }
@@ -682,15 +884,18 @@
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
+  :global(:root[data-theme="light"]) .atm-pill:hover:not(.on) {
+    background: rgb(255 255 255 / 92%);
+    border-color: rgb(15 23 42 / 20%);
+  }
+
   :global(:root[data-theme="light"]) .tier-row.selected,
   :global(:root[data-theme="light"]) .atm-pill.on {
     background:
       linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
       color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 92%));
     border-color: color-mix(in srgb, var(--accent) 55%, rgb(15 23 42 / 18%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 96%),
-      0 2px 8px color-mix(in srgb, var(--accent) 14%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 96%);
     color: var(--text);
   }
 

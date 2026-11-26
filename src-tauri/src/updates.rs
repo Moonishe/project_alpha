@@ -2269,7 +2269,7 @@ mod tests {
         };
         let ui = UiSink::with_account("test", "Test");
         ui.attach(channel);
-        let settings = Settings::new(std::env::temp_dir().join(format!("oxigram-update-test-{}", std::process::id())));
+        let settings = Settings::new(std::env::temp_dir().join(format!("kyus-update-test-{}", std::process::id())));
 
         let _ = apply_raw_updates(
             &db,

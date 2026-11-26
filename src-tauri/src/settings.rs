@@ -495,7 +495,7 @@ mod tests {
     /// A directory per test: the defaults test reads the disk, so it must not
     /// race the roundtrip's file in the same folder (tests run in parallel).
     fn dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("oxigram-settings-test-{}-{}", std::process::id(), name))
+        std::env::temp_dir().join(format!("kyus-settings-test-{}-{}", std::process::id(), name))
     }
 
     #[test]

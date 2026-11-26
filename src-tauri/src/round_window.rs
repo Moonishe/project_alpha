@@ -228,7 +228,7 @@ pub fn open_or_update(app: &tauri::AppHandle, scale: u32) -> Result<(), UiError>
         ROUND_WINDOW_LABEL,
         WebviewUrl::App("index.html?window=round-pip".into()),
     )
-    .title("Oxigram Round Video")
+    .title("kyus Round Video")
     .decorations(false)
     .transparent(true)
     .always_on_top(true)
@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn round_window_state_persists_clamped_geometry() {
-        let dir = std::env::temp_dir().join(format!("oxigram-round-win-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-round-win-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn round_window_memory_position_update_defers_disk_write_until_persist() {
-        let dir = std::env::temp_dir().join(format!("oxigram-round-win-mem-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-round-win-mem-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

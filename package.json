@@ -1,5 +1,5 @@
 {
-  "name": "oxigram",
+  "name": "kyus",
   "version": "0.1.0",
   "description": "Ultralight Telegram desktop client (Tauri + Rust + Svelte)",
   "type": "module",

@@ -69,7 +69,7 @@ async fn pause_on(notify: &tokio::sync::Notify, visible: impl Fn() -> bool) {
     }
 }
 
-/// Keeps "Oxigram — 64 МБ ОЗУ" in the main window's title. A Tokio task (no
+/// Keeps "kyus — 64 МБ ОЗУ" in the main window's title. A Tokio task (no
 /// dedicated OS thread / stack) that ticks every `TITLE_EVERY` while the window
 /// is on screen and parks on `WAKE` — without any timer — while it is not.
 pub fn show_in_title<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
@@ -103,7 +103,7 @@ pub fn show_in_title<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
             if let Some(info) = info {
                 let unread = UNREAD.load(std::sync::atomic::Ordering::Relaxed);
                 let count = if unread > 0 { format!(" ({unread})") } else { String::new() };
-                let title = format!("Oxigram{count} — {} МБ ОЗУ", info.bytes / (1024 * 1024));
+                let title = format!("kyus{count} — {} МБ ОЗУ", info.bytes / (1024 * 1024));
                 if title != shown && window.set_title(&title).is_ok() {
                     shown = title;
                 }

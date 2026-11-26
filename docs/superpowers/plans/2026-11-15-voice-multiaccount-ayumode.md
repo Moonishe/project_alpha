@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development (recommended) or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add voice recording, all-online multi-account, and the gated "AyuMode" privacy features (ghost mode, keeping deleted messages, keeping TTL media) to Oxigram with minimal memory footprint.
+**Goal:** Add voice recording, all-online multi-account, and the gated "AyuMode" privacy features (ghost mode, keeping deleted messages, keeping TTL media) to kyus with minimal memory footprint.
 
 **Architecture:** Rust backend owns all new behavior (voice transcoding pipeline, per-account connection manager, delete/TTL hooks in the update stream, privacy gates at the two MTProto send sites); Svelte frontend renders recording UI, account switcher, and privacy settings, talking through the existing raw-body invoke + Channel event stream.
 
@@ -24,7 +24,7 @@
 1. History resync wiping saved deleted flags — a refetch of a chat must not resurrect or erase `deleted=1` rows. Test in Task 5 (`resync_preserves_deleted_flags`).
 2. Events addressed to the wrong account after a switch — every channel event must carry the slot it came from; the frontend must ignore foreign slots. Test in Task 8 (`events_are_tagged_with_their_account`).
 3. Ghost mode leaking a read receipt on chat open — with `ghost_read` on and the chat not in exceptions, `mark_read` must send nothing. Test in Task 4 (`ghost_read_blocks_the_read_request`).
-4. Migration losing the session of an existing single-account install — the old `oxigram.db` must land in `accounts/<id>/` and still authorize. Test in Task 10 (`old_database_moves_into_accounts_and_keeps_the_session`).
+4. Migration losing the session of an existing single-account install — the old `kyus.db` must land in `accounts/<id>/` and still authorize. Test in Task 10 (`old_database_moves_into_accounts_and_keeps_the_session`).
 5. Voice conversion buffering the whole recording — convert must consume and produce in fixed-size windows, not grow buffers with input length. Review note in Task 1; test asserts output structure (`convert_roundtrips_a_generated_stream`).
 
 ---
@@ -205,7 +205,7 @@
 ### Task 10: Migration of existing installs and last-active slot
 
 **Files:**
-- Modify: `src-tauri/src/tg.rs` (startup: if legacy `data_dir/oxigram.db` exists → read self user id from `peer_info` (USER_SELF flag via `store::session` helpers or a small SQL read), move the DB into `accounts/<id>/` (fallback `accounts/0`) and the old flat `$APPCACHE/media` tree into `$APPCACHE/media/<id>/`, one-time; restore `active_slot` from `settings.json`, else first account)
+- Modify: `src-tauri/src/tg.rs` (startup: if legacy `data_dir/kyus.db` exists → read self user id from `peer_info` (USER_SELF flag via `store::session` helpers or a small SQL read), move the DB into `accounts/<id>/` (fallback `accounts/0`) and the old flat `$APPCACHE/media` tree into `$APPCACHE/media/<id>/`, one-time; restore `active_slot` from `settings.json`, else first account)
 - Modify: `src-tauri/src/settings.rs` (`active_slot` field getter/setter — private, used by manager)
 
 **Interfaces:**
@@ -226,4 +226,4 @@
 - [ ] **Step 1: Update both READMEs** (Russian first, English mirroring it).
 - [ ] **Step 2: Run full gates**: `npm run check`; `cd src-tauri && cargo test`. Both PASS.
 - [ ] **Step 3: Commit** `docs: fork README, feature list for voice, accounts, privacy`.
-- [ ] **Step 4: Verification dispatch** — `oxigram-verifier` reviews the whole branch per the Review Focus list; fix anything it reports as FAIL, re-run gates.
+- [ ] **Step 4: Verification dispatch** — `kyus-verifier` reviews the whole branch per the Review Focus list; fix anything it reports as FAIL, re-run gates.

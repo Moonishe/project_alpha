@@ -33,14 +33,14 @@ describe("perfEco coordinator", () => {
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   });
 
-  it("toggles eco on page visibility and Tauri oxigram:eco, evicting glass and pausing springs", async () => {
+  it("toggles eco on page visibility and Tauri kyus:eco, evicting glass and pausing springs", async () => {
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     const optics = await import("../optics");
     const spring = await import("../spring");
     const { initPerfEco } = await import("../perfEco.svelte");
 
     const stop = initPerfEco();
-    await vi.waitFor(() => expect(tauriListeners.has("oxigram:eco")).toBe(true));
+    await vi.waitFor(() => expect(tauriListeners.has("kyus:eco")).toBe(true));
     expect(document.documentElement.dataset.eco).toBe("false");
 
     // Hide page via visibilitychange
@@ -65,113 +65,106 @@ describe("perfEco coordinator", () => {
     expect(document.documentElement.dataset.eco).toBe("false");
     expect(optics.refreshAllGlass).toHaveBeenCalled();
 
-    // Minimize via Tauri oxigram:eco event
-    tauriListeners.get("oxigram:eco")?.({ payload: true });
+    // Minimize via Tauri kyus:eco event
+    tauriListeners.get("kyus:eco")?.({ payload: true });
     expect(document.documentElement.dataset.eco).toBe("true");
 
-    tauriListeners.get("oxigram:eco")?.({ payload: false });
+    tauriListeners.get("kyus:eco")?.({ payload: false });
     expect(document.documentElement.dataset.eco).toBe("false");
 
     stop();
     expect(unlistenSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("throttles delegated pointermove to rAF for [data-touch-glow='true'] and pauses during scroll + 120ms debounce", async () => {
-    vi.useFakeTimers();
-    const { initPerfEco, setScrolling } = await import("../perfEco.svelte");
+  it("does not track pointer position or add a flash to glass controls", async () => {
+    const { initPerfEco } = await import("../perfEco.svelte");
     const stop = initPerfEco();
+    const root = document.documentElement;
+    root.dataset.touchGlow = "true";
+    root.dataset.hq = "true";
+    const button = document.createElement("button");
+    button.className = "glass-surface";
+    button.dataset.touchGlow = "true";
+    button.getBoundingClientRect = () => new DOMRect(10, 20, 120, 40);
+    document.body.appendChild(button);
 
-    const glowEl = document.createElement("div");
-    glowEl.setAttribute("data-touch-glow", "true");
-    glowEl.getBoundingClientRect = () =>
-      ({ left: 20, top: 10, width: 100, height: 40, right: 120, bottom: 50, x: 20, y: 10, toJSON() {} });
-    document.body.appendChild(glowEl);
+    vi.useFakeTimers();
+    try {
+      button.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 50, clientY: 36 }));
+      vi.advanceTimersByTime(20);
+      expect(button.style.getPropertyValue("--mx")).toBe("");
 
-    glowEl.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 65, clientY: 28 }));
-    vi.advanceTimersByTime(16);
-    expect(glowEl.style.getPropertyValue("--mx")).toBe("45px");
-    expect(glowEl.style.getPropertyValue("--my")).toBe("18px");
-
-    // Suppresses updates while scrolling and for 120ms after setScrolling(false)
-    setScrolling(true);
-    glowEl.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 90, clientY: 30 }));
-    vi.advanceTimersByTime(20);
-    expect(glowEl.style.getPropertyValue("--mx")).toBe("45px");
-
-    setScrolling(false);
-    vi.advanceTimersByTime(100);
-    glowEl.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 90, clientY: 30 }));
-    vi.advanceTimersByTime(16);
-    expect(glowEl.style.getPropertyValue("--mx")).toBe("45px");
-
-    // After 120ms cooldown expires, pointer tracking resumes
-    vi.advanceTimersByTime(30);
-    glowEl.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 90, clientY: 30 }));
-    vi.advanceTimersByTime(20);
-    expect(glowEl.style.getPropertyValue("--mx")).toBe("70px");
-    expect(glowEl.style.getPropertyValue("--my")).toBe("20px");
-
-    stop();
+      button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
+      expect(button.dataset.glint).toBeUndefined();
+      expect(button.childElementCount).toBe(0);
+    } finally {
+      stop();
+      button.remove();
+      vi.useRealTimers();
+    }
   });
 
-  it("spawns and cleans up clipped click ripples on .glass-surface buttons when touchGlow is enabled", async () => {
-    vi.useFakeTimers();
+  it("evicts only unreferenced (refs === 0) avatars when entering eco mode", async () => {
+    const { acquireSizedAvatar, forgetMediaUrls } = await import("../../ipc");
     const { initPerfEco } = await import("../perfEco.svelte");
-    document.documentElement.dataset.touchGlow = "true";
-    document.documentElement.dataset.hq = "true";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        blob: async () => new Blob(["px"], { type: "image/jpeg" }),
+      })),
+    );
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async () => ({ width: 800, height: 600, close: vi.fn() })),
+    );
+    const realCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, "createElement").mockImplementation(((tagName: string) =>
+      tagName === "canvas"
+        ? ({
+            width: 0,
+            height: 0,
+            getContext: () => ({ drawImage: () => {} }),
+            toBlob: (done: (blob: Blob | null) => void, type: string) =>
+              done(new Blob(["px"], { type })),
+          } as unknown as HTMLElement)
+        : realCreateElement(tagName)) as typeof document.createElement);
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    flushSync();
+
+    const held = await acquireSizedAvatar("asset://eco-held.jpg", 42, "A");
+    const idle = await acquireSizedAvatar("asset://eco-idle.jpg", 42, "A");
+    idle.release();
+
+    vi.mocked(URL.revokeObjectURL).mockClear();
     const stop = initPerfEco();
 
-    const btn = document.createElement("button");
-    btn.className = "glass-surface";
-    btn.getBoundingClientRect = () =>
-      ({ left: 10, top: 20, width: 120, height: 40, right: 130, bottom: 60, x: 10, y: 20, toJSON() {} });
-    document.body.appendChild(btn);
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "hidden",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    flushSync();
 
-    btn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse", clientX: 50, clientY: 36 }));
-    const wave = btn.querySelector<HTMLElement>(".ox-glass-ripple-host .ox-glass-ripple");
-    expect(wave).not.toBeNull();
-    expect(wave?.style.left).toBe("40px");
-    expect(wave?.style.top).toBe("16px");
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(idle.url);
+    expect(URL.revokeObjectURL).not.toHaveBeenCalledWith(held.url);
 
-    vi.advanceTimersByTime(550);
-    expect(btn.querySelector(".ox-glass-ripple-host")).toBeNull();
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    flushSync();
 
-    // Suppressed when touchGlow is off
-    document.documentElement.dataset.touchGlow = "false";
-    btn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse", clientX: 50, clientY: 36 }));
-    expect(btn.querySelector(".ox-glass-ripple-host")).toBeNull();
-
+    held.release();
     stop();
-    btn.remove();
-    vi.useRealTimers();
-  });
-
-  it("tracks cursor --mx/--my rim coordinates on .folders-wrap without spawning a container ripple", async () => {
-    vi.useFakeTimers();
-    const { initPerfEco } = await import("../perfEco.svelte");
-    document.documentElement.dataset.touchGlow = "true";
-    document.documentElement.dataset.hq = "true";
-    const stop = initPerfEco();
-
-    const wrap = document.createElement("div");
-    wrap.className = "folders-wrap top";
-    wrap.getBoundingClientRect = () =>
-      ({ left: 10, top: 8, width: 200, height: 38, right: 210, bottom: 46, x: 10, y: 8, toJSON() {} });
-    const tab = document.createElement("button");
-    tab.className = "tab";
-    wrap.appendChild(tab);
-    document.body.appendChild(wrap);
-
-    tab.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 75, clientY: 24 }));
-    vi.advanceTimersByTime(16);
-    expect(wrap.style.getPropertyValue("--mx")).toBe("65px");
-    expect(wrap.style.getPropertyValue("--my")).toBe("16px");
-
-    tab.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse", clientX: 75, clientY: 24 }));
-    expect(wrap.querySelector(".ox-glass-ripple-host")).toBeNull();
-
-    stop();
-    wrap.remove();
-    vi.useRealTimers();
+    forgetMediaUrls();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 });

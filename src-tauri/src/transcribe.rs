@@ -77,7 +77,7 @@ fn next_boundary() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let mixed = nanos ^ (u128::from(seq) << 64) ^ u128::from(std::process::id());
-    format!("oxigram-groq-{seq:x}-{mixed:x}")
+    format!("kyus-groq-{seq:x}-{mixed:x}")
 }
 
 fn write_multipart_prefix(
@@ -446,7 +446,7 @@ mod tests {
         );
         let b1 = next_boundary();
         let b2 = next_boundary();
-        assert!(b1.starts_with("oxigram-groq-"));
+        assert!(b1.starts_with("kyus-groq-"));
         assert_ne!(b1, b2);
     }
 
@@ -454,8 +454,8 @@ mod tests {
     async fn read_multipart_from_file_matches_rfc_2046_and_rejects_empty() {
         let dir = std::env::temp_dir();
         let pid = std::process::id();
-        let audio_path = dir.join(format!("oxigram-transcribe-test-{pid}.mp3"));
-        let empty_path = dir.join(format!("oxigram-transcribe-empty-{pid}.ogg"));
+        let audio_path = dir.join(format!("kyus-transcribe-test-{pid}.mp3"));
+        let empty_path = dir.join(format!("kyus-transcribe-empty-{pid}.ogg"));
 
         let audio = b"ID3\x04\x00\x01\x02sample-mp3-payload";
         tokio::fs::write(&audio_path, audio).await.unwrap();
@@ -507,7 +507,7 @@ mod tests {
         let err = build_multipart_from_reader(
             reader,
             1024,
-            "oxigram-groq-test",
+            "kyus-groq-test",
             "growing.ogg",
             "audio/ogg",
             "whisper-large-v3-turbo",
@@ -523,7 +523,7 @@ mod tests {
                 remaining: 0,
             },
             MAX_MEDIA_BYTES + 1,
-            "oxigram-groq-test",
+            "kyus-groq-test",
             "huge.ogg",
             "audio/ogg",
             "whisper-large-v3-turbo",

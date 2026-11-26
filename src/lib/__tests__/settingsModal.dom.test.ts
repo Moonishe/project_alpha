@@ -98,7 +98,15 @@ beforeEach(() => {
   settings.bubbleRadius = "rounded";
   settings.bubbleRadiusPct = 70;
   settings.glassTransparency = 65;
+  settings.atmosphere = "aurora";
   settings.listDensity = "comfortable";
+  settings.listDensityPct = 50;
+  settings.autoArchiveEnabled = false;
+  settings.cleanUrlsOnSend = false;
+  settings.linkGuardMode = "warn";
+  settings.adBlockEnabled = true;
+  settings.scamRegistryEnabled = false;
+  settings.theLookerEnabled = true;
   settings.neuralTyping = {
     ...settings.neuralTyping,
     enabled: true,
@@ -443,7 +451,6 @@ describe("SettingsModal", () => {
 
     try {
       settings.iconPack = "default";
-      settings.desktopIcon = "auto";
       settings.theLookerEnabled = true;
 
       mountSettingsModal("settings", {
@@ -472,15 +479,6 @@ describe("SettingsModal", () => {
       await settle();
       expect(settings.iconPack).toBe("upixel");
       expect(document.documentElement.dataset.iconPack).toBe("upixel");
-
-      const desktopRadio = [
-        ...document.querySelectorAll<HTMLButtonElement>('[aria-label="Форма значка Windows"] [role="radio"]'),
-      ].find((btn) => btn.textContent?.includes("Монограмма"));
-      if (desktopRadio) {
-        await fireEvent.click(desktopRadio);
-        await settle();
-        expect(settings.desktopIcon).toBe("monogram");
-      }
 
       const tintButtons = [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Оттенок иконок"] button')];
       const accentTintBtn = tintButtons.find((btn) => btn.textContent?.trim() === "Акцент")!;
@@ -521,11 +519,183 @@ describe("SettingsModal", () => {
     } finally {
       settings.iconPack = "default";
       settings.iconTint = "adaptive";
-      settings.desktopIcon = "auto";
       settings.theLookerEnabled = true;
       if (prevClipboard) {
         Object.defineProperty(navigator, "clipboard", prevClipboard);
       }
+    }
+  });
+
+  it("updates custom listDensityPct slider and Просторная preset", async () => {
+    mountSettingsModal("settings");
+    await settle();
+
+    await fireEvent.click(findTab("Интерфейс и папки"));
+    await settle();
+
+    const panel = document.querySelector<HTMLElement>('[role="tabpanel"]')!;
+    const slider = panel.querySelector<HTMLInputElement>("#list-density-pct")!;
+    expect(slider).not.toBeNull();
+    expect(slider.min).toBe("0");
+    expect(slider.max).toBe("100");
+
+    await fireEvent.input(slider, { target: { value: "20" } });
+    await settle();
+    expect(settings.listDensityPct).toBe(20);
+    expect(settings.listDensity).toBe("compact");
+    expect(document.documentElement.dataset.density).toBe("compact");
+
+    const spaciousBtn = [
+      ...panel.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Плотность списка чатов"] button[role="radio"]',
+      ),
+    ].find((btn) => btn.textContent?.trim() === "Просторная")!;
+    expect(spaciousBtn).toBeDefined();
+    await fireEvent.click(spaciousBtn);
+    await settle();
+    expect(settings.listDensityPct).toBe(100);
+    expect(spaciousBtn.getAttribute("aria-checked")).toBe("true");
+    expect(settings.listDensity).toBe("comfortable");
+  });
+
+  it("toggles Auto-Archive .smooth-collapse.open via master switch", async () => {
+    mountSettingsModal("settings");
+    await settle();
+
+    await fireEvent.click(findTab("Инструменты"));
+    await settle();
+
+    const masterSwitch = findSwitchByTitle("Автоматический архив");
+    const cardGroup = masterSwitch.closest(".card-group")!;
+    const collapse = cardGroup.querySelector<HTMLElement>(".smooth-collapse")!;
+    expect(masterSwitch.checked).toBe(false);
+    expect(collapse.classList.contains("open")).toBe(false);
+
+    await fireEvent.click(masterSwitch);
+    await settle();
+    expect(settings.autoArchiveEnabled).toBe(true);
+    expect(collapse.classList.contains("open")).toBe(true);
+
+    await fireEvent.click(masterSwitch);
+    await settle();
+    expect(settings.autoArchiveEnabled).toBe(false);
+    expect(collapse.classList.contains("open")).toBe(false);
+  });
+
+  it("opens .hold-desc-popover after press-and-hold without flipping checkbox and preserves search notes", async () => {
+    vi.useFakeTimers();
+    try {
+      mountSettingsModal("settings");
+      await settle();
+
+      const searchInput = document.querySelector<HTMLInputElement>('input[role="searchbox"]')!;
+      await fireEvent.input(searchInput, { target: { value: "utm-метки" } });
+      await settle();
+      const visibleSections = [...document.querySelectorAll<HTMLElement>(".stage-section")].filter(
+        (sec) => sec.style.display !== "none",
+      );
+      expect(visibleSections.some((sec) => sec.textContent?.includes("Щит и защита"))).toBe(true);
+
+      await fireEvent.input(searchInput, { target: { value: "" } });
+      await settle();
+
+      const cacheRow = [...document.querySelectorAll<HTMLLabelElement>('label.pref-row[data-has-hold-desc="true"]')].find(
+        (el) => el.querySelector(".pref-title")?.textContent?.includes("Кэшировать удалённые чаты"),
+      )!;
+      expect(cacheRow).toBeDefined();
+      const checkbox = cacheRow.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      expect(checkbox.checked).toBe(false);
+
+      await fireEvent.pointerDown(cacheRow, { button: 0, pointerType: "mouse" });
+      await vi.advanceTimersByTimeAsync(1150);
+      await settle();
+
+      const popover = document.querySelector<HTMLElement>(".hold-desc-popover");
+      expect(popover).not.toBeNull();
+      expect(popover!.textContent).toContain("Кэшировать удалённые чаты");
+      expect(popover!.textContent).toContain("При кике или удалении история остаётся в архиве.");
+
+      // Post-hold release + click must be swallowed and NOT flip the checkbox.
+      await fireEvent.pointerUp(cacheRow, { button: 0, pointerType: "mouse" });
+      await fireEvent.click(cacheRow);
+      await settle();
+      expect(checkbox.checked).toBe(false);
+
+      const closeBtn = popover!.querySelector<HTMLButtonElement>(".hold-desc-close")!;
+      await fireEvent.click(closeBtn);
+      await settle();
+      expect(document.querySelector(".hold-desc-popover")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("supports Ghost Мод master toggle, Щит и защита presets, and new atmosphere swatches", async () => {
+    const toggled: [string, boolean][] = [];
+    let currentPrivacy = makeSettings();
+    const view = mountSettingsModal("settings", {
+      privacy: currentPrivacy,
+      ontoggleSetting: (key: string, val: boolean) => {
+        toggled.push([key, val]);
+        currentPrivacy = { ...currentPrivacy, [key]: val };
+        void view.rerender({ privacy: currentPrivacy });
+      },
+    });
+    await settle();
+
+    const ghostMasterSwitch = document.querySelector<HTMLInputElement>(
+      'label[aria-label="Включить Ghost Мод"] input[type="checkbox"]',
+    )!;
+    expect(ghostMasterSwitch.checked).toBe(true);
+    await fireEvent.click(ghostMasterSwitch);
+    await settle();
+    expect(settings.theLookerEnabled).toBe(false);
+    expect(ghostMasterSwitch.checked).toBe(false);
+
+    await fireEvent.click(ghostMasterSwitch);
+    await settle();
+    expect(toggled).toContainEqual(["ghostRead", true]);
+    expect(toggled).toContainEqual(["ghostTyping", true]);
+    expect(toggled).toContainEqual(["ghostOnline", true]);
+
+    const shieldGroup = document.querySelector<HTMLElement>('[aria-label="Профили защиты"]')!;
+    const strictBtn = [...shieldGroup.querySelectorAll<HTMLButtonElement>("button.preset-chip")].find(
+      (b) => b.textContent?.trim() === "Строгая",
+    )!;
+    await fireEvent.click(strictBtn);
+    await settle();
+    expect(settings.cleanUrlsOnSend).toBe(true);
+    expect(settings.linkGuardMode).toBe("strict");
+    expect(settings.adBlockEnabled).toBe(true);
+    expect(settings.scamRegistryEnabled).toBe(true);
+
+    const offBtn = [...shieldGroup.querySelectorAll<HTMLButtonElement>("button.preset-chip")].find(
+      (b) => b.textContent?.trim() === "Выкл",
+    )!;
+    await fireEvent.click(offBtn);
+    await settle();
+    expect(settings.linkGuardMode).toBe("off");
+    expect(settings.adBlockEnabled).toBe(false);
+    expect(settings.scamRegistryEnabled).toBe(false);
+
+    await fireEvent.click(findTab("Оформление"));
+    await settle();
+    const atmGroup = document.querySelector<HTMLElement>('[aria-label="Атмосфера фона"]')!;
+    for (const [label, id] of [
+      ["Туман", "fog"],
+      ["Абрикос", "apricot"],
+      ["Мох", "moss"],
+      ["Сумерки", "dusk"],
+    ] as const) {
+      const pill = [...atmGroup.querySelectorAll<HTMLButtonElement>("button.atm-pill")].find(
+        (b) => b.textContent?.trim() === label,
+      )!;
+      expect(pill).toBeDefined();
+      expect(pill.querySelector(".atm-swatch")).not.toBeNull();
+      await fireEvent.click(pill);
+      await settle();
+      expect(settings.atmosphere).toBe(id);
+      expect(document.documentElement.dataset.atmosphere).toBe(id);
     }
   });
 });

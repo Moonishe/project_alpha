@@ -5,9 +5,9 @@
   import RichText from "./RichText.svelte";
   import { formatTime, kindLabel, type Message } from "./ipc";
   import type { LinkOpenRequest } from "./linkGuard";
-  import { liquidGlass } from "./liquidGlass";
 
   const NAME_COLORS = ["#ff7a7a", "#ffa94d", "#b794f6", "#6fd388", "#4fd1d9", "#6ab3f3", "#ff85b8"];
+  const NAME_COLORS_LIGHT = ["#c92a2a", "#a84e00", "#6741d9", "#1b7238", "#0b7285", "#1864ab", "#b82362"];
 
   let {
     post,
@@ -77,8 +77,16 @@
     return Boolean(a && b && a.senderId != null && b.senderId != null && a.senderId === b.senderId);
   }
 
+  function senderColorIndex(senderId: number | null): number {
+    return Math.abs(senderId ?? 0) % NAME_COLORS.length;
+  }
+
   function senderColor(senderId: number | null): string {
-    return NAME_COLORS[Math.abs(senderId ?? 0) % NAME_COLORS.length];
+    return NAME_COLORS[senderColorIndex(senderId)];
+  }
+
+  function senderColorLight(senderId: number | null): string {
+    return NAME_COLORS_LIGHT[senderColorIndex(senderId)];
   }
 
   function describeError(err: unknown): string {
@@ -278,9 +286,9 @@
     aria-hidden="true"
     onclick={onclose}
   ></button>
-  <div class="comments-box glass-panel" tabindex="-1" bind:this={boxEl} use:liquidGlass={{ radius: 22, tier: "panel" }}>
-    <header class="comments-head glass-surface" use:liquidGlass={{ radius: 18, tier: "bar" }}>
-      <button type="button" class="close-btn" aria-label="Закрыть" onclick={onclose}>
+  <div class="comments-box glass-panel-static" tabindex="-1" bind:this={boxEl}>
+    <header class="comments-head">
+      <button type="button" class="sheet-close-btn" aria-label="Закрыть" onclick={onclose}>
         <Icon name="chevron-left" size={18} />
       </button>
       <div class="comments-title">
@@ -349,7 +357,11 @@
             <div class="comment-bubble" class:bubble-tail={isLastInGroup}>
               {#if isFirstInGroup}
                 <div class="comment-meta">
-                  <span class="comment-sender" style:color={senderColor(reply.senderId)}>
+                  <span
+                    class="comment-sender"
+                    style:--sender-color={senderColor(reply.senderId)}
+                    style:--sender-color-light={senderColorLight(reply.senderId)}
+                  >
                     {reply.senderName || "Пользователь"}
                   </span>
                 </div>
@@ -424,7 +436,7 @@
       {/if}
 
       <div class="comments-composer">
-        <div class="composer-pill glass-surface">
+        <div class="composer-pill">
           <textarea
             bind:this={inputEl}
             bind:value={draft}
@@ -446,7 +458,7 @@
           {#if sending}
             <span class="send-dots" aria-hidden="true">…</span>
           {:else}
-            <Icon name="send" size={16} />
+            <Icon name="send" size={16} tone="solid" />
           {/if}
         </button>
       </div>
@@ -499,30 +511,12 @@
     align-items: center;
     gap: 10px;
     padding: 10px 14px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 6%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.30));
     border-bottom: 1px solid var(--contour-edge);
-    box-shadow: inset 0 -1px 0 var(--contour-edge);
+    box-shadow: inset 0 1px 0 var(--contour-mid);
     z-index: 2;
-  }
-
-  .close-btn {
-    flex: none;
-    border: none;
-    background: transparent;
-    color: var(--text-dim);
-    width: 34px;
-    height: 34px;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 50%;
-    cursor: pointer;
-    transition: background-color 140ms ease, color 140ms ease;
-  }
-
-  .close-btn:hover {
-    background: var(--bg-hover);
-    color: var(--text);
   }
 
   .comments-title {
@@ -547,6 +541,8 @@
 
   .post-summary {
     flex: none;
+    min-width: 0;
+    overflow: hidden;
     display: flex;
     align-items: stretch;
     gap: 10px;
@@ -563,6 +559,7 @@
   }
 
   .post-summary-body {
+    flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -570,20 +567,24 @@
   }
 
   .post-summary-author {
+    max-width: 100%;
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--accent);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .post-summary-text {
+    max-width: 100%;
     color: var(--text-dim);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .comments-list {
@@ -663,43 +664,51 @@
   .comment-bubble {
     min-width: 0;
     max-width: calc(100% - 76px);
+    overflow: hidden;
     display: flex;
     flex-direction: column;
     gap: 4px;
     padding: 7px 11px 6px;
-    border-radius: 16px;
+    border-radius: var(--bubble-radius, 18px);
     background: var(--bubble-in);
     border: 1px solid var(--contour-edge);
     box-shadow: 0 1px 2px rgb(0 0 0 / 10%);
   }
 
   .comment-row.grouped .comment-bubble {
-    border-top-left-radius: 8px;
+    border-top-left-radius: var(--bubble-inner-radius, 6px);
   }
 
   .comment-bubble.bubble-tail {
-    border-bottom-left-radius: 5px;
+    border-bottom-left-radius: var(--bubble-inner-radius, 6px);
   }
 
   .comment-meta {
+    min-width: 0;
+    max-width: 100%;
     display: flex;
     align-items: center;
     gap: 6px;
   }
 
   .comment-sender {
+    max-width: 100%;
+    color: var(--sender-color);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     line-height: 1.25;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .comment-reply-quote {
     display: flex;
     flex-direction: column;
     gap: 1px;
+    max-width: 100%;
+    overflow: hidden;
     padding: 3px 8px;
     border-left: 2.5px solid var(--accent);
     background: var(--quote-tint, color-mix(in srgb, var(--accent) 10%, transparent));
@@ -710,17 +719,21 @@
   }
 
   .reply-quote-author {
+    max-width: 100%;
     font-weight: 600;
     color: var(--accent);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .reply-quote-text {
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .comment-content {
@@ -736,7 +749,8 @@
     font-size: calc(14.5px * var(--text-scale, var(--scale, 1)));
     line-height: 1.38;
     color: var(--text);
-    word-break: break-word;
+    overflow-wrap: anywhere;
+    unicode-bidi: isolate;
   }
 
   .comment-kind {
@@ -802,6 +816,8 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    min-width: 0;
+    overflow: hidden;
     padding: 6px 8px 6px 10px;
     border-radius: 12px;
     background: var(--quote-tint, color-mix(in srgb, var(--accent) 10%, transparent));
@@ -827,19 +843,23 @@
   }
 
   .reply-chip-label {
+    max-width: 100%;
     font-weight: 600;
     color: var(--accent);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .reply-chip-preview {
+    max-width: 100%;
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .reply-chip-cancel {
@@ -848,13 +868,14 @@
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
-    width: 26px;
-    height: 26px;
+    width: 32px;
+    height: 32px;
     padding: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     border-radius: 50%;
+    transition: background-color 140ms ease, color 140ms ease;
   }
 
   .reply-chip-cancel:hover {
@@ -875,6 +896,18 @@
     align-items: center;
     border-radius: 22px;
     padding: 6px 14px;
+    border: 1px solid rgb(255 255 255 / 12%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.30));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 12%),
+      inset 0 -1px 0 rgb(0 0 0 / 18%);
+  }
+
+  .composer-pill:focus-within {
+    border-color: var(--accent);
+    box-shadow: var(--glass-shadow), 0 0 0 1.5px var(--accent);
   }
 
   .composer-input {
@@ -928,16 +961,59 @@
 
   .send-dots {
     font-size: calc(16px * var(--text-scale, var(--scale, 1)));
-    font-weight: 700;
+    font-weight: 600;
     line-height: 1;
+  }
+
+  :global(:root[data-theme="light"]) .comment-sender {
+    color: var(--sender-color-light);
+  }
+
+  :global(:root[data-theme="light"]) .comment-bubble {
+    box-shadow: 0 1px 2px rgb(15 28 46 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .post-summary {
+    background: var(--quote-tint, color-mix(in srgb, var(--accent) 8%, rgb(255 255 255 / 52%)));
+  }
+
+  :global(:root[data-theme="light"]) .load-more-btn {
+    background: rgb(255 255 255 / 82%);
+    border-color: var(--contour-edge);
+  }
+
+  :global(:root[data-theme="light"]) .load-more-btn:hover:not(:disabled) {
+    background: rgb(255 255 255 / 96%);
+  }
+
+  :global(:root[data-theme="light"]) .reply-chip {
+    background: color-mix(in srgb, var(--accent) 8%, rgb(255 255 255 / 72%));
+    border-color: color-mix(in srgb, var(--accent) 24%, var(--contour-edge));
+  }
+
+  :global(:root[data-theme="light"]) .comments-head {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 86%) 0%, rgb(255 255 255 / 68%) 100%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .composer-pill {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 86%) 0%, rgb(255 255 255 / 72%) 100%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .comments-footer {
+    background: rgb(255 255 255 / 55%);
   }
 
   @media (prefers-reduced-motion: reduce) {
     .comments-box {
       animation: none;
     }
-    .close-btn,
     .reply-btn,
+    .reply-chip-cancel,
     .send-btn {
       transition: none;
     }

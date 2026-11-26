@@ -32,7 +32,7 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
     if LOW.swap(minimized, Ordering::Relaxed) == minimized {
         return;
     }
-    let _ = window.emit("oxigram:eco", minimized);
+    let _ = window.emit("kyus:eco", minimized);
     if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
         set_low_memory(&webview, minimized);
     }

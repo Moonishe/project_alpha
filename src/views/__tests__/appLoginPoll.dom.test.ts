@@ -53,4 +53,30 @@ describe("App account list refetch during QR polling", () => {
     expect(callsOf("check_qr")).toHaveLength(3);
     expect(callsOf("accounts_list")).toHaveLength(1);
   });
+
+  it("counts down across repeated replies for the same QR and resets for a new token", async () => {
+    const initial = { ...qrState(), expires: Math.floor(Date.now() / 1000) + 20 };
+    stubCommand("get_state", () => initial);
+    stubCommand("accounts_list", () => []);
+    stubCommand("check_qr", () => ({ ...initial }));
+    const { container } = render(App);
+    await settle();
+    const timer = () => container.querySelector<HTMLElement>(".qr-timer")?.textContent?.trim();
+    expect(timer()).toBe("Код обновится через 20 с");
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(timer()).toBe("Код обновится через 18 с");
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(timer()).toBe("Код обновится через 16 с");
+
+    stubCommand("check_qr", () => ({
+      stage: "needQr",
+      token: "<svg id='fresh'></svg>",
+      expires: Math.floor(Date.now() / 1000) + 30,
+    }));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(container.querySelector("#fresh")).not.toBeNull();
+    expect(timer()).toBe("Код обновится через 30 с");
+  });
 });

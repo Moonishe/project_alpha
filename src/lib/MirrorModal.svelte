@@ -47,7 +47,7 @@
   const slotKey = $derived(String(accountSlot));
 
   function dedupStorageKey(src: number, dst: number): string {
-    return `oxigram:mirror:${slotKey}:${src}->${dst}`;
+    return `kyus:mirror:${slotKey}:${src}->${dst}`;
   }
 
   function loadDedupSet(src: number, dst: number): Set<number> {
@@ -286,7 +286,7 @@
 <div class="mirror-modal">
   <div class="backdrop" onclick={() => { if (!running) onclose(); }} role="presentation"></div>
   <div
-    class="panel glass-panel"
+    class="panel glass-panel-static"
     role="dialog"
     aria-modal="true"
     aria-label="Зеркалирование чатов"
@@ -298,7 +298,7 @@
       <h2>Зеркалирование чатов</h2>
       <button
         type="button"
-        class="close-btn"
+        class="sheet-close-btn"
         use:squish={{ dragPull: true, scale: 0.94 }}
         onclick={() => { stopMirror(); onclose(); }}
         aria-label="Закрыть"
@@ -329,7 +329,7 @@
 
     <label class="check">
       <input type="checkbox" bind:checked={dropAuthor} disabled={running} />
-      Скрыть автора (пересылать без ссылки на отправителя)
+      Скрыть автора
     </label>
 
     <div class="grid">
@@ -428,7 +428,7 @@
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
     padding: 20px;
     border-radius: var(--radius-sheet, 22px);
   }
@@ -446,32 +446,7 @@
     font-weight: 600;
   }
 
-  .close-btn {
-    flex: none;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: var(--radius-pill, 9999px);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
-  }
-
-  .close-btn:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 10%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 76%, rgb(16 21 30 / 68%));
-    border-color: rgb(255 255 255 / 16%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-    color: var(--text);
-  }
-
-  .panel :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, button:not(.close-btn):not(.chip):not(.pill)) {
+  .panel :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, button:not(.sheet-close-btn):not(.chip):not(.pill)) {
     border-radius: var(--radius-control, 12px);
   }
 
@@ -484,7 +459,7 @@
   .field {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
@@ -541,9 +516,9 @@
   .chip-check {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     padding: 4px 10px;
-    border-radius: 999px;
+    border-radius: var(--radius-pill, 9999px);
     border: 1px solid rgb(255 255 255 / 12%);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
@@ -565,8 +540,7 @@
     border-color: color-mix(in srgb, var(--accent) 52%, rgb(255 255 255 / 28%));
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 22%),
-      inset 0 -1px 0 rgb(0 0 0 / 24%),
-      0 2px 8px color-mix(in srgb, var(--accent) 18%, transparent);
+      inset 0 -1px 0 rgb(0 0 0 / 24%);
     color: var(--text);
   }
 
@@ -574,8 +548,8 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 10px 12px;
-    border-radius: 14px;
+    padding: 12px;
+    border-radius: var(--radius-control, 12px);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
       color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
@@ -588,7 +562,7 @@
 
   .progress-track {
     height: 6px;
-    border-radius: 999px;
+    border-radius: var(--radius-pill, 9999px);
     border: 0.5px solid rgb(255 255 255 / 12%);
     background: rgb(255 255 255 / 10%);
     box-shadow: inset 0 1px 2px rgb(0 0 0 / 24%);
@@ -597,7 +571,7 @@
 
   .progress-fill {
     height: 100%;
-    border-radius: 999px;
+    border-radius: var(--radius-pill, 9999px);
     background: var(--accent);
     transition: width 180ms ease;
   }
@@ -627,22 +601,13 @@
   .primary {
     background: var(--accent);
     background-image: linear-gradient(180deg, rgb(255 255 255 / 18%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 26%),
-      0 2px 10px color-mix(in srgb, var(--accent) 26%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 26%);
     color: var(--accent-text);
   }
 
   .danger {
     background: var(--danger);
     color: var(--danger-text);
-  }
-
-  :global(:root[data-theme="light"]) .close-btn:hover {
-    background: rgb(255 255 255 / 86%);
-    border-color: rgb(15 23 42 / 14%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), 0 2px 6px rgb(15 23 42 / 8%);
-    color: var(--text);
   }
 
   :global(:root[data-theme="light"]) select,
@@ -653,14 +618,16 @@
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
+  :global(:root[data-theme="light"]) .chip-check:hover {
+    border-color: rgb(15 23 42 / 24%);
+  }
+
   :global(:root[data-theme="light"]) .chip-check:has(:checked) {
     background:
       linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
       color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 92%));
     border-color: color-mix(in srgb, var(--accent) 55%, rgb(15 23 42 / 18%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 96%),
-      0 2px 8px color-mix(in srgb, var(--accent) 14%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 96%);
     color: var(--text);
   }
 
@@ -682,6 +649,21 @@
     }
     100% {
       transform: translateX(260%);
+    }
+  }
+
+  :global(:root[data-eco="true"]) .progress-fill.indeterminate {
+    animation: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .progress-fill.indeterminate {
+      animation: none;
+    }
+    .chip-check,
+    .progress-fill,
+    button {
+      transition: none;
     }
   }
 </style>

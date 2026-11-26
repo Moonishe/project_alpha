@@ -55,3 +55,5 @@ type _ForwardResult = Assert<Eq<ipc.ForwardResult, gen.ForwardResult>>;
 type _EditedText = Assert<Eq<ipc.EditedText, gen.EditedText>>;
 type _ReadOutboxSource = Assert<Eq<ipc.ReadOutboxSource, gen.ReadOutboxSource>>;
 type _UiError = Assert<Eq<ipc.UiError, gen.UiError>>;
+type _QuotePreview = Assert<Eq<ipc.QuotePreview, gen.QuotePreview>>;
+type _QuotePreviewKeys = Assert<Eq<keyof ipc.QuotePreview, keyof gen.QuotePreview>>;

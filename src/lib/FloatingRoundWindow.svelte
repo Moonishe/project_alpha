@@ -167,7 +167,7 @@
 
 <div class="floating-round-root">
   <div
-    class="floating-round glass-surface"
+    class="floating-round"
     class:playing
     class:has-error={error}
     data-tauri-drag-region
@@ -253,7 +253,7 @@
         title="Вернуться в чат"
         onclick={returnToChat}
       >
-        <Icon name="back" size={16} />
+        <Icon name="back" size={16} tone="solid" />
       </button>
 
       <button
@@ -278,7 +278,7 @@
         title="Закрыть"
         onclick={closeFloating}
       >
-        <Icon name="close" size={16} />
+        <Icon name="close" size={16} tone="solid" />
       </button>
     </div>
 
@@ -307,7 +307,13 @@
     border-radius: 50%;
     overflow: hidden;
     background: rgb(14 20 30 / 0.82);
+    box-shadow: 0 2px 6px rgb(0 0 0 / 0.28), 0 0 0 0.5px rgb(0 0 0 / 0.38);
     cursor: grab;
+  }
+
+  :global(:root[data-theme="light"]) .floating-round {
+    background: var(--glass-panel-solid);
+    box-shadow: 0 2px 6px rgb(15 28 46 / 0.12), 0 0 0 0.5px rgb(15 25 40 / 0.14);
   }
 
   .floating-round:active {
@@ -328,10 +334,15 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    color: #fff;
+    color: var(--text);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
-    background: radial-gradient(circle at 30% 25%, rgb(94 165 232 / 0.2), rgb(10 14 22 / 0.92));
+    background: var(--glass-panel-solid);
+  }
+
+  :global(:root[data-theme="light"]) .empty-state {
+    background: var(--glass-panel-solid);
+    color: var(--text);
   }
 
   .ring {
@@ -358,6 +369,12 @@
     border-radius: 50%;
     pointer-events: none;
     z-index: 3;
+    box-shadow:
+      inset 0 1.5px 1.5px rgb(255 255 255 / 0.5),
+      inset 0 -1px 1.5px rgb(255 255 255 / 0.16);
+  }
+
+  :global(:root[data-hq="true"]:not([data-eco="true"])) .edge-rim {
     box-shadow:
       inset 0 1.5px 1.5px rgb(255 255 255 / 0.5),
       inset 0 -1px 1.5px rgb(255 255 255 / 0.16),
@@ -413,7 +430,6 @@
 
   .ctrl-btn:hover:not(:disabled) {
     background: rgb(28 38 54 / 0.9);
-    transform: scale(1.06);
   }
 
   .ctrl-btn:active:not(:disabled) {
@@ -428,6 +444,7 @@
     padding: 2px 8px;
     border-radius: 9999px;
     background: rgb(10 16 24 / 0.72);
+    box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / 18%);
     color: #fff;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
@@ -446,10 +463,19 @@
     animation: floatspin 0.8s linear infinite;
   }
 
+  :global(:root[data-theme="light"]) .spin {
+    border-color: rgb(15 28 46 / 0.2);
+    border-top-color: var(--text);
+  }
+
   @keyframes floatspin {
     to {
       transform: rotate(360deg);
     }
+  }
+
+  :global(:root[data-eco="true"]) .spin {
+    animation: none;
   }
 
   :global([data-eco="true"]) .ctrl-btn,
@@ -471,6 +497,10 @@
     .controls,
     .ctrl-btn {
       transition: none;
+    }
+    .ctrl-btn:hover:not(:disabled),
+    .ctrl-btn:active:not(:disabled) {
+      transform: none;
     }
     .spin {
       animation: none;

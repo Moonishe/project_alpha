@@ -10,9 +10,9 @@ export type SquishOptions = {
   disabled?: boolean;
 };
 
-const SQUISH_STIFFNESS = 380;
-const SQUISH_DAMPING = 20;
-const PILL_STIFFNESS = 360;
+const SQUISH_STIFFNESS = 280;
+const SQUISH_DAMPING = 24;
+const PILL_STIFFNESS = 230;
 const PILL_DAMPING = 22;
 const MAX_PILL_STRETCH = 1.22;
 const EPSILON = 0.001;
@@ -376,8 +376,8 @@ export function squish(
       pointerId = null;
     }
     if (e.type === "pointerup" && !prefersReducedMotion() && !isEcoMode()) {
-      velScaleX += 0.35;
-      velScaleY += 0.35;
+      velScaleX += 0.16;
+      velScaleY += 0.16;
     }
     targetScaleX = 1;
     targetScaleY = 1;
@@ -478,7 +478,7 @@ export function createPillSpring(
 
   function applyPillTransform(): void {
     const effectivePos = pos + dragOffset;
-    const velStretch = 1 + Math.min(MAX_PILL_STRETCH - 1, Math.abs(velPos) * 0.00038);
+    const velStretch = 1 + Math.min(0.14, Math.abs(velPos) * 0.00024);
     const stretch = Math.min(MAX_PILL_STRETCH, Math.max(velStretch, dragStretch));
     const liftMain = 1 + lift * 0.03;
     const liftCross = 1 + lift * 0.04;
@@ -491,7 +491,7 @@ export function createPillSpring(
           ? `translate3d(${effectivePos.toFixed(2)}px, ${crossPos.toFixed(2)}px, 0)`
           : `translate3d(${crossPos.toFixed(2)}px, ${effectivePos.toFixed(2)}px, 0)`;
     } else {
-      const mainOffset = Math.abs(scale - 1) < 0.02 ? -baseSize * (totalMain - 1) * 0.5 : 0;
+      const mainOffset = -baseSize * scale * (stretch * liftMain - 1) * 0.5;
       const crossOffset = targetCrossSize * (1 - crossSquash) * 0.5;
       if (axis === "x") {
         pill.style.transform = `translate3d(${(effectivePos + mainOffset).toFixed(2)}px, ${(crossPos + crossOffset).toFixed(2)}px, 0) scaleX(${totalMain.toFixed(4)}) scaleY(${crossSquash.toFixed(4)})`;

@@ -250,6 +250,10 @@ export type LastSeen = { kind: string, at: number, };
  */
 export type LocalChannelRow = { peerId: number, accessHash: number, username: string, title: string, photoId: number | null, lastMsgId: number, unreadCount: number, lastText: string, lastDate: number, addedAt: number, };
 
+export type LocalMediaFolder = { id: string, name: string, path: string, kind: string, count: number, };
+
+export type LocalMediaItem = { path: string, name: string, ext: string, mime: string, size: number, modifiedMs: number, isVideo: boolean, folderName: string, };
+
 /**
  * One locally pinned message in a chat (device-only, unlimited).
  */
@@ -431,6 +435,13 @@ kind: "online" | "offline" | "recently" | "week" | "month" | "hidden",
  * Unix time: until when "online" holds, or when "offline" began.
  */
 at: number, };
+
+/**
+ * Compact reply/quote preview for a message in the local cache: carries only
+ * the header/snippet columns needed to render a quote bar without loading
+ * entities, reactions, web previews, or poll payloads.
+ */
+export type QuotePreview = { id: number, senderId: number | null, senderName: string, outgoing: boolean, text: string, kind: string, deleted: boolean, };
 
 /**
  * One reaction under a message, as Telegram counts it.

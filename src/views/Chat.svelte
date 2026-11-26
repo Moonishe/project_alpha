@@ -95,6 +95,7 @@
   import { revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
     api,
+    acquireMessageFileUrl,
     videoInfo,
     accountJobIsCurrent,
     canonicalMessageLink,
@@ -138,12 +139,14 @@
     type MessageReactionEntry,
     type MessageTechnicalDetails,
     type PinnedSummary,
+    type QuotePreview,
     type ReadParticipant,
     type Revision,
     type TypingAction,
     typingText,
   } from "../lib/ipc";
   import Avatar from "../lib/Avatar.svelte";
+  import ClientBadges from "../lib/ClientBadges.svelte";
   import CustomEmoji from "../lib/CustomEmoji.svelte";
   import { settings as prefs, saveSettings } from "../lib/settings.svelte";
   import MessageImage from "../lib/MessageImage.svelte";
@@ -151,6 +154,7 @@
   import CommentsPanel from "../lib/CommentsPanel.svelte";
   import RoundVideo from "../lib/RoundVideo.svelte";
   import SendFiles from "../lib/SendFiles.svelte";
+  import PhotoPickerModal from "../lib/PhotoPickerModal.svelte";
   import RichText from "../lib/RichText.svelte";
   import NeuralText from "../lib/NeuralText.svelte";
   import UndoSendBar from "../lib/UndoSendBar.svelte";
@@ -159,7 +163,7 @@
   import Icon from "../lib/Icon.svelte";
   import { formatLookerStatus, getLookerEntry } from "../lib/theLooker.svelte";
   import VoiceRecorder from "../lib/VoiceRecorder.svelte";
-  import { showToast } from "../lib/notify.svelte";
+  import { getRecentToastAnchor, showToast, type ToastAnchor } from "../lib/notify.svelte";
   import { closeMenuForOwner, openMenu, type MenuItem } from "../lib/menu.svelte";
   import { offWindowStrippedIds } from "../lib/ramLighten";
   import { foreignLayerOpen, modalOpen, trapFocusInContainer } from "../lib/overlay";
@@ -170,7 +174,7 @@
     setTrackingSettings,
   } from "../lib/urlCleaner";
   import { answerPercent, pollPreviewVisible } from "../lib/poll";
-  import { liquidGlass, overscroll, squish, setScrolling } from "../lib/liquidGlass";
+  import { liquidGlass, overscroll, squish } from "../lib/liquidGlass";
   import { floatingWindow } from "../lib/floatingWindow";
   import { collapseSpamItems, type SpamCollapsedItem } from "../lib/antiSpam";
   import { expandGroupMentions, loadGroupMentions, saveGroupMentions } from "../lib/groupMentions";
@@ -204,6 +208,8 @@
     onopenchat,
     now,
     typing = null,
+    otherUnreadCount = 0,
+    onnextunread,
     initialDraft = "",
     ondraft,
     jumpTo = null,
@@ -231,6 +237,10 @@
     now: number;
     /** Someone is typing here right now. */
     typing?: { userId: number; action: TypingAction } | null;
+    /** Unread count across other non-muted, non-archived dialogs. */
+    otherUnreadCount?: number;
+    /** Jump to the next unread dialog. */
+    onnextunread?: () => void;
     onread: (peerId: number) => void;
     onsent: (message: Message) => void;
     oninfo: () => void;
@@ -733,9 +743,15 @@
   const RUN_GAP = 300;
   /** Name colours by sender, Telegram's order, tuned for the dark background. */
   const NAME_COLORS = ["#ff7a7a", "#ffa94d", "#b794f6", "#6fd388", "#4fd1d9", "#6ab3f3", "#ff85b8"];
+  /** Darkened light-theme palette so sender names clear 4.5:1 on white bubbles. */
+  const NAME_COLORS_LIGHT = ["#c42b2b", "#a34f00", "#6941b8", "#187a34", "#0e6e78", "#165ea8", "#b22864"];
 
   function nameColor(senderId: number | null): string {
     return NAME_COLORS[Math.abs(senderId ?? 0) % NAME_COLORS.length];
+  }
+
+  function nameColorLight(senderId: number | null): string {
+    return NAME_COLORS_LIGHT[Math.abs(senderId ?? 0) % NAME_COLORS_LIGHT.length];
   }
 
   function hasImage(message: Message): boolean {
@@ -812,13 +828,15 @@
   // depth. Only items intersecting the viewport (+overscan) are mounted; the
   // rest are represented by measured-height spacers. Heights are measured per
   // row once mounted; unmeasured rows use an estimate until they render.
-  let rowHeights = $state.raw(new Map<number, number>());
+  const rowHeights = new Map<number, number>();
+  let rowHeightsRevision = $state(0);
   let winTop = $state(0);
   let winHeight = $state(800);
   const rowH = (key: number) => rowHeights.get(key) ?? EST_ROW_H;
-  // Prefix-sum of row heights. Depends ONLY on items/rowHeights — never on
-  // winTop/winHeight — so scrolling does not rebuild it (T3.2).
+  // Rebuild the prefix when items or measured heights change. Batch writes
+  // to the height map so publishing a measurement does not copy the cache.
   const layout = $derived.by(() => {
+    void rowHeightsRevision;
     const cum = new Float64Array(items.length + 1);
     for (let i = 0; i < items.length; i++) cum[i + 1] = cum[i] + rowH(items[i].key);
     return { cum, total: cum[items.length] };
@@ -1073,25 +1091,22 @@
   function flushRowMeasurements() {
     rowFlushRaf = 0;
     if (destroyed || pendingRowSizes.size === 0) return;
-    const wasAtBottom = atBottom;
-    const anchor = firstVisibleRow();
-    const anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
     let changed = false;
     for (const [el, size] of pendingRowSizes) {
       if (el.isConnected && recordRowHeight(el, size)) changed = true;
     }
     pendingRowSizes.clear();
     if (!changed) return;
+    const wasAtBottom = atBottom;
+    const anchor = firstVisibleRow();
+    const anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
     if (rowHeights.size > items.length + 200) {
       const liveKeys = new Set(items.map((it) => it.key));
-      const pruned = new Map<number, number>();
-      for (const [k, v] of rowHeights) {
-        if (liveKeys.has(k)) pruned.set(k, v);
+      for (const key of rowHeights.keys()) {
+        if (!liveKeys.has(key)) rowHeights.delete(key);
       }
-      rowHeights = pruned;
-    } else {
-      rowHeights = new Map(rowHeights);
     }
+    rowHeightsRevision += 1;
     flushSync();
     const liveAtBottom = scroller
       ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < BOTTOM_MARGIN
@@ -1127,7 +1142,6 @@
       scrollIdleTimer = null;
     }
     clearFloatingDayTimer();
-    setScrolling(false);
     rowObserver?.disconnect();
     rowObserver = null;
     if (scrollRaf) {
@@ -1569,9 +1583,11 @@
     }
   }
 
-  async function copyMessageInfoJson() {
+  async function copyMessageInfoJson(event?: MouseEvent) {
     const info = messageInfo;
     if (!info || info.exportBusy) return;
+    const anchor =
+      event && (event.clientX > 0 || event.clientY > 0) ? { x: event.clientX, y: event.clientY } : null;
     const seq = infoSeq;
     const msgId = info.message.id;
     const job = startAccountJob(accountSlot);
@@ -1580,7 +1596,7 @@
       const dto = await api.messageDetailsExport(peerId, msgId, accountSlot);
       if (!jobLive(job) || infoSeq !== seq || messageInfo?.message.id !== msgId) return;
       if (dto === null) {
-        showToast("Экспорт пока недоступен: сообщение ещё не кэшировано");
+        showToast("Экспорт пока недоступен: сообщение ещё не кэшировано", "info", anchor ? 1450 : 2400, anchor);
         return;
       }
       const json = formatMessageDetailsJson(
@@ -1588,7 +1604,7 @@
       );
       await navigator.clipboard.writeText(json);
       if (!jobLive(job) || infoSeq !== seq || messageInfo?.message.id !== msgId) return;
-      showToast("JSON скопирован", "ok");
+      showToast("JSON скопирован", "ok", anchor ? 1450 : 2400, anchor);
     } catch (err) {
       if (jobLive(job) && infoSeq === seq && messageInfo?.message.id === msgId) {
         showToast(describeError(err));
@@ -1600,24 +1616,23 @@
     }
   }
 
-  // Closing / switching the viewer cancels the previous full-file download so
-  // its permit returns immediately (the backend also bounds it by timeout).
-  let lastViewerFile: { peer: number; id: number } | null = null;
+  // Closing / switching the viewer releases this consumer's shared file flight;
+  // only the last active consumer cancels the underlying backend download.
+  let viewerFlight: { peer: number; id: number; release: () => void } | null = null;
+  function releaseViewerFlight() {
+    viewerFlight?.release();
+    viewerFlight = null;
+  }
   $effect(() => {
     const cur = viewer?.message
       ? { peer: viewer.message.peerId, id: viewer.message.id }
       : null;
-    const prev = lastViewerFile;
-    if (prev && (!cur || cur.id !== prev.id || cur.peer !== prev.peer)) {
-      void api.cancelDownload(prev.peer, prev.id, accountSlot);
+    if (viewerFlight && (!cur || cur.id !== viewerFlight.id || cur.peer !== viewerFlight.peer)) {
+      releaseViewerFlight();
     }
-    lastViewerFile = cur;
   });
   $effect(() => () => {
-    if (lastViewerFile) {
-      void api.cancelDownload(lastViewerFile.peer, lastViewerFile.id, accountSlot);
-      lastViewerFile = null;
-    }
+    releaseViewerFlight();
   });
 
   async function view(message: Message, thumbnail: string) {
@@ -1646,6 +1661,7 @@
     viewer = opened;
     viewerBytes = 0;
     if (!needsFile || (!message.playable && !preserved)) {
+      releaseViewerFlight();
       // Photo: the thumbnail shows instantly; if it has not loaded yet, fetch it
       // (not the full original) so the viewer is never an empty box.
       if (!video && !thumbnail) {
@@ -1658,12 +1674,29 @@
       }
       return;
     }
+    if (preserved) {
+      releaseViewerFlight();
+      try {
+        const src = await deletedMediaUrl(message.peerId, message.id, accountSlot);
+        if (viewer === opened) viewer = { ...opened, src, loading: false };
+      } catch (err) {
+        if (viewer === opened) viewer = { ...opened, loading: false, error: describeError(err) };
+      }
+      return;
+    }
+    const prevFlight = viewerFlight;
+    const flight = acquireMessageFileUrl(
+      message.peerId,
+      message.id,
+      (bytes) => {
+        if (viewer === opened) viewerBytes = bytes;
+      },
+      accountSlot,
+    );
+    viewerFlight = { peer: message.peerId, id: message.id, release: flight.release };
+    prevFlight?.release();
     try {
-      const src = preserved
-        ? await deletedMediaUrl(message.peerId, message.id, accountSlot)
-        : await messageFileUrl(message.peerId, message.id, (bytes) => {
-            if (viewer === opened) viewerBytes = bytes;
-          }, accountSlot);
+      const src = await flight.promise;
       // Ignore the result if the user closed the viewer or opened another file.
       if (viewer === opened) viewer = { ...opened, src, loading: false };
     } catch (err) {
@@ -1816,7 +1849,8 @@
         if (!bitmapClosed) bitmap.close();
       }
       await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
-      showToast("Картинка скопирована");
+      const anchor = getRecentToastAnchor();
+      showToast("Картинка скопирована", "ok", anchor ? 1450 : 2400, anchor);
     } catch {
       showToast("Не удалось скопировать картинку");
     }
@@ -1912,72 +1946,164 @@
   }
 
   /** Reply targets that are not in the loaded array (paged out, or deleted by
-   * the other side and kept by anti-delete) resolve their quote text from
-   * SQLite instead of the generic «Сообщение» placeholder. Each id is asked
-   * once per chat mount; a cache miss stays a placeholder. */
-  let quoteRows = $state.raw(new Map<number, Message>());
-  const quoteRequested = new Set<number>();
-  /** Quote rows resolved since the last flush; one microtask glues them into
-   * a single Map rebuild instead of one clone per answer. */
-  const quotePending = new Map<number, Message>();
-  let quoteFlushQueued = false;
-  function flushQuoteRows() {
-    quoteFlushQueued = false;
-    if (destroyed || quotePending.size === 0) return;
-    const next = new Map(quoteRows);
-    for (const [id, row] of quotePending) next.set(id, row);
-    quotePending.clear();
-    quoteRows = next;
+   * the other side and kept by anti-delete) resolve compact quote previews in
+   * microtask-coalesced batches instead of N+1 individual IPC calls. */
+  const MAX_QUOTE_PENDING = 48;
+  const MAX_QUOTE_CACHE = 160;
+  const QUOTE_MISS_TTL_MS = 15_000;
+
+  let quoteRows = $state.raw(new Map<number, QuotePreview>());
+  let quoteRefreshTick = $state(0);
+  const quoteInFlight = new Map<number, number>();
+  const quoteQueued = new Set<number>();
+  const quoteMisses = new Map<number, number>();
+  let quoteBatchQueued = false;
+  let quoteRequestSeq = 0;
+
+  function activeWindowQuoteIds(): Set<number> {
+    const ids = new Set<number>();
+    for (const item of windowed.list) {
+      for (const message of item.parts) {
+        if (message.replyToId != null) ids.add(message.replyToId);
+      }
+    }
+    return ids;
   }
+
+  function pruneQuoteRows(map: Map<number, QuotePreview>): Map<number, QuotePreview> {
+    if (map.size <= MAX_QUOTE_CACHE) return map;
+    const keep = activeWindowQuoteIds();
+    for (const id of map.keys()) {
+      if (map.size <= MAX_QUOTE_CACHE) break;
+      if (keep.has(id)) continue;
+      map.delete(id);
+    }
+    for (const id of map.keys()) {
+      if (map.size <= MAX_QUOTE_CACHE) break;
+      map.delete(id);
+    }
+    return map;
+  }
+
+  function flushQuoteBatch() {
+    quoteBatchQueued = false;
+    if (destroyed || quoteQueued.size === 0) return;
+    const batchIds: number[] = [];
+    for (const id of quoteQueued) {
+      quoteQueued.delete(id);
+      batchIds.push(id);
+      if (batchIds.length >= MAX_QUOTE_PENDING) break;
+    }
+    if (quoteQueued.size > 0 && !quoteBatchQueued) {
+      quoteBatchQueued = true;
+      queueMicrotask(flushQuoteBatch);
+    }
+    const capturedSlot = accountSlot;
+    const capturedPeerId = peerId;
+    const job = startAccountJob(capturedSlot);
+    if (!jobLive(job)) return;
+    const reqToken = ++quoteRequestSeq;
+    for (const id of batchIds) quoteInFlight.set(id, reqToken);
+
+    api.quotePreviews(capturedPeerId, batchIds, capturedSlot).then(
+      revocable((rows) => {
+        if (
+          destroyed ||
+          !jobLive(job) ||
+          accountSlot !== capturedSlot ||
+          peerId !== capturedPeerId
+        ) {
+          for (const id of batchIds) {
+            if (quoteInFlight.get(id) === reqToken) quoteInFlight.delete(id);
+          }
+          return;
+        }
+        const byPreviewId = new Map<number, QuotePreview>();
+        for (const row of rows ?? []) byPreviewId.set(row.id, row);
+
+        const missTime = Date.now();
+        let nextRows: Map<number, QuotePreview> | null = null;
+        for (const id of batchIds) {
+          if (quoteInFlight.get(id) !== reqToken) continue;
+          quoteInFlight.delete(id);
+          const row = byPreviewId.get(id);
+          if (row) {
+            quoteMisses.delete(id);
+            if (!nextRows) nextRows = new Map(quoteRows);
+            nextRows.delete(id);
+            nextRows.set(id, row);
+          } else {
+            quoteMisses.set(id, missTime);
+          }
+        }
+        if (nextRows) {
+          quoteRows = pruneQuoteRows(nextRows);
+        }
+      }),
+      () => {
+        // Transient RPC failure: leave quoteMisses untouched so the next pass retries.
+        for (const id of batchIds) {
+          if (quoteInFlight.get(id) === reqToken) quoteInFlight.delete(id);
+        }
+      },
+    );
+  }
+
   $effect(() => {
-    const missing: number[] = [];
+    void quoteRefreshTick;
+    const nowMs = Date.now();
+    let queuedAny = false;
     for (const item of windowed.list) {
       for (const message of item.parts) {
         const id = message.replyToId;
-        if (id == null || byId.has(id) || quoteRows.has(id) || quoteRequested.has(id)) continue;
-        quoteRequested.add(id);
-        missing.push(id);
+        if (
+          id == null ||
+          byId.has(id) ||
+          quoteRows.has(id) ||
+          quoteInFlight.has(id) ||
+          quoteQueued.has(id)
+        ) {
+          continue;
+        }
+        const missAt = quoteMisses.get(id);
+        if (missAt !== undefined) {
+          if (nowMs - missAt < QUOTE_MISS_TTL_MS) continue;
+          quoteMisses.delete(id);
+        }
+        quoteQueued.add(id);
+        queuedAny = true;
       }
     }
-    for (const id of missing) {
-      const job = startAccountJob(accountSlot);
-      api.cachedMessage(peerId, id, accountSlot).then(
-        revocable((row) => {
-          if (!row || !jobLive(job)) return;
-          // Only the snippet is needed; drop the fat base64 placeholder so the
-          // cache does not defeat the off-window RAM lightening.
-          quotePending.set(id, { ...row, stripped: null });
-          if (!quoteFlushQueued) {
-            quoteFlushQueued = true;
-            queueMicrotask(flushQuoteRows);
-          }
-        }),
-        () => {
-          // A cache miss keeps the «Сообщение» fallback; nothing to report.
-        },
-      );
+    if (queuedAny && !quoteBatchQueued) {
+      quoteBatchQueued = true;
+      queueMicrotask(flushQuoteBatch);
     }
   });
 
-  /** Forgets cached quote rows for ids the user's deletion actually purged, so
-   * a purged target's text does not linger in the open chat. */
+  /** Forgets cached, missed, queued, and in-flight quote state so edited,
+   * deleted, or newly arrived messages refresh immediately. */
   function forgetQuoteRows(ids: Iterable<number>) {
-    let next: Map<number, Message> | null = null;
+    let next: Map<number, QuotePreview> | null = null;
+    let touched = false;
     for (const id of ids) {
-      quotePending.delete(id);
+      if (quoteQueued.delete(id)) touched = true;
+      if (quoteInFlight.delete(id)) touched = true;
+      if (quoteMisses.delete(id)) touched = true;
       if (!quoteRows.has(id)) continue;
       if (!next) next = new Map(quoteRows);
       next.delete(id);
+      touched = true;
     }
     if (next) quoteRows = next;
+    else if (touched) quoteRefreshTick += 1;
   }
 
-  function senderOf(message: Message): string {
+  function senderOf(message: Pick<QuotePreview, "outgoing" | "senderName">): string {
     return message.outgoing ? "Вы" : message.senderName || dialogTitle(dialog);
   }
 
   /** One line describing a message, for quotes and the reply bar. */
-  function snippet(message: Message): string {
+  function snippet(message: Pick<QuotePreview, "text" | "kind">): string {
     const line = (message.text || kindLabel(message.kind) || "Сообщение").split("\n")[0];
     return line;
   }
@@ -2287,18 +2413,24 @@
   let searchOpen = $state(false);
   let searchQuery = $state("");
   let searchResults = $state.raw<Message[]>([]);
+  let searchHitIndex = $state(0);
   let searchBusy = $state(false);
   let searchInput = $state<HTMLInputElement>();
 
   $effect(() => {
     const needle = searchQuery.trim();
     searchResults = [];
+    searchHitIndex = 0;
     if (!searchOpen || needle.length < 1) return;
     searchBusy = true;
     let live = true;
     const timer = setTimeout(() => {
       api.searchChat(peerId, needle, accountSlot).then(
-        (list) => live && (searchResults = list),
+        (list) => {
+          if (!live) return;
+          searchResults = list;
+          searchHitIndex = 0;
+        },
         (err) => live && (error = describeError(err)),
       ).finally(() => live && (searchBusy = false));
     }, 350);
@@ -2309,6 +2441,14 @@
     };
   });
 
+  function jumpToSearchHit(delta: number) {
+    const len = searchResults.length;
+    if (len === 0) return;
+    const next = (searchHitIndex + delta + len) % len;
+    searchHitIndex = next;
+    void revealMessage(searchResults[next].id);
+  }
+
   async function openSearch() {
     searchOpen = true;
     await tick();
@@ -2318,6 +2458,7 @@
   function closeSearch(restoreFocus = false) {
     searchOpen = false;
     searchQuery = "";
+    searchHitIndex = 0;
     if (restoreFocus) {
       void tick().then(() => {
         if (searchBtnEl?.isConnected) searchBtnEl.focus();
@@ -2361,7 +2502,7 @@
     // inside that handler could not have prevented the toggle.
     if (
       (event.target as Element | null)?.closest(
-        ".edited-btn, .spam-badge, .spam-collapse, .transcript-btn, .transcript-copy, .msg-avatar-btn",
+        ".edited-btn, .spam-badge, .spam-collapse, .transcript-btn, .transcript-copy, .msg-avatar-btn, .client-badge",
       )
     ) {
       return;
@@ -2497,32 +2638,41 @@
     // Capture on the ancestor does not stop RichText's own click handler on
     // the <a> itself; kill it so the link is copied but never opened.
     event.stopImmediatePropagation();
-    navigator.clipboard.writeText(cleanUrlForOpen(href));
-    showToast("Ссылка скопирована");
+    copyLink(href, event);
+  }
+
+  function copyLink(href: string, event?: MouseEvent) {
+    const anchor =
+      event && (event.clientX > 0 || event.clientY > 0) ? { x: event.clientX, y: event.clientY } : null;
+    void copyToClipboard(cleanUrlForOpen(href), "Ссылка скопирована", anchor);
   }
 
   function selectedIds(): number[] {
     return selectedItems.flatMap((item) => item.parts.map((part) => part.id)).sort((a, b) => a - b);
   }
 
-  async function copyToClipboard(text: string, toastMsg = "Текст скопирован") {
+  async function copyToClipboard(text: string, toastMsg = "Текст скопирован", anchor?: ToastAnchor | null) {
+    const resolvedAnchor = anchor ?? getRecentToastAnchor();
+    const duration = resolvedAnchor ? 1450 : 2400;
     try {
       await navigator.clipboard.writeText(text);
-      showToast(toastMsg, "ok");
+      showToast(toastMsg, "ok", duration, resolvedAnchor);
     } catch {
-      showToast("Не удалось скопировать", "error");
+      showToast("Не удалось скопировать", "error", duration, resolvedAnchor);
     }
   }
 
-  function copySelected() {
+  function copySelected(event?: MouseEvent) {
+    const anchor =
+      event && (event.clientX > 0 || event.clientY > 0) ? { x: event.clientX, y: event.clientY } : null;
     const text = selectedItems
       .map((item) => item.text)
       .filter((text) => text)
       .join("\n\n");
     if (text) {
-      void copyToClipboard(text, "Текст скопирован");
+      void copyToClipboard(text, "Текст скопирован", anchor);
     } else {
-      showToast("В выделенных сообщениях нет текста");
+      showToast("В выделенных сообщениях нет текста", "info", anchor ? 1450 : 2400, anchor);
     }
     clearSelection();
   }
@@ -3028,15 +3178,17 @@
         });
       }
     }
-    const anchor = (event.target as HTMLElement).closest("a");
+    const anchor = (event.target as HTMLElement).closest("a, button[data-copy-url]");
     const link = anchor
-      ? canonicalMessageLink(item.parts, anchor.textContent ?? "", anchor.getAttribute("href") ?? "")
+      ? canonicalMessageLink(
+          item.parts, anchor.textContent ?? "", anchor.getAttribute("href") ?? anchor.getAttribute("data-copy-url") ?? "",
+        )
       : null;
     if (link) {
       toolsGroup.push({
         label: "Копировать ссылку",
         icon: "link",
-        action: () => void copyToClipboard(cleanUrlForOpen(link.url), "Ссылка скопирована"),
+        action: () => copyLink(link.url),
       });
       toolsGroup.push({
         label: "Открыть ссылку",
@@ -3226,7 +3378,7 @@
         }
         pendingRowSizes.clear();
         if (!changed) break;
-        rowHeights = new Map(rowHeights);
+        rowHeightsRevision += 1;
         winTop = Math.max(0, layout.total - (scroller.clientHeight || winHeight));
         flushSync();
         if (destroyed || token !== bottomPinToken || (job && !jobLive(job)) || !scroller) return;
@@ -3296,7 +3448,7 @@
         if (row.dataset.rowKey === key) top = scroll.scrollTop + rect.top - viewportTop - anchor.offset;
       }
       if (changed) {
-        rowHeights = new Map(rowHeights);
+        rowHeightsRevision += 1;
         flushSync();
         if (!jobLive(job) || scroll !== scroller) return;
         for (const row of content?.querySelectorAll<HTMLElement>("[data-row-key]") ?? []) {
@@ -3389,18 +3541,21 @@
       cancelAnimationFrame(dragRaf);
       dragRaf = 0;
     }
-    setScrolling(false);
     olderRequest = null;
     transcripts = new Map();
     transcribingIds = new Set();
     expandedSpamKeys = new Set();
     liveStreamIds = new Set();
     revealedAdIds = new Set();
+    releaseViewerFlight();
     messages = [];
     quoteRows = new Map();
-    quoteRequested.clear();
-    quotePending.clear();
-    rowHeights = new Map();
+    quoteInFlight.clear();
+    quoteQueued.clear();
+    quoteMisses.clear();
+    quoteBatchQueued = false;
+    rowHeights.clear();
+    rowHeightsRevision += 1;
     audio = {};
     activeAudioId = null;
     serverPins = [];
@@ -3749,14 +3904,22 @@
     return olderRequest;
   }
 
+  let headerScrolled = $state(false);
+  $effect(() => {
+    void dialog.id;
+    headerScrolled = false;
+  });
+
   function onscroll() {
     if (!scroller) return;
-    if (scrollIdleTimer === null) setScrolling(true);
-    else clearTimeout(scrollIdleTimer);
+    if (scrollIdleTimer !== null) clearTimeout(scrollIdleTimer);
     scrollIdleTimer = setTimeout(() => {
       scrollIdleTimer = null;
-      setScrolling(false);
     }, 140);
+    const distFromBottom = Math.max(0, scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop);
+    headerScrolled =
+      scroller.scrollHeight > scroller.clientHeight + 24 &&
+      (distFromBottom > 36 || scroller.scrollTop > 24);
     syncScrollWindow(scroller);
     showFloatingDay();
     if (scroller.scrollTop < LOAD_MARGIN) {
@@ -3789,9 +3952,6 @@
   /** The deletion event carries no anti-delete flag, so mirror the current setting. */
   function applyDeletion(ids: number[]) {
     const gone = new Set(ids);
-    // Only ids that were loaded can be known-purged; a paged-out target may
-    // still live in SQLite (anti-delete/preserved media), so its quote stays.
-    const present = new Set(messages.map((message) => message.id));
     if (saveDeleted) {
       const deletedAt = Math.floor(Date.now() / 1000);
       messages = messages.map((message) =>
@@ -3822,7 +3982,7 @@
         );
     }
     const alive = new Set(messages.map((message) => message.id));
-    forgetQuoteRows(ids.filter((id) => present.has(id) && !alive.has(id)));
+    forgetQuoteRows(ids.filter((id) => !alive.has(id)));
     const remainingSelected = [...selected].filter((id) => !gone.has(id));
     if (remainingSelected.length !== selected.size) selected = new Set(remainingSelected);
   }
@@ -3830,6 +3990,7 @@
   /** Live events from Telegram, routed here by Main while this chat is open. */
   // Sending files: chosen with the clip button, pasted, or dropped.
   let picked = $state<File[] | null>(null);
+  let photoPickerOpen = $state(false);
   /** Formats Telegram accepts as a compressed photo. */
   const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/bmp"]);
   /** Telegram's limit of items in one album. */
@@ -4124,6 +4285,7 @@
         if (!source.some((m) => m.id === event.message.id)) {
           ensureNext().push(event.message);
           changed = true;
+          forgetQuoteRows([event.message.id]);
           if (dialog.kind === "user" && !event.message.outgoing) {
             const actAt = event.message.date || Math.floor(Date.now() / 1000);
             if (!approxActivity || actAt >= approxActivity.at) {
@@ -4144,6 +4306,7 @@
         const edited = event.message;
         editVersions.set(edited.id, (editVersions.get(edited.id) ?? 0) + 1);
         if (headRefreshPending) liveEditedIds.add(edited.id);
+        forgetQuoteRows([edited.id]);
         const source = next ?? messages;
         const at = source.findIndex((m) => m.id === edited.id);
         if (at >= 0) {
@@ -4164,7 +4327,6 @@
         const here = event.peerId === peerId || (event.peerId === null && !hasOwnMessageIds(peerId));
         if (!here) continue;
         const copy = ensureNext();
-        const present = new Set(copy.map((m) => m.id));
         const gone = new Set(event.ids);
         const deletedAt = Math.floor(Date.now() / 1000);
         // Rows already kept by anti-delete survive a replayed deletion even
@@ -4193,7 +4355,7 @@
         copy.length = 0;
         copy.push(...kept);
         const aliveAfter = new Set(copy.map((m) => m.id));
-        forgetQuoteRows(event.ids.filter((id) => present.has(id) && !aliveAfter.has(id)));
+        forgetQuoteRows(event.ids.filter((id) => !aliveAfter.has(id)));
         changed = true;
         if (editing && gone.has(editing.id)) cancelCompose();
         if (replyTo && !aliveAfter.has(replyTo.id)) replyTo = null;
@@ -4904,7 +5066,7 @@
       ? detectRoundClientFromFilename(message.fileName)
       : null}
   <span class="meta-line"
-    >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><Icon name="delete" size={11} /></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{#if prefs.showForwardCount && (message.forwards ?? 0) > 0}<span class="fwd-count">↗ {formatCount(message.forwards!)}</span> · {/if}{#if rc}<span class="round-client-tag" title={rc.label}>{rc.badge}</span> · {/if}{#if !skipEdited}{@render editedMark(editedTarget)}{/if}{formatTime(message.date)}{@render ticks(message)}</span
+    >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><Icon name="delete" size={11} /></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{#if prefs.showForwardCount && (message.forwards ?? 0) > 0}<span class="fwd-count"><Icon name="forward" size={11} /> {formatCount(message.forwards!)}</span> · {/if}{#if rc}<span class="round-client-tag" title={rc.label}>{rc.badge}</span> · {/if}{#if !skipEdited}{@render editedMark(editedTarget)}{/if}{formatTime(message.date)}{@render ticks(message)}</span
   >{#if rAt !== null}
     {@const fullReadLabel = `Прочитано ${formatDay(rAt)} ${formatTime(rAt)}`}
     <span class="read-sub" title={fullReadLabel} aria-label={fullReadLabel}
@@ -4940,6 +5102,17 @@
   {/if}
 {/snippet}
 
+{#snippet groupSender(message: Message)}
+  <div class="sender-line">
+    <span
+      class="sender"
+      style:--sender-dark={nameColor(message.senderId)}
+      style:--sender-light={nameColorLight(message.senderId)}
+    >{message.senderName}</span>
+    <ClientBadges peerId={message.senderId} />
+  </div>
+{/snippet}
+
 {#snippet reactionPills(reacts: Message["reactions"], targetByEmoji: Map<string, Message>, fallbackMsg: Message)}
   {#each reacts as reaction, at (`${at}:${reaction.emoji}`)}
     {@const reactTarget = targetByEmoji.get(reaction.emoji) ?? fallbackMsg}
@@ -4960,7 +5133,7 @@
         >{#if reaction.emoji.startsWith(CUSTOM)}<CustomEmoji
             id={reaction.emoji.slice(CUSTOM.length)}
             slot={accountSlot}
-          />{:else if reaction.emoji === PAID}⭐{:else}{reaction.emoji || "✨"}{/if}</span
+          />{:else if reaction.emoji === PAID}⭐{:else if reaction.emoji}{reaction.emoji}{:else}<Icon name="sparkle" size={13} />{/if}</span
       >{#if reactionBurst?.msgId === reactTarget.id && reactionBurst?.emoji === reaction.emoji && !reaction.emoji.startsWith(CUSTOM) && reaction.emoji !== PAID && reaction.emoji}<span
           class="react-float"
           aria-hidden="true">{reaction.emoji}</span
@@ -5057,8 +5230,7 @@
           title="Копировать расшифровку"
           onclick={(e) => {
             e.stopPropagation();
-            navigator.clipboard.writeText(tr.text);
-            showToast("Расшифровка скопирована");
+            void copyToClipboard(tr.text, "Расшифровка скопирована", { x: e.clientX, y: e.clientY });
           }}
           ondblclick={(e) => e.stopPropagation()}
         >Копировать</button>
@@ -5213,83 +5385,136 @@
     <div class="chat-header-slot">
       {#if selecting}
         <div class="select-bar glass-surface" use:liquidGlass={{ radius: 22, tier: "bar", chromatic: true }}>
-          <button class="sb-x" onclick={clearSelection} aria-label="Отменить выделение"><Icon name="close" size={14} /></button>
+          <button class="sb-x" use:squish={{ dragPull: true, scale: 0.92 }} onclick={clearSelection} aria-label="Отменить выделение"><Icon name="close" size={14} /></button>
           <span class="sb-count">Выбрано: {selectedItems.length}</span>
-          <button class="ghost" onclick={copySelected}>Копировать</button>
-          <button class="ghost" onclick={forwardSelected}>Переслать</button>
-          <button class="ghost danger-text" onclick={deleteSelected}>Удалить</button>
+          <button class="ghost sb-action" use:squish={{ dragPull: true, scale: 0.93 }} onclick={copySelected}><Icon name="copy" size={14} />Копировать</button>
+          <button class="ghost sb-action" use:squish={{ dragPull: true, scale: 0.93 }} onclick={forwardSelected}><Icon name="forward" size={14} />Переслать</button>
+          <button class="ghost sb-action danger-text" use:squish={{ dragPull: true, scale: 0.93 }} onclick={deleteSelected}><Icon name="delete" size={14} />Удалить</button>
         </div>
       {/if}
-      <header class="glass-surface" class:hidden={selecting} use:liquidGlass={{ radius: 22, tier: "bar" }}>
-      <button class="peer" use:squish={{ dragPull: true, scale: 0.93 }} onclick={oninfo} aria-label="Информация о чате">
-        {#if !(dialog.kind === "user" && prefs.avatarInDm && prefs.hideDmHeaderAvatar)}
-          <Avatar
-            peerId={dialog.id}
-            photoId={dialog.photoId}
-            title={dialogTitle(dialog)}
-            saved={dialog.kind === "saved"}
-            slot={accountSlot}
-            size={36}
-          />
-        {/if}
-        <span class="names">
-          <span class="title">{dialogTitle(dialog)}</span>
-          {#if typing}
-            <span class="status online">{typingLine}</span>
-          {:else if dialog.kind === "user" && dialog.presence}
-            {@const approxKind =
-              dialog.presence.kind === "recently" ||
-              dialog.presence.kind === "week" ||
-              dialog.presence.kind === "month"}
-            {@const approx =
-              approxKind && approxActivity && approxActivity.at > 0 ? approxActivity : null}
-            <span class="status" class:online={isOnline(dialog.presence, now)}
-              >{presenceText(dialog.presence, now)}{#if approx}
-                <span class="approx-time" title={approxActivityTitle(approx)}>
-                  (~{dayKey(approx.at) === dayKey(now)
-                    ? formatTime(approx.at)
-                    : formatCompactDayTime(approx.at)})</span
-                >
-              {/if}</span
+      <header
+        class:glass-surface={prefs.chatHeaderStyle !== "capsule"}
+        class:ios-capsule={prefs.chatHeaderStyle === "capsule"}
+        class:header-scrolled={headerScrolled}
+        class:chat-enter={prefs.chatEnterAnim}
+        class:hidden={selecting}
+        use:liquidGlass={{ radius: 22, tier: "bar", disabled: prefs.chatHeaderStyle === "capsule" }}
+      >
+        {#if prefs.chatHeaderUnreadBadge && otherUnreadCount > 0}
+          {#if prefs.chatHeaderStyle === "capsule"}
+            <button
+              type="button"
+              class="header-unread-pill glass-surface"
+              use:liquidGlass={{ radius: 20, tier: "capsule" }}
+              use:squish={{ dragPull: true, scale: 0.92 }}
+              onclick={() => onnextunread?.()}
+              aria-label="Непрочитанные чаты"
+              title="К следующему непрочитанному чату"
             >
+              <Icon name="back" size={14} strokeWidth={2.2} />
+              <span class="unread-badge-num">{otherUnreadCount > 99 ? "99+" : otherUnreadCount}</span>
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="header-unread-inline"
+              use:squish={{ dragPull: true, scale: 0.92 }}
+              onclick={() => onnextunread?.()}
+              aria-label="Непрочитанные чаты"
+              title="К следующему непрочитанному чату"
+            >
+              <Icon name="back" size={13} strokeWidth={2.2} />
+              <span class="unread-badge-num">{otherUnreadCount > 99 ? "99+" : otherUnreadCount}</span>
+            </button>
           {/if}
-        </span>
-      </button>
-      {#if prefs.theLookerEnabled && dialog.kind === "user"}
-        {@const lookerEntry = getLookerEntry(accountSlot, peerId)}
-        {#if lookerEntry && lookerEntry.peerId !== dialog.id}
-          <button
-            type="button"
-            class="looker-pill"
-            title="Наблюдатель (TheLooker): перейти в общий чат"
-            onclick={() => onopenchat({ id: lookerEntry.peerId })}
-          >
-            <Icon name="eye" size={12} strokeWidth={2} />
-            <span class="looker-pill-text">{formatLookerStatus(lookerEntry, now * 1000)}</span>
-          </button>
         {/if}
-      {/if}
-      {#if onclean}
-        <button
-          type="button"
-          class="header-icon-btn cleaner-icon-btn"
-          use:squish={{ dragPull: true, scale: 0.9 }}
-          onclick={() => onclean?.()}
-          aria-label="Очистка сообщений"
-          title="Очистка сообщений в этом чате"
+        <div
+          class="header-peer-slot"
+          class:glass-surface={prefs.chatHeaderStyle === "capsule"}
+          use:liquidGlass={{ radius: 22, tier: "bar", disabled: prefs.chatHeaderStyle !== "capsule" }}
         >
-          <Icon name="trash-chat" size={18} />
-        </button>
-      {/if}
-      <button class="header-icon-btn search-btn" bind:this={searchBtnEl} use:squish={{ dragPull: true, scale: 0.93 }} onclick={openSearch} aria-label="Поиск в чате">
-        <Icon name="search" size={20} strokeWidth={2} />
-      </button>
-    </header>
+          <div class="peer-heading">
+            <button class="peer" use:squish={{ dragPull: true, scale: 0.93 }} onclick={oninfo} aria-label="Информация о чате">
+              {#if !(dialog.kind === "user" && prefs.avatarInDm && prefs.hideDmHeaderAvatar)}
+                <Avatar
+                  peerId={dialog.id}
+                  photoId={dialog.photoId}
+                  title={dialogTitle(dialog)}
+                  saved={dialog.kind === "saved"}
+                  slot={accountSlot}
+                  size={36}
+                />
+              {/if}
+              <span class="names">
+                <span class="title">{dialogTitle(dialog)}</span>
+                {#if typing}
+                  <span class="status online">{typingLine}</span>
+                {:else if dialog.kind === "user" && dialog.presence}
+                  {@const approxKind =
+                    dialog.presence.kind === "recently" ||
+                    dialog.presence.kind === "week" ||
+                    dialog.presence.kind === "month"}
+                  {@const approx =
+                    approxKind && approxActivity && approxActivity.at > 0 ? approxActivity : null}
+                  <span class="status" class:online={isOnline(dialog.presence, now)}
+                    >{presenceText(dialog.presence, now)}{#if approx}
+                      <span class="approx-time" title={approxActivityTitle(approx)}>
+                        (~{dayKey(approx.at) === dayKey(now)
+                          ? formatTime(approx.at)
+                          : formatCompactDayTime(approx.at)})</span
+                      >
+                    {/if}</span
+                  >
+                {/if}
+              </span>
+            </button>
+            {#if (dialog.kind === "user" && !dialog.bot) || dialog.kind === "saved"}
+              <ClientBadges peerId={dialog.id} localKyus={dialog.kind === "saved"} />
+            {/if}
+          </div>
+          {#if prefs.theLookerEnabled && dialog.kind === "user"}
+            {@const lookerEntry = getLookerEntry(accountSlot, peerId)}
+            {#if lookerEntry && lookerEntry.peerId !== dialog.id}
+              <button
+                type="button"
+                class="looker-pill"
+                title="Наблюдатель: перейти в общий чат"
+                onclick={() => onopenchat({ id: lookerEntry.peerId })}
+              >
+                <Icon name="eye" size={12} strokeWidth={2} />
+                <span class="looker-pill-text">{formatLookerStatus(lookerEntry, now * 1000)}</span>
+              </button>
+            {/if}
+          {/if}
+        </div>
+        <div
+          class="header-actions-slot"
+          class:glass-surface={prefs.chatHeaderStyle === "capsule"}
+          use:liquidGlass={{ radius: 22, tier: "capsule", disabled: prefs.chatHeaderStyle !== "capsule" }}
+        >
+          {#if onclean}
+            <button
+              type="button"
+              class="header-icon-btn cleaner-icon-btn"
+              use:squish={{ dragPull: true, scale: 0.9 }}
+              onclick={() => onclean?.()}
+              aria-label="Очистка сообщений"
+              title="Очистка сообщений в этом чате"
+            >
+              <Icon name="trash-chat" size={18} />
+            </button>
+          {/if}
+          <button class="header-icon-btn search-btn" bind:this={searchBtnEl} use:squish={{ dragPull: true, scale: 0.93 }} onclick={openSearch} aria-label="Поиск в чате">
+            <Icon name="search" size={20} strokeWidth={2} />
+          </button>
+        </div>
+      </header>
     </div>
 
     {#if searchOpen}
       <div class="chat-search-wrap">
-        <div class="chat-search glass-surface">
+        <div class="chat-search glass-surface" use:liquidGlass={{ radius: 20, tier: "bar" }}>
+          <span class="cs-lead" aria-hidden="true"><Icon name="search" size={15} /></span>
           <input
             bind:this={searchInput}
             bind:value={searchQuery}
@@ -5302,18 +5527,45 @@
                 e.preventDefault();
                 e.stopPropagation();
                 closeSearch(true);
+              } else if (e.key === "Enter" && searchResults.length > 0) {
+                e.preventDefault();
+                jumpToSearchHit(e.shiftKey ? -1 : 1);
               }
             }}
           />
-          <span class="cs-count">{searchBusy ? "…" : searchQuery.trim() ? searchResults.length : ""}</span>
+          <span class="cs-count">{searchBusy ? "…" : searchResults.length > 0 ? `${searchHitIndex + 1}/${searchResults.length}` : searchQuery.trim() ? "0" : ""}</span>
+          <button
+            type="button"
+            class="cs-nav"
+            use:squish={{ dragPull: true, scale: 0.92 }}
+            onclick={() => jumpToSearchHit(-1)}
+            disabled={searchResults.length === 0}
+            aria-label="Предыдущее совпадение"
+            title="Предыдущее совпадение"
+          >
+            <Icon name="chevron-up" size={14} />
+          </button>
+          <button
+            type="button"
+            class="cs-nav"
+            use:squish={{ dragPull: true, scale: 0.92 }}
+            onclick={() => jumpToSearchHit(1)}
+            disabled={searchResults.length === 0}
+            aria-label="Следующее совпадение"
+            title="Следующее совпадение"
+          >
+            <Icon name="chevron-down" size={14} />
+          </button>
           <button class="cs-x" onclick={() => closeSearch(true)} aria-label="Закрыть поиск"><Icon name="close" size={14} /></button>
         </div>
         {#if searchResults.length > 0}
           <div class="cs-results glass-panel" use:liquidGlass={{ radius: 18, tier: "panel" }}>
-            {#each searchResults as hit (hit.id)}
+            {#each searchResults as hit, idx (hit.id)}
               <button
                 class="cs-hit"
+                class:active={idx === searchHitIndex}
                 onclick={() => {
+                  searchHitIndex = idx;
                   searchResults = [];
                   void revealMessage(hit.id);
                 }}
@@ -5361,7 +5613,7 @@
         ><Icon name="close" size={14} /></button>
       </div>
       {#if pinsDrawerOpen}
-        <div class="pins-drawer glass-panel" role="region" aria-label="Закреплённые сообщения" use:liquidGlass={{ radius: 18, tier: "panel" }}>
+        <div class="pins-drawer glass-panel-static" role="region" aria-label="Закреплённые сообщения">
           <div class="pins-drawer-head">
             <span class="pins-drawer-title">Закреплённые сообщения ({mergedPins.length})</span>
             {#if localPins.length > 0}
@@ -5497,7 +5749,7 @@
           use:squish={{ dragPull: true, scale: 0.93, disabled: player.loading }}
           onclick={() => toggleSound(msg)}
         >
-          <Icon name={player.playing ? "pause" : "play"} size={15} />
+          <Icon name={player.playing ? "pause" : "play"} size={15} tone="solid" />
         </button>
         <button
           type="button"
@@ -5672,7 +5924,7 @@
                 revealedAdIds = nextSet;
               }}
             >
-              🛡 Реклама скрыта · Показать
+              <Icon name="shield" size={13} /> Реклама скрыта
             </button>
           {:else}
           {#snippet bubbleBody()}
@@ -5738,7 +5990,7 @@
             class:tail={item.tail}
           >
             {#if showSenders && !item.out && !item.joined && message.senderName}
-              <span class="sender" style:color={nameColor(message.senderId)}>{message.senderName}</span>
+              {@render groupSender(message)}
             {/if}
             {@render fwdHeader(message)}
             <span class="poll-question">{poll.question}</span>
@@ -5829,7 +6081,7 @@
             class:tail={item.tail}
           >
             {#if showSenders && !item.out && !item.joined && message.senderName}
-              <span class="sender" style:color={nameColor(message.senderId)}>{message.senderName}</span>
+              {@render groupSender(message)}
             {/if}
 
             {#if message.replyToId != null}
@@ -5858,6 +6110,7 @@
                         text={textPart.text}
                         entities={textPart.entities}
                         onlink={openLink}
+                        oncopyurl={copyLink}
                         onmention={(username) => onopenchat({ username })}
                         onmentionid={(id) => onopenchat({ id })}
                       />{/if}</span
@@ -6071,6 +6324,7 @@
                           text={textPart.text}
                           entities={textPart.entities}
                           onlink={openLink}
+                          oncopyurl={copyLink}
                           onmention={(username) => onopenchat({ username })}
                           onmentionid={(id) => onopenchat({ id })}
                         />{/if}</span
@@ -6190,6 +6444,7 @@
     {#if editing || replyTo}
       {@const target = (editing ?? replyTo)!}
       <div class="compose-bar glass-surface">
+        <span class="cb-accent" aria-hidden="true"></span>
         <div class="cb-body">
           <span class="cb-title">{editing ? "Редактирование" : `Ответ: ${senderOf(target)}`}</span>
           <span class="cb-text">{snippet(target)}</span>
@@ -6270,7 +6525,7 @@
               localChannelBusy = false;
             }
           }}
-        >{channelStatus.isLocal ? "Локально ✓" : "Локально"}</button>
+        >{#if channelStatus.isLocal}<Icon name="check-circle" size={14} /> {/if}Локально</button>
       </div>
     {/if}
 
@@ -6372,7 +6627,23 @@
     {/if}
     <footer class:has-bar={editing || replyTo}>
       <div class="composer-pill glass-surface" use:liquidGlass={{ radius: 24, tier: "bar" }}>
-        <button class="attach" use:squish={{ dragPull: true, scale: 0.93, disabled: !!editing }} onclick={() => fileInput?.click()} aria-label="Прикрепить файл" disabled={!!editing}>
+        <button
+          class="attach"
+          use:squish={{ dragPull: true, scale: 0.93, disabled: !!editing }}
+          onclick={(e) => {
+            if (!e.shiftKey && prefs.photoPickerPlus && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+              photoPickerOpen = true;
+            } else {
+              fileInput?.click();
+            }
+          }}
+          oncontextmenu={(e) => {
+            e.preventDefault();
+            if (!editing) fileInput?.click();
+          }}
+          aria-label="Прикрепить файл"
+          disabled={!!editing}
+        >
           <Icon name="attach" size={22} strokeWidth={1.8} />
         </button>
         <input
@@ -6436,6 +6707,20 @@
     <EmojiPicker onpick={insertEmoji} onclose={() => (emojiOpen = false)} />
   {/if}
 </div>
+
+{#if photoPickerOpen}
+  <PhotoPickerModal
+    onpick={(selected) => {
+      photoPickerOpen = false;
+      picked = [...(picked ?? []), ...selected];
+    }}
+    onbrowse={() => {
+      photoPickerOpen = false;
+      fileInput?.click();
+    }}
+    onclose={() => (photoPickerOpen = false)}
+  />
+{/if}
 
 {#if picked}
   <SendFiles
@@ -6546,15 +6831,16 @@
   >
     <button class="revisions-backdrop" tabindex="-1" aria-label="Закрыть" onclick={closeRevisions}></button>
     <div
-      class="revisions-box glass-panel"
+      class="revisions-box glass-panel-static"
       tabindex="-1"
       bind:this={revisionsBoxEl}
       use:floatingWindow={{ key: "revisions", minWidth: 340, minHeight: 240 }}
-      use:liquidGlass={{ radius: 22, tier: "panel" }}
     >
       <header class="revisions-head" data-window-drag>
         <h2>История правок</h2>
-        <button class="ghost close-btn" onclick={closeRevisions}>Закрыть</button>
+        <button type="button" class="sheet-close-btn" onclick={closeRevisions} aria-label="Закрыть">
+          <Icon name="close" size={16} />
+        </button>
       </header>
       {#if revisionsOverlay.loading}
         <p class="revisions-note">Загрузка…</p>
@@ -6606,22 +6892,26 @@
       }}
     ></button>
     <div
-      class="revisions-box glass-panel"
+      class="revisions-box glass-panel-static"
       tabindex="-1"
       bind:this={messageInfoBoxEl}
       use:floatingWindow={{ key: "message-info", minWidth: 340, minHeight: 280 }}
-      use:liquidGlass={{ radius: 22, tier: "panel" }}
     >
       <header class="revisions-head" data-window-drag>
         <h2>Информация</h2>
         <button
-          class="ghost close-btn"
+          type="button"
+          class="sheet-close-btn"
+          aria-label="Закрыть"
           onclick={() => {
             closeMessageInfo();
             const ret = chatModalInvoker;
             chatModalInvoker = null;
             if (ret?.isConnected) void tick().then(() => ret.focus());
-          }}>Закрыть</button>
+          }}
+        >
+          <Icon name="close" size={16} />
+        </button>
       </header>
       <div class="msg-info">
         <div class="msg-info-row">
@@ -6630,7 +6920,7 @@
             type="button"
             class="msg-info-copy"
             title="Нажмите, чтобы скопировать"
-            onclick={() => void copyToClipboard(infoMsg.senderName || (infoMsg.outgoing ? "Вы" : "—"), "Отправитель скопирован")}
+            onclick={(e) => void copyToClipboard(infoMsg.senderName || (infoMsg.outgoing ? "Вы" : "—"), "Отправитель скопирован", { x: e.clientX, y: e.clientY })}
           ><b>{infoMsg.senderName || (infoMsg.outgoing ? "Вы" : "—")}</b></button>
         </div>
         <div class="msg-info-row"><span>Отправлено</span><b>{formatDay(infoMsg.date)} · {formatTime(infoMsg.date)}</b></div>
@@ -6641,7 +6931,7 @@
             type="button"
             class="msg-info-copy"
             title="Нажмите, чтобы скопировать ID"
-            onclick={() => void copyToClipboard(String(infoMsg.id), "ID скопирован")}
+            onclick={(e) => void copyToClipboard(String(infoMsg.id), "ID скопирован", { x: e.clientX, y: e.clientY })}
           ><b>{infoMsg.id}</b></button>
         </div>
         <div class="msg-info-row"><span>Тип</span><b>{kindLabel(infoMsg.kind) ?? "Текст"}</b></div>
@@ -6694,7 +6984,7 @@
                   type="button"
                   class="msg-info-copy"
                   title="Нажмите, чтобы скопировать имя файла"
-                  onclick={() => void copyToClipboard(infoMsg.fileName, "Имя файла скопировано")}
+                  onclick={(e) => void copyToClipboard(infoMsg.fileName, "Имя файла скопировано", { x: e.clientX, y: e.clientY })}
                 ><b>{infoMsg.fileName}</b></button>
               </div>
             {/if}
@@ -6714,8 +7004,10 @@
                   type="button"
                   class="msg-info-copy"
                   title="Нажмите, чтобы скопировать путь"
-                  onclick={() => {
-                    if (infoMsg.mediaPath) void copyToClipboard(infoMsg.mediaPath, "Путь скопирован");
+                  onclick={(e) => {
+                    if (infoMsg.mediaPath) {
+                      void copyToClipboard(infoMsg.mediaPath, "Путь скопирован", { x: e.clientX, y: e.clientY });
+                    }
                   }}
                 ><b>{infoMsg.mediaPath}</b></button>
               </div>
@@ -6742,7 +7034,7 @@
             {#each messageInfo.reactions as r (`${r.peerId}:${r.emoji}:${r.date}`)}
               <div class="msg-info-item">
                 <span class="msg-info-item-main">
-                  <span>{r.emoji || "✨"}</span>
+                  <span>{#if r.emoji}{r.emoji}{:else}<Icon name="sparkle" size={14} />{/if}</span>
                   <span>{r.name || peerProfile(r.peerId).title}</span>
                 </span>
                 <span class="msg-info-item-time">{formatTime(r.date)}</span>
@@ -6764,7 +7056,7 @@
               type="button"
               class="ghost"
               disabled={messageInfo.exportBusy}
-              onclick={() => void copyMessageInfoJson()}
+              onclick={(e) => void copyMessageInfoJson(e)}
             >
               {messageInfo.exportBusy ? "Экспорт…" : "Скопировать JSON"}
             </button>
@@ -6816,12 +7108,16 @@
       <div class="revisions-head">
         <h2>Добавить ссылку</h2>
         <button
-          class="ghost"
+          type="button"
+          class="sheet-close-btn"
+          aria-label="Закрыть"
           onclick={() => {
             linkModal = null;
             input?.focus();
           }}
-        >Закрыть</button>
+        >
+          <Icon name="close" size={16} />
+        </button>
       </div>
       <form
         class="link-modal-form"
@@ -6931,13 +7227,12 @@
   <div class="round-report-backdrop" role="presentation" onclick={() => (roundReportModal = null)}>
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <div
-      class="round-report-modal glass-panel"
+      class="round-report-modal glass-panel-static"
       role="dialog"
       aria-modal="true"
       aria-label={roundReportModal.title}
       tabindex="-1"
       use:floatingWindow={{ key: "round-report", minWidth: 320, minHeight: 200 }}
-      use:liquidGlass={{ radius: 18, tier: "panel" }}
       onclick={(e) => e.stopPropagation()}
       onkeydown={(e) => {
         if (e.key === "Escape") {
@@ -6948,11 +7243,16 @@
     >
       <header class="revisions-head" data-window-drag>
         <h3>{roundReportModal.title}</h3>
+        <button
+          type="button"
+          class="sheet-close-btn"
+          aria-label="Закрыть"
+          onclick={() => (roundReportModal = null)}
+        >
+          <Icon name="close" size={16} />
+        </button>
       </header>
       <pre class="round-report-body">{roundReportModal.body}</pre>
-      <div class="round-report-actions">
-        <button type="button" class="ghost close-btn" onclick={() => (roundReportModal = null)}>Закрыть</button>
-      </div>
     </div>
   </div>
 {/if}
@@ -6981,7 +7281,7 @@
       onclick={() => resolveLinkGuard(false)}
     ></button>
     <div
-      class="revisions-box glass-panel"
+      class="revisions-box glass-panel-static"
       role="alertdialog"
       aria-modal="true"
       aria-label="Перейти по ссылке?"
@@ -7051,24 +7351,26 @@
       }}
     ></button>
     <div
-      class="revisions-box glass-panel"
+      class="revisions-box glass-panel-static"
       tabindex="-1"
       bind:this={linkAuditBoxEl}
       use:floatingWindow={{ key: "link-audit", minWidth: 340, minHeight: 240 }}
-      use:liquidGlass={{ radius: 22, tier: "panel" }}
     >
       <header class="revisions-head" data-window-drag>
         <h2>Проверка ссылок</h2>
         <button
           type="button"
-          class="ghost close-btn"
+          class="sheet-close-btn"
+          aria-label="Закрыть"
           onclick={() => {
             linkAuditModal = null;
             const ret = chatModalInvoker;
             chatModalInvoker = null;
             if (ret?.isConnected) void tick().then(() => ret.focus());
           }}
-        >Закрыть</button>
+        >
+          <Icon name="close" size={16} />
+        </button>
       </header>
       <div class="revisions-list">
         {#each linkAuditModal as entry, idx (idx)}
@@ -7249,6 +7551,7 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    unicode-bidi: isolate;
   }
 
   .amp-time {
@@ -7313,7 +7616,8 @@
     transition:
       opacity 200ms ease,
       transform 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
-      visibility 200ms ease;
+      visibility 200ms ease,
+      filter 150ms ease;
   }
 
   header.hidden {
@@ -7387,6 +7691,16 @@
     white-space: nowrap;
   }
 
+  .sb-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 11px;
+    border-radius: 999px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+  }
+
   .danger-text {
     color: var(--danger);
   }
@@ -7428,13 +7742,160 @@
     border-radius: 22px;
   }
 
-  .peer {
+  header.ios-capsule {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+    gap: 8px;
+    display: flex;
+    align-items: center;
+  }
+
+  header.chat-enter {
+    animation: chat-header-enter 190ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes chat-header-enter {
+    from {
+      opacity: 0;
+      transform: translateY(-5px) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  :global(:root[data-eco="true"]) header.chat-enter {
+    animation: none;
+  }
+
+  .header-peer-slot {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 10px 3px 6px;
+    border-radius: 22px;
+    transition: filter 150ms ease, box-shadow 180ms ease;
+  }
+
+  header:not(.ios-capsule) .header-peer-slot {
+    padding: 0;
+  }
+
+  header:not(.ios-capsule).glass-surface,
+  header.ios-capsule .header-peer-slot.glass-surface {
+    background-color: rgb(
+      var(--glass-rgb, 16 22 34) /
+        clamp(0.56, calc(var(--glass-surface-alpha, 0.30) + 0.24), 0.84)
+    );
+    backdrop-filter: blur(18px) saturate(1.45) brightness(1.02);
+    -webkit-backdrop-filter: blur(18px) saturate(1.45) brightness(1.02);
+  }
+
+  :global(:root[data-theme="light"]) header:not(.ios-capsule).glass-surface,
+  :global(:root[data-theme="light"]) header.ios-capsule .header-peer-slot.glass-surface {
+    background-color: rgb(
+      var(--glass-rgb, 255 255 255) /
+        clamp(0.72, calc(var(--glass-surface-alpha, 0.56) + 0.16), 0.90)
+    );
+  }
+
+  header.ios-capsule .header-peer-slot:has(.peer:hover),
+  header.ios-capsule .header-peer-slot:has(.peer:focus-visible),
+  header:not(.ios-capsule).glass-surface:has(.peer:hover),
+  header:not(.ios-capsule).glass-surface:has(.peer:focus-visible) {
+    filter: brightness(1.06);
+  }
+
+  .header-actions-slot {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 22px;
+  }
+
+  header:not(.ios-capsule) .header-actions-slot {
+    padding: 0;
+  }
+
+  .header-unread-pill {
+    flex: none;
+    height: 44px;
+    padding: 0 12px;
+    border-radius: 22px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 700;
+    color: var(--accent);
+    cursor: pointer;
+  }
+
+  .header-unread-inline {
+    flex: none;
+    height: 30px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-weight: 700;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    color: var(--accent);
+    cursor: pointer;
+  }
+
+  .header-unread-inline:hover {
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
+  }
+
+  .unread-badge-num {
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+
+  header:not(.ios-capsule).header-scrolled,
+  header.ios-capsule.header-scrolled .header-peer-slot,
+  header.ios-capsule.header-scrolled .header-actions-slot,
+  header.ios-capsule.header-scrolled .header-unread-pill {
+    box-shadow:
+      0 8px 20px -10px rgb(0 0 0 / 28%),
+      inset 0 1px 0 rgb(255 255 255 / 16%);
+  }
+
+  :global(:root[data-theme="light"]) header:not(.ios-capsule).header-scrolled,
+  :global(:root[data-theme="light"]) header.ios-capsule.header-scrolled .header-peer-slot,
+  :global(:root[data-theme="light"]) header.ios-capsule.header-scrolled .header-actions-slot,
+  :global(:root[data-theme="light"]) header.ios-capsule.header-scrolled .header-unread-pill {
+    box-shadow:
+      0 6px 18px -10px rgb(15 23 42 / 14%),
+      inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  .peer-heading {
     min-width: 0;
     margin-right: auto;
     display: flex;
     align-items: center;
+    gap: 4px;
+  }
+
+  .peer {
+    min-width: 0;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
     gap: 10px;
-    padding: 4px 10px 4px 6px;
+    padding: 2px 6px 2px 2px;
     border-radius: 16px;
     border: none;
     outline: none;
@@ -7442,12 +7903,15 @@
     color: var(--text);
   }
 
-  .peer:hover {
-    background: var(--bg-hover);
+  .peer:hover,
+  :global(:root[data-theme="light"]) .peer:hover {
+    background: transparent;
+    box-shadow: none;
   }
 
   .peer:focus-visible {
-    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 60%, transparent);
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 
   .approx-time {
@@ -7461,6 +7925,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .scroll-area {
@@ -7589,17 +8054,17 @@
     flex-direction: column;
     gap: 8px;
     color: var(--text);
-    animation: date-pop-in 190ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: date-pop-in 145ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   @keyframes date-pop-in {
     from {
-      opacity: 0;
-      transform: translateX(-50%) translateY(-6px) scale(0.96);
+      opacity: 1;
+      transform: translateX(-50%) translateY(-4px) scale(0.97);
     }
     to {
       opacity: 1;
-      transform: translateX(-50%) translateY(0) scale(1);
+      transform: translateX(-50%);
     }
   }
 
@@ -7809,12 +8274,13 @@
     align-self: flex-start;
     max-width: min(74%, 520px);
     min-width: 0;
+    overflow: hidden;
     overflow-wrap: anywhere;
     display: flex;
     flex-direction: column;
     gap: 3px;
     margin-top: 8px;
-    padding: 6px 11px 6px;
+    padding: 6px 10px;
     border-radius: var(--bubble-radius, 18px);
     background: var(--bubble-in);
   }
@@ -7870,7 +8336,7 @@
     padding: 4px 4px 6px;
   }
 
-  .message.media > .sender,
+  .message.media > .sender-line,
   .message.media > .body,
   .message.media > .file {
     margin-inline: 7px;
@@ -7965,7 +8431,7 @@
     background: var(--accent);
     color: var(--accent-text);
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
-    font-weight: 700;
+    font-weight: 600;
     line-height: 1.25;
     box-shadow: 0 2px 6px rgb(0 0 0 / 28%);
     cursor: pointer;
@@ -8003,7 +8469,7 @@
     background: rgb(255 255 255 / 8%);
     color: var(--text-dim);
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
-    font-weight: 700;
+    font-weight: 600;
     line-height: 1;
     cursor: pointer;
   }
@@ -8041,7 +8507,7 @@
     align-items: flex-start;
     gap: 4px;
     margin-top: 4px;
-    padding: 7px 9px;
+    padding: 8px 10px;
     border: 1px solid var(--border);
     border-radius: 10px;
     background: rgb(255 255 255 / 7%);
@@ -8085,20 +8551,39 @@
     background: var(--bg-hover);
   }
 
+  .sender-line {
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
   .sender {
-    color: var(--accent);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    unicode-bidi: isolate;
+    color: var(--sender-dark, var(--accent));
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
+  }
+
+  :global(:root[data-theme="light"]) .sender {
+    color: var(--sender-light, var(--accent));
   }
 
   /* Forward header: who the message came from, and (when the toggle is on)
      the original date — today shows the time only, like the dialog list. */
   .fwd {
     display: block;
+    max-width: 100%;
+    min-width: 0;
     color: var(--link);
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     overflow-wrap: anywhere;
+    unicode-bidi: isolate;
   }
 
   /* Polls: question, answer buttons before the vote, result bars after
@@ -8367,8 +8852,7 @@
     margin-top: 3px;
   }
 
-  .sticker .reaction,
-  .sticker-meta {
+  .sticker .reaction {
     background: var(--glass-bg-elevated);
     box-shadow: inset 0 0 0 1px var(--contour-edge);
     color: var(--text);
@@ -8377,6 +8861,25 @@
   .sticker-meta {
     padding: 2px 6px;
     border-radius: 999px;
+    background: rgb(14 20 30 / 84%);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow:
+      inset 0 0 0 1px rgb(255 255 255 / 16%),
+      0 1px 3px rgb(0 0 0 / 24%);
+    color: #fff;
+  }
+
+  :global(:root[data-theme="light"]) .sticker-meta {
+    background: rgb(255 255 255 / 92%);
+    box-shadow:
+      inset 0 0 0 1px rgb(15 23 42 / 14%),
+      0 1px 3px rgb(15 23 42 / 10%);
+    color: #0f172a;
+  }
+
+  :global(:root[data-theme="light"]) .sticker-meta .ticks.read {
+    color: #071c30;
   }
 
   .sticker .spam-badge {
@@ -8393,6 +8896,8 @@
     align-items: center;
     gap: 10px;
     min-width: 180px;
+    max-width: 100%;
+    overflow: hidden;
     padding: 2px 0;
   }
 
@@ -8409,7 +8914,7 @@
     background-image: linear-gradient(180deg, rgb(255 255 255 / 24%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 14%) 100%);
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 36%),
-      0 3px 10px color-mix(in srgb, var(--accent) 30%, transparent);
+      0 1px 2px rgb(0 0 0 / 12%);
     color: var(--accent-text);
   }
 
@@ -8439,7 +8944,7 @@
     background-image: linear-gradient(180deg, rgb(255 255 255 / 24%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 14%) 100%);
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 36%),
-      0 3px 10px color-mix(in srgb, var(--accent) 30%, transparent);
+      0 1px 2px rgb(0 0 0 / 12%);
     color: var(--accent-text);
   }
   .voice-play:disabled {
@@ -8490,6 +8995,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .file-size {
@@ -8500,6 +9006,7 @@
   .text {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+    unicode-bidi: isolate;
     user-select: text;
     -webkit-user-select: text;
   }
@@ -8510,6 +9017,8 @@
     align-items: flex-start;
     gap: 2px;
     width: 100%;
+    min-width: 0;
+    overflow: hidden;
     margin: 6px 0 2px;
     padding: 6px 10px;
     border: 1px solid color-mix(in srgb, var(--link) 32%, var(--border));
@@ -8521,16 +9030,25 @@
   }
 
   .web-site {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    unicode-bidi: isolate;
     color: var(--link);
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
   .web-title {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    unicode-bidi: isolate;
     font-weight: 600;
   }
 
   .web-desc {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    unicode-bidi: isolate;
     display: -webkit-box;
     overflow: hidden;
     -webkit-box-orient: vertical;
@@ -8851,7 +9369,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    color: var(--text-dim);
+    color: var(--text-dim-glass, var(--text-dim));
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 400;
   }
@@ -8940,6 +9458,12 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .fwd-count {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
   .body > .meta {
     float: right;
     margin: 7px 0 -3px 10px;
@@ -8975,7 +9499,16 @@
     max-width: calc(100% - 16px);
     padding: 3px 7px;
     border-radius: 10px;
-    background: rgb(0 0 0 / 45%);
+    background: rgb(10 14 22 / 72%);
+    color: #fff;
+    box-shadow:
+      inset 0 0 0 0.5px rgb(255 255 255 / 22%),
+      0 1px 4px rgb(0 0 0 / 28%);
+    text-shadow: 0 1px 2px rgb(0 0 0 / 45%);
+  }
+
+  :global(:root[data-theme="light"]) .message.media-only > .meta {
+    background: rgb(15 23 42 / 76%);
     color: #fff;
   }
 
@@ -9081,14 +9614,14 @@
     z-index: 4;
     min-width: 18px;
     padding: 1px 5px;
-    border-radius: 9px;
+    border-radius: var(--radius-pill, 9999px);
     background: var(--accent);
     color: var(--accent-text);
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     box-shadow:
       0 0 0 2px var(--glass-panel-solid),
-      0 3px 8px color-mix(in srgb, var(--accent) 38%, transparent);
+      0 1px 2px rgb(0 0 0 / 12%);
     animation: badge-pop 240ms cubic-bezier(0.22, 1.5, 0.36, 1) both;
   }
 
@@ -9113,7 +9646,9 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
+    max-width: 100%;
     min-width: 0;
+    overflow: hidden;
     padding: 5px 10px;
     border: 1px solid rgb(255 255 255 / 10%);
     border-radius: 10px;
@@ -9145,6 +9680,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
     color: var(--accent);
     font-weight: 600;
   }
@@ -9158,6 +9694,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
     color: var(--text-dim);
   }
 
@@ -9320,9 +9857,9 @@
     flex: none;
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 8px 12px;
-    border-radius: 16px;
+    gap: 10px;
+    padding: 8px 10px 8px 12px;
+    border-radius: 18px;
     animation: bar-slide-up 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
@@ -9337,20 +9874,35 @@
     }
   }
 
+  .cb-accent {
+    width: 3px;
+    align-self: stretch;
+    min-height: 28px;
+    border-radius: 999px;
+    background: var(--accent);
+    flex: none;
+  }
+
   .cb-body {
     flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
-    padding: 4px 10px;
-    border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
-    border-radius: 10px;
-    background: color-mix(in srgb, var(--accent) 7%, transparent);
+    gap: 1px;
+    padding: 1px 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.35;
   }
 
   .cb-title {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    unicode-bidi: isolate;
     color: var(--accent);
     font-weight: 600;
   }
@@ -9359,6 +9911,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
     color: var(--text-dim);
   }
 
@@ -9401,22 +9954,23 @@
   .unread-divider {
     margin: 10px -16px 6px;
     padding: 5px 12px;
-    border-top: 1px solid rgb(255 255 255 / 10%);
-    border-bottom: 1px solid rgb(255 255 255 / 10%);
+    border-top: 1px solid rgb(255 255 255 / 14%);
+    border-bottom: 1px solid rgb(255 255 255 / 12%);
     background:
-      linear-gradient(180deg, rgb(255 255 255 / 6%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--pill-bg) 88%, rgb(10 14 22 / 60%));
-    backdrop-filter: blur(8px) saturate(1.4);
-    -webkit-backdrop-filter: blur(8px) saturate(1.4);
-    color: var(--text-dim);
+      linear-gradient(180deg, rgb(255 255 255 / 8%) 0%, rgb(255 255 255 / 2%) 100%),
+      rgb(14 20 30 / 88%);
+    color: var(--text);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
     text-align: center;
   }
 
   :global(:root[data-theme="light"]) .unread-divider {
     background:
-      linear-gradient(180deg, rgb(255 255 255 / 80%) 0%, rgb(246 248 252 / 68%) 100%);
-    border-color: rgb(15 23 42 / 10%);
+      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(244 247 252 / 86%) 100%);
+    border-top-color: rgb(15 23 42 / 12%);
+    border-bottom-color: rgb(15 23 42 / 12%);
+    color: var(--text);
   }
 
   .header-icon-btn,
@@ -9486,20 +10040,44 @@
     border-radius: 20px;
   }
 
-  .chat-search input {
+  .chat-search input,
+  :global(:root[data-theme="light"]) .chat-search input {
     flex: 1;
     min-width: 0;
     height: 34px;
     border-radius: 17px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+  }
+
+  .chat-search input:focus {
+    border: none;
+    box-shadow: none;
+  }
+
+  .chat-search:has(input:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .cs-lead {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-dim);
+    margin-left: 2px;
   }
 
   .cs-count {
     min-width: 24px;
     color: var(--text-dim);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-variant-numeric: tabular-nums;
     text-align: right;
   }
 
+  .cs-nav,
   .cs-x {
     width: 32px;
     height: 32px;
@@ -9515,6 +10093,12 @@
     transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
   }
 
+  .cs-nav:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  .cs-nav:not(:disabled):hover,
   .cs-x:hover {
     background:
       linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
@@ -9524,6 +10108,7 @@
     color: var(--accent);
   }
 
+  :global(:root[data-theme="light"]) .cs-nav:not(:disabled):hover,
   :global(:root[data-theme="light"]) .cs-x:hover {
     background: rgb(255 255 255 / 86%);
     border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
@@ -9540,7 +10125,23 @@
     max-height: 40dvh;
     overflow-y: auto;
     border-radius: 16px;
-    animation: search-drop-in 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: cs-pop-in 145ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes cs-pop-in {
+    from {
+      opacity: 1;
+      transform: translateY(-4px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  :global(:root[data-eco="true"]) .date-jump-popover,
+  :global(:root[data-eco="true"]) .cs-results {
+    animation: none;
   }
 
   .cs-hit {
@@ -9557,11 +10158,17 @@
     text-align: left;
   }
 
-  .cs-hit:hover {
+  .cs-hit:hover,
+  .cs-hit.active {
     background: var(--bg-hover);
   }
 
   .cs-who {
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    unicode-bidi: isolate;
     color: var(--accent);
     font-weight: 600;
   }
@@ -9571,6 +10178,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .cs-date {
@@ -9601,7 +10209,7 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 7px 10px 7px 14px;
+    padding: 8px 12px;
     border-radius: 16px;
     background: rgb(var(--glass-elevated-rgb, 18 24 36) / var(--glass-panel-alpha, 0.72));
     animation: pin-emerge 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
@@ -9791,6 +10399,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
@@ -9805,7 +10414,7 @@
   .pins-more-btn {
     padding: 4px 9px;
     border: 1px solid rgb(255 255 255 / 12%);
-    border-radius: 8px;
+    border-radius: var(--radius-control, 12px);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
       color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
@@ -9854,7 +10463,7 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    box-shadow: 0 12px 32px rgb(0 0 0 / 28%);
+    box-shadow: var(--glass-shadow);
     outline: none;
   }
 
@@ -9873,7 +10482,7 @@
 
   .spam-pop-cancel,
   .spam-pop-confirm {
-    padding: 5px 11px;
+    padding: 6px 12px;
     border-radius: 999px;
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
@@ -9914,6 +10523,7 @@
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .pin-x {
@@ -9957,7 +10567,7 @@
     justify-content: center;
     border: 2px dashed var(--accent);
     border-radius: 14px;
-    background: rgb(0 0 0 / 55%);
+    background: var(--scrim);
     pointer-events: none;
   }
 
@@ -9985,6 +10595,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
     color: var(--text);
   }
 
@@ -10014,6 +10625,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .up-bar {
@@ -10184,6 +10796,10 @@
   .spin {
     transform-origin: center;
     animation: spin 0.9s linear infinite;
+  }
+
+  :global(:root[data-eco="true"]) .spin {
+    animation: none;
   }
 
   @keyframes spin {
@@ -10514,7 +11130,7 @@
   .comments-main {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
     min-width: 0;
   }
   .comments-main :global(.comments-icon) {
@@ -10638,7 +11254,7 @@
   .link-modal-submit {
     padding: 7px 14px;
     border: none;
-    border-radius: 8px;
+    border-radius: var(--radius-control, 12px);
     background: var(--accent);
     color: var(--accent-text);
     font-weight: 500;
@@ -10646,8 +11262,11 @@
 
   .ad-hidden-pill {
     align-self: center;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     margin: 4px 0;
-    padding: 5px 12px;
+    padding: 6px 12px;
     border-radius: 999px;
     border: none;
     background: var(--glass-bg-elevated);
@@ -10686,6 +11305,10 @@
 
   .local-channel-bar button {
     flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
     border: none;
     border-radius: 12px;
     padding: 8px 12px;
@@ -10724,13 +11347,13 @@
     align-items: center;
     justify-content: center;
     padding: 20px;
-    background: rgb(0 0 0 / 42%);
+    background: var(--scrim);
   }
 
   .round-report-modal {
     width: min(400px, 100%);
     padding: 18px;
-    border-radius: 18px;
+    border-radius: var(--radius-sheet, 22px);
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -10739,7 +11362,7 @@
   .round-report-modal h3 {
     margin: 0;
     font-size: calc(16px * var(--text-scale, var(--scale, 1)));
-    font-weight: 650;
+    font-weight: 600;
   }
 
   .round-report-body {
@@ -10749,11 +11372,6 @@
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.45;
     color: var(--text-dim);
-  }
-
-  .round-report-actions {
-    display: flex;
-    justify-content: flex-end;
   }
 
   @media (prefers-reduced-motion: reduce) {

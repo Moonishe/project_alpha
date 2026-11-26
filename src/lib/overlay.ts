@@ -9,29 +9,29 @@
  * handler cancels the compose bar and stops the key before the panel's own
  * bubble handler can close it (final-accept HIGH-1). */
 const LAYERS =
-  ".menu[role=menu], .viewer, .confirm, .picker, .compose-bar, .sendbox, .select-bar, .emoji-panel, .chat-search, .recorder, .revisions, .compact-search, .link-modal, .comments-panel, .bday-popover, .panel:not(.docked), .round-report-modal, .spam-confirm-pop, .date-jump-popover, .pins-drawer";
+  ".menu[role=menu], .viewer, .confirm, .picker, .compose-bar, .sendbox, .pp-box, .select-bar, .emoji-panel, .chat-search, .recorder, .revisions, .compact-search, .link-modal, .comments-panel, .bday-popover, .panel:not(.docked), .round-report-modal, .spam-confirm-pop, .date-jump-popover, .pins-drawer";
 
 /** Layers foreign to Chat: it must not cancel its compose bar under them.
  * Chat's own viewer/revisions are peeled before this guard is consulted. */
 const FOREIGN =
-  ".menu[role=menu], .viewer, .confirm, .picker, .sendbox, .emoji-panel, .recorder, .revisions, .compact-search, .comments-panel, .bday-popover, .modal, .panel:not(.docked)";
+  ".menu[role=menu], .viewer, .confirm, .picker, .sendbox, .pp-box, .emoji-panel, .recorder, .revisions, .compact-search, .comments-panel, .bday-popover, .modal, .panel:not(.docked)";
 
 /** Modal-like layers that swallow Ctrl+Tab / Ctrl+F entirely. `.drawer` and
  * `.modal` are Main's own menu/settings/saver/contacts surfaces. */
 const MODALS =
-  ".menu[role=menu], .viewer, .confirm, .picker, .sendbox, .emoji-panel, .recorder, .revisions, .drawer, .modal, .link-modal, .comments-panel, .bday-popover, .panel:not(.docked)";
+  ".menu[role=menu], .viewer, .confirm, .picker, .sendbox, .pp-box, .emoji-panel, .recorder, .revisions, .drawer, .modal, .link-modal, .comments-panel, .bday-popover, .panel:not(.docked)";
 
 /** Layers that sit above Main's drawer/modals and own Escape first. */
 const OVERLAY_ABOVE_DRAWER =
-  ".menu[role=menu], .confirm, .picker, .viewer, .emoji-panel, .sendbox, .link-modal, .comments-panel, .bday-popover";
+  ".menu[role=menu], .confirm, .picker, .viewer, .emoji-panel, .sendbox, .pp-box, .link-modal, .comments-panel, .bday-popover";
 
 /** Layers that sit above DialogList's compact search bar and own Escape first. */
 const LAYER_ABOVE_COMPACT_SEARCH =
-  ".menu[role=menu], .confirm, .picker, .viewer, .emoji-panel, .chat-search, .revisions, .sendbox, .panel:not(.docked), .modal, .drawer, .link-modal, .comments-panel, .bday-popover";
+  ".menu[role=menu], .confirm, .picker, .viewer, .emoji-panel, .chat-search, .revisions, .sendbox, .pp-box, .panel:not(.docked), .modal, .drawer, .link-modal, .comments-panel, .bday-popover";
 
 /** Layers that sit above BirthdaysPill popover and own Escape first. */
 const LAYER_ABOVE_BIRTHDAYS =
-  ".menu[role=menu], .confirm, .picker, .viewer, .emoji-panel, .sendbox, .revisions, .link-modal, .comments-panel, .modal, .drawer, .panel:not(.docked)";
+  ".menu[role=menu], .confirm, .picker, .viewer, .emoji-panel, .sendbox, .pp-box, .revisions, .link-modal, .comments-panel, .modal, .drawer, .panel:not(.docked)";
 
 /** Whether any layer wants Escape before the chat below it. */
 export function layerOpen(): boolean {

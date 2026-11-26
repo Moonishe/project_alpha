@@ -733,9 +733,9 @@
       {#if loading}
         <span class="spin"></span>
       {:else if playing}
-        <Icon name="pause" size={24} filled />
+        <Icon name="pause" size={24} filled tone="solid" />
       {:else}
-        <Icon name="play" size={24} filled />
+        <Icon name="play" size={24} filled tone="solid" />
       {/if}
     </button>
 
@@ -769,7 +769,7 @@
   {/if}
   {#if onopen}
     <button class="expand" aria-label="Развернуть" onclick={() => onopen?.(message)}>
-      <Icon name="expand" size={14} />
+      <Icon name="expand" size={14} tone="solid" />
     </button>
   {/if}
 </div>
@@ -835,8 +835,13 @@
   .playing .center {
     opacity: 0;
   }
-  .round-player:hover .center {
+  .round-player:hover .center,
+  .center:focus-visible {
     opacity: 1;
+  }
+  .center:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .scrub {
     position: absolute;
@@ -863,7 +868,8 @@
     bottom: 4px;
     padding: 2px 7px;
     border-radius: 9999px;
-    background: var(--pill-bg, rgb(0 0 0 / 55%));
+    background: rgb(10 16 24 / 0.72);
+    box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / 18%);
     color: #fff;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
@@ -932,6 +938,9 @@
     to {
       transform: rotate(360deg);
     }
+  }
+  :global(:root[data-eco="true"]) .spin {
+    animation: none;
   }
   @media (prefers-reduced-motion: reduce) {
     .center,

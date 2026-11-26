@@ -28,6 +28,7 @@ beforeEach(() => {
   toastState.text = "";
   toastState.kind = "info";
   toastState.leaving = false;
+  toastState.anchor = null;
 });
 
 afterEach(() => {
@@ -107,6 +108,7 @@ describe("ContextMenu hold-to-morph, ordering & copy toast", () => {
 
     try {
       render(Toast);
+      render(ContextMenu);
       mountChat({
         slot: "111",
         cached: [makeMessage(10, { text: "Привет, мир!" })],
@@ -130,14 +132,19 @@ describe("ContextMenu hold-to-morph, ordering & copy toast", () => {
       expect(contextMenu.items.find((i) => i.label === "Выделить")?.separator).toBe(true);
       expect(contextMenu.items.find((i) => i.label === "Удалить")?.separator).toBe(true);
 
-      const copyItem = contextMenu.items.find((i) => i.label === "Копировать текст")!;
-      copyItem.action();
+      const copyBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')).find((b) =>
+        b.textContent?.includes("Копировать текст"),
+      )!;
+      await fireEvent.click(copyBtn);
       await settle();
 
       expect(writeText).toHaveBeenCalledWith("Привет, мир!");
       expect(toastState.text).toBe("Текст скопирован");
       expect(toastState.kind).toBe("ok");
-      expect(document.querySelector(".toast")?.textContent).toContain("Текст скопирован");
+      expect(toastState.anchor).toEqual({ x: 10, y: 10 });
+      const toastEl = document.querySelector(".toast");
+      expect(toastEl?.classList.contains("anchored")).toBe(true);
+      expect(toastEl?.textContent).toContain("Текст скопирован");
     } finally {
       if (prevClipboard) {
         Object.defineProperty(navigator, "clipboard", prevClipboard);

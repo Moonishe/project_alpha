@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const KEY = "oxigram.settings";
+const KEY = "kyus.settings";
 
 afterEach(() => {
   localStorage.removeItem(KEY);
@@ -16,6 +16,11 @@ afterEach(() => {
   document.documentElement.style.removeProperty("--text-scale");
   document.documentElement.style.removeProperty("--ui-scale");
   document.documentElement.style.removeProperty("--bubble-radius");
+  document.documentElement.style.removeProperty("--list-row-height");
+  document.documentElement.style.removeProperty("--list-avatar-size");
+  document.documentElement.style.removeProperty("--list-row-pad-x");
+  document.documentElement.style.removeProperty("--list-row-gap");
+  document.documentElement.style.removeProperty("--list-row-radius");
   vi.resetModules();
 });
 
@@ -43,7 +48,7 @@ describe("settings storage sanitization", () => {
       JSON.stringify({
         highQuality: "nope",
         glassTier: "diamond",
-        touchGlow: 1,
+        touchGlow: true,
         atmosphere: "neon",
         folderPosition: "bottom",
         antiSpamCollapse: "yes",
@@ -61,7 +66,6 @@ describe("settings storage sanitization", () => {
 
     expect(settings.highQuality).toBe(true);
     expect(settings.glassTier).toBe("realistic");
-    expect(settings.touchGlow).toBe(true);
     expect(settings.atmosphere).toBe("aurora");
     expect(settings.folderPosition).toBe("side");
     expect(settings.antiSpamCollapse).toBe(true);
@@ -75,7 +79,7 @@ describe("settings storage sanitization", () => {
     applyVisualSettings();
     expect(document.documentElement.dataset.hq).toBe("true");
     expect(document.documentElement.dataset.glass).toBe("realistic");
-    expect(document.documentElement.dataset.touchGlow).toBe("true");
+    expect(document.documentElement.dataset.touchGlow).toBeUndefined();
     expect(document.documentElement.dataset.atmosphere).toBe("aurora");
     expect(document.documentElement.dataset.folders).toBe("side");
 
@@ -83,14 +87,13 @@ describe("settings storage sanitization", () => {
     settings.glassTier = "soft";
     settings.atmosphere = "amber";
     settings.folderPosition = "top";
-    settings.touchGlow = false;
     saveSettings();
 
     expect(document.documentElement.dataset.hq).toBe("false");
     expect(document.documentElement.dataset.glass).toBe("soft");
     expect(document.documentElement.dataset.atmosphere).toBe("amber");
     expect(document.documentElement.dataset.folders).toBe("top");
-    expect(document.documentElement.dataset.touchGlow).toBe("false");
+    expect(JSON.parse(localStorage.getItem(KEY)!)).not.toHaveProperty("touchGlow");
   });
 
   it("supports textScalePct 0..200%, legacy textSize migration, and scale helper conversions", async () => {
@@ -318,5 +321,78 @@ describe("settings storage sanitization", () => {
     applyVisualSettings();
     expect(document.documentElement.dataset.accent).toBe("glacier");
     expect(document.documentElement.style.getPropertyValue("--accent")).toBe("");
+  });
+
+  it("supports continuous listDensityPct 0..100, clamping, legacy migration, and density CSS metrics", async () => {
+    localStorage.setItem(KEY, JSON.stringify({ listDensity: "compact" }));
+    vi.resetModules();
+
+    let mod = await import("./settings.svelte");
+    expect(mod.settings.listDensity).toBe("compact");
+    expect(mod.settings.listDensityPct).toBe(0);
+    expect(mod.listDensityToPct("compact")).toBe(0);
+    expect(mod.listDensityToPct("comfortable")).toBe(50);
+    expect(mod.pctToListDensity(25)).toBe("compact");
+    expect(mod.pctToListDensity(26)).toBe("comfortable");
+    expect(mod.listDensityPctToMetrics(0)).toEqual({
+      rowHeight: 54,
+      avatarSize: 40,
+      padX: 8,
+      gap: 10,
+      radius: 12,
+    });
+    expect(mod.listDensityPctToMetrics(50)).toEqual({
+      rowHeight: 66,
+      avatarSize: 48,
+      padX: 10,
+      gap: 12,
+      radius: 14,
+    });
+    expect(mod.listDensityPctToMetrics(100)).toEqual({
+      rowHeight: 76,
+      avatarSize: 52,
+      padX: 12,
+      gap: 14,
+      radius: 16,
+    });
+
+    mod.applyVisualSettings();
+    expect(document.documentElement.style.getPropertyValue("--list-row-height")).toBe("54px");
+    expect(document.documentElement.style.getPropertyValue("--list-avatar-size")).toBe("40px");
+    expect(document.documentElement.style.getPropertyValue("--list-row-pad-x")).toBe("8px");
+    expect(document.documentElement.style.getPropertyValue("--list-row-gap")).toBe("10px");
+    expect(document.documentElement.style.getPropertyValue("--list-row-radius")).toBe("12px");
+
+    localStorage.setItem(KEY, JSON.stringify({ listDensityPct: 145.2 }));
+    vi.resetModules();
+    mod = await import("./settings.svelte");
+    expect(mod.settings.listDensityPct).toBe(100);
+    expect(mod.settings.listDensity).toBe("comfortable");
+    mod.applyVisualSettings();
+    expect(document.documentElement.style.getPropertyValue("--list-row-height")).toBe("76px");
+    expect(document.documentElement.style.getPropertyValue("--list-avatar-size")).toBe("52px");
+    expect(document.documentElement.style.getPropertyValue("--list-row-pad-x")).toBe("12px");
+    expect(document.documentElement.style.getPropertyValue("--list-row-gap")).toBe("14px");
+    expect(document.documentElement.style.getPropertyValue("--list-row-radius")).toBe("16px");
+
+    localStorage.setItem(KEY, JSON.stringify({ listDensityPct: -12 }));
+    vi.resetModules();
+    mod = await import("./settings.svelte");
+    expect(mod.settings.listDensityPct).toBe(0);
+    expect(mod.settings.listDensity).toBe("compact");
+  });
+
+  it("persists fog, apricot, moss, and dusk atmospheres and exposes ATMOSPHERE_OPTIONS", async () => {
+    for (const atm of ["fog", "apricot", "moss", "dusk"] as const) {
+      localStorage.setItem(KEY, JSON.stringify({ atmosphere: atm }));
+      vi.resetModules();
+
+      const mod = await import("./settings.svelte");
+      expect(mod.settings.atmosphere).toBe(atm);
+      expect(mod.ATMOSPHERE_OPTIONS.some((o) => o.id === atm)).toBe(true);
+      mod.saveSettings();
+      expect(document.documentElement.dataset.atmosphere).toBe(atm);
+      expect(JSON.parse(localStorage.getItem(KEY)!).atmosphere).toBe(atm);
+    }
   });
 });

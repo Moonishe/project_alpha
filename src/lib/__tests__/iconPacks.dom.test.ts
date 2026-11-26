@@ -11,7 +11,16 @@ import { settings } from "../settings.svelte";
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-function pngAlphaBoundingBox(bytes: Buffer): { width: number; height: number } {
+function pngAlphaBoundingBox(bytes: Buffer): {
+  imgWidth: number;
+  imgHeight: number;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  width: number;
+  height: number;
+} {
   let offset = PNG_MAGIC.length;
   let imgWidth = 0;
   let imgHeight = 0;
@@ -83,6 +92,12 @@ function pngAlphaBoundingBox(bytes: Buffer): { width: number; height: number } {
   }
 
   return {
+    imgWidth,
+    imgHeight,
+    x0: minX,
+    y0: minY,
+    x1: maxX + 1,
+    y1: maxY + 1,
     width: maxX >= minX ? maxX - minX + 1 : 0,
     height: maxY >= minY ? maxY - minY + 1 : 0,
   };
@@ -127,6 +142,12 @@ describe("iconPacks", () => {
         const bytes = readFileSync(filePath);
         expect(bytes.length).toBeGreaterThan(PNG_MAGIC.length);
         expect([...bytes.subarray(0, PNG_MAGIC.length)]).toEqual(PNG_MAGIC);
+
+        const bbox = pngAlphaBoundingBox(bytes);
+        expect(bbox.width).toBeGreaterThan(0);
+        expect(bbox.height).toBeGreaterThan(0);
+        expect(Math.abs((bbox.x0 + bbox.x1) / (2 * bbox.imgWidth) - 0.5)).toBeLessThanOrEqual(0.05);
+        expect(Math.abs((bbox.y0 + bbox.y1) / (2 * bbox.imgHeight) - 0.5)).toBeLessThanOrEqual(0.05);
       }
     },
   );

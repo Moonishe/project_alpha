@@ -8,7 +8,7 @@
    */
   let { onpick, onclose }: { onpick: (emoji: string) => void; onclose: () => void } = $props();
 
-  const RECENT_KEY = "oxigram.recentEmoji";
+  const RECENT_KEY = "kyus.recentEmoji";
   const RECENT_MAX = 24;
 
   type EmojiGroup = {
@@ -494,7 +494,7 @@
   aria-label="Эмодзи"
   tabindex="-1"
   bind:this={panel}
-  use:liquidGlass={{ radius: 20, tier: "panel" }}
+  use:liquidGlass={{ radius: 22, tier: "panel" }}
   onkeydown={navigate}
 >
   <div class="emoji-head">
@@ -595,7 +595,7 @@
     max-height: min(320px, calc(100dvh - 132px));
     display: flex;
     flex-direction: column;
-    padding: 8px 8px 6px;
+    padding: 8px;
     overflow: hidden;
     border-radius: var(--radius-card, 22px);
     animation: emoji-pop 170ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
@@ -665,8 +665,7 @@
     border: 1px solid color-mix(in srgb, var(--accent) 50%, rgb(255 255 255 / 26%));
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 22%),
-      inset 0 -1px 0 rgb(0 0 0 / 24%),
-      0 2px 8px color-mix(in srgb, var(--accent) 18%, transparent);
+      inset 0 -1px 0 rgb(0 0 0 / 24%);
   }
 
   :global(:root[data-theme="light"]) .emoji-search {
@@ -682,7 +681,7 @@
     border-color: color-mix(in srgb, var(--accent) 52%, rgb(15 23 42 / 18%));
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 96%),
-      0 2px 8px color-mix(in srgb, var(--accent) 14%, transparent);
+      0 1px 3px rgb(15 23 42 / 8%);
   }
 
   .emoji-cats button[role="tab"] {
@@ -722,7 +721,7 @@
   }
 
   .group {
-    margin: 8px 4px 4px;
+    margin: 8px 4px;
     color: var(--text-dim);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
@@ -771,6 +770,10 @@
     .emoji-cats button[role="tab"] {
       animation: none;
       transition: none;
+    }
+
+    .emoji-scroll,
+    .emoji-cats {
       scroll-behavior: auto;
     }
   }

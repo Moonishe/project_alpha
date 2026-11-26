@@ -207,7 +207,8 @@
   .nt-root {
     display: inline;
     white-space: pre-wrap;
-    overflow-wrap: break-word;
+    overflow-wrap: anywhere;
+    unicode-bidi: isolate;
   }
 
   .nt-root.grow {

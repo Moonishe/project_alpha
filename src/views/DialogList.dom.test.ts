@@ -7,6 +7,8 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 import type { Dialog, Folder, FoundMessage } from "../lib/ipc";
+import { chatOrderKey } from "../lib/chatOrder";
+import { folderOrderKey } from "../lib/folderOrder";
 import { settings } from "../lib/settings.svelte";
 import { makeDialog, makeMessage, makePeer } from "../lib/test-setup/fixtures";
 import { callsOf, deferredInvoke } from "../lib/test-setup/tauri";
@@ -32,7 +34,14 @@ function makeFolder(id: number): Folder {
 }
 
 function mountList(
-  options: { compact?: boolean; slot?: string; folders?: Folder[]; dialogs?: Dialog[] } = {},
+  options: {
+    compact?: boolean;
+    slot?: string;
+    folders?: Folder[];
+    dialogs?: Dialog[];
+    onmanagefolders?: () => void;
+    onreorderfolders?: (order: number[]) => void;
+  } = {},
 ) {
   const target = document.createElement("div");
   document.body.append(target);
@@ -57,6 +66,8 @@ function mountList(
       onopenmessage: vi.fn(),
       onclear: vi.fn(),
       ondelete: vi.fn(),
+      onmanagefolders: options.onmanagefolders,
+      onreorderfolders: options.onreorderfolders,
       compact: options.compact ?? false,
       slot: options.slot,
       folders: options.folders ?? [],
@@ -169,7 +180,7 @@ describe("DialogList global search states", () => {
 
 describe("DialogList account folder preference", () => {
   it("uses only the current slot's stored folder", () => {
-    localStorage.setItem("oxigram.folder", "34");
+    localStorage.setItem("kyus.folder", "34");
     localStorage.setItem("123:folder", "12");
     localStorage.setItem("456:folder", "34");
     const view = mountList({ slot: "123", folders: [makeFolder(12), makeFolder(34)] });
@@ -180,7 +191,7 @@ describe("DialogList account folder preference", () => {
   });
 
   it("starts with all chats when no slot identity is available", () => {
-    localStorage.setItem("oxigram.folder", "12");
+    localStorage.setItem("kyus.folder", "12");
     const view = mountList({ folders: [makeFolder(12)] });
 
     expect(buttonNamed(view.target, "Все чаты").classList.contains("on")).toBe(true);
@@ -194,7 +205,7 @@ describe("DialogList account folder preference", () => {
     flushSync();
 
     expect(localStorage.getItem("123:folder")).toBe("12");
-    expect(localStorage.getItem("oxigram.folder")).toBeNull();
+    expect(localStorage.getItem("kyus.folder")).toBeNull();
     view.unmount();
   });
 
@@ -645,7 +656,7 @@ describe("DialogList folder tab strip drag", () => {
       const pill = view.target.querySelector<HTMLElement>(".folder-pill")!;
       const wrap = view.target.querySelector<HTMLElement>(".folders-wrap")!;
       expect(wrap.classList.contains("glass-surface")).toBe(false);
-      expect(pill.classList.contains("glass-surface")).toBe(true);
+      expect(pill.classList.contains("glass-surface")).toBe(false);
 
       const allTab = tabNamed(view.target, "Все чаты");
       const folder12Tab = tabNamed(view.target, "Folder 12");
@@ -745,5 +756,362 @@ describe("DialogList responsive rowHeight", () => {
       settings.textScalePct = prevScale;
       settings.listDensity = prevDensity;
     }
+  });
+
+  it("supports custom settings.listDensityPct = 100 (76px rows & 52px avatars)", () => {
+    const prevScale = settings.textScalePct;
+    try {
+      const dialogs = [makeDialog({ id: 1, title: "One" }), makeDialog({ id: 2, title: "Two" })];
+      settings.textScalePct = 100;
+      settings.listDensity = "comfortable";
+      settings.listDensityPct = 100;
+      const view = mountList({ dialogs });
+      expect(view.target.querySelector<HTMLElement>(".row")?.style.height).toBe("76px");
+      expect(view.target.querySelector<HTMLElement>(".avatar")?.style.width).toBe("52px");
+      view.unmount();
+    } finally {
+      settings.textScalePct = prevScale;
+      settings.listDensityPct = 50;
+      settings.listDensity = "comfortable";
+    }
+  });
+});
+
+describe("DialogList press-and-hold drag-to-reorder", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("opens chat on quick click without reordering, and reorders + persists on press-and-hold drag", async () => {
+    vi.useFakeTimers();
+    const dialogs = [
+      makeDialog({ id: 101, title: "Alpha" }),
+      makeDialog({ id: 202, title: "Beta" }),
+      makeDialog({ id: 303, title: "Gamma" }),
+    ];
+    const onopen = vi.fn();
+    const target = document.createElement("div");
+    document.body.append(target);
+
+    const component = mount(DialogList, {
+      target,
+      props: {
+        dialogs,
+        activeId: null,
+        now: 1_700_000_000,
+        loading: false,
+        error: "",
+        online: true,
+        onopen,
+        onend: vi.fn(),
+        onmenu: vi.fn(),
+        onmarkread: vi.fn(),
+        oninfo: vi.fn(),
+        onpin: vi.fn(),
+        onunread: vi.fn(),
+        onarchive: vi.fn(),
+        onmute: vi.fn(),
+        onopenmessage: vi.fn(),
+        onclear: vi.fn(),
+        ondelete: vi.fn(),
+        compact: false,
+        slot: "acc1",
+        folders: [],
+      },
+    });
+    flushSync();
+
+    const stage = target.querySelector<HTMLElement>(".list-stage")!;
+    const viewport = target.querySelector<HTMLElement>(".viewport")!;
+    stage.getBoundingClientRect = () =>
+      ({ left: 0, right: 320, width: 320, top: 0, bottom: 400, height: 400, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    viewport.getBoundingClientRect = () =>
+      ({ left: 0, right: 320, width: 320, top: 0, bottom: 400, height: 400, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+
+    const getTitles = () =>
+      [...target.querySelectorAll<HTMLElement>(".dialog .title")].map((el) => el.textContent?.trim());
+    expect(getTitles()).toEqual(["Alpha", "Beta", "Gamma"]);
+
+    // 1. Quick pointerdown + pointerup + click (< 260ms) opens the chat normally.
+    const firstBtn = target.querySelectorAll<HTMLButtonElement>(".dialog")[0];
+    firstBtn.getBoundingClientRect = () =>
+      ({ left: 6, right: 314, width: 308, top: 0, bottom: 66, height: 66, x: 6, y: 0, toJSON: () => ({}) }) as DOMRect;
+    firstBtn.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0,
+        clientX: 40, clientY: 20,
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(80);
+    window.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0,
+        clientX: 40, clientY: 20,
+      }),
+    );
+    firstBtn.click();
+    flushSync();
+    expect(onopen).toHaveBeenCalledTimes(1);
+    expect(onopen.mock.calls[0][0].id).toBe(101);
+    expect(localStorage.getItem(chatOrderKey("acc1", 0))).toBeNull();
+
+    // 2. Press-and-hold (>= 260ms) activates drag, shifts rows, drops Alpha onto Beta's slot,
+    // persists to localStorage, and suppresses the trailing click.
+    firstBtn.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, pointerId: 2, pointerType: "mouse", button: 0,
+        clientX: 40, clientY: 20,
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(270);
+    flushSync();
+    expect(target.querySelector(".drag-ghost")).not.toBeNull();
+    expect(target.querySelector(".drag-drop-indicator")).not.toBeNull();
+    expect(firstBtn.classList.contains("drag-origin")).toBe(true);
+
+    // Drag down by 1 row height (66px): clientY 20 -> 86 places center in slot 1.
+    window.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true, cancelable: true, pointerId: 2, pointerType: "mouse", button: 0,
+        clientX: 40, clientY: 86,
+      }),
+    );
+    flushSync();
+
+    window.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true, cancelable: true, pointerId: 2, pointerType: "mouse", button: 0,
+        clientX: 40, clientY: 86,
+      }),
+    );
+    // Trailing browser click must be swallowed.
+    firstBtn.click();
+    flushSync();
+
+    expect(onopen).toHaveBeenCalledTimes(1);
+    expect(target.querySelector(".drag-ghost")).toBeNull();
+    expect(getTitles()).toEqual(["Beta", "Alpha", "Gamma"]);
+    expect(JSON.parse(localStorage.getItem(chatOrderKey("acc1", 0)) ?? "[]")).toEqual([202, 101, 303]);
+
+    // Flush the 0ms suppression reset timer so a subsequent real click opens normally.
+    await vi.advanceTimersByTimeAsync(1);
+    const reorderedFirst = target.querySelectorAll<HTMLButtonElement>(".dialog")[0];
+    reorderedFirst.click();
+    flushSync();
+    expect(onopen).toHaveBeenCalledTimes(2);
+    expect(onopen.mock.calls[1][0].id).toBe(202);
+
+    unmount(component);
+  });
+
+  it("cancels active drag on Escape without saving to localStorage", async () => {
+    vi.useFakeTimers();
+    const dialogs = [
+      makeDialog({ id: 101, title: "Alpha" }),
+      makeDialog({ id: 202, title: "Beta" }),
+    ];
+    const view = mountList({ slot: "acc1", dialogs });
+    const stage = view.target.querySelector<HTMLElement>(".list-stage")!;
+    const viewport = view.target.querySelector<HTMLElement>(".viewport")!;
+    stage.getBoundingClientRect = () =>
+      ({ left: 0, right: 320, width: 320, top: 0, bottom: 400, height: 400, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    viewport.getBoundingClientRect = () =>
+      ({ left: 0, right: 320, width: 320, top: 0, bottom: 400, height: 400, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+
+    const firstBtn = view.target.querySelectorAll<HTMLButtonElement>(".dialog")[0];
+    firstBtn.getBoundingClientRect = () =>
+      ({ left: 6, right: 314, width: 308, top: 0, bottom: 66, height: 66, x: 6, y: 0, toJSON: () => ({}) }) as DOMRect;
+
+    firstBtn.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, pointerId: 3, pointerType: "mouse", button: 0,
+        clientX: 40, clientY: 20,
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(270);
+    flushSync();
+    expect(view.target.querySelector(".drag-ghost")).not.toBeNull();
+
+    window.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true, cancelable: true, pointerId: 3, pointerType: "mouse", button: 0,
+        clientX: 40, clientY: 86,
+      }),
+    );
+    flushSync();
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    flushSync();
+
+    expect(view.target.querySelector(".drag-ghost")).toBeNull();
+    expect(localStorage.getItem(chatOrderKey("acc1", 0))).toBeNull();
+    expect(
+      [...view.target.querySelectorAll<HTMLElement>(".dialog .title")].map((el) => el.textContent?.trim()),
+    ).toEqual(["Alpha", "Beta"]);
+
+    view.unmount();
+  });
+});
+
+describe("DialogList folder gear button and 3s hold-to-reorder", () => {
+  let prevPosition: typeof settings.folderPosition;
+  beforeEach(() => {
+    prevPosition = settings.folderPosition;
+  });
+  afterEach(() => {
+    settings.folderPosition = prevPosition;
+    vi.useRealTimers();
+  });
+
+  it("invokes onmanagefolders when clicking the gear button in side and top modes", () => {
+    settings.folderPosition = "side";
+    const onmanageSide = vi.fn();
+    const sideView = mountList({
+      slot: "acc1",
+      folders: [makeFolder(12)],
+      onmanagefolders: onmanageSide,
+    });
+    const sideGear = sideView.target.querySelector<HTMLButtonElement>('button[aria-label="Настроить папки"]');
+    expect(sideGear).not.toBeNull();
+    expect(sideGear!.classList.contains("side")).toBe(true);
+    sideGear!.click();
+    flushSync();
+    expect(onmanageSide).toHaveBeenCalledTimes(1);
+    sideView.unmount();
+
+    settings.folderPosition = "top";
+    const onmanageTop = vi.fn();
+    const topView = mountList({
+      slot: "acc1",
+      folders: [makeFolder(12)],
+      onmanagefolders: onmanageTop,
+    });
+    const topGear = topView.target.querySelector<HTMLButtonElement>('button[aria-label="Настроить папки"]');
+    expect(topGear).not.toBeNull();
+    expect(topGear!.classList.contains("top")).toBe(true);
+    topGear!.click();
+    flushSync();
+    expect(onmanageTop).toHaveBeenCalledTimes(1);
+    topView.unmount();
+  });
+
+  it("reorders custom folders and persists after 3000ms hold, but not when released early", async () => {
+    vi.useFakeTimers();
+    settings.folderPosition = "side";
+    const onreorderfolders = vi.fn();
+    const view = mountList({
+      slot: "acc1",
+      folders: [makeFolder(12), makeFolder(34)],
+      onreorderfolders,
+    });
+
+    const getFolderLabels = () =>
+      [...view.target.querySelectorAll<HTMLElement>(".folders.side .tab .tab-label")].map((el) =>
+        el.textContent?.trim(),
+      );
+    expect(getFolderLabels()).toEqual(["Все чаты", "Folder 12", "Folder 34"]);
+
+    const tab12 = tabNamed(view.target, "Folder 12");
+    const tab34 = tabNamed(view.target, "Folder 34");
+    tab12.getBoundingClientRect = () =>
+      ({ left: 6, right: 70, width: 64, top: 60, bottom: 112, height: 52, x: 6, y: 60, toJSON: () => ({}) }) as DOMRect;
+    tab34.getBoundingClientRect = () =>
+      ({ left: 6, right: 70, width: 64, top: 116, bottom: 168, height: 52, x: 6, y: 116, toJSON: () => ({}) }) as DOMRect;
+
+    // 1. Releasing before 3000ms does NOT reorder.
+    tab12.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 10,
+        pointerType: "mouse",
+        button: 0,
+        clientX: 38,
+        clientY: 86,
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(2500);
+    flushSync();
+    expect(tab12.classList.contains("folder-hold-charging")).toBe(true);
+    expect(tab12.classList.contains("folder-dragging")).toBe(false);
+
+    window.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 10,
+        pointerType: "mouse",
+        button: 0,
+        clientX: 38,
+        clientY: 142,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 10,
+        pointerType: "mouse",
+        button: 0,
+        clientX: 38,
+        clientY: 142,
+      }),
+    );
+    flushSync();
+    expect(onreorderfolders).not.toHaveBeenCalled();
+    expect(localStorage.getItem(folderOrderKey("acc1"))).toBeNull();
+    expect(getFolderLabels()).toEqual(["Все чаты", "Folder 12", "Folder 34"]);
+
+    // 2. Holding for 3000ms activates reorder, drags onto Folder 34, commits & persists.
+    tab12.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 11,
+        pointerType: "mouse",
+        button: 0,
+        clientX: 38,
+        clientY: 86,
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(3000);
+    flushSync();
+    expect(tab12.classList.contains("folder-dragging")).toBe(true);
+
+    window.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 11,
+        pointerType: "mouse",
+        button: 0,
+        clientX: 38,
+        clientY: 142,
+      }),
+    );
+    flushSync();
+    expect(tab34.classList.contains("folder-drop-after")).toBe(true);
+
+    window.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 11,
+        pointerType: "mouse",
+        button: 0,
+        clientX: 38,
+        clientY: 142,
+      }),
+    );
+    tab12.click();
+    flushSync();
+
+    expect(onreorderfolders).toHaveBeenCalledTimes(1);
+    expect(onreorderfolders).toHaveBeenCalledWith([34, 12]);
+    expect(JSON.parse(localStorage.getItem(folderOrderKey("acc1")) ?? "[]")).toEqual([34, 12]);
+    expect(getFolderLabels()).toEqual(["Все чаты", "Folder 34", "Folder 12"]);
+
+    await vi.advanceTimersByTimeAsync(1);
+    view.unmount();
   });
 });

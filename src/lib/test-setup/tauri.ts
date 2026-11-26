@@ -73,6 +73,7 @@ export function resetTauriMock(): void {
     ["shared_media", () => []],
     ["cached_history", () => []],
     ["history", () => []],
+    ["quote_previews", () => []],
     ["mark_read", () => undefined],
     ["subscribe", () => undefined],
     ["set_typing", () => undefined],
@@ -96,6 +97,9 @@ export function resetTauriMock(): void {
     ["round_window_update", () => undefined],
     ["round_window_close", () => undefined],
     ["round_window_command", () => undefined],
+    ["save_folder", () => []],
+    ["delete_folder", () => []],
+    ["reorder_folders", () => []],
   ];
   defaults = new Map(fallbacks);
 }

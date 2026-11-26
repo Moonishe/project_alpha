@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn inspect_cached_file_sync_reads_local_file() {
-        let dir = std::env::temp_dir().join(format!("oxigram-round-inspect-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-round-inspect-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sample.mp4");
