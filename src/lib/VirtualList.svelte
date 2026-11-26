@@ -1,6 +1,6 @@
 <script lang="ts" generics="T">
   import { onDestroy, type Snippet } from "svelte";
-  import { overscroll, setScrolling } from "./liquidGlass";
+  import { overscroll } from "./liquidGlass";
 
   // Fixed-height rows: only the rows in view (plus a small margin) exist in
   // the DOM, so the list costs the same with 50 items or 50 000.
@@ -59,12 +59,16 @@
 
   let scrollRaf = 0;
   let scrollIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  let isScrolling = $state(false);
   function scheduleScroll() {
-    if (scrollIdleTimer === null) setScrolling(true);
-    else clearTimeout(scrollIdleTimer);
+    if (scrollIdleTimer === null) {
+      isScrolling = true;
+    } else {
+      clearTimeout(scrollIdleTimer);
+    }
     scrollIdleTimer = setTimeout(() => {
       scrollIdleTimer = null;
-      setScrolling(false);
+      isScrolling = false;
     }, 120);
     if (scrollRaf) return;
     scrollRaf = requestAnimationFrame(() => {
@@ -78,7 +82,7 @@
       clearTimeout(scrollIdleTimer);
       scrollIdleTimer = null;
     }
-    setScrolling(false);
+    isScrolling = false;
     if (scrollRaf) {
       cancelAnimationFrame(scrollRaf);
       scrollRaf = 0;
@@ -92,7 +96,7 @@
   onscroll={scheduleScroll}
 >
   <div class="spacer" use:overscroll={{ scroller: viewport }} style:height="{items.length * rowHeight}px">
-    <div class="rows" style:transform="translateY({first * rowHeight}px)">
+    <div class="rows" class:scrolling={isScrolling} style:transform="translateY({first * rowHeight}px)">
       {#each visible as item (key(item))}
         <div class="row" style:height="{rowHeight}px">{@render row(item)}</div>
       {/each}
@@ -116,6 +120,9 @@
   .rows {
     position: absolute;
     inset: 0 0 auto 0;
+  }
+
+  .rows.scrolling {
     will-change: transform;
   }
 

@@ -2,8 +2,9 @@
   import { onMount } from "svelte";
   import { dialogTitle, type Dialog } from "./ipc";
   import Avatar from "./Avatar.svelte";
+  import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
-  import { liquidGlass, squish } from "./liquidGlass";
+  import { squish } from "./liquidGlass";
 
   let {
     dialogs,
@@ -84,19 +85,27 @@
 <svelte:window onkeydowncapture={onkeydown} />
 
 <div class="picker">
-  <button type="button" class="backdrop" aria-label="Закрыть" onclick={onclose}></button>
+  <button type="button" class="backdrop" tabindex="-1" aria-hidden="true" onclick={onclose}></button>
   <div
-    class="box glass-panel"
+    class="box glass-panel-static"
     role="dialog"
     aria-modal="true"
     aria-label="Переслать"
     tabindex="-1"
     bind:this={box}
     use:floatingWindow={{ key: "forward-picker", minWidth: 340, minHeight: 320 }}
-    use:liquidGlass={{ radius: 22, tier: "panel" }}
   >
     <header class="picker-head" data-window-drag>
       <h2>Переслать</h2>
+      <button
+        type="button"
+        class="sheet-close-btn"
+        aria-label="Закрыть"
+        onclick={onclose}
+        use:squish={{ dragPull: true, scale: 0.94 }}
+      >
+        <Icon name="close" size={16} />
+      </button>
     </header>
     <input
       bind:this={input}
@@ -162,8 +171,8 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-    padding: 20px 14px 12px;
-    border-radius: var(--radius-card, 22px);
+    padding: 20px 20px 12px;
+    border-radius: var(--radius-sheet, 22px);
     overflow: hidden;
   }
 
@@ -171,11 +180,11 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 12px;
   }
 
   h2 {
-    margin: 0 8px;
+    margin: 0;
     font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
@@ -184,11 +193,11 @@
     flex: none;
     width: auto;
     min-width: 0;
-    margin: 0 8px;
+    margin: 0;
     height: 36px;
-    padding: 0 14px;
+    padding: 0 12px;
     border: 1px solid rgb(255 255 255 / 12%);
-    border-radius: 18px;
+    border-radius: var(--radius-control, 12px);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
       color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
@@ -203,7 +212,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    margin: 0 8px;
+    margin: 0;
     color: var(--text-dim);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     user-select: none;
@@ -222,6 +231,7 @@
   .list {
     flex: 1;
     min-height: 0;
+    margin: 0 -10px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -229,13 +239,16 @@
   }
 
   .row {
+    flex: none;
     width: 100%;
+    min-width: 0;
+    overflow: hidden;
     display: flex;
     align-items: center;
     gap: 12px;
     padding: 8px 10px;
     border: 1px solid transparent;
-    border-radius: 12px;
+    border-radius: var(--radius-control, 12px);
     background: transparent;
     color: var(--text);
     font-weight: 400;
@@ -264,10 +277,12 @@
   }
 
   .name {
+    flex: 1;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .empty {

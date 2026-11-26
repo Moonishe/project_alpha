@@ -11,7 +11,10 @@
     "autostart:allow-is-enabled",
     {
       "identifier": "http:default",
-      "allow": [{ "url": "https://filters.adtidy.org/extension/ublock/filters/17.txt" }]
+      "allow": [
+        { "url": "https://filters.adtidy.org/extension/ublock/filters/17.txt" },
+        { "url": "https://api.exteragram.app/api/v1/profiles" }
+      ]
     }
   ]
 }

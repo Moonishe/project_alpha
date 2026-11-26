@@ -14,10 +14,10 @@ import {
 import { makeMessage, makePeer } from "../../lib/test-setup/fixtures";
 import { deferredInvoke, stubCommand } from "../../lib/test-setup/tauri";
 
-// A quote to a target not in the loaded array falls back to the cache; a
+// A quote to a target not in the loaded array falls back to quote_previews; a
 // miss keeps the «Сообщение» placeholder. Pin the miss explicitly.
 beforeEach(() => {
-  stubCommand("cached_message", () => null);
+  stubCommand("quote_previews", () => []);
 });
 
 describe("Chat history merge", () => {

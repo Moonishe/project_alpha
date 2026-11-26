@@ -365,13 +365,13 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
     tx.commit()
 }
 
-/// Appends a line to `oxigram.log` next to the database. Rare events only.
+/// Appends a line to `kyus.log` next to the database. Rare events only.
 fn log(db_path: &Path, line: &str) {
     use std::io::Write;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(db_path.with_file_name("oxigram.log"));
+        .open(db_path.with_file_name("kyus.log"));
     if let Ok(mut file) = file {
         let seconds = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -798,10 +798,10 @@ mod tests {
     fn shrink_dbs_shrinks_live_connections_and_keeps_them_writable() {
         shrink_dbs(&[]);
         let mem = open(":memory:").unwrap();
-        let dir = std::env::temp_dir().join(format!("oxigram-shrink-dbs-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-shrink-dbs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let file = open(dir.join("oxigram.db")).unwrap();
+        let file = open(dir.join("kyus.db")).unwrap();
         // Put a few pages into both caches so the shrink has something to do.
         for db in [&mem, &file] {
             let conn = db.lock().unwrap();
@@ -824,10 +824,10 @@ mod tests {
 
     #[test]
     fn a_damaged_file_is_replaced_and_still_opens() {
-        let dir = std::env::temp_dir().join(format!("oxigram-damaged-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-damaged-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("oxigram.db");
+        let path = dir.join("kyus.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
@@ -846,7 +846,7 @@ mod tests {
         assert!(is_healthy(&conn));
         let count: i64 = conn.query_row("SELECT count(*) FROM messages", [], |row| row.get(0)).unwrap();
         assert_eq!(count, 0);
-        assert!(dir.join("oxigram.db.damaged").exists());
+        assert!(dir.join("kyus.db.damaged").exists());
         drop(conn);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -857,10 +857,10 @@ mod tests {
     /// readable copy when the staged replacement cannot be installed.
     #[test]
     fn a_damaged_file_held_open_is_never_truncated() {
-        let dir = std::env::temp_dir().join(format!("oxigram-held-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-held-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("oxigram.db");
+        let path = dir.join("kyus.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
@@ -884,10 +884,10 @@ mod tests {
 
     #[test]
     fn transient_lock_is_not_classified_as_corruption() {
-        let dir = std::env::temp_dir().join(format!("oxigram-health-lock-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-health-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("oxigram.db");
+        let path = dir.join("kyus.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
@@ -909,10 +909,10 @@ mod tests {
 
     #[test]
     fn backup_failure_aborts_before_touching_the_original() {
-        let dir = std::env::temp_dir().join(format!("oxigram-backup-fail-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-backup-fail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("oxigram.db");
+        let path = dir.join("kyus.db");
         let original = b"not a sqlite database";
         std::fs::write(&path, original).unwrap();
         let mut backup_name = path.as_os_str().to_owned();
@@ -930,10 +930,10 @@ mod tests {
     /// change its journal mode, and SQLite itself must reject writes.
     #[test]
     fn light_open_is_read_only_and_never_creates_or_migrates() {
-        let dir = std::env::temp_dir().join(format!("oxigram-light-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-light-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("oxigram.db");
+        let path = dir.join("kyus.db");
         assert!(open_light(&path).is_err());
         assert!(!path.exists(), "a light open must not create the file");
         {
@@ -1095,12 +1095,12 @@ mod tests {
     fn recovery_fs_failpoints_never_damage_the_source() {
         for (backup, replace) in [(true, false), (false, true)] {
             let dir = std::env::temp_dir().join(format!(
-                "oxigram-recovery-fail-{backup}-{replace}-{}",
+                "kyus-recovery-fail-{backup}-{replace}-{}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("oxigram.db");
+            let path = dir.join("kyus.db");
             let mut source = connect(&path).unwrap();
             migrate(&mut source).unwrap();
             source.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
@@ -1253,10 +1253,10 @@ mod tests {
     #[test]
     fn real_versioned_binary_fixtures_survive_staged_recovery() {
         for version in [14, 16, 23, 24] {
-            let dir = std::env::temp_dir().join(format!("oxigram-recovery-v{version}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("kyus-recovery-v{version}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("oxigram.db");
+            let path = dir.join("kyus.db");
             versioned_binary_fixture(&path, version);
             let source = connect(&path).unwrap();
 
@@ -1303,12 +1303,12 @@ mod tests {
     #[test]
     fn connect_failure_still_salvages_partially_readable_tables() {
         let dir = std::env::temp_dir().join(format!(
-            "oxigram-recovery-connect-fail-{}",
+            "kyus-recovery-connect-fail-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("oxigram.db");
+        let path = dir.join("kyus.db");
         versioned_binary_fixture(&path, 24);
         let (messages_root, page_size) = {
             let conn = Connection::open(&path).unwrap();
@@ -1374,10 +1374,10 @@ mod tests {
     /// take).
     #[test]
     fn account_wide_id_lookups_have_an_index() {
-        let dir = std::env::temp_dir().join(format!("oxigram-index-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-index-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("oxigram.db");
+        let path = dir.join("kyus.db");
         let has_index = |conn: &Connection| -> bool {
             let mut stmt = conn.prepare("PRAGMA index_list(messages)").unwrap();
             let names = stmt
@@ -1528,10 +1528,10 @@ mod tests {
     #[test]
     fn salvage_keeps_the_readable_prefix_of_a_damaged_multi_page_table() {
         let dir = std::env::temp_dir()
-            .join(format!("oxigram-salvage-prefix-{}", std::process::id()));
+            .join(format!("kyus-salvage-prefix-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("oxigram.db");
+        let path = dir.join("kyus.db");
         versioned_binary_fixture(&path, 24);
         // Grow the messages B-tree across many leaf pages, every row preserved.
         const EXTRA: i32 = 300;
@@ -1708,10 +1708,10 @@ mod tests {
             assert!(indexes.iter().any(|name| name == "local_message_pins_order"));
         }
 
-        let dir = std::env::temp_dir().join(format!("oxigram-v27-to-v28-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-v27-to-v28-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("oxigram.db");
+        let path = dir.join("kyus.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
@@ -1738,10 +1738,10 @@ mod tests {
 
     #[test]
     fn local_message_pin_salvage_and_recovery_preserves_pins() {
-        let dir = std::env::temp_dir().join(format!("oxigram-salvage-msg-pins-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-salvage-msg-pins-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("oxigram.db");
+        let path = dir.join("kyus.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
@@ -1765,10 +1765,10 @@ mod tests {
 
     #[test]
     fn v29_partial_and_covering_indexes_are_used_by_query_plans() {
-        let dir = std::env::temp_dir().join(format!("oxigram-v29-indexes-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-v29-indexes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("oxigram.db");
+        let path = dir.join("kyus.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();

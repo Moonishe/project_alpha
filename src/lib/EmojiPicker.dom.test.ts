@@ -58,7 +58,7 @@ beforeEach(() => {
 
 describe("EmojiPicker recent emoji validation", () => {
   it("treats JSON null as no recent emoji", async () => {
-    localStorage.setItem("oxigram.recentEmoji", "null");
+    localStorage.setItem("kyus.recentEmoji", "null");
     const view = mountPicker();
     await settle();
 
@@ -67,7 +67,7 @@ describe("EmojiPicker recent emoji validation", () => {
   });
 
   it("keeps only strings from a stored recent array", async () => {
-    localStorage.setItem("oxigram.recentEmoji", JSON.stringify(["😀", null, 42, "👍"]));
+    localStorage.setItem("kyus.recentEmoji", JSON.stringify(["😀", null, 42, "👍"]));
     const view = mountPicker();
     await settle();
 

@@ -1,5 +1,5 @@
 /**
- * Oxigram Liquid Glass 2.0 optical engine:
+ * kyus Liquid Glass 2.0 optical engine:
  * Physical Snell-law bevel refraction + iOS 27 measured resting-corner fold,
  * dual-kernel detail/tone scattering, RGB chromatic dispersion at the crisp rim,
  * analytical 3D specular/Fresnel/thickness rim maps, and continuous transparency.
@@ -38,7 +38,7 @@ type SurfaceMeta = {
   lastRimKey: string;
 };
 
-const DEFS_SVG_ID = "oxigram-lg-defs";
+const DEFS_SVG_ID = "kyus-lg-defs";
 const SHAPE_STEP = 8;
 const MAX_CACHE_ENTRIES = 28;
 const MAX_BAKE_PIXELS = 240_000;
@@ -309,8 +309,8 @@ export function supportsSvgBackdrop(): boolean {
   if (typeof CSS === "undefined" || typeof CSS.supports !== "function") return false;
   if (cachedCssRef === CSS) return cachedSvgSupport;
   if (
-    !CSS.supports("backdrop-filter", "url(#oxigram-lg)") &&
-    !CSS.supports("-webkit-backdrop-filter", "url(#oxigram-lg)")
+    !CSS.supports("backdrop-filter", "url(#kyus-lg)") &&
+    !CSS.supports("-webkit-backdrop-filter", "url(#kyus-lg)")
   ) {
     cachedCssRef = CSS;
     cachedSvgSupport = false;

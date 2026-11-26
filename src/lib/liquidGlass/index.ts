@@ -23,4 +23,4 @@ export {
   rubberBandOffset,
   type OverscrollOptions,
 } from "./overscroll";
-export { initPerfEco, setScrolling } from "./perfEco.svelte";
+export { initPerfEco } from "./perfEco.svelte";

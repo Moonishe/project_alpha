@@ -3,12 +3,12 @@
   import { cleanUrlForOpen } from "../lib/urlCleaner";
   import {
     accountJobIsCurrent,
+    acquireMessageFileUrl,
     api,
     describeError,
     formatDay,
     formatCount,
     formatFileSize,
-    messageFileUrl,
     messageImageUrl,
     presenceText,
     startAccountJob,
@@ -30,6 +30,7 @@
   import { settings } from "../lib/settings.svelte";
   import { getLookerHistory, formatLookerStatus } from "../lib/theLooker.svelte";
   import Avatar from "../lib/Avatar.svelte";
+  import ClientBadges from "../lib/ClientBadges.svelte";
   import Icon from "../lib/Icon.svelte";
   import Progress from "../lib/Progress.svelte";
   import MessageImage from "../lib/MessageImage.svelte";
@@ -647,22 +648,23 @@
       () => {},
     );
     if (message.playable) {
-      let downloading = true;
-      messageFileUrl(message.peerId, message.id, (bytes) => live && (viewerBytes = bytes), accountSlot).then(
+      const flight = acquireMessageFileUrl(
+        message.peerId,
+        message.id,
+        (bytes) => live && (viewerBytes = bytes),
+        accountSlot,
+      );
+      flight.promise.then(
         (url) => {
-          downloading = false;
           if (live) full = url;
         },
         (err) => {
-          downloading = false;
           if (live) viewerError = describeError(err);
         },
       );
       return () => {
         live = false;
-        if (downloading) {
-          void api.cancelDownload(message.peerId, message.id, accountSlot).catch(() => {});
-        }
+        flight.release();
       };
     }
     return () => (live = false);
@@ -791,7 +793,7 @@
 >
   <header>
     <span>{profile ? "Мой профиль" : "Информация"}</span>
-    <button type="button" class="close" onclick={onclose} aria-label="Закрыть">
+    <button type="button" class="sheet-close-btn" onclick={onclose} aria-label="Закрыть">
       <Icon name="close" size={16} />
     </button>
   </header>
@@ -805,14 +807,21 @@
     <p class="dim loading">Загрузка…</p>
   {:else}
     <div class="hero" style:--hero-tint={AVATAR_TINTS[Math.abs(info.id) % AVATAR_TINTS.length]}>
-      <Avatar
-        peerId={info.id}
-        photoId={info.photoId}
-        {title}
-        saved={info.kind === "saved" && !profile}
-        size={120}
-      />
-      <h2>{title}</h2>
+      <div class="hero-avatar-bloom">
+        <Avatar
+          peerId={info.id}
+          photoId={info.photoId}
+          {title}
+          saved={info.kind === "saved" && !profile}
+          size={120}
+        />
+      </div>
+      <div class="profile-name">
+        <h2>{title}</h2>
+        {#if info.kind === "user" || info.kind === "saved"}
+          <ClientBadges peerId={info.id} localKyus={profile || info.kind === "saved"} />
+        {/if}
+      </div>
       <p class="dim">{subtitle}</p>
     </div>
 
@@ -945,7 +954,7 @@
                     {/if}
                   {/each}
                 </dd>
-                <dt>Активность в общих чатах (TheLooker)</dt>
+                <dt>Активность в общих чатах</dt>
               </div>
             </div>
           {/if}
@@ -1087,7 +1096,7 @@
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div class="viewer" bind:this={viewerEl} onkeydown={trapViewerTab} onclick={() => (viewer = null)} role="dialog" aria-modal="true" aria-label="Просмотр" tabindex="-1">
     <div class="viewer-bar">
-      <button onclick={(event) => { event.stopPropagation(); viewer = null; }} aria-label="Закрыть">✕</button>
+      <button type="button" class="viewer-close" onclick={(event) => { event.stopPropagation(); viewer = null; }} aria-label="Закрыть"><Icon name="close" size={18} tone="solid" /></button>
       {#if viewer.playable}
         {@const message = viewer}
         <button
@@ -1130,7 +1139,7 @@
       aria-hidden="true"
     ></button>
     <div
-      class="confirm-box glass-panel"
+      class="confirm-box glass-panel-static"
       role="alertdialog"
       aria-modal="true"
       aria-label="Перейти по ссылке?"
@@ -1194,8 +1203,6 @@
     margin: 8px 8px 8px 0;
     max-width: calc(100% - 16px);
     background: var(--glass-bg-elevated);
-    backdrop-filter: var(--glass-blur);
-    -webkit-backdrop-filter: var(--glass-blur);
     border: 1px solid var(--contour-edge);
     border-radius: var(--radius-sheet, 22px);
     box-shadow: var(--glass-shadow);
@@ -1255,36 +1262,8 @@
     font-weight: 600;
   }
 
-  .close {
+  header .sheet-close-btn {
     margin-left: auto;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 34px;
-    height: 34px;
-    padding: 0;
-    border: 1px solid transparent;
-    border-radius: 50%;
-    background: transparent;
-    color: var(--text-dim);
-    font-weight: 400;
-    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
-  }
-
-  .close:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
-    border-color: rgb(255 255 255 / 16%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%);
-    color: var(--text);
-  }
-
-  :global(:root[data-theme="light"]) .close:hover {
-    background: rgb(255 255 255 / 84%);
-    border-color: rgb(15 23 42 / 12%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 8px rgb(15 23 42 / 8%);
-    color: var(--text);
   }
 
   .hero {
@@ -1292,39 +1271,68 @@
     flex-direction: column;
     align-items: center;
     gap: 4px;
+    min-width: 0;
+    overflow: hidden;
     margin: 4px 12px 10px;
     padding: 14px 12px 16px;
-    border-radius: 20px;
+    border-radius: var(--radius-card, 22px);
     background:
-      radial-gradient(190px 120px at 50% 28%, color-mix(in srgb, var(--hero-tint, var(--accent)) 22%, transparent), transparent 72%),
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-raised) 76%, rgb(12 16 24 / 70%));
-    border: 1px solid rgb(255 255 255 / 11%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 10%),
-      0 4px 14px rgb(0 0 0 / 16%);
+      radial-gradient(190px 120px at 50% 28%, color-mix(in srgb, var(--hero-tint, var(--accent)) 20%, transparent), transparent 72%),
+      var(--bg-input);
+    border: 1px solid var(--contour-edge);
     text-align: center;
   }
 
-  :global(:root[data-theme="light"]) .hero {
-    background:
-      radial-gradient(190px 120px at 50% 28%, color-mix(in srgb, var(--hero-tint, var(--accent)) 18%, transparent), transparent 72%),
-      linear-gradient(180deg, rgb(255 255 255 / 86%) 0%, rgb(246 248 252 / 72%) 100%);
-    border-color: rgb(15 23 42 / 11%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 94%),
-      0 2px 10px rgb(15 23 42 / 6%);
+  .hero-avatar-bloom {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    animation: profile-avatar-bloom 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes profile-avatar-bloom {
+    from {
+      opacity: 0;
+      transform: scale(0.9) translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  :global(:root[data-eco="true"]) .hero-avatar-bloom {
+    animation: none;
+  }
+
+  .profile-name {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    max-width: 100%;
+    margin-top: 10px;
   }
 
   h2 {
-    margin: 10px 0 0;
+    max-width: 100%;
+    min-width: 0;
+    margin: 0;
     font-size: calc(19px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     overflow-wrap: anywhere;
+    unicode-bidi: isolate;
   }
 
   p {
     margin: 0;
+  }
+
+  p.dim {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    unicode-bidi: isolate;
   }
 
   .loading,
@@ -1340,32 +1348,16 @@
   .retry {
     margin-top: 8px;
     padding: 6px 14px;
-    border: 1px solid rgb(255 255 255 / 12%);
+    border: 1px solid var(--contour-edge);
     border-radius: var(--radius-control, 12px);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    background: var(--bg-input);
     color: var(--accent);
-    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+    transition: background 150ms ease, border-color 150ms ease;
   }
 
   .retry:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
-    border-color: color-mix(in srgb, var(--accent) 40%, rgb(255 255 255 / 18%));
-  }
-
-  :global(:root[data-theme="light"]) .retry {
-    background: rgb(255 255 255 / 76%);
-    border-color: rgb(15 23 42 / 12%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 6px rgb(15 23 42 / 6%);
-  }
-
-  :global(:root[data-theme="light"]) .retry:hover {
-    background: rgb(255 255 255 / 92%);
-    border-color: color-mix(in srgb, var(--accent) 42%, rgb(15 23 42 / 16%));
+    background: var(--bg-hover);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--contour-edge));
   }
 
   .error.small .retry {
@@ -1392,36 +1384,18 @@
     align-items: center;
     gap: 6px;
     padding: 10px 8px;
-    border-radius: 16px;
-    border: 1px solid rgb(255 255 255 / 11%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid var(--contour-edge);
+    background: var(--bg-input);
     color: var(--accent);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 9%), 0 4px 12px rgb(0 0 0 / 14%);
-    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+    transition: background 150ms ease, border-color 150ms ease;
   }
 
   .tile:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
-    border-color: color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 20%));
-  }
-
-  :global(:root[data-theme="light"]) .tile {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
-    border-color: rgb(15 23 42 / 11%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 10px rgb(15 23 42 / 6%);
-  }
-
-  :global(:root[data-theme="light"]) .tile:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 94%) 0%, rgb(246 248 252 / 84%) 100%);
-    border-color: color-mix(in srgb, var(--accent) 44%, rgb(15 23 42 / 14%));
+    background: var(--bg-hover);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--contour-edge));
   }
 
   .tile span {
@@ -1432,23 +1406,9 @@
   .card {
     margin: 0 16px 12px;
     padding: 4px 0;
-    border-radius: 14px;
-    border: 1px solid rgb(255 255 255 / 11%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 9%),
-      0 4px 14px rgb(0 0 0 / 16%);
-  }
-
-  :global(:root[data-theme="light"]) .card {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
-    border-color: rgb(15 23 42 / 11%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 92%),
-      0 2px 10px rgb(15 23 42 / 6%);
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid var(--contour-edge);
+    background: var(--bg-input);
   }
 
   .row {
@@ -1550,24 +1510,8 @@
     pointer-events: none;
     opacity: 0;
     border-radius: var(--radius-pill, 9999px);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 13%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
-      color-mix(in srgb, var(--accent) 22%, rgb(18 23 34 / 78%));
-    border: 1px solid color-mix(in srgb, var(--accent) 52%, rgb(255 255 255 / 28%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 22%),
-      inset 0 -1px 0 rgb(0 0 0 / 24%),
-      0 2px 10px color-mix(in srgb, var(--accent) 18%, transparent);
-  }
-
-  :global(:root[data-theme="light"]) .tab-pill {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
-      color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 92%));
-    border-color: color-mix(in srgb, var(--accent) 55%, rgb(15 23 42 / 18%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 96%),
-      0 2px 8px color-mix(in srgb, var(--accent) 14%, transparent);
+    background: color-mix(in srgb, var(--accent) 16%, var(--bg-input));
+    border: 1px solid color-mix(in srgb, var(--accent) 44%, var(--contour-edge));
   }
 
   .tabs button {
@@ -1646,9 +1590,11 @@
   }
 
   .name {
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .meta {
@@ -1690,10 +1636,20 @@
   }
 
   .viewer-bar button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     padding: 8px 14px;
-    border-radius: 18px;
+    border-radius: var(--radius-control, 12px);
     background: rgb(255 255 255 / 12%);
     color: #fff;
+  }
+
+  .viewer-bar button.viewer-close {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border-radius: var(--radius-pill, 9999px);
   }
 
   .stage {
@@ -1726,7 +1682,7 @@
     align-items: flex-start;
     gap: 4px;
     padding: 9px 12px;
-    border-radius: 12px;
+    border-radius: var(--radius-control, 12px);
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     line-height: 1.35;
     border: 1px solid color-mix(in srgb, var(--danger, #e5484d) 35%, transparent);
@@ -1735,9 +1691,9 @@
   }
 
   .warning-badge.registry {
-    border-color: color-mix(in srgb, var(--warn, #e59500) 40%, transparent);
-    background: color-mix(in srgb, var(--warn, #e59500) 12%, transparent);
-    color: var(--text);
+    border-color: var(--warning-border);
+    background: var(--warning-bg);
+    color: var(--warning-fg);
   }
 
   .warning-badge.registry .warning-text {
@@ -1746,6 +1702,8 @@
 
   .warning-link {
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: inherit;
+    text-decoration: underline;
   }
 
   .link-entry {
@@ -1787,7 +1745,7 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-    padding: 22px 24px;
+    padding: 20px 24px;
     border-radius: var(--radius-card, 22px);
   }
 
@@ -1821,20 +1779,11 @@
 
   .confirm-href {
     padding: 8px 10px;
-    border: 1px solid rgb(255 255 255 / 12%);
-    border-radius: 10px;
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    border: 1px solid var(--contour-edge);
+    border-radius: var(--radius-control, 12px);
+    background: var(--bg-input);
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
-  }
-
-  :global(:root[data-theme="light"]) .confirm-href {
-    background: rgb(255 255 255 / 76%);
-    border-color: rgb(15 23 42 / 12%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
   .confirm-actions {
@@ -1847,5 +1796,19 @@
   .confirm-actions .danger {
     background: var(--danger);
     color: var(--danger-text);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .backdrop,
+    .panel:not(.docked),
+    .hero-avatar-bloom {
+      animation: none;
+    }
+
+    .retry,
+    .tile,
+    .ico {
+      transition: none;
+    }
   }
 </style>

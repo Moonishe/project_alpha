@@ -25,7 +25,7 @@ beforeEach(() => {
 
 describe("Chat RAM cleanup and bounded windowing", () => {
   it("fetches missing quote previews only for messages inside windowed.list", async () => {
-    stubCommand("cached_message", () => null);
+    stubCommand("quote_previews", () => []);
     const many = Array.from({ length: 120 }, (_, i) =>
       makeMessage(i + 1, {
         text: `msg-${i + 1}`,
@@ -41,8 +41,8 @@ describe("Chat RAM cleanup and bounded windowing", () => {
     expect(mountedCount).toBeGreaterThan(0);
     expect(mountedCount).toBeLessThan(120);
 
-    const requestedIds = callsOf("cached_message").map(
-      (call) => (call.args[0] as { messageId: number }).messageId,
+    const requestedIds = callsOf("quote_previews").flatMap(
+      (call) => (call.args[0] as { ids: number[] }).ids,
     );
     expect(requestedIds.length).toBeGreaterThan(0);
     expect(requestedIds.length).toBeLessThan(120);

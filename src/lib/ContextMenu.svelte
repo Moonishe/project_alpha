@@ -3,6 +3,7 @@
   import Icon, { ICON_PATHS, type IconName } from "./Icon.svelte";
   import { createPillSpring, liquidGlass } from "./liquidGlass";
   import { closeMenu, contextMenu, nextMenuIndex, type MenuItem } from "./menu.svelte";
+  import { rememberToastAnchor } from "./notify.svelte";
 
   let box = $state<HTMLDivElement>();
   let scrollEl = $state<HTMLDivElement>();
@@ -165,8 +166,9 @@
     }
   }
 
-  async function run(item: MenuItem, index: number) {
+  async function run(item: MenuItem, index: number, event?: MouseEvent) {
     if (item.disabled) return;
+    rememberToastAnchor(event?.clientX || contextMenu.x, event?.clientY || contextMenu.y);
     const useHold = morphedIndex === index && Boolean(item.holdVariant);
     const fn = useHold ? item.holdVariant!.action : item.action;
     clearHoldMorph();
@@ -302,19 +304,19 @@
               onpointerdown={(event) => pointerDownItem(event, item, index)}
               onpointerup={() => (pressedIndex = null)}
               onpointerleave={() => pointerLeaveItem(index)}
-              onclick={() => run(item, index)}
+              onclick={(event) => run(item, index, event)}
             >
               {#if item.holdVariant}
                 {@const altIcon = item.holdVariant.icon ?? item.icon}
                 <span class="ico hold-ico" class:swapped={altIcon !== item.icon} aria-hidden="true">
                   {#if altIcon === item.icon}
                     {#if item.icon && item.icon in ICON_PATHS}
-                      <Icon name={item.icon as IconName} size={17} />
+                      <Icon name={item.icon as IconName} size={17} tone={item.danger ? "danger" : "auto"} />
                     {/if}
                   {:else}
                     <span class="ico-layer primary">
                       {#if item.icon && item.icon in ICON_PATHS}
-                        <Icon name={item.icon as IconName} size={17} />
+                        <Icon name={item.icon as IconName} size={17} tone={item.danger ? "danger" : "auto"} />
                       {/if}
                     </span>
                     <span class="ico-layer alt">
@@ -338,10 +340,10 @@
               {:else}
                 <span class="ico" aria-hidden="true">
                   {#if item.icon && item.icon in ICON_PATHS}
-                    <Icon name={item.icon as IconName} size={17} />
+                    <Icon name={item.icon as IconName} size={17} tone={item.danger ? "danger" : "auto"} />
                   {/if}
                 </span>
-                {item.label}
+                <span class="menu-label">{item.label}</span>
               {/if}
               {#if item.shortcut}
                 <span class="shortcut">{item.shortcut}</span>
@@ -359,11 +361,12 @@
     position: fixed;
     z-index: var(--z-menu, 70);
     min-width: 190px;
+    max-width: min(290px, calc(100vw - 16px));
     max-height: calc(100vh - 8px);
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    padding: 5px;
+    padding: 4px;
     border-radius: 10px;
     background: var(--bg-raised);
     box-shadow: 0 6px 24px rgb(0 0 0 / 45%);
@@ -378,7 +381,7 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 7px 12px 7px 8px;
+    padding: 6px 12px 6px 8px;
     border: none;
     border-radius: 6px;
     background: transparent;
@@ -418,7 +421,7 @@
   }
 
   button:focus-visible {
-    outline: 2px solid var(--link);
+    outline: 2px solid var(--accent);
     outline-offset: -2px;
   }
 
@@ -448,7 +451,7 @@
   .emoji {
     flex: 1;
     justify-content: center;
-    padding: 4px 5px;
+    padding: 4px 6px;
     border-radius: 8px;
     font-size: calc(20px * var(--text-scale, var(--scale, 1)));
     line-height: 1.2;
@@ -473,13 +476,13 @@
     pointer-events: auto;
     display: flex;
     gap: 2px;
-    padding: 5px 6px;
+    padding: 4px 6px;
     margin-bottom: 0;
     border: none;
     border-radius: 22px;
     background: var(--glass-bg-elevated);
     transform-origin: var(--menu-origin, top left);
-    animation: menu-pop 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: menu-pop 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .strip.glass-surface > .emoji {
@@ -496,7 +499,7 @@
     border-radius: 18px;
     background: var(--glass-bg-elevated);
     transform-origin: var(--menu-origin, top left);
-    animation: menu-pop 170ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) 14ms both;
+    animation: menu-pop 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .menu-items-scroll {
@@ -508,7 +511,7 @@
     border-radius: inherit;
     display: flex;
     flex-direction: column;
-    padding: 5px;
+    padding: 4px;
     animation: menu-content-fade 130ms ease-out both;
   }
 
@@ -614,8 +617,14 @@
     pointer-events: auto;
   }
 
-  .morph-label {
+  .morph-label,
+  .menu-label {
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .morph-charge {
@@ -625,7 +634,7 @@
     bottom: 2px;
     height: 2px;
     border-radius: 999px;
-    background: linear-gradient(90deg, var(--accent), var(--irid-cyan, var(--accent)));
+    background: var(--accent);
     transform-origin: left center;
     animation: morph-charge-fill var(--charge-ms, 450ms) cubic-bezier(0.22, 1, 0.36, 1) forwards;
     pointer-events: none;
@@ -705,10 +714,10 @@
 
   @keyframes menu-pop {
     from {
-      transform: scale(0.92);
+      transform: translateY(-4px) scale(0.96);
     }
     to {
-      transform: scale(1);
+      transform: none;
     }
   }
 
@@ -734,12 +743,18 @@
     .strip.glass-surface,
     .strip.glass-surface > .emoji,
     .menu-items.glass-surface,
-    .menu-items-scroll {
+    .menu-items-scroll,
+    .morph-charge {
       animation: none;
     }
     .menu.glass-wrap .ico,
     .menu.glass-wrap .emoji,
-    .menu-hover-pill {
+    .menu-hover-pill,
+    .hold-ico,
+    .hold-ico.swapped .ico-layer,
+    .morph-layer,
+    .morph-charge,
+    .morph-charge.done {
       transition: none;
     }
     .menu.glass-wrap button:hover:not(:disabled) .ico,

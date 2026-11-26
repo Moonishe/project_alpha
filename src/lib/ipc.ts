@@ -13,6 +13,7 @@ import type {
   TelegramPeerWarnings,
 } from "./generated-types";
 import { secondsShown, setShowSecondsFlag } from "./showSeconds.svelte";
+import { sanitizeDisplayLabel } from "./textSanitize";
 
 export type {
   ApproxActivity,
@@ -69,6 +70,11 @@ export function startAccountJob(slot = currentAccountSlot): AccountJob {
 /** Whether a job may still apply results to the currently visible account. */
 export function accountJobIsCurrent(job: AccountJob): boolean {
   return job.slot === currentAccountSlot && job.epoch === accountEpoch;
+}
+
+/** Returns the currently active account slot (empty string if none yet). */
+export function getCurrentAccountSlot(): string {
+  return currentAccountSlot;
 }
 
 export type Me = {
@@ -464,6 +470,24 @@ export type Folder = {
   exclude: number[];
 };
 
+/** Input payload for creating or updating a Telegram chat folder. */
+export interface SaveFolderInput {
+  id: number | null;
+  title: string;
+  emoticon: string | null;
+  contacts: boolean;
+  nonContacts: boolean;
+  groups: boolean;
+  channels: boolean;
+  bots: boolean;
+  excludeMuted: boolean;
+  excludeRead: boolean;
+  excludeArchived: boolean;
+  include: number[];
+  pinnedPeers: number[];
+  exclude: number[];
+}
+
 /** A compiled folder membership test: Telegram's rule order (exclude → include
  * → archived/muted/read → kind) with O(1) lookups, so the badge pass and the
  * visible list share one matcher per folder. */
@@ -595,7 +619,7 @@ function plural(n: number, one: string, few: string, many: string): string {
 
 export function dialogTitle(dialog: Dialog): string {
   if (dialog.kind === "saved") return "Избранное";
-  return dialog.title || "Без названия";
+  return sanitizeDisplayLabel(dialog.title) || "Без названия";
 }
 
 /** Mirrors `PollAnswer` in src-tauri/src/store/chats.rs. */
@@ -939,6 +963,35 @@ export type ForwardResult = { rows: Message[]; skipped: number };
 
 export type PinnedSummary = { total: number; latest: Message | null };
 
+export interface QuotePreview {
+  id: number;
+  senderId: number | null;
+  senderName: string;
+  outgoing: boolean;
+  text: string;
+  kind: string;
+  deleted: boolean;
+}
+
+export interface LocalMediaFolder {
+  id: string;
+  name: string;
+  path: string;
+  kind: string;
+  count: number;
+}
+
+export interface LocalMediaItem {
+  path: string;
+  name: string;
+  ext: string;
+  mime: string;
+  size: number;
+  modifiedMs: number;
+  isVideo: boolean;
+  folderName: string;
+}
+
 export const api = {
   getState: () => invoke<UiState>("get_state"),
   saveKeys: (apiId: number, apiHash: string) =>
@@ -997,6 +1050,9 @@ export const api = {
    * is no longer in the loaded window. */
   cachedMessage: (peerId: number, messageId: number, slot: string) =>
     invoke<Message | null>("cached_message", { slot, peerId, messageId }),
+  /** Compact batched quote previews for reply targets outside the loaded window. */
+  quotePreviews: (peerId: number, ids: number[], slot = currentAccountSlot) =>
+    invoke<QuotePreview[]>("quote_previews", { slot, peerId, ids }),
   peerInfo: (peerId: number, slot: string) => invoke<PeerInfo>("peer_info", { slot, peerId }),
   /** Shared media of one kind, newest first; pages older than `beforeId`. */
   sharedMedia: (peerId: number, kind: SharedKind | "pinned", beforeId: number | null, limit = 60, slot = currentAccountSlot) =>
@@ -1005,10 +1061,16 @@ export const api = {
     invoke<void>("set_muted", { slot, peerId, muted }),
   contacts: (slot = currentAccountSlot) => invoke<Contact[]>("contacts", { slot }),
   cacheSize: () => invoke<number>("cache_size"),
-  clearCache: () => invoke<number>("clear_cache"),
+  clearCache: (slot?: string) => invoke<number>("clear_cache", { slot: slot ?? null }),
   autostartEnabled: () => invoke<boolean>("plugin:autostart|is_enabled"),
   setAutostart: (on: boolean) => invoke<void>(on ? "plugin:autostart|enable" : "plugin:autostart|disable"),
   folders: (selfId: number, slot = currentAccountSlot) => invoke<Folder[]>("folders", { slot, selfId }),
+  saveFolder: (selfId: number, input: SaveFolderInput, slot = currentAccountSlot) =>
+    invoke<Folder[]>("save_folder", { slot, selfId, input }),
+  deleteFolder: (selfId: number, folderId: number, slot = currentAccountSlot) =>
+    invoke<Folder[]>("delete_folder", { slot, selfId, folderId }),
+  reorderFolders: (selfId: number, order: number[], slot = currentAccountSlot) =>
+    invoke<Folder[]>("reorder_folders", { slot, selfId, order }),
   searchChat: (peerId: number, query: string, slot = currentAccountSlot) => invoke<Message[]>("search_chat", { slot, peerId, query }),
   searchGlobal: (query: string, slot = currentAccountSlot) => invoke<FoundMessage[]>("search_global", { slot, query }),
   searchPeople: (query: string, slot = currentAccountSlot) => invoke<FoundChat[]>("search_people", { slot, query }),
@@ -1202,6 +1264,12 @@ export const api = {
     invoke<void>("round_window_close"),
   roundWindowCommand: (command: RoundWindowCommand) =>
     invoke<void>("round_window_command", { command }),
+  listLocalMediaFolders: (customFolders: string[]) =>
+    invoke<LocalMediaFolder[]>("list_local_media_folders", { customFolders }),
+  listLocalMedia: (folderPaths: string[], filter: "all" | "images" | "videos", limit?: number) =>
+    invoke<LocalMediaItem[]>("list_local_media", { folderPaths, filter, limit }),
+  readLocalMediaBytes: (path: string) =>
+    invoke<ArrayBuffer>("read_local_media_bytes", { path }),
 };
 
 /**
@@ -1347,7 +1415,7 @@ export function kindLabel(kind: string): string | null {
 /** Dialog previews arrive as "[kind]" when the message has no text. */
 export function previewText(text: string): string {
   const match = /^\[(\w+)\]$/.exec(text);
-  return match ? (kindLabel(match[1]) ?? text) : text;
+  return sanitizeDisplayLabel(match ? (kindLabel(match[1]) ?? text) : text);
 }
 
 // Two prebuilt formatters: `formatTime` picks one per call (no allocation).
@@ -1373,7 +1441,7 @@ export function setShowSeconds(on: boolean): void {
 const countFormat = new Intl.NumberFormat("ru");
 
 /** Exact count with digit grouping — never compacted to «1,2 млн»
- * (the reference clients' disableNumberRounding behavior; oxigram shows
+ * (the reference clients' disableNumberRounding behavior; kyus shows
  * precise subscriber/member/reaction counts everywhere). */
 export function formatCount(n: number): string {
   return countFormat.format(n);
@@ -1448,10 +1516,55 @@ export function hasOwnMessageIds(peerId: number): boolean {
 const IMAGE_URL_LIMIT = 256;
 const imageUrls = new Map<string, Promise<string>>();
 
+type InFlightFileEntry = {
+  token: symbol;
+  promise: Promise<string>;
+  consumers: Set<symbol>;
+  settled: boolean;
+};
+
+/** Active full-file downloads live outside `imageUrls` so LRU thumbnail churn
+ * never drops a running transfer or loses its shared consumer set. */
+const inFlightFiles = new Map<string, InFlightFileEntry>();
+
 type ProgressEntry = { version: number; listeners: Set<(bytes: number) => void> };
 /** Who wants to hear about a running full-file download, by cache key. */
 const fileProgress = new Map<string, ProgressEntry>();
 let fileProgressVersion = 0;
+
+let globalMediaEpoch = 0;
+const slotMediaEpochs = new Map<string, number>();
+const mediaInvalidationListeners = new Set<(slot: string | null) => void>();
+
+/** Subscribes to cache-invalidation broadcasts (`null` = all slots, string = one slot). */
+export function subscribeMediaInvalidation(cb: (slot: string | null) => void): () => void {
+  mediaInvalidationListeners.add(cb);
+  return () => {
+    mediaInvalidationListeners.delete(cb);
+  };
+}
+
+function currentMediaEpoch(slot: string | null): number {
+  return globalMediaEpoch + (slot ? (slotMediaEpochs.get(slot) ?? 0) : 0);
+}
+
+const MAX_CONCURRENT_DECODES = 4;
+let activeDecodes = 0;
+const decodeWaiters: (() => void)[] = [];
+
+async function withDecodeSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (activeDecodes >= MAX_CONCURRENT_DECODES) {
+    await new Promise<void>((resolve) => decodeWaiters.push(resolve));
+  }
+  activeDecodes += 1;
+  try {
+    return await task();
+  } finally {
+    activeDecodes -= 1;
+    const next = decodeWaiters.shift();
+    if (next) next();
+  }
+}
 
 // Avatar blobs are shared: every mounted Avatar with the same (assetUrl,
 // targetW) holds one reference to a single decoded blob. A plain LRU is not
@@ -1466,6 +1579,8 @@ type AvatarCacheEntry = {
   promise: Promise<string>;
   /** Mounted Avatars (and the acquire that has not returned yet). */
   refs: number;
+  slot: string | null;
+  epoch: number;
 };
 
 const avatarCache = new Map<string, AvatarCacheEntry>();
@@ -1485,23 +1600,90 @@ function evictAvatars(): void {
   }
 }
 
-/** Forgets fetched picture URLs, after the cache on disk was cleared. */
-export function forgetMediaUrls() {
-  // Sized avatar blobs belong to the previous account's picture files: revoke
-  // them outright and drop the refcounts. A decode still in flight revokes its
-  // own blob when it lands (it is no longer the cache's entry by then).
-  for (const entry of avatarCache.values()) revokeBlobUrl(entry.url);
-  avatarCache.clear();
-  imageUrls.clear();
-  // Old Channel closures compare the entry identity/version before notifying;
-  // a new download of the same key can never reuse the old listener set.
-  fileProgress.clear();
+/** Evicts all unreferenced (`refs === 0`) cached avatars and revokes their blob URLs. */
+export function evictUnreferencedAvatars(): number {
+  let evicted = 0;
+  for (const [key, entry] of avatarCache) {
+    if (entry.refs > 0) continue;
+    avatarCache.delete(key);
+    revokeBlobUrl(entry.url);
+    evicted += 1;
+  }
+  return evicted;
+}
+
+/** Forgets fetched picture URLs, after the cache on disk was cleared (all slots or one slot). */
+export function forgetMediaUrls(slot?: string) {
+  if (slot === undefined) {
+    // Sized avatar blobs belong to the previous account's picture files: revoke
+    // them outright and drop the refcounts. A decode still in flight revokes its
+    // own blob when it lands (it is no longer the cache's entry by then).
+    globalMediaEpoch += 1;
+    for (const entry of avatarCache.values()) revokeBlobUrl(entry.url);
+    avatarCache.clear();
+    imageUrls.clear();
+    inFlightFiles.clear();
+    // Old Channel closures compare the entry identity/version before notifying;
+    // a new download of the same key can never reuse the old listener set.
+    fileProgress.clear();
+    for (const cb of [...mediaInvalidationListeners]) {
+      try {
+        cb(null);
+      } catch {
+        // Listener failures must not break cache invalidation.
+      }
+    }
+    return;
+  }
+
+  slotMediaEpochs.set(slot, (slotMediaEpochs.get(slot) ?? 0) + 1);
+  for (const [key, entry] of avatarCache) {
+    if (entry.slot !== slot) continue;
+    avatarCache.delete(key);
+    revokeBlobUrl(entry.url);
+  }
+  const prefix = `${slot}:`;
+  for (const key of imageUrls.keys()) {
+    if (key.startsWith(prefix)) imageUrls.delete(key);
+  }
+  for (const key of inFlightFiles.keys()) {
+    if (key.startsWith(prefix)) inFlightFiles.delete(key);
+  }
+  for (const key of fileProgress.keys()) {
+    if (key.startsWith(prefix)) fileProgress.delete(key);
+  }
+  for (const cb of [...mediaInvalidationListeners]) {
+    try {
+      cb(slot);
+    } catch {
+      // Listener failures must not break cache invalidation.
+    }
+  }
 }
 
 /** Invalidates every URL and progress generation for one preserved message. */
 export function invalidateMessageMedia(peerId: number, messageId: number, slot = currentAccountSlot) {
   for (const kind of ["m", "d", "f"]) imageUrls.delete(`${slot}:${kind}:${peerId}:${messageId}`);
+  inFlightFiles.delete(`${slot}:f:${peerId}:${messageId}`);
   fileProgress.delete(`${slot}:f:${peerId}:${messageId}`);
+}
+
+/** Invalidates a single avatar URL and any cached sized blob for it (used for controlled img retry). */
+export function invalidateAvatar(
+  peerId: number,
+  photoId: string,
+  slot = currentAccountSlot,
+  assetUrl?: string,
+) {
+  imageUrls.delete(`${slot}:a:${peerId}:${photoId}`);
+  if (!assetUrl) return;
+  const normalizedSlot = slot ? slot : null;
+  const prefix = `${normalizedSlot ?? ""}|${assetUrl}|`;
+  for (const [key, entry] of avatarCache) {
+    if (!key.startsWith(prefix)) continue;
+    avatarCache.delete(key);
+    if (entry.refs === 0) revokeBlobUrl(entry.url);
+  }
 }
 
 /** Decodes an image at its drawn size instead of the natural (≤800px) size,
@@ -1512,58 +1694,73 @@ export function invalidateMessageMedia(peerId: number, messageId: number, slot =
 export async function sizedImageUrl(assetUrl: string, widthPx: number): Promise<string> {
   if (typeof createImageBitmap !== "function" || widthPx <= 0) return assetUrl;
   try {
-    const response = await fetch(assetUrl);
-    const blob = await response.blob();
-    const bitmap = await createImageBitmap(blob);
-    let bitmapClosed = false;
-    const closeBitmap = () => {
-      if (!bitmapClosed) {
-        bitmapClosed = true;
-        bitmap.close();
-      }
-    };
-    try {
-      // Already at or below the drawn size: a re-encode would only trade a compact
-      // WebP/JPEG for a fatter PNG blob and cost a canvas allocation. Hand back the
-      // asset URL untouched (no blob is created, so nothing new enters the LRU).
-      if (widthPx >= bitmap.width) {
-        return assetUrl;
-      }
-      // Downscale only: never upscale past the source, or a high-DPI target would
-      // grow the bitmap beyond the ≤800px thumbnail (a net memory increase).
-      const scale = Math.min(1, widthPx / bitmap.width);
-      const targetW = Math.max(1, Math.round(bitmap.width * scale));
-      const targetH = Math.max(1, Math.round(bitmap.height * scale));
-      // Preserve alpha for stickers/transparent sources (JPEG would blacken it).
-      const mime =
-        blob.type === "image/webp" || blob.type === "image/png" ? "image/png" : "image/jpeg";
-      if (typeof OffscreenCanvas === "function") {
-        const off = new OffscreenCanvas(targetW, targetH);
-        const offCtx = off.getContext("2d");
-        if (offCtx) {
-          offCtx.drawImage(bitmap, 0, 0, targetW, targetH);
-          closeBitmap();
-          const out = await off.convertToBlob({ type: mime, quality: 0.85 });
-          return out && out.size > 0 ? URL.createObjectURL(out) : assetUrl;
+    return await withDecodeSlot(async () => {
+      const response = await fetch(assetUrl);
+      const blob = await response.blob();
+      const bitmap = await createImageBitmap(blob);
+      let bitmapClosed = false;
+      const closeBitmap = () => {
+        if (!bitmapClosed) {
+          bitmapClosed = true;
+          bitmap.close();
         }
+      };
+      try {
+        // Already at or below the drawn size: a re-encode would only trade a compact
+        // WebP/JPEG for a fatter PNG blob and cost a canvas allocation. Hand back the
+        // asset URL untouched (no blob is created, so nothing new enters the LRU).
+        if (widthPx >= bitmap.width) {
+          return assetUrl;
+        }
+        // Downscale only: never upscale past the source, or a high-DPI target would
+        // grow the bitmap beyond the ≤800px thumbnail (a net memory increase).
+        const scale = Math.min(1, widthPx / bitmap.width);
+        const targetW = Math.max(1, Math.round(bitmap.width * scale));
+        const targetH = Math.max(1, Math.round(bitmap.height * scale));
+        // Preserve alpha/WebP for stickers/transparent sources (JPEG would blacken it).
+        const mime =
+          blob.type === "image/webp"
+            ? "image/webp"
+            : blob.type === "image/png"
+              ? "image/png"
+              : "image/jpeg";
+        if (typeof OffscreenCanvas === "function") {
+          const off = new OffscreenCanvas(targetW, targetH);
+          const offCtx = off.getContext("2d");
+          if (offCtx) {
+            offCtx.drawImage(bitmap, 0, 0, targetW, targetH);
+            closeBitmap();
+            let out: Blob | null = await off
+              .convertToBlob({ type: mime, quality: 0.85 })
+              .catch(() => null);
+            if (mime === "image/webp" && (out === null || out.size === 0 || out.type !== mime)) {
+              out = await off.convertToBlob({ type: "image/png", quality: 0.85 }).catch(() => null);
+            }
+            return out && out.size > 0 ? URL.createObjectURL(out) : assetUrl;
+          }
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          return assetUrl;
+        }
+        ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+        closeBitmap();
+        const encodeCanvas = (targetMime: string) =>
+          new Promise<Blob | null>((resolve) => {
+            canvas.toBlob((out) => resolve(out), targetMime, 0.85);
+          });
+        let out = await encodeCanvas(mime);
+        if (mime === "image/webp" && (out === null || out.size === 0 || out.type !== mime)) {
+          out = await encodeCanvas("image/png");
+        }
+        return out && out.size > 0 ? URL.createObjectURL(out) : assetUrl;
+      } finally {
+        closeBitmap();
       }
-      const canvas = document.createElement("canvas");
-      canvas.width = targetW;
-      canvas.height = targetH;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        return assetUrl;
-      }
-      ctx.drawImage(bitmap, 0, 0, targetW, targetH);
-      closeBitmap();
-      return await new Promise<string>((resolve) => {
-        canvas.toBlob((out) => {
-          resolve(out ? URL.createObjectURL(out) : assetUrl);
-        }, mime, 0.85);
-      });
-    } finally {
-      closeBitmap();
-    }
+    });
   } catch {
     return assetUrl;
   }
@@ -1577,7 +1774,7 @@ export type SizedAvatar = {
 };
 
 /** One release closure per acquire, so a double cleanup cannot underflow refs. */
-function avatarHandle(entry: AvatarCacheEntry, url: string): SizedAvatar {
+function avatarHandle(key: string, entry: AvatarCacheEntry, url: string): SizedAvatar {
   let released = false;
   return {
     url,
@@ -1585,22 +1782,33 @@ function avatarHandle(entry: AvatarCacheEntry, url: string): SizedAvatar {
       if (released) return;
       released = true;
       if (entry.refs > 0) entry.refs -= 1;
-      if (entry.refs === 0) evictAvatars();
+      if (entry.refs === 0) {
+        if (avatarCache.get(key) !== entry) {
+          revokeBlobUrl(entry.url);
+        } else {
+          evictAvatars();
+        }
+      }
     },
   };
 }
 
 /**
  * Returns an avatar decoded at `targetW` pixels wide, shared by every caller
- * with the same (assetUrl, targetW). The first caller fetches and re-encodes;
- * the rest wait for the same promise.
+ * with the same (assetUrl, targetW, slot). The first caller fetches and
+ * re-encodes; the rest wait for the same promise.
  *
  * release() only drops a reference: the blob stays in the LRU so scrolling
  * back reuses it, and is revoked when the cache evicts it (never while
  * refs > 0) or forgetMediaUrls() clears the cache.
  */
-export async function acquireSizedAvatar(assetUrl: string, targetW: number): Promise<SizedAvatar> {
-  const key = `${assetUrl}|${Math.round(targetW)}`;
+export async function acquireSizedAvatar(
+  assetUrl: string,
+  targetW: number,
+  slot?: string,
+): Promise<SizedAvatar> {
+  const normalizedSlot = slot ? slot : null;
+  const key = `${normalizedSlot ?? ""}|${assetUrl}|${Math.round(targetW)}`;
   const existing = avatarCache.get(key);
   if (existing) {
     // Refresh the LRU position: the oldest unreferenced entry goes first.
@@ -1608,13 +1816,25 @@ export async function acquireSizedAvatar(assetUrl: string, targetW: number): Pro
     avatarCache.set(key, existing);
     existing.refs += 1;
     const url = await existing.promise;
-    if (avatarCache.get(key) !== existing) return avatarHandle(existing, assetUrl);
-    return avatarHandle(existing, url);
+    if (
+      avatarCache.get(key) !== existing ||
+      currentMediaEpoch(normalizedSlot) !== existing.epoch
+    ) {
+      return avatarHandle(key, existing, assetUrl);
+    }
+    return avatarHandle(key, existing, url);
   }
 
   let settle!: (url: string) => void;
   const promise = new Promise<string>((resolve) => (settle = resolve));
-  const created: AvatarCacheEntry = { url: null, promise, refs: 1 };
+  const epoch = currentMediaEpoch(normalizedSlot);
+  const created: AvatarCacheEntry = {
+    url: null,
+    promise,
+    refs: 1,
+    slot: normalizedSlot,
+    epoch,
+  };
   avatarCache.set(key, created);
   evictAvatars();
   // refs is already 1, so eviction can never pick this in-flight decode.
@@ -1626,8 +1846,11 @@ export async function acquireSizedAvatar(assetUrl: string, targetW: number): Pro
       // sizedImageUrl falls back to assetUrl itself; keep the raw URL if a
       // browser API threw outside its guard.
     }
-    if (avatarCache.get(key) !== created) {
-      // forgetMediaUrls() (account switch) dropped this entry mid-decode.
+    if (
+      avatarCache.get(key) !== created ||
+      currentMediaEpoch(normalizedSlot) !== created.epoch
+    ) {
+      // forgetMediaUrls() (global or slot-scoped) invalidated this decode mid-flight.
       // Nobody may reuse the blob, so revoke it and hand waiting holders the
       // never-revoked asset URL instead of a dead object URL.
       revokeBlobUrl(url);
@@ -1637,7 +1860,7 @@ export async function acquireSizedAvatar(assetUrl: string, targetW: number): Pro
     created.url = url;
     settle(url);
   })();
-  return avatarHandle(created, await created.promise);
+  return avatarHandle(key, created, await created.promise);
 }
 
 export const acquireSharedSizedImage = acquireSizedAvatar;
@@ -1675,6 +1898,15 @@ export function stickerFileUrl(
   });
 }
 
+function setCachedImageUrl(key: string, pending: Promise<string>): void {
+  imageUrls.set(key, pending);
+  while (imageUrls.size > IMAGE_URL_LIMIT) {
+    const oldest = imageUrls.keys().next().value;
+    if (oldest === undefined) break;
+    imageUrls.delete(oldest);
+  }
+}
+
 function cachedUrl(key: string, load: () => Promise<string>): Promise<string> {
   const cached = imageUrls.get(key);
   if (cached) {
@@ -1688,12 +1920,7 @@ function cachedUrl(key: string, load: () => Promise<string>): Promise<string> {
   pending.catch(() => {
     if (imageUrls.get(key) === pending) imageUrls.delete(key);
   });
-  imageUrls.set(key, pending);
-  while (imageUrls.size > IMAGE_URL_LIMIT) {
-    const oldest = imageUrls.keys().next().value;
-    if (oldest === undefined) break;
-    imageUrls.delete(oldest);
-  }
+  setCachedImageUrl(key, pending);
   return pending;
 }
 
@@ -1722,6 +1949,114 @@ export function deletedMediaUrl(peerId: number, messageId: number, slot = curren
 }
 
 /**
+ * Acquires a shared full-file download handle. Multiple concurrent viewers of
+ * the same file share one backend download; `release()` detaches this
+ * consumer's progress callback and only cancels the backend download when the
+ * last active consumer releases while the transfer is still in flight.
+ */
+export function acquireMessageFileUrl(
+  peerId: number,
+  messageId: number,
+  onprogress?: (bytes: number) => void,
+  slot = currentAccountSlot,
+): { promise: Promise<string>; release: () => void } {
+  const key = `${slot}:f:${peerId}:${messageId}`;
+  const cached = imageUrls.get(key);
+  if (cached) {
+    imageUrls.delete(key);
+    imageUrls.set(key, cached);
+    return { promise: cached, release: () => {} };
+  }
+
+  let entry = inFlightFiles.get(key);
+  let progressEntry = fileProgress.get(key);
+  if (!entry) {
+    progressEntry = { version: ++fileProgressVersion, listeners: new Set() };
+    fileProgress.set(key, progressEntry);
+    const token = Symbol("flight");
+    const onProgress = new Channel<number>();
+    const version = progressEntry.version;
+    const capturedProgressEntry = progressEntry;
+    onProgress.onmessage = (bytes) => {
+      const current = fileProgress.get(key);
+      if (current !== capturedProgressEntry || current.version !== version) return;
+      current.listeners.forEach((listener) => listener(bytes));
+    };
+
+    const created: InFlightFileEntry = {
+      token,
+      promise: Promise.resolve(""),
+      consumers: new Set(),
+      settled: false,
+    };
+    created.promise = invoke<string>("message_file", { slot, peerId, messageId, onProgress })
+      .then((raw) => {
+        const url = convertFileSrc(raw);
+        created.settled = true;
+        if (inFlightFiles.get(key)?.token === token) {
+          inFlightFiles.delete(key);
+          setCachedImageUrl(key, Promise.resolve(url));
+        }
+        return url;
+      })
+      .catch((err) => {
+        created.settled = true;
+        if (inFlightFiles.get(key)?.token === token) {
+          inFlightFiles.delete(key);
+        }
+        throw err;
+      })
+      .finally(() => {
+        if (
+          fileProgress.get(key) === capturedProgressEntry &&
+          capturedProgressEntry.listeners.size === 0
+        ) {
+          fileProgress.delete(key);
+        }
+      });
+    entry = created;
+    inFlightFiles.set(key, entry);
+  } else if (!progressEntry) {
+    progressEntry = { version: ++fileProgressVersion, listeners: new Set() };
+    fileProgress.set(key, progressEntry);
+  }
+
+  const consumerToken = Symbol("consumer");
+  entry.consumers.add(consumerToken);
+  if (onprogress) progressEntry.listeners.add(onprogress);
+
+  let released = false;
+  const capturedEntry = entry;
+  const capturedProgress = progressEntry;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (onprogress) capturedProgress.listeners.delete(onprogress);
+    if (
+      capturedEntry.settled &&
+      capturedProgress.listeners.size === 0 &&
+      fileProgress.get(key) === capturedProgress
+    ) {
+      fileProgress.delete(key);
+    }
+    capturedEntry.consumers.delete(consumerToken);
+    if (
+      !capturedEntry.settled &&
+      capturedEntry.consumers.size === 0 &&
+      inFlightFiles.get(key)?.token === capturedEntry.token
+    ) {
+      inFlightFiles.delete(key);
+      if (fileProgress.get(key) === capturedProgress) {
+        fileProgress.delete(key);
+      }
+      void api.cancelDownload(peerId, messageId, slot).catch(() => {});
+    }
+  };
+
+  return { promise: entry.promise, release };
+}
+
+/**
  * The full video, audio or original photo; downloaded on first request.
  * `onprogress` gets the bytes received so far while it downloads.
  */
@@ -1731,34 +2066,11 @@ export async function messageFileUrl(
   onprogress?: (bytes: number) => void,
   slot = currentAccountSlot,
 ): Promise<string> {
-  const key = `${slot}:f:${peerId}:${messageId}`;
-  let entry = fileProgress.get(key);
-  if (!entry) {
-    entry = { version: ++fileProgressVersion, listeners: new Set() };
-    fileProgress.set(key, entry);
-  }
-  const listeners = entry.listeners;
-  if (onprogress) listeners.add(onprogress);
-  const url = cachedUrl(key, () => {
-    const onProgress = new Channel<number>();
-    const version = entry!.version;
-    onProgress.onmessage = (bytes) => {
-      const current = fileProgress.get(key);
-      if (current !== entry || current.version !== version) return;
-      current.listeners.forEach((listener) => listener(bytes));
-    };
-    return invoke<string>("message_file", { slot, peerId, messageId, onProgress });
-  });
+  const flight = acquireMessageFileUrl(peerId, messageId, onprogress, slot);
   try {
-    return await url;
+    return await flight.promise;
   } finally {
-    if (onprogress) listeners.delete(onprogress);
-    // The key must stay alive while the download is in flight, or a second
-    // viewer of the same file would lose its progress feed; drop it only
-    // once the download promise settled AND nobody listens anymore.
-    url.catch(() => {}).finally(() => {
-      if (fileProgress.get(key) === entry && listeners.size === 0) fileProgress.delete(key);
-    });
+    flight.release();
   }
 }
 

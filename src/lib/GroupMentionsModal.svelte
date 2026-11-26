@@ -9,7 +9,7 @@
   } from "./groupMentions";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
-  import { liquidGlass, squish } from "./liquidGlass";
+  import { squish } from "./liquidGlass";
 
   let { onclose }: { onclose: () => void } = $props();
 
@@ -175,69 +175,63 @@
 
 <svelte:window onkeydowncapture={onkeydown} />
 
-<div class="backdrop" onclick={onclose} role="presentation"></div>
-<div
-  class="modal glass-panel gm-modal"
-  role="dialog"
-  aria-modal="true"
-  aria-label="Групповые упоминания"
-  tabindex="-1"
-  bind:this={box}
-  use:floatingWindow={{ key: "group-mentions", minWidth: 400, minHeight: 340 }}
-  use:liquidGlass={{ radius: 22, tier: "panel" }}
->
-  <header class="modal-head">
-    <h2>Групповые упоминания</h2>
-    <button
-      type="button"
-      class="close-btn"
-      onclick={onclose}
-      aria-label="Закрыть"
-      use:squish={{ dragPull: true, scale: 0.94 }}
-    >
-      <Icon name="close" size={16} />
-    </button>
-  </header>
-
-  <p class="dim hint">
-    Слово-триггер при отправке автоматически заменяется на список @username участников.
-  </p>
-
-  <div class="toggles">
-    <div class="toggle-row">
-      <div class="toggle-copy">
-        <span>Включить групповые упоминания</span>
-        <span class="dim sub">Раскрывать настроенные команды при отправке</span>
-      </div>
+<div class="gm-overlay">
+  <div class="backdrop" onclick={onclose} role="presentation"></div>
+  <div
+    class="modal glass-panel-static gm-modal"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Групповые упоминания"
+    tabindex="-1"
+    bind:this={box}
+    use:floatingWindow={{ key: "group-mentions", minWidth: 400, minHeight: 340 }}
+  >
+    <header class="modal-head">
+      <h2>Групповые упоминания</h2>
       <button
         type="button"
-        role="switch"
-        aria-checked={config.enabled}
-        aria-label="Включить групповые упоминания"
-        class="os-switch"
-        class:on={config.enabled}
-        onclick={toggleEnabled}
+        class="sheet-close-btn"
+        onclick={onclose}
+        aria-label="Закрыть"
         use:squish={{ dragPull: true, scale: 0.94 }}
-      ></button>
-    </div>
+      >
+        <Icon name="close" size={16} />
+      </button>
+    </header>
 
-    <div class="toggle-row">
-      <div class="toggle-copy">
-        <span>Только в группах</span>
-        <span class="dim sub">Выключите, чтобы триггеры работали и в личных диалогах</span>
+    <p class="dim hint">
+      Слово-триггер при отправке автоматически заменяется на список @username участников.
+    </p>
+
+    <div class="toggles">
+      <div class="toggle-row">
+        <span class="toggle-copy">Включить групповые упоминания</span>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={config.enabled}
+          aria-label="Включить групповые упоминания"
+          class="os-switch"
+          class:on={config.enabled}
+          onclick={toggleEnabled}
+          use:squish={{ dragPull: true, scale: 0.94 }}
+        ></button>
       </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={config.groupsOnly}
-        aria-label="Только в группах"
-        class="os-switch"
-        class:on={config.groupsOnly}
-        onclick={toggleGroupsOnly}
-        use:squish={{ dragPull: true, scale: 0.94 }}
-      ></button>
+
+      <div class="toggle-row">
+        <span class="toggle-copy">Только в группах</span>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={config.groupsOnly}
+          aria-label="Только в группах"
+          class="os-switch"
+          class:on={config.groupsOnly}
+          onclick={toggleGroupsOnly}
+          use:squish={{ dragPull: true, scale: 0.94 }}
+        ></button>
+      </div>
     </div>
-  </div>
 
   {#if editingId !== null}
     <form class="editor" onsubmit={saveGroup}>
@@ -305,7 +299,10 @@
   {:else}
     <div class="list-head">
       <span>Группы ({config.groups.length})</span>
-      <button type="button" onclick={startNew} use:squish={{ dragPull: true, scale: 0.94 }}>+ Добавить группу</button>
+      <button type="button" class="add-group-btn" onclick={startNew} use:squish={{ dragPull: true, scale: 0.94 }}>
+        <Icon name="plus" size={14} tone="solid" />
+        <span>Добавить группу</span>
+      </button>
     </div>
 
     <div class="group-list">
@@ -363,24 +360,32 @@
       use:squish={{ dragPull: true, scale: 0.94 }}
     >Закрыть</button>
   </div>
+  </div>
 </div>
 
 <style>
-  .backdrop {
+  .gm-overlay {
     position: fixed;
     inset: 0;
     z-index: var(--z-modal, 50);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+
+  .backdrop {
+    position: absolute;
+    inset: 0;
     background: var(--scrim);
   }
 
   .gm-modal {
-    position: fixed;
-    inset: 50% auto auto 50%;
-    z-index: calc(var(--z-modal, 50) + 1);
-    width: min(460px, calc(100% - 24px));
+    position: relative;
+    z-index: 1;
+    width: min(460px, 100%);
     max-height: calc(100dvh - 32px);
     overflow-y: auto;
-    transform: translate(-50%, -50%);
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -402,32 +407,7 @@
     font-weight: 600;
   }
 
-  .close-btn {
-    flex: none;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid transparent;
-    border-radius: var(--radius-pill, 9999px);
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
-  }
-
-  .close-btn:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 10%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 76%, rgb(16 21 30 / 68%));
-    border-color: rgb(255 255 255 / 16%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-    color: var(--text);
-  }
-
-  .gm-modal :is(input:not([type="checkbox"]):not([type="radio"]), textarea, button:not(.close-btn):not(.chip):not(.pill):not(.os-switch)) {
+  .gm-modal :is(input:not([type="checkbox"]):not([type="radio"]), textarea, button:not(.sheet-close-btn):not(.chip):not(.pill):not(.os-switch)) {
     border-radius: var(--radius-control, 12px);
   }
 
@@ -439,9 +419,9 @@
   .toggles {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 10px 12px;
-    border-radius: 14px;
+    gap: 12px;
+    padding: 12px;
+    border-radius: var(--radius-control, 12px);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
       color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
@@ -459,23 +439,22 @@
   }
 
   .toggle-copy {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
-  }
-
-  .sub {
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
   .list-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 12px;
     font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
+  }
+
+  .add-group-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .group-list {
@@ -487,9 +466,9 @@
   .group-card {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding: 10px 12px;
-    border-radius: 14px;
+    gap: 8px;
+    padding: 12px;
+    border-radius: var(--radius-control, 12px);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
       color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
@@ -503,7 +482,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 12px;
   }
 
   .group-title {
@@ -526,11 +505,11 @@
   .group-actions {
     display: flex;
     justify-content: flex-end;
-    gap: 6px;
+    gap: 8px;
   }
 
   .small-btn {
-    padding: 5px 10px;
+    padding: 6px 10px;
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
@@ -540,7 +519,7 @@
 
   .empty-note {
     margin: 0;
-    padding: 14px;
+    padding: 16px;
     text-align: center;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
@@ -548,9 +527,9 @@
   .editor {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
     padding: 12px;
-    border-radius: 14px;
+    border-radius: var(--radius-control, 12px);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
       color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
@@ -562,7 +541,7 @@
 
   textarea {
     width: 100%;
-    padding: 9px 11px;
+    padding: 8px 12px;
     border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-control, 12px);
     background:
@@ -576,13 +555,6 @@
 
   textarea:focus {
     border-color: var(--accent);
-  }
-
-  :global(:root[data-theme="light"]) .close-btn:hover {
-    background: rgb(255 255 255 / 86%);
-    border-color: rgb(15 23 42 / 14%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), 0 2px 6px rgb(15 23 42 / 8%);
-    color: var(--text);
   }
 
   :global(:root[data-theme="light"]) .toggles,
@@ -629,5 +601,13 @@
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .gm-modal,
+    button {
+      animation: none;
+      transition: none;
+    }
   }
 </style>

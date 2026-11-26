@@ -196,7 +196,7 @@ describe("Wave 6 Chat polish, virtualization, and plugin helpers", () => {
     const channel = makeDialog({ id: 500, kind: "channel" });
     const dm = makeDialog({ id: 501, kind: "user" });
     const adMsg = makeMessage(1, { text: "Скидка 50%! #реклама erid: abcd1234" });
-    const promoMsg = makeMessage(2, { text: "Промокод OXIGRAM — переходи https://example.com" });
+    const promoMsg = makeMessage(2, { text: "Промокод KYUS — переходи https://example.com" });
     const cleanMsg = makeMessage(3, { text: "Обычный пост в канале" });
 
     expect(isAdMessage(adMsg, channel, { adBlockEnabled: true, adBlockKeywords: "", adBlockWhitelist: [] }).isAd).toBe(true);

@@ -16,8 +16,10 @@ use crate::media;
 use crate::media_copy;
 use crate::service;
 use crate::store::Db;
-use crate::store::chats::{self as cache, DialogRow, MessageRow, PollAnswer, PollData, Presence};
-use crate::tg::{DialogCursor, Handles, Telegram};
+use crate::store::chats::{
+    self as cache, DialogRow, MessageRow, PollAnswer, PollData, Presence, QuotePreview,
+};
+use crate::tg::{DialogCursor, DialogCursorState, Handles, Telegram};
 
 const DIALOG_PAGE: usize = 50;
 const MAX_HISTORY_PAGE: usize = 100;
@@ -93,93 +95,100 @@ fn forget_cursor(
     }
 }
 
-/// Fetches the next page of dialogs; `reset` starts over from the top.
-pub async fn load_dialogs(
-    tg: &Telegram,
-    slot: Option<&str>,
-    reset: bool,
-) -> Result<DialogPage, UiError> {
-    let handles = crate::actions::handles_for_action(tg, slot).await?;
-    let Handles { client, db, slot: account_slot, generation, .. } = handles;
-    // The account may have been logged out while the checkout was in flight:
-    // inserting a cursor then would resurrect an iterator for a dead slot.
-    if !tg.slot_is_current(&account_slot, generation) {
-        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
-    }
-    // Get or create THIS account's cursor under a brief map lock; the per-slot
-    // mutex is what stays held across the network page. A slow GetDialogs for
-    // one account therefore cannot block its own switch/logout (they only
-    // remove the map entry) or another account's paging.
-    let cursor_arc = {
-        let mut cursors = tg
-            .dialog_cursor
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if reset || !cursors.contains_key(&account_slot) {
-            let generation =
-                tg.dialog_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            // Capture the generation's retention semantics once: a mid-resync
-            // toggle cannot change what an unfinished generation means.
-            let settings = tg.settings.get();
-            let fresh = DialogCursor {
-                iter: client.iter_dialogs(),
-                loaded: 0,
-                generation,
-                seen: Default::default(),
-                preserve_removed: settings.cache_removed_chats,
-                unlimited_pins: settings.unlimited_pins,
-            };
-            cursors.insert(
-                account_slot.clone(),
-                std::sync::Arc::new(tokio::sync::Mutex::new(fresh)),
-            );
-        }
-        std::sync::Arc::clone(&cursors[&account_slot])
-    };
-    let mut guard = cursor_arc.lock().await;
-    let cursor = &mut *guard;
-    // A waiter can acquire an Arc right before its owner failed and dropped
-    // it: the iterator's position is then unknown, so start over instead.
-    if !cursor_is_current(tg, &account_slot, &cursor_arc) {
-        return Err(UiError::new("DIALOGS_SUPERSEDED", "dialog generation changed"));
-    }
-
+async fn fetch_dialog_page(
+    iter: &mut grammers_client::client::DialogIter,
+    preserve_removed: bool,
+) -> Result<(Vec<DialogRow>, bool), UiError> {
     let mut rows = Vec::with_capacity(DIALOG_PAGE);
     let mut done = false;
     while rows.len() < DIALOG_PAGE {
-        match cursor.iter.next().await {
+        match iter.next().await {
             // Official clients hide groups that no longer exist as such. With
             // chat caching on, they are kept instead — archived, readable.
-            Ok(Some(dialog))
-                if is_defunct(&dialog) && !cursor.preserve_removed => {}
+            Ok(Some(dialog)) if is_defunct(&dialog) && !preserve_removed => {}
             Ok(Some(dialog)) => rows.push(dialog_row(&dialog)),
             Ok(None) => {
                 done = true;
                 break;
             }
-            Err(err) => {
-                // The iterator's position is unknown after a failure: drop
-                // this cursor so the next call starts over.
-                forget_cursor(tg, &account_slot, &cursor_arc);
-                return Err(err.into());
-            }
+            Err(err) => return Err(err.into()),
         }
     }
+    Ok((rows, done))
+}
+
+async fn load_dialogs_with_cursor<F>(
+    tg: &Telegram,
+    db: &Db,
+    account_slot: &str,
+    cursor_arc: std::sync::Arc<tokio::sync::Mutex<DialogCursor>>,
+    fetch_page: F,
+) -> Result<DialogPage, UiError>
+where
+    F: for<'a> FnOnce(
+        &'a mut grammers_client::client::DialogIter,
+        bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(Vec<DialogRow>, bool), UiError>> + Send + 'a>,
+    >,
+{
+    let mut guard = cursor_arc.lock().await;
+    let cursor = &mut *guard;
+    // A waiter can acquire an Arc right before its owner failed and dropped
+    // it: the iterator's position is then unknown, so start over instead.
+    if !cursor_is_current(tg, account_slot, &cursor_arc) {
+        return Err(UiError::new("DIALOGS_SUPERSEDED", "dialog generation changed"));
+    }
+
+    let start = cursor.loaded;
+    let resync_id = cursor.generation;
+    let (mut rows, done, preserve_removed, unlimited_pins) = match &mut cursor.state {
+        DialogCursorState::Done => {
+            return Ok(DialogPage {
+                dialogs: Vec::new(),
+                done: true,
+                start,
+                resync_id,
+            });
+        }
+        DialogCursorState::Active {
+            iter,
+            preserve_removed,
+            unlimited_pins,
+            ..
+        } => {
+            let page = match fetch_page(iter, *preserve_removed).await {
+                Ok(page) => page,
+                Err(err) => {
+                    // The iterator's position is unknown after a failure: drop
+                    // this cursor so the next call starts over.
+                    forget_cursor(tg, account_slot, &cursor_arc);
+                    return Err(err);
+                }
+            };
+            (page.0, page.1, *preserve_removed, *unlimited_pins)
+        }
+    };
 
     // A reset/reconnect replaced this cursor while the page was in flight:
     // committing it would write an old span and reconcile stale `seen` rows
     // over the new generation. Discard it; the reset path loads again.
-    if !cursor_is_current(tg, &account_slot, &cursor_arc) {
+    if !cursor_is_current(tg, account_slot, &cursor_arc) {
         return Err(UiError::new("DIALOGS_SUPERSEDED", "dialog generation changed"));
     }
-    let start = cursor.loaded;
     let server_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
     let server_count = server_ids.len();
     // Save each page, but do NOT mass-delete or mass-mark the previous list.
     // A full reconcile is valid only after the server iterator is exhausted.
-    if let Err(err) = with_db(&db, |conn| {
-        cache::save_dialogs_generation_page(conn, start, &rows, cursor.preserve_removed, cursor.unlimited_pins)?;
-        if cursor.unlimited_pins && !(done && start == 0) {
+    if let Err(err) = with_db(db, |conn| {
+        cache::save_dialogs_generation_page(
+            conn,
+            start,
+            &rows,
+            preserve_removed,
+            unlimited_pins,
+        )?;
+        if unlimited_pins && !(done && start == 0) {
             // The window replaces its list with this page: reflect the
             // preserved DB pin state, or local pins vanish from the UI on
             // every full resync even though the store kept them.
@@ -197,20 +206,20 @@ pub async fn load_dialogs(
     }) {
         // A failed page may be replayed only from a NEW iterator; advancing
         // `loaded` here would silently skip its rows forever.
-        forget_cursor(tg, &account_slot, &cursor_arc);
+        forget_cursor(tg, account_slot, &cursor_arc);
         return Err(err);
     }
     cursor.loaded += server_count;
-    cursor.seen.extend(server_ids);
+    if let DialogCursorState::Active { seen, .. } = &mut cursor.state {
+        seen.extend(server_ids);
+    }
 
     if done {
-        if let Err(err) = with_db(&db, |conn| {
-            cache::reconcile_dialog_generation(
-                conn,
-                &cursor.seen,
-                cursor.preserve_removed,
-                cursor.unlimited_pins,
-            )?;
+        if let Err(err) = with_db(db, |conn| {
+            let DialogCursorState::Active { seen, .. } = &cursor.state else {
+                return Ok(());
+            };
+            cache::reconcile_dialog_generation(conn, seen, preserve_removed, unlimited_pins)?;
             if start == 0 {
                 // A full generation has a canonical snapshot: this is what the
                 // window replaces its list with, not merely the final page.
@@ -227,14 +236,16 @@ pub async fn load_dialogs(
             // At start == 0 the rows were just re-read from the DB, whose pins
             // `reconcile_dialog_generation` already reset and restored: a second
             // overlay would only clone the map again.
-            if cursor.unlimited_pins && start != 0 {
+            if unlimited_pins && start != 0 {
                 cache::overlay_local_pins(conn, &mut rows)?;
             }
             Ok(())
         }) {
-            forget_cursor(tg, &account_slot, &cursor_arc);
+            forget_cursor(tg, account_slot, &cursor_arc);
             return Err(err);
         }
+        // Compact the finished cursor immediately: drops `DialogIter` and `seen`.
+        cursor.state = DialogCursorState::Done;
     }
     // The page committed: the advanced cursor stays in the map (unless a
     // concurrent logout removed it, in which case the next call starts a new
@@ -243,8 +254,44 @@ pub async fn load_dialogs(
         dialogs: rows,
         done,
         start,
-        resync_id: cursor.generation,
+        resync_id,
     })
+}
+
+/// Fetches the next page of dialogs; `reset` starts over from the top.
+pub async fn load_dialogs(
+    tg: &Telegram,
+    slot: Option<&str>,
+    reset: bool,
+) -> Result<DialogPage, UiError> {
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let Handles {
+        client,
+        db,
+        slot: account_slot,
+        generation,
+        ..
+    } = handles;
+    // Atomically verify lifecycle generation and acquire/create THIS account's
+    // cursor under `slot_lifecycle` -> `dialog_cursor`, so a concurrent logout
+    // or adopt cannot leave a late cursor for a dead slot.
+    let settings = tg.settings.get();
+    let cursor_arc = tg.get_or_init_dialog_cursor(&account_slot, generation, reset, |dialog_gen| {
+        DialogCursor {
+            state: DialogCursorState::Active {
+                iter: client.iter_dialogs(),
+                seen: Default::default(),
+                preserve_removed: settings.cache_removed_chats,
+                unlimited_pins: settings.unlimited_pins,
+            },
+            loaded: 0,
+            generation: dialog_gen,
+        }
+    })?;
+    load_dialogs_with_cursor(tg, &db, &account_slot, cursor_arc, |iter, preserve_removed| {
+        Box::pin(fetch_dialog_page(iter, preserve_removed))
+    })
+    .await
 }
 
 /// Cached messages older than `before_id`, newest first.
@@ -258,6 +305,20 @@ pub async fn cached_history(
     let Handles { db, .. } = crate::actions::handles_for_action(tg, slot).await?;
     let limit = limit.clamp(1, MAX_HISTORY_PAGE);
     with_db(&db, |conn| cache::load_messages(conn, peer_id, before_id, limit))
+}
+
+/// Compact cached reply/quote previews for `ids` in `peer_id`.
+pub async fn quote_previews(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    ids: Vec<i32>,
+) -> Result<Vec<QuotePreview>, UiError> {
+    let Handles { db, .. } = crate::actions::handles_for_action(tg, slot).await?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    with_db(&db, |conn| cache::load_quote_previews(conn, peer_id, &ids))
 }
 
 /// Fetches messages older than `before_id` from Telegram, newest first, and
@@ -4040,7 +4101,7 @@ mod save_tests {
 
     #[test]
     fn existing_files_are_not_overwritten() {
-        let dir = std::env::temp_dir().join(format!("oxigram-save-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("x.txt"), b"1").unwrap();
         std::fs::write(dir.join("x (1).txt"), b"1").unwrap();
@@ -4051,7 +4112,7 @@ mod save_tests {
 
     #[test]
     fn reserve_path_atomically_picks_free_names() {
-        let dir = std::env::temp_dir().join(format!("oxigram-reserve-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-reserve-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (first, first_partial) = reserve_path(&dir, "x.txt").unwrap();
@@ -4119,7 +4180,7 @@ mod download_tests {
             .map(|elapsed| elapsed.subsec_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "oxigram-download-{name}-{}-{nanos}-{}",
+            "kyus-download-{name}-{}-{nanos}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -4219,7 +4280,7 @@ mod cache_tests {
 
     #[test]
     fn oldest_files_go_first_and_the_new_one_stays() {
-        let dir = std::env::temp_dir().join(format!("oxigram-trim-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-trim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["a", "b", "c"] {
             std::fs::write(dir.join(name), [0u8; 10]).unwrap();
@@ -4234,7 +4295,7 @@ mod cache_tests {
 
     #[test]
     fn touch_refreshes_mtime_so_hits_stay_in_the_lru() {
-        let dir = std::env::temp_dir().join(format!("oxigram-touch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-touch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hit");
         std::fs::write(&path, [0u8; 10]).unwrap();
@@ -4262,7 +4323,7 @@ mod cache_tests {
 
     #[test]
     fn touch_skips_a_hit_younger_than_a_day() {
-        let dir = std::env::temp_dir().join(format!("oxigram-touch-fresh-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-touch-fresh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fresh");
@@ -4279,7 +4340,7 @@ mod cache_tests {
     fn thumbnail_trim_never_reaches_deleted_media() {
         // The 4.2 limits are applied to the thumbnail dirs only; `deleted_media/`
         // is a sibling that is never enumerated, so anti-delete copies survive.
-        let root = std::env::temp_dir().join(format!("oxigram-trim-thumbs-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("kyus-trim-thumbs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let messages = root.join("messages");
         let deleted = root.join("deleted_media").join("7");
@@ -4296,7 +4357,7 @@ mod cache_tests {
 
     #[test]
     fn trim_spares_an_active_partial_download() {
-        let dir = std::env::temp_dir().join(format!("oxigram-trim-part-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-trim-part-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a"), [0u8; 10]).unwrap();
@@ -4314,7 +4375,7 @@ mod cache_tests {
 
     #[test]
     fn trim_reclaims_a_stale_partial_download() {
-        let dir = std::env::temp_dir().join(format!("oxigram-trim-stale-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-trim-stale-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let abandoned = dir.join("abandoned.part");
@@ -4335,7 +4396,7 @@ mod cache_tests {
 
     #[test]
     fn trim_cache_skips_deletion_when_within_or_at_limit() {
-        let dir = std::env::temp_dir().join(format!("oxigram-trim-under-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-trim-under-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a"), [0u8; 10]).unwrap();
@@ -4356,7 +4417,7 @@ mod cache_tests {
 
     #[test]
     fn trim_cache_deletes_oldest_entries_when_over_budget() {
-        let dir = std::env::temp_dir().join(format!("oxigram-trim-over-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-trim-over-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["oldest", "middle", "newest"] {
@@ -4403,7 +4464,7 @@ mod slot_tests {
     /// no accounts, so an invalid slot fails before any membership check.
     #[tokio::test(flavor = "multi_thread")]
     async fn chat_commands_validate_the_explicit_slot() {
-        let dir = std::env::temp_dir().join(format!("oxigram-chat-slot-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-chat-slot-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
@@ -4443,10 +4504,10 @@ mod ttl_tests {
 
     #[test]
     fn local_attachment_preserves_path_and_ephemeral_flag() {
-        let dir = std::env::temp_dir().join(format!("oxigram-local-export-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-local-export-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::store::open(dir.join("oxigram.db")).unwrap();
+        let db = crate::store::open(dir.join("kyus.db")).unwrap();
         let preserved = dir.join("preserved.jpg");
         std::fs::write(&preserved, b"jpeg").unwrap();
         db.lock().unwrap().execute(
@@ -4464,10 +4525,10 @@ mod ttl_tests {
 
     #[test]
     fn downloaded_ttl_requires_a_durable_message_row() {
-        let dir = std::env::temp_dir().join(format!("oxigram-burn-row-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-burn-row-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::store::open(dir.join("oxigram.db")).unwrap();
+        let db = crate::store::open(dir.join("kyus.db")).unwrap();
         // The file may have downloaded successfully, but its DB row was
         // evicted in the meantime. Preservation must fail rather than let the
         // burn continue with an unreachable orphan file.
@@ -4499,7 +4560,7 @@ mod recovery_tests {
     /// A partial file as `download_to` leaves it mid-download.
     fn partial_file(name: &str) -> PathBuf {
         let dir = std::env::temp_dir()
-            .join(format!("oxigram-recovery-{name}-{}", std::process::id()));
+            .join(format!("kyus-recovery-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("file.part");
@@ -4677,7 +4738,7 @@ mod download_pool_tests {
     use crate::tg::Telegram;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("oxigram-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -4699,7 +4760,7 @@ mod download_pool_tests {
     fn album_membership_comes_from_the_cached_row() {
         let dir = temp_dir("album-row");
         std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::store::open(dir.join("oxigram.db")).unwrap();
+        let db = crate::store::open(dir.join("kyus.db")).unwrap();
         db.lock().unwrap().execute(
             "INSERT INTO messages(peer_id,id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,grouped_id,reactions,entities,duration,ephemeral) VALUES(1,2,'',0,'','photo',0,0,0,0,'x.jpg',1,1,'777','[]','[]',0,0)",
             [],
@@ -4715,26 +4776,85 @@ mod download_pool_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn cancel_registry_tracks_the_latest_attempt() {
-        let dir = temp_dir("cancel-registry");
+    #[tokio::test]
+    async fn file_call_tracks_owner_close_last_consumer_slot_purge_and_late_completion() {
+        let dir = temp_dir("file-call-lifecycle");
         let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
-        let first = tg.register_download("111", 1, 2);
-        assert!(tg.cancel_download("111", 1, 2));
-        assert!(first.is_cancelled());
-        // A re-request replaces the token; the old attempt's cleanup must not
-        // remove the new registration.
-        let second = tg.register_download("111", 1, 2);
-        tg.finish_download("111", 1, 2, &first);
-        assert!(!second.is_cancelled());
-        assert!(tg.cancel_download("111", 1, 2));
-        assert!(second.is_cancelled());
-        tg.finish_download("111", 1, 2, &second);
-        assert!(!tg.cancel_download("111", 1, 2), "a finished download leaves no entry");
-        // Logout/forget cancels everything the slot still has in flight.
-        let other = tg.register_download("222", 5, 6);
-        tg.cancel_slot_downloads("222");
-        assert!(other.is_cancelled());
+
+        // 1. Owner close (leader dropped before publishing) notifies waiters and
+        //    abandons the shared cancel token when the last consumer leaves.
+        {
+            let leader = tg.join_file_flight("111", 0, 1, 2);
+            let follower = tg.join_file_flight("111", 0, 1, 2);
+            let shared = leader.shared_cancel();
+            assert!(leader.is_leader());
+            assert!(!follower.is_leader());
+            drop(leader);
+            let err = follower.wait(|_| {}).await.expect_err("dropped leader must notify waiter");
+            assert!(err.message.contains("leader was dropped"));
+            assert!(!shared.is_cancelled(), "follower still holds interest until dropped");
+            drop(follower);
+            assert!(shared.is_cancelled(), "last consumer drop cancels shared transfer");
+            assert!(!tg.cancel_download("111", 1, 2));
+        }
+
+        // 2. Last-consumer cancel flips shared cancel and removes the flight.
+        {
+            let only = tg.join_file_flight("111", 0, 3, 4);
+            let shared = only.shared_cancel();
+            assert!(tg.cancel_download("111", 3, 4));
+            drop(only);
+            assert!(shared.is_cancelled());
+            assert!(!tg.cancel_download("111", 3, 4));
+        }
+
+        // 3. Purging slot A cancels slot A's flight while slot B stays alive.
+        {
+            let flight_a = tg.join_file_flight("111", 0, 5, 6);
+            let flight_b = tg.join_file_flight("222", 0, 5, 6);
+            let cancel_a = flight_a.shared_cancel();
+            let cancel_b = flight_b.shared_cancel();
+            tg.cancel_slot_downloads("111");
+            assert!(cancel_a.is_cancelled());
+            assert!(!cancel_b.is_cancelled(), "slot B flight must stay alive");
+            assert!(tg.cancel_download("222", 5, 6), "slot B caller is still active");
+            drop((flight_a, flight_b));
+        }
+
+        // 4. Late completion of an abandoned flight does not remove a newer flight.
+        {
+            let mut first = tg.join_file_flight("111", 0, 7, 8);
+            let shared = first.shared_cancel();
+            let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let first_task = first.run_leader(move || async move {
+                let _ = parked_tx.send(());
+                let _ = release_rx.await;
+                Ok("files/old.mp4".to_owned())
+            });
+            let canceller = async {
+                let _ = parked_rx.await;
+                // Cancel the only caller of `first`; select! calls `abandon()`,
+                // flipping `shared` and removing `first` from `file_flights`
+                // while `work` is still running.
+                assert!(tg.cancel_download("111", 7, 8));
+                shared.cancelled().await;
+                let second = tg.join_file_flight("111", 0, 7, 8);
+                assert!(second.is_leader(), "newer request must start a fresh flight");
+                let _ = release_tx.send(());
+                second
+            };
+            let (first_res, second) = tokio::join!(first_task, canceller);
+            assert_eq!(first_res.unwrap_err().code, "CANCELLED");
+            // `first` completed late and called `remove_file_flight`, which must
+            // NOT have removed `second`.
+            assert!(
+                tg.cancel_download("111", 7, 8),
+                "newer flight must remain registered after old flight's late completion"
+            );
+            drop(second);
+        }
+
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5562,7 +5682,7 @@ mod read_outbox_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn avatar_serves_cached_file_for_sleeping_slot_without_waking() {
-        let dir = std::env::temp_dir().join(format!("oxigram-avatar-lazy-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-avatar-lazy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let data = dir.join("data");
         let cache = dir.join("cache");
@@ -5616,10 +5736,10 @@ mod read_outbox_tests {
 
     #[test]
     fn persist_messages_around_is_non_destructive_and_preserves_local_state() {
-        let dir = std::env::temp_dir().join(format!("oxigram-around-db-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-around-db-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::store::open(dir.join("oxigram.db")).unwrap();
+        let db = crate::store::open(dir.join("kyus.db")).unwrap();
         let mut conn = db.lock().unwrap();
 
         let mut deleted_row = base_cached_row(42, 5);
@@ -5648,6 +5768,313 @@ mod read_outbox_tests {
 
         drop(conn);
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod dialog_cursor_tests {
+    use super::{load_dialogs_with_cursor, quote_previews};
+    use crate::store::chats::{self as cache, DialogRow, MessageRow};
+    use crate::tg::{DialogCursor, DialogCursorState, Telegram};
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("kyus-dialog-cursor-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_dialog(id: i64, title: &str) -> DialogRow {
+        DialogRow {
+            id,
+            kind: "user".into(),
+            title: title.into(),
+            last_text: "hi".into(),
+            last_date: 100 + id,
+            last_outgoing: false,
+            last_id: 1,
+            unread: 0,
+            pinned: false,
+            local_pin_order: 0,
+            archived: false,
+            photo_id: None,
+            read_outbox: 0,
+            unread_reactions: 0,
+            muted: false,
+            contact: true,
+            bot: false,
+            presence: None,
+        }
+    }
+
+    fn init_cursor(
+        tg: &Telegram,
+        handles: &crate::tg::Handles,
+        reset: bool,
+    ) -> std::sync::Arc<tokio::sync::Mutex<DialogCursor>> {
+        let client = handles.client.clone();
+        tg.get_or_init_dialog_cursor(&handles.slot, handles.generation, reset, |dialog_gen| {
+            DialogCursor {
+                state: DialogCursorState::Active {
+                    iter: client.iter_dialogs(),
+                    seen: Default::default(),
+                    preserve_removed: false,
+                    unlimited_pins: false,
+                },
+                loaded: 0,
+                generation: dialog_gen,
+            }
+        })
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_list_transitions_to_done_and_repeated_done_preserves_state() {
+        let dir = temp_dir("empty-done");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let handles = tg.test_seed_connected_slot("111", 111).await;
+
+        let cursor_arc = init_cursor(&tg, &handles, true);
+        let page1 = load_dialogs_with_cursor(&tg, &handles.db, "111", cursor_arc.clone(), |_, _| {
+            Box::pin(async { Ok((Vec::new(), true)) })
+        })
+        .await
+        .unwrap();
+        assert!(page1.done);
+        assert_eq!(page1.start, 0);
+        assert!(page1.dialogs.is_empty());
+        assert!(matches!(cursor_arc.lock().await.state, DialogCursorState::Done));
+
+        // Repeated call without reset returns Done immediately without calling fetch_page.
+        let cursor_same = init_cursor(&tg, &handles, false);
+        assert!(std::sync::Arc::ptr_eq(&cursor_arc, &cursor_same));
+        let page2 = load_dialogs_with_cursor(&tg, &handles.db, "111", cursor_same, |_, _| {
+            Box::pin(async { panic!("Done cursor must not invoke fetch_page") })
+        })
+        .await
+        .unwrap();
+        assert!(page2.done);
+        assert_eq!(page2.start, 0);
+        assert_eq!(page2.resync_id, page1.resync_id);
+        assert!(page2.dialogs.is_empty());
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multipage_completion_frees_seen_and_repeated_done_keeps_rows() {
+        let dir = temp_dir("multipage-done");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let handles = tg.test_seed_connected_slot("111", 111).await;
+
+        let cursor_arc = init_cursor(&tg, &handles, true);
+        let p1 = load_dialogs_with_cursor(&tg, &handles.db, "111", cursor_arc.clone(), |_, _| {
+            Box::pin(async { Ok((vec![sample_dialog(1, "Alice"), sample_dialog(2, "Bob")], false)) })
+        })
+        .await
+        .unwrap();
+        assert!(!p1.done);
+        assert_eq!(p1.start, 0);
+        {
+            let guard = cursor_arc.lock().await;
+            assert_eq!(guard.loaded, 2);
+            match &guard.state {
+                DialogCursorState::Active { seen, .. } => assert_eq!(seen.len(), 2),
+                DialogCursorState::Done => panic!("expected Active state after page 1"),
+            }
+        }
+
+        let p2 = load_dialogs_with_cursor(&tg, &handles.db, "111", cursor_arc.clone(), |_, _| {
+            Box::pin(async { Ok((vec![sample_dialog(3, "Carol")], true)) })
+        })
+        .await
+        .unwrap();
+        assert!(p2.done);
+        assert_eq!(p2.start, 2);
+        assert_eq!(p2.resync_id, p1.resync_id);
+        assert!(
+            matches!(cursor_arc.lock().await.state, DialogCursorState::Done),
+            "completed cursor must drop DialogIter and seen HashSet"
+        );
+
+        // Repeated done call must NOT reconcile with empty seen or wipe rows.
+        let p3 = load_dialogs_with_cursor(&tg, &handles.db, "111", cursor_arc.clone(), |_, _| {
+            Box::pin(async { panic!("Done cursor must not re-fetch") })
+        })
+        .await
+        .unwrap();
+        assert!(p3.done);
+        assert_eq!(p3.start, 3);
+        assert_eq!(p3.resync_id, p1.resync_id);
+        assert!(p3.dialogs.is_empty());
+
+        let persisted = super::with_db(&handles.db, |conn| cache::load_dialogs(conn)).unwrap();
+        assert_eq!(persisted.len(), 3, "existing rows must remain intact on repeated done");
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn db_write_failure_forgets_cursor_so_reset_restarts_cleanly() {
+        let dir = temp_dir("db-failure");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let handles = tg.test_seed_connected_slot("111", 111).await;
+
+        let cursor_arc = init_cursor(&tg, &handles, true);
+        // Break the `dialogs` table so save_dialogs_generation_page fails.
+        handles
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE dialogs RENAME TO dialogs_broken;")
+            .unwrap();
+
+        let Err(err) = load_dialogs_with_cursor(&tg, &handles.db, "111", cursor_arc, |_, _| {
+            Box::pin(async { Ok((vec![sample_dialog(1, "Alice")], false)) })
+        })
+        .await
+        else {
+            panic!("DB failure must return error");
+        };
+        assert_eq!(err.code, "STORAGE");
+        assert!(
+            !tg.dialog_cursor.lock().unwrap().contains_key("111"),
+            "DB write failure must forget the cursor"
+        );
+
+        // Restore table and start a fresh reset cursor.
+        handles
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE dialogs_broken RENAME TO dialogs;")
+            .unwrap();
+        let fresh = init_cursor(&tg, &handles, true);
+        let page = load_dialogs_with_cursor(&tg, &handles.db, "111", fresh, |_, _| {
+            Box::pin(async { Ok((vec![sample_dialog(1, "Alice")], true)) })
+        })
+        .await
+        .unwrap();
+        assert!(page.done);
+        assert_eq!(page.start, 0);
+        assert_eq!(page.dialogs.len(), 1);
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn late_page_after_cursor_reset_is_superseded() {
+        let dir = temp_dir("late-reset");
+        let tg = std::sync::Arc::new(Telegram::new(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache"),
+        ));
+        let handles = std::sync::Arc::new(tg.test_seed_connected_slot("111", 111).await);
+
+        let old_cursor = init_cursor(&tg, &handles, true);
+        let tg_clone = std::sync::Arc::clone(&tg);
+        let handles_clone = std::sync::Arc::clone(&handles);
+        let Err(err) = load_dialogs_with_cursor(&tg, &handles.db, "111", old_cursor, move |_, _| {
+            Box::pin(async move {
+                // Simulate a concurrent reset replacing the slot's cursor in the map.
+                let _new_cursor = init_cursor(&tg_clone, &handles_clone, true);
+                Ok((vec![sample_dialog(99, "Stale")], true))
+            })
+        })
+        .await
+        else {
+            panic!("late page after reset must be superseded");
+        };
+        assert_eq!(err.code, "DIALOGS_SUPERSEDED");
+        let persisted = super::with_db(&handles.db, |conn| cache::load_dialogs(conn)).unwrap();
+        assert!(persisted.is_empty(), "superseded page must not write to DB");
+
+        drop(handles);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_slots_keep_independent_dialog_cursors() {
+        let dir = temp_dir("two-slots");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let h1 = tg.test_seed_connected_slot("111", 111).await;
+        let h2 = tg.test_seed_connected_slot("222", 222).await;
+
+        let c1 = init_cursor(&tg, &h1, true);
+        let c2 = init_cursor(&tg, &h2, true);
+
+        let p1 = load_dialogs_with_cursor(&tg, &h1.db, "111", c1.clone(), |_, _| {
+            Box::pin(async { Ok((vec![sample_dialog(1, "One")], true)) })
+        })
+        .await
+        .unwrap();
+        let p2 = load_dialogs_with_cursor(&tg, &h2.db, "222", c2.clone(), |_, _| {
+            Box::pin(async { Ok((vec![sample_dialog(2, "Two")], false)) })
+        })
+        .await
+        .unwrap();
+
+        assert!(p1.done);
+        assert!(!p2.done);
+        assert_ne!(p1.resync_id, p2.resync_id);
+        assert!(matches!(c1.lock().await.state, DialogCursorState::Done));
+        assert!(matches!(c2.lock().await.state, DialogCursorState::Active { .. }));
+
+        // Quote previews via chats::quote_previews on a seeded slot also works cleanly.
+        {
+            let mut conn = h1.db.lock().unwrap();
+            cache::save_messages(
+                &mut conn,
+                &[MessageRow {
+                    id: 10,
+                    peer_id: 1,
+                    sender_id: Some(111),
+                    sender_name: "Alice".into(),
+                    date: 1000,
+                    text: "hello\nquote".into(),
+                    kind: "text".into(),
+                    outgoing: true,
+                    edited: false,
+                    image_w: 0,
+                    image_h: 0,
+                    file_name: String::new(),
+                    file_size: 0,
+                    playable: false,
+                    duration: 0,
+                    grouped_id: None,
+                    reactions: Vec::new(),
+                    reply_to_id: None,
+                    entities: Vec::new(),
+                    web: None,
+                    deleted: false,
+                    deleted_at: None,
+                    media_path: None,
+                    ephemeral: false,
+                    stripped: None,
+                    fwd_name: String::new(),
+                    fwd_date: 0,
+                    poll: None,
+                    comments: false,
+                    replies_count: 0,
+                    invert_media: false,
+                    forwards: 0,
+                }],
+            )
+            .unwrap();
+        }
+        let empty = quote_previews(&tg, Some("111"), 1, Vec::new()).await.unwrap();
+        assert!(empty.is_empty());
+        let previews = quote_previews(&tg, Some("111"), 1, vec![10]).await.unwrap();
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].text, "hello quote");
+
+        drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

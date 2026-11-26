@@ -1,18 +1,18 @@
-# Руководство по внедрению дизайна **v6 `oxigram-glass` (Authentic OriginOS 7 Crystal Fluid Glass)** в Oxigram (`Tauri v2 + WebView2 + Svelte 5`)
+# Руководство по внедрению дизайна **v6 `kyus-glass` (Authentic OriginOS 7 Crystal Fluid Glass)** в kyus (`Tauri v2 + WebView2 + Svelte 5`)
 
 > **Статус:** Финальная архитектурная спецификация v6 для команды разработки (синтез 5 исследованных реализаций Liquid Glass + аутентичная кристальная калибровка OriginOS 7 + система ColorOS 17 × iOS 27 + универсальная пружинная физика `spring.ts` и настройки «Визуальная текстура»).  
 > **Интерактивный прототип:** [`mockup.html`](./mockup.html) (автономный, открывается в любом современном Chromium-браузере без сборки).  
-> **Живой стенд приложения:** `npm --prefix oxigram run dev` → `http://127.0.0.1:1420/demo/` (сцены `?scene=chat|context|menu|light|contacts|list|typing`).
+> **Живой стенд приложения:** `npm --prefix kyus run dev` → `http://127.0.0.1:1420/demo/` (сцены `?scene=chat|context|menu|light|contacts|list|typing`).
 
 ---
 
 ## 1. Синтез ColorOS 17 × OriginOS 7 × iOS 27 и сравнение 5 изученных репозиториев
 
-Oxigram — настольный Telegram-клиент для ежедневной работы (`Operate Mode`), ограниченный жёстким бюджетом WebView2 (`--in-process-gpu`, один renderer-процесс, V8-лимит `512 MB` в [`src-tauri/tauri.conf.json:25`](../../src-tauri/tauri.conf.json#L25)). Архитектура **v6 `oxigram-glass`** объединяет физически корректную кристальную оптику кромки (`1.0×` Snell-линзы с `maxShift = 28` и `stdDeviation = 1.0` + бесконечное разрешение векторных CSS-кантов), универсальную подпружиненную кинетику и визуальные паттерны трёх ОС.
+kyus — настольный Telegram-клиент для ежедневной работы (`Operate Mode`), ограниченный жёстким бюджетом WebView2 (`--in-process-gpu`, один renderer-процесс, V8-лимит `512 MB` в [`src-tauri/tauri.conf.json:25`](../../src-tauri/tauri.conf.json#L25)). Архитектура **v6 `kyus-glass`** объединяет физически корректную кристальную оптику кромки (`1.0×` Snell-линзы с `maxShift = 28` и `stdDeviation = 1.0` + бесконечное разрешение векторных CSS-кантов), универсальную подпружиненную кинетику и визуальные паттерны трёх ОС.
 
 ### Сравнение 5 исследованных реализаций Liquid Glass
 
-| Репозиторий | Технология рендеринга | Ключевая оптика и физика | Работа поверх живого скролла DOM | Стоимость GPU/RAM в WebView2 | Вердикт для `oxigram-glass` |
+| Репозиторий | Технология рендеринга | Ключевая оптика и физика | Работа поверх живого скролла DOM | Стоимость GPU/RAM в WebView2 | Вердикт для `kyus-glass` |
 | --- | --- | --- | --- | --- | --- |
 | **`shayann07/liquidglass`** | `engine="html"`: Chromium `backdrop-filter: url(#svg)` + `2D canvas` (`engine="canvas"`: CanvasKit SkSL) | Inward rest map (`band ≈ 0.6*R`, 0 outward sampling), `mapScale`, `Blur → Displacement`, Blinn-Phong + Schlick Fresnel | **Да (нативно)** в Chromium/WebView2 (`engine="html"`) | Минимальная: запекание 1 раз на resize (`<= 180k px`, `180ms` debounce), 0 JS-работы при скролле | **Взято за основу** `engine="html"`, inward rest map, `mapScale`, `detectLensing()`. **Отказались** от `canvaskit.wasm` (`7.3 МБ`) и (в v5) от растрового `rimCanvas` в пользу CSS-вектора. |
 | **`aggarwal-h/liquikit`** | Chromium `backdrop-filter: url(#svg)` (`userSpaceOnUse`) + PNG light overlay + `GlassScope` | **At-Rest / In-Use** (`0` SVG-фильтров в покое), 3-канальная RGB-дисперсия (`feColorMatrix` + `feComposite`), `useSquish` (`STIFFNESS=240`, `DAMPING=17`, сохранение площади) | **Да (нативно)** в Chromium/WebView2 | Очень низкая: `0` lens-проходов в покое, LRU-кэш, 3-slice/snapping | **Взято:** `At-Rest / In-Use`, `userSpaceOnUse`, 3-канальная дисперсия для hero-акцентов (`ContextMenu` / `Orb`), `use:squish` + `BackdropRoot`-аудит. |
@@ -43,7 +43,7 @@ Oxigram — настольный Telegram-клиент для ежедневно
 
 ### Как открыть интерактивный макет и живой стенд `/demo/`
 1. **Интерактивный макет v6:** откройте [`mockup.html`](./mockup.html) в Chrome/Edge. Настройки **«Визуальная текстура»** (через `Drawer → Настройки`) и панель **Lab** синхронизированы двусторонне и позволяют переключать `Dark`/`Light`, `Высококачественные текстуры`, `Реалистичный | Естественный | Мягкий`, `Светится при касании`, `Aurora | Amber Wave`, рельс `76px` и `prefers-reduced-motion`.
-2. **Живой стенд Oxigram (`/demo/`):** `npm --prefix oxigram run dev` → `http://127.0.0.1:1420/demo/?scene=chat` (работает на моках `@tauri-apps/api/mocks` без Rust/Tauri).
+2. **Живой стенд kyus (`/demo/`):** `npm --prefix kyus run dev` → `http://127.0.0.1:1420/demo/?scene=chat` (работает на моках `@tauri-apps/api/mocks` без Rust/Tauri).
 
 ---
 
@@ -780,7 +780,7 @@ export function squish(node: HTMLElement, initialOpts: SquishOptions = {}) {
 
 ---
 
-## 5. Покомпонентный план внедрения в `oxigram/src/`
+## 5. Покомпонентный план внедрения в `kyus/src/`
 
 ### 5.1. Shell (`Main.svelte`, `DialogList.svelte`, `Contacts.svelte`, `Login.svelte`, `Keys.svelte`, `Card.svelte`, `App.svelte`)
 - **[`src/views/Main.svelte`](../../src/views/Main.svelte):**
@@ -822,7 +822,7 @@ export function squish(node: HTMLElement, initialOpts: SquishOptions = {}) {
 
 ## 6. Полный аудит Unslop (U1–U25 + unslop 13/14) и разбор 6 скриншотов
 
-| Код | Область / `file:line` | Было (Slop / Баг) | Решение v6 `oxigram-glass` | Что сохранено (Real-State) |
+| Код | Область / `file:line` | Было (Slop / Баг) | Решение v6 `kyus-glass` | Что сохранено (Real-State) |
 | --- | --- | --- | --- | --- |
 | **U1–U3** | [`src/app.css:116`](../../src/app.css#L116), `theme` | Тёмный хардкод скроллбара `#2f3b4a`; плоская или `52%` непрозрачная заливка, убивавшая преломление | `--scrollbar-thumb` + нейтральный обсидиановый `--chat-bg` (`#07080B` / `#13151B`) со светящимися волнами + кристальная заливка `0.065` / `0.34` | 16 hex-токенов Слой 1 (`themeSurfaces.test.ts` 58/58) |
 | **U4–U6** | [`Main.svelte:1771,1833`](../../src/views/Main.svelte#L1771) | Жёсткая `border-right` сайдбара; клиппинг `Drawer`; `DOCK_MIN_WINDOW = 1200` | Инсет-карточка `296px`, каскадный `Drawer` (`18ms` шаг, `x=12px`) с карточкой кэша, 7 иконками и экраном «Визуальная текстура», dock `>= 1360px` | Ресайз `.grip` и сохранение `SIDEBAR_KEY` |
@@ -865,7 +865,7 @@ export function squish(node: HTMLElement, initialOpts: SquishOptions = {}) {
 | [`src/lib/voiceRecorder.dom.test.ts`](../../src/lib/voiceRecorder.dom.test.ts) | Жизненный цикл `MediaRecorder`, `onstop`-гонка, отключение пульса | Волна `24` полос работает только через `scaleY()` при активном движении |
 
 ### 5 фаз внедрения
-1. **Фаза 1 — Токены, «Визуальная текстура» и движок `oxigram-glass`:** обновить [`src/app.css`](../../src/app.css) (Слой 1 + Слой 2 с `0.065`/`0.34` и `#07080B`/`#13151B`), создать `src/lib/liquidGlass/` (`optics.ts` с `maxShift = 28` / `stdDeviation = 1.0`, `spring.ts`, `GlassSurface.svelte`) и авто-переключение `data-hq="off"`.
+1. **Фаза 1 — Токены, «Визуальная текстура» и движок `kyus-glass`:** обновить [`src/app.css`](../../src/app.css) (Слой 1 + Слой 2 с `0.065`/`0.34` и `#07080B`/`#13151B`), создать `src/lib/liquidGlass/` (`optics.ts` с `maxShift = 28` / `stdDeviation = 1.0`, `spring.ts`, `GlassSurface.svelte`) и авто-переключение `data-hq="off"`.
 2. **Фаза 2 — Shell:** обновить инсет-сайдбар `296px` (фикс `Работа 3`), `1360px` dock-порог и каскадный `Drawer` (`18ms` шаг, `x=12px`, экран «Визуальная текстура») в [`Main.svelte`](../../src/views/Main.svelte), `#dialog-active-pill`, `#folder-pill` и контраст `.unread.quiet` в [`DialogList.svelte`](../../src/views/DialogList.svelte).
 3. **Фаза 3 — Chat & Media:** единый хедер + встроенный кристальный поиск + `mask-image`, отстыкованный композер + Orb с rubber-band drag pull, безкоробочный `RoundVideo`, `.to-bottom`, спойлер, `poll.ts` (largest-remainder), чистка `InfoPanel` + `#info-pill` и 24-полосый `VoiceRecorder`.
 4. **Фаза 4 — Overlays:** 2-капсульный `ContextMenu` (с 3-канальной дисперсией в `Реалистичный`), необрезаемый `EmojiPicker` с поиском и `#emoji-pill`, `SendFiles` (`aria-modal` + `trapTab`), Fluid Cloud Island `Toast` и `--scrim`.
@@ -874,12 +874,12 @@ export function squish(node: HTMLElement, initialOpts: SquishOptions = {}) {
 ### Команды проверки
 ```bash
 # 1. Unit, DOM и styleCheck-тесты (themeSurfaces 58/58, chatBackground, reducedMotion, voiceRecorder)
-npm --prefix oxigram test
+npm --prefix kyus test
 
 # 2. Проверка типов TypeScript и Svelte
-npm --prefix oxigram run check
+npm --prefix kyus run check
 
 # 3. Живой визуальный предпросмотр (/demo/)
-npm --prefix oxigram run dev
+npm --prefix kyus run dev
 ```
 После запуска `dev`-сервера проверить сцены: `?scene=chat`, `?scene=light`, `?scene=context`, `?scene=list`, `?scene=contacts`, `?scene=typing`, `?scene=menu`.

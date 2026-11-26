@@ -19,7 +19,7 @@ type StoredWindowState = Partial<Rect> & {
   scale?: number;
 };
 
-const STORAGE_PREFIX = "oxigram.win.";
+const STORAGE_PREFIX = "kyus.win.";
 const RESIZE_DIRS: readonly ResizeDir[] = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
 const DEFAULT_MIN_WIDTH = 280;
 const DEFAULT_MIN_HEIGHT = 180;

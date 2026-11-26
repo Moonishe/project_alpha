@@ -11,7 +11,7 @@
   import { saveSettings, settings } from "./settings.svelte";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
-  import { liquidGlass, squish } from "./liquidGlass";
+  import { squish } from "./liquidGlass";
 
   let {
     files,
@@ -97,6 +97,17 @@
   /** Telegram's limit for a photo; larger pictures go as files. */
   const PHOTO_MAX = 10 * 1024 * 1024;
 
+  function formatExtLabel(file: File): string {
+    if (file.type === "image/jpeg") return "JPG";
+    const dot = file.name.lastIndexOf(".");
+    if (dot > 0 && dot < file.name.length - 1) {
+      const ext = file.name.slice(dot + 1).replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+      if (ext) return ext.slice(0, 5);
+    }
+    const subtype = file.type.split("/")[1]?.split("+")[0]?.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+    return (subtype || "FILE").slice(0, 5);
+  }
+
   const pictures = $derived(files.filter((file) => PHOTO_TYPES.has(file.type) && file.size <= PHOTO_MAX));
   let asPhoto = $state(settings.sendImagesCompressed);
   let caption = $state("");
@@ -111,6 +122,7 @@
 
   const MAX_CONCURRENT = 2;
   const MAX_CACHE_PER_FILE = 12;
+  const MAX_TOTAL_CACHE_BYTES = 24 * 1024 * 1024;
   type JobPriority = 3 | 2 | 1;
   const PRIORITY_SUBMIT: JobPriority = 3;
   const PRIORITY_PREVIEW: JobPriority = 2;
@@ -124,6 +136,17 @@
     cancel: () => void;
   };
 
+  type CachedReencode = {
+    result: ReencodeResult;
+    bytes: number;
+    seq: number;
+  };
+
+  type InFlightReencode = {
+    token: symbol;
+    promise: Promise<ReencodeResult>;
+  };
+
   let unmounted = false;
   let previewGen = 0;
   let estimatorGen = 0;
@@ -131,9 +154,11 @@
   let jobSeq = 0;
   const heavyQueue: QueuedJob[] = [];
 
-  const reencodeCache = new WeakMap<File, Map<string, ReencodeResult>>();
+  const reencodeCache = new WeakMap<File, Map<string, CachedReencode>>();
   const cachedFiles = new Set<File>();
-  const inFlightReencodes = new WeakMap<File, Map<string, Promise<ReencodeResult>>>();
+  let totalCacheBytes = 0;
+  let cacheOrderSeq = 0;
+  const inFlightReencodes = new WeakMap<File, Map<string, InFlightReencode>>();
   const inFlightFiles = new Set<File>();
 
   function purgeCancelledJobs() {
@@ -218,8 +243,74 @@
     return `${clampedQuality}:${flipHorizontal ? 1 : 0}:${rot}:${maxSide}`;
   }
 
+  function cachedEntryBytes(result: ReencodeResult): number {
+    return Math.max(0, result.compressedBytes || result.file.size);
+  }
+
+  function getActiveVariantKeys(): Map<File, Set<string>> {
+    const active = new Map<File, Set<string>>();
+    const sendAsPhoto = asPhoto && pictures.length > 0;
+    for (let i = 0; i < files.length; i += 1) {
+      const f = files[i];
+      if (!isPictureFile(f)) continue;
+      const rot = rotations[i] ?? 0;
+      const flip = Boolean(flipped[i]);
+      if (!sendAsPhoto && rot === 0 && !flip) continue;
+      const key = reencodeKey(sendAsPhoto ? jpegQuality : 100, flip, rot, DEFAULT_MAX_SIDE);
+      let set = active.get(f);
+      if (!set) {
+        set = new Set();
+        active.set(f, set);
+      }
+      set.add(key);
+    }
+    return active;
+  }
+
   function getCachedReencode(file: File, key: string): ReencodeResult | undefined {
-    return reencodeCache.get(file)?.get(key);
+    const map = reencodeCache.get(file);
+    const entry = map?.get(key);
+    if (!entry || !map) return undefined;
+    entry.seq = ++cacheOrderSeq;
+    map.delete(key);
+    map.set(key, entry);
+    return entry.result;
+  }
+
+  function evictExcessCacheBytes(preserveFile: File, preserveKey: string) {
+    if (totalCacheBytes <= MAX_TOTAL_CACHE_BYTES) return;
+    const activeKeys = getActiveVariantKeys();
+    while (totalCacheBytes > MAX_TOTAL_CACHE_BYTES) {
+      let oldestFile: File | null = null;
+      let oldestKey: string | null = null;
+      let oldestSeq = Infinity;
+      let oldestBytes = 0;
+
+      for (const f of cachedFiles) {
+        const map = reencodeCache.get(f);
+        if (!map) continue;
+        const activeForFile = activeKeys.get(f);
+        for (const [k, entry] of map) {
+          if (f === preserveFile && k === preserveKey) continue;
+          if (activeForFile?.has(k)) continue;
+          if (entry.seq < oldestSeq) {
+            oldestSeq = entry.seq;
+            oldestFile = f;
+            oldestKey = k;
+            oldestBytes = entry.bytes;
+          }
+        }
+      }
+
+      if (!oldestFile || oldestKey === null) break;
+      const targetMap = reencodeCache.get(oldestFile);
+      targetMap?.delete(oldestKey);
+      totalCacheBytes = Math.max(0, totalCacheBytes - oldestBytes);
+      if (targetMap && targetMap.size === 0) {
+        reencodeCache.delete(oldestFile);
+        cachedFiles.delete(oldestFile);
+      }
+    }
   }
 
   function setCachedReencode(file: File, key: string, result: ReencodeResult) {
@@ -230,17 +321,40 @@
       reencodeCache.set(file, map);
       cachedFiles.add(file);
     }
-    if (map.has(key)) {
+    const existing = map.get(key);
+    if (existing) {
+      totalCacheBytes = Math.max(0, totalCacheBytes - existing.bytes);
       map.delete(key);
     } else if (map.size >= MAX_CACHE_PER_FILE) {
-      const oldestKey = map.keys().next().value;
-      if (oldestKey !== undefined) map.delete(oldestKey);
+      const activeForFile = getActiveVariantKeys().get(file);
+      let evictKey: string | undefined;
+      for (const k of map.keys()) {
+        if (!activeForFile?.has(k)) {
+          evictKey = k;
+          break;
+        }
+      }
+      if (evictKey === undefined) evictKey = map.keys().next().value;
+      if (evictKey !== undefined) {
+        const evicted = map.get(evictKey);
+        if (evicted) totalCacheBytes = Math.max(0, totalCacheBytes - evicted.bytes);
+        map.delete(evictKey);
+      }
     }
-    map.set(key, result);
+    const bytes = cachedEntryBytes(result);
+    map.set(key, { result, bytes, seq: ++cacheOrderSeq });
+    totalCacheBytes += bytes;
+    evictExcessCacheBytes(file, key);
   }
 
   function clearFileCache(file: File) {
-    reencodeCache.get(file)?.clear();
+    const map = reencodeCache.get(file);
+    if (map) {
+      for (const entry of map.values()) {
+        totalCacheBytes = Math.max(0, totalCacheBytes - entry.bytes);
+      }
+      map.clear();
+    }
     reencodeCache.delete(file);
     cachedFiles.delete(file);
     inFlightReencodes.get(file)?.clear();
@@ -254,6 +368,7 @@
       reencodeCache.delete(file);
     }
     cachedFiles.clear();
+    totalCacheBytes = 0;
     for (const file of inFlightFiles) {
       inFlightReencodes.get(file)?.clear();
       inFlightReencodes.delete(file);
@@ -280,7 +395,7 @@
 
     const existingFlight = inFlightReencodes.get(file)?.get(key);
     if (existingFlight) {
-      const res = await existingFlight;
+      const res = await existingFlight.promise;
       return isCancelled() ? undefined : res;
     }
 
@@ -289,15 +404,18 @@
       if (cachedNow) return cachedNow;
 
       const flightNow = inFlightReencodes.get(file)?.get(key);
-      if (flightNow) return flightNow;
+      if (flightNow) return flightNow.promise;
 
-      const work = reencodeImageFile(file, {
+      const token = Symbol("reencode");
+      const promise = reencodeImageFile(file, {
         quality: opts.quality,
         flipHorizontal: opts.flipHorizontal,
         rotateDeg: opts.rotateDeg,
         maxSide,
       }).then((res) => {
-        setCachedReencode(file, key, res);
+        if (!unmounted && inFlightReencodes.get(file)?.get(key)?.token === token) {
+          setCachedReencode(file, key, res);
+        }
         return res;
       });
 
@@ -307,13 +425,13 @@
         inFlightReencodes.set(file, flightMap);
         inFlightFiles.add(file);
       }
-      flightMap.set(key, work);
+      flightMap.set(key, { token, promise });
 
       try {
-        return await work;
+        return await promise;
       } finally {
         const curMap = inFlightReencodes.get(file);
-        if (curMap?.get(key) === work) {
+        if (curMap?.get(key)?.token === token) {
           curMap.delete(key);
           if (curMap.size === 0) {
             inFlightReencodes.delete(file);
@@ -678,20 +796,19 @@
 <div class="sendfiles">
   <div class="backdrop" onclick={onclose} role="presentation"></div>
   <div
-    class="sendbox glass-panel"
+    class="sendbox glass-panel-static"
     role="dialog"
     aria-modal="true"
     aria-label={title}
     tabindex="-1"
     bind:this={box}
     use:floatingWindow={{ key: "send-files", minWidth: 380, minHeight: 320 }}
-    use:liquidGlass={{ radius: 22, tier: "panel" }}
   >
     <header class="send-head">
       <h2>{title}</h2>
       <button
         type="button"
-        class="close-btn"
+        class="sheet-close-btn"
         aria-label="Закрыть"
         onclick={onclose}
         use:squish={{ dragPull: true, scale: 0.94 }}
@@ -714,13 +831,23 @@
             />
           {:else}
             <span class="icon" aria-hidden="true">
-              <Icon name="file" size={20} />
+              <Icon name="file" size={20} tone="solid" />
             </span>
           {/if}
           {#if !previews[origIndex] || !asPhoto}
             <span class="meta">
               <span class="name">{file.name || "Файл"}</span>
               <span class="size">{formatFileSize(file.size)}</span>
+            </span>
+          {/if}
+          {#if files.length > 1 || (previews[origIndex] && asPhoto)}
+            <span class="item-pills" aria-hidden="true">
+              {#if files.length > 1}
+                <span class="item-pill order">#{pos + 1}</span>
+              {/if}
+              {#if previews[origIndex] && asPhoto}
+                <span class="item-pill info">{formatExtLabel(file)} · {formatFileSize(file.size)}</span>
+              {/if}
             </span>
           {/if}
           <div class="item-actions">
@@ -788,7 +915,7 @@
     </div>
 
     {#if pictures.length > 0}
-      <div class="compression-card glass-surface">
+      <div class="compression-card">
         <div class="compression-seg" role="radiogroup" aria-label="Режим отправки изображений">
           <button
             type="button"
@@ -921,7 +1048,7 @@
     max-height: 100%;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
     padding: 20px;
     border-radius: var(--radius-sheet, 22px);
     font-size: calc(14.5px * var(--text-scale, var(--scale, 1)));
@@ -958,27 +1085,6 @@
     font-weight: 600;
   }
 
-  .close-btn {
-    flex: none;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: none;
-    border-radius: var(--radius-pill, 9999px);
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-    transition: background-color 140ms ease, color 140ms ease;
-  }
-
-  .close-btn:hover {
-    background: var(--bg-hover);
-    color: var(--text);
-  }
-
   .items {
     min-height: 0;
     display: flex;
@@ -988,9 +1094,32 @@
   }
 
   .item {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 12px;
+  }
+
+  .item-pills {
+    position: absolute;
+    left: 6px;
+    bottom: 6px;
+    z-index: 2;
+    display: inline-flex;
+    gap: 4px;
+    pointer-events: none;
+  }
+
+  .item-pill {
+    background: rgb(10 14 22 / 78%);
+    color: #f4f7fb;
+    border: 1px solid rgb(255 255 255 / 16%);
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 6px;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
   }
 
   .remove {
@@ -1055,8 +1184,8 @@
   }
 
   .item-icon-btn {
-    width: 30px;
-    height: 30px;
+    width: 32px;
+    height: 32px;
     padding: 0;
     display: inline-flex;
     align-items: center;
@@ -1085,10 +1214,11 @@
   }
 
   .flip-btn {
+    min-height: 32px;
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 5px 9px;
+    padding: 0 10px;
     border-radius: 999px;
     border: 1px solid var(--contour-edge);
     background: var(--bg-input);
@@ -1096,6 +1226,10 @@
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
     transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .flip-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
   }
 
   .flip-btn.active {
@@ -1110,6 +1244,9 @@
     gap: 10px;
     padding: 10px 12px;
     border-radius: 14px;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.30));
     box-shadow:
       inset 0 1px 0.5px var(--contour-top),
       inset 0 0 0 1px var(--contour-edge);
@@ -1289,12 +1426,82 @@
     color: var(--accent-text);
   }
 
+  .primary:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+
+  :global(:root[data-theme="light"]) .compression-seg {
+    background: rgb(15 23 42 / 6%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 2px rgb(15 23 42 / 8%);
+  }
+
+  :global(:root[data-theme="light"]) .seg-btn:hover:not(.active) {
+    color: var(--text);
+    background: rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .compression-card {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 82%) 0%, rgb(255 255 255 / 64%) 100%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 94%),
+      inset 0 0 0 1px rgb(15 23 42 / 10%),
+      0 2px 8px rgb(15 23 42 / 5%);
+  }
+
+  :global(:root[data-theme="light"]) .seg-btn.active {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
+      color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 92%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 96%),
+      0 1px 3px rgb(15 23 42 / 10%);
+    color: var(--text);
+  }
+
+  :global(:root[data-theme="light"]) .quality-box {
+    background: rgb(255 255 255 / 72%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .item-icon-btn,
+  :global(:root[data-theme="light"]) .flip-btn {
+    background: rgb(255 255 255 / 80%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .item-icon-btn:hover:not(:disabled),
+  :global(:root[data-theme="light"]) .flip-btn:hover:not(:disabled) {
+    background: rgb(255 255 255 / 96%);
+    border-color: rgb(15 23 42 / 18%);
+  }
+
+  :global(:root[data-theme="light"]) .item-icon-btn.active,
+  :global(:root[data-theme="light"]) .flip-btn.active {
+    background: color-mix(in srgb, var(--accent) 14%, rgb(255 255 255 / 92%));
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  :global(:root[data-theme="light"]) .primary:hover:not(:disabled) {
+    filter: brightness(0.95);
+  }
+
   @media (prefers-reduced-motion: reduce) {
-    .close-btn,
+    .backdrop,
+    .sendbox {
+      animation: none;
+    }
+
     .remove,
     .item img,
     .item.photo img,
-    .item-icon-btn {
+    .item-icon-btn,
+    .flip-btn,
+    .seg-btn {
       transition: none;
     }
   }

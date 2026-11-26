@@ -16,6 +16,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  localStorage.removeItem("kyus.settings");
   document.documentElement.removeAttribute("style");
   delete document.documentElement.dataset.theme;
 });
@@ -27,22 +28,39 @@ it("sends the final accent during a drag and updates shape and light mode", asyn
   syncDesktopAppearance(root, "gear");
   root.style.setProperty("--accent", "#a78bfa");
   root.dataset.theme = "light";
-  syncDesktopAppearance(root, "flight");
+  syncDesktopAppearance(root, "nothing");
   await vi.advanceTimersByTimeAsync(120);
   expect(invoke).toHaveBeenCalledExactlyOnceWith("set_desktop_appearance", {
-    accent: "#a78bfa", light: true, icon: "flight",
+    accent: "#a78bfa", light: true, icon: "nothing",
   });
-  syncDesktopAppearance(root, "flight");
+  syncDesktopAppearance(root, "nothing");
   await vi.advanceTimersByTimeAsync(120);
   expect(invoke).toHaveBeenCalledTimes(1);
 });
 
-it("follows the selected icon pack in automatic mode and preserves manual choices", async () => {
+it("maps each icon pack to its Windows icon", async () => {
   const { resolveDesktopIcon } = await import("./desktopAppearance");
-  expect(resolveDesktopIcon("auto", "default")).toBe("gear");
-  expect(resolveDesktopIcon("auto", "upixel")).toBe("upixel");
-  expect(resolveDesktopIcon("auto", "nothing")).toBe("nothing");
-  expect(resolveDesktopIcon("flight", "upixel")).toBe("flight");
+  expect(resolveDesktopIcon("default")).toBe("gear");
+  expect(resolveDesktopIcon("upixel")).toBe("upixel");
+  expect(resolveDesktopIcon("nothing")).toBe("nothing");
+});
+
+it("syncs the Windows icon from the chosen pack even with a legacy override", async () => {
+  localStorage.setItem("kyus.settings", JSON.stringify({
+    iconPack: "upixel",
+    desktopIcon: "flight",
+  }));
+  const { applyVisualSettings, settings } = await import("./settings.svelte");
+  applyVisualSettings();
+  document.documentElement.style.setProperty("--accent", "#5ea5e8");
+  await vi.advanceTimersByTimeAsync(120);
+  expect(invoke).toHaveBeenLastCalledWith("set_desktop_appearance", expect.objectContaining({ icon: "upixel" }));
+
+  settings.iconPack = "nothing";
+  applyVisualSettings();
+  document.documentElement.style.setProperty("--accent", "#5ea5e8");
+  await vi.advanceTimersByTimeAsync(120);
+  expect(invoke).toHaveBeenLastCalledWith("set_desktop_appearance", expect.objectContaining({ icon: "nothing" }));
 });
 
 it("finishes a pending native write before sending the newest choice", async () => {

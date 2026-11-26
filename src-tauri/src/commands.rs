@@ -23,6 +23,7 @@ use crate::scam_registry::{self, ScamRegistry, ScamRegistryMatch, ScamRegistrySt
 use crate::settings::AppSettings;
 use crate::store::chats::{
     ApproxActivity, DialogRow, LocalChannelRow, LocalMessagePin, MessageRow, Presence,
+    QuotePreview,
 };
 use crate::tg::{AccountInfo, Telegram, UiState};
 use crate::transcribe;
@@ -211,6 +212,18 @@ pub async fn cached_history(
 ) -> Result<Vec<MessageRow>, UiError> {
     ensure_main_window(&window)?;
     chats::cached_history(&tg, slot.as_deref(), peer_id, before_id, limit).await
+}
+
+#[tauri::command]
+pub async fn quote_previews(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    ids: Vec<i32>,
+) -> Result<Vec<QuotePreview>, UiError> {
+    ensure_main_window(&window)?;
+    chats::quote_previews(&tg, slot.as_deref(), peer_id, ids).await
 }
 
 #[tauri::command]
@@ -474,7 +487,7 @@ mod tests {
             "  HTTPS://Example.COM/Case  ",
             "mailto:user@example.com",
             "tel:+15551234567",
-            "tg://resolve?domain=oxigram",
+            "tg://resolve?domain=kyus",
         ] {
             assert!(
                 super::validate_external_url_scheme(ok).is_ok(),
@@ -636,11 +649,15 @@ pub async fn cache_size(window: tauri::Window, app: tauri::AppHandle) -> Result<
 }
 
 #[tauri::command]
-pub async fn clear_cache(window: tauri::Window, app: tauri::AppHandle) -> Result<u64, UiError> {
+pub async fn clear_cache(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    slot: Option<String>,
+) -> Result<u64, UiError> {
     ensure_main_window(&window)?;
     // Deleting thousands of cached files is slow disk IO; the method keeps
     // it on the blocking pool and returns the fresh size.
-    Ok(app.state::<Telegram>().clear_cache().await)
+    Ok(app.state::<Telegram>().clear_cache(slot.as_deref()).await)
 }
 
 #[tauri::command]
@@ -652,6 +669,45 @@ pub async fn folders(
 ) -> Result<Vec<chats::Folder>, UiError> {
     ensure_main_window(&window)?;
     chats::folders(&tg, slot.as_deref(), self_id).await
+}
+
+/// Creates or updates a chat folder and returns the refreshed folder list.
+#[tauri::command]
+pub async fn save_folder(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    self_id: i64,
+    input: actions::SaveFolderInput,
+) -> Result<Vec<chats::Folder>, UiError> {
+    ensure_main_window(&window)?;
+    actions::save_folder(&tg, slot.as_deref(), self_id, input).await
+}
+
+/// Deletes a chat folder and returns the refreshed folder list.
+#[tauri::command]
+pub async fn delete_folder(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    self_id: i64,
+    folder_id: i32,
+) -> Result<Vec<chats::Folder>, UiError> {
+    ensure_main_window(&window)?;
+    actions::delete_folder(&tg, slot.as_deref(), self_id, folder_id).await
+}
+
+/// Reorders chat folders and returns the refreshed folder list.
+#[tauri::command]
+pub async fn reorder_folders(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    self_id: i64,
+    order: Vec<i32>,
+) -> Result<Vec<chats::Folder>, UiError> {
+    ensure_main_window(&window)?;
+    actions::reorder_folders(&tg, slot.as_deref(), self_id, order).await
 }
 
 #[tauri::command]
@@ -1713,4 +1769,36 @@ pub fn round_window_command(
         ));
     }
     round_window::emit_command(&app, &command)
+}
+
+#[tauri::command]
+pub async fn list_local_media_folders(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    custom_folders: Vec<String>,
+) -> Result<Vec<crate::media_picker::LocalMediaFolder>, UiError> {
+    ensure_main_window(&window)?;
+    crate::media_picker::list_local_media_folders(app, custom_folders).await
+}
+
+#[tauri::command]
+pub async fn list_local_media(
+    window: tauri::Window,
+    folder_paths: Vec<String>,
+    filter: String,
+    limit: Option<u32>,
+) -> Result<Vec<crate::media_picker::LocalMediaItem>, UiError> {
+    ensure_main_window(&window)?;
+    crate::media_picker::list_local_media(folder_paths, filter, limit).await
+}
+
+#[tauri::command]
+pub async fn read_local_media_bytes(
+    window: tauri::Window,
+    path: String,
+) -> Result<tauri::ipc::Response, UiError> {
+    ensure_main_window(&window)?;
+    crate::media_picker::read_local_media_bytes(path)
+        .await
+        .map(tauri::ipc::Response::new)
 }

@@ -5,7 +5,7 @@ import { applyVisualSettings } from "./settings.svelte";
 
 export type Theme = "dark" | "light";
 
-const KEY = "oxigram.theme";
+const KEY = "kyus.theme";
 
 export function savedTheme(): Theme {
   try {

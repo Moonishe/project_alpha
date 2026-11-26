@@ -71,7 +71,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         });
         status
     };
-    let open = MenuItem::with_id(app, "open", "Открыть Oxigram", true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "Открыть kyus", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
     let menu = MenuBuilder::new(app)
         .item(&open)
@@ -130,7 +130,7 @@ fn unread_tip(n: u32) -> String {
     } else {
         ("непрочитанных", "сообщений")
     };
-    format!("Oxigram — {n} {adj} {noun}")
+    format!("kyus — {n} {adj} {noun}")
 }
 
 fn unread_total() -> u32 {
@@ -139,7 +139,7 @@ fn unread_total() -> u32 {
 
 fn tooltip(unread: u32) -> String {
     if unread == 0 {
-        "Oxigram".to_owned()
+        "kyus".to_owned()
     } else {
         unread_tip(unread)
     }
@@ -340,19 +340,19 @@ mod tests {
 
     #[test]
     fn unread_tooltip_uses_russian_plural_forms() {
-        assert_eq!(unread_tip(1), "Oxigram — 1 непрочитанное сообщение");
-        assert_eq!(unread_tip(2), "Oxigram — 2 непрочитанных сообщения");
-        assert_eq!(unread_tip(4), "Oxigram — 4 непрочитанных сообщения");
-        assert_eq!(unread_tip(5), "Oxigram — 5 непрочитанных сообщений");
-        assert_eq!(unread_tip(11), "Oxigram — 11 непрочитанных сообщений");
-        assert_eq!(unread_tip(14), "Oxigram — 14 непрочитанных сообщений");
-        assert_eq!(unread_tip(21), "Oxigram — 21 непрочитанное сообщение");
-        assert_eq!(unread_tip(22), "Oxigram — 22 непрочитанных сообщения");
-        assert_eq!(unread_tip(25), "Oxigram — 25 непрочитанных сообщений");
-        assert_eq!(unread_tip(100), "Oxigram — 100 непрочитанных сообщений");
-        assert_eq!(unread_tip(101), "Oxigram — 101 непрочитанное сообщение");
-        assert_eq!(unread_tip(111), "Oxigram — 111 непрочитанных сообщений");
-        assert_eq!(unread_tip(112), "Oxigram — 112 непрочитанных сообщений");
+        assert_eq!(unread_tip(1), "kyus — 1 непрочитанное сообщение");
+        assert_eq!(unread_tip(2), "kyus — 2 непрочитанных сообщения");
+        assert_eq!(unread_tip(4), "kyus — 4 непрочитанных сообщения");
+        assert_eq!(unread_tip(5), "kyus — 5 непрочитанных сообщений");
+        assert_eq!(unread_tip(11), "kyus — 11 непрочитанных сообщений");
+        assert_eq!(unread_tip(14), "kyus — 14 непрочитанных сообщений");
+        assert_eq!(unread_tip(21), "kyus — 21 непрочитанное сообщение");
+        assert_eq!(unread_tip(22), "kyus — 22 непрочитанных сообщения");
+        assert_eq!(unread_tip(25), "kyus — 25 непрочитанных сообщений");
+        assert_eq!(unread_tip(100), "kyus — 100 непрочитанных сообщений");
+        assert_eq!(unread_tip(101), "kyus — 101 непрочитанное сообщение");
+        assert_eq!(unread_tip(111), "kyus — 111 непрочитанных сообщений");
+        assert_eq!(unread_tip(112), "kyus — 112 непрочитанных сообщений");
     }
 }
 
@@ -370,6 +370,18 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     // The config window starts with `create: false` and `visible: false`, so build and show it.
     if let Ok(builder) = tauri::WebviewWindowBuilder::from_config(app, config) {
         if let Ok(window) = builder.build() {
+            #[cfg(windows)]
+            if let (Ok(hwnd), Ok(exe)) = (window.hwnd(), std::env::current_exe()) {
+                if let Err(error) = crate::windows_shell::assign(
+                    hwnd,
+                    &app.config().identifier,
+                    &app.package_info().name,
+                    &exe,
+                    tauri::utils::platform::WINDOWS_APP_ICON_RESOURCE_ID,
+                ) {
+                    tracing::debug!(%error, "could not set Windows taskbar relaunch properties");
+                }
+            }
             show_window(&window);
         }
     }

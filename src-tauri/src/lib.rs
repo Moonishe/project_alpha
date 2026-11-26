@@ -9,6 +9,7 @@ pub mod local_channels;
 mod markup;
 mod media;
 mod media_copy;
+mod media_picker;
 mod mem;
 pub mod round_inspect;
 pub mod round_window;
@@ -24,6 +25,8 @@ mod tray_badge;
 mod updates;
 mod voice;
 mod webview;
+#[cfg(windows)]
+mod windows_shell;
 
 use tauri::{Emitter, Manager};
 
@@ -43,7 +46,7 @@ pub fn run() {
     std::mem::forget(runtime);
     tauri::Builder::default()
         // A second copy would share the database and the session with the
-        // first; starting Oxigram again just brings the running one forward.
+        // first; starting kyus again just brings the running one forward.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // A duplicate autostart launch must not unexpectedly open the
             // already running tray instance. An ordinary second launch does.
@@ -69,7 +72,7 @@ pub fn run() {
             std::fs::create_dir_all(&log_dir)?;
             let (file_writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
                 .buffered_lines_limit(8192)
-                .finish(tracing_appender::rolling::daily(&log_dir, "oxigram.log"));
+                .finish(tracing_appender::rolling::daily(&log_dir, "kyus.log"));
             use tracing_subscriber::layer::SubscriberExt;
             use tracing_subscriber::util::SubscriberInitExt;
             let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -250,6 +253,12 @@ pub fn run() {
                     }
                 }
             }
+            #[cfg(windows)]
+            tauri::WindowEvent::CloseRequested { .. } if window.label() == "main" => {
+                if let Ok(hwnd) = window.hwnd() {
+                    windows_shell::clear(hwnd);
+                }
+            }
             tauri::WindowEvent::Destroyed => {
                 if window.label() == "main" {
                     webview::on_destroyed(window);
@@ -287,6 +296,7 @@ pub fn run() {
             commands::cached_dialogs,
             commands::load_dialogs,
             commands::cached_history,
+            commands::quote_previews,
             commands::history,
             commands::prefetch_history,
             commands::messages_around,
@@ -315,6 +325,9 @@ pub fn run() {
             commands::send_album,
             commands::set_typing,
             commands::folders,
+            commands::save_folder,
+            commands::delete_folder,
+            commands::reorder_folders,
             commands::cache_size,
             commands::clear_cache,
             commands::search_chat,
@@ -382,10 +395,21 @@ pub fn run() {
             commands::round_window_update,
             commands::round_window_close,
             commands::round_window_command,
+            commands::list_local_media_folders,
+            commands::list_local_media,
+            commands::read_local_media_bytes,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, event| {
+            #[cfg(windows)]
+            if matches!(&event, tauri::RunEvent::ExitRequested { code: Some(_), .. }) {
+                if let Some(window) = _app.get_webview_window("main") {
+                    if let Ok(hwnd) = window.hwnd() {
+                        windows_shell::clear(hwnd);
+                    }
+                }
+            }
             // Closing the last window asks to exit with no code: keep running
             // in the tray instead. `app.exit(..)` carries a code and goes through.
             // Without a tray icon (some Linux desktops) there would be no way

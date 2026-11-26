@@ -999,7 +999,7 @@ mod tests {
         // picture caches. Only ones past the stale age are reclaimed; a
         // download still running (fresh mtime) and every final file survive.
         let root = std::env::temp_dir().join(format!(
-            "oxigram-media-sweep-{}",
+            "kyus-media-sweep-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -1160,7 +1160,7 @@ mod tests {
 
     fn temp_image_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "oxigram-media-fetch-{name}-{}",
+            "kyus-media-fetch-{name}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

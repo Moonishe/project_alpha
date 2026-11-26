@@ -1,8 +1,8 @@
-# Oxigram Wave D — six reference features Implementation Plan
+# kyus Wave D — six reference features Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development (recommended) or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Port six features from refs/exteraless + refs/nagram into oxigram: link-tracking removal + filter management, forward date, poll results before voting, unlimited local pins, exact (unrounded) numbers, seconds in timestamps.
+**Goal:** Port six features from refs/exteraless + refs/nagram into kyus: link-tracking removal + filter management, forward date, poll results before voting, unlimited local pins, exact (unrounded) numbers, seconds in timestamps.
 
 **Architecture:** Reference mechanisms studied controller-direct (see Mechanisms below). Frontend-only features (tracking cleaner, numbers, seconds) live in `src/lib` with vitest coverage; backend features (forward header, polls, pins) extend `MessageRow`/`DialogRow` + schema v23 + raw-TL paths, following the existing extraction/replay patterns. Settings grow by six booleans in `AppSettings` (ts-rs exported, Eq-guarded).
 
@@ -23,7 +23,7 @@
 2. **Forward date.** `messageFwdHeader` (TL): `from_id`, `from_name`, `date:int`, `post_author`, `saved_from_name`, `saved_date`. UI: forward header text + `" · " + formatDate(date) + " " + formatTime(date)` when the toggle is on and date != 0.
 3. **Poll preview.** UI-only gate (server already sends `pollResults` for public polls): enabled iff toggle && results present && total_voters > 0 && answers non-empty && !closed && (!hide_results_until_close || creator). Per-message force override exists in refs (button) — NOT in scope. Vote = `messages.sendVote(peer, msg_id, options: Vector<bytes>)`; live updates = `updateMessagePoll` (peer optional! match by poll_id when absent) and `updateMessagePollVote`.
 4. **Unlimited pins.** When ON: pin/unpin is LOCAL ONLY (no `toggleDialogPin` RPC, no server pinned-dialog fetch); pin order = max(local order)+1; server pin state is ignored for display; local state must survive dialog resyncs. When OFF: current server behavior unchanged. Tradeoff (document in UI hint): local pins do not sync to other devices.
-5. **Exact numbers.** oxigram already shows raw counts (no rounding exists — verified). Deliverable: one `formatCount` helper (Intl.NumberFormat, exact, digit grouping) used by every count display + a vitest test pinning that 1234567 never becomes "1.2M". No toggle (nothing to round).
+5. **Exact numbers.** kyus already shows raw counts (no rounding exists — verified). Deliverable: one `formatCount` helper (Intl.NumberFormat, exact, digit grouping) used by every count display + a vitest test pinning that 1234567 never becomes "1.2M". No toggle (nothing to round).
 6. **Seconds.** `formatTime` gains `:ss` when the toggle is on (message times, today's list times, read receipts). Rebuild the Intl formatter on toggle; no per-call allocation.
 
 ## Global Constraints
@@ -162,7 +162,7 @@
 
 - [ ] Read-only review of the wave-D commit range: mechanisms vs refs (parser fidelity, poll gate, pin preservation), AyuMode invariants untouched, ts-rs guard honest, capability scope is the ONE URL, no vote sent by preview, paste cleaning byte-fidelity.
 - [ ] Reviewer personally runs all gates (cargo test --lib with the env above, npm run check, npm test) and reports verdict SHIP / SHIP-WITH-FIXES / BLOCK with file:line evidence.
-- [ ] Controller fixes mandatory findings, re-gates, updates worklog + memory, copies this plan into `oxigram/docs/superpowers/plans/`, final report to user.
+- [ ] Controller fixes mandatory findings, re-gates, updates worklog + memory, copies this plan into `kyus/docs/superpowers/plans/`, final report to user.
 
 ## Dispatch order (max 1 bg agent; controller tasks interleaved)
 

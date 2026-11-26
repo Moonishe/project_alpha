@@ -3,7 +3,7 @@
   import { settings, type NeuralTypingSettings } from "./settings.svelte";
 
   const DEFAULT_SAMPLE =
-    "Привет! Это живая анимация тайпинга: плавное свечение, упругие буквы и магнитный курсор ✨";
+    "Привет! Это живая анимация тайпинга: плавное свечение, упругие буквы и магнитный курсор";
 
   let {
     config = settings.neuralTyping,
@@ -43,7 +43,7 @@
   );
 </script>
 
-<div class="nt-preview glass-surface">
+<div class="nt-preview">
   <div class="nt-preview-head">
     <span class="nt-preview-label">Предпросмотр</span>
     <div class="nt-preview-actions">
@@ -92,9 +92,20 @@
   .nt-preview {
     display: flex;
     flex-direction: column;
-    gap: 7px;
-    padding: 9px 12px;
-    border-radius: 14px;
+    gap: 5px;
+    padding: 6px 10px;
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid rgb(255 255 255 / 11%);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      color-mix(in srgb, var(--bg-input) 72%, rgb(10 14 22 / 64%));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+  }
+
+  :global(:root[data-theme="light"]) .nt-preview {
+    background: rgb(255 255 255 / 72%);
+    border-color: rgb(15 23 42 / 11%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
   .nt-preview-head {
@@ -168,12 +179,12 @@
 
   .nt-bubble {
     max-width: 100%;
-    padding: 9px 12px;
+    padding: 6px 10px;
     border-radius: var(--bubble-radius, 18px) var(--bubble-radius, 18px) var(--bubble-radius, 18px) var(--bubble-inner-radius, 6px);
     background: var(--bubble-in, var(--bg-input));
     color: var(--text);
-    font-size: calc(15.5px * var(--text-scale, var(--scale, 1)));
-    line-height: 1.42;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.35;
     box-shadow: inset 0 0 0 1px var(--contour-edge);
     transition: border-radius 180ms var(--ease-out-expo);
   }
@@ -197,5 +208,13 @@
 
   :global(:root[data-theme="light"]) .nt-bubble.out .nt-meta {
     color: #092540;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .nt-side-pill,
+    .nt-replay,
+    .nt-bubble {
+      transition: none;
+    }
   }
 </style>

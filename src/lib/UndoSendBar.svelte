@@ -78,15 +78,20 @@
     align-items: center;
     gap: 10px;
     margin: 0;
-    padding: 8px 10px 8px 11px;
+    padding: 8px 12px;
     border-radius: 18px;
     background: var(--glass-bg-elevated, var(--glass-bg));
-    backdrop-filter: var(--glass-blur);
-    -webkit-backdrop-filter: var(--glass-blur);
     box-shadow:
       inset 0 1px 0 color-mix(in srgb, #fff 28%, transparent),
       0 10px 28px rgb(0 0 0 / 22%);
     animation: undo-pop 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  :global(:root[data-theme="light"]) .undo-bar {
+    background: var(--glass-bg-elevated, rgb(255 255 255 / 88%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 90%),
+      var(--glass-shadow);
   }
 
   .ring-wrap {
@@ -120,7 +125,7 @@
   .sec {
     position: absolute;
     font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 700;
+    font-weight: 600;
     font-variant-numeric: tabular-nums;
     color: var(--text);
   }
@@ -160,34 +165,35 @@
 
   .send-now,
   .cancel-btn {
+    padding: 6px 12px;
+    border-radius: var(--radius-pill, 9999px);
+    border: 1px solid var(--contour-edge);
     background: transparent;
     color: var(--text);
-  }
-
-  .cancel-btn.revoke {
-    padding: 6px 11px;
-    border-radius: 999px;
-    border: 1px solid var(--contour-edge);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
     transition:
       background-color 140ms ease,
+      border-color 140ms ease,
       color 140ms ease,
-      transform 110ms ease,
-      box-shadow 140ms ease;
+      filter 140ms ease,
+      transform 110ms ease;
   }
 
   .send-now {
     background: var(--accent);
     border-color: var(--accent);
     color: var(--accent-text);
-    box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 32%, transparent);
+    font-weight: 600;
   }
 
   .send-now:hover {
     filter: brightness(1.06);
-    transform: translateY(-0.5px);
+  }
+
+  :global(:root[data-theme="light"]) .send-now:hover {
+    filter: brightness(0.95);
   }
 
   .cancel-btn {
@@ -197,12 +203,17 @@
   }
 
   .cancel-btn:hover {
-    background: color-mix(in srgb, var(--text) 10%, transparent);
+    background: color-mix(in srgb, var(--danger, #e5484d) 24%, transparent);
   }
 
-  .cancel-btn.revoke:hover {
-    background: color-mix(in srgb, var(--danger, #e5484d) 24%, transparent);
-    transform: translateY(-0.5px);
+  :global(:root[data-theme="light"]) .cancel-btn {
+    background: color-mix(in srgb, var(--danger) 10%, rgb(255 255 255 / 80%));
+    border-color: color-mix(in srgb, var(--danger) 32%, transparent);
+    color: var(--danger);
+  }
+
+  :global(:root[data-theme="light"]) .cancel-btn:hover {
+    background: color-mix(in srgb, var(--danger) 16%, rgb(255 255 255 / 88%));
   }
 
   .send-now:active,

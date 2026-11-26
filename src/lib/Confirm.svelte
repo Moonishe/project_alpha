@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
-  import { liquidGlass, squish } from "./liquidGlass";
+  import { squish } from "./liquidGlass";
 
   let {
     title,
@@ -103,20 +103,19 @@
 <div class="confirm">
   <button type="button" class="backdrop" onclick={cancel} disabled={busy} tabindex="-1" aria-hidden="true"></button>
   <div
-    class="box glass-panel"
+    class="box glass-panel-static"
     role="alertdialog"
     aria-modal="true"
     aria-label={title}
     tabindex="-1"
     bind:this={box}
     use:floatingWindow={{ key: "confirm", minWidth: 300, minHeight: 160 }}
-    use:liquidGlass={{ radius: 22, tier: "panel" }}
   >
     <header class="confirm-head">
       <h2>{title}</h2>
       <button
         type="button"
-        class="close-btn"
+        class="sheet-close-btn"
         aria-label="Закрыть"
         tabindex="-1"
         disabled={busy}
@@ -180,8 +179,8 @@
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 14px;
-    padding: 22px 24px;
+    gap: 12px;
+    padding: 20px;
     border-radius: var(--radius-sheet, 22px);
     animation: confirm-box-in 210ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
@@ -209,39 +208,7 @@
     gap: 12px;
   }
 
-  .close-btn {
-    flex: none;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid transparent;
-    border-radius: var(--radius-pill, 9999px);
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
-  }
-
-  .close-btn:hover:not(:disabled) {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 10%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 76%, rgb(16 21 30 / 68%));
-    border-color: rgb(255 255 255 / 16%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-    color: var(--text);
-  }
-
-  :global(:root[data-theme="light"]) .close-btn:hover:not(:disabled) {
-    background: rgb(255 255 255 / 86%);
-    border-color: rgb(15 23 42 / 14%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), 0 2px 6px rgb(15 23 42 / 8%);
-    color: var(--text);
-  }
-
-  .box :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.close-btn):not(.chip):not(.pill)) {
+  .box :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.sheet-close-btn):not(.chip):not(.pill)) {
     border-radius: var(--radius-control, 12px);
   }
 
@@ -286,13 +253,12 @@
   .primary {
     background: var(--accent);
     background-image: linear-gradient(180deg, rgb(255 255 255 / 18%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 26%),
-      0 2px 10px color-mix(in srgb, var(--accent) 26%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 26%);
     color: var(--accent-text);
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .backdrop,
     .box,
     button {
       animation: none;

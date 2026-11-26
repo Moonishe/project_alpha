@@ -5,7 +5,7 @@
   import Icon from "../lib/Icon.svelte";
   import VirtualList from "../lib/VirtualList.svelte";
   import { floatingWindow } from "../lib/floatingWindow";
-  import { liquidGlass, squish } from "../lib/liquidGlass";
+  import { squish } from "../lib/liquidGlass";
 
   let {
     now,
@@ -103,18 +103,17 @@
 <div class="contacts-overlay">
   <div class="backdrop" onclick={onclose} role="presentation"></div>
   <div
-    class="modal glass-panel picker"
+    class="modal glass-panel-static picker"
     role="dialog"
     aria-modal="true"
     aria-label="Контакты"
     tabindex="-1"
     bind:this={box}
     use:floatingWindow={{ key: "contacts", minWidth: 360, minHeight: 360 }}
-    use:liquidGlass={{ radius: 22, tier: "panel" }}
   >
     <header class="contacts-head">
       <h2>Контакты</h2>
-      <button type="button" class="close" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onclose} aria-label="Закрыть">
+      <button type="button" class="sheet-close-btn" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onclose} aria-label="Закрыть">
         <Icon name="close" size={16} />
       </button>
     </header>
@@ -178,8 +177,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 14px 12px 10px 18px;
-    border-bottom: 1px solid rgb(255 255 255 / 9%);
+    padding: 12px 16px;
+    border-bottom: 1px solid color-mix(in srgb, var(--contour-edge) 55%, transparent);
   }
 
   h2 {
@@ -188,34 +187,9 @@
     font-weight: 600;
   }
 
-  .close {
-    flex: none;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid transparent;
-    border-radius: var(--radius-pill, 9999px);
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
-  }
-
-  .close:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 10%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 76%, rgb(16 21 30 / 68%));
-    border-color: rgb(255 255 255 / 16%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-    color: var(--text);
-  }
-
   .search {
     min-width: 0;
-    margin: 10px 14px;
+    margin: 8px 16px;
     height: 36px;
     padding: 0 12px;
     border: 1px solid rgb(255 255 255 / 12%);
@@ -245,10 +219,12 @@
   .contact {
     width: 100%;
     height: 100%;
+    min-width: 0;
+    overflow: hidden;
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 0 14px;
+    padding: 0 16px;
     border: none;
     border-radius: 12px;
     background: transparent;
@@ -259,21 +235,7 @@
   }
 
   .contact:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 6%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 72%, rgb(16 21 30 / 60%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 9%);
-  }
-
-  :global(:root[data-theme="light"]) .contacts-head {
-    border-bottom-color: rgb(15 23 42 / 9%);
-  }
-
-  :global(:root[data-theme="light"]) .close:hover {
-    background: rgb(255 255 255 / 86%);
-    border-color: rgb(15 23 42 / 14%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), 0 2px 6px rgb(15 23 42 / 8%);
-    color: var(--text);
+    background: var(--bg-hover);
   }
 
   :global(:root[data-theme="light"]) .search {
@@ -282,22 +244,26 @@
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
-  :global(:root[data-theme="light"]) .contact:hover {
-    background: rgb(15 23 42 / 5.5%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 80%);
+  @media (prefers-reduced-motion: reduce) {
+    .contact {
+      transition: none;
+    }
   }
 
   .body {
+    flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
   }
 
   .title {
+    max-width: 100%;
     overflow: hidden;
     font-weight: 600;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
   }
 
   .status {

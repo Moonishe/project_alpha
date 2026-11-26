@@ -2505,6 +2505,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "kyus"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "grammers-client",
+ "grammers-session",
+ "ogg",
+ "opus",
+ "qrcode",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "symphonia",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-autostart",
+ "tauri-plugin-http",
+ "tauri-plugin-notification",
+ "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "ts-rs",
+ "webview2-com",
+ "windows",
+ "windows-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3194,37 +3226,6 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-ui-kit",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "oxigram"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "grammers-client",
- "grammers-session",
- "ogg",
- "opus",
- "qrcode",
- "rusqlite",
- "serde",
- "serde_json",
- "symphonia",
- "tauri",
- "tauri-build",
- "tauri-plugin-autostart",
- "tauri-plugin-http",
- "tauri-plugin-notification",
- "tauri-plugin-opener",
- "tauri-plugin-single-instance",
- "tokio",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "ts-rs",
- "webview2-com",
- "windows-core",
  "windows-sys 0.61.2",
 ]
 

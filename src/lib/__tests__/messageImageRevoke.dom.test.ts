@@ -1,9 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-
 vi.mock("@tauri-apps/api/core", async () => {
   const mock = await import("../test-setup/tauri");
   return mock.tauriCoreMock();
 });
+
+const { invalidationListeners } = vi.hoisted(() => ({
+  invalidationListeners: new Set<(slot: string | null) => void>(),
+}));
 
 // sizedImageUrl is the async boundary under test: it re-encodes the photo and
 // resolves with a NEW blob URL the component owns. Everything else in ipc
@@ -11,15 +13,39 @@ vi.mock("@tauri-apps/api/core", async () => {
 // end to end; only the re-encode's timing is controlled.
 vi.mock("../ipc", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../ipc")>();
-  return { ...actual, sizedImageUrl: vi.fn() };
+  return {
+    ...actual,
+    sizedImageUrl: vi.fn(),
+    acquireSharedSizedImage: vi.fn(actual.acquireSharedSizedImage),
+    invalidateMessageMedia: vi.fn(actual.invalidateMessageMedia),
+    subscribeMediaInvalidation: vi.fn((cb: (slot: string | null) => void) => {
+      invalidationListeners.add(cb);
+      const maybeActual = (
+        actual as unknown as {
+          subscribeMediaInvalidation?: (fn: (slot: string | null) => void) => () => void;
+        }
+      ).subscribeMediaInvalidation;
+      const unsubActual = typeof maybeActual === "function" ? maybeActual(cb) : undefined;
+      return () => {
+        invalidationListeners.delete(cb);
+        unsubActual?.();
+      };
+    }),
+  };
 });
 
-import { render } from "@testing-library/svelte";
+import { cleanup, fireEvent, render } from "@testing-library/svelte";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, tick } from "svelte";
 import MessageImage from "../MessageImage.svelte";
-import { sizedImageUrl } from "../ipc";
+import {
+  acquireSharedSizedImage,
+  forgetMediaUrls,
+  invalidateMessageMedia,
+  sizedImageUrl,
+} from "../ipc";
 import { makeMessage } from "../test-setup/fixtures";
-import { stubCommand } from "../test-setup/tauri";
+import { callsOf, deferredInvoke, stubCommand } from "../test-setup/tauri";
 import { settings } from "../settings.svelte";
 
 // Controllable IntersectionObserver, same shape as messageImage.dom.test.ts.
@@ -75,13 +101,34 @@ async function settle(): Promise<void> {
 }
 
 const photo = { kind: "photo", playable: false, imageW: 800, imageH: 600 } as const;
+const sticker = {
+  kind: "sticker",
+  playable: false,
+  imageW: 512,
+  imageH: 512,
+  fileName: "stk.webp",
+  fileSize: 1024,
+} as const;
+
+function emitMediaInvalidation(slot: string | null) {
+  for (const cb of [...invalidationListeners]) cb(slot);
+}
 
 beforeEach(() => {
   ios.length = 0;
+  invalidationListeners.clear();
+  forgetMediaUrls();
   vi.stubGlobal("IntersectionObserver", TestIO);
   settings.autoloadImages = true;
   stubCommand("message_image", () => "asset://photo.jpg");
   vi.mocked(sizedImageUrl).mockReset();
+  vi.mocked(acquireSharedSizedImage).mockClear();
+  vi.mocked(invalidateMessageMedia).mockClear();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
 });
 
 describe("MessageImage late resize revoke", () => {
@@ -163,5 +210,167 @@ describe("MessageImage late resize revoke", () => {
     await settle();
 
     expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+  });
+});
+
+describe("MessageImage delayed IPC decode guard and invalidation", () => {
+  it("starts 0 resize or createImageBitmap decodes when unmounted while photo IPC is pending", async () => {
+    const createBitmapSpy = vi.fn();
+    vi.stubGlobal("createImageBitmap", createBitmapSpy);
+    const pending = deferredInvoke<string>("message_image");
+
+    const view = render(MessageImage, { props: { message: makeMessage(21, photo) } });
+    flushSync();
+    fire("400px", true);
+    await vi.waitFor(() => expect(callsOf("message_image")).toHaveLength(1));
+
+    view.unmount();
+    pending.resolve("asset://delayed-unmount.jpg");
+    await settle();
+
+    expect(sizedImageUrl).not.toHaveBeenCalled();
+    expect(createBitmapSpy).not.toHaveBeenCalled();
+  });
+
+  it("starts 0 resize or createImageBitmap decodes when far-exiting (800px) while photo IPC is pending", async () => {
+    const createBitmapSpy = vi.fn();
+    vi.stubGlobal("createImageBitmap", createBitmapSpy);
+    const pending = deferredInvoke<string>("message_image");
+
+    render(MessageImage, { props: { message: makeMessage(22, photo) } });
+    flushSync();
+    fire("400px", true);
+    await vi.waitFor(() => expect(callsOf("message_image")).toHaveLength(1));
+
+    fire("800px", false);
+    flushSync();
+    pending.resolve("asset://delayed-far.jpg");
+    await settle();
+
+    expect(sizedImageUrl).not.toHaveBeenCalled();
+    expect(createBitmapSpy).not.toHaveBeenCalled();
+    expect(document.querySelector("img")).toBeNull();
+  });
+
+  it("starts 0 resize or createImageBitmap decodes for stale message on identity rerender while IPC is pending", async () => {
+    const createBitmapSpy = vi.fn();
+    vi.stubGlobal("createImageBitmap", createBitmapSpy);
+    const staleIpc = deferredInvoke<string>("message_image");
+    vi.mocked(sizedImageUrl).mockImplementation(async (url) => url);
+
+    const view = render(MessageImage, { props: { message: makeMessage(23, photo) } });
+    flushSync();
+    fire("400px", true);
+    await vi.waitFor(() => expect(callsOf("message_image")).toHaveLength(1));
+
+    view.rerender({ message: makeMessage(24, photo) });
+    flushSync();
+    fire("400px", true);
+    await vi.waitFor(() => expect(document.querySelector("img")).not.toBeNull());
+
+    staleIpc.resolve("asset://stale-23.jpg");
+    await settle();
+
+    expect(sizedImageUrl).toHaveBeenCalledTimes(1);
+    expect(sizedImageUrl).not.toHaveBeenCalledWith("asset://stale-23.jpg", expect.anything());
+    expect(createBitmapSpy).not.toHaveBeenCalled();
+    expect(document.querySelector("img")!.getAttribute("src")).toBe("asset://photo.jpg");
+  });
+
+  it("skips acquireSharedSizedImage when sticker unmounts or far-exits while IPC is pending, and forwards explicit slot otherwise", async () => {
+    const createBitmapSpy = vi.fn();
+    vi.stubGlobal("createImageBitmap", createBitmapSpy);
+    const pendingUnmount = deferredInvoke<string>("message_image");
+
+    const view = render(MessageImage, {
+      props: { message: makeMessage(25, sticker), slot: "slot-a" },
+    });
+    flushSync();
+    fire("400px", true);
+    await vi.waitFor(() => expect(callsOf("message_image")).toHaveLength(1));
+
+    view.unmount();
+    pendingUnmount.resolve("asset://sticker-unmount.webp");
+    await settle();
+
+    expect(acquireSharedSizedImage).not.toHaveBeenCalled();
+    expect(createBitmapSpy).not.toHaveBeenCalled();
+
+    // Now verify normal sticker load forwards explicit `slot` to acquireSharedSizedImage.
+    forgetMediaUrls();
+    render(MessageImage, {
+      props: { message: makeMessage(26, sticker), slot: "slot-a" },
+    });
+    flushSync();
+    fire("400px", true);
+    await vi.waitFor(() => expect(acquireSharedSizedImage).toHaveBeenCalledTimes(1));
+    expect(acquireSharedSizedImage).toHaveBeenCalledWith(
+      "asset://photo.jpg",
+      expect.any(Number),
+      "slot-a",
+    );
+  });
+
+  it("re-fetches visible image only when media invalidation matches its slot (or null)", async () => {
+    vi.mocked(sizedImageUrl).mockImplementation(async (url) => url);
+    render(MessageImage, { props: { message: makeMessage(27, photo), slot: "slot-a" } });
+    flushSync();
+    fire("400px", true);
+    await vi.waitFor(() => expect(document.querySelector("img")).not.toBeNull());
+    expect(callsOf("message_image")).toHaveLength(1);
+
+    // Different slot invalidation must not drop or re-fetch slot-a's image.
+    emitMediaInvalidation("slot-b");
+    await settle();
+    expect(callsOf("message_image")).toHaveLength(1);
+    expect(document.querySelector("img")?.getAttribute("src")).toBe("asset://photo.jpg");
+
+    // Matching slot invalidation releases and re-fetches.
+    forgetMediaUrls();
+    stubCommand("message_image", () => "asset://photo-reloaded.jpg");
+    emitMediaInvalidation("slot-a");
+    await settle();
+    await vi.waitFor(() => expect(callsOf("message_image")).toHaveLength(2));
+    await vi.waitFor(() =>
+      expect(document.querySelector("img")?.getAttribute("src")).toBe("asset://photo-reloaded.jpg"),
+    );
+
+    // Global invalidation (null) also releases and re-fetches.
+    forgetMediaUrls();
+    stubCommand("message_image", () => "asset://photo-global.jpg");
+    emitMediaInvalidation(null);
+    await settle();
+    await vi.waitFor(() => expect(callsOf("message_image")).toHaveLength(3));
+    await vi.waitFor(() =>
+      expect(document.querySelector("img")?.getAttribute("src")).toBe("asset://photo-global.jpg"),
+    );
+  });
+
+  it("retries once on img onerror by invalidating message media and stops at failed on second error", async () => {
+    vi.mocked(sizedImageUrl).mockImplementation(async (url) => url);
+    render(MessageImage, { props: { message: makeMessage(28, photo), slot: "slot-a" } });
+    flushSync();
+    fire("400px", true);
+    await vi.waitFor(() => expect(document.querySelector("img")).not.toBeNull());
+    expect(callsOf("message_image")).toHaveLength(1);
+
+    // First error: invalidates cached URL and retries once.
+    stubCommand("message_image", () => "asset://photo-retried.jpg");
+    await fireEvent.error(document.querySelector("img")!);
+    await settle();
+    expect(invalidateMessageMedia).toHaveBeenCalledTimes(1);
+    expect(invalidateMessageMedia).toHaveBeenCalledWith(7, 28, "slot-a");
+    await vi.waitFor(() => expect(callsOf("message_image")).toHaveLength(2));
+    await vi.waitFor(() =>
+      expect(document.querySelector("img")?.getAttribute("src")).toBe("asset://photo-retried.jpg"),
+    );
+
+    // Second error for the same identity: stops retrying and enters failed state.
+    await fireEvent.error(document.querySelector("img")!);
+    await settle();
+    expect(invalidateMessageMedia).toHaveBeenCalledTimes(1);
+    expect(callsOf("message_image")).toHaveLength(2);
+    expect(document.querySelector("img")).toBeNull();
+    expect(document.querySelector(".state")?.textContent).toBe("Не удалось загрузить");
   });
 });

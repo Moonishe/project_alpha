@@ -9,7 +9,7 @@
     type UpcomingBirthday,
   } from "./birthdays";
   import { upcomingBirthdays } from "./ipc";
-  import { liquidGlass, squish } from "./liquidGlass";
+  import { squish } from "./liquidGlass";
   import { layerAboveBirthdaysOpen, trapFocusInContainer } from "./overlay";
   import { settings } from "./settings.svelte";
 
@@ -146,10 +146,9 @@
   <div class="bday-wrap" bind:this={wrapEl}>
     <button
       type="button"
-      class="bday-pill glass-surface"
+      class="bday-pill"
       class:open
       bind:this={pillBtn}
-      use:liquidGlass={{ tier: "capsule", radius: 18, chromatic: true }}
       use:squish={{ scale: 0.96 }}
       aria-haspopup="dialog"
       aria-expanded={open}
@@ -210,7 +209,7 @@
   .bday-wrap {
     position: relative;
     flex: none;
-    padding: 0 10px 8px;
+    padding: 0 12px 8px;
   }
 
   .bday-pill {
@@ -218,8 +217,17 @@
     align-items: center;
     gap: 8px;
     max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
     padding: 5px 10px;
     border-radius: var(--radius-pill, 9999px);
+    border: 1px solid var(--contour-edge);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 7%) 0%, rgb(255 255 255 / 1.5%) 100%),
+      rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.30));
+    box-shadow:
+      inset 0 1px 0 var(--contour-mid),
+      0 2px 6px rgb(0 0 0 / 16%);
     color: var(--text);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
@@ -232,27 +240,41 @@
     background-color: rgb(var(--glass-rgb, 16 22 34) / calc(var(--glass-surface-alpha, 0.3) + 0.14));
   }
 
-  :global(:root[data-eco="true"]) .bday-pill.glass-surface,
-  :global(:root[data-hq="false"]) .bday-pill.glass-surface {
+  :global(:root[data-theme="light"]) .bday-pill {
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 86%) 0%, rgb(255 255 255 / 66%) 100%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 95%),
+      0 2px 6px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .bday-pill:hover,
+  :global(:root[data-theme="light"]) .bday-pill.open {
+    background: rgb(255 255 255 / 94%);
+  }
+
+  :global(:root[data-eco="true"]) .bday-pill,
+  :global(:root[data-hq="false"]) .bday-pill {
     background: var(--bg-input);
     border: 1px solid var(--contour-edge);
   }
 
-  :global(:root[data-eco="true"]) .bday-pill.glass-surface:hover,
-  :global(:root[data-eco="true"]) .bday-pill.glass-surface.open,
-  :global(:root[data-hq="false"]) .bday-pill.glass-surface:hover,
-  :global(:root[data-hq="false"]) .bday-pill.glass-surface.open {
+  :global(:root[data-eco="true"]) .bday-pill:hover,
+  :global(:root[data-eco="true"]) .bday-pill.open,
+  :global(:root[data-hq="false"]) .bday-pill:hover,
+  :global(:root[data-hq="false"]) .bday-pill.open {
     background: var(--bg-hover);
   }
 
   @media (prefers-reduced-transparency: reduce) {
-    .bday-pill.glass-surface {
+    .bday-pill {
       background: var(--bg-input);
       border: 1px solid var(--contour-edge);
     }
 
-    .bday-pill.glass-surface:hover,
-    .bday-pill.glass-surface.open {
+    .bday-pill:hover,
+    .bday-pill.open {
       background: var(--bg-hover);
     }
   }
@@ -275,6 +297,7 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    unicode-bidi: isolate;
   }
 
   .bday-label.secondary {
@@ -303,33 +326,51 @@
     top: calc(100% - 2px);
     left: 10px;
     right: 10px;
-    z-index: var(--z-popover, 20);
+    z-index: var(--z-popover, 40);
     max-width: 296px;
-    max-height: 320px;
+    max-height: min(320px, calc(100vh - 160px));
     display: flex;
     flex-direction: column;
     border-radius: var(--radius-card, 22px);
     overflow: hidden;
+    transform-origin: top left;
+    animation: bday-pop-in 150ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes bday-pop-in {
+    from {
+      transform: translateY(-4px) scale(0.97);
+    }
+    to {
+      transform: none;
+    }
+  }
+
+  :global(:root[data-eco="true"]) .bday-popover {
+    animation: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
     .bday-pill {
       transition: none;
     }
+    .bday-popover {
+      animation: none;
+    }
   }
 
   .bday-head {
     flex: none;
-    padding: 12px 14px 8px;
+    padding: 12px 16px 8px;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    font-weight: 700;
+    font-weight: 600;
     color: var(--text);
     border-bottom: 1px solid var(--contour-edge);
   }
 
   .bday-list {
     overflow-y: auto;
-    padding: 6px;
+    padding: 8px;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -342,7 +383,7 @@
   }
 
   .bday-date {
-    padding: 4px 8px 2px;
+    padding: 4px 8px;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text-dim-glass, var(--text-dim));
@@ -350,6 +391,8 @@
 
   .bday-row {
     width: 100%;
+    min-width: 0;
+    overflow: hidden;
     display: flex;
     align-items: center;
     gap: 10px;
@@ -371,13 +414,14 @@
     flex: 1;
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
   }
 
   .bday-name {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: isolate;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }

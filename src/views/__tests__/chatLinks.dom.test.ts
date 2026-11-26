@@ -13,7 +13,7 @@ import { contextMenu } from "../../lib/menu.svelte";
 import { toastState } from "../../lib/notify.svelte";
 import { settings } from "../../lib/settings.svelte";
 import { clickSend, mountChat, settle, typeDraft } from "../../lib/test-setup/chat";
-import { makeMessage } from "../../lib/test-setup/fixtures";
+import { makeMessage, makeSettings } from "../../lib/test-setup/fixtures";
 import { callsOf } from "../../lib/test-setup/tauri";
 
 let writes: string[];
@@ -67,6 +67,36 @@ function openAttempts(): number {
 }
 
 describe("Chat link copying", () => {
+  it.each([
+    [true, "https://example.com/sub/token?plain=1"],
+    [false, "https://example.com/sub/token?utm_source=test&plain=1"],
+  ])("copies a forwarded monospace URL on click with tracking cleanup set to %s", async (stripTrackingOnOpen, expected) => {
+    const url = "https://example.com/sub/token?utm_source=test&plain=1";
+    const prefix = "Ваша ссылка:\n";
+    mountChat({
+      slot: "111",
+      cached: [makeMessage(1, {
+        fwdName: "Bot",
+        text: `${prefix}${url}`,
+        entities: [
+          { kind: "bold", offset: 0, length: prefix.length - 1 },
+          { kind: "code", offset: prefix.length, length: url.length },
+        ],
+      })],
+      appSettings: makeSettings({ stripTrackingOnOpen }),
+    });
+    await settle();
+
+    const copyButton = document.querySelector<HTMLButtonElement>('.message[data-key="1"] button.code');
+    expect(copyButton?.textContent).toBe(url);
+    copyButton!.click();
+    await settle();
+
+    expect(writes).toEqual([expected]);
+    expect(toastState.text).toBe("Ссылка скопирована");
+    expect(openAttempts()).toBe(0);
+  });
+
   it("Alt+Click copies the href, shows a toast and never opens the link", async () => {
     mountWithLink();
     await settle();

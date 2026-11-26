@@ -4,7 +4,7 @@
 
 **Goal:** Fix the 8 real defects in the freshly committed QR-login / proxy / chat-cache features so they work end-to-end.
 
-**Architecture:** Oxigram is a Tauri 2 app: Rust backend (`src-tauri/src/`, grammers 0.12 MTProto) + Svelte 5 frontend (`src/`). Login flows live in `tg.rs` (Accounts manager), dialog/message cache in `store/chats.rs` (SQLite), settings in `settings.rs` (JSON file). The QR login exports a token via raw TL and polls for the scan; the proxy is a Socks5 URL in `ConnectionParams`; chat caching archives dialogs instead of dropping them.
+**Architecture:** kyus is a Tauri 2 app: Rust backend (`src-tauri/src/`, grammers 0.12 MTProto) + Svelte 5 frontend (`src/`). Login flows live in `tg.rs` (Accounts manager), dialog/message cache in `store/chats.rs` (SQLite), settings in `settings.rs` (JSON file). The QR login exports a token via raw TL and polls for the scan; the proxy is a Socks5 URL in `ConnectionParams`; chat caching archives dialogs instead of dropping them.
 
 **Tech Stack:** Rust 2024, grammers-client 0.12 (raw TL via `client.invoke`, `invoke_in_dc`), rusqlite (bundled), Tauri 2 IPC (serde camelCase), Svelte 5 runes + TypeScript.
 
@@ -17,7 +17,7 @@
 - Windows gnu toolchain: `cargo test` only with the w64devkit PATH prepend and only `--lib` (MinGW cdylib export-ordinal limit).
 - Comments explain WHY (codebase convention). Russian UI strings. serde camelCase at the IPC boundary.
 - Memory: no new heavy dependencies; QR SVG is a small string.
-- Commit per task, one task per agent dispatch. Commit as: `git -c user.name="ZCode" -c user.email="zcode@local" commit -m "..."` from the repo root `C:\Users\Me\Desktop\tgforrast\oxigram`.
+- Commit per task, one task per agent dispatch. Commit as: `git -c user.name="ZCode" -c user.email="zcode@local" commit -m "..."` from the repo root `<корень репозитория>`.
 - Unit tests must not depend on the network: the existing `adding_slot_lifecycle` test tolerates offline (NeedPhone) and online (NeedQr) outcomes; keep that pattern.
 
 ## Review Focus

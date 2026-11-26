@@ -5,6 +5,7 @@ export type Piece = {
   styles: Set<string>;
   /** What a click does, if anything. */
   link?: { kind: "url" | "mention" | "mentionId" | "email" | "phone"; value: string; label?: string };
+  copyUrl?: string;
   spoiler: number;
 };
 

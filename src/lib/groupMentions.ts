@@ -25,7 +25,7 @@ export type ExpandResult = {
   config: GroupMentionsConfig;
 };
 
-const STORAGE_KEY = "oxigram.groupMentions";
+const STORAGE_KEY = "kyus.groupMentions";
 
 const DEFAULT_CONFIG: GroupMentionsConfig = {
   enabled: true,

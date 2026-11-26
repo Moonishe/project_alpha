@@ -16,7 +16,7 @@
   import Confirm from "./Confirm.svelte";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
-  import { liquidGlass, squish } from "./liquidGlass";
+  import { squish } from "./liquidGlass";
 
   let {
     dialogs,
@@ -248,20 +248,19 @@
 <div class="cleaner-overlay">
   <div class="backdrop" onclick={() => !busy && onclose()} role="presentation"></div>
   <div
-    class="modal glass-panel cleaner-modal"
+    class="modal glass-panel-static cleaner-modal"
     role="dialog"
     aria-modal="true"
     aria-label="Очистка сообщений"
     tabindex="-1"
     bind:this={box}
     use:floatingWindow={{ key: "cleaner", minWidth: 420, minHeight: 360 }}
-    use:liquidGlass={{ radius: 22, tier: "panel" }}
   >
     <header class="modal-head">
       <h2>Очистка сообщений</h2>
       <button
         type="button"
-        class="close-btn"
+        class="sheet-close-btn"
         disabled={busy}
         use:squish={{ dragPull: true, scale: 0.94 }}
         onclick={onclose}
@@ -456,32 +455,7 @@
     font-weight: 600;
   }
 
-  .close-btn {
-    flex: none;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid transparent;
-    border-radius: var(--radius-pill, 9999px);
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
-  }
-
-  .close-btn:hover:not(:disabled) {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 10%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 76%, rgb(16 21 30 / 68%));
-    border-color: rgb(255 255 255 / 16%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-    color: var(--text);
-  }
-
-  .cleaner-modal :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.close-btn):not(.chip):not(.pill)) {
+  .cleaner-modal :is(input:not([type="checkbox"]):not([type="radio"]), button:not(.sheet-close-btn):not(.chip):not(.pill)) {
     border-radius: var(--radius-control, 12px);
   }
 
@@ -520,9 +494,9 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 7px 10px;
+    padding: 6px 10px;
     border: 1px solid transparent;
-    border-radius: 10px;
+    border-radius: var(--radius-control, 12px);
     cursor: pointer;
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     transition: background 140ms ease, border-color 140ms ease;
@@ -624,13 +598,6 @@
     background: color-mix(in srgb, var(--danger) 20%, transparent);
   }
 
-  :global(:root[data-theme="light"]) .close-btn:hover:not(:disabled) {
-    background: rgb(255 255 255 / 86%);
-    border-color: rgb(15 23 42 / 14%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), 0 2px 6px rgb(15 23 42 / 8%);
-    color: var(--text);
-  }
-
   :global(:root[data-theme="light"]) .search {
     background: rgb(255 255 255 / 78%);
     border-color: rgb(15 23 42 / 12%);
@@ -676,6 +643,7 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .dialog-row,
     .progress-fill {
       transition: none;
     }

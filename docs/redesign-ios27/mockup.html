@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="icon" type="image/png" sizes="32x32" href="../../src-tauri/icons/32x32.png" />
-  <title>Oxigram · OriginOS 7 Crystal Glass v6</title>
+  <title>kyus · OriginOS 7 Crystal Glass v6</title>
   <style>
     /* =========================================================================
        1. DESIGN TOKENS (16 WCAG AA Solid Hex Tokens + Glass & Motion Scales)
@@ -2725,7 +2725,7 @@
   </style>
 </head>
 <body>
-  <!-- Dynamic Per-Shape Optical Refraction Filters (oxigram-glass v4) -->
+  <!-- Dynamic Per-Shape Optical Refraction Filters (kyus-glass v4) -->
   <svg id="lg-svg-defs" width="0" height="0" style="position:absolute;pointer-events:none;" aria-hidden="true">
     <defs id="lg-filter-defs"></defs>
   </svg>
@@ -2764,7 +2764,7 @@
       <div class="sidebar-footer">
         <div class="sidebar-footer-brand">
           <img class="brand-mark" src="../../src-tauri/icons/64x64.png" alt="" width="22" height="22" />
-          <span>Oxigram</span>
+          <span>kyus</span>
         </div>
         <button type="button" class="lab-trigger glass-sheen" id="btn-lab" aria-label="Открыть Glass Lab">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -2945,7 +2945,7 @@
     </div>
     <div class="drawer-footer-card">
       <div style="font-weight:600;color:var(--text);">18 МБ локальный кэш</div>
-      <div>Oxigram 0.1.0</div>
+      <div>kyus 0.1.0</div>
     </div>
   </nav>
 
@@ -3072,7 +3072,7 @@
       "use strict";
 
       /* =======================================================================
-         1. OXIGRAM-GLASS v5: OPTICAL BAKER + LRU CACHE + SVG CHROMIUM FILTERS
+         1. KYUS-GLASS v5: OPTICAL BAKER + LRU CACHE + SVG CHROMIUM FILTERS
          ======================================================================= */
       const GLASS_ENGINE = (() => {
         const SVG_NS = "http://www.w3.org/2000/svg";
@@ -3612,7 +3612,7 @@
           typing: "печатает...",
           status: "в сети",
           handle: "@anna_design",
-          pinnedText: "Сборка релиза Oxigram 0.1.0 и проверка Liquid Glass",
+          pinnedText: "Сборка релиза kyus 0.1.0 и проверка Liquid Glass",
           pinnedId: "m1",
           messages: [
             {
@@ -3680,7 +3680,7 @@
         },
         {
           id: "team",
-          name: "Команда Oxigram",
+          name: "Команда kyus",
           initials: "КО",
           grad: ["#42b883", "#237a57"],
           online: false,
@@ -3691,7 +3691,7 @@
           time: "14:38",
           typing: "записывает голосовое...",
           status: "12 участников, 4 в сети",
-          handle: "@oxigram_core",
+          handle: "@kyus_core",
           pinnedText: "Финальная проверка сборки перед релизом",
           pinnedId: "t1",
           messages: [
@@ -4772,7 +4772,7 @@
               <div style="width:148px;height:148px;border-radius:16px;background:#ffffff;padding:12px;display:grid;grid-template-columns:repeat(5,1fr);gap:4px;">
                 ${Array.from({ length: 25 }, (_, i) => `<span style="background:${(i * 7) % 3 === 0 ? "#0f1b2d" : "#e2e8f0"};border-radius:3px;"></span>`).join("")}
               </div>
-              <div style="font-size:13px;color:var(--text-dim);text-align:center;">Отсканируйте код в мобильном приложении Oxigram.</div>
+              <div style="font-size:13px;color:var(--text-dim);text-align:center;">Отсканируйте код в мобильном приложении kyus.</div>
             </div>
           `;
           el.modalActions.innerHTML = `<button type="button" class="btn-secondary" id="m-close-btn">Закрыть</button>`;
@@ -5572,7 +5572,7 @@
         positionDialogPill(false);
       });
 
-      // Register .glass-surface elements with oxigram-glass v6 Engine (skip .sidebar so it stays pure CSS vector blur)
+      // Register .glass-surface elements with kyus-glass v6 Engine (skip .sidebar so it stays pure CSS vector blur)
       const chromaticNodes = new Set([
         el.btnOrbAction,
         document.querySelector("#to-bottom .orb-surface"),

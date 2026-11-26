@@ -214,6 +214,26 @@ const GLYPHS: [[u8; 5]; 11] = [
     [0b000, 0b010, 0b111, 0b010, 0b000], // +
 ];
 
+fn badge_fill(accent: [u8; 3], weight: u16) -> [u8; 4] {
+    let mut color = mix([9, 24, 41], accent, weight);
+    let luminance = |[r, g, b]: [u8; 3]| {
+        let linear = |channel| {
+            let srgb = f64::from(channel) / 255.0;
+            if srgb <= 0.04045 {
+                srgb / 12.92
+            } else {
+                ((srgb + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    };
+    // Keep 4.5:1 against the white digits, even with a very light accent.
+    while luminance(color) > 1.05 / 4.5 - 0.05 {
+        color = mix([0; 3], color, 95);
+    }
+    [color[0], color[1], color[2], 255]
+}
+
 fn draw_badge(
     pixels: &mut [u8],
     text: &str,
@@ -234,8 +254,7 @@ fn draw_badge(
         PulseFrame::Bright => 62,
         PulseFrame::Fading => 58,
     };
-    let [r, g, b] = mix([9, 24, 41], appearance.accent, weight);
-    let fill = [r, g, b, 255];
+    let fill = badge_fill(appearance.accent, weight);
     for y in 0..height {
         for x in 0..width {
             if in_badge(x, y, width, height, 0) {
@@ -293,6 +312,32 @@ fn put_pixel(pixels: &mut [u8], x: usize, y: usize, color: [u8; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn white_badge_digits_keep_contrast_with_light_custom_accents() {
+        let appearance = Appearance::parse("#ffffff", false, "gear").unwrap();
+        for frame in [PulseFrame::Idle, PulseFrame::Bright, PulseFrame::Fading] {
+            let mut pixels = vec![0; SIDE * SIDE * 4];
+            draw_badge(&mut pixels, "1", false, frame, appearance);
+            let sample = (18 * SIDE + 26) * 4;
+            assert_eq!(pixels[sample + 3], 255);
+            let linear = |channel: u8| {
+                let srgb = f64::from(channel) / 255.0;
+                if srgb <= 0.04045 {
+                    srgb / 12.92
+                } else {
+                    ((srgb + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let luminance = 0.2126 * linear(pixels[sample])
+                + 0.7152 * linear(pixels[sample + 1])
+                + 0.0722 * linear(pixels[sample + 2]);
+            assert!(
+                1.05 / (luminance + 0.05) >= 4.5,
+                "{frame:?} badge is too light"
+            );
+        }
+    }
 
     #[test]
     fn badge_displays_counts_and_caps_overflow() {

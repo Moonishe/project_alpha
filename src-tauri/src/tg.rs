@@ -12,7 +12,7 @@
 //! needed to use the clients.
 //!
 //! On disk (`<data_dir>/accounts/`): each account lives in `<user_id>/`
-//! with its `oxigram.db` (session + cache) and `account.json` (profile);
+//! with its `kyus.db` (session + cache) and `account.json` (profile);
 //! a login in progress lives in `pending-<n>/` until it is renamed to the
 //! final slot. Windows refuses to rename a directory whose database is open,
 //! so adopting a finished login stops the pool and closes the database
@@ -43,7 +43,7 @@ use crate::store::chats as cache;
 use crate::store::{self, Db, session::SqliteSession};
 use crate::updates::{self, UiSink};
 
-const DB_FILE: &str = "oxigram.db";
+const DB_FILE: &str = "kyus.db";
 const ACCOUNT_FILE: &str = "account.json";
 const ACCOUNTS_DIR: &str = "accounts";
 const PENDING_PREFIX: &str = "pending-";
@@ -179,7 +179,7 @@ struct Connection {
     /// The only receiving end of the pool's update channel; handed to the
     /// update task once the account is authorized.
     updates: Option<mpsc::Receiver<UpdatesLike>>,
-    update_task: Option<JoinHandle<()>>,
+    update_task: Option<ManagedTask>,
     me: Option<Me>,
     /// Last known state of the update task, written by it on every connect
     /// or drop, read by `accounts_list`.
@@ -232,11 +232,11 @@ struct Inner {
     /// databases on every active-chat update. Invalidated on connect, switch,
     /// logout, adopt, and periodic recompute sweeps.
     lazy_unread_cache: HashMap<String, i64>,
-    /// Handle of the live QR poll task. Aborting and awaiting it drops the
-    /// task's client/session before a rename: on Windows an open session/DB
-    /// inside the scratch account tree makes `adopt`'s rename fail with
-    /// access denied.
-    qr_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    /// Handle of the live QR poll task. Stopping it awaits the inner task's
+    /// exit and drops its client/session before a rename: on Windows an open
+    /// session/DB inside the scratch account tree makes `adopt`'s rename fail
+    /// with access denied.
+    qr_task: Option<ManagedTask>,
     /// The slot whose QR the live poll task watches. The generation is global
     /// (one poller at a time), so exporting for a different slot retires this
     /// one's stale QR — otherwise cancelling an add would leave the previous
@@ -683,17 +683,26 @@ async fn run_emoji_batch(batch: EmojiBatch) {
 
 /// Where the paged dialog list currently stands.
 pub struct DialogCursor {
-    pub iter: DialogIter,
+    pub state: DialogCursorState,
     pub loaded: usize,
     /// A full-resync generation, used by the frontend to replace stale pages.
     pub generation: u64,
-    /// Peers actually returned during THIS generation. Final destructive
-    // reconciliation happens only when the iterator is exhausted.
-    pub seen: std::collections::HashSet<i64>,
-    /// Settings captured at generation start, so a mid-resync toggle cannot
-    // mix old and new retention/pin semantics.
-    pub preserve_removed: bool,
-    pub unlimited_pins: bool,
+}
+
+/// Active paging state vs. compacted finished state (drops `DialogIter` and
+/// `seen` as soon as a full generation finishes).
+pub enum DialogCursorState {
+    Active {
+        iter: DialogIter,
+        /// Peers actually returned during THIS generation. Final destructive
+        /// reconciliation happens only when the iterator is exhausted.
+        seen: std::collections::HashSet<i64>,
+        /// Settings captured at generation start, so a mid-resync toggle cannot
+        /// mix old and new retention/pin semantics.
+        preserve_removed: bool,
+        unlimited_pins: bool,
+    },
+    Done,
 }
 
 /// What one account may send as a reaction, as last fetched from the server.
@@ -784,7 +793,7 @@ pub struct Accounts {
     /// Per-slot async serialization around local SQLite operations and
     /// account directory deletion so sleeping slots (`dialog_cursor` is `None`)
     /// never race between `with_slot_db_local` and `forget_account`.
-    local_db_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    local_db_locks: std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// Per-account reaction capabilities for the picker filter, keyed by
     /// (slot, lifecycle generation): a re-login that reuses a slot name can
     /// never serve the previous account's Premium flag or emoji list. Bounded
@@ -799,10 +808,6 @@ pub struct Accounts {
     pub file_downloads: Arc<Semaphore>,
     /// Album "save all" exports: one at a time, apart from `file_downloads`.
     pub album_saves: Arc<Semaphore>,
-    /// In-flight viewer downloads by (slot, peer, message): the cancel command
-    /// flips the token and `download_to` notices between chunks (or mid-chunk).
-    download_cancels:
-        std::sync::Mutex<HashMap<(String, i64, i32), Arc<crate::download::CancelToken>>>,
     /// Files uploaded for an album and not sent yet, by (account slot, token).
     pub uploads: std::sync::Mutex<
         std::collections::HashMap<(String, String), grammers_client::media::Uploaded>,
@@ -859,7 +864,7 @@ pub struct Accounts {
     /// Slots with a logout/revoke in flight. `reconnect_all` skips them: a
     /// concurrent proxy change must not kill the temporary revoke connection
     /// before sign_out completes, or the server session stays alive (A2).
-    logging_out: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    logging_out: Arc<std::sync::Mutex<HashMap<String, LogoutEntry>>>,
     /// Monotonic per-CONNECTION sequence: every fresh `Connection` stamps the
     /// next value, so a supervisor or a half-finished connect can tell its own
     /// connection from a replacement (A-M1).
@@ -880,6 +885,16 @@ pub struct Accounts {
 #[cfg(test)]
 #[derive(Clone)]
 struct ReconnectGate {
+    parked: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
+/// Test-only barrier inside `revoke_sign_out` for deterministic logout race
+/// tests (concurrent logout coalescing, waiter cancellation, lifecycle bump).
+#[cfg(test)]
+#[derive(Clone)]
+struct SignOutGate {
+    slot: String,
     parked: Arc<tokio::sync::Notify>,
     resume: Arc<tokio::sync::Notify>,
 }
@@ -909,6 +924,8 @@ struct TestNet {
     /// offline machine or a revoked key), so a test can prove the local erase
     /// still proceeds.
     sign_out_err: Option<UiError>,
+    /// Consumed once when matching `slot`: parks `revoke_sign_out` until released.
+    sign_out_gate: Option<SignOutGate>,
     /// QR-scan password probe override: `Some(Some(token))` = the account has
     /// 2FA (finish_qr_login asks for the password), `Some(None)` = the scan
     /// already authorized the session (finish straight to Ready). Consumed
@@ -971,6 +988,91 @@ fn merge_session(scratch: &Path, existing: &Path) -> Result<(), UiError> {
     let _ = conn.execute_batch("DETACH DATABASE scratch;");
     result.map_err(UiError::internal)?;
     Ok(())
+}
+
+fn is_retryable_rename_err(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let meta = std::fs::symlink_metadata(&src_path)?;
+        if is_link(&meta) {
+            continue;
+        }
+        let dst_path = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if meta.is_file() {
+            let mut input = std::fs::File::open(&src_path)?;
+            let mut output = std::fs::File::create(&dst_path)?;
+            std::io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_files_staged(from: &Path, to: &Path) -> std::io::Result<()> {
+    let parent = to
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing account parent"))?;
+    let to_name = to.file_name().and_then(|n| n.to_str()).unwrap_or("slot");
+    let staging = parent.join(format!("{PENDING_PREFIX}adopting-{to_name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    if let Err(err) = copy_dir_recursive(from, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&staging, to) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    if std::fs::remove_dir_all(from).is_err() {
+        if let Ok(entries) = std::fs::read_dir(from) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(from);
+    }
+    Ok(())
+}
+
+/// Renames an adopted scratch directory into place, retrying briefly on Windows
+/// transient sharing/access-denied locks (Defender/indexer/SQLite flush) and
+/// falling back to a staged copy when a handle holds only the directory lock.
+async fn move_account_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    const BACKOFF_MS: [u64; 8] = [25, 50, 75, 100, 150, 200, 250, 300];
+    let mut attempt = 0usize;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_retryable_rename_err(&err) && attempt < BACKOFF_MS.len() => {
+                tokio::time::sleep(Duration::from_millis(BACKOFF_MS[attempt])).await;
+                attempt += 1;
+            }
+            Err(err) if is_retryable_rename_err(&err) => {
+                tracing::warn!(
+                    "rename {} -> {} blocked ({err}); falling back to staged copy",
+                    from.display(),
+                    to.display()
+                );
+                let from_owned = from.to_path_buf();
+                let to_owned = to.to_path_buf();
+                return tauri::async_runtime::spawn_blocking(move || {
+                    copy_dir_files_staged(&from_owned, &to_owned)
+                })
+                .await
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// `<cache_dir>/media/<slot>/…` — an account's pictures, inside the asset
@@ -1044,7 +1146,7 @@ fn erase_account_dir(dir: &Path, root: &Path) -> Result<(), UiError> {
     Ok(())
 }
 
-/// Moves a pre-multi-account install (a flat `oxigram.db` and a flat media
+/// Moves a pre-multi-account install (a flat `kyus.db` and a flat media
 /// tree under the cache) into `accounts/<self id>/`, keeping the session, and
 /// returns the slot it landed in. `None`: nothing to move (fresh install or
 /// an already-migrated one — the legacy file no longer exists).
@@ -1276,19 +1378,23 @@ where
     }
 }
 
-/// The QR poll loop's decision for one `auth.importLoginToken` result. Pure so
-/// the table is unit-testable without a network seam; the loop itself owns the
-/// sleep / generation / session side effects.
+/// The QR poll loop's decision for one `auth.exportLoginToken` or migrated
+/// `auth.importLoginToken` result. Pure so the table is unit-testable without a
+/// network seam; the loop itself owns the sleep / generation / session side
+/// effects.
 enum PollStep {
     /// Scan confirmed — `Success`, or 2FA's `SESSION_PASSWORD_NEEDED` (the
     /// session holds an auth key; `current_for` asks for the password).
     Confirmed,
     /// The account lives on another DC: poll the migrated token there.
     Migrate { dc_id: i32, token: Vec<u8> },
+    /// Still waiting for the user to scan; carries the token Telegram returned
+    /// so home-DC polling detects server-side token rotation.
+    Waiting(Vec<u8>),
     /// Token expired/replaced or key unregistered: stop, the window re-exports.
     Stop,
-    /// Not scanned yet, or a transient network/flood error: retry next tick.
-    Retry,
+    /// Transient network/flood error: retry next tick (optional flood seconds).
+    Retry(Option<u32>),
 }
 
 fn poll_step(result: Result<tl::enums::auth::LoginToken, InvocationError>) -> PollStep {
@@ -1298,6 +1404,7 @@ fn poll_step(result: Result<tl::enums::auth::LoginToken, InvocationError>) -> Po
             dc_id: migrate.dc_id,
             token: migrate.token,
         },
+        Ok(tl::enums::auth::LoginToken::Token(login)) => PollStep::Waiting(login.token),
         // The scan was confirmed but the account has a cloud password (2FA):
         // Telegram answers with SESSION_PASSWORD_NEEDED rather than Success.
         // Matched by name, before the generic 400/401 stops below.
@@ -1309,51 +1416,67 @@ fn poll_step(result: Result<tl::enums::auth::LoginToken, InvocationError>) -> Po
         // The connection was torn down (sign-out, forgotten account): the pool
         // runner is gone, so every later poll would just fail and sleep forever.
         Err(InvocationError::Dropped(_)) => PollStep::Stop,
-        // Ok(Token) = not scanned yet; Io/timeout/flood = transient.
-        _ => PollStep::Retry,
+        Err(InvocationError::Rpc(err)) if err.code == 420 => PollStep::Retry(err.value),
+        // Io/timeout/InvalidDc = transient.
+        _ => PollStep::Retry(None),
     }
 }
 
-/// Watches for the QR scan: polls `auth.importLoginToken` and, once Telegram
-/// confirms it (directly or after a DC migration), flips `scanned`. A scan of
+/// Watches for the QR scan: polls `auth.exportLoginToken` on the home DC (or
+/// `auth.importLoginToken` after a `MigrateTo` redirect) and, once Telegram
+/// confirms it, flips `scanned` and notifies the window immediately. A scan of
 /// an account with a cloud password (2FA) is confirmed with the RPC error
 /// `SESSION_PASSWORD_NEEDED` instead of `Success` — that also flips `scanned`,
-/// and `current_for` then asks for the password. The login itself is finished
-/// by `current_for` when the window next asks, so this loop owns no locks and
-/// cannot deadlock anything. A token Telegram refuses for good (expired or
-/// replaced by `qr_refresh`) ends the loop: nobody is waiting on the flag
-/// anymore. So does a generation bump — the manager's only handle on this
-/// task, which owns no locks it could be cancelled through.
+/// and `current_for` then asks for the password.
+#[allow(clippy::too_many_arguments)]
 async fn qr_poll_loop(
     client: Client,
-    mut token: Vec<u8>,
+    api_id: i32,
+    api_hash: String,
+    initial_token: Vec<u8>,
     session: Arc<SqliteSession>,
     scanned: Arc<std::sync::atomic::AtomicBool>,
     qr_generation: Arc<std::sync::atomic::AtomicU64>,
     qr_dead: Arc<std::sync::atomic::AtomicBool>,
     generation: u64,
+    app: Option<tauri::AppHandle>,
 ) {
     // Bound DC redirects so a misbehaving server cannot loop the poller forever
     // (mirrors the export-side limit in `start_qr_login`).
     let mut migrations = 0;
+    let mut migrated_token: Option<Vec<u8>> = None;
+    let mut delay = Duration::from_secs(1);
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        delay = Duration::from_secs(1);
         // A newer login replaced this one (fresh export, phone fallback,
-        // forgotten account): quit before touching the network again. The
-        // task owns no locks, so this counter is the only way anyone can
-        // stop it — the alternative was a poller flipping a flag nobody
-        // reads, or worse, authorizing a session behind the phone form.
+        // forgotten account): quit before touching the network again.
         if generation != qr_generation.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        // `invoke` dials the session's home DC, so after a migration below the
-        // next poll already targets the new DC with the migrated token.
-        let result = client
-            .invoke(&tl::functions::auth::ImportLoginToken { token: token.clone() })
-            .await;
+        let result = if let Some(ref token) = migrated_token {
+            client
+                .invoke(&tl::functions::auth::ImportLoginToken {
+                    token: token.clone(),
+                })
+                .await
+        } else {
+            client
+                .invoke(&tl::functions::auth::ExportLoginToken {
+                    api_id,
+                    api_hash: api_hash.clone(),
+                    except_ids: Vec::new(),
+                })
+                .await
+        };
         match poll_step(result) {
             PollStep::Confirmed => break,
-            PollStep::Migrate { dc_id, token: migrated } => {
+            PollStep::Migrate {
+                dc_id,
+                token: migrated,
+            } => {
                 if migrations >= 2 {
                     if generation == qr_generation.load(std::sync::atomic::Ordering::Relaxed) {
                         qr_dead.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1361,44 +1484,105 @@ async fn qr_poll_loop(
                     return;
                 }
                 migrations += 1;
-                // The account lives on another DC: point the session at it and
-                // poll the MIGRATED token there. A transient failure on the new
-                // DC must not fall back to the old token/DC — that one is
-                // already migrated and answers 400, which would kill the poller
-                // and lose a confirmed scan. Check the generation before writing
-                // the session so a concurrent reconnect cannot race the home DC.
+                // Check generation before mutating the session home DC.
                 if generation != qr_generation.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
                 let _ = session.set_home_dc_id(dc_id).await;
-                token = migrated;
+                migrated_token = Some(migrated);
+                // Immediately import on the migrated DC without sleeping 1 s.
+                delay = Duration::ZERO;
+                continue;
+            }
+            PollStep::Waiting(returned_token) => {
+                if migrated_token.is_none() && returned_token != initial_token {
+                    // Server rotated past the displayed QR; wake check_qr to refresh.
+                    if generation == qr_generation.load(std::sync::atomic::Ordering::Relaxed) {
+                        qr_dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return;
+                }
                 continue;
             }
             PollStep::Stop => {
                 // The token is dead server-side. Signal it so `current_for`
-                // re-exports even when the local clock still thinks it is valid
-                // (clock-behind skew), instead of showing a dead QR until the
-                // local expiry. Only for the login still watched.
+                // re-exports even when the local clock still thinks it is valid.
                 if generation == qr_generation.load(std::sync::atomic::Ordering::Relaxed) {
                     qr_dead.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 return;
             }
-            PollStep::Retry => continue,
+            PollStep::Retry(wait_secs) => {
+                if let Some(secs) = wait_secs {
+                    delay = Duration::from_secs(u64::from(secs.clamp(1, 30)));
+                }
+                continue;
+            }
         }
     }
-    // The login may have been replaced while the import was in flight (a
-    // proxy reconnect bumps the generation): the authorized session is then
-    // recovered by the next state() probe, but this stale poller must not
-    // claim the scan for a login nobody watches.
+    // The login may have been replaced while the poll was in flight: this stale
+    // poller must not claim the scan for a login nobody watches.
     if generation != qr_generation.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     scanned.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(app) = app {
+        use tauri::Emitter;
+        let _ = app.emit("kyus:qr-scanned", ());
+    }
 }
 
 /// Stands in for the unread callback when no app handle exists (tests).
 fn noop() {}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A supervised task handle whose `stop()` aborts the INNER future and awaits
+/// its completion before returning, guaranteeing all captured handles (`Client`,
+/// `SqliteSession`, `Db`) are dropped before a Windows rename/erase.
+struct ManagedTask {
+    outer: JoinHandle<()>,
+    inner_abort: tokio::task::AbortHandle,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ManagedTask {
+    async fn stop(self) {
+        self.stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.inner_abort.abort();
+        let _ = self.outer.await;
+    }
+}
+
+fn spawn_managed<F>(name: &'static str, fut: F) -> ManagedTask
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let inner = async_runtime::spawn(fut);
+    let inner_abort = inner.inner().abort_handle();
+    let guard_abort = inner_abort.clone();
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopping_outer = Arc::clone(&stopping);
+    let outer = async_runtime::spawn(async move {
+        let _guard = AbortOnDrop(guard_abort);
+        if let Err(err) = inner.await {
+            if !stopping_outer.load(std::sync::atomic::Ordering::Relaxed) {
+                tracing::error!("spawned task \"{name}\" died: {err}");
+            }
+        }
+    });
+    ManagedTask {
+        outer,
+        inner_abort,
+        stopping,
+    }
+}
 
 /// Spawns a task whose death is LOGGED instead of vanishing with a dropped
 /// JoinHandle: a panic in a bare `spawn` is silent unless someone awaits
@@ -1411,12 +1595,6 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     async_runtime::spawn(async move {
-        struct AbortOnDrop(tokio::task::AbortHandle);
-        impl Drop for AbortOnDrop {
-            fn drop(&mut self) {
-                self.0.abort();
-            }
-        }
         let inner = async_runtime::spawn(fut);
         let _guard = AbortOnDrop(inner.inner().abort_handle());
         if let Err(err) = inner.await {
@@ -1425,17 +1603,59 @@ where
     })
 }
 
-/// Clears a slot's logout marker even when the logout future is dropped (a
-/// webview reload cancels the command). Otherwise `reconnect_all`, the
-/// supervisor and `demote_to_lazy` would skip the slot until the next start.
+struct LogoutEntry {
+    generation: u64,
+    holders: usize,
+    done: Arc<tokio::sync::Notify>,
+    outcome: Arc<std::sync::Mutex<Option<Result<(), UiError>>>>,
+}
+
+enum LogoutRole<'a> {
+    Leader {
+        outcome: Arc<std::sync::Mutex<Option<Result<(), UiError>>>>,
+        guard: LoggingOutGuard<'a>,
+    },
+    Waiter {
+        done: Arc<tokio::sync::Notify>,
+        outcome: Arc<std::sync::Mutex<Option<Result<(), UiError>>>>,
+        guard: LoggingOutGuard<'a>,
+    },
+}
+
+/// Clears a slot's logout marker when the active leader finishes or drops,
+/// while decrements from cancelled waiters never clear the active leader's
+/// marker.
 struct LoggingOutGuard<'a> {
     tg: &'a Accounts,
     slot: &'a str,
+    generation: u64,
+    is_leader: bool,
+    done: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for LoggingOutGuard<'_> {
     fn drop(&mut self) {
-        self.tg.clear_logging_out(self.slot);
+        let should_notify = {
+            let mut map = self
+                .tg
+                .logging_out
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut removed = false;
+            if let Some(entry) = map.get_mut(self.slot) {
+                if entry.generation == self.generation && Arc::ptr_eq(&entry.done, &self.done) {
+                    entry.holders = entry.holders.saturating_sub(1);
+                    if self.is_leader || entry.holders == 0 {
+                        map.remove(self.slot);
+                        removed = true;
+                    }
+                }
+            }
+            self.is_leader || removed
+        };
+        if should_notify {
+            self.done.notify_waiters();
+        }
     }
 }
 
@@ -1470,7 +1690,6 @@ impl Accounts {
             thumb_downloads: Arc::new(Semaphore::new(PARALLEL_THUMBS)),
             file_downloads: Arc::new(Semaphore::new(PARALLEL_FILES)),
             album_saves: Arc::new(Semaphore::new(PARALLEL_ALBUM_SAVES)),
-            download_cancels: std::sync::Mutex::new(HashMap::new()),
             uploads: Default::default(),
             image_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             media_flights: std::sync::Mutex::new(HashMap::new()),
@@ -1483,7 +1702,7 @@ impl Accounts {
             offline_pending: std::sync::Mutex::new(HashMap::new()),
             connect_retrying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             slot_lifecycle: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            logging_out: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            logging_out: Arc::new(std::sync::Mutex::new(HashMap::new())),
             connection_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             test_net: std::sync::Mutex::new(TestNet::default()),
@@ -1604,7 +1823,7 @@ impl Accounts {
         let prepared = {
             // A departed or logging-out account (logged out / forgotten while
             // a retry or supervisor waited) must never have its directory or
-            // `oxigram.db` recreated, and a lazy account stays offline until
+            // `kyus.db` recreated, and a lazy account stays offline until
             // `accounts_switch` promotes it.
             let mut inner = self.inner.lock().await;
             if self.is_logging_out(slot) || inner.lazy.contains(slot) {
@@ -1823,8 +2042,7 @@ impl Accounts {
                 // on another slot must not steal the active poller.
                 if inner.qr_slot.as_deref() == Some(slot.as_str()) {
                     if let Some(task) = inner.qr_task.take() {
-                        task.abort();
-                        let _ = task.await;
+                        task.stop().await;
                     }
                 }
                 self.disconnect(&mut inner, &slot).await;
@@ -1990,6 +2208,20 @@ impl Accounts {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) async fn test_seed_connected_slot(&self, slot: &str, id: i64) -> Handles {
+        let mut inner = self.inner.lock().await;
+        self.ensure_account(&mut inner, slot);
+        let conn = self.connect(&mut inner, slot).unwrap();
+        conn.me = Some(Me {
+            id,
+            name: format!("User {id}"),
+            ..Default::default()
+        });
+        drop(inner);
+        self.handles_for(slot).await.unwrap()
+    }
+
     /// The account's reaction capabilities — its Premium flag and the server's
     /// emoji -> premium map — for the picker filter in `actions`.
     ///
@@ -2058,12 +2290,20 @@ impl Accounts {
             fetched_at: Instant::now(),
         };
         // Never resurrect an entry for a slot that was logged out or adopted
-        // while the RPCs were in flight.
-        if self.lifecycle_gen(&handles.slot) == handles.generation {
-            self.reaction_state
+        // while the RPCs were in flight. Lock order: `slot_lifecycle` ->
+        // `reaction_state`, matching `bump_lifecycle`.
+        {
+            let lifecycle = self
+                .slot_lifecycle
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(key, state.clone());
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let current_gen = lifecycle.get(&handles.slot).copied().unwrap_or(0);
+            if current_gen == handles.generation {
+                self.reaction_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(key, state.clone());
+            }
         }
         Some(state)
     }
@@ -2379,8 +2619,7 @@ impl Accounts {
         self.qr_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(task) = inner.qr_task.take() {
-            task.abort();
-            let _ = task.await;
+            task.stop().await;
         }
         self.ensure_account(&mut inner, &slot).login = Login::Phone;
         self.state_locked(&mut inner).await
@@ -2408,14 +2647,13 @@ impl Accounts {
         // poller left from an earlier QR.
         self.ensure_account(&mut inner, &slot).login = Login::Idle;
         if let Some(task) = inner.qr_task.take() {
-            task.abort();
-            let _ = task.await;
+            task.stop().await;
         }
         let (client, session) = {
             let connection = self.connect(&mut inner, &slot)?;
             (connection.client.clone(), Arc::clone(&connection.session))
         };
-        self.start_qr_login(&mut inner, &slot, &client, &session).await
+        self.start_qr_login(&mut inner, &slot, client, session).await
     }
 
     /// The legacy single-account sign-out: the active account out of the
@@ -2425,27 +2663,7 @@ impl Accounts {
             let inner = self.inner.lock().await;
             self.active_slot(&inner)?
         };
-        // The page may hold the SQLite handle; the erase below must not race it.
-        let _slot_page = self.hold_slot_cursor(&slot).await;
-        {
-            // A2: hold the logout guard while the remote revoke runs.
-            let _inner = self.inner.lock().await;
-            self.mark_logging_out(&slot);
-        }
-        let _logging_out = LoggingOutGuard { tg: self, slot: &slot };
-        // A-M2: revoke remotely outside the lock (best-effort, bounded), then
-        // erase locally regardless of the revocation outcome.
-        let captured = self.revoke_remote(&slot).await;
-        let mut inner = self.inner.lock().await;
-        if let Some(gen_seq) = captured {
-            if self.lifecycle_gen(&slot) != gen_seq {
-                return self.state_locked(&mut inner).await;
-            }
-        }
-        let res = self.logout_locked(&mut inner, &slot).await;
-        self.clear_logging_out(&slot);
-        res?;
-        self.state_locked(&mut inner).await
+        self.logout_slot(&slot).await
     }
 
     /// `accounts_add`: opens a pending login slot and hands the login
@@ -2634,29 +2852,77 @@ impl Accounts {
     /// the app is back at the phone screen).
     pub async fn accounts_logout(&self, slot: &str) -> Result<UiState, UiError> {
         validate_slot(slot)?;
-        // The page may hold the SQLite handle; the erase below must not race it.
-        let _slot_page = self.hold_slot_cursor(slot).await;
-        {
-            // A2: hold the logout guard while the remote revoke runs.
-            let _inner = self.inner.lock().await;
-            self.mark_logging_out(slot);
-        }
-        let _logging_out = LoggingOutGuard { tg: self, slot };
-        // A-M2: best-effort remote revocation OUTSIDE the lock, then the
-        // unconditional local teardown.
-        let captured = self.revoke_remote(slot).await;
-        let mut inner = self.inner.lock().await;
-        if let Some(gen_seq) = captured {
-            if self.lifecycle_gen(slot) != gen_seq {
-                // Recycled while the revocation ran: the old incarnation is
-                // already gone; do not tear down its replacement.
-                return self.state_locked(&mut inner).await;
+        self.logout_slot(slot).await
+    }
+
+    /// Coalesced logout coordinator for `slot`: concurrent calls for the same
+    /// `(slot, generation)` share a single remote revoke + local erase.
+    async fn logout_slot(&self, slot: &str) -> Result<UiState, UiError> {
+        loop {
+            let (expected_gen, role) = {
+                let _inner = self.inner.lock().await;
+                let expected_gen = self.lifecycle_gen(slot);
+                (expected_gen, self.acquire_logout(slot, expected_gen))
+            };
+            match role {
+                LogoutRole::Waiter {
+                    done,
+                    outcome,
+                    guard,
+                } => {
+                    let notified = done.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let still_active = {
+                        let map = self
+                            .logging_out
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        map.get(slot).is_some_and(|entry| {
+                            entry.generation == expected_gen && Arc::ptr_eq(&entry.done, &done)
+                        })
+                    };
+                    if still_active {
+                        notified.await;
+                    }
+                    drop(guard);
+                    let result = outcome
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    match result {
+                        Some(Ok(())) => return self.state().await,
+                        Some(Err(err)) => return Err(err),
+                        None => continue,
+                    }
+                }
+                LogoutRole::Leader { outcome, guard } => {
+                    // A-M2: best-effort remote revocation OUTSIDE the lock,
+                    // then the unconditional local teardown.
+                    let _ = self.revoke_remote(slot).await;
+                    // The page may hold the SQLite handle; the erase below must
+                    // not race it. Lock order: dialog_cursor -> inner -> local_db_locks.
+                    let _slot_page = self.hold_slot_cursor(slot).await;
+                    let mut inner = self.inner.lock().await;
+                    if self.lifecycle_gen(slot) != expected_gen {
+                        // Recycled while the revocation ran: the old incarnation
+                        // is already gone; do not tear down its replacement.
+                        *outcome
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Ok(()));
+                        drop(guard);
+                        return self.state_locked(&mut inner).await;
+                    }
+                    let res = self.logout_locked(&mut inner, slot).await;
+                    *outcome
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(res.clone());
+                    drop(guard);
+                    res?;
+                    return self.state_locked(&mut inner).await;
+                }
             }
         }
-        let res = self.logout_locked(&mut inner, slot).await;
-        self.clear_logging_out(slot);
-        res?;
-        self.state_locked(&mut inner).await
     }
 
     /// The tray/title-bar number: unread in unmuted dialogs, summed over
@@ -2802,10 +3068,23 @@ impl Accounts {
         };
         validate_slot(&slot)?;
 
-        // Exact lock order: cursor -> local_db_locks (with `inner` only tried,
-        // never awaited while holding `local_db_locks`, so `forget_all_accounts`
-        // holding `inner` and awaiting `local_db_locks` can never deadlock).
+        // Exact lock order: cursor -> inner -> local_db_locks. Pre-check slot
+        // eligibility before inserting a `Weak` entry into `local_db_locks` so
+        // probing arbitrary unregistered slots leaves the map untouched.
         let _slot_cursor = self.hold_slot_cursor(&slot).await;
+
+        {
+            let inner = self.inner.lock().await;
+            let registered = !self.is_logging_out(&slot)
+                && !slot.starts_with(PENDING_PREFIX)
+                && (account_dir(&self.data_dir, &slot).is_dir()
+                    || inner.accounts.contains_key(&slot)
+                    || inner.lazy.contains(&slot)
+                    || inner.adding.as_deref() == Some(slot.as_str()));
+            if !registered {
+                return Err(UiError::new("ACCOUNT_GONE", "the account is not available"));
+            }
+        }
 
         let (_slot_db, expected_gen, live_db) = loop {
             let slot_db = self.lock_slot_db(&slot).await;
@@ -2813,7 +3092,9 @@ impl Accounts {
                 let registered = !self.is_logging_out(&slot)
                     && !slot.starts_with(PENDING_PREFIX)
                     && (account_dir(&self.data_dir, &slot).is_dir()
-                        || inner.accounts.contains_key(&slot));
+                        || inner.accounts.contains_key(&slot)
+                        || inner.lazy.contains(&slot)
+                        || inner.adding.as_deref() == Some(slot.as_str()));
                 if !registered {
                     return Err(UiError::new("ACCOUNT_GONE", "the account is not available"));
                 }
@@ -2837,7 +3118,8 @@ impl Accounts {
             let logging = logging_out
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains(&slot_owned);
+                .get(&slot_owned)
+                .is_some_and(|entry| entry.generation == expected_gen);
             if logging {
                 return false;
             }
@@ -2951,60 +3233,162 @@ impl Accounts {
             .unwrap_or(0)
     }
 
+    /// Atomically verifies `slot`'s lifecycle generation and returns or
+    /// initializes its `DialogCursor` under `slot_lifecycle` -> `dialog_cursor`
+    /// so a late insert after `bump_lifecycle` is impossible.
+    pub(crate) fn get_or_init_dialog_cursor(
+        &self,
+        slot: &str,
+        generation: u64,
+        reset: bool,
+        init: impl FnOnce(u64) -> DialogCursor,
+    ) -> Result<Arc<tokio::sync::Mutex<DialogCursor>>, UiError> {
+        let lifecycle = self
+            .slot_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current_gen = lifecycle.get(slot).copied().unwrap_or(0);
+        if current_gen != generation {
+            return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+        }
+        let mut cursors = self
+            .dialog_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if reset || !cursors.contains_key(slot) {
+            let dialog_gen = self
+                .dialog_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            cursors.insert(
+                slot.to_owned(),
+                Arc::new(tokio::sync::Mutex::new(init(dialog_gen))),
+            );
+        }
+        Ok(Arc::clone(&cursors[slot]))
+    }
+
     /// Retires every Handle/long-task captured for `slot` before this point:
     /// called on forget/logout and when an adopt moves the account away.
     ///
-    /// The retired generation's cached reaction capabilities die with it: at
-    /// bump time EVERY entry for the slot names a generation that no longer
-    /// exists (no entry can already carry the new one), so a slot-wide retain
-    /// is exact and the map cannot outgrow the set of live slots. The insert
-    /// in `reaction_state` re-checks `lifecycle_gen`, so an RPC still in
-    /// flight cannot resurrect an entry for the retired generation.
+    /// Lock order: `slot_lifecycle` -> `reaction_state` / `dialog_cursor`, so
+    /// concurrent `reaction_state` and `get_or_init_dialog_cursor` checks never
+    /// interleave an insert after the purge.
     fn bump_lifecycle(&self, slot: &str) {
+        let mut map = self
+            .slot_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *map.entry(slot.to_owned()).or_insert(0) += 1;
         {
-            let mut map = self
-                .slot_lifecycle
+            self.reaction_state
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *map.entry(slot.to_owned()).or_insert(0) += 1;
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|(cached_slot, _), _| cached_slot != slot);
         }
-        self.reaction_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|(cached_slot, _), _| cached_slot != slot);
-    }
-
-    /// Marks a logout/revoke in flight so a concurrent `reconnect_all` does
-    /// not rebuild (and thereby kill) the temporary revoke connection (A2).
-    /// Called with the manager lock held, keeping the inner→logging_out order.
-    fn mark_logging_out(&self, slot: &str) {
-        self.logging_out
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(slot.to_owned());
-    }
-
-    fn clear_logging_out(&self, slot: &str) {
-        self.logging_out
+        self.dialog_cursor
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(slot);
     }
 
+    /// Enters or joins the active logout coordinator for `(slot, generation)`.
+    fn acquire_logout<'a>(&'a self, slot: &'a str, generation: u64) -> LogoutRole<'a> {
+        let mut map = self
+            .logging_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = map.get_mut(slot) {
+            if entry.generation == generation {
+                entry.holders += 1;
+                let done = Arc::clone(&entry.done);
+                let outcome = Arc::clone(&entry.outcome);
+                return LogoutRole::Waiter {
+                    done: Arc::clone(&done),
+                    outcome,
+                    guard: LoggingOutGuard {
+                        tg: self,
+                        slot,
+                        generation,
+                        is_leader: false,
+                        done,
+                    },
+                };
+            }
+        }
+        let done = Arc::new(tokio::sync::Notify::new());
+        let outcome = Arc::new(std::sync::Mutex::new(None));
+        map.insert(
+            slot.to_owned(),
+            LogoutEntry {
+                generation,
+                holders: 1,
+                done: Arc::clone(&done),
+                outcome: Arc::clone(&outcome),
+            },
+        );
+        LogoutRole::Leader {
+            outcome,
+            guard: LoggingOutGuard {
+                tg: self,
+                slot,
+                generation,
+                is_leader: true,
+                done,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn mark_logging_out(&self, slot: &str) {
+        let generation = self.lifecycle_gen(slot);
+        self.logging_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                slot.to_owned(),
+                LogoutEntry {
+                    generation,
+                    holders: 1,
+                    done: Arc::new(tokio::sync::Notify::new()),
+                    outcome: Arc::new(std::sync::Mutex::new(None)),
+                },
+            );
+    }
+
+    #[cfg(test)]
+    fn clear_logging_out(&self, slot: &str) {
+        let removed = self
+            .logging_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(slot);
+        if let Some(entry) = removed {
+            entry.done.notify_waiters();
+        }
+    }
+
     /// Serializes local SQLite open/migrate/query operations on `slot` against
     /// `forget_account` directory deletion, including for sleeping slots where
-    /// `dialog_cursor` has no entry.
+    /// `dialog_cursor` has no entry. Expired `Weak` entries are pruned on entry
+    /// so bursts of unique slots leave both length and capacity bounded.
     async fn lock_slot_db(&self, slot: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let mutex = {
             let mut locks = self
                 .local_db_locks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Arc::clone(
-                locks
-                    .entry(slot.to_owned())
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-            )
+            locks.retain(|_, weak| weak.strong_count() > 0);
+            if locks.capacity() > 32 && locks.len() * 4 < locks.capacity() {
+                locks.shrink_to_fit();
+            }
+            if let Some(existing) = locks.get(slot).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(slot.to_owned(), Arc::downgrade(&fresh));
+                fresh
+            }
         };
         mutex.lock_owned().await
     }
@@ -3025,10 +3409,12 @@ impl Accounts {
     }
 
     fn is_logging_out(&self, slot: &str) -> bool {
+        let current_gen = self.lifecycle_gen(slot);
         self.logging_out
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(slot)
+            .get(slot)
+            .is_some_and(|entry| entry.generation == current_gen)
     }
 
     /// True when `slot` is a valid registered account (not a pending login and
@@ -3056,49 +3442,6 @@ impl Accounts {
         self.lifecycle_gen(slot) == generation
     }
 
-    /// Registers (or replaces) the cancel token of one viewer download. A
-    /// re-request of the same file gets a FRESH token: the previous attempt
-    /// keeps its own and still finishes or times out, while `cancel_download`
-    /// always names the latest attempt. Test-only since 4.1: the live path is
-    /// the per-caller token inside `FileFlight`; the registry survives for the
-    /// cancel-registry unit test and as the legacy fallback shape.
-    #[cfg(test)]
-    pub(crate) fn register_download(
-        &self,
-        slot: &str,
-        peer_id: i64,
-        message_id: i32,
-    ) -> Arc<crate::download::CancelToken> {
-        let token = Arc::new(crate::download::CancelToken::new());
-        self.download_cancels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert((slot.to_owned(), peer_id, message_id), Arc::clone(&token));
-        token
-    }
-
-    /// Drops the registry entry when a download ends, but only if it still
-    /// names THIS attempt: a newer registration must survive the old one's
-    /// cleanup (the same ptr_eq rule as the dialog cursors). Test-only since
-    /// 4.1, matching `register_download`.
-    #[cfg(test)]
-    pub(crate) fn finish_download(
-        &self,
-        slot: &str,
-        peer_id: i64,
-        message_id: i32,
-        token: &Arc<crate::download::CancelToken>,
-    ) {
-        let mut cancels = self
-            .download_cancels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let key = (slot.to_owned(), peer_id, message_id);
-        if cancels.get(&key).is_some_and(|current| Arc::ptr_eq(current, token)) {
-            cancels.remove(&key);
-        }
-    }
-
     /// Cancels the latest in-flight download of one file (viewer closed or
     /// switched away). Returns whether anything was actually running.
     ///
@@ -3107,20 +3450,8 @@ impl Accounts {
     /// own token that flips when the LAST caller leaves, so closing one viewer
     /// never aborts a download another viewer is still waiting for.
     pub fn cancel_download(&self, slot: &str, peer_id: i64, message_id: i32) -> bool {
-        if let Some(flight) = self.file_flight_for(slot, peer_id, message_id) {
-            return flight.cancel_one();
-        }
-        let cancels = self
-            .download_cancels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match cancels.get(&(slot.to_owned(), peer_id, message_id)) {
-            Some(token) => {
-                token.cancel();
-                true
-            }
-            None => false,
-        }
+        self.file_flight_for(slot, peer_id, message_id)
+            .is_some_and(|flight| flight.cancel_one())
     }
 
     /// Cancels every in-flight download of a slot (logout/forget): the tasks
@@ -3147,15 +3478,6 @@ impl Accounts {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .iter()
             {
-                token.cancel();
-            }
-        }
-        let cancels = self
-            .download_cancels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for ((owner, _, _), token) in cancels.iter() {
-            if owner == slot {
                 token.cancel();
             }
         }
@@ -3560,7 +3882,7 @@ impl Accounts {
         // holds a borrow of `inner` that the call needs back.
         let client = connection.client.clone();
         let session = Arc::clone(&connection.session);
-        match self.start_qr_login(inner, slot, &client, &session).await {
+        match self.start_qr_login(inner, slot, client, session).await {
             Ok(state) => Ok(state),
             Err(err) if err.code == "SESSION_PASSWORD_NEEDED" => {
                 // The session's auth key requires the cloud password (2FA)
@@ -3569,6 +3891,7 @@ impl Accounts {
                 // SESSION_PASSWORD_NEEDED. Show the password screen instead of
                 // falling back to the phone form (which hid the password field).
                 tracing::info!("QR login requires the cloud password; showing the password screen");
+                let client = self.connect(inner, slot)?.client.clone();
                 self.qr_password_step(inner, slot, &client).await
             }
             Err(err) => {
@@ -3619,8 +3942,8 @@ impl Accounts {
         &self,
         inner: &mut Inner,
         slot: &str,
-        client: &Client,
-        session: &Arc<SqliteSession>,
+        client: Client,
+        session: Arc<SqliteSession>,
     ) -> Result<UiState, UiError> {
         let (api_id, api_hash) = {
             let keys = inner.keys.as_ref().unwrap();
@@ -3646,7 +3969,7 @@ impl Accounts {
             None => {
                 with_login_timeout(client.invoke(&tl::functions::auth::ExportLoginToken {
                     api_id,
-                    api_hash,
+                    api_hash: api_hash.clone(),
                     except_ids: Vec::new(),
                 }))
                 .await
@@ -3656,11 +3979,16 @@ impl Accounts {
             Ok(token) => token,
             // 2FA: the session's key needs the cloud password BEFORE a token can
             // be exported (Telegram answers exportLoginToken with
-            // SESSION_PASSWORD_NEEDED). Show the password screen for every caller
-            // (state / login_qr / qr_refresh), not a phone fallback or bare error.
+            // SESSION_PASSWORD_NEEDED). Stop any lingering poller, then show
+            // the password screen for every caller.
             Err(err) if err.code == "SESSION_PASSWORD_NEEDED" => {
                 tracing::info!("QR export requires the cloud password; showing the password screen");
-                return self.qr_password_step(inner, slot, client).await;
+                self.qr_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(task) = inner.qr_task.take() {
+                    task.stop().await;
+                }
+                return self.qr_password_step(inner, slot, &client).await;
             }
             Err(err) => return Err(err),
         };
@@ -3675,23 +4003,37 @@ impl Accounts {
                     if migrations >= 2 {
                         return Err(UiError::new("QR_MIGRATION_FAILED", "too many DC redirects"));
                     }
-                    token = with_login_timeout(client.invoke_in_dc(
+                    token = match with_login_timeout(client.invoke_in_dc(
                         migrate.dc_id,
                         &tl::functions::auth::ImportLoginToken {
                             token: migrate.token,
                         },
                     ))
-                    .await?;
+                    .await
+                    {
+                        Ok(token) => token,
+                        Err(err) if err.code == "SESSION_PASSWORD_NEEDED" => {
+                            let _ = session.set_home_dc_id(migrate.dc_id).await;
+                            self.qr_generation
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(task) = inner.qr_task.take() {
+                                task.stop().await;
+                            }
+                            return self.qr_password_step(inner, slot, &client).await;
+                        }
+                        Err(err) => return Err(err),
+                    };
                     // Raw QR login does not pass through grammers' phone
                     // helpers, which normally set the home DC for us.
                     let _ = session.set_home_dc_id(migrate.dc_id).await;
                     migrations += 1;
                 }
                 // Success means the session is ALREADY authorized (e.g. a scan
-                // completed during a re-export). Finish the login instead of
-                // trapping the user on the phone form, from which every QR
-                // attempt would just export Success again.
+                // completed during a re-export). Drop our client/session clones
+                // before `ready` -> `adopt` renames the Windows directory.
                 tl::enums::auth::LoginToken::Success(_) => {
+                    drop(client);
+                    drop(session);
                     return Box::pin(self.ready(inner, slot)).await;
                 }
             }
@@ -3722,30 +4064,37 @@ impl Accounts {
         // the previous poller (and its still-scannable QR) alive.
         let generation = self.qr_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         // A previous poller (refresh) must be gone before this one starts:
-        // abort+await drops its client/session instead of leaving two pollers
-        // racing over the same login.
+        // stop awaits inner termination so its client/session drop cleanly.
         if let Some(previous) = inner.qr_task.take() {
-            previous.abort();
-            let _ = previous.await;
+            previous.stop().await;
         }
         // One poller lives at a time (the generation is global). If a DIFFERENT
         // slot still shows a QR, its poller was just retired — drop that stale
         // QR to Idle so its next state() re-exports a fresh, watched code
         // instead of showing a QR nobody polls (e.g. after cancelling an add).
         Self::retire_other_qr(inner, slot);
-        inner
-            .qr_exported_at
-            .insert(slot.to_owned(), std::time::Instant::now());
+        let same_qr = matches!(
+            inner.accounts.get(slot),
+            Some(account) if matches!(&account.login, Login::Qr { svg: existing_svg, .. } if existing_svg == &svg)
+        );
+        if !(same_qr && inner.qr_exported_at.contains_key(slot)) {
+            inner
+                .qr_exported_at
+                .insert(slot.to_owned(), std::time::Instant::now());
+        }
         // A fresh token is alive: clear any dead signal from the previous one.
         self.qr_dead.store(false, std::sync::atomic::Ordering::Relaxed);
-        inner.qr_task = Some(spawn_logged("qr-poll", qr_poll_loop(
-            client.clone(),
-            login.token.clone(),
-            Arc::clone(session),
+        inner.qr_task = Some(spawn_managed("qr-poll", qr_poll_loop(
+            client,
+            api_id,
+            api_hash,
+            login.token,
+            session,
             Arc::clone(&scanned),
             Arc::clone(&self.qr_generation),
             Arc::clone(&self.qr_dead),
             generation,
+            self.app_handle(),
         )));
         self.ensure_account(inner, slot).login = Login::Qr {
             svg: svg.clone(),
@@ -3775,10 +4124,11 @@ impl Accounts {
         }
         // The handles are cloned out of the connection before the call: it
         // holds a borrow of `inner` that the call needs back.
-        let connection = self.connect(&mut inner, &slot)?;
-        let client = connection.client.clone();
-        let session = Arc::clone(&connection.session);
-        self.start_qr_login(&mut inner, &slot, &client, &session).await
+        let (client, session) = {
+            let connection = self.connect(&mut inner, &slot)?;
+            (connection.client.clone(), Arc::clone(&connection.session))
+        };
+        self.start_qr_login(&mut inner, &slot, client, session).await
     }
 
     /// `check_qr`: the window asks whether the scan has completed yet — the
@@ -3975,6 +4325,8 @@ impl Accounts {
     /// the next `connect` opens it — so this part runs offline too.
     async fn adopt(&self, inner: &mut Inner, slot: &str, me: Me) -> Result<Me, UiError> {
         let final_slot = me.id.to_string();
+        let expected_slot_gen = self.lifecycle_gen(slot);
+        let expected_final_gen = self.lifecycle_gen(&final_slot);
         let from = account_dir(&self.data_dir, slot);
         let to = account_dir(&self.data_dir, &final_slot);
         // A finished "add another account" ends with the window looking at
@@ -3983,6 +4335,16 @@ impl Accounts {
         // only one anyway.
         let was_adding = inner.adding.as_deref() == Some(slot);
         let previous_active = inner.active.clone();
+        let _final_db = if slot != final_slot {
+            Some(self.lock_slot_db(&final_slot).await)
+        } else {
+            None
+        };
+        if self.lifecycle_gen(slot) != expected_slot_gen
+            || self.lifecycle_gen(&final_slot) != expected_final_gen
+        {
+            return Err(UiError::new("ACCOUNT_GONE", "the account lifecycle changed"));
+        }
         if slot != final_slot {
             // A-C3/A-M1: the scratch slot goes away and the final slot's old
             // connection (a re-login) is replaced; retire captured Handles for
@@ -3990,11 +4352,12 @@ impl Accounts {
             self.bump_lifecycle(slot);
             self.bump_lifecycle(&final_slot);
             // Also drop a live QR poller (it holds this slot's client/session):
-            // abort+await so the files inside the scratch tree are closed
-            // before the rename below.
+            // bump generation and stop+await so the files inside the scratch
+            // tree are closed before the rename below.
+            self.qr_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(task) = inner.qr_task.take() {
-                task.abort();
-                let _ = task.await;
+                task.stop().await;
             }
             // The scratch slot is renamed away: drop its QR bookkeeping.
             inner.qr_exported_at.remove(slot);
@@ -4021,7 +4384,7 @@ impl Accounts {
                     inner.accounts.remove(&final_slot);
                     let _ = std::fs::remove_dir_all(&from);
                 } else {
-                    std::fs::rename(&from, &to)?;
+                    move_account_dir(&from, &to).await?;
                 }
             } else {
                 std::fs::create_dir_all(&to)?;
@@ -4055,6 +4418,11 @@ impl Accounts {
             if inner.adding.as_deref() == Some(slot) {
                 inner.adding = None;
             }
+        } else {
+            // Re-login in place (numeric slot): still advance its lifecycle
+            // generation so any concurrent revoke/logout from the prior
+            // incarnation cannot erase the newly adopted account.
+            self.bump_lifecycle(&final_slot);
         }
         write_account_file(&to, &AccountFile::from(&me))?;
         // Lazy hygiene: the scratch slot is gone and the final slot's old
@@ -4179,12 +4547,12 @@ impl Accounts {
             Arc::clone(&self.file_downloads),
             Arc::clone(&connection.online),
         );
-        connection.update_task = Some(spawn_logged("update-run", async move {
+        connection.update_task = Some(spawn_managed("update-run", async move {
             let (client, receiver, db, session, self_id, ui, settings, cache_dir, downloads, online) = run_args;
             // Signal on ANY exit, panic included: a dropped sender would make
             // the supervisor stand down and leave update_alive stuck true,
-            // silently killing the account's updates forever. spawn_logged
-            // reports the panic; the guard feeds the watch channel.
+            // silently killing the account's updates forever. spawn_managed
+            // reports non-cancel panics; the guard feeds the watch channel.
             struct EndSignal {
                 alive: Arc<std::sync::atomic::AtomicBool>,
                 tx: tokio::sync::watch::Sender<bool>,
@@ -4413,16 +4781,38 @@ impl Accounts {
             return;
         };
         if let Some(task) = connection.update_task.take() {
-            task.abort();
-            let _ = task.await;
+            task.stop().await;
         }
         connection.client.disconnect();
-        let Connection { pool_task, .. } = connection;
+        let Connection {
+            client,
+            session,
+            db,
+            pool_task,
+            updates,
+            ..
+        } = connection;
         pool_task.abort();
         // Wait until the runner has really stopped using the session, then
-        // drop the rest (the Db first of all): closing the SQLite files is
-        // what lets Windows rename (or delete) the directory afterwards.
+        // drop every handle cleanly: closing the SQLite files is what lets
+        // Windows rename (or delete) the directory afterwards.
         let _ = pool_task.await;
+        drop(client);
+        drop(updates);
+        drop(session);
+        // Transient readers (e.g. `recompute_unread`, `shrink_live_caches`)
+        // may still hold a cloned `Db` briefly on the blocking pool.
+        for _ in 0..50 {
+            if Arc::strong_count(&db) <= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let leftover = Arc::strong_count(&db);
+        if leftover > 1 {
+            tracing::warn!("disconnect({slot}): db still has {leftover} active references");
+        }
+        drop(db);
     }
 
     /// E1: demote a ready account to lazy — stop its network tasks and drop the
@@ -4469,11 +4859,10 @@ impl Accounts {
         // already finished on its own.
         self.qr_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Abort+await the live poller: the generation bump only stops it at its
-        // next 3 s wake, and the erase below would hit an open session/DB.
+        // Stop+await the live poller so its inner future drops any session/DB
+        // handles before erasing the account directory on Windows.
         if let Some(task) = inner.qr_task.take() {
-            task.abort();
-            let _ = task.await;
+            task.stop().await;
         }
         // Drop the slot's QR bookkeeping so the maps do not accumulate keys for
         // accounts that no longer exist.
@@ -4540,11 +4929,21 @@ impl Accounts {
         // each slot is forgotten once, not once per source.
         slots.sort();
         slots.dedup();
+        let expected_gens: Vec<(String, u64)> = slots
+            .into_iter()
+            .map(|slot| {
+                let gen_seq = self.lifecycle_gen(&slot);
+                (slot, gen_seq)
+            })
+            .collect();
         // A-M9: aggregate cleanup errors instead of stopping at the first — a
         // single locked directory must not leave the rest of the accounts
         // half-erased with the key rotation already committed.
         let mut errors: Vec<String> = Vec::new();
-        for slot in &slots {
+        for (slot, expected_gen) in &expected_gens {
+            if self.lifecycle_gen(slot) != *expected_gen {
+                continue;
+            }
             if let Err(err) = self.forget_account(inner, slot).await {
                 errors.push(err.message);
             }
@@ -4698,11 +5097,30 @@ impl Accounts {
     async fn revoke_sign_out(&self, slot: &str, client: &Client) -> Result<(), UiError> {
         #[cfg(test)]
         {
+            let gate = {
+                let mut net = self
+                    .test_net
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = client;
+                if net
+                    .sign_out_gate
+                    .as_ref()
+                    .is_some_and(|gate| gate.slot == slot)
+                {
+                    net.sign_out_gate.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(gate) = gate {
+                gate.parked.notify_waiters();
+                gate.resume.notified().await;
+            }
             let mut net = self
                 .test_net
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let _ = client;
             let dir_present = account_dir(&self.data_dir, slot).exists();
             net.sign_out_attempts.push((slot.to_owned(), dir_present));
             if let Some(err) = net.sign_out_err.take() {
@@ -5270,12 +5688,21 @@ impl Accounts {
             .unwrap_or(0)
     }
 
-    /// Deletes the active account's downloaded media; it is fetched again
-    /// when needed. Files in use (a video playing right now) are skipped.
+    /// Deletes the target (or active) account's downloaded media; it is fetched
+    /// again when needed. Files in use (a video playing right now) are skipped.
     /// Preserved anti-delete media is never evicted (see `clear_cache_tree`).
-    pub async fn clear_cache(&self) -> u64 {
-        let dir = self.active_cache_dir().await;
-        let _ = tauri::async_runtime::spawn_blocking(move || clear_cache_tree(&dir)).await;
+    pub async fn clear_cache(&self, slot: Option<&str>) -> u64 {
+        let dir = match slot {
+            Some(slot) => {
+                if validate_slot(slot).is_err() {
+                    return 0;
+                }
+                media_dir(&self.cache_dir, slot)
+            }
+            None => self.active_cache_dir().await,
+        };
+        let dir_to_clear = dir.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || clear_cache_tree(&dir_to_clear)).await;
         // RAM wave 1: the database side of clearing the cache — truncate the
         // WAL, drop unreferenced peer_info, release clean cache pages. Lock-free
         // and best-effort, off the async worker like the media walk above.
@@ -5284,7 +5711,9 @@ impl Accounts {
         // The maintenance pass above shrinks only its own short-lived
         // connections; trim the live accounts' page caches too.
         self.shrink_live_caches().await;
-        self.cache_size().await
+        tauri::async_runtime::spawn_blocking(move || dir_size(&dir))
+            .await
+            .unwrap_or(0)
     }
 }
 
@@ -5579,7 +6008,7 @@ mod tests {
     /// A fresh temp tree per test: parallel tests must not share one.
     fn tree(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "oxigram-tg-test-{}-{name}",
+            "kyus-tg-test-{}-{name}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6140,7 +6569,7 @@ mod tests {
         let avatar_path = tg.cache_dir_for("222").join("avatars").join("7_999.jpg");
         std::fs::create_dir_all(avatar_path.parent().unwrap()).unwrap();
         std::fs::write(&avatar_path, b"jpg").unwrap();
-        tg.logging_out.lock().unwrap().insert("222".to_owned());
+        tg.mark_logging_out("222");
         let err = crate::chats::avatar(&tg, Some("222"), 7, "999")
             .await
             .expect_err("logging-out slot must not serve cached disk avatar");
@@ -6220,7 +6649,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs network access to Telegram"]
     async fn made_up_keys_are_refused_when_requesting_a_code() {
-        let dir = std::env::temp_dir().join(format!("oxigram-tg-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kyus-tg-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let telegram = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
@@ -6330,7 +6759,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A pre-multi-account install (a flat `oxigram.db` and a flat media
+    /// A pre-multi-account install (a flat `kyus.db` and a flat media
     /// tree) moves under `accounts/<id>` on first start, keeping the session;
     /// a second run is a no-op.
     #[test]
@@ -8214,7 +8643,7 @@ mod tests {
                 expires: 99,
                 token: vec![1],
             }))),
-            PollStep::Retry
+            PollStep::Waiting(ref t) if t == &vec![1]
         ));
         // 2FA: the scan is confirmed even though the import "failed" (by name,
         // regardless of the 400/401 code Telegram uses).
@@ -8225,12 +8654,21 @@ mod tests {
         assert!(matches!(poll_step(Err(rpc(401, "AUTH_KEY_UNREGISTERED"))), PollStep::Stop));
         assert!(matches!(poll_step(Err(InvocationError::Dropped("pool gone"))), PollStep::Stop));
         // Transient: flood / network / unknown DC → retry.
-        assert!(matches!(poll_step(Err(rpc(420, "FLOOD_WAIT"))), PollStep::Retry));
+        assert!(matches!(poll_step(Err(rpc(420, "FLOOD_WAIT"))), PollStep::Retry(None)));
+        assert!(matches!(
+            poll_step(Err(InvocationError::Rpc(RpcError {
+                code: 420,
+                name: "FLOOD_WAIT".to_owned(),
+                value: Some(5),
+                caused_by: None,
+            }))),
+            PollStep::Retry(Some(5))
+        ));
         assert!(matches!(
             poll_step(Err(InvocationError::Io(std::io::Error::new(std::io::ErrorKind::Other, "blip")))),
-            PollStep::Retry
+            PollStep::Retry(None)
         ));
-        assert!(matches!(poll_step(Err(InvocationError::InvalidDc)), PollStep::Retry));
+        assert!(matches!(poll_step(Err(InvocationError::InvalidDc)), PollStep::Retry(None)));
     }
 
     /// R1 regression: a numeric re-login slot (revoked session) is adopted in
@@ -9234,6 +9672,51 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bump_lifecycle_drops_dialog_cursor_and_blocks_stale_insert() {
+        let dir = tree("dialog-cursor-bump");
+        let tg = Telegram::new(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache").join("media"),
+        );
+        let h1 = tg.test_seed_connected_slot("111", 111).await;
+        let h2 = tg.test_seed_connected_slot("222", 222).await;
+
+        let _c1 = tg
+            .get_or_init_dialog_cursor("111", h1.generation, true, |gen_id| DialogCursor {
+                state: DialogCursorState::Done,
+                loaded: 5,
+                generation: gen_id,
+            })
+            .unwrap();
+        let _c2 = tg
+            .get_or_init_dialog_cursor("222", h2.generation, true, |gen_id| DialogCursor {
+                state: DialogCursorState::Done,
+                loaded: 2,
+                generation: gen_id,
+            })
+            .unwrap();
+
+        tg.bump_lifecycle("111");
+
+        assert!(!tg.dialog_cursor.lock().unwrap().contains_key("111"));
+        assert!(tg.dialog_cursor.lock().unwrap().contains_key("222"));
+
+        let Err(err) = tg.get_or_init_dialog_cursor("111", h1.generation, true, |gen_id| DialogCursor {
+            state: DialogCursorState::Done,
+            loaded: 0,
+            generation: gen_id,
+        }) else {
+            panic!("stale generation must not insert a cursor after bump_lifecycle");
+        };
+        assert_eq!(err.code, "ACCOUNT_GONE");
+        assert!(!tg.dialog_cursor.lock().unwrap().contains_key("111"));
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn sample_message(peer_id: i64, id: i32) -> crate::store::chats::MessageRow {
         crate::store::chats::MessageRow {
             id,
@@ -9361,7 +9844,7 @@ mod tests {
         assert!(!account_dir(&data, "222").exists());
         assert!(!account_dir(&data, "222").join(DB_FILE).exists());
 
-        // A slot dir without an existing DB must never create oxigram.db on disk.
+        // A slot dir without an existing DB must never create kyus.db on disk.
         std::fs::create_dir_all(account_dir(&data, "333")).unwrap();
         let no_db_err = tg
             .list_local_message_pins(Some("333"), 7)
@@ -9587,6 +10070,384 @@ mod tests {
         }
 
         drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clear_cache_is_pinned_to_explicit_slot_and_ignores_active_slot() {
+        let dir = tree("clear-cache-slot-pinned");
+        let data = dir.join("data");
+        let cache = dir.join("cache").join("media");
+        let tg = Telegram::new(dir.join("config"), data.clone(), cache.clone());
+        seed_ready_account(&data, "111", 111);
+        seed_ready_account(&data, "222", 222);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "111");
+            tg.ensure_account(&mut inner, "222");
+            inner.active = "222".to_owned();
+        }
+
+        let dir_111 = tg.cache_dir_for("111");
+        let dir_222 = tg.cache_dir_for("222");
+        std::fs::create_dir_all(dir_111.join("files")).unwrap();
+        std::fs::create_dir_all(dir_111.join("deleted_media").join("7")).unwrap();
+        std::fs::create_dir_all(dir_222.join("files")).unwrap();
+        std::fs::write(dir_111.join("files").join("evict.bin"), vec![1u8; 64]).unwrap();
+        std::fs::write(dir_111.join("deleted_media").join("7").join("keep.bin"), vec![2u8; 19]).unwrap();
+        std::fs::write(dir_222.join("files").join("active.bin"), vec![3u8; 128]).unwrap();
+
+        let remaining_111 = tg.clear_cache(Some("111")).await;
+        assert_eq!(remaining_111, 19, "must return cleared slot's remaining size, not active slot's");
+        assert!(!dir_111.join("files").join("evict.bin").exists());
+        assert!(dir_111.join("deleted_media").join("7").join("keep.bin").exists());
+        assert!(dir_222.join("files").join("active.bin").is_file(), "active slot cache must stay intact");
+
+        // Invalid slot is rejected safely without walking disk.
+        assert_eq!(tg.clear_cache(Some("../bad")).await, 0);
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_logout_coalesces_without_cursor_and_handles_cancelled_waiter() {
+        let dir = tree("logout-coalesce-cancel");
+        let data = dir.join("data");
+        let tg = Arc::new(Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media")));
+        seed_ready_account(&data, "222", 222);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "222");
+            inner.active = "222".to_owned();
+        }
+
+        // 1. Two concurrent logouts on the same slot without a cursor coalesce to 1 revoke.
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        tg.test_net.lock().unwrap().sign_out_gate = Some(SignOutGate {
+            slot: "222".to_owned(),
+            parked: Arc::clone(&parked),
+            resume: Arc::clone(&resume),
+        });
+
+        let tg1 = Arc::clone(&tg);
+        let h1 = tokio::spawn(async move { tg1.accounts_logout("222").await });
+        parked.notified().await;
+        assert!(tg.is_logging_out("222"));
+
+        let tg2 = Arc::clone(&tg);
+        let h2 = tokio::spawn(async move { tg2.accounts_logout("222").await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(tg.is_logging_out("222"));
+
+        resume.notify_waiters();
+        h1.await.unwrap().unwrap();
+        h2.await.unwrap().unwrap();
+        assert!(!account_dir(&data, "222").exists());
+        assert!(!tg.is_logging_out("222"));
+        assert_eq!(
+            tg.test_net
+                .lock()
+                .unwrap()
+                .sign_out_attempts
+                .iter()
+                .filter(|(slot, _)| slot == "222")
+                .count(),
+            1,
+            "coalesced logout must run remote sign-out only once"
+        );
+
+        // 2. Cancelling a coalesced waiter must NEVER clear the active logout marker.
+        seed_ready_account(&data, "333", 333);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "333");
+        }
+        let parked2 = Arc::new(tokio::sync::Notify::new());
+        let resume2 = Arc::new(tokio::sync::Notify::new());
+        tg.test_net.lock().unwrap().sign_out_gate = Some(SignOutGate {
+            slot: "333".to_owned(),
+            parked: Arc::clone(&parked2),
+            resume: Arc::clone(&resume2),
+        });
+        let tg_lead = Arc::clone(&tg);
+        let lead = tokio::spawn(async move { tg_lead.accounts_logout("333").await });
+        parked2.notified().await;
+
+        let tg_wait = Arc::clone(&tg);
+        let waiter = tokio::spawn(async move { tg_wait.accounts_logout("333").await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waiter.abort();
+        let _ = waiter.await;
+        assert!(
+            tg.is_logging_out("333"),
+            "aborting a coalesced waiter must keep the active logout marker intact"
+        );
+
+        resume2.notify_waiters();
+        lead.await.unwrap().unwrap();
+        assert!(!account_dir(&data, "333").exists());
+        assert!(!tg.is_logging_out("333"));
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn logout_aborts_local_erase_when_generation_changes_with_or_without_auth_key() {
+        let dir = tree("logout-gen-change");
+        let data = dir.join("data");
+        let tg = Arc::new(Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media")));
+
+        // Case A: Slot with auth key paused in revoke_remote while generation bumps.
+        seed_ready_account(&data, "222", 222);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "222");
+        }
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        tg.test_net.lock().unwrap().sign_out_gate = Some(SignOutGate {
+            slot: "222".to_owned(),
+            parked: Arc::clone(&parked),
+            resume: Arc::clone(&resume),
+        });
+        let tg1 = Arc::clone(&tg);
+        let h1 = tokio::spawn(async move { tg1.accounts_logout("222").await });
+        parked.notified().await;
+
+        // Simulate re-adopt/bump while revoke_remote is in flight.
+        {
+            let _inner = tg.inner.lock().await;
+            tg.bump_lifecycle("222");
+        }
+        assert!(!tg.is_logging_out("222"), "new generation is not logging out");
+        resume.notify_waiters();
+        h1.await.unwrap().unwrap();
+        assert!(account_dir(&data, "222").exists(), "new generation directory must survive");
+
+        // Case B: Slot WITHOUT auth key (revoke_remote returns None) paused on cursor.
+        let slot_no_auth = "444";
+        let no_auth_dir = account_dir(&data, slot_no_auth);
+        std::fs::create_dir_all(&no_auth_dir).unwrap();
+        let h_no_auth = tg.test_seed_connected_slot(slot_no_auth, 444).await;
+        let cursor_arc = tg
+            .get_or_init_dialog_cursor(slot_no_auth, h_no_auth.generation, true, |gen_id| DialogCursor {
+                state: DialogCursorState::Active {
+                    iter: h_no_auth.client.iter_dialogs(),
+                    seen: Default::default(),
+                    preserve_removed: false,
+                    unlimited_pins: false,
+                },
+                loaded: 0,
+                generation: gen_id,
+            })
+            .unwrap();
+        let cursor_guard = cursor_arc.lock().await;
+        let tg2 = Arc::clone(&tg);
+        let h2 = tokio::spawn(async move { tg2.accounts_logout("444").await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        {
+            let _inner = tg.inner.lock().await;
+            tg.bump_lifecycle(slot_no_auth);
+        }
+        drop(cursor_guard);
+        h2.await.unwrap().unwrap();
+        assert!(no_auth_dir.exists(), "generation guard must protect auth-key-less slot too");
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn logout_erase_failed_retry_readd_and_second_slot_independence() {
+        let dir = tree("logout-erase-retry-indep");
+        let data = dir.join("data");
+        let tg = Arc::new(Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media")));
+        seed_ready_account(&data, "111", 111);
+        seed_ready_account(&data, "222", 222);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "111");
+            tg.ensure_account(&mut inner, "222");
+            inner.active = "111".to_owned();
+        }
+
+        // 1. Independence: slot 111 parked in revoke_remote does not block slot 222 logout.
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        tg.test_net.lock().unwrap().sign_out_gate = Some(SignOutGate {
+            slot: "111".to_owned(),
+            parked: Arc::clone(&parked),
+            resume: Arc::clone(&resume),
+        });
+        let tg_111 = Arc::clone(&tg);
+        let h_111 = tokio::spawn(async move { tg_111.accounts_logout("111").await });
+        parked.notified().await;
+
+        tg.accounts_logout("222").await.unwrap();
+        assert!(!account_dir(&data, "222").exists(), "second slot logs out independently");
+        resume.notify_waiters();
+        h_111.await.unwrap().unwrap();
+        assert!(!account_dir(&data, "111").exists());
+
+        // 2. Re-add of same ID after logout works cleanly with a new generation.
+        seed_ready_account(&data, "pending-1", 222);
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "pending-1");
+            inner.adding = Some("pending-1".to_owned());
+        }
+        tg.adopt_pending(222, "Bob Readded", None, None, None).await.unwrap();
+        assert!(account_dir(&data, "222").exists());
+        assert!(!tg.is_logging_out("222"));
+
+        // 3. ERASE_FAILED keeps record retryable and clears logging_out marker; retry succeeds.
+        #[cfg(windows)]
+        {
+            let locked_db = store::open(account_dir(&data, "222").join(DB_FILE)).unwrap();
+            let Err(err) = tg.accounts_logout("222").await else {
+                panic!("locked file should fail erase");
+            };
+            assert_eq!(err.code, "ERASE_FAILED");
+            assert!(!tg.is_logging_out("222"), "guard must clear marker even on ERASE_FAILED");
+            assert!(tg.inner.lock().await.accounts.contains_key("222"), "record stays retryable");
+
+            drop(locked_db);
+        }
+        tg.accounts_logout("222").await.unwrap();
+        assert!(!account_dir(&data, "222").exists());
+        assert!(!tg.is_logging_out("222"));
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_db_locks_weak_map_bounds_burst_and_ignores_unregistered_probes() {
+        let dir = tree("weak-db-locks");
+        let data = dir.join("data");
+        let tg = Arc::new(Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media")));
+
+        // 1. Probing unregistered slots must leave local_db_locks untouched.
+        for i in 0..20 {
+            let slot = format!("unregistered-{i}");
+            let err = tg
+                .list_local_message_pins(Some(&slot), 7)
+                .await
+                .expect_err("unregistered slot must fail closed");
+            assert_eq!(err.code, "ACCOUNT_GONE");
+        }
+        assert_eq!(
+            tg.local_db_locks.lock().unwrap().len(),
+            0,
+            "probing unregistered slots must not insert into local_db_locks"
+        );
+
+        // 2. Burst of unique slots keeps len and capacity bounded via Weak pruning + shrink_to_fit.
+        for i in 0..150 {
+            let guard = tg.lock_slot_db(&format!("burst-{i}")).await;
+            drop(guard);
+        }
+        // One more call prunes all 150 expired Weak entries and shrinks capacity.
+        let _probe = tg.lock_slot_db("burst-final").await;
+        drop(_probe);
+        {
+            let locks = tg.local_db_locks.lock().unwrap();
+            assert!(locks.len() <= 1, "expired Weak entries must be pruned: len={}", locks.len());
+            assert!(
+                locks.capacity() <= 32,
+                "capacity must shrink back down: cap={}",
+                locks.capacity()
+            );
+        }
+
+        // 3. Active guard + waiter share the exact same Arc<Mutex<()>> and serialize strictly.
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_guard = tg.lock_slot_db("111").await;
+        let tg_waiter = Arc::clone(&tg);
+        let entered_clone = Arc::clone(&entered);
+        let waiter = tokio::spawn(async move {
+            let _second_guard = tg_waiter.lock_slot_db("111").await;
+            entered_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !entered.load(std::sync::atomic::Ordering::SeqCst),
+            "waiter must remain blocked while first_guard is held"
+        );
+        drop(first_guard);
+        waiter.await.unwrap();
+        assert!(
+            entered.load(std::sync::atomic::Ordering::SeqCst),
+            "waiter proceeds after first_guard drops"
+        );
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn managed_task_stop_waits_for_inner_drop() {
+        let guard = Arc::new(());
+        let held = Arc::clone(&guard);
+        let task = spawn_managed("test-managed-stop", async move {
+            let _keep_alive = held;
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(Arc::strong_count(&guard), 2);
+        task.stop().await;
+        assert_eq!(
+            Arc::strong_count(&guard),
+            1,
+            "stop().await must return only after the inner future dropped all captured handles"
+        );
+    }
+
+    #[test]
+    fn copy_dir_files_staged_copies_and_cleans_up() {
+        let dir = tree("staged-copy");
+        let accounts = dir.join("accounts");
+        let from = accounts.join("0");
+        let to = accounts.join("123456");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("kyus.db"), b"db-bytes").unwrap();
+        std::fs::write(from.join("kyus.db-wal"), b"wal-bytes").unwrap();
+        std::fs::write(from.join("kyus.db-shm"), b"shm-bytes").unwrap();
+
+        copy_dir_files_staged(&from, &to).unwrap();
+
+        assert_eq!(std::fs::read(to.join("kyus.db")).unwrap(), b"db-bytes");
+        assert_eq!(std::fs::read(to.join("kyus.db-wal")).unwrap(), b"wal-bytes");
+        assert_eq!(std::fs::read(to.join("kyus.db-shm")).unwrap(), b"shm-bytes");
+        assert!(!from.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&accounts)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains("adopting"))
+            .collect();
+        assert!(leftovers.is_empty(), "no .adopting staging dir may remain");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn move_account_dir_moves_directory_cleanly() {
+        let dir = tree("move-account-dir");
+        let from = dir.join("accounts").join("0");
+        let to = dir.join("accounts").join("999");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("kyus.db"), b"session-data").unwrap();
+
+        move_account_dir(&from, &to).await.unwrap();
+
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(to.join("kyus.db")).unwrap(), b"session-data");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

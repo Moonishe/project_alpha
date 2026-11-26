@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Oxigram",
+  "productName": "kyus",
   "version": "0.1.0",
-  "identifier": "app.oxigram.desktop",
+  "identifier": "app.kyus.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -16,7 +16,7 @@
         "create": false,
         "visible": false,
         "dragDropEnabled": false,
-        "title": "Oxigram",
+        "title": "kyus",
         "width": 960,
         "height": 680,
         "minWidth": 420,
@@ -37,6 +37,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": {
+      "../LICENSE": "LICENSE"
+    },
     "icon": [
       "icons/system/32x32.png",
       "icons/system/128x128.png",

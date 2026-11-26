@@ -48,9 +48,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: Oxigram v__VERSION__
+          releaseName: kyus v__VERSION__
           releaseBody: |
-            Windows: `Oxigram_*_x64-setup.exe` (installer) or the `.msi`.
+            Windows: `kyus_*_x64-setup.exe` (installer) or the `.msi`.
             Linux: `.AppImage`, `.deb` or `.rpm`.
 
             Sign in by scanning the QR code (or use the phone flow). Built-in public keys mean no api_id/api_hash is required; custom keys are optional.

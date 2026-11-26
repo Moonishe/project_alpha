@@ -12,6 +12,7 @@
     text,
     entities = [],
     onlink,
+    oncopyurl,
     onmention,
     onmentionid,
   }: {
@@ -19,6 +20,7 @@
     entities?: Entity[];
     /** A URL (shown or hidden behind words) was clicked. */
     onlink: (request: string | LinkOpenRequest) => void;
+    oncopyurl?: (url: string, event: MouseEvent) => void;
     /** An @username was clicked. */
     onmention: (username: string) => void;
     /** A mention of a user without a username was clicked. */
@@ -74,6 +76,10 @@
             break;
           default:
             piece.styles.add(span.kind);
+            if (oncopyurl && (span.kind === "code" || span.kind === "pre")) {
+              const url = whole.trim();
+              if (/^https?:\/\/[^\s]+$/i.test(url) && URL.canParse(url)) piece.copyUrl = url;
+            }
         }
       });
       out.push(piece);
@@ -127,7 +133,16 @@
 </script>
 
 {#snippet pieceView(piece: Piece)}
-  {#if piece.link && !(piece.spoiler >= 0 && !revealed.has(piece.spoiler))}
+  {@const visible = piece.spoiler < 0 || revealed.has(piece.spoiler)}
+  {@const copyUrl = piece.copyUrl}
+  {#if copyUrl && visible && oncopyurl}
+    <button
+      type="button"
+      class="copy-url {classes(piece)}"
+      data-copy-url={copyUrl}
+      onclick={(event) => oncopyurl?.(copyUrl, event)}
+    >{piece.text}</button>
+  {:else if piece.link && visible}
     <a
       href={hrefFor(piece)}
       class={classes(piece)}
@@ -173,6 +188,7 @@
   .rich {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+    unicode-bidi: isolate;
   }
 
   .bold {
@@ -211,6 +227,17 @@
     padding: 8px 10px;
     border-radius: 10px;
     white-space: pre-wrap;
+  }
+
+  .copy-url {
+    max-width: 100%;
+    border: 0;
+    color: inherit;
+    font-weight: inherit;
+    text-align: start;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    cursor: copy;
   }
 
   .quote {

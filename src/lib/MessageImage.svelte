@@ -26,17 +26,19 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import {
     acquireSharedSizedImage,
     deletedMediaUrl,
     formatDuration,
+    invalidateMessageMedia,
     messageFileUrl,
     messageImageUrl,
     sizedImageUrl,
     stickerContentKey,
     stickerFileUrl,
     stickerImageUrl,
+    subscribeMediaInvalidation,
     type Message,
     type SizedAvatar,
   } from "./ipc";
@@ -71,6 +73,7 @@
   let lastIdentity = "";
   let hadMediaPath = false;
   let sharedHandle: SizedAvatar | null = null;
+  let assetRetryCount = 0;
 
   function releaseVideo(el: HTMLVideoElement | undefined) {
     if (!el) return;
@@ -98,6 +101,18 @@
     originalSrc = null;
   }
 
+  function handleImgError() {
+    if (!src) return;
+    releaseSrc();
+    if (assetRetryCount < 1) {
+      assetRetryCount += 1;
+      invalidateMessageMedia(message.peerId, message.id, slot);
+      retry += 1;
+    } else {
+      failed = true;
+    }
+  }
+
   $effect(() => {
     const identity = `${message.peerId}:${message.id}`;
     const hasPath = Boolean(message.mediaPath);
@@ -105,11 +120,24 @@
       releaseSrc();
       loopSrc = null;
       failed = false;
+      assetRetryCount = 0;
     } else if (!hadMediaPath && hasPath) {
       failed = false;
     }
     lastIdentity = identity;
     hadMediaPath = hasPath;
+  });
+
+  $effect(() => {
+    const activeSlot = slot;
+    return subscribeMediaInvalidation((invSlot) => {
+      if (invSlot === null || invSlot === activeSlot) {
+        releaseSrc();
+        loopSrc = null;
+        failed = false;
+        retry += 1;
+      }
+    });
   });
 
   // The photo effect re-runs whenever the row object is replaced (a reaction /
@@ -153,6 +181,7 @@
   let hasLoopSlot = $state(false);
 
   $effect(() => {
+    void retry;
     if (!loops) {
       // Disabling autoplay must also release the already playing element.
       visible = false;
@@ -235,6 +264,12 @@
         releaseLoopSlot(loopToken, onGrant);
       }
     });
+    untrack(() => {
+      if (visible && requestLoopSlot(loopToken, onGrant)) {
+        hasLoopSlot = true;
+        load();
+      }
+    });
     return () => {
       current = false;
       hasLoopSlot = false;
@@ -253,6 +288,7 @@
   /** With automatic loading switched off, a picture waits for a click. */
   let asked = $state(false);
   let retry = $state(0);
+  let nearViewport = false;
   const wanted = $derived(settings.autoloadImages || asked);
 
   // Download only when the picture scrolls near the viewport, and release it
@@ -265,8 +301,9 @@
     const generation = retry;
     const { peerId, id } = message;
     const stkKey = stickerKey;
+    const activeSlot = slot;
     let current = true;
-    let nearState = false;
+    let nearState = nearViewport;
     let pending = false;
     const load = () => {
       if (src || failed || pending) return;
@@ -277,14 +314,16 @@
       pending = true;
       const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 1;
       if (stkKey && !(message.deleted && message.mediaPath)) {
-        stickerImageUrl(peerId, id, stkKey, slot)
+        stickerImageUrl(peerId, id, stkKey, activeSlot)
           .then((url) => {
-            if (current && generation === retry) originalSrc = url;
-            return acquireSharedSizedImage(url, width * dpr);
+            if (!current || generation !== retry || !nearState) return null;
+            originalSrc = url;
+            return acquireSharedSizedImage(url, width * dpr, activeSlot);
           })
           .then(
             (handle) => {
               pending = false;
+              if (!handle) return;
               if (current && generation === retry && nearState) {
                 if (sharedHandle && sharedHandle !== handle) sharedHandle.release();
                 sharedHandle = handle;
@@ -300,14 +339,16 @@
           );
       } else {
         const fn = message.deleted && message.mediaPath ? deletedMediaUrl : messageImageUrl;
-        fn(peerId, id, slot)
+        fn(peerId, id, activeSlot)
           .then((url) => {
-            if (current && generation === retry) originalSrc = url;
+            if (!current || generation !== retry || !nearState) return null;
+            originalSrc = url;
             return sizedImageUrl(url, width * dpr);
           })
           .then(
             (url) => {
               pending = false;
+              if (!url) return;
               // Apply only while still within the load margin: a far-release that
               // fired while the fetch was in flight must not leave the bubble
               // disabled with a src that then gets cleared again.
@@ -325,15 +366,19 @@
       }
     };
     const release = () => {
+      nearViewport = false;
+      nearState = false;
       releaseSrc();
     };
     const stopNear = observeInViewport(el, "400px", (entry) => {
-      nearState = entry.isIntersecting;
-      if (nearState) load();
+      nearViewport = entry.isIntersecting;
+      nearState = nearViewport;
+      if (nearState) untrack(load);
     });
     const stopFar = observeInViewport(el, "800px", (entry) => {
       if (!entry.isIntersecting) release();
     });
+    if (nearState) untrack(load);
     return () => {
       current = false;
       stopNear();
@@ -390,6 +435,7 @@
         onopen(originalSrc ?? src ?? "");
       } else {
         failed = false;
+        assetRetryCount = 0;
         src = null;
         originalSrc = null;
         asked = true;
@@ -403,7 +449,7 @@
     <!-- svelte-ignore a11y_media_has_caption -->
     <video use:videoLifecycle bind:this={video} src={loopSrc} muted loop playsinline preload="auto" poster={src ?? undefined}></video>
   {:else if src}
-    <img {src} alt="" draggable="false" decoding="async" />
+    <img {src} alt="" draggable="false" decoding="async" onerror={handleImgError} />
   {:else if placeholder}
     <img src={placeholder} alt="" draggable="false" decoding="async" />
   {:else if failed}
@@ -412,7 +458,7 @@
     <span class="state">Показать</span>
   {/if}
   {#if playable && !loopSrc && wanted}
-    <span class="play" aria-hidden="true"><Icon name="play" size={20} filled /></span>
+    <span class="play" aria-hidden="true"><Icon name="play" size={20} filled tone="solid" /></span>
   {/if}
   {#if message.duration > 0 && (message.kind === "video" || message.kind === "round")}
     <span class="duration">{formatDuration(message.duration)}</span>
@@ -428,11 +474,16 @@
     max-width: 100%;
     padding: 0;
     border: none;
-    border-radius: 10px;
+    border-radius: var(--radius-control, 12px);
     overflow: hidden;
     /* Reserved before the file arrives, so the chat does not jump. */
     background: var(--bg-input);
     cursor: zoom-in;
+  }
+
+  .image:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .image:disabled {
@@ -462,8 +513,9 @@
     left: 8px;
     top: 8px;
     padding: 2px 7px;
-    border-radius: 9px;
-    background: rgb(0 0 0 / 50%);
+    border-radius: var(--radius-pill, 9999px);
+    background: rgb(10 14 22 / 72%);
+    box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / 20%);
     color: #fff;
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
@@ -499,10 +551,15 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding-left: 3px;
     border-radius: 50%;
-    background: rgb(0 0 0 / 55%);
+    background: rgb(10 14 22 / 66%);
+    box-shadow: inset 0 0 0 1px rgb(255 255 255 / 24%);
     color: #fff;
     font-size: calc(16px * var(--text-scale, var(--scale, 1)));
+    pointer-events: none;
+  }
+
+  .play:has(:global(.ox-icon-svg)) {
+    padding-left: 3px;
   }
 </style>

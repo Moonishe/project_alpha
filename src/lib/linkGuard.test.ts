@@ -56,9 +56,9 @@ describe("linkGuard assessWebLink", () => {
       kind: "allow",
       href: "tel:+123456789",
     });
-    expect(assessWebLink({ href: "tg://resolve?domain=oxigram" })).toEqual({
+    expect(assessWebLink({ href: "tg://resolve?domain=kyus" })).toEqual({
       kind: "allow",
-      href: "tg://resolve?domain=oxigram",
+      href: "tg://resolve?domain=kyus",
     });
   });
 

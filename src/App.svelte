@@ -7,6 +7,7 @@
   import ContextMenu from "./lib/ContextMenu.svelte";
   import Logo from "./lib/Logo.svelte";
   import { closeMenu } from "./lib/menu.svelte";
+  import { squish } from "./lib/liquidGlass";
   import { initPerfEco } from "./lib/liquidGlass/perfEco.svelte";
   import FloatingRoundWindow from "./lib/FloatingRoundWindow.svelte";
 
@@ -177,7 +178,7 @@
   <FloatingRoundWindow />
 {:else}
   <svg
-    id="oxigram-lg-defs"
+    id="kyus-lg-defs"
     aria-hidden="true"
     width="0"
     height="0"
@@ -187,26 +188,37 @@
   <main>
     {#if ui === null}
       <section class="center">
-        <Logo animated={!startupError} />
         {#if startupError}
-          <p class="error">{startupError}</p>
-          <div class="proxy-row">
-            <input
-              type="text"
-              bind:value={proxyDraft}
-              oninput={() => (proxyTouched = true)}
-              placeholder="Прокси: host:port (пусто — напрямую)"
-              aria-label="Прокси"
-              spellcheck="false"
-            />
-            <button onclick={saveProxy} disabled={proxyBusy}>
-              {proxyBusy ? "…" : "Сохранить прокси"}
-            </button>
+          <div class="startup-card glass-panel-static">
+            <div class="startup-logo">
+              <Logo size={56} animated={false} />
+            </div>
+            <p class="error" role="alert">{startupError}</p>
+            <div class="proxy-row">
+              <input
+                type="text"
+                bind:value={proxyDraft}
+                oninput={() => (proxyTouched = true)}
+                placeholder="Прокси: host:port (пусто — напрямую)"
+                aria-label="Прокси"
+                spellcheck="false"
+              />
+              <button type="button" onclick={saveProxy} disabled={proxyBusy}>
+                {proxyBusy ? "…" : "Сохранить прокси"}
+              </button>
+            </div>
+            <div class="startup-actions">
+              <button type="button" class="retry-btn" onclick={load}>Повторить</button>
+              <button type="button" class="link" onclick={() => (confirmKeys = true)}>
+                Сменить ключи API
+              </button>
+            </div>
           </div>
-          <button onclick={load}>Повторить</button>
-          <button class="link" onclick={() => (confirmKeys = true)}>Сменить ключи API</button>
         {:else}
-          <p class="dim">Подключение…</p>
+          <div class="connecting">
+            <Logo size={84} animated={true} />
+            <p class="dim">Подключение…</p>
+          </div>
         {/if}
       </section>
     {:else if ui.stage === "needKeys"}
@@ -216,11 +228,21 @@
         <Main me={ui.me} onstate={(next) => (ui = next)} />
       {/key}
     {:else}
-      <div class="login-shell">
+      <div class="login-shell" style:--login-top-offset={hasAccounts ? "64px" : "0px"}>
         {#if hasAccounts}
-          <section class="add-account">
-            <h2>Добавление аккаунта</h2>
-            <button class="link" disabled={cancelBusy} onclick={cancelAdd}>Отменить</button>
+          <section class="add-account glass-panel-static">
+            <div class="add-account-row">
+              <h2>Добавление аккаунта</h2>
+              <button
+                type="button"
+                class="cancel-add-btn ghost"
+                disabled={cancelBusy}
+                use:squish={{ scale: 0.97 }}
+                onclick={cancelAdd}
+              >
+                Отменить
+              </button>
+            </div>
             {#if cancelError}
               <p class="error" role="alert">{cancelError}</p>
             {/if}
@@ -252,58 +274,165 @@
 <style>
   main {
     height: 100%;
-    overflow: auto;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  main > :global(.layout) {
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
+    height: 100%;
   }
 
   .center {
+    flex: 1;
+    width: 100%;
     height: 100%;
+    min-height: 0;
+    background: var(--chat-bg);
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
-    gap: 12px;
-    padding: 24px;
+    padding: 24px 20px;
     text-align: center;
+  }
+
+  .connecting {
+    margin: auto 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 16px;
+  }
+
+  .connecting .dim {
+    margin: 0;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .startup-card {
+    width: min(440px, 100%);
+    margin: auto 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 16px;
+    padding: 24px;
+    border-radius: var(--radius-sheet, 20px);
+  }
+
+  .startup-logo {
+    display: grid;
+    place-items: center;
+  }
+
+  .startup-card .error {
+    margin: 0;
+    min-height: 0;
+    line-height: 1.45;
   }
 
   .login-shell {
-    min-height: 100%;
+    position: relative;
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
     display: flex;
     flex-direction: column;
-    align-items: center;
-  }
-
-  .add-account {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 8px;
-    padding: 24px 24px 0;
-    text-align: center;
-  }
-
-  .add-account h2 {
-    margin: 0;
-    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
+    overflow: hidden;
   }
 
   .login-body {
     flex: 1;
+    min-height: 0;
     width: 100%;
     display: flex;
     flex-direction: column;
+  }
+
+  .add-account {
+    position: absolute;
+    top: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 2;
+    width: max-content;
+    max-width: min(420px, calc(100% - 32px));
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px 8px 16px;
+    border-radius: 12px;
+    box-shadow: 0 4px 16px rgb(0 0 0 / 20%);
+  }
+
+  :global(:root[data-theme="light"]) .add-account {
+    box-shadow: 0 4px 16px rgb(15 23 42 / 8%);
+  }
+
+  .add-account-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+  }
+
+  .add-account h2 {
+    margin: 0;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .cancel-add-btn {
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.2;
+  }
+
+  .add-account .error {
+    margin: 0;
+    min-height: 0;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    text-align: center;
   }
 
   .proxy-row {
     display: flex;
     gap: 8px;
     width: 100%;
-    max-width: 420px;
   }
 
   .proxy-row input {
     flex: 1;
     min-width: 0;
+    border-radius: 12px;
+  }
+
+  .proxy-row button {
+    flex: none;
+    white-space: nowrap;
+    border-radius: 12px;
+  }
+
+  .startup-actions {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+  }
+
+  .retry-btn {
+    width: 100%;
+    border-radius: 12px;
+    padding: 10px 16px;
   }
 </style>

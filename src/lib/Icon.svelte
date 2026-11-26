@@ -34,6 +34,10 @@
     | "close"
     | "chevron-right"
     | "chevron-left"
+    | "chevron-up"
+    | "chevron-down"
+    | "image"
+    | "video"
     | "expand"
     | "flip"
     | "rotate"
@@ -52,6 +56,7 @@
     | "sun"
     | "moon"
     | "plus"
+    | "minus"
     | "user"
     | "users"
     | "cpu"
@@ -76,7 +81,8 @@
     | "broadcast"
     | "at"
     | "back"
-    | "pip";
+    | "pip"
+    | "ghost";
 
   export type IconTone = "auto" | "accent" | "muted" | "danger" | "solid";
 
@@ -115,6 +121,10 @@
     close: "M6 6l12 12M18 6L6 18",
     "chevron-right": "M9 6l6 6-6 6",
     "chevron-left": "M15 6l-6 6 6 6",
+    "chevron-up": "M6 15l6-6 6 6",
+    "chevron-down": "M6 9l6 6 6-6",
+    image: "M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM8.5 9.5a1.5 1.5 0 1 0 0 .01M20 15l-4.5-4.5L7 19",
+    video: "M3 7a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM16 10l5-3v10l-5-3z",
     expand: "M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6",
     flip: "M8 7l-4 4 4 4M4 11h16M16 13l4-4-4-4M12 4v16",
     rotate: "M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6",
@@ -133,6 +143,7 @@
     sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4",
     moon: "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z",
     plus: "M12 5v14M5 12h14",
+    minus: "M5 12h14",
     user: "M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM5 20a7 7 0 0 1 14 0",
     users: "M9 4.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zM3 19a6 6 0 0 1 12 0M17 10a3 3 0 1 0 0-6M21 19a5 5 0 0 0-4-4.9",
     cpu: "M5 7h14a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2zM7 4v3M12 4v3M17 4v3M7 17v3M12 17v3M17 17v3M8 10h2v4H8zM14 10h2v4h-2z",
@@ -158,12 +169,13 @@
     at: "M16 12a4 4 0 1 0-8 0 4 4 0 0 0 8 0zm0 0v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.6 7.2",
     back: "M19 12H5M12 19l-7-7 7-7",
     pip: "M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM13 12h6v4h-6z",
+    ghost: "M12 3a7 7 0 0 0-7 7v9.5c0 .4.5.6.8.3L8 18l2 1.8c.4.3 1 .3 1.4 0L12 19l.6.8c.4.3 1 .3 1.4 0L16 18l2.2 1.8c.3.3.8.1.8-.3V10a7 7 0 0 0-7-7zM9.5 10.5h.01M14.5 10.5h.01",
   };
 </script>
 
 <script lang="ts">
   import { settings } from "./settings.svelte";
-  import { packIconUrl } from "./iconPacks";
+  import { packIconUrl, type IconPack } from "./iconPacks";
 
   let {
     name,
@@ -171,6 +183,7 @@
     strokeWidth = 1.75,
     filled = false,
     tone = "auto",
+    pack,
     class: className = "",
   }: {
     name: IconName;
@@ -178,17 +191,19 @@
     strokeWidth?: number;
     filled?: boolean;
     tone?: IconTone;
+    pack?: IconPack;
     class?: string;
   } = $props();
 
+  const activePack = $derived(pack ?? settings.iconPack);
   const d = $derived(ICON_PATHS[name]);
-  const customUrl = $derived(packIconUrl(settings.iconPack, name));
+  const customUrl = $derived(packIconUrl(activePack, name));
 </script>
 
 {#if customUrl}
   <span
     class="ox-icon ox-icon-pack ox-tone-{tone} {className}"
-    data-icon-pack={settings.iconPack}
+    data-icon-pack={activePack}
     style:--ox-icon-url="url('{customUrl}')"
     style:width="{size}px"
     style:height="{size}px"
@@ -215,11 +230,12 @@
   .ox-icon {
     display: block;
     flex: none;
-    transition: color 140ms ease, filter 160ms ease, opacity 140ms ease;
+    pointer-events: none;
+    transition: color 140ms ease, background-color 140ms ease, filter 160ms ease, opacity 140ms ease;
   }
 
-  .ox-icon-pack {
-    display: inline-block;
+  :where(.ox-icon-pack) {
+    display: block;
     background-color: currentColor;
     background-image: var(--ox-pack-gradient, var(--icon-glass-gradient));
     -webkit-mask-image: var(--ox-icon-url);
@@ -238,24 +254,20 @@
     filter: var(--icon-pixel-shadow, none);
   }
 
+  :global(:where(:root[data-icon-tint="accent"])) :where(.ox-icon-svg.ox-tone-auto) {
+    color: color-mix(in srgb, currentColor 72%, var(--accent) 28%);
+  }
+
+  :global(:where(:root[data-icon-tint="accent"])) :where(.ox-icon-pack.ox-tone-auto) {
+    --ox-pack-gradient: var(--icon-accent-auto-gradient);
+  }
+
   .ox-icon.ox-tone-accent {
     color: var(--accent);
-    filter: var(--icon-accent-glow, none);
   }
 
   .ox-icon-pack.ox-tone-accent {
     --ox-pack-gradient: var(--icon-accent-gradient);
-    filter: var(--icon-accent-glow, none);
-  }
-
-  :global(:root[data-icon-tint="accent"]) .ox-icon-svg.ox-tone-auto {
-    color: color-mix(in srgb, currentColor 72%, var(--accent) 28%);
-    filter: var(--icon-accent-glow, none);
-  }
-
-  :global(:root[data-icon-tint="accent"]) .ox-icon-pack.ox-tone-auto {
-    --ox-pack-gradient: var(--icon-accent-gradient);
-    filter: var(--icon-accent-glow, none);
   }
 
   .ox-icon.ox-tone-muted {
@@ -265,6 +277,12 @@
 
   .ox-icon.ox-tone-danger {
     color: var(--danger);
+  }
+
+  .ox-icon-pack.ox-tone-muted,
+  .ox-icon-pack.ox-tone-danger {
+    --ox-pack-gradient: none;
+    background-image: none;
   }
 
   .ox-icon.ox-tone-solid,
@@ -278,8 +296,11 @@
     filter: none;
   }
 
-  :global(:root[data-icon-tint="mono"]) .ox-icon-pack.ox-tone-auto,
-  :global(:root[data-icon-tint="mono"]) .ox-icon-pack.ox-tone-accent {
+  :global(:where(:root[data-icon-tint="mono"])) :where(.ox-icon-pack.ox-tone-auto),
+  :global(:root[data-icon-tint="mono"]) .ox-icon-pack.ox-tone-accent,
+  :global(:root[data-icon-tint="mono"]) .ox-icon-pack.ox-tone-muted,
+  :global(:root[data-icon-tint="mono"]) .ox-icon-pack.ox-tone-danger,
+  :global(:root[data-icon-tint="mono"]) .ox-icon-pack.ox-tone-solid {
     background-image: none;
     --ox-pack-gradient: none;
     filter: none;
