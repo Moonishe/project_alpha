@@ -30,6 +30,11 @@ use crate::{MsgId, transport};
 /// kilobytes to the maximum data size.
 const MAXIMUM_DATA: usize = (1024 * 1024) + (8 * 1024);
 
+/// Initial per-connection buffer sizes; they grow on demand up to `MAXIMUM_DATA`
+/// so idle or background DC pools do not each pin >2 MiB of heap.
+const INITIAL_READ_BUFFER: usize = 64 * 1024;
+const INITIAL_WRITE_BUFFER: usize = 16 * 1024;
+
 /// How much leading space should be reserved in a buffer to avoid moving memory.
 const LEADING_BUFFER_SPACE: usize = mtp::MAX_TRANSPORT_HEADER_LEN
     + mtp::ENCRYPTED_PACKET_HEADER_LEN
@@ -54,10 +59,10 @@ impl<T: Transport, M: Mtp> State<T, M> {
         Self {
             transport,
             mtp,
-            read_buffer: vec![0; MAXIMUM_DATA],
+            read_buffer: vec![0; INITIAL_READ_BUFFER],
             read_head: 0,
             read_tail: 0,
-            write_buffer: DequeBuffer::with_capacity(MAXIMUM_DATA, LEADING_BUFFER_SPACE),
+            write_buffer: DequeBuffer::with_capacity(INITIAL_WRITE_BUFFER, LEADING_BUFFER_SPACE),
             write_head: 0,
             write_ready: false,
         }
@@ -119,6 +124,10 @@ impl<T: Transport, M: Mtp> State<T, M> {
     ///
     /// If there is nothing to send, the write buffer will be zero sized.
     pub fn io_buffers(&mut self) -> (&mut [u8], &[u8]) {
+        if self.read_buffer.len() - self.read_tail < 4096 && self.read_buffer.len() < MAXIMUM_DATA {
+            let next_len = (self.read_buffer.len() * 2).min(MAXIMUM_DATA);
+            self.read_buffer.resize(next_len, 0);
+        }
         (
             &mut self.read_buffer[self.read_tail..],
             if self.write_ready {
@@ -201,6 +210,10 @@ impl<T: Transport, M: Mtp> State<T, M> {
 
         self.read_tail -= self.read_head;
         self.read_head = 0;
+        if self.read_tail == 0 && self.read_buffer.len() > INITIAL_READ_BUFFER * 4 {
+            self.read_buffer.truncate(INITIAL_READ_BUFFER);
+            self.read_buffer.shrink_to_fit();
+        }
         None
     }
 }

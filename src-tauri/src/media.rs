@@ -78,7 +78,13 @@ impl MediaInfo {
 }
 
 pub fn describe(message: &Message) -> MediaInfo {
-    describe_with(message, false)
+    describe_with_opts(message, false, true)
+}
+
+/// Metadata-only variant of `describe`: skips cloning `grammers::Message` into
+/// `ImageRefresh` when callers only need dimensions, kind or file metadata.
+pub fn describe_meta(message: &Message) -> MediaInfo {
+    describe_with_opts(message, false, false)
 }
 
 /// Same as `describe`, but when `allow_ephemeral` is true the TTL gate on
@@ -86,9 +92,26 @@ pub fn describe(message: &Message) -> MediaInfo {
 /// self-destructing media, so a downloadable picture and file extension are
 /// produced for it just like for ordinary media.
 pub fn describe_with(message: &Message, allow_ephemeral: bool) -> MediaInfo {
+    describe_with_opts(message, allow_ephemeral, true)
+}
+
+/// Shared implementation for `describe`, `describe_meta`, and `describe_with`.
+/// When `include_image_refresh` is false, `ImageSource::refresh` is left `None`
+/// to avoid cloning `grammers::Message` on hot metadata-only paths.
+pub fn describe_with_opts(
+    message: &Message,
+    allow_ephemeral: bool,
+    include_image_refresh: bool,
+) -> MediaInfo {
     if message.action().is_some() {
         return MediaInfo::plain("service");
     }
+    let make_refresh = || {
+        include_image_refresh.then(|| ImageRefresh::Message {
+            message: message.clone(),
+            allow_ephemeral,
+        })
+    };
     match message.media() {
         // A link preview is still an ordinary text message.
         Some(Media::WebPage(_)) => MediaInfo::plain("text"),
@@ -107,33 +130,17 @@ pub fn describe_with(message: &Message, allow_ephemeral: bool) -> MediaInfo {
                 image: if gated {
                     None
                 } else {
-                    photo_image(
-                        &photo.raw,
-                        Some(ImageRefresh::Message {
-                            message: message.clone(),
-                            allow_ephemeral,
-                        }),
-                    )
+                    photo_image(&photo.raw, make_refresh())
                 },
                 ..MediaInfo::plain("photo")
             }
         }
-        Some(Media::Document(document)) => document_info_with(
-            &document.raw,
-            allow_ephemeral,
-            Some(ImageRefresh::Message {
-                message: message.clone(),
-                allow_ephemeral,
-            }),
-        ),
-        Some(Media::Sticker(sticker)) => document_info_with(
-            &sticker.document.raw,
-            allow_ephemeral,
-            Some(ImageRefresh::Message {
-                message: message.clone(),
-                allow_ephemeral,
-            }),
-        ),
+        Some(Media::Document(document)) => {
+            document_info_with(&document.raw, allow_ephemeral, make_refresh())
+        }
+        Some(Media::Sticker(sticker)) => {
+            document_info_with(&sticker.document.raw, allow_ephemeral, make_refresh())
+        }
         Some(Media::Contact(_)) => MediaInfo::plain("contact"),
         Some(Media::Poll(_)) => MediaInfo::plain("poll"),
         Some(Media::Geo(_) | Media::GeoLive(_) | Media::Venue(_)) => MediaInfo::plain("location"),
@@ -289,18 +296,14 @@ const PRESERVABLE_EXTENSIONS: &[&str] = &[
     "tgs",
 ];
 
-/// Extension for a preserved original document. Unlike `MediaInfo::file_ext`,
-/// this is not a WebView-playability gate: QuickTime, FLAC and animated Lottie
-/// files must keep their real format even when the UI can only show a preview.
-pub(crate) fn document_preservation_ext(document: &tl::types::Document) -> String {
-    let mime = document
-        .mime_type
+fn ext_for_mime(mime: &str) -> Option<&'static str> {
+    let normalized = mime
         .split(';')
         .next()
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let from_mime = match mime.as_str() {
+    match normalized.as_str() {
         "image/jpeg" => Some("jpg"),
         "image/png" => Some("png"),
         "image/gif" => Some("gif"),
@@ -321,8 +324,14 @@ pub(crate) fn document_preservation_ext(document: &tl::types::Document) -> Strin
         "audio/webm" => Some("weba"),
         "application/x-tgsticker" => Some("tgs"),
         _ => None,
-    };
-    if let Some(ext) = from_mime {
+    }
+}
+
+/// Extension for a preserved original document. Unlike `MediaInfo::file_ext`,
+/// this is not a WebView-playability gate: QuickTime, FLAC and animated Lottie
+/// files must keep their real format even when the UI can only show a preview.
+pub(crate) fn document_preservation_ext(document: &tl::types::Document) -> String {
+    if let Some(ext) = ext_for_mime(&document.mime_type) {
         return ext.to_owned();
     }
 
@@ -349,6 +358,23 @@ pub(crate) fn document_preservation_ext(document: &tl::types::Document) -> Strin
             _ => None,
         })
         .unwrap_or_else(|| "bin".to_owned())
+}
+
+/// Preservation extension for any `Media` (photos -> `"jpg"`, documents/stickers
+/// via `document_preservation_ext`, otherwise `"bin"`).
+pub(crate) fn media_preservation_ext(media: &Media) -> String {
+    match media {
+        Media::Photo(_) => "jpg".to_owned(),
+        Media::Document(doc) => match &doc.raw.document {
+            Some(tl::enums::Document::Document(document)) => document_preservation_ext(document),
+            _ => "bin".to_owned(),
+        },
+        Media::Sticker(sticker) => match &sticker.document.raw.document {
+            Some(tl::enums::Document::Document(document)) => document_preservation_ext(document),
+            _ => "bin".to_owned(),
+        },
+        _ => "bin".to_owned(),
+    }
 }
 
 /// Self-destructing ("view once" or timed) media, which is never stored.
@@ -396,7 +422,7 @@ pub fn custom_emoji(document: &tl::types::Document) -> Option<ImageSource> {
             location: location(String::new()),
             dc_id: Some(document.dc_id),
             refresh: Some(ImageRefresh::CustomEmoji(document.id)),
-            expected_size: usize::try_from(document.size).ok(),
+            expected_size: usize::try_from(document.size).ok().filter(|&sz| sz > 0),
             width: 100,
             height: 100,
             ext: "webp",
@@ -493,6 +519,7 @@ async fn download_image(client: &Client, source: &ImageSource) -> Result<Vec<u8>
 async fn fetch_with<S, D, R, DFut, RFut>(
     source: S,
     path: &Path,
+    lease: Option<crate::media_cache::Lease>,
     expected_size: impl Fn(&S) -> Option<usize>,
     download: D,
     refresh: R,
@@ -520,7 +547,10 @@ where
     // blocking pool. `bytes` is already owned, so it moves in without a copy.
     let path = path.to_path_buf();
     let expected = expected_size(&used_source);
-    tauri::async_runtime::spawn_blocking(move || commit_image(&path, &bytes, expected))
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
+        commit_image(&path, &bytes, expected)
+    })
         .await
         .map_err(UiError::internal)?
 }
@@ -530,21 +560,31 @@ where
 /// (download plus its one reference-refresh retry) is bounded: a dead
 /// connection must return the caller's thumbnail permit, not hold it forever.
 pub async fn fetch(client: &Client, source: &ImageSource, path: &Path) -> Result<(), UiError> {
+    fetch_guarded(client, source, path, None).await
+}
+
+pub(crate) async fn fetch_guarded(
+    client: &Client,
+    source: &ImageSource,
+    path: &Path,
+    lease: Option<crate::media_cache::Lease>,
+) -> Result<(), UiError> {
     crate::download::timed(
         "thumbnail",
         crate::download::THUMB_TIMEOUT,
-        fetch_inner(client, source, path),
+        fetch_inner(client, source, path, lease),
     )
     .await
 }
 
-async fn fetch_inner(client: &Client, source: &ImageSource, path: &Path) -> Result<(), UiError> {
+async fn fetch_inner(client: &Client, source: &ImageSource, path: &Path, lease: Option<crate::media_cache::Lease>) -> Result<(), UiError> {
     let download_client = client.clone();
     let refresh_client = client.clone();
     let original_ext = source.ext;
     fetch_with(
         source.clone(),
         path,
+        lease,
         |source| source.expected_size,
         move |source| {
             let client = download_client.clone();
@@ -788,7 +828,7 @@ pub(crate) fn document_info_with(
             location: location(String::new()),
             dc_id: Some(document.dc_id),
             refresh,
-            expected_size: usize::try_from(document.size).ok(),
+            expected_size: usize::try_from(document.size).ok().filter(|&sz| sz > 0),
             width,
             height,
             ext: "webp",
@@ -846,13 +886,17 @@ fn pick_thumb(sizes: &[tl::enums::PhotoSize]) -> Option<(String, i32, i32, Optio
             s.r#type.clone(),
             s.w,
             s.h,
-            usize::try_from(s.size).ok(),
+            usize::try_from(s.size).ok().filter(|&sz| sz > 0),
         )),
         tl::enums::PhotoSize::Progressive(s) => Some((
             s.r#type.clone(),
             s.w,
             s.h,
-            s.sizes.iter().max().and_then(|size| usize::try_from(*size).ok()),
+            s.sizes
+                .iter()
+                .max()
+                .and_then(|size| usize::try_from(*size).ok())
+                .filter(|&sz| sz > 0),
         )),
         _ => None,
     });
@@ -1184,6 +1228,7 @@ mod tests {
                 fresh: false,
             },
             &path,
+            None,
             |source| source.expected_size,
             |source| {
                 std::future::ready(if source.fresh {

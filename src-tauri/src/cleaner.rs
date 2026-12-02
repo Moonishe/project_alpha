@@ -1,8 +1,9 @@
 //! Self-message cleaner: counts and purges the signed-in user's own messages
 //! in a chat in bounded batches with flood-wait handling and cancellation.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 
 use grammers_client::InvocationError;
@@ -21,14 +22,17 @@ const BATCH_SIZE: i32 = 100;
 const BATCH_PACE: Duration = Duration::from_millis(300);
 const MAX_FLOOD_SLEEP_SECS: u32 = 120;
 
-static ACTIVE_CANCEL: StdMutex<Option<Arc<AtomicBool>>> = StdMutex::new(None);
+static ACTIVE_CANCELS: LazyLock<StdMutex<HashMap<String, Arc<AtomicBool>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-struct ActiveRunGuard;
+struct ActiveRunGuard {
+    key: String,
+}
 
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = ACTIVE_CANCEL.lock() {
-            *guard = None;
+        if let Ok(mut guard) = ACTIVE_CANCELS.lock() {
+            guard.remove(&self.key);
         }
     }
 }
@@ -46,10 +50,10 @@ pub struct CleanerProgress {
     pub error: Option<String>,
 }
 
-/// Requests cancellation of an active `cleaner_purge_own` run.
+/// Requests cancellation of any active `cleaner_purge_own` runs.
 pub fn cleaner_cancel() {
-    if let Ok(guard) = ACTIVE_CANCEL.lock() {
-        if let Some(flag) = guard.as_ref() {
+    if let Ok(guard) = ACTIVE_CANCELS.lock() {
+        for flag in guard.values() {
             flag.store(true, Ordering::SeqCst);
         }
     }
@@ -181,25 +185,25 @@ pub async fn cleaner_purge_own(
     revoke: bool,
     on_progress: Channel<CleanerProgress>,
 ) -> Result<(), UiError> {
+    let handles = handles_for_action(tg, slot).await?;
+    let slot_key = handles.slot.clone();
     let cancel_flag = {
-        let mut guard = ACTIVE_CANCEL
+        let mut guard = ACTIVE_CANCELS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.is_some() {
+        if guard.contains_key(&slot_key) {
             return Err(UiError::new(
                 "CLEANER_BUSY",
                 "message cleaner is already running",
             ));
         }
         let flag = Arc::new(AtomicBool::new(false));
-        *guard = Some(Arc::clone(&flag));
+        guard.insert(slot_key.clone(), Arc::clone(&flag));
         flag
     };
-    let _run_guard = ActiveRunGuard;
+    let _run_guard = ActiveRunGuard { key: slot_key };
 
-    let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
-    let save_deleted = tg.settings.get().save_deleted;
 
     let mut offset_id = 0i32;
     let mut scanned = 0u32;
@@ -343,9 +347,15 @@ pub async fn cleaner_purge_own(
             }
 
             deleted = deleted.saturating_add(batch_ids.len() as u32);
+            let save_deleted = tg.settings.privacy_for(&handles.slot).save_deleted;
             let _ = with_db(&handles.db, |conn| {
-                cache::delete_messages(conn, save_deleted, Some(peer_id), &batch_ids)
+                cache::delete_messages(conn, save_deleted, Some(peer_id), &batch_ids)?;
+                crate::actions::refresh_deleted_dialog_preview(conn, peer_id, &batch_ids)
             });
+            handles.ui.send(vec![crate::updates::UiEvent::Deleted {
+                peer_id: Some(peer_id),
+                ids: batch_ids,
+            }]);
         }
 
         if !emit(scanned, deleted, total, false, false, None) {

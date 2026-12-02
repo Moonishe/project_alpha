@@ -155,6 +155,16 @@ impl SqliteSession {
             .unwrap_or(false)
     }
 
+    /// Releases cached in-memory peers while keeping persistent DB rows intact.
+    pub fn shrink_memory(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.peers.clear();
+            cache.peers.shrink_to_fit();
+            cache.peer_order.clear();
+            cache.peer_order.shrink_to_fit();
+        }
+    }
+
     /// Forgets the account: authorization keys, cached peers, update state
     /// and every cached dialog and message.
     /// The caller must have torn down every connection using this session.

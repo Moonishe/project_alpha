@@ -157,6 +157,10 @@ enum Login {
     Phone,
     CodeSent { token: LoginToken, phone: String },
     PasswordNeeded(PasswordToken),
+    /// 2FA is required, but the last SRP token was consumed or could not be
+    /// fetched due to a transient network/timeout error. Keeps the password
+    /// screen active so the user can retry without resetting to QR/phone.
+    PasswordPending { hint: Option<String> },
     /// A QR code is on screen. The poll task watches for the scan; once it
     /// happens, it flips `scanned` and the next `check_qr`/`state` finishes
     /// the login through the normal `ready` path. The string is the rendered
@@ -201,6 +205,8 @@ struct Connection {
     /// stale proxy through `connection_is_current`.
     #[allow(dead_code)]
     proxy_url: Option<String>,
+    /// Route signature applied when building this pool (`net::route_signature`).
+    route_sig: String,
 }
 
 /// One signed-in (or signing-in) account: everything the single-account
@@ -806,6 +812,7 @@ pub struct Accounts {
     pub thumb_downloads: Arc<Semaphore>,
     /// Full-file downloads (viewer, save, anti-delete preserve).
     pub file_downloads: Arc<Semaphore>,
+    message_cache: crate::media_cache::Registry,
     /// Album "save all" exports: one at a time, apart from `file_downloads`.
     pub album_saves: Arc<Semaphore>,
     /// Files uploaded for an album and not sent yet, by (account slot, token).
@@ -833,6 +840,10 @@ pub struct Accounts {
     /// Privacy switches (ghost mode, anti-delete); shared with the background
     /// update tasks, hence the `Arc`.
     pub settings: Arc<Settings>,
+    /// Unified networking stack (TG WS-Proxy, WebProxy, MTProto dd/ee, SOCKS5, DoH, VPN bypass).
+    pub net: Arc<crate::net::NetManager>,
+    /// Rust-backed PIN / Panic PIN & hidden accounts state.
+    pub security: Arc<crate::security::SecurityStore>,
     /// Bumped every time a QR login starts or the running one is abandoned
     /// (phone fallback, forgotten account). QR pollers capture the value at
     /// spawn and quit once the live counter moves past it: they own no locks,
@@ -869,6 +880,14 @@ pub struct Accounts {
     /// next value, so a supervisor or a half-finished connect can tell its own
     /// connection from a replacement (A-M1).
     connection_seq: std::sync::atomic::AtomicU64,
+    /// Desired active chat peer id for the active account (`0` = none), kept
+    /// atomically so `set_active_chat` never drops an update under lock contention.
+    desired_active_chat: std::sync::atomic::AtomicI64,
+    /// Serializes concurrent `reconnect_all` invocations so proxy/advanced changes
+    /// cannot race each other while rebuilding pools.
+    reconnect_lock: tokio::sync::Mutex<()>,
+    route_syncing: Arc<std::sync::atomic::AtomicBool>,
+    last_proxy_rotation: std::sync::Mutex<Option<Instant>>,
     /// Test-only network injection: forces `is_authorized`/`fetch_me` results
     /// so the identity-boundary paths can be exercised offline (A-C1/A-C2).
     #[cfg(test)]
@@ -1229,10 +1248,14 @@ pub fn migrate_legacy_layout(data_dir: &Path, cache_dir: &Path) -> Result<Option
             let staging = cache_dir.with_extension("moving");
             let _ = std::fs::remove_dir_all(&staging);
             std::fs::rename(cache_dir, &staging)?;
-            std::fs::create_dir_all(&slot_media)?;
+            // Create only the parent `cache_dir`; creating `slot_media` first
+            // makes `rename(&staging, &slot_media)` fail on Windows with
+            // ERROR_ALREADY_EXISTS (os error 183).
+            std::fs::create_dir_all(cache_dir)?;
             let moved = std::fs::rename(&staging, &slot_media);
             if moved.is_err() {
                 // Put it back rather than leave the cache in two halves.
+                let _ = std::fs::remove_dir(cache_dir);
                 let _ = std::fs::rename(&staging, cache_dir);
             }
         }
@@ -1445,6 +1468,7 @@ async fn qr_poll_loop(
     // (mirrors the export-side limit in `start_qr_login`).
     let mut migrations = 0;
     let mut migrated_token: Option<Vec<u8>> = None;
+    let mut migrated_dc: Option<i32> = None;
     let mut delay = Duration::from_secs(1);
     loop {
         if !delay.is_zero() {
@@ -1456,20 +1480,29 @@ async fn qr_poll_loop(
         if generation != qr_generation.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let result = if let Some(ref token) = migrated_token {
-            client
-                .invoke(&tl::functions::auth::ImportLoginToken {
-                    token: token.clone(),
-                })
-                .await
+        let timed = if let Some(ref token) = migrated_token {
+            let req = tl::functions::auth::ImportLoginToken {
+                token: token.clone(),
+            };
+            if let Some(dc_id) = migrated_dc {
+                tokio::time::timeout(LOGIN_RPC_TIMEOUT, client.invoke_in_dc(dc_id, &req)).await
+            } else {
+                tokio::time::timeout(LOGIN_RPC_TIMEOUT, client.invoke(&req)).await
+            }
         } else {
-            client
-                .invoke(&tl::functions::auth::ExportLoginToken {
+            tokio::time::timeout(
+                LOGIN_RPC_TIMEOUT,
+                client.invoke(&tl::functions::auth::ExportLoginToken {
                     api_id,
                     api_hash: api_hash.clone(),
                     except_ids: Vec::new(),
-                })
-                .await
+                }),
+            )
+            .await
+        };
+        let Ok(result) = timed else {
+            // Timed out: treat as transient network failure and retry.
+            continue;
         };
         match poll_step(result) {
             PollStep::Confirmed => break,
@@ -1489,6 +1522,7 @@ async fn qr_poll_loop(
                     return;
                 }
                 let _ = session.set_home_dc_id(dc_id).await;
+                migrated_dc = Some(dc_id);
                 migrated_token = Some(migrated);
                 // Immediately import on the migrated DC without sleeping 1 s.
                 delay = Duration::ZERO;
@@ -1661,10 +1695,18 @@ impl Drop for LoggingOutGuard<'_> {
 
 impl Accounts {
     pub fn new(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
-        // The user's saved keys win; without them the built-in defaults kick
-        // in, so a fresh install shows the QR code immediately.
-        let keys = config::load_keys(&config_dir).or_else(|| Some(config::default_keys()));
+        // The user's saved keys win; when no config.json exists, built-in
+        // defaults kick in so a fresh install shows the QR code immediately.
+        // A corrupt/unreadable config.json refuses the default fallback so a
+        // broken custom config never silently swaps the user's API keys.
+        let keys = match config::load_keys_status(&config_dir) {
+            config::LoadedKeys::Found(keys) => Some(keys),
+            config::LoadedKeys::Missing => Some(config::default_keys()),
+            config::LoadedKeys::Corrupt => None,
+        };
         let settings = Arc::new(Settings::new(config_dir.clone()));
+        let net = Arc::new(crate::net::NetManager::new());
+        let security = Arc::new(crate::security::SecurityStore::new(config_dir.clone()));
         Self {
             config_dir,
             data_dir,
@@ -1689,6 +1731,7 @@ impl Accounts {
             dialog_generation: std::sync::atomic::AtomicU64::new(0),
             thumb_downloads: Arc::new(Semaphore::new(PARALLEL_THUMBS)),
             file_downloads: Arc::new(Semaphore::new(PARALLEL_FILES)),
+            message_cache: crate::media_cache::Registry::default(),
             album_saves: Arc::new(Semaphore::new(PARALLEL_ALBUM_SAVES)),
             uploads: Default::default(),
             image_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1696,6 +1739,8 @@ impl Accounts {
             emoji_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             file_flights: std::sync::Mutex::new(HashMap::new()),
             settings,
+            net,
+            security,
             qr_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             qr_dead: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unread_trailing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1704,6 +1749,10 @@ impl Accounts {
             slot_lifecycle: Arc::new(std::sync::Mutex::new(HashMap::new())),
             logging_out: Arc::new(std::sync::Mutex::new(HashMap::new())),
             connection_seq: std::sync::atomic::AtomicU64::new(0),
+            desired_active_chat: std::sync::atomic::AtomicI64::new(0),
+            reconnect_lock: tokio::sync::Mutex::new(()),
+            route_syncing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            last_proxy_rotation: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_net: std::sync::Mutex::new(TestNet::default()),
             #[cfg(test)]
@@ -1751,7 +1800,7 @@ impl Accounts {
                     inner.lazy.insert(slot.clone());
                 }
             }
-            updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
+            updates::set_account_count(self.visible_slots().len());
             return;
         };
         // Decide who connects and who stays lazy UNDER the lock (file reads
@@ -1789,7 +1838,7 @@ impl Accounts {
         }
         let mut inner = self.inner.lock().await;
         self.pick_active(&mut inner);
-        updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
+        updates::set_account_count(self.visible_slots().len());
     }
 
     /// E1 is opt-in: lazy demotion only happens when the user turned on
@@ -1814,12 +1863,65 @@ impl Accounts {
         read_account_file(&home).is_some() && db_has_auth_key(&home)
     }
 
+    /// Applies a runtime `lazyAccounts` toggle immediately: enabling demotes
+    /// every inactive ready account to lazy; disabling wakes every sleeping
+    /// account so background updates and notifications resume without restart.
+    pub async fn apply_lazy_accounts_setting(&self, enabled: bool) {
+        if enabled {
+            let mut inner = self.inner.lock().await;
+            let active = inner.active.clone();
+            let adding = inner.adding.clone();
+            let slots: Vec<String> = inner
+                .accounts
+                .keys()
+                .filter(|slot| *slot != &active && adding.as_deref() != Some(slot.as_str()))
+                .cloned()
+                .collect();
+            for slot in slots {
+                self.demote_to_lazy(&mut inner, &slot).await;
+            }
+            drop(inner);
+            self.refresh_unread_async(false).await;
+        } else {
+            let wake_slots: Vec<String> = {
+                let mut inner = self.inner.lock().await;
+                let mut wake: Vec<String> = inner.lazy.drain().collect();
+                inner.lazy_unread_cache.clear();
+                for slot in self.known_slots() {
+                    let disconnected = inner
+                        .accounts
+                        .get(&slot)
+                        .is_none_or(|account| account.connection.is_none());
+                    if disconnected && !wake.contains(&slot) {
+                        wake.push(slot);
+                    }
+                }
+                wake
+            };
+            if let Some(app) = self.app.get().cloned() {
+                for slot in wake_slots {
+                    let app = app.clone();
+                    let _ = spawn_logged("wake-lazy-slot", async move {
+                        use tauri::Manager;
+                        if let Some(tg) = app.try_state::<Telegram>() {
+                            tg.connect_slot(&slot).await;
+                        }
+                    });
+                }
+            } else {
+                for slot in wake_slots {
+                    self.connect_slot(&slot).await;
+                }
+            }
+        }
+    }
+
     /// One account's startup path: prepare the connection under the lock,
     /// ask the server OUTSIDE it, store the result under the lock again.
     /// The interactive path (`current_for`) holds the lock across its
     /// awaits; this one must not, or parallel startup serializes on the
     /// mutex. Login flows are left to `state()` when the window asks.
-    async fn connect_slot(&self, slot: &str) {
+    async fn connect_slot(&self, slot: &str) -> bool {
         let prepared = {
             // A departed or logging-out account (logged out / forgotten while
             // a retry or supervisor waited) must never have its directory or
@@ -1827,10 +1929,10 @@ impl Accounts {
             // `accounts_switch` promotes it.
             let mut inner = self.inner.lock().await;
             if self.is_logging_out(slot) || inner.lazy.contains(slot) {
-                return;
+                return true;
             }
             if !inner.accounts.contains_key(slot) && !self.known_slots().contains(&slot.to_owned()) {
-                return;
+                return true;
             }
             let dead_half_build = {
                 let account = self.ensure_account(&mut inner, slot);
@@ -1843,7 +1945,7 @@ impl Accounts {
                             || connection.update_task.is_some()
                             || mid_login
                         {
-                            return;
+                            return true;
                         }
                         // A dead half-build: current_for's fetch_me failed and
                         // left me=None with no update task. Drop it so this retry
@@ -1863,13 +1965,13 @@ impl Accounts {
                     Arc::clone(&connection.session),
                     connection.generation,
                 )),
-                Err(_) => None,
+                Err(_) => return false,
             }
         };
-        let Some((client, session, generation)) = prepared else { return };
+        let Some((client, session, generation)) = prepared else { return false };
         // Nobody ever logged in here: the window's state() shows the login.
         if !session.has_auth_key() {
-            return;
+            return true;
         }
         let authorized = match self.probe_authorized(&client).await {
             Ok(authorized) => authorized,
@@ -1881,14 +1983,14 @@ impl Accounts {
                 // the supervisor reads as a revoked session and stands down from.
                 let home = account_dir(&self.data_dir, slot);
                 let Some(me) = read_account_file(&home).or_else(|| fallback_account_file(&home, slot)) else {
-                    return;
+                    return false;
                 };
                 let mut inner = self.inner.lock().await;
                 // A-M1: the account may have been forgotten/replaced while
                 // is_authorized ran; never write into a connection that is no
                 // longer ours.
                 if !self.connection_is_current(&inner, slot, generation, &session) {
-                    return;
+                    return false;
                 }
                 if let Some(connection) = inner
                     .accounts
@@ -1906,14 +2008,14 @@ impl Accounts {
                         || (!inner.active.is_empty() && inner.active != slot))
                 {
                     self.demote_to_lazy(&mut inner, slot).await;
-                    return;
+                    return false;
                 }
                 self.start_updates(&mut inner, slot);
-                return;
+                return false;
             }
         };
         if !authorized {
-            return;
+            return true;
         }
         let me = match self.fetch_me(&client).await {
             Ok(me) => me,
@@ -1925,12 +2027,12 @@ impl Accounts {
                 // A-M1: only tear down OUR connection; a replacement built
                 // meanwhile owns its own retry chain.
                 if !self.connection_is_current(&inner, slot, generation, &session) {
-                    return;
+                    return false;
                 }
                 self.disconnect(&mut inner, slot).await;
                 drop(inner);
                 self.schedule_connect_retry(slot);
-                return;
+                return false;
             }
         };
         let mut inner = self.inner.lock().await;
@@ -1938,7 +2040,7 @@ impl Accounts {
         // connection (or removed the record). Writing account.json here used
         // to leave a drawer ghost; now it is skipped.
         if !self.connection_is_current(&inner, slot, generation, &session) {
-            return;
+            return true;
         }
         if let Some(connection) = inner
             .accounts
@@ -1963,11 +2065,12 @@ impl Accounts {
             self.demote_to_lazy(&mut inner, slot).await;
             drop(inner);
             self.refresh_unread_async(false).await;
-            return;
+            return true;
         }
         self.start_updates(&mut inner, slot);
         drop(inner);
         self.refresh_unread_async(false).await;
+        true
     }
 
     /// Applies a proxy change immediately: a SenderPool fixes its
@@ -1985,11 +2088,58 @@ impl Accounts {
     /// rebuild uses, not on an earlier snapshot — a login can finish between
     /// the slot list and the rebuild, and acting on a stale mid-login snapshot
     /// rebuilt a now-ready account without its update task (a deaf account).
+    /// Reconnects every active account if VPN/proxy route drifted since the
+    /// last pool creation. Coalesces concurrent callers.
+    fn stale_route_slots(inner: &Inner, desired: &str) -> Vec<String> {
+        inner
+            .accounts
+            .iter()
+            .filter_map(|(slot, account)| {
+                let conn = account.connection.as_ref()?;
+                (conn.route_sig != desired).then(|| slot.clone())
+            })
+            .collect()
+    }
+
+    pub async fn sync_route_if_drifted(&self) -> bool {
+        let app = self.settings.get();
+        let desired = self.net.current_route_signature(&app);
+        let stale = {
+            let inner = self.inner.lock().await;
+            Self::stale_route_slots(&inner, &desired)
+        };
+        if stale.is_empty() {
+            return false;
+        }
+        if self
+            .route_syncing
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return false;
+        }
+        struct Reset<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _reset = Reset(&self.route_syncing);
+        crate::net::http_client::clear_client_cache();
+        crate::net::webproxy::clear_client_cache();
+        self.reconnect_slots(stale).await;
+        true
+    }
+
     pub async fn reconnect_all(&self) {
         let slots: Vec<String> = {
             let inner = self.inner.lock().await;
             inner.accounts.keys().cloned().collect()
         };
+        self.reconnect_slots(slots).await;
+    }
+
+    async fn reconnect_slots(&self, slots: Vec<String>) {
+        let _reconn_guard = self.reconnect_lock.lock().await;
         for slot in slots {
             #[cfg(test)]
             self.reconnect_gate_wait().await;
@@ -2107,6 +2257,185 @@ impl Accounts {
         Ok(settings)
     }
 
+    /// Probes candidate proxies (skipping entries checked < 2 min ago) and
+    /// switches to the fastest reachable proxy if different from the active one.
+    pub async fn maybe_rotate_proxy(&self, force: bool) -> Result<Option<crate::settings::AppSettings>, UiError> {
+        self.rotate_proxy_inner(force, !force).await
+    }
+
+    async fn rotate_proxy_inner(
+        &self,
+        force_probe: bool,
+        require_proxy_enabled: bool,
+    ) -> Result<Option<crate::settings::AppSettings>, UiError> {
+        let snap = self.settings.get();
+        if snap.proxies.len() < 2
+            || (require_proxy_enabled
+                && (!snap.proxy_enabled || !snap.proxy_rotation_enabled || snap.tg_ws_proxy_enabled))
+        {
+            return Ok(None);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let stale: Vec<_> = snap
+            .proxies
+            .iter()
+            .filter(|p| p.enabled && (force_probe || now - p.last_checked_at.unwrap_or(0) > 120))
+            .cloned()
+            .collect();
+        let snap = if !stale.is_empty() {
+            let results = crate::net::ping::check_all(
+                stale,
+                snap.doh_provider,
+                snap.custom_doh_url.clone(),
+                snap.ip_strategy,
+            )
+            .await;
+            self.settings.update_proxy_pings(&results)?
+        } else {
+            snap
+        };
+
+        // Re-check current settings after network probe so a user turning proxy off
+        // mid-probe is never overridden by select_proxy().
+        let fresh = self.settings.get();
+        if require_proxy_enabled
+            && (!fresh.proxy_enabled || !fresh.proxy_rotation_enabled || fresh.tg_ws_proxy_enabled)
+        {
+            return Ok(None);
+        }
+
+        let best = snap
+            .proxies
+            .iter()
+            .filter(|p| p.enabled)
+            .filter_map(|p| p.last_ping_ms.map(|ms| (ms, p)))
+            .min_by_key(|(ms, _)| *ms)
+            .map(|(_, p)| p.id.clone());
+
+        if let Some(best_id) = best {
+            if fresh.active_proxy_id.as_deref() != Some(best_id.as_str()) {
+                let updated = self.settings.select_proxy(Some(&best_id))?;
+                crate::net::http_client::clear_client_cache();
+                crate::net::webproxy::clear_client_cache();
+                crate::net::hysteria2::clear_connection_pool();
+                crate::net_log::NetLog::global().record(
+                    "proxy",
+                    "ROTATE",
+                    &best_id,
+                    None,
+                    0,
+                    true,
+                    "switched to lowest-RTT proxy",
+                );
+                self.reconnect_all().await;
+                return Ok(Some(updated));
+            }
+            return Ok(Some(fresh));
+        }
+        Ok(Some(fresh))
+    }
+
+    pub async fn refresh_subscription_by_id(&self, id: &str) -> Result<crate::settings::AppSettings, UiError> {
+        let snap = self.settings.get();
+        let sub = snap
+            .proxy_subscriptions
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .ok_or_else(|| UiError::new("SUB_NOT_FOUND", "subscription not found"))?;
+        let hwid = crate::net::subscription::compute_hwid_token(&self.config_dir);
+        let res = crate::net::subscription::fetch_subscription(
+            &sub,
+            &hwid,
+            snap.doh_provider,
+            &snap.custom_doh_url,
+            snap.ip_strategy,
+        )
+        .await
+        .map_err(|e| e.message);
+        let ok = res.is_ok();
+        let updated = self.settings.apply_subscription_refresh(id, res)?;
+        if ok && updated.proxy_enabled {
+            crate::net::http_client::clear_client_cache();
+            crate::net::webproxy::clear_client_cache();
+            crate::net::hysteria2::clear_connection_pool();
+            self.reconnect_all().await;
+        }
+        Ok(updated)
+    }
+
+    pub async fn refresh_due_subscriptions(&self, force: bool) -> Result<crate::settings::AppSettings, UiError> {
+        let snap = self.settings.get();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let hwid = crate::net::subscription::compute_hwid_token(&self.config_dir);
+        let mut any_ok = false;
+        let mut latest = snap.clone();
+        for sub in &snap.proxy_subscriptions {
+            if !force {
+                if sub.auto_update_hours == 0 {
+                    continue;
+                }
+                let period = i64::from(sub.auto_update_hours) * 3600;
+                if now - sub.last_updated_at.unwrap_or(0) < period {
+                    continue;
+                }
+            }
+            let res = crate::net::subscription::fetch_subscription(
+                sub,
+                &hwid,
+                snap.doh_provider,
+                &snap.custom_doh_url,
+                snap.ip_strategy,
+            )
+            .await
+            .map_err(|e| e.message);
+            if res.is_ok() {
+                any_ok = true;
+            }
+            latest = self.settings.apply_subscription_refresh(&sub.id, res)?;
+        }
+        if any_ok && latest.proxy_enabled {
+            crate::net::http_client::clear_client_cache();
+            crate::net::webproxy::clear_client_cache();
+            crate::net::hysteria2::clear_connection_pool();
+            self.reconnect_all().await;
+        }
+        Ok(latest)
+    }
+
+    async fn try_auto_rotate_proxy(&self) -> bool {
+        let snap = self.settings.get();
+        if !snap.proxy_enabled
+            || !snap.proxy_rotation_enabled
+            || snap.tg_ws_proxy_enabled
+            || snap.proxies.len() < 2
+        {
+            return false;
+        }
+        let cooldown = Duration::from_secs(u64::from(snap.proxy_rotation_timeout_sec.clamp(5, 60)));
+        {
+            let mut guard = self
+                .last_proxy_rotation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard.is_some_and(|at| at.elapsed() < cooldown) {
+                return false;
+            }
+            *guard = Some(Instant::now());
+        }
+        let prev = snap.active_proxy_id.clone();
+        match self.rotate_proxy_inner(true, true).await {
+            Ok(Some(next)) => next.active_proxy_id != prev,
+            _ => false,
+        }
+    }
+
     /// F-2 test seam: consumed once per reconnect_all call (first slot).
     #[cfg(test)]
     async fn reconnect_gate_wait(&self) {
@@ -2145,6 +2474,13 @@ impl Accounts {
             None if inner.active.is_empty() => {
                 self.pick_active(inner);
                 if inner.active.is_empty() {
+                    if self.security.is_slot_hidden_now("0") {
+                        return Ok(if inner.keys.is_none() {
+                            UiState::NeedKeys
+                        } else {
+                            UiState::NeedPhone
+                        });
+                    }
                     "0".to_owned()
                 } else {
                     inner.active.clone()
@@ -2181,6 +2517,9 @@ impl Accounts {
     /// later account switches cannot retarget the RPC, UI events or database.
     pub async fn handles_for(&self, slot: &str) -> Result<Handles, UiError> {
         validate_slot(slot)?;
+        if self.security.is_slot_hidden_now(slot) {
+            return Err(UiError::new("NOT_AUTHORIZED", "not signed in"));
+        }
         let mut inner = self.inner.lock().await;
         if !inner.accounts.contains_key(slot) && !self.known_slots().contains(&slot.to_owned()) {
             return Err(UiError::new("NOT_AUTHORIZED", "not signed in"));
@@ -2206,6 +2545,20 @@ impl Accounts {
             self_id: me.id,
             generation: self.lifecycle_gen(slot),
         })
+    }
+
+    pub(crate) async fn ready_outbox_slots(&self) -> Vec<String> {
+        let inner = self.inner.lock().await;
+        inner.accounts.iter().filter_map(|(slot, account)| {
+            let connection = account.connection.as_ref()?;
+            // A quiet update stream may not publish connectivity yet. The
+            // authorized sender itself reports transport failures to outbox.
+            (!inner.lazy.contains(slot) && connection.me.is_some()).then(|| slot.clone())
+        }).collect()
+    }
+
+    pub(crate) fn outbox_folder(&self, handles: &Handles) -> PathBuf {
+        account_dir(&self.data_dir, &handles.slot).join("outbox")
     }
 
     #[cfg(test)]
@@ -2333,7 +2686,10 @@ impl Accounts {
                 .remove(&slot_owned);
             use tauri::Manager;
             if let Some(tg) = app.try_state::<Telegram>() {
-                tg.connect_slot(&slot_owned).await;
+                let transport_ok = tg.connect_slot(&slot_owned).await;
+                if !transport_ok {
+                    let _ = tg.try_auto_rotate_proxy().await;
+                }
             }
         });
     }
@@ -2512,13 +2868,21 @@ impl Accounts {
                         Ok(UiState::NeedPassword { hint })
                     }
                     // 2FA is required but no usable SRP parameters came back
-                    // (pending reset / malformed reply): a password screen would
-                    // panic on submit. Surface a retryable error instead.
-                    Ok(None) => Err(UiError::new(
-                        "PASSWORD_UNAVAILABLE",
-                        "cloud password parameters are unavailable; try again",
-                    )),
-                    Err(err) => Err(err),
+                    // (pending reset / malformed reply): keep the password
+                    // stage pending so the user can retry without redoing SMS.
+                    Ok(None) => {
+                        self.ensure_account(&mut inner, &slot).login =
+                            Login::PasswordPending { hint: None };
+                        Err(UiError::new(
+                            "PASSWORD_UNAVAILABLE",
+                            "cloud password parameters are unavailable; try again",
+                        ))
+                    }
+                    Err(err) => {
+                        self.ensure_account(&mut inner, &slot).login =
+                            Login::PasswordPending { hint: None };
+                        Err(err)
+                    }
                 }
             }
             Err(err) => {
@@ -2535,12 +2899,51 @@ impl Accounts {
     pub async fn submit_password(&self, password: &str) -> Result<UiState, UiError> {
         let mut inner = self.inner.lock().await;
         let slot = self.login_slot(&mut inner);
-        let Login::PasswordNeeded(token) = std::mem::replace(
+        let stage = std::mem::replace(
             &mut self.ensure_account(&mut inner, &slot).login,
             Login::Idle,
-        )
-        else {
-            return Err(wrong_stage());
+        );
+        let (token, saved_hint) = match stage {
+            Login::PasswordNeeded(token) => {
+                let hint = token.hint().map(str::to_owned);
+                (token, hint)
+            }
+            Login::PasswordPending { hint } => {
+                let client = match self.connect(&mut inner, &slot) {
+                    Ok(conn) => conn.client.clone(),
+                    Err(err) => {
+                        self.ensure_account(&mut inner, &slot).login =
+                            Login::PasswordPending { hint };
+                        return Err(err);
+                    }
+                };
+                match self.probe_password(&client).await {
+                    Ok(Some(token)) => {
+                        let next_hint = token.hint().map(str::to_owned).or(hint);
+                        (token, next_hint)
+                    }
+                    Ok(None) => {
+                        if matches!(self.probe_authorized(&client).await, Ok(true)) {
+                            return self.ready(&mut inner, &slot).await;
+                        }
+                        self.ensure_account(&mut inner, &slot).login =
+                            Login::PasswordPending { hint };
+                        return Err(UiError::new(
+                            "PASSWORD_UNAVAILABLE",
+                            "cloud password parameters are unavailable; try again",
+                        ));
+                    }
+                    Err(err) => {
+                        self.ensure_account(&mut inner, &slot).login =
+                            Login::PasswordPending { hint };
+                        return Err(err);
+                    }
+                }
+            }
+            other => {
+                self.ensure_account(&mut inner, &slot).login = other;
+                return Err(wrong_stage());
+            }
         };
         // Run the RPC with a SHORT-LIVED client clone, dropped before any
         // `ready`/adopt: a held pool handle blocks the Windows scratch rename.
@@ -2552,7 +2955,7 @@ impl Accounts {
             Ok(result) => result,
             Err(_) => {
                 // Timed out: the password may have been accepted (response lost).
-                if self.recover_password_attempt(&mut inner, &slot).await {
+                if self.recover_password_attempt(&mut inner, &slot, saved_hint).await {
                     return self.ready(&mut inner, &slot).await;
                 }
                 return Err(UiError::new(
@@ -2572,7 +2975,7 @@ impl Accounts {
             // the password info and keep the password screen so the user is not
             // bounced back to a fresh QR / phone form.
             Err(err) => {
-                if self.recover_password_attempt(&mut inner, &slot).await {
+                if self.recover_password_attempt(&mut inner, &slot, saved_hint).await {
                     return self.ready(&mut inner, &slot).await;
                 }
                 Err(err.into())
@@ -2584,19 +2987,35 @@ impl Accounts {
     /// whether the attempt actually authorized the session (its response was
     /// lost). Returns true so the caller finishes to Ready instead of asking for
     /// a password on an authorized key. Otherwise restores the password screen
-    /// with fresh SRP parameters and returns false (a probe failure leaves the
-    /// login Idle, re-driven by the next state()). The client clone is scoped to
-    /// this call so it never outlives into the caller's `ready`/adopt rename.
-    async fn recover_password_attempt(&self, inner: &mut Inner, slot: &str) -> bool {
+    /// with fresh SRP parameters — or keeps `PasswordPending` when the probe
+    /// itself failed transiently so a retry does not hit `WRONG_STAGE`.
+    async fn recover_password_attempt(
+        &self,
+        inner: &mut Inner,
+        slot: &str,
+        saved_hint: Option<String>,
+    ) -> bool {
         let client = match self.connect(inner, slot) {
             Ok(connection) => connection.client.clone(),
-            Err(_) => return false,
+            Err(_) => {
+                self.ensure_account(inner, slot).login = Login::PasswordPending {
+                    hint: saved_hint,
+                };
+                return false;
+            }
         };
         if matches!(self.probe_authorized(&client).await, Ok(true)) {
             return true;
         }
-        if let Ok(Some(token)) = self.probe_password(&client).await {
-            self.ensure_account(inner, slot).login = Login::PasswordNeeded(token);
+        match self.probe_password(&client).await {
+            Ok(Some(token)) => {
+                self.ensure_account(inner, slot).login = Login::PasswordNeeded(token);
+            }
+            _ => {
+                self.ensure_account(inner, slot).login = Login::PasswordPending {
+                    hint: saved_hint,
+                };
+            }
         }
         false
     }
@@ -2696,6 +3115,9 @@ impl Accounts {
     /// command addresses, connected if it was not yet.
     pub async fn accounts_switch(&self, slot: &str) -> Result<UiState, UiError> {
         validate_slot(slot)?;
+        if self.security.is_slot_hidden_now(slot) {
+            return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+        }
         let mut inner = self.inner.lock().await;
         if !inner.accounts.contains_key(slot) && !self.known_slots().contains(&slot.to_owned()) {
             return Err(UiError::new("ACCOUNT_UNKNOWN", "no such account"));
@@ -2723,12 +3145,18 @@ impl Accounts {
         // E1: demote the previous active to lazy — drop its connection/update
         // task but keep its record and database for the unread sweep.
         if previous != committed && !previous.is_empty() {
+            self.desired_active_chat
+                .store(0, std::sync::atomic::Ordering::Relaxed);
             self.demote_to_lazy(&mut inner, &previous).await;
             inner.lazy_unread_cache.remove(previous.as_str());
         }
         self.sync_window_active(&inner);
-        // The choice outlives the run: the app reopens into this account.
-        self.settings.set_active_slot(&committed);
+        // Remember non-hidden accounts across launches; never persist a hidden
+        // slot as active_slot so next launch starts masked.
+        let (hidden_list, _) = self.security.hidden_and_safe_slots();
+        if !hidden_list.iter().any(|h| h == &committed) {
+            self.settings.set_active_slot(&committed);
+        }
         // The newly active account starts a fresh dialog generation; other
         // accounts keep their own cursors untouched. The map lock is brief:
         // an in-flight page holds only its own per-slot cursor mutex.
@@ -2743,69 +3171,72 @@ impl Accounts {
         Ok(state)
     }
 
-    /// `accounts_list`: the accounts on disk, with per-account unread, never
-    /// connecting the offline ones just to count.
-    pub fn accounts_list(&self) -> Vec<AccountInfo> {
-        let slots = self.known_slots();
-        // Live handles and cached lazy unread counts ride out of the lock so
-        // SQLite I/O never runs while holding `self.inner`.
-        let (lock_ok, online, live, cached_lazy, slot_gens) = match self.inner.try_lock() {
-            Ok(inner) => {
-                let online: HashMap<String, bool> = inner
-                    .accounts
-                    .iter()
-                    .map(|(slot, account)| {
-                        (
-                            slot.clone(),
-                            // Online means the update task is alive and the
-                            // connection last reported being up.
-                            account.connection.as_ref().is_some_and(|conn| {
-                                conn.update_task.is_some()
-                                    && conn.online.load(std::sync::atomic::Ordering::Relaxed)
-                            }),
-                        )
-                    })
-                    .collect();
-                let live: HashMap<String, Db> = inner
-                    .accounts
-                    .iter()
-                    .filter_map(|(slot, account)| {
-                        account
-                            .connection
-                            .as_ref()
-                            .map(|conn| (slot.clone(), Arc::clone(&conn.db)))
-                    })
-                    .collect();
-                let cached_lazy: HashMap<String, i64> = slots
-                    .iter()
-                    .filter(|slot| !live.contains_key(*slot))
-                    .filter_map(|slot| {
-                        inner
-                            .lazy_unread_cache
-                            .get(slot)
-                            .map(|&count| (slot.clone(), count))
-                    })
-                    .collect();
-                let slot_gens: HashMap<String, u64> = slots
-                    .iter()
-                    .map(|slot| (slot.clone(), self.lifecycle_gen(slot)))
-                    .collect();
-                (true, online, live, cached_lazy, slot_gens)
-            }
-            // A busy login does not make the list wrong, only stale.
-            Err(_) => (
-                false,
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
-            ),
-        };
+    fn snapshot_accounts_list(
+        &self,
+        inner: &Inner,
+        slots: &[String],
+    ) -> (
+        HashMap<String, bool>,
+        HashMap<String, Db>,
+        HashMap<String, i64>,
+        HashMap<String, u64>,
+    ) {
+        let online: HashMap<String, bool> = inner
+            .accounts
+            .iter()
+            .map(|(slot, account)| {
+                (
+                    slot.clone(),
+                    // Online means the update task is alive and the
+                    // connection last reported being up.
+                    account.connection.as_ref().is_some_and(|conn| {
+                        conn.update_task.is_some()
+                            && conn.online.load(std::sync::atomic::Ordering::Relaxed)
+                    }),
+                )
+            })
+            .collect();
+        let live: HashMap<String, Db> = inner
+            .accounts
+            .iter()
+            .filter_map(|(slot, account)| {
+                account
+                    .connection
+                    .as_ref()
+                    .map(|conn| (slot.clone(), Arc::clone(&conn.db)))
+            })
+            .collect();
+        let cached_lazy: HashMap<String, i64> = slots
+            .iter()
+            .filter(|slot| !live.contains_key(*slot))
+            .filter_map(|slot| {
+                inner
+                    .lazy_unread_cache
+                    .get(slot)
+                    .map(|&count| (slot.clone(), count))
+            })
+            .collect();
+        let slot_gens: HashMap<String, u64> = slots
+            .iter()
+            .map(|slot| (slot.clone(), self.lifecycle_gen(slot)))
+            .collect();
+        (online, live, cached_lazy, slot_gens)
+    }
+
+    fn build_accounts_list(
+        data_dir: &Path,
+        slots: Vec<String>,
+        lock_ok: bool,
+        online: HashMap<String, bool>,
+        live: HashMap<String, Db>,
+        cached_lazy: HashMap<String, i64>,
+        slot_gens: HashMap<String, u64>,
+    ) -> (Vec<AccountInfo>, Vec<(String, u64, i64)>) {
         let mut populated: Vec<(String, u64, i64)> = Vec::new();
         let mut list: Vec<AccountInfo> = slots
             .into_iter()
             .filter_map(|slot| {
-                let home = account_dir(&self.data_dir, &slot);
+                let home = account_dir(data_dir, &slot);
                 // B9: a corrupt/missing account.json must not silently drop the
                 // slot — recover a minimal identity from the session instead.
                 let account = read_account_file(&home).or_else(|| fallback_account_file(&home, &slot))?;
@@ -2837,13 +3268,68 @@ impl Accounts {
                 })
             })
             .collect();
+        // Slots are user IDs, so this is a stable order for the drawer.
+        list.sort_by(|a, b| a.user_id.cmp(&b.user_id));
+        (list, populated)
+    }
+
+    /// `accounts_list`: the accounts on disk, with per-account unread, never
+    /// connecting the offline ones just to count.
+    pub fn accounts_list(&self) -> Vec<AccountInfo> {
+        let slots = self.visible_slots();
+        // Live handles and cached lazy unread counts ride out of the lock so
+        // SQLite I/O never runs while holding `self.inner`.
+        let (lock_ok, online, live, cached_lazy, slot_gens) = match self.inner.try_lock() {
+            Ok(inner) => {
+                let (online, live, cached_lazy, slot_gens) =
+                    self.snapshot_accounts_list(&inner, &slots);
+                (true, online, live, cached_lazy, slot_gens)
+            }
+            // A busy login does not make the list wrong, only stale.
+            Err(_) => (
+                false,
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+            ),
+        };
+        let (list, populated) = Self::build_accounts_list(
+            &self.data_dir,
+            slots,
+            lock_ok,
+            online,
+            live,
+            cached_lazy,
+            slot_gens,
+        );
         if !populated.is_empty() {
             if let Ok(mut inner) = self.inner.try_lock() {
                 self.commit_lazy_unread_cache(&mut inner, populated);
             }
         }
-        // Slots are user IDs, so this is a stable order for the drawer.
-        list.sort_by(|a, b| a.user_id.cmp(&b.user_id));
+        list
+    }
+
+    /// Async `accounts_list` for IPC commands: awaits the manager lock for an
+    /// accurate online/unread snapshot, then runs disk/SQLite reads on the
+    /// blocking pool so a busy login never flashes accounts as offline.
+    pub async fn accounts_list_async(&self) -> Vec<AccountInfo> {
+        let slots = self.visible_slots();
+        let (online, live, cached_lazy, slot_gens) = {
+            let inner = self.inner.lock().await;
+            self.snapshot_accounts_list(&inner, &slots)
+        };
+        let data_dir = self.data_dir.clone();
+        let (list, populated) = tauri::async_runtime::spawn_blocking(move || {
+            Self::build_accounts_list(&data_dir, slots, true, online, live, cached_lazy, slot_gens)
+        })
+        .await
+        .unwrap_or_default();
+        if !populated.is_empty() {
+            let mut inner = self.inner.lock().await;
+            self.commit_lazy_unread_cache(&mut inner, populated);
+        }
         list
     }
 
@@ -2852,7 +3338,92 @@ impl Accounts {
     /// the app is back at the phone screen).
     pub async fn accounts_logout(&self, slot: &str) -> Result<UiState, UiError> {
         validate_slot(slot)?;
+        if self.security.is_slot_hidden_now(slot) {
+            return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+        }
         self.logout_slot(slot).await
+    }
+
+    pub fn visible_slots(&self) -> Vec<String> {
+        let slots = self.known_slots();
+        if self.security.is_revealed() {
+            return slots;
+        }
+        slots
+            .into_iter()
+            .filter(|slot| !self.security.is_slot_hidden_now(slot))
+            .collect()
+    }
+
+    pub async fn ensure_visible_active(&self) {
+        if self.security.is_revealed() {
+            return;
+        }
+        let active = {
+            let inner = self.inner.lock().await;
+            inner.active.clone()
+        };
+        if active.is_empty() || !self.security.is_slot_hidden_now(&active) {
+            return;
+        }
+        let (_, safe_slot) = self.security.hidden_and_safe_slots();
+        let visible = self.visible_slots();
+        let mut candidates = Vec::new();
+        if let Some(safe) = safe_slot.filter(|s| visible.iter().any(|v| v == s)) {
+            candidates.push(safe);
+        }
+        for slot in visible {
+            if !candidates.contains(&slot) {
+                candidates.push(slot);
+            }
+        }
+        for candidate in candidates {
+            if self.accounts_switch(&candidate).await.is_ok() {
+                return;
+            }
+        }
+        let mut inner = self.inner.lock().await;
+        self.desired_active_chat
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.demote_to_lazy(&mut inner, &active).await;
+        inner.active.clear();
+        self.sync_window_active(&inner);
+    }
+
+    pub async fn panic_wipe_hidden(&self) -> (Vec<String>, Vec<String>) {
+        let (hidden_slots, safe_slot) = self.security.hidden_and_safe_slots();
+        let known = self.known_slots();
+        let mut wiped = Vec::new();
+        let mut failed_slots = Vec::new();
+        for slot in &hidden_slots {
+            if !known.iter().any(|k| k == slot) {
+                let _ = self.settings.clear_account_privacy(slot);
+                wiped.push(slot.clone());
+            } else {
+                match self.logout_slot(slot).await {
+                    Ok(_) => {
+                        let _ = self.settings.clear_account_privacy(slot);
+                        wiped.push(slot.clone());
+                    }
+                    Err(err) => {
+                        tracing::error!("panic wipe failed for slot {slot}: {}", err.message);
+                        failed_slots.push(slot.clone());
+                    }
+                }
+            }
+        }
+        if !wiped.is_empty() {
+            let _ = self.security.remove_wiped_hidden_slots(&wiped);
+        }
+        if let Some(safe) = safe_slot {
+            if self.known_slots().iter().any(|k| k == &safe) {
+                let _ = self.accounts_switch(&safe).await;
+            }
+        }
+        self.ensure_visible_active().await;
+        updates::set_account_count(self.visible_slots().len());
+        self.recompute_unread();
+        (wiped, failed_slots)
     }
 
     /// Coalesced logout coordinator for `slot`: concurrent calls for the same
@@ -2954,9 +3525,13 @@ impl Accounts {
         } else {
             ""
         };
+        let slot_set: std::collections::HashSet<&str> = slots.iter().map(String::as_str).collect();
         let mut live = Vec::new();
         let mut live_slots = std::collections::HashSet::new();
         for (slot, account) in &inner.accounts {
+            if !slot_set.contains(slot.as_str()) {
+                continue;
+            }
             if exclude_active && slot == active {
                 continue;
             }
@@ -3010,7 +3585,7 @@ impl Accounts {
     /// offline slots (outside `self.inner`); a busy manager lock contributes 0
     /// (the next event recomputes).
     pub fn other_slots_unread(&self) -> u32 {
-        let slots = self.known_slots();
+        let slots = self.visible_slots();
         let snapshot = match self.inner.try_lock() {
             Ok(inner) => self.prepare_unread_snapshot(&inner, &slots, true, true),
             Err(_) => return 0,
@@ -3043,10 +3618,24 @@ impl Accounts {
     }
 
     pub fn set_active_chat(&self, peer_id: Option<i64>) {
+        self.desired_active_chat
+            .store(peer_id.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
         if let Ok(inner) = self.inner.try_lock() {
             if let Some(slot) = inner.accounts.get(&inner.active) {
                 slot.ui.set_active_chat(peer_id);
             }
+        }
+    }
+
+    pub async fn set_active_chat_async(&self, peer_id: Option<i64>) {
+        self.desired_active_chat
+            .store(peer_id.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+        let inner = self.inner.lock().await;
+        let latest = self
+            .desired_active_chat
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(slot) = inner.accounts.get(&inner.active) {
+            slot.ui.set_active_chat((latest != 0).then_some(latest));
         }
     }
 
@@ -3655,6 +4244,8 @@ impl Accounts {
                     .map(|account| account.name)
                     .unwrap_or_default();
                 let ui = Arc::new(UiSink::with_account(slot, &name));
+                ui.set_security(Arc::clone(&self.security));
+                ui.set_settings(Arc::clone(&self.settings));
                 // Notifications come straight from the update task, so the
                 // sink needs the app handle too.
                 if let Some(app) = self.app.get() {
@@ -3683,15 +4274,21 @@ impl Accounts {
     /// after a logout. The remembered choice (last shown account) wins when
     /// it still exists, so the app reopens where the user left it.
     fn pick_active(&self, inner: &mut Inner) {
-        if !inner.active.is_empty() && inner.accounts.contains_key(&inner.active) {
+        if !inner.active.is_empty()
+            && !self.security.is_slot_hidden_now(&inner.active)
+            && inner.accounts.contains_key(&inner.active)
+        {
             // Active-never-lazy: the shown account must hold a live connection.
             inner.lazy.remove(inner.active.as_str());
             return;
         }
         let remembered = self.settings.active_slot();
+        let pool = self.visible_slots();
+        let (_, safe_slot) = self.security.hidden_and_safe_slots();
         inner.active = remembered
-            .filter(|slot| self.known_slots().contains(slot))
-            .or_else(|| self.known_slots().into_iter().min())
+            .filter(|slot| pool.contains(slot))
+            .or_else(|| safe_slot.filter(|slot| pool.contains(slot)))
+            .or_else(|| pool.into_iter().min())
             .unwrap_or_default();
         // Active-never-lazy: the slot chosen here (e.g. after the active account
         // was forgotten) may have been demoted earlier. Clear the flag so the
@@ -3704,10 +4301,16 @@ impl Accounts {
     /// stop serializing events the window would only discard. The cache and
     /// the backend notifications are unaffected — they run before send.
     fn sync_window_active(&self, inner: &Inner) {
+        let desired = self
+            .desired_active_chat
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let desired_opt = (desired != 0).then_some(desired);
         for (slot, account) in &inner.accounts {
             let active = slot == &inner.active;
             account.ui.set_window_active(active);
-            if !active {
+            if active {
+                account.ui.set_active_chat(desired_opt);
+            } else {
                 // A private-chat peer id exists in every account: a stale
                 // active_chat on a foreign sink would suppress that account's
                 // notifications while the user reads the same peer id here.
@@ -3731,6 +4334,9 @@ impl Accounts {
                 return Ok(UiState::NeedPassword {
                     hint: token.hint().map(str::to_owned),
                 });
+            }
+            Login::PasswordPending { hint } => {
+                return Ok(UiState::NeedPassword { hint: hint.clone() });
             }
             // The QR stays on screen while the poll task watches for a scan.
             // The user picked the phone flow over the QR: an explicit arm
@@ -4351,19 +4957,20 @@ impl Accounts {
             // both so late tasks cannot write into the moved/erased trees.
             self.bump_lifecycle(slot);
             self.bump_lifecycle(&final_slot);
-            // Also drop a live QR poller (it holds this slot's client/session):
+            // Also drop a live QR poller ONLY if it belongs to this slot:
             // bump generation and stop+await so the files inside the scratch
-            // tree are closed before the rename below.
-            self.qr_generation
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if let Some(task) = inner.qr_task.take() {
-                task.stop().await;
+            // tree are closed before the rename below without killing another
+            // slot's active QR poller.
+            if inner.qr_slot.as_deref() == Some(slot) {
+                self.qr_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(task) = inner.qr_task.take() {
+                    task.stop().await;
+                }
+                inner.qr_slot = None;
             }
             // The scratch slot is renamed away: drop its QR bookkeeping.
             inner.qr_exported_at.remove(slot);
-            if inner.qr_slot.as_deref() == Some(slot) {
-                inner.qr_slot = None;
-            }
             // Windows refuses to rename a directory whose database is open:
             // stop the pool task first and drop the Db, then rename.
             self.disconnect(inner, slot).await;
@@ -4401,6 +5008,8 @@ impl Accounts {
             if let Some(mut account) = inner.accounts.remove(slot) {
                 account.slot = final_slot.clone();
                 let ui = Arc::new(UiSink::with_account(&final_slot, &me.name));
+                ui.set_security(Arc::clone(&self.security));
+                ui.set_settings(Arc::clone(&self.settings));
                 if let Some(app) = self.app.get() {
                     ui.set_app(app.clone());
                 }
@@ -4451,7 +5060,7 @@ impl Accounts {
         // login becomes active; without persisting it a restart would return
         // to the previous account).
         self.settings.set_active_slot(&inner.active);
-        updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
+        updates::set_account_count(self.visible_slots().len());
         self.request_unread_refresh(inner);
         Ok(me)
     }
@@ -4643,7 +5252,7 @@ impl Accounts {
                     // The network round-trips run OUTSIDE the manager lock
                     // (connect_slot), so a dead proxy cannot freeze every
                     // account's UI for N timeouts.
-                    tg.connect_slot(&slot_owned).await;
+                    let transport_ok = tg.connect_slot(&slot_owned).await;
                     let inner = tg.inner.lock().await;
                     let account = inner.accounts.get(&slot_owned);
                     let revived = account
@@ -4652,6 +5261,13 @@ impl Accounts {
                     let in_login = account.is_some_and(|a| !matches!(a.login, Login::Idle));
                     let connected = account.is_some_and(|a| a.connection.is_some());
                     drop(inner);
+                    if !transport_ok && !in_login {
+                        if tg.try_auto_rotate_proxy().await || revived {
+                            return;
+                        }
+                        delay = (delay * 2).min(Duration::from_secs(30));
+                        continue;
+                    }
                     if revived || in_login {
                         return;
                     }
@@ -4659,6 +5275,9 @@ impl Accounts {
                         // A connection without a run task: revoked session
                         // (the window's state() shows the login) or offline
                         // with no cached identity. Retrying would only churn.
+                        return;
+                    }
+                    if tg.try_auto_rotate_proxy().await {
                         return;
                     }
                     // Hard failure (connect error): back off and retry.
@@ -4695,14 +5314,9 @@ impl Accounts {
             std::fs::create_dir_all(&home)?;
             let db = store::open(home.join(DB_FILE))?;
             let session = Arc::new(SqliteSession::load(Arc::clone(&db)).map_err(UiError::internal)?);
-            // Empty means a direct connection (`Some("")` would break the URL
-            // parser inside the sender). Snapshot it for the Connection so a
-            // later proxy change can tell this pool dials the old proxy (B2).
-            let proxy_url = {
-                let url = self.settings.proxy_url();
-                (!url.is_empty()).then_some(url)
-            };
             let app_settings = self.settings.get();
+            let conn_spec = self.net.prepare_connection_sync(&app_settings)?;
+            let proxy_url = conn_spec.proxy_url.clone();
             let defaults = ConnectionParams::default();
             let custom_or = |custom: &str, fallback: String| -> String {
                 let sanitized = crate::settings::sanitize_fingerprint(custom);
@@ -4712,6 +5326,22 @@ impl Accounts {
                     sanitized
                 }
             };
+            let transport: Box<dyn Fn() -> Box<dyn grammers_mtproto::transport::Transport + Send> + Send + Sync> =
+                if conn_spec.padded_intermediate {
+                    Box::new(|| {
+                        Box::new(grammers_mtproto::transport::Obfuscated::new(
+                            crate::net::mtproto_proxy::PaddedIntermediate::new(),
+                        ))
+                    })
+                } else if conn_spec.obfuscated_transport {
+                    Box::new(|| {
+                        Box::new(grammers_mtproto::transport::Obfuscated::new(
+                            grammers_mtproto::transport::Intermediate::new(),
+                        ))
+                    })
+                } else {
+                    defaults.transport
+                };
             let params = ConnectionParams {
                 device_model: custom_or(&app_settings.device_model, defaults.device_model),
                 system_version: custom_or(&app_settings.system_version, defaults.system_version),
@@ -4728,6 +5358,8 @@ impl Accounts {
                     io_errors_as_flood_of: Some(Duration::from_secs(1)),
                 }),
                 proxy_url: proxy_url.clone(),
+                use_ipv6: conn_spec.use_ipv6,
+                transport,
                 // Reuse the server salt proven by a previous connection with
                 // this account's auth_key, skipping the bad-salt round trip on
                 // reconnect. The session persists it after each successful
@@ -4756,6 +5388,7 @@ impl Accounts {
                 update_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 generation: self.next_connection_seq(),
                 proxy_url,
+                route_sig: conn_spec.route_sig,
             });
         }
         Ok(account
@@ -4852,24 +5485,20 @@ impl Accounts {
     async fn forget_account(&self, inner: &mut Inner, slot: &str) -> Result<(), UiError> {
         validate_slot(slot)?;
         let _slot_db = self.lock_slot_db(slot).await;
-        // Retire any QR poller watching this account's login: the client it
-        // polls through is disconnected below and the account erased, so the
-        // flag it would flip is never read again. Not in `disconnect` — that
-        // also runs on the successful `adopt` path, where the poller has
-        // already finished on its own.
-        self.qr_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Stop+await the live poller so its inner future drops any session/DB
-        // handles before erasing the account directory on Windows.
-        if let Some(task) = inner.qr_task.take() {
-            task.stop().await;
+        // Retire the QR poller ONLY when it belongs to this slot: forgetting a
+        // background account while another slot displays a QR must not kill the
+        // live QR poller.
+        if inner.qr_slot.as_deref() == Some(slot) {
+            self.qr_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(task) = inner.qr_task.take() {
+                task.stop().await;
+            }
+            inner.qr_slot = None;
         }
         // Drop the slot's QR bookkeeping so the maps do not accumulate keys for
         // accounts that no longer exist.
         inner.qr_exported_at.remove(slot);
-        if inner.qr_slot.as_deref() == Some(slot) {
-            inner.qr_slot = None;
-        }
         // A-C3: quiesce BEFORE erasing. Bumping the lifecycle generation makes
         // every in-flight Handle (downloads, detached media copies, picture
         // batches, album uploads) fail its `slot_is_current` re-check, and
@@ -4909,7 +5538,7 @@ impl Accounts {
         if inner.adding.as_deref() == Some(slot) {
             inner.adding = None;
         }
-        updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
+        updates::set_account_count(self.visible_slots().len());
         self.pick_active(inner);
         self.request_unread_refresh(inner);
         Ok(())
@@ -4969,7 +5598,7 @@ impl Accounts {
             if !inner.accounts.contains_key(&inner.active) {
                 inner.active.clear();
             }
-            updates::set_account_count(inner.accounts.len().max(self.known_slots().len()));
+            updates::set_account_count(self.visible_slots().len());
             Err(UiError::new("ERASE_FAILED", errors.join("; ")))
         }
     }
@@ -4980,7 +5609,9 @@ impl Accounts {
     /// offline machine can never trap the account in the list — local erase is
     /// unconditional once the user confirmed.
     async fn logout_locked(&self, inner: &mut Inner, slot: &str) -> Result<(), UiError> {
-        self.forget_account(inner, slot).await
+        self.forget_account(inner, slot).await?;
+        let _ = self.settings.clear_account_privacy(slot);
+        Ok(())
     }
 
     /// Best-effort remote sign-out, bounded and run OUTSIDE the manager lock so
@@ -5149,7 +5780,7 @@ impl Accounts {
     /// BEFORE touching SQLite, and writes lazy counts back under a brief
     /// re-lock with lifecycle-generation and slot checks.
     fn refresh_unread(&self, invalidate_lazy_cache: bool) {
-        let slots = self.known_slots();
+        let slots = self.visible_slots();
         let snapshot = {
             let Ok(mut inner) = self.inner.try_lock() else {
                 self.schedule_unread_retry();
@@ -5180,7 +5811,7 @@ impl Accounts {
     }
 
     async fn refresh_unread_async(&self, invalidate_lazy_cache: bool) {
-        let slots = self.known_slots();
+        let slots = self.visible_slots();
         let snapshot = {
             let mut inner = self.inner.lock().await;
             let now = std::time::Instant::now();
@@ -5647,14 +6278,27 @@ impl Accounts {
     /// connection that is being retired — harmless. Lazy accounts
     /// (`connection == None`) are covered by the disk-side passes instead.
     pub async fn shrink_live_caches(&self) {
-        let dbs: Vec<Db> = {
+        let (dbs, sessions): (Vec<Db>, Vec<Arc<SqliteSession>>) = {
             let inner = self.inner.lock().await;
             inner
                 .accounts
                 .values()
-                .filter_map(|account| account.connection.as_ref().map(|conn| conn.db.clone()))
-                .collect()
+                .filter_map(|account| {
+                    account
+                        .connection
+                        .as_ref()
+                        .map(|conn| (conn.db.clone(), Arc::clone(&conn.session)))
+                })
+                .unzip()
         };
+        for session in &sessions {
+            session.shrink_memory();
+        }
+        if let Ok(mut reactions) = self.reaction_state.lock() {
+            reactions.clear();
+            reactions.shrink_to_fit();
+        }
+        crate::chats::clear_all_birthday_caches();
         let _ = tauri::async_runtime::spawn_blocking(move || store::shrink_dbs(&dbs)).await;
     }
 
@@ -5662,6 +6306,61 @@ impl Accounts {
     /// slot captured in their Handles, never a busy-lock guess.
     pub fn cache_dir_for(&self, slot: &str) -> PathBuf {
         media_dir(&self.cache_dir, slot)
+    }
+
+    pub(crate) async fn begin_message_cache_access(
+        &self,
+        slot: Option<&str>,
+        peer_id: i64,
+        message_id: i32,
+    ) -> Result<(String, crate::media_cache::Lease), UiError> {
+        let slot = match slot {
+            Some(slot) => slot.to_owned(),
+            None => {
+                let inner = self.inner.lock().await;
+                self.active_slot(&inner)?
+            }
+        };
+        validate_slot(&slot)?;
+        let lease = self.message_cache.access(&slot, peer_id, message_id)?;
+        Ok((slot, lease))
+    }
+
+    pub async fn evict_message_media_cache(
+        &self,
+        slot: &str,
+        peer_id: i64,
+        message_id: i32,
+        album: bool,
+    ) -> Result<crate::media_cache::MediaCacheEviction, UiError> {
+        if peer_id == 0 || message_id <= 0 {
+            return Err(UiError::new("MEDIA_CACHE_TARGET", "invalid message cache target"));
+        }
+        let generation = self.lifecycle_gen(slot);
+        if !self.is_registered_slot(slot)? {
+            return Err(UiError::new("ACCOUNT_GONE", "the account is not available"));
+        }
+        let ids = if album {
+            self.with_slot_db_local(Some(slot), move |conn| {
+                cache::album_media_cache_ids(conn, peer_id, message_id).map_err(UiError::from)
+            }).await?
+        } else {
+            vec![message_id]
+        };
+
+        // Keep account erase serialized with the filesystem walk. Do not
+        // leave a database connection or its SQLite mutex open for the walk.
+        let slot_guard = self.lock_slot_db(slot).await;
+        if !self.slot_is_current(slot, generation) || self.is_logging_out(slot) {
+            return Err(UiError::new("ACCOUNT_GONE", "the account is not available"));
+        }
+        let lease = self.message_cache.evict(slot, peer_id, &ids)?;
+        let root = self.cache_dir.clone();
+        let slot = slot.to_owned();
+        tauri::async_runtime::spawn_blocking(move || {
+            let (_lease, _slot_guard) = (lease, slot_guard);
+            crate::media_cache::remove(&root, &slot, peer_id, ids)
+        }).await.map_err(UiError::internal)?
     }
 
     /// The active account's media tree, resolved UNDER the lock: a pending
@@ -5849,19 +6548,19 @@ fn compact_caches(data_dir: &Path) {
 /// RAM wave 1: drops `peer_info` rows nothing local references. Conservative by
 /// construction — the self peer (subtype bit 1, needed to recover the account
 /// identity offline, see `self_id_from_peer_info`) and every peer present in
-/// `dialogs` or `messages` are NEVER deleted; a NULL subtype is kept too (it
-/// cannot be proven non-self). A dropped row only loses a cached access hash,
-/// which grammers re-caches from the next server payload. SQL only: anti-delete
+/// `dialogs`, `local_channels`, or `messages` (chat peer or sender) are NEVER
+/// deleted; regular non-self users/chats have `subtype IS NULL` and ARE pruned
+/// when unreferenced. A dropped row only loses a cached access hash, which
+/// grammers re-caches from the next server payload. SQL only: anti-delete
 /// files under `deleted_media` are never touched.
 fn prune_unused_peer_info(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
     conn.execute(
-        // NOT EXISTS probes the (peer_id, id) PRIMARY KEY per candidate row
-        // instead of materializing the messages index and deduplicating a
-        // NOT IN set.
         "DELETE FROM peer_info
-         WHERE (subtype & 1) = 0
+         WHERE (COALESCE(subtype, 0) & 1) = 0
            AND peer_id NOT IN (SELECT peer_id FROM dialogs)
-           AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.peer_id = peer_info.peer_id)",
+           AND peer_id NOT IN (SELECT peer_id FROM local_channels)
+           AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.peer_id = peer_info.peer_id)
+           AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.sender_id = peer_info.peer_id)",
         [],
     )
 }
@@ -6311,6 +7010,9 @@ mod tests {
             last_date: 100,
             last_outgoing: false,
             last_id: 1,
+            last_sender_id: None,
+            last_reply_to_id: None,
+            last_reply_sender_id: None,
             unread,
             pinned: false,
             archived: false,
@@ -6442,11 +7144,11 @@ mod tests {
             crate::store::chats::set_ghost_typing_exception(conn, 7, true)
         })
         .unwrap();
-        let err = crate::actions::set_typing(&tg, Some("111"), 7)
+        let err = crate::actions::set_typing(&tg, Some("111"), 7, None)
             .await
             .expect_err("the exception lifts the gate into the peer lookup");
         assert_eq!(err.code, "PEER_UNKNOWN");
-        crate::actions::set_typing(&tg, Some("222"), 7).await.unwrap();
+        crate::actions::set_typing(&tg, Some("222"), 7, None).await.unwrap();
 
         // message_image serves a cached picture from the explicit slot's tree.
         let picture = tg.cache_dir_for("111").join("messages").join("7_1.jpg");
@@ -8050,23 +8752,31 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO peer_info VALUES (100, 1, 1);    -- self (USER_SELF bit)
              INSERT INTO peer_info VALUES (200, 2, 0);    -- has a dialog
-             INSERT INTO peer_info VALUES (300, 3, 0);    -- has messages
+             INSERT INTO peer_info VALUES (300, 3, 0);    -- has messages as peer_id
+             INSERT INTO peer_info VALUES (350, 35, 2);   -- bot sender in messages.sender_id
+             INSERT INTO peer_info VALUES (360, 36, 8);   -- in local_channels
              INSERT INTO peer_info VALUES (400, 4, 0);    -- orphan: nothing references it
-             INSERT INTO peer_info VALUES (500, 5, NULL); -- unknown subtype: kept",
+             INSERT INTO peer_info VALUES (500, 5, NULL); -- orphan regular user (NULL subtype): pruned",
         )
         .unwrap();
         cache::save_dialogs(&mut conn, 0, &[dialog_row(200, 0, false)], false).unwrap();
         conn.execute(
-            "INSERT INTO messages (peer_id, id, sender_name, date, text, kind, outgoing,
+            "INSERT INTO local_channels (peer_id, access_hash, username, title, added_at)
+             VALUES (360, 36, 'chan', 'Chan', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (peer_id, id, sender_id, sender_name, date, text, kind, outgoing,
                  edited, image_w, image_h, file_name, file_size, playable, reactions,
                  entities, duration, ephemeral)
-             VALUES (300, 1, '', 0, 'hi', 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0, 0)",
+             VALUES (300, 1, 350, '', 0, 'hi', 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0, 0)",
             [],
         )
         .unwrap();
 
         let removed = prune_unused_peer_info(&conn).unwrap();
-        assert_eq!(removed, 1, "only the orphan peer goes");
+        assert_eq!(removed, 2, "both orphan peers (0 and NULL subtype) go");
         let mut kept: Vec<i64> = conn
             .prepare("SELECT peer_id FROM peer_info ORDER BY peer_id")
             .unwrap()
@@ -8075,7 +8785,7 @@ mod tests {
             .map(|row| row.unwrap())
             .collect();
         kept.sort_unstable();
-        assert_eq!(kept, vec![100, 200, 300, 500]);
+        assert_eq!(kept, vec![100, 200, 300, 350, 360]);
         drop(conn);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -9673,6 +10383,19 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn outbox_can_send_before_the_first_online_update() {
+        let dir = tree("outbox-ready");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache").join("media"));
+        let handles = tg.test_seed_connected_slot("111", 111).await;
+        assert_eq!(tg.ready_outbox_slots().await, ["111"]);
+        tg.inner.lock().await.lazy.insert("111".to_owned());
+        assert!(tg.ready_outbox_slots().await.is_empty());
+        drop(handles);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn bump_lifecycle_drops_dialog_cursor_and_blocks_stale_insert() {
         let dir = tree("dialog-cursor-bump");
         let tg = Telegram::new(
@@ -9751,6 +10474,10 @@ mod tests {
             replies_count: 0,
             invert_media: false,
             forwards: 0,
+            inline_keyboard: None,
+            rich_content: None,
+            export_protected: None,
+            topic_id: None,
         }
     }
 
@@ -10111,6 +10838,49 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn evict_message_media_cache_uses_the_local_album_and_refuses_a_busy_member() {
+        let dir = tree("targeted-media-cache");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        seed_ready_account(&data, "111", 111);
+        seed_ready_account(&data, "222", 222);
+        tg.inner.lock().await.active = "222".to_owned();
+        tg.with_slot_db_local(Some("111"), |conn| {
+            let grouped = |peer, id| cache::MessageRow {
+                grouped_id: Some("17700001111000000".to_owned()),
+                ..sample_message(peer, id)
+            };
+            cache::save_messages(conn, &[grouped(7, 5), grouped(7, 6), grouped(8, 5)])?;
+            Ok(())
+        }).await.unwrap();
+
+        let one = tg.cache_dir_for("111").join("files");
+        let two = tg.cache_dir_for("222").join("files");
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        for path in [one.join("7_5.mp4"), one.join("7_6.mp4"), one.join("8_5.mp4"), two.join("7_5.mp4")] {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+
+        let (_, writer) = tg.begin_message_cache_access(Some("111"), 7, 6).await.unwrap();
+        let Err(err) = tg.evict_message_media_cache("111", 7, 5, true).await else {
+            panic!("one active member blocks the whole album");
+        };
+        assert_eq!(err.code, "MEDIA_CACHE_BUSY");
+        assert!(one.join("7_5.mp4").is_file());
+        drop(writer);
+
+        let result = tg.evict_message_media_cache("111", 7, 5, true).await.unwrap();
+        assert_eq!(result.message_ids, [5, 6]);
+        assert_eq!(result.removed_files, 2);
+        assert_eq!(result.failed_paths, 0);
+        assert!(one.join("8_5.mp4").is_file());
+        assert!(two.join("7_5.mp4").is_file());
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_logout_coalesces_without_cursor_and_handles_cancelled_waiter() {
         let dir = tree("logout-coalesce-cancel");
         let data = dir.join("data");
@@ -10448,6 +11218,110 @@ mod tests {
         assert!(!from.exists());
         assert_eq!(std::fs::read(to.join("kyus.db")).unwrap(), b"session-data");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_route_slots_handles_empty_and_mixed_connections() {
+        let dir = tree("stale-route-slots");
+        let cfg = dir.join("cfg");
+        let data = dir.join("data");
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let tg = Accounts::new(cfg, data, cache);
+        {
+            let inner = tg.inner.lock().await;
+            assert!(Accounts::stale_route_slots(&inner, "proxy:0:p1").is_empty());
+        }
+        assert!(!tg.sync_route_if_drifted().await);
+
+        let keys = ApiKeys {
+            api_id: 1,
+            api_hash: "0123456789abcdef0123456789abcdef".into(),
+        };
+        let build_conn = |_slot: &str, sig: &str| {
+            let db = store::open(":memory:").unwrap();
+            let session = Arc::new(SqliteSession::load(Arc::clone(&db)).unwrap());
+            let SenderPool { runner, handle, .. } =
+                SenderPool::with_configuration(Arc::clone(&session), keys.api_id, ConnectionParams::default());
+            Connection {
+                client: Client::new(handle),
+                session,
+                db,
+                pool_task: async_runtime::spawn(runner.run()),
+                updates: None,
+                update_task: None,
+                me: None,
+                online: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                update_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                generation: 1,
+                proxy_url: None,
+                route_sig: sig.to_owned(),
+            }
+        };
+
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "1").connection = Some(build_conn("1", "direct:1:"));
+            tg.ensure_account(&mut inner, "2").connection = Some(build_conn("2", "proxy:0:p1"));
+            let stale = Accounts::stale_route_slots(&inner, "proxy:0:p1");
+            assert_eq!(stale, vec!["1".to_string()]);
+            tg.disconnect(&mut inner, "1").await;
+            tg.disconnect(&mut inner, "2").await;
+        }
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_rotation_never_reenables_disabled_proxy() {
+        let dir = tree("auto-rotate-disabled-proxy");
+        let cfg = dir.join("cfg");
+        let data = dir.join("data");
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let tg = Accounts::new(cfg, data, cache);
+        tg.settings
+            .save_proxy(crate::net::proxy_store::ProxyEntry {
+                id: "p1".into(),
+                label: "P1".into(),
+                kind: crate::net::proxy_store::ProxyKind::Socks5,
+                host: "127.0.0.1".into(),
+                port: 1080,
+                last_ping_ms: Some(15),
+                last_checked_at: Some(9_999_999_999),
+                ..Default::default()
+            })
+            .unwrap();
+        tg.settings
+            .save_proxy(crate::net::proxy_store::ProxyEntry {
+                id: "p2".into(),
+                label: "P2".into(),
+                kind: crate::net::proxy_store::ProxyKind::Socks5,
+                host: "127.0.0.1".into(),
+                port: 1081,
+                last_ping_ms: Some(25),
+                last_checked_at: Some(9_999_999_999),
+                ..Default::default()
+            })
+            .unwrap();
+        tg.settings.select_proxy(Some("p2")).unwrap();
+        tg.settings.set_proxy_enabled(false).unwrap();
+        tg.settings.set_net_advanced(0, "", 0, false, true, 10).unwrap();
+
+        assert!(!tg.try_auto_rotate_proxy().await);
+        let after = tg.settings.get();
+        assert!(!after.proxy_enabled);
+        assert_eq!(after.active_proxy_id.as_deref(), Some("p2"));
+
+        drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,7 +9,11 @@ export type DialogRow = { id: number, kind: "user" | "saved" | "group" | "channe
 /**
  * ID of the last message, to tell whether an own one was read.
  */
-lastId: number, unread: number, pinned: boolean, 
+lastId: number, 
+/**
+ * Origin for account-side preview visibility. Older caches may lack it.
+ */
+lastSenderId?: number, lastReplySenderId?: number, unread: number, pinned: boolean, 
 /**
  * Device-only pin order (unlimitedPins mode): 0 = not locally pinned.
  * The newest pin carries the highest number; the pinned block sorts

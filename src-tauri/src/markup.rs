@@ -49,8 +49,17 @@ struct PendingLink {
     escapes: Vec<usize>, // source byte positions of provisional escapes
 }
 
+fn is_p2p_envelope(text: &str) -> bool {
+    text.starts_with("kyus-p2p:key:v1:")
+        || text.starts_with("kyus-ink:v1:")
+        || text.starts_with("kyus-capsule:v1:")
+}
+
 /// Splits `text` into the plain text to send and its formatting.
 pub fn parse(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
+    if is_p2p_envelope(text) {
+        return (text.to_string(), Vec::new());
+    }
     let mut literal_escapes = HashSet::new();
     let parsed = parse_with_link_escapes(text, &mut literal_escapes);
     if literal_escapes.is_empty() {
@@ -1025,5 +1034,18 @@ mod tests {
             spans("**[foo] bar**"),
             ("[foo] bar".into(), vec![("bold", 0, 9)])
         );
+    }
+
+    #[test]
+    fn p2p_envelopes_bypass_markup_parsing() {
+        for raw in [
+            "kyus-p2p:key:v1:AA__BB__CC--DD",
+            "kyus-ink:v1:iv__part.ct__with__double__underscores",
+            "kyus-capsule:v1:1800000000:iv__1.ct__2__3",
+        ] {
+            let (out, ents) = parse(raw);
+            assert_eq!(out, raw);
+            assert!(ents.is_empty());
+        }
     }
 }

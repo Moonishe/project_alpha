@@ -381,6 +381,12 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
                 ) {
                     tracing::debug!(%error, "could not set Windows taskbar relaunch properties");
                 }
+                if let Some(tg) = app.try_state::<crate::tg::Telegram>() {
+                    let mode = tg.settings.get().capture_protection;
+                    if mode > 0 {
+                        let _ = crate::windows_shell::set_capture_protection(hwnd, mode);
+                    }
+                }
             }
             show_window(&window);
         }

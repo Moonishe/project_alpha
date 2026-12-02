@@ -23,7 +23,6 @@ const DEFAULT_MODEL: &str = "whisper-large-v3-turbo";
 
 static BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(1);
 static TRANSCRIBE_SEM: OnceLock<Semaphore> = OnceLock::new();
-static HTTP_CLIENT: OnceLock<tauri_plugin_http::reqwest::Client> = OnceLock::new();
 
 #[derive(Deserialize)]
 struct TranscriptionResponse {
@@ -250,12 +249,6 @@ pub async fn transcribe_media(
             "Settings are locked; network access is blocked",
         ));
     }
-    if !tg.settings.proxy_url().is_empty() {
-        return Err(UiError::new(
-            "PROXY_UNSUPPORTED",
-            "Groq transcription cannot route through SOCKS5 proxy",
-        ));
-    }
 
     let key = api_key.trim();
     if key.is_empty() {
@@ -295,14 +288,11 @@ pub async fn transcribe_media(
     )
     .await?;
 
-    let client = HTTP_CLIENT.get_or_init(|| {
-        tauri_plugin_http::reqwest::Client::builder()
-            .redirect(tauri_plugin_http::reqwest::redirect::Policy::none())
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .expect("reqwest client")
-    });
+    let client =
+        crate::net::http_client::client_for_url(&tg.settings, GROQ_TRANSCRIBE_URL, REQUEST_TIMEOUT)
+            .await?;
 
+    let started = std::time::Instant::now();
     let response = client
         .post(GROQ_TRANSCRIBE_URL)
         .header("Authorization", format!("Bearer {key}"))
@@ -313,10 +303,28 @@ pub async fn transcribe_media(
         .body(payload)
         .send()
         .await
-        .map_err(|err| UiError::new("NETWORK", err.to_string()))?;
+        .map_err(|err| {
+            crate::net::http_client::log_http_result(
+                "POST",
+                GROQ_TRANSCRIBE_URL,
+                started,
+                None,
+                false,
+                &err.to_string(),
+            );
+            UiError::new("NETWORK", err.to_string())
+        })?;
 
     let mut response = response;
     let status = response.status();
+    crate::net::http_client::log_http_result(
+        "POST",
+        GROQ_TRANSCRIBE_URL,
+        started,
+        Some(status.as_u16()),
+        status.is_success(),
+        "groq whisper",
+    );
     if let Some(len) = response.content_length() {
         if len > MAX_RESPONSE_BYTES as u64 {
             return Err(UiError::new(

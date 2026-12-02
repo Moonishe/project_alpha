@@ -250,6 +250,11 @@ where
     // The page committed: the advanced cursor stays in the map (unless a
     // concurrent logout removed it, in which case the next call starts a new
     // generation). Other accounts' cursors were never touched.
+    if tg.settings.get().hide_blocked_replies && !(done && start == 0) {
+        if let Err(error) = with_db(db, |conn| cache::resolve_dialog_reply_senders(conn, &mut rows)) {
+            tracing::warn!("could not resolve preview replies: {}", error.message);
+        }
+    }
     Ok(DialogPage {
         dialogs: rows,
         done,
@@ -276,12 +281,13 @@ pub async fn load_dialogs(
     // cursor under `slot_lifecycle` -> `dialog_cursor`, so a concurrent logout
     // or adopt cannot leave a late cursor for a dead slot.
     let settings = tg.settings.get();
+    let slot_privacy = tg.settings.privacy_for(&account_slot);
     let cursor_arc = tg.get_or_init_dialog_cursor(&account_slot, generation, reset, |dialog_gen| {
         DialogCursor {
             state: DialogCursorState::Active {
                 iter: client.iter_dialogs(),
                 seen: Default::default(),
-                preserve_removed: settings.cache_removed_chats,
+                preserve_removed: slot_privacy.cache_removed_chats,
                 unlimited_pins: settings.unlimited_pins,
             },
             loaded: 0,
@@ -319,6 +325,37 @@ pub async fn quote_previews(
         return Ok(Vec::new());
     }
     with_db(&db, |conn| cache::load_quote_previews(conn, peer_id, &ids))
+}
+
+/// Aggregated reverse-chronological feed of cached posts across active channels
+/// and local channels, read off the async executor via `spawn_blocking`.
+pub async fn channel_feed(
+    tg: &Telegram,
+    slot: Option<&str>,
+    limit: Option<usize>,
+    before_date: Option<i64>,
+    before_id: Option<i32>,
+    before_peer_id: Option<i64>,
+    peer_id: Option<i64>,
+    include_archived: bool,
+) -> Result<Vec<cache::FeedPost>, UiError> {
+    let Handles { db, .. } = crate::actions::handles_for_action(tg, slot).await?;
+    let limit = limit.unwrap_or(40);
+    tokio::task::spawn_blocking(move || {
+        with_db(&db, |conn| {
+            cache::load_channel_feed(
+                conn,
+                limit,
+                before_date,
+                before_id,
+                before_peer_id,
+                peer_id,
+                include_archived,
+            )
+        })
+    })
+    .await
+    .map_err(|_| UiError::new("INTERNAL", "channel feed worker cancelled"))?
 }
 
 /// Fetches messages older than `before_id` from Telegram, newest first, and
@@ -420,7 +457,7 @@ async fn history_sync(
         (page.await?, None)
     };
 
-    let save = tg.settings.get().save_deleted;
+    let save = tg.settings.privacy_for(&handles.slot).save_deleted;
     let rows = with_db(&handles.db, |conn| {
         // Use the page the sync already read inside its transaction: a second
         // read after commit could race a live update and return a different span.
@@ -636,6 +673,24 @@ pub async fn send_message(
     text: &str,
     reply_to: Option<i32>,
 ) -> Result<MessageRow, UiError> {
+    send_message_with_options(tg, slot, peer_id, text, reply_to, false, None, None).await
+}
+
+pub async fn send_message_with_options(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    text: &str,
+    reply_to: Option<i32>,
+    silent: bool,
+    schedule_date: Option<i32>,
+    topic_id: Option<i32>,
+) -> Result<MessageRow, UiError> {
+    let (plain, entities) = prepare_text(text)?;
+    send_prepared_text(tg, slot, peer_id, plain, entities, reply_to, silent, schedule_date, topic_id, None, None).await
+}
+
+pub(crate) fn prepare_text(text: &str) -> Result<(String, Vec<tl::enums::MessageEntity>), UiError> {
     // Validate what Telegram actually receives: markup delimiters do not count
     // toward the limit, and delimiters alone are an empty message.
     let (plain, entities) = crate::markup::parse(text.trim());
@@ -645,27 +700,64 @@ pub async fn send_message(
     if plain.encode_utf16().count() > MAX_MESSAGE_LEN {
         return Err(UiError::new("MESSAGE_TOO_LONG", "message is too long"));
     }
+    Ok((plain, entities))
+}
 
+pub(crate) async fn send_rich_message(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    markdown: &str,
+    reply_to: Option<i32>,
+    topic_id: Option<i32>,
+) -> Result<MessageRow, UiError> {
+    let (fallback, rich) = crate::rich_message::prepare_markdown(markdown)?;
+    send_prepared_text(tg, slot, peer_id, fallback, Vec::new(), reply_to, false, None, topic_id, Some(rich), None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_prepared_text(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    plain: String,
+    entities: Vec<tl::enums::MessageEntity>,
+    reply_to: Option<i32>,
+    silent: bool,
+    schedule_date: Option<i32>,
+    topic_id: Option<i32>,
+    rich: Option<tl::enums::InputRichMessage>,
+    replay: Option<crate::outbox::Replay>,
+) -> Result<MessageRow, UiError> {
+    if let Some(topic_id) = topic_id {
+        crate::forum::validate_topic(peer_id, topic_id)?;
+    }
     let handles = crate::actions::handles_for_action(tg, slot).await?;
+    crate::outbox::check_replay(tg, &handles, replay)?;
     let peer = resolve_peer(&handles, peer_id).await?;
+    let schedule_date = schedule_date.filter(|&d| d > 0);
     // **bold**, __italic__, `code`… as typed in Telegram Desktop.
-    let message = grammers_client::message::InputMessage::new()
+    let mut message = grammers_client::message::InputMessage::new()
         .text(plain.clone())
         .fmt_entities(entities.clone())
         .reply_to(reply_to);
-    let random_id = crate::actions::generate_random_ids(1)[0];
+    if let Some(raw) = rich.clone() {
+        message = message.rich_message(grammers_client::message::InputRichMessage { raw });
+    }
+    let random_id = replay.map_or_else(|| crate::actions::generate_random_ids(1)[0], |replay| replay.random_id);
+    let disable_previews = tg.settings.get().disable_link_previews;
     let request = tl::functions::messages::SendMessage {
-        no_webpage: false,
-        silent: false,
+        no_webpage: disable_previews,
+        silent,
         background: false,
         clear_draft: false,
         peer: (&peer).into(),
-        reply_to: reply_to.map(crate::actions::input_reply_to),
+        reply_to: crate::forum::topic_reply_to(topic_id, reply_to),
         message: plain.clone(),
         random_id,
         reply_markup: None,
         entities: (!entities.is_empty()).then_some(entities),
-        schedule_date: None,
+        schedule_date,
         schedule_repeat_period: None,
         send_as: None,
         noforwards: false,
@@ -676,11 +768,12 @@ pub async fn send_message(
         allow_paid_floodskip: false,
         allow_paid_stars: None,
         suggested_post: None,
-        rich_message: None,
+        rich_message: rich,
     };
     // Raw invoke: grammers' send_message panics on Combined/TooLong echoes and
     // manufactures id=0. The offline hook fires before classification so no
     // echo variant can bypass ghost-online's offline packet.
+    crate::outbox::check_replay(tg, &handles, replay)?;
     let response = crate::actions::invoke_accepted(
         || handles.client.invoke(&request),
         || crate::actions::schedule_send_offline(tg, &handles),
@@ -691,9 +784,12 @@ pub async fn send_message(
         &handles, peer, peer_id, random_id, response, message, pending,
     )
     .await;
-    // The RPC already succeeded: a cache failure must not become a send error
-    // (that would invite a blind retry and a duplicate); the update stream repairs.
-    crate::actions::cache_sent_rows(&handles, std::slice::from_ref(&row));
+    if schedule_date.is_none() {
+        // Scheduled messages live in the server's schedule queue until delivery,
+        // so they must not be cached as live peer history yet.
+        crate::actions::cache_sent_rows(&handles, std::slice::from_ref(&row));
+        maybe_mark_read_after_send(tg, &handles, peer_id, topic_id, Some(row.id)).await;
+    }
     Ok(row)
 }
 
@@ -703,7 +799,7 @@ pub async fn send_message(
 pub async fn mark_read(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Result<(), UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     let exception = with_db(&handles.db, |conn| cache::ghost_exception(conn, peer_id))?;
-    let send = send_read(&tg.settings.get(), peer_id, exception);
+    let send = send_read_profile(&tg.settings.privacy_for(&handles.slot), peer_id, exception);
     if send {
         let peer = resolve_peer(&handles, peer_id).await?;
         handles.client.mark_as_read(peer).await?;
@@ -722,15 +818,14 @@ pub async fn mark_read(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Resul
 /// Path of the picture for a message (photo thumbnail, sticker or preview
 /// frame), downloading it on first use.
 pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, message_id: i32) -> Result<String, UiError> {
-    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let (slot, lease) = tg.begin_message_cache_access(slot, peer_id, message_id).await?;
+    let handles = tg.handles_for(&slot).await?;
     let cache_root = tg.cache_dir_for(&handles.slot);
     let dir = cache_root.join("messages");
     // The format is only known once the message is fetched, so look for both.
     for ext in ["jpg", "webp"] {
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
-        if path.is_file() {
-            // A hit is a use: the thumbnail dirs are LRU-trimmed by mtime.
-            spawn_touch(path.clone());
+        if cache_hit(&path) {
             return Ok(path_string(path));
         }
     }
@@ -748,9 +843,7 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
         // lookup already produced the file; do not fetch it again.
         for ext in ["jpg", "webp"] {
             let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
-            if path.is_file() {
-                // This hit is a use too: keep it fresh in the mtime LRU.
-                spawn_touch(path.clone());
+            if cache_hit(&path) {
                 return Ok(path_string(path));
             }
         }
@@ -766,15 +859,10 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
         }
         // TTL media has no `image` source by default; when the user opted into
         // keeping it, lift the TTL gate so the picture is fetched like any other.
-        let allow_ttl = allow_ephemeral_download(&tg.settings.get());
+        let allow_ttl = tg.settings.privacy_for(&handles.slot).save_ttl;
         let source = media::describe_with(&message, allow_ttl).image.ok_or_else(no_picture)?;
         let path = dir.join(format!("{peer_id}_{message_id}.{}", source.ext));
-        crate::download::timed(
-            "thumbnail",
-            crate::download::THUMB_TIMEOUT,
-            media::fetch(&handles.client, &source, &path),
-        )
-        .await?;
+        media::fetch_guarded(&handles.client, &source, &path, Some(lease)).await?;
         if !tg.slot_is_current(&handles.slot, handles.generation) {
             let _ = std::fs::remove_file(&path);
             return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
@@ -795,9 +883,7 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
                 .cache_dir_for(req_slot)
                 .join("avatars")
                 .join(format!("{peer_id}_{photo}.jpg"));
-            if path.is_file() {
-                // A hit is a use: the thumbnail dirs are LRU-trimmed by mtime.
-                spawn_touch(path.clone());
+            if cache_hit(&path) {
                 return Ok(path_string(path));
             }
         }
@@ -807,9 +893,7 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
     let path = cache_root
         .join("avatars")
         .join(format!("{peer_id}_{photo}.jpg"));
-    if path.is_file() {
-        // A hit is a use: the thumbnail dirs are LRU-trimmed by mtime.
-        spawn_touch(path.clone());
+    if cache_hit(&path) {
         return Ok(path_string(path));
     }
 
@@ -821,9 +905,7 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
     };
     tg.media_flight(key, || async move {
         // A flight that finished since the cache check already wrote the file.
-        if path.is_file() {
-            // Keep the served avatar fresh in the mtime LRU.
-            spawn_touch(path.clone());
+        if cache_hit(&path) {
             return Ok(path_string(path));
         }
         let peer = resolve_peer(&handles, peer_id).await?;
@@ -855,9 +937,7 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
     let path = cache_root
         .join("emoji")
         .join(format!("{document_id}.webp"));
-    if path.is_file() {
-        // A hit is a use: the thumbnail dirs are LRU-trimmed by mtime.
-        spawn_touch(path.clone());
+    if cache_hit(&path) {
         return Ok(path_string(path));
     }
 
@@ -868,9 +948,7 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
     };
     tg.media_flight(key, || async move {
         // A flight that finished since the cache check already wrote the file.
-        if path.is_file() {
-            // Keep the served emoji fresh in the mtime LRU.
-            spawn_touch(path.clone());
+        if cache_hit(&path) {
             return Ok(path_string(path));
         }
         // Batched (50 ms window, up to 200 ids per call) and OUTSIDE the
@@ -908,15 +986,57 @@ pub async fn message_file(
     message_id: i32,
     progress: impl Fn(u64),
 ) -> Result<String, UiError> {
-    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    message_file_with_mode(tg, slot, peer_id, message_id, false, progress).await
+}
+
+pub async fn message_file_with_mode(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+    auto: bool,
+    progress: impl Fn(u64),
+) -> Result<String, UiError> {
+    let (slot, lease) = tg.begin_message_cache_access(slot, peer_id, message_id).await?;
+    let handles = tg.handles_for(&slot).await?;
     let dir = tg.cache_dir_for(&handles.slot).join("files");
-    for ext in ["mp4", "mov", "mkv", "webm", "ogg", "mp3", "m4a", "jpg"] {
+    for ext in crate::media_cache::FILE_EXTENSIONS {
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
-        if path.is_file() {
-            // A hit is a use: `trim_cache` evicts by mtime, so reads must
-            // refresh it or the most-played files are evicted first.
-            spawn_touch(path.clone());
+        if cache_hit(&path) {
             return Ok(path_string(path));
+        }
+    }
+
+    // Check auto-download policy before joining the shared download flight so a
+    // blocked background fetch can never fail a concurrent manual click on the
+    // same file.
+    if auto {
+        let settings_snap = tg.settings.get();
+        if settings_snap.block_dangerous_auto_download || settings_snap.block_archive_auto_download
+        {
+            let peer = resolve_peer(&handles, peer_id).await?;
+            let message = crate::download::timed(
+                "message metadata",
+                crate::download::METADATA_TIMEOUT,
+                async { Ok(handles.client.get_messages_by_id(peer, &[message_id]).await?) },
+            )
+            .await?
+            .into_iter()
+            .next()
+            .flatten()
+            .ok_or_else(no_picture)?;
+            let allow_ttl = tg.settings.privacy_for(&handles.slot).save_ttl;
+            let info = media::describe_with_opts(&message, allow_ttl, false);
+            if crate::download::is_auto_download_blocked(
+                &info.file_name,
+                settings_snap.block_dangerous_auto_download,
+                settings_snap.block_archive_auto_download,
+            ) {
+                return Err(UiError::new(
+                    "AUTO_DOWNLOAD_BLOCKED",
+                    "automatic download blocked for potentially dangerous file type",
+                ));
+            }
         }
     }
 
@@ -935,10 +1055,9 @@ pub async fn message_file(
     call.run_leader(|| async move {
         // A flight that finished between the cache check above and the registry
         // lookup already produced the file; do not fetch it again.
-        for ext in ["mp4", "mov", "mkv", "webm", "ogg", "mp3", "m4a", "jpg"] {
+        for ext in crate::media_cache::FILE_EXTENSIONS {
             let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
-            if path.is_file() {
-                spawn_touch(path.clone());
+            if cache_hit(&path) {
                 return Ok(path_string(path));
             }
         }
@@ -953,8 +1072,22 @@ pub async fn message_file(
         .flatten()
         .ok_or_else(no_picture)?;
         // Lift the TTL gate when the user opted into keeping self-destructing media.
-        let allow_ttl = allow_ephemeral_download(&tg.settings.get());
-        let ext = media::describe_with(&message, allow_ttl).file_ext.ok_or_else(no_picture)?;
+        let settings_snap = tg.settings.get();
+        let allow_ttl = tg.settings.privacy_for(&handles.slot).save_ttl;
+        let info = media::describe_with_opts(&message, allow_ttl, false);
+        if auto
+            && crate::download::is_auto_download_blocked(
+                &info.file_name,
+                settings_snap.block_dangerous_auto_download,
+                settings_snap.block_archive_auto_download,
+            )
+        {
+            return Err(UiError::new(
+                "AUTO_DOWNLOAD_BLOCKED",
+                "automatic download blocked for potentially dangerous file type",
+            ));
+        }
+        let ext = info.file_ext.ok_or_else(no_picture)?;
         let media = message.media().ok_or_else(no_picture)?;
 
         // Full files have their OWN small pool: a burst of open videos can neither
@@ -969,12 +1102,8 @@ pub async fn message_file(
         shared_cancel.check()?;
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
-        // Download under another name so an interrupted file is never played.
-        // Unique per attempt: two concurrent fetches of the same id cannot collide.
-        let partial = media::unique_partial(&path);
         let download_client = handles.client.clone();
         let refresh_client = handles.client.clone();
-        let download_partial = partial.clone();
         let sink = |bytes: u64| {
             // Followers replay the leader's progress (a no-op without any).
             let _ = progress_tx.send(bytes);
@@ -982,21 +1111,25 @@ pub async fn message_file(
         };
         let sink = &sink;
         let expected_ext = ext;
+        let boost = tg.settings.get().download_boost;
         let download_cancel = std::sync::Arc::clone(&shared_cancel);
-        download_with_recovery(
+        let download_lease = lease.clone();
+        let partial = download_with_recovery(
             media,
-            &partial,
-            move |media| {
+            &path,
+            move |media, partial| {
                 let client = download_client.clone();
-                let partial = download_partial.clone();
                 let cancel = std::sync::Arc::clone(&download_cancel);
-                async move { download_to(&client, &media, &partial, sink, Some(cancel)).await }
+                let lease = download_lease.clone();
+                async move {
+                    download_to_boosted_guarded(&client, &media, &partial, sink, Some(cancel), boost, Some(lease)).await
+                }
             },
             move |_| {
                 let client = refresh_client.clone();
                 async move {
                     let Some((media, fresh_ext, ephemeral)) =
-                        refetched_media(&client, peer, message_id).await?
+                        refetched_media(&client, peer, message_id, false).await?
                     else {
                         return Ok(None);
                     };
@@ -1080,8 +1213,9 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
+    let save_ttl = tg.settings.privacy_for(&handles.slot).save_ttl;
     let mut preserved_path: Option<String> = None;
-    if tg.settings.get().save_ttl {
+    if save_ttl {
         let dir = tg.cache_dir_for(&handles.slot);
         let mut preserved = false;
         if let Some(path) = media_copy::preserve_from_cache(&dir, peer_id, message_id) {
@@ -1095,50 +1229,56 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
         }
         if !preserved {
             // No local copy: try the network before the message is gone.
-            let info = media::describe_with(&message, true);
-            if let Some(ext) = info.file_ext {
-                let target = media_copy::target_path(&dir, peer_id, message_id, ext);
-                if let Some(parent) = target.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let partial = media::unique_partial(&target);
-                let _permit = tg.file_downloads.acquire().await.map_err(UiError::internal)?;
-                let download_client = handles.client.clone();
-                let refresh_client = handles.client.clone();
-                let download_partial = partial.clone();
-                let expected_ext = ext;
-                if download_with_recovery(
-                    media,
-                    &partial,
-                    move |media| {
-                        let client = download_client.clone();
-                        let partial = download_partial.clone();
-                        async move { download_to(&client, &media, &partial, |_| {}, None).await }
-                    },
-                    move |_| {
-                        let client = refresh_client.clone();
-                        async move {
-                            let Some((media, fresh_ext, _)) =
-                                refetched_media(&client, peer, message_id).await?
-                            else {
-                                return Ok(None);
-                            };
-                            // Burn preserves TTL by design, but a format change
-                            // would write into the old path (C-5).
-                            if fresh_ext != Some(expected_ext) {
-                                return Ok(None);
-                            }
-                            Ok(Some(media))
+            let info = media::describe_with_opts(&message, true, false);
+            let ext = info
+                .file_ext
+                .map(str::to_owned)
+                .unwrap_or_else(|| media::media_preservation_ext(&media));
+            let target = media_copy::target_path(&dir, peer_id, message_id, &ext);
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _permit = tg.file_downloads.acquire().await.map_err(UiError::internal)?;
+            let download_client = handles.client.clone();
+            let refresh_client = handles.client.clone();
+            let expected_ext = ext;
+            if let Ok(partial) = download_with_recovery(
+                media,
+                &target,
+                move |media, partial| {
+                    let client = download_client.clone();
+                    async move { download_to(&client, &media, &partial, |_| {}, None).await }
+                },
+                move |_| {
+                    let client = refresh_client.clone();
+                    let expected_ext = expected_ext.clone();
+                    async move {
+                        let Some((media, fresh_ext, _)) =
+                            refetched_media(&client, peer, message_id, false).await?
+                        else {
+                            return Ok(None);
+                        };
+                        // Burn preserves TTL by design, but a format change
+                        // would write into the old path (C-5).
+                        let fresh_resolved = fresh_ext
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| media::media_preservation_ext(&media));
+                        if fresh_resolved != expected_ext {
+                            return Ok(None);
                         }
-                    },
-                )
-                .await
-                .is_ok()
-                    && tg.slot_is_current(&handles.slot, handles.generation)
+                        Ok(Some(media))
+                    }
+                },
+            )
+            .await
+            {
+                if tg.slot_is_current(&handles.slot, handles.generation)
                     && std::fs::rename(&partial, &target).is_ok()
                 {
                     let path = target.to_string_lossy().into_owned();
-                    preserved = record_preserved_download(&handles.db, &target, peer_id, message_id).is_ok();
+                    preserved =
+                        record_preserved_download(&handles.db, &target, peer_id, message_id)
+                            .is_ok();
                     if preserved {
                         preserved_path = Some(path);
                     }
@@ -1175,9 +1315,14 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
     // With save_ttl the media was preserved: keep the row as a local chip so
     // the file stays reachable from the chat even when save_deleted is off
     // (the hard-delete path spares rows carrying a preserved media_path).
-    if tg.settings.get().save_ttl {
+    // Without save_ttl, drop the burned row from SQLite so it does not linger.
+    if save_ttl {
         let _ = with_db(&handles.db, |conn| {
             cache::mark_messages_deleted_inner(conn, Some(peer_id), &[message_id])
+        });
+    } else {
+        let _ = with_db(&handles.db, |conn| {
+            cache::delete_messages_inner(conn, Some(peer_id), &[message_id])
         });
     }
     Ok(preserved_path)
@@ -1215,13 +1360,14 @@ const MESSAGE_CACHE_LIMIT: u64 = 300 * 1024 * 1024;
 const AVATAR_CACHE_LIMIT: u64 = 50 * 1024 * 1024;
 const EMOJI_CACHE_LIMIT: u64 = 50 * 1024 * 1024;
 
+const TOUCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// Refreshes a cached file's modification time (best effort: a locked or
 /// vanished file just keeps its old mtime). Opens the file for writing
 /// without truncating — the content is untouched, only the timestamp moves.
 /// A hit younger than a day is left alone: the mtime only orders LRU
 /// eviction, so re-touching every hot read is wasted I/O.
 fn touch(path: &std::path::Path) {
-    const TOUCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
     let recent = std::fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok()
@@ -1237,9 +1383,30 @@ fn touch(path: &std::path::Path) {
 }
 
 /// Offloads `touch()` onto Tokio's blocking pool so async cache-hit paths never
-/// stall async workers on synchronous filesystem metadata/open/utimes syscalls.
+/// stall async workers on synchronous filesystem open/utimes syscalls.
 fn spawn_touch(path: std::path::PathBuf) {
     tauri::async_runtime::spawn_blocking(move || touch(&path));
+}
+
+/// Returns true when `path` is a cached regular file, scheduling `spawn_touch`
+/// ONLY when its mtime is older than 24 hours (zero `spawn_blocking` tasks on
+/// fresh hits).
+fn cache_hit(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let recent = meta
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < TOUCH_INTERVAL);
+    if !recent {
+        spawn_touch(path.to_path_buf());
+    }
+    true
 }
 
 /// An abandoned partial download older than this is reclaimed; a fresher one
@@ -1389,8 +1556,10 @@ async fn write_chunk(
     cancel: Option<std::sync::Arc<crate::download::CancelToken>>,
     chunk: Vec<u8>,
     offset: u64,
+    lease: Option<crate::media_cache::Lease>,
 ) -> Result<(), UiError> {
     tauri::async_runtime::spawn_blocking(move || -> Result<(), UiError> {
+        let _lease = lease;
         if let Some(token) = &cancel {
             token.check()?;
         }
@@ -1415,6 +1584,29 @@ pub(crate) async fn download_to(
     progress: impl Fn(u64),
     cancel: Option<std::sync::Arc<crate::download::CancelToken>>,
 ) -> Result<(), UiError> {
+    download_to_boosted(client, media, path, progress, cancel, 0).await
+}
+
+pub(crate) async fn download_to_boosted(
+    client: &grammers_client::Client,
+    media: &grammers_client::media::Media,
+    path: &std::path::Path,
+    progress: impl Fn(u64),
+    cancel: Option<std::sync::Arc<crate::download::CancelToken>>,
+    boost: u8,
+) -> Result<(), UiError> {
+    download_to_boosted_guarded(client, media, path, progress, cancel, boost, None).await
+}
+
+async fn download_to_boosted_guarded(
+    client: &grammers_client::Client,
+    media: &grammers_client::media::Media,
+    path: &std::path::Path,
+    progress: impl Fn(u64),
+    cancel: Option<std::sync::Arc<crate::download::CancelToken>>,
+    boost: u8,
+    lease: Option<crate::media_cache::Lease>,
+) -> Result<(), UiError> {
     use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
     /// grammers' chunk size for `iter_download`.
@@ -1426,7 +1618,11 @@ pub(crate) async fn download_to(
         // chunk still lands via the blocking pool, at its sequential offset.
         let file = {
             let path = path.to_path_buf();
-            tauri::async_runtime::spawn_blocking(move || std::fs::File::create(&path))
+            let lease = lease.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _lease = lease;
+                std::fs::File::create(&path)
+            })
                 .await
                 .map_err(UiError::internal)??
         };
@@ -1447,7 +1643,7 @@ pub(crate) async fn download_to(
                 break;
             };
             let len = chunk.len() as u64;
-            write_chunk(std::sync::Arc::clone(&file), cancel.clone(), chunk, done).await?;
+            write_chunk(std::sync::Arc::clone(&file), cancel.clone(), chunk, done, lease.clone()).await?;
             done += len;
             progress(done);
         }
@@ -1464,7 +1660,9 @@ pub(crate) async fn download_to(
     // is sync disk I/O.
     let file = {
         let path = path.to_path_buf();
+        let lease = lease.clone();
         tauri::async_runtime::spawn_blocking(move || {
+            let _lease = lease;
             let file = std::fs::File::create(&path)?;
             file.set_len(size)?;
             Ok::<_, std::io::Error>(file)
@@ -1472,112 +1670,157 @@ pub(crate) async fn download_to(
         .await
         .map_err(UiError::internal)??
     };
-    // Positional writes take &self: the four workers share one handle, no mutex.
+    // Positional writes take &self: up to 12 workers share one handle, no mutex.
     let file = std::sync::Arc::new(file);
     let parts = size.div_ceil(CHUNK) as i32;
-    let next = AtomicI32::new(0);
-    let done = AtomicU64::new(0);
+    let next = std::sync::Arc::new(AtomicI32::new(0));
+    let done = std::sync::Arc::new(AtomicU64::new(0));
+    let shared_dc = std::sync::Arc::new(crate::download::SharedDcState::new(
+        grammers_client::media::Downloadable::dc_id(media),
+    ));
+    let worker_count = crate::download::boost_worker_count(boost)
+        .min(parts.max(1) as usize)
+        .max(1);
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    let mut set = tokio::task::JoinSet::new();
 
-    // Each worker takes the next chunk index and fetches just that chunk.
-    // A fresh iterator per chunk lets grammers handle data-centre moves and
-    // authorization there, as it does for whole files.
-    let worker = || async {
-        loop {
-            if let Some(token) = &cancel {
-                token.check()?;
-            }
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            if index >= parts {
-                return Ok::<(), UiError>(());
-            }
-            let chunk = crate::download::guarded_chunk(
-                cancel.as_deref(),
-                crate::download::FILE_CHUNK_TIMEOUT,
-                async {
-                    crate::download::SafeDownloadIter::new(client.clone(), media)
+    for _ in 0..worker_count {
+        let client = client.clone();
+        let media = media.clone();
+        let file = std::sync::Arc::clone(&file);
+        let shared_dc = std::sync::Arc::clone(&shared_dc);
+        let next = std::sync::Arc::clone(&next);
+        let done = std::sync::Arc::clone(&done);
+        let cancel = cancel.clone();
+        let lease = lease.clone();
+        let progress_tx = progress_tx.clone();
+        set.spawn(async move {
+            loop {
+                if let Some(token) = &cancel {
+                    token.check()?;
+                }
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= parts {
+                    return Ok::<(), UiError>(());
+                }
+                let chunk = crate::download::guarded_chunk(
+                    cancel.as_deref(),
+                    crate::download::FILE_CHUNK_TIMEOUT,
+                    async {
+                        crate::download::SafeDownloadIter::with_shared_dc(
+                            client.clone(),
+                            &media,
+                            std::sync::Arc::clone(&shared_dc),
+                        )
                         .skip_chunks(index)
                         .next()
                         .await
-                },
-            )
-            .await?
-            // An early end is an error, not a zero-filled hole: a silent
-            // short write would corrupt the cached (or preserved) file.
-            .ok_or_else(|| UiError::new("MEDIA_EMPTY", "the download ended early"))?;
-            // grammers ends a download on any short chunk; a non-final short
-            // chunk (or a wrong final remainder) would leave a zero-filled hole
-            // in the preallocated file. Reject it instead of caching corruption.
-            let expected = expected_chunk_len(size, index, parts, CHUNK);
-            if chunk.len() as u64 != expected {
-                return Err(UiError::new("MEDIA_INCOMPLETE", "the download returned a short chunk"));
+                    },
+                )
+                .await?
+                // An early end is an error, not a zero-filled hole: a silent
+                // short write would corrupt the cached (or preserved) file.
+                .ok_or_else(|| UiError::new("MEDIA_EMPTY", "the download ended early"))?;
+                let expected = expected_chunk_len(size, index, parts, CHUNK);
+                if chunk.len() as u64 != expected {
+                    return Err(UiError::new("MEDIA_INCOMPLETE", "the download returned a short chunk"));
+                }
+                let len = chunk.len() as u64;
+                write_chunk(
+                    std::sync::Arc::clone(&file),
+                    cancel.clone(),
+                    chunk,
+                    u64::from(index as u32) * CHUNK,
+                    lease.clone(),
+                )
+                .await?;
+                let total = done.fetch_add(len, Ordering::Relaxed) + len;
+                let _ = progress_tx.send(total);
             }
-            let len = chunk.len() as u64;
-            write_chunk(
-                std::sync::Arc::clone(&file),
-                cancel.clone(),
-                chunk,
-                u64::from(index as u32) * CHUNK,
-            )
-            .await?;
-            let total = done.fetch_add(len, Ordering::Relaxed) + len;
-            progress(total);
+        });
+    }
+    drop(progress_tx);
+
+    let mut progress_open = true;
+    loop {
+        tokio::select! {
+            maybe_bytes = progress_rx.recv(), if progress_open => {
+                match maybe_bytes {
+                    Some(total) => progress(total),
+                    None => progress_open = false,
+                }
+            }
+            joined = set.join_next() => {
+                match joined {
+                    Some(Ok(Ok(()))) => {}
+                    Some(Ok(Err(err))) => {
+                        set.abort_all();
+                        while set.join_next().await.is_some() {}
+                        return Err(err);
+                    }
+                    Some(Err(join_err)) => {
+                        set.abort_all();
+                        while set.join_next().await.is_some() {}
+                        return Err(UiError::internal(join_err));
+                    }
+                    None => break,
+                }
+            }
         }
-    };
-    tokio::try_join!(worker(), worker(), worker(), worker())?;
+    }
+    while let Ok(total) = progress_rx.try_recv() {
+        progress(total);
+    }
     Ok(())
 }
 
-/// Downloads a message's full media into `partial`, recovering once from
-/// Telegram's FILE_REFERENCE_EXPIRED by refreshing the source (the caller
-/// re-fetches the message). Every other error — transport, storage, any other
-/// RPC — is returned at once. A failed attempt never leaves a partial file.
+/// Downloads a message's full media into a fresh per-attempt partial beside
+/// `target`, recovering once from Telegram's FILE_REFERENCE_EXPIRED by
+/// refreshing the source (the caller re-fetches the message). Returns the
+/// winning partial path on success; every other error — transport, storage, any
+/// other RPC — is returned at once and leaves no partial file behind.
 async fn download_with_recovery<S, D, R, DFut, RFut>(
     source: S,
-    partial: &Path,
+    target: &Path,
     download: D,
     refresh: R,
-) -> Result<(), UiError>
+) -> Result<PathBuf, UiError>
 where
     S: Clone,
-    D: Fn(S) -> DFut,
+    D: Fn(S, PathBuf) -> DFut,
     R: FnOnce(S) -> RFut,
     DFut: std::future::Future<Output = Result<(), UiError>>,
     RFut: std::future::Future<Output = Result<Option<S>, UiError>>,
 {
-    // Attempt N's chunk writes run on the blocking pool and can still be in
-    // flight when the attempt fails. Attempt N+1 truncates the SAME partial
-    // (File::create), so those orphaned writes would land in the new file.
-    // Before every retry: unlink the partial (the queued writes then target the
-    // orphaned inode/file object, never the fresh file) and immediately reserve
-    // the name again with `create_new`. The re-reservation is what keeps C18
-    // whole: unlinking alone would free the `.oxipart` name reserved by
-    // `reserve_path`, letting a concurrent save of the same name take the same
-    // final path and delete the winner's file on failure. Both steps are
-    // best-effort: std opens on Windows default to FILE_SHARE_DELETE, so the
-    // unlink usually succeeds; if a handle without it still blocks the unlink,
-    // `create_new` fails too and the name stays occupied by the old handle.
-    // `download_to`'s File::create then truncates this reserved placeholder.
-    let first_attempt = std::sync::atomic::AtomicBool::new(true);
+    // Attempt N's chunk writes run on the blocking pool (e.g. inside
+    // `download_to_boosted`'s aborted JoinSet) and can still hold open file
+    // handles briefly on Windows. Reusing the same partial path after
+    // `remove_file` triggers `STATUS_DELETE_PENDING` (Access Denied). Giving
+    // every attempt its own `media::unique_partial(target)` completely avoids
+    // path reuse and guarantees orphaned writes never land in the retry file.
+    let current = std::sync::Mutex::new(None::<PathBuf>);
     let attempt = |source: S| {
-        let retry = !first_attempt.swap(false, std::sync::atomic::Ordering::Relaxed);
-        let partial = partial.to_path_buf();
-        let download = download(source);
-        async move {
-            if retry {
-                let _ = std::fs::remove_file(&partial);
-                let _ = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&partial);
-            }
-            download.await
+        let partial = media::unique_partial(target);
+        if let Some(prev) = current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(partial.clone())
+        {
+            let _ = std::fs::remove_file(&prev);
         }
+        download(source, partial)
     };
     let result = media::with_fresh_reference(source, attempt, refresh).await;
-    if result.is_err() {
-        let _ = std::fs::remove_file(partial);
+    let final_partial = current.into_inner().unwrap_or_else(|e| e.into_inner());
+    match result {
+        Ok(()) => Ok(final_partial.expect("at least one download attempt ran")),
+        Err(err) => {
+            if let Some(path) = final_partial {
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(err)
+        }
     }
-    result
 }
 
 /// Re-fetches a message's media so a download can retry with a fresh file
@@ -1589,6 +1832,7 @@ async fn refetched_media(
     client: &grammers_client::Client,
     peer: PeerRef,
     message_id: i32,
+    exporting: bool,
 ) -> Result<Option<(grammers_client::media::Media, Option<&'static str>, bool)>, UiError> {
     let message = crate::download::timed("message metadata", crate::download::METADATA_TIMEOUT, async {
         Ok(client.get_messages_by_id(peer, &[message_id]).await?)
@@ -1600,7 +1844,10 @@ async fn refetched_media(
     let Some(message) = message else {
         return Ok(None);
     };
-    let info = media::describe_with(&message, true);
+    if exporting {
+        check_export_policy(Some(false), raw_message_export_protection(&message.raw))?;
+    }
+    let info = media::describe_with_opts(&message, true, false);
     let Some(media) = message.media() else {
         return Ok(None);
     };
@@ -1644,44 +1891,186 @@ fn cached_grouped_id(db: &Db, peer_id: i64, message_id: i32) -> Option<String> {
     ).ok()?
 }
 
+pub(crate) struct ExportFolders {
+    pub downloads: Option<PathBuf>,
+    pub documents: Option<PathBuf>,
+    pub view_once: bool,
+}
+
+fn reserve_export_path(folders: &ExportFolders, name: &str) -> Result<(PathBuf, PathBuf), UiError> {
+    let download = folders.downloads.as_ref().filter(|dir| dir.is_dir()).map(|dir| {
+        if folders.view_once { dir.join("Kyus").join("View Once") } else { dir.clone() }
+    });
+    let fallback = folders.documents.as_ref().map(|dir| {
+        if folders.view_once { dir.join("Kyus").join("View Once") } else { dir.join("Kyus") }
+    });
+    for dir in [download, fallback].into_iter().flatten() {
+        if let Ok(reservation) = std::fs::create_dir_all(&dir).and_then(|_| reserve_path(&dir, name)) {
+            return Ok(reservation);
+        }
+    }
+    Err(UiError::new("MEDIA_EXPORT_DIRECTORY", "neither Downloads nor Documents/Kyus is writable"))
+}
+
+fn raw_message_export_protection(message: &tl::enums::Message) -> Option<bool> {
+    match message {
+        tl::enums::Message::Message(message) => Some(message.noforwards),
+        _ => None,
+    }
+}
+
+fn raw_chat_export_protection(chat: &tl::enums::Chat) -> Option<(PeerId, bool)> {
+    match chat {
+        tl::enums::Chat::Chat(chat) => Some((PeerId::chat(chat.id)?, chat.noforwards)),
+        tl::enums::Chat::Channel(channel) if !channel.min || channel.noforwards => {
+            Some((PeerId::channel(channel.id)?, channel.noforwards))
+        }
+        _ => None,
+    }
+}
+
+fn check_export_policy(peer: Option<bool>, message: Option<bool>) -> Result<(), UiError> {
+    if peer == Some(true) || message == Some(true) {
+        Err(UiError::new("MEDIA_PROTECTED", "the media is protected from saving"))
+    } else if peer == Some(false) && message == Some(false) {
+        Ok(())
+    } else {
+        Err(UiError::new("MEDIA_PROTECTION_UNKNOWN", "the media protection could not be verified"))
+    }
+}
+
+fn check_cached_export_denial(db: &Db, peer_id: i64, message_id: i32) -> Result<(), UiError> {
+    let (peer, message) = with_db(db, |conn| cache::export_policy(conn, peer_id, message_id))?;
+    check_export_policy(Some(peer.unwrap_or(false)), Some(message.unwrap_or(false)))
+}
+
+fn user_export_protected(user: &tl::types::UserFull) -> bool {
+    user.noforwards_my_enabled || user.noforwards_peer_enabled
+}
+
+fn find_chat_export_protection(chats: &[tl::enums::Chat], peer: PeerId) -> Option<bool> {
+    chats.iter().filter_map(raw_chat_export_protection)
+        .find_map(|(id, protected)| (id == peer).then_some(protected))
+}
+
+async fn live_peer_export_protection(handles: &Handles, peer: PeerRef) -> Result<Option<bool>, UiError> {
+    crate::download::timed("chat export policy", crate::download::METADATA_TIMEOUT, async {
+        let full = match peer.id.kind() {
+            PeerKind::User => {
+                if dialog_id(peer.id) == handles.self_id { return Ok(Some(false)); }
+                let tl::enums::users::UserFull::Full(full) = handles.client.invoke(
+                    &tl::functions::users::GetFullUser { id: (&peer).into() },
+                ).await?;
+                let tl::enums::UserFull::Full(user) = full.full_user;
+                return Ok((PeerId::user(user.id) == Some(peer.id)).then_some(user_export_protected(&user)));
+            }
+            PeerKind::Chat => handles.client.invoke(&tl::functions::messages::GetFullChat {
+                chat_id: peer.id.bare_id().unwrap_or_default(),
+            }).await?,
+            PeerKind::Channel => handles.client.invoke(&tl::functions::channels::GetFullChannel {
+                channel: (&peer).into(),
+            }).await?,
+        };
+        let tl::enums::messages::ChatFull::Full(full) = full;
+        Ok(find_chat_export_protection(&full.chats, peer.id))
+    }).await
+}
+
+async fn exportable_message(
+    tg: &Telegram, handles: &Handles, peer_id: i64, message_id: i32, local_source: bool,
+) -> Result<(Option<PeerRef>, Option<Message>), UiError> {
+    let (cached_peer, cached_message) = with_db(&handles.db, |conn| cache::export_policy(conn, peer_id, message_id))?;
+    let peer = resolve_peer(handles, peer_id).await;
+    let lookup_peer = async {
+        if peer_id == handles.self_id { return Some(false); }
+        match peer.as_ref() {
+            Ok(peer) => live_peer_export_protection(handles, *peer).await.ok().flatten(),
+            Err(_) => None,
+        }
+    };
+    let (fresh_peer, message) = tokio::join!(
+        lookup_peer,
+        tg.fetch_message_coalesced(handles, peer_id, message_id),
+    );
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
+    let fresh_message = message.as_ref().ok().and_then(|message| message.as_ref())
+        .and_then(|message| raw_message_export_protection(&message.raw));
+    let _ = with_db(&handles.db, |conn| {
+        if let Some(protected) = fresh_peer { cache::set_peer_export_policy(conn, peer_id, protected)?; }
+        if let Some(protected) = fresh_message { cache::set_message_export_policy(conn, peer_id, message_id, protected)?; }
+        Ok(())
+    });
+    let cached_peer = cached_peer.filter(|protected| local_source || *protected);
+    let cached_message = cached_message.filter(|protected| local_source || *protected);
+    check_export_policy(fresh_peer.or(cached_peer), fresh_message.or(cached_message))?;
+    if local_source {
+        return Ok((peer.ok(), message.ok().flatten()));
+    }
+    Ok((Some(peer?), Some(message?.ok_or_else(no_file)?)))
+}
+
 /// Copies the attachment of a message into `dir` under its own name (made
 /// unique) and returns the full path. Self-destructing media is refused, as
 /// official clients do.
-pub async fn save_file(
+pub(crate) async fn save_file(
     tg: &Telegram,
     slot: Option<&str>,
     peer_id: i64,
     message_id: i32,
-    dir: PathBuf,
+    folders: ExportFolders,
 ) -> Result<String, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     // Local-first: preserved/deleted media and already played files can be
     // exported offline. Only a miss is worth a Telegram fetch.
-    if let Some((source, ephemeral)) = local_attachment(&handles.db, &tg.cache_dir_for(&handles.slot), peer_id, message_id) {
-        if ephemeral && !allow_ephemeral_download(&tg.settings.get()) {
+    let (_, lease) = tg.begin_message_cache_access(Some(&handles.slot), peer_id, message_id).await?;
+    let local = local_attachment(&handles.db, &tg.cache_dir_for(&handles.slot), peer_id, message_id)
+        .map(|attachment| (attachment, lease));
+    let (peer, message) = exportable_message(tg, &handles, peer_id, message_id, local.is_some()).await?;
+    if let Some(((source, ephemeral), lease)) = local {
+        if ephemeral && !tg.settings.privacy_for(&handles.slot).save_ttl {
             return Err(UiError::new(
                 "MEDIA_EPHEMERAL",
                 "self-destructing media cannot be saved",
             ));
         }
-        // mkdir, name reservation, copy and rename are sync disk I/O: run the
-        // whole export on the blocking pool, keeping the reserve+rename
-        // atomicity and the cleanup exactly as before.
-        let path = tauri::async_runtime::spawn_blocking(move || {
-            std::fs::create_dir_all(&dir)?;
-            let name = source
+        // Derive the export filename from the cached row's original `file_name`
+        // and `kind` (falling back to the cached file's extension) instead of
+        // exporting the technical cache filename `{peer_id}_{id}.{ext}`.
+        let cached_row = with_db(&handles.db, |conn| {
+            cache::get_message_checked(conn, peer_id, message_id)
+        })
+        .ok()
+        .flatten();
+        let source_ext = source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .filter(|ext| !ext.is_empty())
+            .map(str::to_owned);
+        let name = match cached_row {
+            Some(row) => file_name(&row.file_name, &row.kind, source_ext.as_deref(), message_id),
+            None => source
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
-                .into_owned();
-            let (path, partial) = reserve_path(&dir, &name)?;
-            let copied = (|| {
+                .into_owned(),
+        };
+        // mkdir, name reservation, copy and rename are sync disk I/O: run the
+        // whole export on the blocking pool, keeping the reserve+rename
+        // atomicity and the cleanup exactly as before.
+        let db = handles.db.clone();
+        let path = tauri::async_runtime::spawn_blocking(move || {
+            let _lease = lease;
+            let (path, partial) = reserve_export_path(&folders, &name)?;
+            let copied = (|| -> Result<(), UiError> {
                 std::fs::copy(&source, &partial)?;
-                std::fs::rename(&partial, &path)
+                check_cached_export_denial(&db, peer_id, message_id)?;
+                std::fs::rename(&partial, &path)?;
+                Ok(())
             })();
             if copied.is_err() {
                 let _ = std::fs::remove_file(&partial);
-                let _ = std::fs::remove_file(&path);
             }
             copied?;
             Ok::<_, UiError>(path)
@@ -1690,23 +2079,18 @@ pub async fn save_file(
         .map_err(UiError::internal)??;
         return Ok(path_string(path));
     }
-    let peer = resolve_peer(&handles, peer_id).await?;
-    // Coalesced, deduplicated and chunked per peer: a ten-item "save all"
-    // shares one round-trip with the album's picture requests.
-    let message = tg
-        .fetch_message_coalesced(&handles, peer_id, message_id)
-        .await?
-        .ok_or_else(no_file)?;
+    let peer = peer.ok_or_else(no_file)?;
+    let message = message.ok_or_else(no_file)?;
     let media = message.media().ok_or_else(no_file)?;
     // TTL media is only blocked when the user has NOT opted into keeping it.
-    let allow_ttl = allow_ephemeral_download(&tg.settings.get());
+    let allow_ttl = tg.settings.privacy_for(&handles.slot).save_ttl;
     if media::is_ephemeral(&media) && !allow_ttl {
         return Err(UiError::new(
             "MEDIA_EPHEMERAL",
             "self-destructing media cannot be saved",
         ));
     }
-    let info = media::describe_with(&message, allow_ttl);
+    let info = media::describe_with_opts(&message, allow_ttl, false);
     let name = file_name(&info.file_name, info.kind, info.file_ext, message_id);
     let expected_ext = info.file_ext;
 
@@ -1726,28 +2110,28 @@ pub async fn save_file(
     }
     // mkdir + atomic name reservation are sync fs ops; keep them off the
     // async workers (the download itself already writes via the blocking pool).
-    let (path, partial) = tauri::async_runtime::spawn_blocking(move || {
-        std::fs::create_dir_all(&dir)?;
-        reserve_path(&dir, &name)
+    // `reservation` (`.oxipart`) holds the final name across retries (C18)
+    // while each attempt downloads into its own fresh `unique_partial(&path)`.
+    let (path, reservation) = tauri::async_runtime::spawn_blocking(move || {
+        reserve_export_path(&folders, &name)
     })
     .await
     .map_err(UiError::internal)??;
     let download_client = handles.client.clone();
     let refresh_client = handles.client.clone();
-    let download_partial = partial.clone();
-    if let Err(err) = download_with_recovery(
+    let boost = tg.settings.get().download_boost;
+    let partial = match download_with_recovery(
         media,
-        &partial,
-        move |media| {
+        &path,
+        move |media, partial| {
             let client = download_client.clone();
-            let partial = download_partial.clone();
-            async move { download_to(&client, &media, &partial, |_| {}, None).await }
+            async move { download_to_boosted(&client, &media, &partial, |_| {}, None, boost).await }
         },
         move |_| {
             let client = refresh_client.clone();
             async move {
                 let Some((media, fresh_ext, ephemeral)) =
-                    refetched_media(&client, peer, message_id).await?
+                    refetched_media(&client, peer, message_id, true).await?
                 else {
                     return Ok(None);
                 };
@@ -1766,26 +2150,31 @@ pub async fn save_file(
     )
     .await
     {
-        let _ = std::fs::remove_file(&partial);
-        let _ = std::fs::remove_file(&path);
-        return Err(err);
-    }
+        Ok(partial) => partial,
+        Err(err) => {
+            let _ = std::fs::remove_file(&reservation);
+            return Err(err);
+        }
+    };
     // A logout during the download must not publish the file.
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         let _ = std::fs::remove_file(&partial);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&reservation);
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
     // The publish rename is the last sync fs op; keep it (and its cleanup)
     // on the blocking pool. The final name still appears only on success.
     let renamed = {
         let partial = partial.clone();
+        let reservation = reservation.clone();
         let path = path.clone();
+        let db = handles.db.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let result = std::fs::rename(&partial, &path);
+            let result = check_cached_export_denial(&db, peer_id, message_id)
+                .and_then(|_| std::fs::rename(&partial, &path).map_err(UiError::from));
+            let _ = std::fs::remove_file(&reservation);
             if result.is_err() {
                 let _ = std::fs::remove_file(&partial);
-                let _ = std::fs::remove_file(&path);
             }
             result
         })
@@ -1794,6 +2183,150 @@ pub async fn save_file(
     };
     renamed?;
     Ok(path_string(path))
+}
+
+async fn full_rich_message(
+    client: &grammers_client::Client,
+    peer: &PeerRef,
+    message_id: i32,
+) -> Result<Option<tl::types::Message>, UiError> {
+    let response = crate::download::timed("rich message", crate::download::METADATA_TIMEOUT, async {
+        Ok(client.invoke(&tl::functions::messages::GetRichMessage {
+            peer: peer.into(),
+            id: message_id,
+        }).await?)
+    }).await?;
+    use tl::enums::messages::Messages;
+    let messages = match response {
+        Messages::Messages(data) => data.messages,
+        Messages::Slice(data) => data.messages,
+        Messages::ChannelMessages(data) => data.messages,
+        Messages::NotModified(_) => return Ok(None),
+    };
+    let peer_id = dialog_id(peer.id);
+    Ok(messages.into_iter().find_map(|message| match message {
+        tl::enums::Message::Message(message)
+            if message.id == message_id && raw_peer_dialog_id(&message.peer_id) == peer_id
+            && matches!(&message.rich_message, Some(tl::enums::RichMessage::Message(rich)) if !rich.part)
+            => Some(message),
+        _ => None,
+    }))
+}
+
+pub(crate) async fn load_rich_message(
+    tg: &Telegram,
+    slot: &str,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<crate::rich_message::RichMessage, UiError> {
+    let handles = tg.handles_for(slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let full = full_rich_message(&handles.client, &peer, message_id).await?;
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "Аккаунт уже недоступен"));
+    }
+    full.and_then(|message| message.rich_message)
+        .as_ref()
+        .map(crate::rich_message::decode)
+        .ok_or_else(|| UiError::new("RICH_MESSAGE_UNAVAILABLE", "Полный текст сообщения недоступен"))
+}
+
+/// Exports one document embedded in a rich message to the selected destination.
+pub(crate) async fn save_rich_document(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+    document_id: i64,
+    folders: ExportFolders,
+) -> Result<String, UiError> {
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let (peer, message) = exportable_message(tg, &handles, peer_id, message_id, false).await?;
+    let peer = peer.ok_or_else(no_file)?;
+    let message = message.ok_or_else(no_file)?;
+    let (source, original_name) = rich_document_media(&handles.client, &peer, &message, document_id)
+        .await?.ok_or_else(no_file)?;
+    let name = file_name(&original_name, "file", None, message_id);
+    let _permit = tg.file_downloads.acquire().await.map_err(UiError::internal)?;
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
+    let (path, reservation) = tauri::async_runtime::spawn_blocking(move || {
+        reserve_export_path(&folders, &name)
+    }).await.map_err(UiError::internal)??;
+    let boost = tg.settings.get().download_boost;
+    let client = &handles.client;
+    let partial = download_with_recovery(
+        source,
+        &path,
+        |media, partial| async move { download_to_boosted(client, &media, &partial, |_| {}, None, boost).await },
+        |_| async move {
+            let message = crate::download::timed("rich document metadata", crate::download::METADATA_TIMEOUT, async {
+                Ok(client.get_messages_by_id(peer, &[message_id]).await?)
+            }).await?.into_iter().next().flatten();
+            let Some(message) = message else { return Ok(None); };
+            Ok(rich_document_media(client, &peer, &message, document_id).await?.map(|(media, _)| media))
+        },
+    ).await;
+    let partial = match partial {
+        Ok(partial) => partial,
+        Err(err) => {
+            let _ = std::fs::remove_file(&reservation);
+            return Err(err);
+        }
+    };
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        let _ = std::fs::remove_file(&partial);
+        let _ = std::fs::remove_file(&reservation);
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
+    let db = handles.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let renamed = check_cached_export_denial(&db, peer_id, message_id)
+            .and_then(|_| std::fs::rename(&partial, &path).map_err(UiError::from));
+        let _ = std::fs::remove_file(&reservation);
+        if renamed.is_err() { let _ = std::fs::remove_file(&partial); }
+        renamed?;
+        Ok(path_string(path))
+    }).await.map_err(UiError::internal)?
+}
+
+async fn rich_document_media(
+    client: &grammers_client::Client,
+    peer: &PeerRef,
+    message: &Message,
+    document_id: i64,
+) -> Result<Option<(grammers_client::media::Media, String)>, UiError> {
+    let tl::enums::Message::Message(raw) = &message.raw else { return Ok(None); };
+    if raw.noforwards {
+        return Err(UiError::new("MEDIA_PROTECTED", "Этот файл защищён от сохранения"));
+    }
+    let Some(tl::enums::RichMessage::Message(rich)) = raw.rich_message.as_ref() else { return Ok(None); };
+    let full;
+    let rich = if rich.part {
+        full = full_rich_message(client, peer, raw.id).await?;
+        let Some(full) = full.as_ref() else { return Ok(None); };
+        if full.noforwards {
+            return Err(UiError::new("MEDIA_PROTECTED", "Этот файл защищён от сохранения"));
+        }
+        let Some(tl::enums::RichMessage::Message(rich)) = full.rich_message.as_ref() else { return Ok(None); };
+        rich
+    } else {
+        rich
+    };
+    let Some(document) = crate::rich_message::find_document(&rich.documents, document_id) else { return Ok(None); };
+    let name = document.attributes.iter().find_map(|attr| match attr {
+        tl::enums::DocumentAttribute::Filename(attr) => Some(attr.file_name.clone()),
+        _ => None,
+    }).unwrap_or_default();
+    let source = grammers_client::media::Media::from_raw(tl::enums::MessageMedia::Document(
+        tl::types::MessageMediaDocument {
+            nopremium: false, spoiler: false, video: false, round: false, voice: false,
+            document: Some(tl::enums::Document::Document(document.clone())),
+            alt_documents: None, video_cover: None, video_timestamp: None, ttl_seconds: None,
+        },
+    ));
+    Ok(source.map(|media| (media, name)))
 }
 
 /// A safe file name: the sender's name with characters Windows refuses
@@ -1990,6 +2523,33 @@ pub struct PeerInfo {
     pub media: Vec<MediaCount>,
     /// Official Telegram scam/fake flags on the matched user or channel.
     pub telegram_warnings: Option<TelegramPeerWarnings>,
+    /// Linked supergroup that this account can resolve, for a broadcast channel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub linked_discussion: Option<LinkedDiscussion>,
+    /// Identifiers and selected Telegram flags for the technical profile view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub technical: Option<PeerTechnicalInfo>,
+}
+
+#[derive(Debug, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LinkedDiscussion {
+    pub id: i64,
+    pub title: String,
+    pub photo_id: Option<String>,
+}
+
+#[derive(Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PeerTechnicalInfo {
+    pub raw_id: String,
+    #[ts(type = "\"user\" | \"chat\" | \"channel\"")]
+    pub peer_type: &'static str,
+    pub flags: Vec<&'static str>,
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -2067,6 +2627,93 @@ pub fn extract_peer_warnings(
     }
 }
 
+fn linked_discussion(
+    linked_id: Option<i64>,
+    source: PeerId,
+    chats: &[tl::enums::Chat],
+) -> Option<LinkedDiscussion> {
+    let linked_id = linked_id?;
+    let id = PeerId::channel(linked_id)?;
+    if id == source {
+        return None;
+    }
+    chats.iter().find_map(|chat| match chat {
+        tl::enums::Chat::Channel(chat)
+            if chat.id == linked_id && !chat.broadcast && (chat.megagroup || chat.gigagroup) =>
+        {
+            let photo_id = match &chat.photo {
+                tl::enums::ChatPhoto::Photo(photo) => Some(photo.photo_id.to_string()),
+                tl::enums::ChatPhoto::Empty => None,
+            };
+            Some(LinkedDiscussion { id: dialog_id(id), title: chat.title.clone(), photo_id })
+        }
+        _ => None,
+    })
+}
+
+fn peer_technical_info(peer: &Peer, id: PeerId) -> Option<PeerTechnicalInfo> {
+    let channel = match peer {
+        Peer::Group(group) => match &group.raw {
+            tl::enums::Chat::Channel(raw) => Some(raw),
+            _ => None,
+        },
+        Peer::Channel(channel) => Some(&channel.raw),
+        _ => None,
+    };
+    let selected_flags = |values: &[(&'static str, bool)]| {
+        values.iter().filter_map(|&(name, set)| set.then_some(name)).collect()
+    };
+    let flags = if let Some(raw) = channel {
+        selected_flags(&[
+            ("creator", raw.creator),
+            ("restrictMembers", raw.admin_rights.as_ref().is_some_and(|tl::enums::ChatAdminRights::Rights(rights)| rights.ban_users)),
+            ("manageWelcomeMessages", crate::welcome::can_manage_templates(peer)),
+            ("left", raw.left),
+            ("broadcast", raw.broadcast),
+            ("megagroup", raw.megagroup),
+            ("gigagroup", raw.gigagroup),
+            ("forum", raw.forum),
+            ("verified", raw.verified),
+            ("restricted", raw.restricted),
+            ("noForwards", raw.noforwards),
+        ])
+    } else {
+        match peer {
+            Peer::User(user) => match &user.raw {
+                tl::enums::User::User(raw) => selected_flags(&[
+                    ("bot", raw.bot),
+                    ("verified", raw.verified),
+                    ("premium", raw.premium),
+                    ("restricted", raw.restricted),
+                    ("deleted", raw.deleted),
+                    ("self", raw.is_self),
+                ]),
+                _ => Vec::new(),
+            },
+            Peer::Group(group) => match &group.raw {
+                tl::enums::Chat::Chat(raw) => selected_flags(&[
+                    ("creator", raw.creator),
+                    ("manageWelcomeMessages", crate::welcome::can_manage_templates(peer)),
+                    ("left", raw.left),
+                    ("deactivated", raw.deactivated),
+                    ("noForwards", raw.noforwards),
+                ]),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    };
+    Some(PeerTechnicalInfo {
+        raw_id: id.bare_id()?.to_string(),
+        peer_type: match id.kind() {
+            PeerKind::User => "user",
+            PeerKind::Chat => "chat",
+            PeerKind::Channel => "channel",
+        },
+        flags,
+    })
+}
+
 pub async fn peer_info(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Result<PeerInfo, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     let peer_ref = resolve_peer(&handles, peer_id).await?;
@@ -2107,6 +2754,10 @@ pub async fn peer_info(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Resul
             extra.telegram_warnings =
                 extract_peer_warnings(peer_id, PeerKind::User, &full.users, &[]);
             let tl::enums::UserFull::Full(user) = full.full_user;
+            if PeerId::user(user.id) == Some(peer_ref.id) {
+                let protected = peer_id != handles.self_id && user_export_protected(&user);
+                let _ = with_db(&handles.db, |conn| cache::set_peer_export_policy(conn, peer_id, protected));
+            }
             extra.muted = is_muted(&user.notify_settings);
             extra.common_chats = (user.common_chats_count > 0).then_some(user.common_chats_count);
             extra.birthday = user.birthday.map(|tl::enums::Birthday::Birthday(day)| match day.year {
@@ -2121,6 +2772,9 @@ pub async fn peer_info(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Resul
             };
             let (full, counters) = tokio::join!(handles.client.invoke(&request), counters_fut);
             let tl::enums::messages::ChatFull::Full(full) = full?;
+            if let Some(protected) = find_chat_export_protection(&full.chats, peer_ref.id) {
+                let _ = with_db(&handles.db, |conn| cache::set_peer_export_policy(conn, peer_id, protected));
+            }
             extra.telegram_warnings =
                 extract_peer_warnings(peer_id, PeerKind::Chat, &full.users, &full.chats);
             match full.full_chat {
@@ -2147,10 +2801,25 @@ pub async fn peer_info(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Resul
             };
             let (full, counters) = tokio::join!(handles.client.invoke(&request), counters_fut);
             let tl::enums::messages::ChatFull::Full(full) = full?;
+            if let Some(protected) = find_chat_export_protection(&full.chats, peer_ref.id) {
+                let _ = with_db(&handles.db, |conn| cache::set_peer_export_policy(conn, peer_id, protected));
+            }
             extra.telegram_warnings =
                 extract_peer_warnings(peer_id, PeerKind::Channel, &full.users, &full.chats);
             match full.full_chat {
                 ChatFull::ChannelFull(channel) => {
+                    if summary.kind == "channel" {
+                        if let Some(discussion) =
+                            linked_discussion(channel.linked_chat_id, peer_ref.id, &full.chats)
+                        {
+                            // The linked group may be absent from dialogs. Cache its account-scoped
+                            // reference before exposing a route that will load the group's history.
+                            cache_raw_peers(&handles, &full.users, &full.chats).await;
+                            if resolve_peer(&handles, discussion.id).await.is_ok() {
+                                extra.linked_discussion = Some(discussion);
+                            }
+                        }
+                    }
                     extra.muted = is_muted(&channel.notify_settings);
                     extra.online = channel.online_count.filter(|count| *count > 0);
                     extra.invite_link = invite_link(channel.exported_invite);
@@ -2192,6 +2861,8 @@ pub async fn peer_info(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Resul
         muted: extra.muted,
         media,
         telegram_warnings: extra.telegram_warnings,
+        linked_discussion: extra.linked_discussion,
+        technical: peer_technical_info(&peer, peer_ref.id),
     })
 }
 
@@ -2204,6 +2875,7 @@ struct Extra {
     invite_link: Option<String>,
     muted: bool,
     telegram_warnings: Option<TelegramPeerWarnings>,
+    linked_discussion: Option<LinkedDiscussion>,
 }
 
 /// Basic groups that were upgraded to a supergroup, deleted, or left stay in
@@ -2321,6 +2993,9 @@ fn dialog_row(dialog: &Dialog) -> DialogRow {
         last_date: last.map(|m| m.date().as_second()).unwrap_or_default(),
         last_outgoing: last.is_some_and(Message::outgoing),
         last_id: last.map(Message::id).unwrap_or_default(),
+        last_sender_id: last.and_then(Message::sender_id).map(dialog_id).filter(|id| *id != 0),
+        last_reply_to_id: last.and_then(message_reply_in_dialog),
+        last_reply_sender_id: None,
         unread,
         pinned,
         archived,
@@ -2335,6 +3010,19 @@ fn dialog_row(dialog: &Dialog) -> DialogRow {
         // the device-only orders across resyncs itself.
         local_pin_order: 0,
     }
+}
+
+fn same_dialog_reply_id(reply: &Option<tl::enums::MessageReplyHeader>, peer_id: i64) -> Option<i32> {
+    let Some(tl::enums::MessageReplyHeader::Header(header)) = reply else { return None };
+    if header.reply_to_peer_id.as_ref().is_some_and(|peer| raw_peer_dialog_id(peer) != peer_id) {
+        return None;
+    }
+    header.reply_to_msg_id
+}
+
+fn message_reply_in_dialog(message: &Message) -> Option<i32> {
+    let tl::enums::Message::Message(raw) = &message.raw else { return None };
+    same_dialog_reply_id(&raw.reply_to, dialog_id(message.peer_id()))
 }
 
 /// A chat folder, with the rules official clients use to fill it.
@@ -2600,7 +3288,7 @@ pub async fn peer_presence(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> R
 }
 
 pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
-    let info = media::describe(message);
+    let info = media::describe_meta(message);
     let (image_w, image_h) = info
         .image
         .as_ref()
@@ -2622,7 +3310,8 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
     };
     let text = service::text(message).unwrap_or_else(|| message.text().to_owned());
     let mut kind = info.kind.to_owned();
-    let web = match message.media() {
+    let msg_media = message.media();
+    let web = match &msg_media {
         Some(grammers_client::media::Media::WebPage(page)) => web_preview(&page.raw.webpage),
         _ => None,
     };
@@ -2670,7 +3359,7 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         playable: info.file_ext.is_some(),
         duration: info.duration,
         grouped_id: message.grouped_id().map(|id| id.to_string()),
-        reply_to_id: message.reply_to_message_id(),
+        reply_to_id: message_reply_in_dialog(message),
         entities: if message.action().is_some() {
             Vec::new()
         } else {
@@ -2688,7 +3377,7 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         media_path: None,
         // Self-destructing (TTL / view-once) media: the chip in the UI tells
         // the user why the picture behaves differently.
-        ephemeral: message.media().map(|m| media::is_ephemeral(&m)).unwrap_or(false),
+        ephemeral: msg_media.as_ref().is_some_and(media::is_ephemeral),
         // The stripped thumbnail rides along so the window can draw an
         // instant placeholder before the real picture downloads.
         stripped: match &message.raw {
@@ -2700,7 +3389,7 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         },
         fwd_name,
         fwd_date,
-        poll: match message.media() {
+        poll: match &msg_media {
             Some(grammers_client::media::Media::Poll(poll)) => Some(poll_data(&poll.raw, &poll.raw_results)),
             _ => None,
         },
@@ -2711,7 +3400,69 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
             tl::enums::Message::Message(raw) => raw.forwards.unwrap_or(0),
             _ => 0,
         },
+        inline_keyboard: match &message.raw {
+            tl::enums::Message::Message(raw) => extract_inline_keyboard(raw.reply_markup.as_ref()),
+            _ => None,
+        },
+        rich_content: message.rich_message().map(crate::rich_message::decode),
+        export_protected: raw_message_export_protection(&message.raw),
+        topic_id: crate::forum::message_topic_id(&message.raw),
     }
+}
+
+/// Extracts bot inline keyboard rows (`ReplyInlineMarkup`) into UI-safe button metadata.
+pub(crate) fn extract_inline_keyboard(
+    markup: Option<&tl::enums::ReplyMarkup>,
+) -> Option<Vec<Vec<cache::InlineButton>>> {
+    use base64::Engine as _;
+    let Some(tl::enums::ReplyMarkup::ReplyInlineMarkup(inline)) = markup else {
+        return None;
+    };
+    let mut rows = Vec::new();
+    for raw_row in inline.rows.iter().take(16) {
+        let tl::enums::KeyboardInlineButtonRow::Row(row) = raw_row;
+        let mut btns = Vec::new();
+        for raw_btn in row.buttons.iter().take(8) {
+            let tl::enums::KeyboardInlineButton::Button(btn) = raw_btn;
+            let (kind, data) = match &btn.r#type {
+                tl::enums::InlineButtonType::Callback(c) => {
+                    if c.data.len() <= 256 {
+                        (
+                            "callback",
+                            Some(base64::engine::general_purpose::STANDARD.encode(&c.data)),
+                        )
+                    } else {
+                        ("other", None)
+                    }
+                }
+                tl::enums::InlineButtonType::Url(u) => {
+                    ("url", Some(u.url.chars().take(2048).collect()))
+                }
+                tl::enums::InlineButtonType::UrlAuth(u) => {
+                    ("url", Some(u.url.chars().take(2048).collect()))
+                }
+                tl::enums::InlineButtonType::WebView(w) => {
+                    ("webApp", Some(w.url.chars().take(2048).collect()))
+                }
+                tl::enums::InlineButtonType::Copy(c) => {
+                    ("copy", Some(c.copy_text.chars().take(2048).collect()))
+                }
+                tl::enums::InlineButtonType::SwitchInline(s) => {
+                    ("switchInline", Some(s.query.chars().take(512).collect()))
+                }
+                _ => ("other", None),
+            };
+            btns.push(cache::InlineButton {
+                text: btn.text.chars().take(128).collect(),
+                kind: kind.to_owned(),
+                data,
+            });
+        }
+        if !btns.is_empty() {
+            rows.push(btns);
+        }
+    }
+    (!rows.is_empty()).then_some(rows)
 }
 
 /// Plain text of a TextWithEntities (question, answer, solution).
@@ -2769,6 +3520,7 @@ pub fn poll_data(poll: &tl::types::Poll, results: &tl::types::PollResults) -> Po
 /// Whether downloading self-destructing media is permitted: only when the
 /// user opted into keeping TTL media (`save_ttl`). Plain Telegram behaviour
 /// is to refuse, so the default (off) keeps the gate closed.
+#[cfg(test)]
 pub fn allow_ephemeral_download(settings: &crate::settings::AppSettings) -> bool {
     settings.save_ttl
 }
@@ -2787,7 +3539,7 @@ pub fn preview(message: &Message) -> String {
         .take(MAX_CHARS)
         .collect();
     if line.trim().is_empty() {
-        line = format!("[{}]", media::describe(message).kind);
+        line = format!("[{}]", media::describe_meta(message).kind);
     }
     line
 }
@@ -3578,10 +4330,7 @@ pub(crate) fn raw_message_row(
         ),
         None => (String::new(), 0),
     };
-    let reply_to_id = m.reply_to.as_ref().and_then(|r| match r {
-        tl::enums::MessageReplyHeader::Header(h) => h.reply_to_msg_id,
-        _ => None,
-    });
+    let reply_to_id = same_dialog_reply_id(&m.reply_to, peer_id);
     let (comments, replies_count) = match &m.replies {
         Some(tl::enums::MessageReplies::Replies(r)) => (r.comments, r.replies),
         None => (false, 0),
@@ -3686,6 +4435,10 @@ pub(crate) fn raw_message_row(
         replies_count,
         invert_media: m.invert_media,
         forwards: m.forwards.unwrap_or(0),
+        inline_keyboard: extract_inline_keyboard(m.reply_markup.as_ref()),
+        rich_content: m.rich_message.as_ref().map(crate::rich_message::decode),
+        export_protected: Some(m.noforwards),
+        topic_id: crate::forum::message_topic_id(raw_msg),
     })
 }
 
@@ -3694,6 +4447,12 @@ pub(crate) async fn cache_raw_peers(
     users: &[tl::enums::User],
     chats: &[tl::enums::Chat],
 ) {
+    let _ = with_db(&handles.db, |conn| {
+        for (peer, protected) in chats.iter().filter_map(raw_chat_export_protection) {
+            cache::set_peer_export_policy(conn, dialog_id(peer), protected)?;
+        }
+        Ok(())
+    });
     let mut peers: Vec<grammers_session::types::PeerInfo> =
         users.iter().cloned().map(Into::into).collect();
     peers.extend(chats.iter().cloned().map(Into::into));
@@ -3801,6 +4560,12 @@ fn birthday_cache() -> &'static std::sync::Mutex<BirthdayCacheMap> {
 pub fn clear_birthday_cache(slot: &str) {
     let mut cache = birthday_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.remove(slot);
+}
+
+/// Clears every slot's cached birthday entries (called from memory-shrink passes).
+pub fn clear_all_birthday_caches() {
+    let mut cache = birthday_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.clear();
 }
 
 /// Fetches contact birthdays from Telegram's `contacts.getBirthdays` with a 6h
@@ -4008,8 +4773,11 @@ pub async fn group_members(
             let mut seen = std::collections::HashSet::new();
             let mut members = Vec::new();
             let mut offset: i32 = 0;
+            let mut participants_hidden = false;
 
-            while members.len() < max_members {
+            let mut participant_pages = 0usize;
+            while members.len() < max_members && participant_pages < 10 {
+                participant_pages += 1;
                 let request = tl::functions::channels::GetParticipants {
                     channel: (&peer_ref).into(),
                     filter: tl::enums::ChannelParticipantsFilter::ChannelParticipantsRecent,
@@ -4020,16 +4788,21 @@ pub async fn group_members(
                 let page = match handles.client.invoke(&request).await {
                     Ok(res) => res,
                     Err(err) => {
-                        if matches!(
-                            &err,
-                            grammers_client::InvocationError::Rpc(rpc)
-                                if matches!(
-                                    rpc.name.as_str(),
-                                    "FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT" | "SLOWMODE_WAIT"
-                                )
-                        ) {
-                            tracing::warn!("group_members stopped on flood wait: {err}");
-                            break;
+                        if let grammers_client::InvocationError::Rpc(rpc) = &err {
+                            if matches!(
+                                rpc.name.as_str(),
+                                "FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT" | "SLOWMODE_WAIT"
+                            ) {
+                                tracing::warn!("group_members stopped on flood wait: {err}");
+                                break;
+                            }
+                            if matches!(
+                                rpc.name.as_str(),
+                                "CHAT_ADMIN_REQUIRED" | "CHANNEL_PRIVATE" | "USER_NOT_PARTICIPANT"
+                            ) {
+                                participants_hidden = true;
+                                break;
+                            }
                         }
                         return Err(err.into());
                     }
@@ -4051,16 +4824,418 @@ pub async fn group_members(
                         }
                     }
                 }
-                if members.len() >= max_members || page_len < 200 {
+                offset += page_len as i32;
+                if members.len() >= max_members
+                    || (p.count > 0 && offset >= p.count)
+                    || (p.count <= 0 && page_len < 200)
+                {
                     break;
                 }
-                offset += page_len as i32;
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+
+            if (participants_hidden || members.len() < 2) && members.len() < max_members {
+                // 1. Admins are still exposed by Telegram even when participants are hidden.
+                let admin_req = tl::functions::channels::GetParticipants {
+                    channel: (&peer_ref).into(),
+                    filter: tl::enums::ChannelParticipantsFilter::ChannelParticipantsAdmins,
+                    offset: 0,
+                    limit: 100,
+                    hash: 0,
+                };
+                if let Ok(tl::enums::channels::ChannelParticipants::Participants(admins)) =
+                    handles.client.invoke(&admin_req).await
+                {
+                    for user in &admins.users {
+                        if let Some(row) = map_group_member(user) {
+                            if seen.insert(row.id) {
+                                members.push(row);
+                                if members.len() >= max_members {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Harvest unique authors from our SQLite message cache immediately.
+                let db = std::sync::Arc::clone(&handles.db);
+                let cache_cap = max_members;
+                if let Ok(Ok(cached)) = tokio::task::spawn_blocking(move || {
+                    with_db(&db, |conn| cache::load_cached_authors(conn, peer_id, cache_cap))
+                })
+                .await
+                {
+                    for (uid, sender_name) in cached {
+                        if members.len() >= max_members {
+                            break;
+                        }
+                        if uid > 0 && seen.insert(uid) {
+                            let clean = sender_name.trim();
+                            members.push(GroupMemberRow {
+                                id: uid,
+                                username: None,
+                                first_name: if clean.is_empty() {
+                                    format!("User {uid}")
+                                } else {
+                                    clean.to_owned()
+                                },
+                                last_name: String::new(),
+                                is_bot: false,
+                                is_self: false,
+                            });
+                        }
+                    }
+                }
+
+                // 3. Bounded fallback fetch of up to 3 history pages if cache was sparse.
+                if members.len() < 50 && members.len() < max_members {
+                    let mut hist_offset = 0i32;
+                    for _page in 0..3 {
+                        if members.len() >= max_members {
+                            break;
+                        }
+                        let hist_req = tl::functions::messages::GetHistory {
+                            peer: (&peer_ref).into(),
+                            offset_id: hist_offset,
+                            offset_date: 0,
+                            add_offset: 0,
+                            limit: 100,
+                            max_id: 0,
+                            min_id: 0,
+                            hash: 0,
+                        };
+                        let Ok(res) = handles.client.invoke(&hist_req).await else {
+                            break;
+                        };
+                        let (users, msgs) = match res {
+                            tl::enums::messages::Messages::Messages(m) => (m.users, m.messages),
+                            tl::enums::messages::Messages::Slice(m) => (m.users, m.messages),
+                            tl::enums::messages::Messages::ChannelMessages(m) => {
+                                (m.users, m.messages)
+                            }
+                            tl::enums::messages::Messages::NotModified(_) => break,
+                        };
+                        for user in &users {
+                            if let Some(row) = map_group_member(user) {
+                                if seen.insert(row.id) {
+                                    members.push(row);
+                                    if members.len() >= max_members {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let min_id = msgs
+                            .iter()
+                            .filter_map(|m| match m {
+                                tl::enums::Message::Message(x) => Some(x.id),
+                                tl::enums::Message::Service(x) => Some(x.id),
+                                tl::enums::Message::Empty(x) => Some(x.id),
+                            })
+                            .min();
+                        match min_id {
+                            Some(id) if id > 1 && id != hist_offset => hist_offset = id,
+                            _ => break,
+                        }
+                    }
+                }
             }
 
             Ok(members)
         }
     }
+}
+
+const MAX_TEXT_PREVIEW_FILE_BYTES: u64 = 512 * 1024;
+const MAX_TEXT_PREVIEW_READ_BYTES: usize = 16 * 1024;
+pub(crate) const TEXT_PREVIEW_EXTS: &[&str] = &[
+    "txt", "md", "markdown", "log", "json", "jsonc", "yaml", "yml", "toml", "ini", "cfg", "conf",
+    "env", "csv", "tsv", "xml", "html", "htm", "css", "scss", "less", "js", "mjs", "cjs", "ts",
+    "tsx", "jsx", "svelte", "vue", "py", "rs", "go", "java", "kt", "c", "h", "cpp", "hpp", "cs",
+    "rb", "php", "sh", "bash", "ps1", "sql", "diff", "patch", "lua", "r", "swift", "dart",
+];
+
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export, rename_all = "camelCase")]
+pub struct TextFilePreview {
+    pub text: String,
+    pub truncated: bool,
+    pub total_bytes: u64,
+    pub ext: String,
+}
+
+fn preview_extension_allowed(file_name: &str) -> Option<String> {
+    let (_, ext) = file_name.trim().rsplit_once('.')?;
+    let lower = ext.to_ascii_lowercase();
+    if TEXT_PREVIEW_EXTS.contains(&lower.as_str()) {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+fn decode_utf8_preview_bytes(
+    raw: &[u8],
+    max_bytes: usize,
+    total_bytes: u64,
+    ext: &str,
+) -> Result<TextFilePreview, UiError> {
+    if raw.contains(&0) {
+        return Err(UiError::new("PREVIEW_BINARY", "binary file is not previewable"));
+    }
+    let truncated = raw.len() > max_bytes || total_bytes > max_bytes as u64;
+    let slice = if raw.len() > max_bytes {
+        &raw[..max_bytes]
+    } else {
+        raw
+    };
+    let text = match std::str::from_utf8(slice) {
+        Ok(valid) => valid,
+        Err(err) if truncated && err.error_len().is_none() => {
+            std::str::from_utf8(&slice[..err.valid_up_to()])
+                .map_err(|_| UiError::new("PREVIEW_BINARY", "file is not valid UTF-8"))?
+        }
+        Err(_) => return Err(UiError::new("PREVIEW_BINARY", "file is not valid UTF-8")),
+    };
+    Ok(TextFilePreview {
+        text: text.to_owned(),
+        truncated,
+        total_bytes,
+        ext: ext.to_owned(),
+    })
+}
+
+/// Reads up to 16 KB of valid UTF-8 text from an allowlisted text/code attachment (<= 512 KB).
+pub async fn read_text_preview(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+    background: bool,
+) -> Result<TextFilePreview, UiError> {
+    let (slot, lease) = tg.begin_message_cache_access(slot, peer_id, message_id).await?;
+    let handles = tg.handles_for(&slot).await?;
+    let allow_ttl = tg.settings.privacy_for(&handles.slot).save_ttl;
+    let cached_meta = handles
+        .db
+        .lock()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT file_name, file_size, ephemeral, media_path
+                 FROM messages WHERE peer_id = ?1 AND id = ?2",
+                rusqlite::params![peer_id, message_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+
+    let mut ext_hint = String::new();
+    let mut cached_file_name = String::new();
+    let mut cached_file: Option<PathBuf> = None;
+
+    if let Some((file_name, file_size, ephemeral, media_path)) = cached_meta {
+        if ephemeral && !allow_ttl {
+            return Err(UiError::new("MEDIA_EPHEMERAL", "self-destructing media cannot be previewed"));
+        }
+        if file_size > 0 && (file_size as u64) > MAX_TEXT_PREVIEW_FILE_BYTES {
+            return Err(UiError::new("PREVIEW_TOO_LARGE", "file exceeds 512 KB preview limit"));
+        }
+        if !file_name.is_empty() {
+            cached_file_name = file_name.clone();
+            ext_hint = preview_extension_allowed(&file_name)
+                .ok_or_else(|| UiError::new("PREVIEW_UNSUPPORTED", "unsupported preview extension"))?;
+        }
+        if let Some(p) = media_path {
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                cached_file = Some(pb);
+            }
+        }
+    }
+
+    let cache_dir = tg.cache_dir_for(&handles.slot);
+    if cached_file.is_none() {
+        if !ext_hint.is_empty() {
+            let preview_path = cache_dir
+                .join("files")
+                .join(format!("{peer_id}_{message_id}.preview.{ext_hint}"));
+            if preview_path.is_file() {
+                cached_file = Some(preview_path);
+            } else {
+                let normal_path = cache_dir
+                    .join("files")
+                    .join(format!("{peer_id}_{message_id}.{ext_hint}"));
+                if normal_path.is_file() {
+                    cached_file = Some(normal_path);
+                }
+            }
+        }
+        if cached_file.is_none() {
+            if let Some((path, ephemeral)) = local_attachment(&handles.db, &cache_dir, peer_id, message_id) {
+                if ephemeral && !allow_ttl {
+                    return Err(UiError::new("MEDIA_EPHEMERAL", "self-destructing media cannot be previewed"));
+                }
+                cached_file = Some(path);
+            }
+        }
+    }
+
+    let (target_path, resolved_ext) = if let Some(path) = cached_file {
+        let ext = if ext_hint.is_empty() {
+            path.extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|s| TEXT_PREVIEW_EXTS.contains(&s.as_str()))
+                .ok_or_else(|| UiError::new("PREVIEW_UNSUPPORTED", "unsupported preview extension"))?
+        } else {
+            ext_hint
+        };
+        (path, ext)
+    } else {
+        let settings_snap = tg.settings.get();
+        if background
+            && !cached_file_name.is_empty()
+            && crate::download::is_auto_download_blocked(
+                &cached_file_name,
+                settings_snap.block_dangerous_auto_download,
+                settings_snap.block_archive_auto_download,
+            )
+        {
+            return Err(UiError::new(
+                "AUTO_DOWNLOAD_BLOCKED",
+                "automatic download blocked for potentially dangerous file type",
+            ));
+        }
+        let peer = resolve_peer(&handles, peer_id).await?;
+        let message = tg
+            .fetch_message_coalesced(&handles, peer_id, message_id)
+            .await?
+            .ok_or_else(no_file)?;
+        let media = message.media().ok_or_else(no_file)?;
+        if media::is_ephemeral(&media) && !allow_ttl {
+            return Err(UiError::new("MEDIA_EPHEMERAL", "self-destructing media cannot be previewed"));
+        }
+        let info = media::describe_with_opts(&message, allow_ttl, false);
+        if background
+            && crate::download::is_auto_download_blocked(
+                &info.file_name,
+                settings_snap.block_dangerous_auto_download,
+                settings_snap.block_archive_auto_download,
+            )
+        {
+            return Err(UiError::new(
+                "AUTO_DOWNLOAD_BLOCKED",
+                "automatic download blocked for potentially dangerous file type",
+            ));
+        }
+        if info.file_size <= 0 || (info.file_size as u64) > MAX_TEXT_PREVIEW_FILE_BYTES {
+            return Err(UiError::new("PREVIEW_TOO_LARGE", "file exceeds 512 KB preview limit"));
+        }
+        let ext = preview_extension_allowed(&info.file_name)
+            .or_else(|| {
+                info.file_ext
+                    .map(|e| e.to_ascii_lowercase())
+                    .filter(|e| TEXT_PREVIEW_EXTS.contains(&e.as_str()))
+            })
+            .ok_or_else(|| UiError::new("PREVIEW_UNSUPPORTED", "unsupported preview extension"))?;
+
+        let _permit = tg.file_downloads.acquire().await.map_err(UiError::internal)?;
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+        }
+        let files_dir = cache_dir.join("files");
+        let target = files_dir.join(format!("{peer_id}_{message_id}.preview.{ext}"));
+        let dir_for_mkdir = files_dir.clone();
+        let mkdir_lease = lease.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<(), UiError> {
+            let _lease = mkdir_lease;
+            std::fs::create_dir_all(&dir_for_mkdir)?;
+            Ok(())
+        })
+        .await
+        .map_err(UiError::internal)??;
+
+        let dl_client = handles.client.clone();
+        let rf_client = handles.client.clone();
+        let boost = tg.settings.get().download_boost;
+        let expected_ext = info.file_ext;
+        let download_lease = lease.clone();
+        let partial = download_with_recovery(
+            media,
+            &target,
+            move |m, p| {
+                let c = dl_client.clone();
+                let lease = download_lease.clone();
+                async move { download_to_boosted_guarded(&c, &m, &p, |_| {}, None, boost, Some(lease)).await }
+            },
+            move |_| {
+                let c = rf_client.clone();
+                async move {
+                    let Some((m, fresh_ext, ephemeral)) =
+                        refetched_media(&c, peer, message_id, false).await?
+                    else {
+                        return Ok(None);
+                    };
+                    if (ephemeral && !allow_ttl) || fresh_ext != expected_ext {
+                        return Ok(None);
+                    }
+                    Ok(Some(m))
+                }
+            },
+        )
+        .await?;
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            let _ = std::fs::remove_file(&partial);
+            return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+        }
+        let partial_for_rename = partial.clone();
+        let target_for_rename = target.clone();
+        let files_dir_for_trim = files_dir.clone();
+        let publish_lease = lease.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<(), UiError> {
+            let _lease = publish_lease;
+            let meta_len = std::fs::metadata(&partial_for_rename)?.len();
+            if meta_len > MAX_TEXT_PREVIEW_FILE_BYTES {
+                let _ = std::fs::remove_file(&partial_for_rename);
+                return Err(UiError::new("PREVIEW_TOO_LARGE", "file exceeds 512 KB preview limit"));
+            }
+            std::fs::rename(&partial_for_rename, &target_for_rename)?;
+            if let Ok(_guard) = TRIM_RUNNING.try_lock() {
+                trim_cache(&files_dir_for_trim, FILE_CACHE_LIMIT, &target_for_rename);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(UiError::internal)??;
+        (target, ext)
+    };
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<TextFilePreview, UiError> {
+        let _lease = lease;
+        use std::io::Read;
+        let file = std::fs::File::open(&target_path)?;
+        let total_bytes = file.metadata()?.len();
+        if total_bytes > MAX_TEXT_PREVIEW_FILE_BYTES {
+            return Err(UiError::new("PREVIEW_TOO_LARGE", "file exceeds 512 KB preview limit"));
+        }
+        let mut buf = Vec::with_capacity((MAX_TEXT_PREVIEW_READ_BYTES + 1).min(total_bytes as usize));
+        file.take((MAX_TEXT_PREVIEW_READ_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        decode_utf8_preview_bytes(&buf, MAX_TEXT_PREVIEW_READ_BYTES, total_bytes, &resolved_ext)
+    })
+    .await
+    .map_err(UiError::internal)?
 }
 
 /// Whether a read receipt may be sent for `peer_id`: ghost mode keeps the
@@ -4069,6 +5244,77 @@ pub async fn group_members(
 pub fn send_read(settings: &crate::settings::AppSettings, peer_id: i64, exception: bool) -> bool {
     let _ = peer_id;
     !settings.ghost_read || exception
+}
+
+pub fn send_read_profile(
+    profile: &crate::settings::AccountPrivacyProfile,
+    peer_id: i64,
+    exception: bool,
+) -> bool {
+    let _ = peer_id;
+    !profile.ghost_read || exception
+}
+
+fn should_clear_dialog_unread_after_send(topic_id: Option<i32>) -> bool {
+    topic_id.is_none()
+}
+
+pub(crate) async fn maybe_mark_read_after_send(
+    tg: &Telegram,
+    handles: &crate::tg::Handles,
+    peer_id: i64,
+    topic_id: Option<i32>,
+    sent_id: Option<i32>,
+) {
+    let profile = tg.settings.privacy_for(&handles.slot);
+    if !(profile.ghost_read && profile.mark_read_after_send) {
+        return;
+    }
+    if let Ok(peer) = resolve_peer(handles, peer_id).await {
+        if let Some(tid) = topic_id {
+            let max_id = sent_id.filter(|&id| id > tid).unwrap_or(i32::MAX);
+            if let Err(err) = handles
+                .client
+                .invoke(&grammers_client::tl::functions::messages::ReadDiscussion {
+                    peer: (&peer).into(),
+                    msg_id: tid,
+                    read_max_id: max_id,
+                })
+                .await
+            {
+                tracing::debug!(
+                    slot = %handles.slot,
+                    peer_id,
+                    topic_id = tid,
+                    "mark_read_after_send (topic) failed: {err}"
+                );
+                return;
+            }
+        } else if let Err(err) = handles.client.mark_as_read(peer).await {
+            tracing::debug!(slot = %handles.slot, peer_id, "mark_read_after_send failed: {err}");
+            return;
+        }
+        if should_clear_dialog_unread_after_send(topic_id) {
+            let _ = with_db(&handles.db, |conn| {
+                cache::clear_unread(conn, peer_id)?;
+                cache::set_ghost_read(conn, peer_id, false)
+            });
+            handles.ui.send(vec![crate::updates::UiEvent::ReadInbox {
+                peer_id,
+                still_unread: 0,
+            }]);
+            tg.recompute_unread();
+        }
+    }
+}
+
+#[cfg(test)]
+mod mark_read_topic_tests {
+    #[test]
+    fn forum_topic_send_keeps_whole_forum_unread_count() {
+        assert!(super::should_clear_dialog_unread_after_send(None));
+        assert!(!super::should_clear_dialog_unread_after_send(Some(42)));
+    }
 }
 
 #[cfg(test)]
@@ -4188,6 +5434,34 @@ mod download_tests {
         dir
     }
 
+    #[test]
+    fn export_policy_only_allows_previously_verified_unprotected_content_offline() {
+        assert!(super::check_export_policy(Some(false), Some(false)).is_ok());
+        for (peer, message) in [(Some(true), None), (Some(false), Some(true)), (None, Some(true))] {
+            assert_eq!(super::check_export_policy(peer, message).unwrap_err().code, "MEDIA_PROTECTED");
+        }
+        assert_eq!(super::check_export_policy(None, Some(false)).unwrap_err().code, "MEDIA_PROTECTION_UNKNOWN");
+    }
+
+    #[test]
+    fn export_falls_back_before_transfer_and_returns_the_real_destination() {
+        let root = temp_download_dir("save-fallback");
+        let downloads = root.join("Downloads");
+        std::fs::write(&downloads, b"this path is a file").unwrap();
+        let documents = root.join("Documents").join("Kyus");
+        let folders = super::ExportFolders { downloads: Some(downloads.clone()), documents: Some(root.join("Documents")), view_once: false };
+        let (path, reservation) = super::reserve_export_path(&folders, "photo.jpg").unwrap();
+        assert_eq!(path, documents.join("photo.jpg"));
+        assert!(reservation.is_file());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&downloads).unwrap(), b"this path is a file");
+        let file_path = root.join("Documents").join("closed");
+        std::fs::write(&file_path, b"closed too").unwrap();
+        let folders = super::ExportFolders { downloads: Some(downloads), documents: Some(file_path), view_once: false };
+        assert_eq!(super::reserve_export_path(&folders, "photo.jpg").unwrap_err().code, "MEDIA_EXPORT_DIRECTORY");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Workers write through one Arc<File> with positional writes: the
     /// preallocated file must end up byte-exact, remainder included, even
     /// when the chunks land out of order.
@@ -4206,7 +5480,7 @@ mod download_tests {
             let len = expected_chunk_len(size, index, parts, CHUNK) as usize;
             let byte = 0xA0u8 + index as u8;
             async move {
-                write_chunk(file, None, vec![byte; len], u64::from(index as u32) * CHUNK).await
+                write_chunk(file, None, vec![byte; len], u64::from(index as u32) * CHUNK, None).await
             }
         };
         // The final remainder goes first: write order must not matter.
@@ -4263,7 +5537,7 @@ mod download_tests {
         let file = Arc::new(file);
         let token = Arc::new(CancelToken::new());
         token.cancel();
-        let err = write_chunk(Arc::clone(&file), Some(token), vec![0xFF; CHUNK as usize], 0)
+        let err = write_chunk(Arc::clone(&file), Some(token), vec![0xFF; CHUNK as usize], 0, None)
             .await
             .unwrap_err();
         assert_eq!(err.code, "CANCELLED");
@@ -4481,7 +5755,8 @@ mod slot_tests {
         assert_eq!(file_err.code, "SLOT_INVALID");
         let deleted_err = deleted_media_path(&tg, Some(bad), 1, 1).await.expect_err("deleted_media_path must validate the slot");
         assert_eq!(deleted_err.code, "SLOT_INVALID");
-        let save_err = save_file(&tg, Some(bad), 1, 1, dir.join("downloads")).await.expect_err("save_file must validate the slot");
+        let folders = super::ExportFolders { downloads: Some(dir.join("downloads")), documents: None, view_once: false };
+        let save_err = save_file(&tg, Some(bad), 1, 1, folders).await.expect_err("save_file must validate the slot");
         assert_eq!(save_err.code, "SLOT_INVALID");
 
         drop(tg);
@@ -4557,32 +5832,37 @@ mod recovery_tests {
         .into()
     }
 
-    /// A partial file as `download_to` leaves it mid-download.
-    fn partial_file(name: &str) -> PathBuf {
+    /// A target file path in a clean temporary directory for recovery tests.
+    fn target_file(name: &str) -> PathBuf {
         let dir = std::env::temp_dir()
             .join(format!("kyus-recovery-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("file.part");
-        std::fs::write(&path, b"stale bytes").unwrap();
-        path
+        dir.join("file.bin")
     }
 
-    fn cleanup(partial: &PathBuf) {
-        let _ = std::fs::remove_dir_all(partial.parent().unwrap());
+    fn remaining_parts(target: &PathBuf) -> Vec<PathBuf> {
+        std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("part"))
+            .collect()
+    }
+
+    fn cleanup(target: &PathBuf) {
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
     }
 
     #[tokio::test]
     async fn expired_reference_is_refreshed_and_retried_once() {
-        let partial = partial_file("fresh");
+        let target = target_file("fresh");
         let attempts = Cell::new(0);
         let refreshes = Cell::new(0);
-        download_with_recovery(
+        let partial = download_with_recovery(
             "stale",
-            &partial,
-            |source| {
+            &target,
+            |source, partial| {
                 attempts.set(attempts.get() + 1);
-                let partial = partial.clone();
                 async move {
                     if source == "fresh" {
                         std::fs::write(&partial, b"fresh bytes")
@@ -4605,31 +5885,28 @@ mod recovery_tests {
         assert_eq!(refreshes.get(), 1);
         assert!(partial.is_file(), "a successful download keeps its file");
         assert_eq!(std::fs::read(&partial).unwrap(), b"fresh bytes");
-        cleanup(&partial);
+        cleanup(&target);
     }
 
-    /// Retry hardening: the failed attempt's partial is unlinked and the name
-    /// is immediately re-reserved with `create_new` (C18), so attempt N+1
-    /// starts from an empty reserved placeholder — never from attempt N's
-    /// bytes — while the `.oxipart` name stays owned by this download.
+    /// Retry hardening: every retry receives a brand-new `unique_partial` path
+    /// (avoiding Windows `STATUS_DELETE_PENDING` when an aborted attempt's
+    /// handle is still closing), and the failed attempt's partial is unlinked.
     #[tokio::test]
-    async fn a_retry_re_reserves_a_clean_partial() {
-        let partial = partial_file("retry-clean");
+    async fn a_retry_uses_a_fresh_unique_partial() {
+        let target = target_file("retry-clean");
         let attempts = Cell::new(0);
-        download_with_recovery(
+        let seen_paths = std::sync::Mutex::new(Vec::<PathBuf>::new());
+        let winning = download_with_recovery(
             "stale",
-            &partial,
-            |source| {
+            &target,
+            |source, partial| {
                 attempts.set(attempts.get() + 1);
-                let partial = partial.clone();
+                seen_paths.lock().unwrap().push(partial.clone());
                 async move {
                     if source == "fresh" {
-                        let len = std::fs::metadata(&partial)
-                            .expect("the retry re-reserves the partial name")
-                            .len();
-                        assert_eq!(
-                            len, 0,
-                            "the re-reserved partial is empty: no bytes of attempt N survive"
+                        assert!(
+                            !partial.exists(),
+                            "the fresh partial path is unused: no bytes of attempt N survive"
                         );
                         std::fs::write(&partial, b"retry bytes").unwrap();
                         Ok(())
@@ -4644,24 +5921,29 @@ mod recovery_tests {
         .await
         .expect("the refreshed retry succeeds");
         assert_eq!(attempts.get(), 2, "one initial attempt plus one retry");
+        let paths = seen_paths.into_inner().unwrap();
+        assert_ne!(paths[0], paths[1], "retry must not reuse the previous partial path");
+        assert!(!paths[0].exists(), "attempt one's partial is cleaned up on retry");
+        assert_eq!(winning, paths[1]);
         assert_eq!(
-            std::fs::read(&partial).unwrap(),
+            std::fs::read(&winning).unwrap(),
             b"retry bytes",
             "only the retry's bytes land: attempt N's orphaned bytes never reach the new file"
         );
-        cleanup(&partial);
+        cleanup(&target);
     }
 
     #[tokio::test]
     async fn a_second_expired_reference_is_not_retried_again() {
-        let partial = partial_file("twice");
+        let target = target_file("twice");
         let attempts = Cell::new(0);
         let refreshes = Cell::new(0);
         let err = download_with_recovery(
             "stale",
-            &partial,
-            |_: &str| {
+            &target,
+            |_: &str, partial: PathBuf| {
                 attempts.set(attempts.get() + 1);
+                let _ = std::fs::write(&partial, b"stale");
                 std::future::ready(Err::<(), UiError>(expired_reference()))
             },
             |_| {
@@ -4674,20 +5956,21 @@ mod recovery_tests {
         assert_eq!(err.code, "FILE_REFERENCE_EXPIRED");
         assert_eq!(attempts.get(), 2, "exactly one retry, never a third attempt");
         assert_eq!(refreshes.get(), 1, "exactly one refresh");
-        assert!(!partial.exists(), "a failed download leaves no partial file");
-        cleanup(&partial);
+        assert!(remaining_parts(&target).is_empty(), "a failed download leaves no partial file");
+        cleanup(&target);
     }
 
     #[tokio::test]
     async fn arbitrary_download_errors_are_not_retried() {
-        let partial = partial_file("network");
+        let target = target_file("network");
         let attempts = Cell::new(0);
         let refreshes = Cell::new(0);
         let err = download_with_recovery(
             "stale",
-            &partial,
-            |_: &str| {
+            &target,
+            |_: &str, partial: PathBuf| {
                 attempts.set(attempts.get() + 1);
+                let _ = std::fs::write(&partial, b"stale");
                 std::future::ready(Err::<(), UiError>(UiError::new("NETWORK", "offline")))
             },
             |_| {
@@ -4700,20 +5983,21 @@ mod recovery_tests {
         assert_eq!(err.code, "NETWORK");
         assert_eq!(attempts.get(), 1, "a non-reference error is returned at once");
         assert_eq!(refreshes.get(), 0, "no refresh for an unrelated error");
-        assert!(!partial.exists());
-        cleanup(&partial);
+        assert!(remaining_parts(&target).is_empty());
+        cleanup(&target);
     }
 
     #[tokio::test]
     async fn a_missing_refresh_source_returns_the_original_error() {
-        let partial = partial_file("gone");
+        let target = target_file("gone");
         let attempts = Cell::new(0);
         let refreshes = Cell::new(0);
         let err = download_with_recovery(
             "stale",
-            &partial,
-            |_: &str| {
+            &target,
+            |_: &str, partial: PathBuf| {
                 attempts.set(attempts.get() + 1);
+                let _ = std::fs::write(&partial, b"stale");
                 std::future::ready(Err::<(), UiError>(expired_reference()))
             },
             |_| {
@@ -4727,8 +6011,8 @@ mod recovery_tests {
         assert_eq!(err.code, "FILE_REFERENCE_EXPIRED");
         assert_eq!(attempts.get(), 1, "no retry without a fresh source");
         assert_eq!(refreshes.get(), 1);
-        assert!(!partial.exists());
-        cleanup(&partial);
+        assert!(remaining_parts(&target).is_empty());
+        cleanup(&target);
     }
 }
 
@@ -4875,6 +6159,9 @@ mod read_outbox_tests {
             last_text: "hi".into(),
             last_date: 100,
             last_id: 0,
+            last_sender_id: None,
+            last_reply_to_id: None,
+            last_reply_sender_id: None,
             last_outgoing: false,
             unread: 0,
             pinned: false,
@@ -5265,6 +6552,10 @@ mod read_outbox_tests {
             replies_count: 0,
             invert_media: false,
             forwards: 0,
+            inline_keyboard: None,
+            rich_content: None,
+            export_protected: None,
+            topic_id: None,
         }
     }
 
@@ -5505,7 +6796,7 @@ mod read_outbox_tests {
     }
 
     #[test]
-    fn peer_warnings_handles_wrong_id_empty_forbidden_supergroup_and_flags() {
+    fn raw_peer_profile_matches_warnings_and_linked_group_by_typed_id() {
         use grammers_client::tl;
         use grammers_session::types::{PeerId, PeerKind};
 
@@ -5678,6 +6969,24 @@ mod read_outbox_tests {
             ),
             Some(super::TelegramPeerWarnings { scam: true, fake: false })
         );
+
+        let source = PeerId::channel(100).unwrap();
+        let related = [make_channel(100, false, false, false), make_channel(777, true, false, false)];
+        assert_eq!(super::linked_discussion(None, source, &related), None);
+        assert_eq!(super::linked_discussion(Some(100), source, &related), None);
+        assert_eq!(super::linked_discussion(Some(999), source, &related), None);
+        assert_eq!(
+            super::linked_discussion(Some(100), PeerId::channel(999).unwrap(), &related),
+            None,
+        );
+        assert_eq!(
+            super::linked_discussion(Some(777), source, &related),
+            Some(super::LinkedDiscussion {
+                id: -1000000000777,
+                title: "ch".into(),
+                photo_id: None,
+            }),
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5794,6 +7103,9 @@ mod dialog_cursor_tests {
             last_date: 100 + id,
             last_outgoing: false,
             last_id: 1,
+            last_sender_id: None,
+            last_reply_to_id: None,
+            last_reply_sender_id: None,
             unread: 0,
             pinned: false,
             local_pin_order: 0,
@@ -6064,6 +7376,10 @@ mod dialog_cursor_tests {
                     replies_count: 0,
                     invert_media: false,
                     forwards: 0,
+                    inline_keyboard: None,
+                    rich_content: None,
+                    export_protected: None,
+                    topic_id: None,
                 }],
             )
             .unwrap();
@@ -6076,5 +7392,76 @@ mod dialog_cursor_tests {
 
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_inline_keyboard_parses_callback_url_and_copy() {
+        use grammers_client::tl;
+        use super::extract_inline_keyboard;
+
+        let markup = tl::enums::ReplyMarkup::ReplyInlineMarkup(tl::types::ReplyInlineMarkup {
+            force_reply: false,
+            rows: vec![tl::enums::KeyboardInlineButtonRow::Row(
+                tl::types::KeyboardInlineButtonRow {
+                    buttons: vec![
+                        tl::enums::KeyboardInlineButton::Button(tl::types::KeyboardInlineButton {
+                            style: None,
+                            text: "Tap".into(),
+                            r#type: tl::enums::InlineButtonType::Callback(
+                                tl::types::InlineButtonTypeCallback {
+                                    requires_password: false,
+                                    data: vec![1, 2, 3],
+                                },
+                            ),
+                        }),
+                        tl::enums::KeyboardInlineButton::Button(tl::types::KeyboardInlineButton {
+                            style: None,
+                            text: "Open".into(),
+                            r#type: tl::enums::InlineButtonType::Url(
+                                tl::types::InlineButtonTypeUrl {
+                                    url: "https://example.com".into(),
+                                },
+                            ),
+                        }),
+                        tl::enums::KeyboardInlineButton::Button(tl::types::KeyboardInlineButton {
+                            style: None,
+                            text: "Copy".into(),
+                            r#type: tl::enums::InlineButtonType::Copy(
+                                tl::types::InlineButtonTypeCopy {
+                                    copy_text: "ABC-123".into(),
+                                },
+                            ),
+                        }),
+                    ],
+                },
+            )],
+        });
+        let rows = extract_inline_keyboard(Some(&markup)).expect("inline rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].kind, "callback");
+        assert_eq!(rows[0][0].data.as_deref(), Some("AQID"));
+        assert_eq!(rows[0][1].kind, "url");
+        assert_eq!(rows[0][1].data.as_deref(), Some("https://example.com"));
+        assert_eq!(rows[0][2].kind, "copy");
+        assert_eq!(rows[0][2].data.as_deref(), Some("ABC-123"));
+        assert!(extract_inline_keyboard(None).is_none());
+    }
+
+    #[test]
+    fn text_preview_decoder_validates_utf8_truncation_and_binaries() {
+        assert_eq!(super::preview_extension_allowed("main.RS").as_deref(), Some("rs"));
+        assert!(super::preview_extension_allowed("archive.zip").is_none());
+
+        // Split right inside a 2-byte UTF-8 sequence ("Привет") at max_bytes=3
+        let raw = "Привет мир".as_bytes();
+        let ok = super::decode_utf8_preview_bytes(raw, 3, raw.len() as u64, "txt").unwrap();
+        assert!(ok.truncated);
+        assert_eq!(ok.text, "П");
+
+        let bin_err = super::decode_utf8_preview_bytes(b"ELF\0data", 16, 8, "txt").unwrap_err();
+        assert_eq!(bin_err.code, "PREVIEW_BINARY");
+
+        let bad_utf8 = super::decode_utf8_preview_bytes(&[0xff, 0xfe, 0x41], 16, 3, "txt").unwrap_err();
+        assert_eq!(bad_utf8.code, "PREVIEW_BINARY");
     }
 }

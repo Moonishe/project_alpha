@@ -22,9 +22,8 @@ static LOW: AtomicBool = AtomicBool::new(false);
 pub fn on_destroyed<R: Runtime>(window: &Window<R>) {
     LOW.store(false, Ordering::Relaxed);
     // RAM wave 1: the window is gone (closed to tray) — release SQLite's clean
-    // cache pages too, not just the WebView's.
+    // cache pages too, then trim the working set once the async shrink finishes.
     shrink_sqlite_caches(window.app_handle());
-    trim_host_working_set();
 }
 
 pub fn on_resized<R: Runtime>(window: &Window<R>) {
@@ -38,24 +37,24 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
     }
     if minimized {
         // RAM wave 1: nobody is looking — release SQLite's clean cache pages on
-        // every account database, alongside the WebView's low-memory target.
+        // every account database, then trim the host working set.
         shrink_sqlite_caches(window.app_handle());
-        trim_host_working_set();
     }
 }
 
 /// RAM wave 1: asks every live account database to release clean SQLite cache
-/// pages when the window minimizes or is destroyed to the tray. Best-effort and
-/// off the UI thread: window events are synchronous while the manager lock is a
-/// tokio mutex, so this runs in a spawned async task (which briefly clones the
-/// Db handles out of the lock, releases it, and only then locks each database
-/// on the blocking pool).
+/// pages when the window minimizes or is destroyed to the tray, shrinks scam
+/// registry memory, and trims the host working set afterwards.
 fn shrink_sqlite_caches<R: Runtime>(app: &tauri::AppHandle<R>) {
     let live_app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Some(tg) = live_app.try_state::<crate::tg::Telegram>() {
             tg.shrink_live_caches().await;
         }
+        if let Some(scam) = live_app.try_state::<crate::scam_registry::ScamRegistry>() {
+            scam.shrink_memory();
+        }
+        trim_host_working_set();
     });
 }
 

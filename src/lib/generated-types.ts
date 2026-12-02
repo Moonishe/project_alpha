@@ -11,6 +11,8 @@ export type AccountInfo = { slot: string, userId: number, name: string, username
  */
 online: boolean, };
 
+export type AccountPrivacyProfile = { ghostRead: boolean, ghostTyping: boolean, ghostOnline: boolean, markReadAfterSend: boolean, saveDeleted: boolean, saveTtl: boolean, cacheRemovedChats: boolean, spoilerChatIds: Array<number>, };
+
 export type AddLocalChannelResult = { channel: LocalChannelRow, softWarning: boolean, };
 
 export type AppSettings = {
@@ -27,6 +29,15 @@ ghostTyping: boolean,
  * a second later, closing the window the send itself opened.
  */
 ghostOnline: boolean,
+/**
+ * When `ghost_read` is enabled, automatically mark the chat read after
+ * sending an outgoing message there.
+ */
+markReadAfterSend: boolean,
+/**
+ * Per-account Ghost Mode & Spoiler Chats overrides keyed by account slot.
+ */
+accountPrivacy: { [key in string]: AccountPrivacyProfile },
 /**
  * Keep messages the other side deleted (anti-delete).
  */
@@ -78,6 +89,14 @@ lazyAccounts: boolean,
  */
 showSeconds: boolean,
 /**
+ * Hide incoming messages from peers on Telegram's main block list.
+ */
+hideBlockedMessages: boolean,
+/**
+ * Also hide incoming replies that directly quote a blocked sender.
+ */
+hideBlockedReplies: boolean,
+/**
  * A Socks5 proxy every connection goes through, `host:port` (empty:
  * direct connection).
  */
@@ -93,7 +112,80 @@ systemVersion: string,
 /**
  * Custom MTProto `initConnection` app version (empty = crate version).
  */
-appVersion: string, };
+appVersion: string,
+/**
+ * Parallel chunk workers for media downloads/uploads:
+ * 0 = normal (4), 1 = fast (8), 2 = extreme (12).
+ */
+downloadBoost: number,
+/**
+ * Win32 capture protection: 0 = off, 1 = black (WDA_MONITOR), 2 = hidden (WDA_EXCLUDEFROMCAPTURE).
+ */
+captureProtection: number,
+/**
+ * Block automatic/background downloads of Windows executable/script extensions.
+ */
+blockDangerousAutoDownload: boolean,
+/**
+ * Block automatic/background downloads of archive formats (.zip, .7z, .rar, .iso, ...).
+ */
+blockArchiveAutoDownload: boolean,
+/**
+ * Built-in TG WS-Proxy (adapted from tg-ws-proxy-android).
+ */
+tgWsProxyEnabled: boolean,
+/**
+ * Optional custom `DC:IP` overrides for TG WS-Proxy (comma/newline separated).
+ */
+tgWsProxyDcMap: string,
+/**
+ * Multi-proxy list (`SOCKS5`, `MTProto`, `WebProxy`).
+ */
+proxies: Array<ProxyEntry>,
+/**
+ * Selected proxy ID from `proxies`.
+ */
+activeProxyId: string | null,
+/**
+ * Master switch for the multi-proxy list.
+ */
+proxyEnabled: boolean,
+/**
+ * Auto-switch to the fastest reachable proxy when connection stalls/fails.
+ */
+proxyRotationEnabled: boolean,
+/**
+ * Stall timeout (seconds) before triggering proxy auto-rotation (`5..=60`).
+ */
+proxyRotationTimeoutSec: number,
+/**
+ * Bypass Telegram proxy without overwriting saved config when system VPN is active.
+ */
+bypassProxyOnVpn: boolean,
+/**
+ * IP family strategy: 0 = Auto, 1 = IPv4 only, 2 = IPv6 only.
+ */
+ipStrategy: number,
+/**
+ * DNS-over-HTTPS provider: 0 = System, 1 = Auto, 2 = Cloudflare, 3 = Google, 4 = AdGuard, 5 = DNS.SB, 6 = Custom.
+ */
+dohProvider: number,
+/**
+ * Custom DoH JSON endpoint URL when `doh_provider == 6`.
+ */
+customDohUrl: string,
+/**
+ * URL-based proxy subscriptions (VLESS / Hysteria2 / SOCKS5 / MTProto / WebProxy).
+ */
+proxySubscriptions: Array<ProxySubscription>,
+/**
+ * Separate route for Telegram media/files (`same`, `direct`, `ws`, `proxy`).
+ */
+mediaRouteMode: string,
+/**
+ * Proxy ID used when `media_route_mode == "proxy"`.
+ */
+mediaProxyId: string | null, translationProvider: string, translationTargetLang: string, translationKeepMarkdown: boolean, translationDeeplKey: string, llmProvider: string, llmBaseUrl: string, llmModel: string, llmApiKeys: string, llmSystemPrompt: string, llmTemperatureTenths: number, autoTranslateChats: Array<number>, autoTranslateChatsBySlot: { [key in string]: Array<number> }, spoilerChatsBySlot: { [key in string]: Array<number> }, disableLinkPreviews: boolean, askBeforeSendingSticker: boolean, askBeforeSendingGif: boolean, voiceNoiseSuppression: boolean, voiceEchoCancellation: boolean, voiceAutoGain: boolean, voiceBitrateKbps: number, };
 
 /**
  * Approximate user activity inferred from local messages, read receipts, and
@@ -105,6 +197,8 @@ export type ApproxActivity = { at: number, source: string, chatTitle: string | n
  * One contact's birthday entry from `contacts.getBirthdays`.
  */
 export type BirthdayEntry = { peerId: number, name: string, photoId: string | null, day: number, month: number, year: number | null, };
+
+export type BotCallbackAnswer = { message: string | null, alert: boolean, url: string | null, };
 
 export type ChannelStatus = { joined: boolean, canPost: boolean, isPublic: boolean, username: string | null, isLocal: boolean, };
 
@@ -142,7 +236,11 @@ export type DialogRow = { id: number, kind: "user" | "saved" | "group" | "channe
 /**
  * ID of the last message, to tell whether an own one was read.
  */
-lastId: number, unread: number, pinned: boolean,
+lastId: number,
+/**
+ * Origin for account-side preview visibility. Older caches may lack it.
+ */
+lastSenderId?: number, lastReplySenderId?: number, unread: number, pinned: boolean,
 /**
  * Device-only pin order (unlimitedPins mode): 0 = not locally pinned.
  * The newest pin carries the highest number; the pinned block sorts
@@ -187,6 +285,8 @@ export type DiscussionInfo = { discussionPeerId: number, topMsgId: number, readI
 
 export type EditedText = { text: string, entities: Array<Entity>, };
 
+export type EffectiveConnectionSpec = { proxyUrl: string | null, useIpv6: boolean, obfuscatedTransport: boolean, paddedIntermediate: boolean, routeSig: string, };
+
 /**
  * One span of formatting or a link inside a message text.
  */
@@ -202,6 +302,10 @@ kind: string, offset: number, length: number,
  */
 target?: string, };
 
+export type EphemeralChatMessage = { id: number, peerId: number, senderId: number, topicId: number | null, anchorMessageId: number | null, sentAt: number, text: string, hasMedia: boolean, hasRichContent: boolean, };
+
+export type FeedPost = { peerId: number, peerTitle: string, peerPhotoId: string | null, isLocal: boolean, message: MessageRow, };
+
 /**
  * A chat folder, with the rules official clients use to fill it.
  */
@@ -214,6 +318,18 @@ include: Array<number>,
  * Chats explicitly pinned inside this folder (subset of `include`, in pin order).
  */
 pinnedPeers: Array<number>, exclude: Array<number>, };
+
+export type ForumCursor = { offsetDate: number, offsetId: number, offsetTopic: number, };
+
+export type ForumHistoryPage = { messages: Array<MessageRow>, nextBeforeId: number | null, };
+
+export type ForumPinsPage = { rows: Array<MessageRow>, total: number, nextBeforeId: number | null, };
+
+export type ForumSearchHit = { message: MessageRow, topicId: number, };
+
+export type ForumTopic = { id: number, title: string, iconColor: number, iconEmojiId: string | null, topMessageId: number, lastDate: number, readInboxMaxId: number, readOutboxMaxId: number, unread: number, pinned: boolean, closed: boolean, hidden: boolean, preview: string, };
+
+export type ForumTopicsPage = { topics: Array<ForumTopic>, deletedIds: Array<number>, next: ForumCursor | null, };
 
 /**
  * Outcome of a forward. `rows` are the messages that landed; `skipped` is
@@ -241,9 +357,20 @@ export type FoundMessage = { message: MessageRow, peer: PeerSummary, };
 export type GroupMemberRow = { id: number, username: string | null, firstName: string, lastName: string, isBot: boolean, isSelf: boolean, };
 
 /**
+ * One inline keyboard button under a bot message.
+ */
+export type InlineButton = { text: string,
+/**
+ * "callback", "url", "webApp", "switchInline", "copy", or "other".
+ */
+kind: string, data?: string | null, };
+
+/**
  * A contact's last recorded online status (AyuMode last-seen tracker).
  */
 export type LastSeen = { kind: string, at: number, };
+
+export type LinkedDiscussion = { id: number, title: string, photoId: string | null, };
 
 /**
  * A public channel followed locally without subscribing on Telegram.
@@ -341,9 +468,17 @@ fwdDate?: number,
 /**
  * Poll/quiz payload when `kind` is "poll"; stored as poll_json.
  */
-poll?: PollData | null, comments?: boolean, repliesCount?: number, invertMedia?: boolean, forwards?: number, };
+poll?: PollData | null, comments?: boolean, repliesCount?: number, invertMedia?: boolean, forwards?: number,
+/**
+ * Inline bot keyboard rows attached to the message, stored as reply_markup_json.
+ */
+inlineKeyboard?: Array<Array<InlineButton>> | null, richContent?: RichMessage | null, exportProtected?: boolean | null, topicId?: number | null, };
 
 export type MessageTechnicalDetails = { peerId: string, messageId: number, serverEditedAt: number | null, views: number | null, forwards: number | null, mimeType: string | null, dcId: number | null, stickerSetId: string | null, width: number | null, height: number | null, durationSeconds: number | null, sizeBytes: number | null, codec: string | null, bitrate: number | null, encoder: string | null, mediaKind: string, pollSummary: string | null, serviceDetail: string | null, cachedFileAvailable: boolean, };
+
+export type NetLogEntry = { id: number, tsMs: number, kind: string, method: string, target: string, status: number | null, durationMs: number, ok: boolean, detail: string, };
+
+export type NetStatus = { effectiveRoute: string, mediaRoute: string, vpnActive: boolean, vpnBypassed: boolean, bridgePort: number | null, activeProxyId: string | null, tgWsProxyEnabled: boolean, stallEvents: number, wsStats: TgWsProxyStats, };
 
 /**
  * What the profile panel shows about a chat.
@@ -372,17 +507,35 @@ media: Array<MediaCount>,
 /**
  * Official Telegram scam/fake flags on the matched user or channel.
  */
-telegramWarnings: TelegramPeerWarnings | null, };
+telegramWarnings: TelegramPeerWarnings | null,
+/**
+ * Linked supergroup that this account can resolve, for a broadcast channel.
+ */
+linkedDiscussion?: LinkedDiscussion,
+/**
+ * Identifiers and selected Telegram flags for the technical profile view.
+ */
+technical?: PeerTechnicalInfo, };
 
 /**
  * How a chat is presented: enough to draw its row in the list.
  */
 export type PeerSummary = { kind: "user" | "saved" | "group" | "channel", title: string, photoId: string | null, };
 
+export type PeerTechnicalInfo = { rawId: string, peerType: "user" | "chat" | "channel", flags: Array<string>, };
+
+export type PinOutcome = "ok" | "panic" | "invalid";
+
+export type PinVerifyResult = { outcome: PinOutcome, status: SecurityStatus, wipedSlots: Array<string>, failedSlots: Array<string>, };
+
 /**
  * Summary of pinned messages in a chat: total count and the newest pinned message.
  */
 export type PinnedSummary = { total: number, latest: MessageRow | null, };
+
+export type PluginRecord = { id: string, name: string, version: string, author: string, description: string, enabled: boolean, pinned: boolean, builtin: boolean, permissions: Array<string>, grantedPermissions: Array<string>, settings: Record<string, unknown>, crashStrikes: number, lastError: string | null, installedAt: number, source: string, };
+
+export type PluginRegistrySnapshot = { safeMode: boolean, plugins: Array<PluginRecord>, };
 
 /**
  * One answer of a poll, with its live result counters.
@@ -436,6 +589,16 @@ kind: "online" | "offline" | "recently" | "week" | "month" | "hidden",
  */
 at: number, };
 
+export type ProxyEntry = { id: string, label: string, kind: ProxyKind, host: string, port: number, username: string, password: string,
+/**
+ * MTProto hex/base64 secret, WebProxy secret, VLESS UUID, or Hysteria2 auth password.
+ */
+secret: string, sni: string, transport: string, path: string, wsHost: string, security: string, alpn: string, insecure: boolean, flow: string, subscriptionId: string | null, enabled: boolean, lastPingMs: number | null, lastCheckedAt: number | null, };
+
+export type ProxyKind = "socks5" | "mtproto" | "webProxy" | "tgWsProxy" | "vless" | "hysteria2";
+
+export type ProxySubscription = { id: string, name: string, url: string, userAgent: string, sendHwid: boolean, autoUpdateHours: number, lastUpdatedAt: number | null, lastError: string, uploadBytes: number | null, downloadBytes: number | null, totalBytes: number | null, expireAt: number | null, nodeCount: number, };
+
 /**
  * Compact reply/quote preview for a message in the local cache: carries only
  * the header/snippet columns needed to render a quote bar without loading
@@ -482,6 +645,16 @@ export type RefreshLocalChannelsResult = { refreshed: number, newMessages: numbe
  */
 export type Revision = { text: string, entities: Array<Entity>, date: number, savedAt: number, };
 
+export type RichBlockStyle = "paragraph" | "heading" | "quote" | "code";
+
+export type RichDocument = { id: string, name: string, size: number, caption: Array<RichInline>, };
+
+export type RichInline = { "kind": "text", text: string, entities: Array<Entity>, } | { "kind": "button", button: InlineButton, };
+
+export type RichMessage = { rtl: boolean, partial?: boolean, blocks: Array<RichMessageBlock>, };
+
+export type RichMessageBlock = { "kind": "text", style: RichBlockStyle, content: Array<RichInline>, } | { "kind": "divider" } | { "kind": "buttons", buttons: Array<InlineButton>, } | { "kind": "document", document: RichDocument, } | { "kind": "list", ordered: boolean, start: number, items: Array<Array<RichMessageBlock>>, } | { "kind": "details", title: Array<RichInline>, open: boolean, blocks: Array<RichMessageBlock>, } | { "kind": "unsupported" };
+
 export type RoundVideoReport = { platform: string, confidence: string, majorBrand: string | null, encoder: string | null, fileName: string, fileSize: number, note: string, };
 
 export type RoundWindowCommand = { command: string, value: number | null, };
@@ -494,12 +667,22 @@ export type ScamRegistryMatch = { userId: string, sourceId: string, evidenceUrl:
 
 export type ScamRegistryStatus = { entryCount: number, updatedAt: number | null, };
 
+export type SecurityStatus = { hasPin: boolean, hasPanicPin: boolean, revealed: boolean, hiddenSlots: Array<string>, safeSlot: string | null, autoHideTimeoutSec: number, hideNotifications: boolean, hideSettingsWhenMasked: boolean, };
+
 /**
  * Active Telegram authorization metadata for the current session.
  */
 export type SessionDeviceInfo = { deviceModel: string, platform: string, systemVersion: string, appName: string, appVersion: string, country: string, };
 
 export type TelegramPeerWarnings = { scam: boolean, fake: boolean, };
+
+export type TextFilePreview = { text: string, truncated: boolean, totalBytes: number, ext: string, };
+
+export type TgWsProxyStats = { activeTunnels: number, wsConnections: number, tcpFallbacks: number, bytesUp: number, bytesDown: number, lastDc: number, lastError: string, };
+
+export type TranslatedMessage = { text: string, entities: Array<Entity>, provider: string, targetLang: string, fromCache: boolean, };
+
+export type TranslatedPoll = { question: string, answers: Array<string>, solution: string, provider: string, targetLang: string, };
 
 /**
  * Sent to the frontend as the rejection value of a command.
@@ -517,7 +700,11 @@ export type UiEvent = { "type": "message", message: MessageRow,
 /**
  * Enough to show a chat that is not in the list yet.
  */
-peer: PeerSummary, } | { "type": "edited", message: MessageRow, } | { "type": "deleted", peerId: number | null, ids: Array<number>, } | { "type": "connection", online: boolean, } | { "type": "readOutbox", peerId: number, maxId: number, source: ReadOutboxSource, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "dialogPinned", peerId: number, pinned: boolean, } | { "type": "pinnedDialogs", order: Array<number>, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, } | { "type": "forwards", peerId: number, id: number, forwards: number, };
+peer: PeerSummary, topicId?: number,
+/**
+ * Local visibility projection. The full message still goes to history.
+ */
+hiddenByBlockList?: boolean, } | { "type": "edited", message: MessageRow, } | { "type": "blockedPeers", peers: Array<number>, revision: number, ready: boolean, } | { "type": "ephemeralMessage", message: EphemeralChatMessage, edited: boolean, } | { "type": "ephemeralMessagesDeleted", peerId: number, ids: Array<number>, } | { "type": "forumTopicsChanged", peerId: number, topicIds: Array<number>, } | { "type": "deleted", peerId: number | null, ids: Array<number>, } | { "type": "connection", online: boolean, } | { "type": "outgoingQueue", peerId: number, messages: Array<MessageRow>, topicId: number | null, } | { "type": "readOutbox", peerId: number, maxId: number, source: ReadOutboxSource, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, topicId?: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "dialogPinned", peerId: number, pinned: boolean, } | { "type": "pinnedDialogs", order: Array<number>, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, } | { "type": "forwards", peerId: number, id: number, forwards: number, };
 
 /**
  * One live event, tagged with the account (slot) it belongs to. The window

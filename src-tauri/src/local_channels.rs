@@ -19,6 +19,7 @@ use crate::tg::{Handles, Telegram};
 
 const SOFT_WARNING_THRESHOLD: usize = 30;
 const STAGGER_MS: u64 = 800;
+const LOCAL_CHANNEL_LIVE_CAP: usize = 5000;
 
 static REFRESH_LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
@@ -303,14 +304,16 @@ pub async fn refresh_local_channels(
 
         let mut active_hash = row.access_hash;
         let mut updated_hash = None;
+        let mut resolved_meta: Option<(String, Option<i64>)> = None;
 
         let res = match fetch_channel_history(&handles, bare, active_hash).await {
             Ok(m) => Ok(m),
             Err(err) if is_stale_channel_err(&err) => {
                 match resolve_public_channel(&handles, &row.username).await {
-                    Ok((_, new_hash, _, _, _)) => {
+                    Ok((_, new_hash, _, new_title, new_photo_id)) => {
                         active_hash = new_hash;
                         updated_hash = Some(new_hash);
+                        resolved_meta = Some((new_title, new_photo_id));
                         fetch_channel_history(&handles, bare, active_hash).await
                     }
                     Err(e) => {
@@ -344,6 +347,20 @@ pub async fn refresh_local_channels(
             tl::enums::messages::Messages::NotModified(_) => continue,
         };
 
+        let channel_meta = raw_chats
+            .iter()
+            .find_map(|c| match c {
+                tl::enums::Chat::Channel(ch) if ch.id == bare => {
+                    let photo_id = match &ch.photo {
+                        tl::enums::ChatPhoto::Photo(p) => Some(p.photo_id),
+                        tl::enums::ChatPhoto::Empty => None,
+                    };
+                    Some((ch.title.clone(), photo_id))
+                }
+                _ => None,
+            })
+            .or(resolved_meta);
+
         chats::cache_raw_peers(&handles, &users, &raw_chats).await;
         let peers = chats::peer_lookup_maps(&users, &raw_chats);
         let rows: Vec<cache::MessageRow> = raw_messages
@@ -365,15 +382,22 @@ pub async fn refresh_local_channels(
         let last_date = newest.map_or(row.last_date, |m| m.date);
 
         let unread_delta = chats::with_db(&handles.db, |conn| {
-            cache::save_messages(conn, &rows)?;
-            cache::update_local_channel_sync(
-                conn,
+            let tx = conn.transaction()?;
+            cache::save_messages_inner(&tx, &rows)?;
+            cache::trim_live_messages(&tx, row.peer_id, LOCAL_CHANNEL_LIVE_CAP)?;
+            let delta = cache::update_local_channel_sync_in_tx(
+                &tx,
                 row.peer_id,
                 updated_hash,
+                channel_meta
+                    .as_ref()
+                    .map(|(title, photo_id)| (title.as_str(), *photo_id)),
                 &msg_ids,
                 &last_text,
                 last_date,
-            )
+            )?;
+            tx.commit()?;
+            Ok(delta)
         })?;
 
         refreshed += 1;

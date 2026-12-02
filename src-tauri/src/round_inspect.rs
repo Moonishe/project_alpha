@@ -32,20 +32,43 @@ pub async fn inspect_round_video(
     peer_id: i64,
     message_id: i32,
 ) -> Result<RoundVideoReport, String> {
-    let path_str = chats::message_file(tg, slot, peer_id, message_id, |_| {})
-        .await
-        .map_err(|e| e.message)?;
-
-    let cached_name = match crate::actions::handles_for_action(tg, slot).await {
+    let cached = match crate::actions::handles_for_action(tg, slot).await {
         Ok(handles) => chats::with_db(&handles.db, |conn| {
             cache::get_message_checked(conn, peer_id, message_id)
         })
         .ok()
-        .flatten()
-        .map(|m| m.file_name)
-        .unwrap_or_default(),
-        Err(_) => String::new(),
+        .flatten(),
+        Err(_) => None,
     };
+
+    let cached_name = cached
+        .as_ref()
+        .map(|m| m.file_name.clone())
+        .unwrap_or_default();
+
+    if let Some(local_path) = cached
+        .and_then(|m| m.media_path)
+        .filter(|p| !p.is_empty())
+    {
+        let local_name = cached_name.clone();
+        let existing = tokio::task::spawn_blocking(move || {
+            let path = Path::new(&local_path);
+            if path.is_file() {
+                Some(inspect_cached_file_sync(path, local_name))
+            } else {
+                None
+            }
+        })
+        .await
+        .map_err(|e| format!("inspect task failed: {e}"))?;
+        if let Some(report) = existing {
+            return report;
+        }
+    }
+
+    let path_str = chats::message_file(tg, slot, peer_id, message_id, |_| {})
+        .await
+        .map_err(|e| e.message)?;
 
     tokio::task::spawn_blocking(move || inspect_cached_file_sync(Path::new(&path_str), cached_name))
         .await
@@ -212,25 +235,32 @@ fn extract_major_brand(head: &[u8]) -> Option<String> {
 }
 
 fn find_encoder_string(bytes: &[u8]) -> Option<String> {
-    const SIGNATURES: &[&str] = &[
-        "Core Media",
-        "Apple",
-        "libstagefright",
-        "c2.android",
-        "MediaCodec",
-        "Lavf",
-        "Lavc",
-        "FFmpeg",
+    const SIGNATURES: &[&[u8]] = &[
+        b"Core Media",
+        b"Apple",
+        b"libstagefright",
+        b"c2.android",
+        b"MediaCodec",
+        b"Lavf",
+        b"Lavc",
+        b"FFmpeg",
     ];
-    let text = String::from_utf8_lossy(bytes);
-    for sig in SIGNATURES {
-        if let Some(idx) = text.to_ascii_lowercase().find(&sig.to_ascii_lowercase()) {
-            let slice = &text[idx..];
-            let end = slice
-                .find(|c: char| c.is_control() || c == '\0')
+    for &sig in SIGNATURES {
+        if let Some(idx) = bytes
+            .windows(sig.len())
+            .position(|w| w.eq_ignore_ascii_case(sig))
+        {
+            let slice = &bytes[idx..];
+            let raw_end = slice
+                .iter()
+                .position(|&b| b.is_ascii_control())
                 .unwrap_or(slice.len())
                 .min(48);
-            let matched = slice[..end].trim().to_owned();
+            let decoded = String::from_utf8_lossy(&slice[..raw_end]);
+            let end = decoded
+                .find(|c: char| c.is_control())
+                .unwrap_or(decoded.len());
+            let matched = decoded[..end].trim().to_owned();
             if !matched.is_empty() {
                 return Some(matched);
             }
@@ -296,5 +326,18 @@ mod tests {
         assert_eq!(report.file_size, bytes.len() as i64);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_encoder_string_handles_non_utf8_and_multibyte_at_limit() {
+        // Place invalid/multibyte UTF-8 bytes straddling byte offset 48 after "Lavf".
+        let mut head = b"\x00\x00\x00\x18ftypisom".to_vec();
+        head.extend_from_slice(b"Lavf");
+        head.extend_from_slice(&[b'x'; 43]); // 47 bytes so far
+        head.extend_from_slice(&[0xFF, 0xFE, 0xF0, 0x9F, 0x98, 0x80]); // straddles 48
+        let report = inspect_bytes(&head, &[], "round_utf8.mp4".into(), head.len() as i64);
+        assert_eq!(report.platform, "Desktop/FFmpeg");
+        assert_eq!(report.confidence, "high");
+        assert!(report.encoder.as_deref().is_some_and(|e| e.starts_with("Lavf")));
     }
 }

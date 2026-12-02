@@ -562,20 +562,16 @@ impl Encrypted {
     /// because the stored update might need to reference the request, which
     /// must not have been dropped yet.
     fn store_own_updates(&mut self, msg_id: MsgId, body: &[u8]) {
-        match u32::from_bytes(body) {
-            Ok(body_id) => {
-                if UPDATE_IDS.contains(&body_id) {
-                    self.deserialization.push(Deserialization::OwnUpdate {
-                        msg_id,
-                        update: body.to_vec(),
-                    });
-                }
-            }
-            Err(_err) => {
-                // Failing is fine, it likely means the update was bad and eventually there will
-                // be a gap to fill.
-            }
-        }
+        let updates = match u32::from_bytes(body) {
+            Ok(id) if UPDATE_IDS.contains(&id) => body,
+            // The sole field of payments.paymentResult is a boxed Updates.
+            Ok(tl::types::payments::PaymentResult::CONSTRUCTOR_ID) => &body[4..],
+            _ => return,
+        };
+        self.deserialization.push(Deserialization::OwnUpdate {
+            msg_id,
+            update: updates.to_vec(),
+        });
     }
 
     /// **[Acknowledgment of Receipt]**
@@ -1632,5 +1628,20 @@ mod tests {
         // correct_time_offset subtracts the wall clock at correction time, so
         // the result is ~1000 (tolerance covers a second ticking over).
         assert!((mtproto.time_offset() - 1000).abs() <= 2);
+    }
+
+    #[test]
+    fn payment_result_feeds_inner_updates_to_the_update_stream() {
+        let mut mtproto = Encrypted::build().finish(auth_key());
+        let updates = tl::enums::Updates::TooLong;
+        let body = tl::enums::payments::PaymentResult::Result(
+            tl::types::payments::PaymentResult { updates: updates.clone() },
+        )
+        .to_bytes();
+        let msg_id = MsgId(4);
+        mtproto.store_own_updates(msg_id, &body);
+        assert!(matches!(&mtproto.deserialization[..], [
+            Deserialization::OwnUpdate { msg_id: seen, update }
+        ] if *seen == msg_id && *update == updates.to_bytes()));
     }
 }
