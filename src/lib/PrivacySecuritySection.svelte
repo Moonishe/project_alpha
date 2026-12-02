@@ -9,11 +9,15 @@
     type SecurityStatus,
   } from "./ipc";
 
+  import { sanitizeDisplayLabel } from "./textSanitize";
+
   let {
     privacy,
     accounts = [],
     activeSlot = "",
     securityStatus = null,
+    section = "all",
+    embedded = false,
     onprivacyUpdated,
     onsecurityUpdated,
   }: {
@@ -21,9 +25,17 @@
     accounts?: AccountInfo[];
     activeSlot?: string;
     securityStatus?: SecurityStatus | null;
+    section?: "all" | "ghost" | "security";
+    embedded?: boolean;
     onprivacyUpdated?: (next: AppSettings) => void;
     onsecurityUpdated?: (status: SecurityStatus, meta?: { wipedSlots?: string[] }) => void;
   } = $props();
+
+  function formatAccountLabel(acc: AccountInfo): string {
+    const raw = acc.name || acc.username || acc.slot;
+    const clean = sanitizeDisplayLabel(raw) || (acc.username ? `@${acc.username}` : `Слот ${acc.slot}`);
+    return clean;
+  }
 
   let selectedSlot = $state("");
   let profileDraft = $state<AccountPrivacyProfile>({
@@ -70,7 +82,7 @@
   const availableSlots = $derived.by(() => {
     const map = new Map<string, string>();
     for (const acc of accounts) {
-      map.set(acc.slot, acc.name || acc.username || acc.slot);
+      map.set(acc.slot, formatAccountLabel(acc));
     }
     if (activeSlot && !map.has(activeSlot)) {
       map.set(activeSlot, `Текущий слот (${activeSlot})`);
@@ -328,302 +340,326 @@
   });
 </script>
 
-<div class="stage-section">
-  <h3 class="group-title">Профили Ghost Мода по аккаунтам</h3>
-  <div class="card-group sec-card">
-    {#if availableSlots.length > 0}
-      <div class="sec-row">
-        <div class="sec-copy">
-          <span class="sec-title">Аккаунт</span>
-          <span class="sec-note">
-            {isOverridden
-              ? `Индивидуальный профиль · Спойлер-чатов: ${spoilerCount}`
-              : spoilerCount > 0
-                ? `Общие настройки Ghost Мода · Спойлер-чатов: ${spoilerCount}`
-                : "Использует общие настройки Ghost Мода"}
-          </span>
-        </div>
-        <div class="sec-inline">
-          <select class="os-select" bind:value={selectedSlot} aria-label="Выбор аккаунта для Ghost-профиля">
-            {#each availableSlots as item (item.slot)}
-              <option value={item.slot}>{item.label}</option>
-            {/each}
-          </select>
-          {#if isOverridden}
-            <button type="button" class="ghost" disabled={profileBusy} onclick={resetProfile}>
-              Сбросить
-            </button>
-          {/if}
-        </div>
-      </div>
-
-      <div class="pref-grid-2">
-        <label class="pref-row compact">
-          <span class="pref-copy"><span class="pref-title">Профиль: не отправлять прочтения</span></span>
-          <input
-            type="checkbox"
-            class="sr-only-input"
-            checked={profileDraft.ghostRead}
-            disabled={profileBusy}
-            onchange={(e) => updateField("ghostRead", e.currentTarget.checked)}
-          />
-          <span class="os-switch" class:on={profileDraft.ghostRead} aria-hidden="true"></span>
-        </label>
-        <label class="pref-row compact">
-          <span class="pref-copy">
-            <span class="pref-title">Профиль: читать после отправки</span>
-            <span class="pref-note">Отправляет прочтение только после ответа в чат</span>
-          </span>
-          <input
-            type="checkbox"
-            class="sr-only-input"
-            checked={profileDraft.markReadAfterSend}
-            disabled={profileBusy}
-            onchange={(e) => updateField("markReadAfterSend", e.currentTarget.checked)}
-          />
-          <span class="os-switch" class:on={profileDraft.markReadAfterSend} aria-hidden="true"></span>
-        </label>
-        <label class="pref-row compact">
-          <span class="pref-copy"><span class="pref-title">Профиль: скрывать «печатает…»</span></span>
-          <input
-            type="checkbox"
-            class="sr-only-input"
-            checked={profileDraft.ghostTyping}
-            disabled={profileBusy}
-            onchange={(e) => updateField("ghostTyping", e.currentTarget.checked)}
-          />
-          <span class="os-switch" class:on={profileDraft.ghostTyping} aria-hidden="true"></span>
-        </label>
-        <label class="pref-row compact">
-          <span class="pref-copy"><span class="pref-title">Профиль: не показывать онлайн</span></span>
-          <input
-            type="checkbox"
-            class="sr-only-input"
-            checked={profileDraft.ghostOnline}
-            disabled={profileBusy}
-            onchange={(e) => updateField("ghostOnline", e.currentTarget.checked)}
-          />
-          <span class="os-switch" class:on={profileDraft.ghostOnline} aria-hidden="true"></span>
-        </label>
-        <label class="pref-row compact">
-          <span class="pref-copy"><span class="pref-title">Профиль: сохранять удалённые (Anti-Delete)</span></span>
-          <input
-            type="checkbox"
-            class="sr-only-input"
-            checked={profileDraft.saveDeleted}
-            disabled={profileBusy}
-            onchange={(e) => updateField("saveDeleted", e.currentTarget.checked)}
-          />
-          <span class="os-switch" class:on={profileDraft.saveDeleted} aria-hidden="true"></span>
-        </label>
-        <label class="pref-row compact">
-          <span class="pref-copy"><span class="pref-title">Профиль: сохранять TTL медиа</span></span>
-          <input
-            type="checkbox"
-            class="sr-only-input"
-            checked={profileDraft.saveTtl}
-            disabled={profileBusy}
-            onchange={(e) => updateField("saveTtl", e.currentTarget.checked)}
-          />
-          <span class="os-switch" class:on={profileDraft.saveTtl} aria-hidden="true"></span>
-        </label>
-        <label class="pref-row compact">
-          <span class="pref-copy"><span class="pref-title">Профиль: кэшировать удалённые чаты</span></span>
-          <input
-            type="checkbox"
-            class="sr-only-input"
-            checked={profileDraft.cacheRemovedChats}
-            disabled={profileBusy}
-            onchange={(e) => updateField("cacheRemovedChats", e.currentTarget.checked)}
-          />
-          <span class="os-switch" class:on={profileDraft.cacheRemovedChats} aria-hidden="true"></span>
-        </label>
-      </div>
-      {#if profileError}
-        <p class="sec-err">{profileError}</p>
-      {/if}
-    {:else}
-      <div class="sec-note">Нет доступных слотов аккаунтов.</div>
-    {/if}
-  </div>
-</div>
-
-<div class="stage-section">
-  <h3 class="group-title">Скрытые аккаунты и Rust Panic PIN</h3>
-  <div class="card-group sec-card">
+{#snippet ghostBody()}
+  {#if availableSlots.length > 0}
     <div class="sec-row">
       <div class="sec-copy">
-        <span class="sec-title">
-          {secStatus?.hasPin ? "Rust PIN активен (PBKDF2-SHA256)" : "Rust PIN не задан"}
-        </span>
+        <span class="sec-title">Аккаунт</span>
         <span class="sec-note">
-          {#if secStatus?.hasPin}
-            {secStatus.revealed
-              ? `Скрытые аккаунты раскрыты (${secStatus.hiddenSlots.length})`
-              : "Удерживайте заголовок списка чатов 3 сек. для раскрытия или Panic PIN"}
-          {:else}
-            Задайте PIN (4–32 символа), чтобы скрывать выбранные аккаунты из списка, трея и уведомлений
-          {/if}
+          {isOverridden
+            ? `Индивидуальный профиль · Спойлер-чатов: ${spoilerCount}`
+            : spoilerCount > 0
+              ? `Общие настройки Ghost Мода · Спойлер-чатов: ${spoilerCount}`
+              : "Использует общие настройки Ghost Мода"}
         </span>
       </div>
-      {#if secStatus?.hasPin && secStatus.revealed}
-        <button type="button" class="ghost" disabled={secBusy} onclick={handleLockHidden}>
-          Скрыть сейчас
-        </button>
-      {/if}
+      <div class="sec-inline">
+        <select class="os-select" bind:value={selectedSlot} aria-label="Выбор аккаунта для Ghost-профиля">
+          {#each availableSlots as item (item.slot)}
+            <option value={item.slot}>{item.label}</option>
+          {/each}
+        </select>
+        {#if isOverridden}
+          <button type="button" class="ghost" disabled={profileBusy} onclick={resetProfile}>
+            Сбросить
+          </button>
+        {/if}
+      </div>
     </div>
 
-    {#if secStatus?.hasPin && !secStatus.revealed}
+    <div class="pref-grid-2">
+      <label class="pref-row compact">
+        <span class="pref-copy"><span class="pref-title">Не отправлять прочтения</span></span>
+        <input
+          type="checkbox"
+          class="sr-only-input"
+          checked={profileDraft.ghostRead}
+          disabled={profileBusy}
+          onchange={(e) => updateField("ghostRead", e.currentTarget.checked)}
+        />
+        <span class="os-switch" class:on={profileDraft.ghostRead} aria-hidden="true"></span>
+      </label>
+      <label class="pref-row compact">
+        <span class="pref-copy">
+          <span class="pref-title">Читать после отправки</span>
+          <span class="pref-note">Отправляет прочтение только после ответа в чат</span>
+        </span>
+        <input
+          type="checkbox"
+          class="sr-only-input"
+          checked={profileDraft.markReadAfterSend}
+          disabled={profileBusy}
+          onchange={(e) => updateField("markReadAfterSend", e.currentTarget.checked)}
+        />
+        <span class="os-switch" class:on={profileDraft.markReadAfterSend} aria-hidden="true"></span>
+      </label>
+      <label class="pref-row compact">
+        <span class="pref-copy"><span class="pref-title">Скрывать «печатает…»</span></span>
+        <input
+          type="checkbox"
+          class="sr-only-input"
+          checked={profileDraft.ghostTyping}
+          disabled={profileBusy}
+          onchange={(e) => updateField("ghostTyping", e.currentTarget.checked)}
+        />
+        <span class="os-switch" class:on={profileDraft.ghostTyping} aria-hidden="true"></span>
+      </label>
+      <label class="pref-row compact">
+        <span class="pref-copy"><span class="pref-title">Не показывать онлайн</span></span>
+        <input
+          type="checkbox"
+          class="sr-only-input"
+          checked={profileDraft.ghostOnline}
+          disabled={profileBusy}
+          onchange={(e) => updateField("ghostOnline", e.currentTarget.checked)}
+        />
+        <span class="os-switch" class:on={profileDraft.ghostOnline} aria-hidden="true"></span>
+      </label>
+      <label class="pref-row compact">
+        <span class="pref-copy"><span class="pref-title">Сохранять удалённые (Anti-Delete)</span></span>
+        <input
+          type="checkbox"
+          class="sr-only-input"
+          checked={profileDraft.saveDeleted}
+          disabled={profileBusy}
+          onchange={(e) => updateField("saveDeleted", e.currentTarget.checked)}
+        />
+        <span class="os-switch" class:on={profileDraft.saveDeleted} aria-hidden="true"></span>
+      </label>
+      <label class="pref-row compact">
+        <span class="pref-copy"><span class="pref-title">Сохранять TTL медиа</span></span>
+        <input
+          type="checkbox"
+          class="sr-only-input"
+          checked={profileDraft.saveTtl}
+          disabled={profileBusy}
+          onchange={(e) => updateField("saveTtl", e.currentTarget.checked)}
+        />
+        <span class="os-switch" class:on={profileDraft.saveTtl} aria-hidden="true"></span>
+      </label>
+      <label class="pref-row compact">
+        <span class="pref-copy"><span class="pref-title">Кэшировать удалённые чаты</span></span>
+        <input
+          type="checkbox"
+          class="sr-only-input"
+          checked={profileDraft.cacheRemovedChats}
+          disabled={profileBusy}
+          onchange={(e) => updateField("cacheRemovedChats", e.currentTarget.checked)}
+        />
+        <span class="os-switch" class:on={profileDraft.cacheRemovedChats} aria-hidden="true"></span>
+      </label>
+    </div>
+    {#if profileError}
+      <p class="sec-err">{profileError}</p>
+    {/if}
+  {:else}
+    <div class="sec-note">Нет доступных слотов аккаунтов.</div>
+  {/if}
+{/snippet}
+
+{#snippet securityBody()}
+  <div class="sec-row">
+    <div class="sec-copy">
+      <span class="sec-title">
+        {secStatus?.hasPin ? "Rust PIN активен (PBKDF2-SHA256)" : "Rust PIN не задан"}
+      </span>
+      <span class="sec-note">
+        {#if secStatus?.hasPin}
+          {secStatus.revealed
+            ? `Скрытые аккаунты раскрыты (${secStatus.hiddenSlots.length})`
+            : "Удерживайте заголовок списка чатов 3 сек. для раскрытия или Panic PIN"}
+        {:else}
+          Задайте PIN (4–32 символа), чтобы скрывать выбранные аккаунты из списка, трея и уведомлений
+        {/if}
+      </span>
+    </div>
+    {#if secStatus?.hasPin && secStatus.revealed}
+      <button type="button" class="ghost" disabled={secBusy} onclick={handleLockHidden}>
+        Скрыть сейчас
+      </button>
+    {/if}
+  </div>
+
+  {#if secStatus?.hasPin && !secStatus.revealed}
+    <div class="sec-inline">
+      <input
+        class="os-input"
+        type="password"
+        bind:value={unlockPinInput}
+        placeholder="Введите PIN для управления скрытыми аккаунтами"
+        onkeydown={(e) => e.key === "Enter" && handleVerifyUnlock()}
+      />
+      <button type="button" class="ghost" disabled={secBusy || !unlockPinInput.trim()} onclick={handleVerifyUnlock}>
+        Открыть
+      </button>
+    </div>
+  {/if}
+
+  <div class="pref-grid-2">
+    {#if secStatus?.hasPin}
+      <label class="pref-stack">
+        <span class="sec-title">Текущий PIN</span>
+        <input
+          class="os-input"
+          type="password"
+          autocomplete="current-password"
+          bind:value={currentPinInput}
+          placeholder="••••"
+        />
+      </label>
+    {/if}
+    <label class="pref-stack">
+      <span class="sec-title">{secStatus?.hasPin ? "Новый PIN" : "Задать PIN"}</span>
       <div class="sec-inline">
         <input
           class="os-input"
           type="password"
-          bind:value={unlockPinInput}
-          placeholder="Введите PIN для управления скрытыми аккаунтами"
-          onkeydown={(e) => e.key === "Enter" && handleVerifyUnlock()}
+          autocomplete="new-password"
+          bind:value={newPinInput}
+          placeholder="4–32 символа"
         />
-        <button type="button" class="ghost" disabled={secBusy || !unlockPinInput.trim()} onclick={handleVerifyUnlock}>
-          Открыть
+        <button type="button" class="ghost" disabled={secBusy || newPinInput.trim().length < 4} onclick={handleSetPin}>
+          {secStatus?.hasPin ? "Сменить" : "Сохранить"}
         </button>
       </div>
-    {/if}
-
-    <div class="pref-grid-2">
-      {#if secStatus?.hasPin}
-        <label class="pref-stack">
-          <span class="sec-title">Текущий PIN</span>
-          <input
-            class="os-input"
-            type="password"
-            autocomplete="current-password"
-            bind:value={currentPinInput}
-            placeholder="••••"
-          />
-        </label>
-      {/if}
-      <label class="pref-stack">
-        <span class="sec-title">{secStatus?.hasPin ? "Новый PIN" : "Задать PIN"}</span>
-        <div class="sec-inline">
-          <input
-            class="os-input"
-            type="password"
-            autocomplete="new-password"
-            bind:value={newPinInput}
-            placeholder="4–32 символа"
-          />
-          <button type="button" class="ghost" disabled={secBusy || newPinInput.trim().length < 4} onclick={handleSetPin}>
-            {secStatus?.hasPin ? "Сменить" : "Сохранить"}
-          </button>
-        </div>
-      </label>
-      <label class="pref-stack">
-        <span class="sec-title">
-          Точечный Panic PIN {secStatus?.hasPanicPin ? "(настроен)" : "(опционально)"}
-        </span>
-        <div class="sec-inline">
-          <input
-            class="os-input"
-            type="password"
-            autocomplete="new-password"
-            bind:value={panicPinInput}
-            placeholder="Выйти из скрытых и перейти в safe слот"
-          />
-          <button type="button" class="ghost" disabled={secBusy || panicPinInput.trim().length < 4} onclick={() => handleSetPanicPin(false)}>
-            Задать
-          </button>
-          {#if secStatus?.hasPanicPin}
-            <button type="button" class="ghost danger" disabled={secBusy} onclick={() => handleSetPanicPin(true)}>
-              Сброс
-            </button>
-          {/if}
-        </div>
-      </label>
-    </div>
-
-    {#if secStatus?.hasPin && currentPinInput.trim().length >= 4}
+    </label>
+    <label class="pref-stack">
+      <span class="sec-title">
+        Точечный Panic PIN {secStatus?.hasPanicPin ? "(настроен)" : "(опционально)"}
+      </span>
       <div class="sec-inline">
-        <button type="button" class="ghost danger" disabled={secBusy} onclick={handleClearPin}>
-          Удалить Rust PIN и Panic PIN
+        <input
+          class="os-input"
+          type="password"
+          autocomplete="new-password"
+          bind:value={panicPinInput}
+          placeholder="Выйти из скрытых и перейти в safe слот"
+        />
+        <button type="button" class="ghost" disabled={secBusy || panicPinInput.trim().length < 4} onclick={() => handleSetPanicPin(false)}>
+          Задать
+        </button>
+        {#if secStatus?.hasPanicPin}
+          <button type="button" class="ghost danger" disabled={secBusy} onclick={() => handleSetPanicPin(true)}>
+            Сброс
+          </button>
+        {/if}
+      </div>
+    </label>
+  </div>
+
+  {#if secStatus?.hasPin && currentPinInput.trim().length >= 4}
+    <div class="sec-inline">
+      <button type="button" class="ghost danger" disabled={secBusy} onclick={handleClearPin}>
+        Удалить Rust PIN и Panic PIN
+      </button>
+    </div>
+  {/if}
+
+  {#if canManageHidden}
+    <div class="sec-sub">
+      <div class="sec-title">Какие аккаунты скрывать</div>
+      {#if accounts.length > 0}
+        <div class="sec-slots">
+          {#each accounts as acc (acc.slot)}
+            {@const label = formatAccountLabel(acc)}
+            <label class="sec-check" title={acc.name || acc.username || acc.slot}>
+              <input
+                type="checkbox"
+                checked={hiddenDraft.includes(acc.slot)}
+                onchange={(e) => toggleHiddenSlot(acc.slot, e.currentTarget.checked)}
+              />
+              <span>{label}</span>
+            </label>
+          {/each}
+        </div>
+      {:else}
+        <div class="sec-note">Раскройте аккаунты или войдите в слот, чтобы выбрать скрываемые.</div>
+      {/if}
+
+      <div class="pref-grid-2">
+        <label class="pref-stack">
+          <span class="sec-title">Безопасный слот при Panic PIN</span>
+          <select class="os-select" bind:value={safeSlotDraft}>
+            <option value="">Первый доступный</option>
+            {#each accounts.filter((a) => !hiddenDraft.includes(a.slot)) as acc (acc.slot)}
+              <option value={acc.slot}>{formatAccountLabel(acc)}</option>
+            {/each}
+          </select>
+        </label>
+        <label class="pref-stack">
+          <span class="sec-title">Авто-скрытие после анлока</span>
+          <select class="os-select" value={String(autoHideDraft)} onchange={(e) => (autoHideDraft = Number(e.currentTarget.value))}>
+            <option value="0">Выключено</option>
+            <option value="60">1 минута</option>
+            <option value="120">2 минуты</option>
+            <option value="300">5 минут</option>
+            <option value="900">15 минут</option>
+          </select>
+        </label>
+      </div>
+
+      <label class="pref-row compact">
+        <span class="pref-copy"><span class="pref-title">Глушить системные уведомления скрытых аккаунтов</span></span>
+        <input type="checkbox" class="sr-only-input" bind:checked={hideNotificationsDraft} />
+        <span class="os-switch" class:on={hideNotificationsDraft} aria-hidden="true"></span>
+      </label>
+      <label class="pref-row compact">
+        <span class="pref-copy"><span class="pref-title">Скрывать список слотов, пока не введён PIN</span></span>
+        <input type="checkbox" class="sr-only-input" bind:checked={hideSettingsDraft} />
+        <span class="os-switch" class:on={hideSettingsDraft} aria-hidden="true"></span>
+      </label>
+
+      <div class="sec-inline">
+        <button type="button" class="ghost" disabled={secBusy} onclick={saveHiddenConfig}>
+          Сохранить конфигурацию скрытия
         </button>
       </div>
-    {/if}
+    </div>
+  {/if}
 
-    {#if canManageHidden}
-      <div class="sec-sub">
-        <div class="sec-title">Какие аккаунты скрывать</div>
-        {#if accounts.length > 0}
-          <div class="sec-slots">
-            {#each accounts as acc (acc.slot)}
-              <label class="sec-check">
-                <input
-                  type="checkbox"
-                  checked={hiddenDraft.includes(acc.slot)}
-                  onchange={(e) => toggleHiddenSlot(acc.slot, e.currentTarget.checked)}
-                />
-                <span>{acc.name || acc.username || acc.slot}</span>
-              </label>
-            {/each}
-          </div>
-        {:else}
-          <div class="sec-note">Раскройте аккаунты или войдите в слот, чтобы выбрать скрываемые.</div>
-        {/if}
+  {#if secError}
+    <p class="sec-err">{secError}</p>
+  {/if}
+  {#if secNotice}
+    <p class="sec-ok">{secNotice}</p>
+  {/if}
+{/snippet}
 
-        <div class="pref-grid-2">
-          <label class="pref-stack">
-            <span class="sec-title">Безопасный слот при Panic PIN</span>
-            <select class="os-select" bind:value={safeSlotDraft}>
-              <option value="">Первый доступный</option>
-              {#each accounts.filter((a) => !hiddenDraft.includes(a.slot)) as acc (acc.slot)}
-                <option value={acc.slot}>{acc.name || acc.username || acc.slot}</option>
-              {/each}
-            </select>
-          </label>
-          <label class="pref-stack">
-            <span class="sec-title">Авто-скрытие после анлока</span>
-            <select class="os-select" value={String(autoHideDraft)} onchange={(e) => (autoHideDraft = Number(e.currentTarget.value))}>
-              <option value="0">Выключено</option>
-              <option value="60">1 минута</option>
-              <option value="120">2 минуты</option>
-              <option value="300">5 минут</option>
-              <option value="900">15 минут</option>
-            </select>
-          </label>
-        </div>
+{#if section === "all" || section === "ghost"}
+  {#if embedded}
+    <div class="sec-embedded">{@render ghostBody()}</div>
+  {:else}
+    <div class="stage-section">
+      <h3 class="group-title">Профили Ghost Мода по аккаунтам</h3>
+      <div class="card-group sec-card">{@render ghostBody()}</div>
+    </div>
+  {/if}
+{/if}
 
-        <label class="pref-row compact">
-          <span class="pref-copy"><span class="pref-title">Глушить системные уведомления скрытых аккаунтов</span></span>
-          <input type="checkbox" class="sr-only-input" bind:checked={hideNotificationsDraft} />
-          <span class="os-switch" class:on={hideNotificationsDraft} aria-hidden="true"></span>
-        </label>
-        <label class="pref-row compact">
-          <span class="pref-copy"><span class="pref-title">Скрывать список слотов, пока не введён PIN</span></span>
-          <input type="checkbox" class="sr-only-input" bind:checked={hideSettingsDraft} />
-          <span class="os-switch" class:on={hideSettingsDraft} aria-hidden="true"></span>
-        </label>
-
-        <div class="sec-inline">
-          <button type="button" class="ghost" disabled={secBusy} onclick={saveHiddenConfig}>
-            Сохранить конфигурацию скрытия
-          </button>
-        </div>
-      </div>
-    {/if}
-
-    {#if secError}
-      <p class="sec-err">{secError}</p>
-    {/if}
-    {#if secNotice}
-      <p class="sec-ok">{secNotice}</p>
-    {/if}
-  </div>
-</div>
+{#if section === "all" || section === "security"}
+  {#if embedded}
+    <div class="sec-embedded">{@render securityBody()}</div>
+  {:else}
+    <div class="stage-section">
+      <h3 class="group-title">Скрытые аккаунты и Rust Panic PIN</h3>
+      <div class="card-group sec-card">{@render securityBody()}</div>
+    </div>
+  {/if}
+{/if}
 
 <style>
-  .sec-card {
+  .sec-card,
+  .sec-embedded {
     display: flex;
     flex-direction: column;
     gap: 10px;
     padding: 10px 12px;
+  }
+  .sec-embedded {
+    padding: 4px 0 0;
+  }
+  .sec-inline .os-select {
+    max-width: 240px;
   }
   .sec-row {
     display: flex;
@@ -673,6 +709,8 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    max-width: min(240px, 100%);
+    min-width: 0;
     padding: 5px 10px;
     border-radius: 10px;
     border: 1px solid var(--contour-edge);
@@ -680,6 +718,12 @@
     color: var(--text);
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
+  }
+  .sec-check > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
   }
   .sec-err {
     margin: 0;

@@ -404,6 +404,9 @@
   let pinDraft = $state("");
   let panicDraft = $state("");
   let passcodeBusy = $state(false);
+  let ghostScope = $state<"global" | "account">("global");
+  let securitySubTab = $state<"passcode" | "hidden">("passcode");
+  const ghostOverrideCount = $derived(Object.keys(privacy?.accountPrivacy ?? {}).length);
 
   async function savePinSettings(event: Event) {
     event.preventDefault();
@@ -1306,7 +1309,33 @@
 
                 <div class="smooth-collapse" class:open={ghostOpen || isSearching}>
                   <div class="smooth-collapse-inner">
-                    <div class="ghost-subhead">Режим невидимки</div>
+                    <div class="scope-bar" role="tablist" aria-label="Область Ghost Мода">
+                      <button
+                        type="button"
+                        role="tab"
+                        class="scope-tab"
+                        class:on={ghostScope === "global"}
+                        aria-selected={ghostScope === "global"}
+                        onclick={() => (ghostScope = "global")}
+                      >
+                        Общие настройки
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        class="scope-tab"
+                        class:on={ghostScope === "account"}
+                        aria-selected={ghostScope === "account"}
+                        onclick={() => (ghostScope = "account")}
+                      >
+                        <span>По аккаунтам</span>
+                        {#if ghostOverrideCount > 0}
+                          <span class="scope-badge">{ghostOverrideCount}</span>
+                        {/if}
+                      </button>
+                    </div>
+                    {#if ghostScope === "global" || isSearching}
+                      <div class="ghost-subhead">Режим невидимки</div>
                     <div class="pref-grid-3">
                       <label class="pref-row compact">
                         <span class="pref-copy">
@@ -1503,42 +1532,218 @@
                       />
                       <span class="os-switch" class:on={prefs.theLookerEnabled} aria-hidden="true"></span>
                     </label>
+                    {/if}
+                    {#if ghostScope === "account" || isSearching}
+                      <div class="scope-body">
+                        <PrivacySecuritySection
+                          section="ghost"
+                          embedded={true}
+                          {privacy}
+                          {accounts}
+                          activeSlot={accountSlot}
+                          {securityStatus}
+                          {onprivacyUpdated}
+                          {onsecurityUpdated}
+                        />
+                      </div>
+                    {/if}
                   </div>
                 </div>
               </div>
             </div>
-            <PrivacySecuritySection
-              {privacy}
-              {accounts}
-              activeSlot={accountSlot}
-              {securityStatus}
-              {onprivacyUpdated}
-              {onsecurityUpdated}
-            />
+
             <div class="stage-section">
-              <h3 class="group-title">Заблокированные пользователи</h3>
+              <h3 class="group-title">Доступ и приватность экрана</h3>
               <div class="card-group">
-                <label class="pref-row">
-                  <span class="pref-copy"><span class="pref-title">Скрывать сообщения заблокированных</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={Boolean(privacy?.hideBlockedMessages)}
-                    onchange={(event) => ontoggleSetting("hideBlockedMessages", event.currentTarget.checked, event)}
-                  />
-                  <span class="os-switch" class:on={privacy?.hideBlockedMessages} aria-hidden="true"></span>
-                </label>
-                <label class="pref-row" class:dimmed={!privacy?.hideBlockedMessages}>
-                  <span class="pref-copy"><span class="pref-title">Скрывать ответы заблокированным</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={Boolean(privacy?.hideBlockedMessages && privacy?.hideBlockedReplies)}
-                    disabled={!privacy?.hideBlockedMessages}
-                    onchange={(event) => ontoggleSetting("hideBlockedReplies", event.currentTarget.checked, event)}
-                  />
-                  <span class="os-switch" class:on={privacy?.hideBlockedMessages && privacy?.hideBlockedReplies} aria-hidden="true"></span>
-                </label>
+                <div class="scope-bar" role="tablist" aria-label="Режим защиты доступа">
+                  <button
+                    type="button"
+                    role="tab"
+                    class="scope-tab"
+                    class:on={securitySubTab === "passcode"}
+                    aria-selected={securitySubTab === "passcode"}
+                    onclick={() => (securitySubTab = "passcode")}
+                  >
+                    <span>Код-пароль входа</span>
+                    {#if passcodeState.enabled}
+                      <span class="scope-dot" aria-hidden="true"></span>
+                    {/if}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    class="scope-tab"
+                    class:on={securitySubTab === "hidden"}
+                    aria-selected={securitySubTab === "hidden"}
+                    onclick={() => (securitySubTab = "hidden")}
+                  >
+                    <span>Скрытые аккаунты (PIN)</span>
+                    {#if securityStatus?.hasPin}
+                      <span class="scope-dot" aria-hidden="true"></span>
+                    {/if}
+                  </button>
+                </div>
+
+                {#if securitySubTab === "passcode" || isSearching}
+                  <form class="sec-embedded-form" onsubmit={savePinSettings}>
+                    <div class="pref-row">
+                      <span class="pref-copy">
+                        <span class="pref-title">
+                          {passcodeState.enabled ? "Код-пароль включён" : "Код-пароль выключен"}
+                        </span>
+                        <span class="pref-note">
+                          {passcodeState.enabled
+                            ? passcodeState.hasPanicCode
+                              ? "Настроены основной PIN и код паники (Ctrl+Shift+L)"
+                              : "Быстрая блокировка: Ctrl+Shift+L"
+                            : "Хранится в виде PBKDF2-SHA256 хэша (0 таймеров когда выкл.)"}
+                        </span>
+                      </span>
+                      {#if passcodeState.enabled}
+                        <div class="inline-row">
+                          {#if passcodeState.hasPanicCode}
+                            <button type="button" class="ghost" onclick={removePanicCodeOnly}>
+                              Сбросить код паники
+                            </button>
+                          {/if}
+                          <button type="button" class="ghost danger" onclick={removePinSettings}>
+                            Удалить
+                          </button>
+                        </div>
+                      {/if}
+                    </div>
+                    <div class="pref-grid-2">
+                      <label class="pref-stack">
+                        <span class="pref-title">{passcodeState.enabled ? "Новый PIN" : "PIN (4–32 символа)"}</span>
+                        <input
+                          class="os-input"
+                          type="password"
+                          autocomplete="new-password"
+                          bind:value={pinDraft}
+                          placeholder="••••"
+                        />
+                      </label>
+                      <label class="pref-stack">
+                        <span class="pref-title">Код паники (опц.)</span>
+                        <input
+                          class="os-input"
+                          type="password"
+                          autocomplete="new-password"
+                          bind:value={panicDraft}
+                          placeholder={passcodeState.hasPanicCode ? "Оставить текущий" : "Не задан"}
+                        />
+                      </label>
+                    </div>
+                    <div class="pref-row">
+                      <span class="pref-copy">
+                        <span class="pref-title">Автоблокировка при простое</span>
+                      </span>
+                      <div class="inline-row">
+                        <select
+                          class="os-select"
+                          value={String(passcodeState.autoLockMinutes)}
+                          onchange={(e) => {
+                            const mins = Number(e.currentTarget.value) as AutoLockMinutes;
+                            const next = passcodeState.enabled
+                              ? setPasscodeAutoLock(mins)
+                              : { ...passcodeState, autoLockMinutes: mins };
+                            passcodeState = next;
+                            if (passcodeState.enabled) onpasscodeChanged?.(next);
+                          }}
+                        >
+                          <option value="0">Выкл</option>
+                          <option value="1">1 мин</option>
+                          <option value="5">5 мин</option>
+                          <option value="15">15 мин</option>
+                          <option value="60">60 мин</option>
+                        </select>
+                        <button type="submit" class="ghost" disabled={passcodeBusy || pinDraft.trim().length < 4}>
+                          {passcodeBusy ? "…" : passcodeState.enabled ? "Обновить" : "Включить"}
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                {/if}
+
+                {#if securitySubTab === "hidden" || isSearching}
+                  <div class="scope-body">
+                    <PrivacySecuritySection
+                      section="security"
+                      embedded={true}
+                      {privacy}
+                      {accounts}
+                      activeSlot={accountSlot}
+                      {securityStatus}
+                      {onprivacyUpdated}
+                      {onsecurityUpdated}
+                    />
+                  </div>
+                {/if}
+
+                <div class="sec-divider-head">Экран и номер телефона</div>
+                <div
+                  class="pref-row"
+                  use:holdDescription={{
+                    title: "Скрытие номера телефона",
+                    text: "Маскирует ваш номер в меню и чужие номера в профиле (открываются по нажатию).",
+                    onshow: (p) => (heldDesc = p),
+                  }}
+                >
+                  <span class="pref-copy">
+                    <span class="pref-title">Скрытие номера телефона</span>
+                    <span class="pref-note">В меню и панели информации</span>
+                  </span>
+                  <div class="segmented" role="radiogroup" aria-label="Скрытие номера телефона">
+                    {#each [
+                      { id: "off" as HidePhoneMode, label: "Без спойлера" },
+                      { id: "spoiler" as HidePhoneMode, label: "Спойлер" },
+                      { id: "hidden" as HidePhoneMode, label: "Скрыт" },
+                    ] as opt (opt.id)}
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={prefs.hidePhoneMode === opt.id}
+                        class:on={prefs.hidePhoneMode === opt.id}
+                        onclick={() => {
+                          prefs.hidePhoneMode = opt.id;
+                          saveSettings();
+                        }}
+                      >{opt.label}</button>
+                    {/each}
+                  </div>
+                </div>
+                {#if onsetCaptureProtection && isWindowsDesktop()}
+                  {@const captureMode = privacy?.captureProtection ?? 0}
+                  <div
+                    class="pref-row"
+                    use:holdDescription={{
+                      title: "Защита от захвата экрана",
+                      text: "Запрещает скриншоты и запись окна на поддерживаемых системах (Windows 10/11).",
+                      onshow: (p) => (heldDesc = p),
+                    }}
+                  >
+                    <span class="pref-copy">
+                      <span class="pref-title">Защита от захвата экрана</span>
+                      <span class="pref-note">Win32 SetWindowDisplayAffinity</span>
+                    </span>
+                    <div class="segmented" role="radiogroup" aria-label="Защита от захвата экрана">
+                      {#each [
+                        { id: 0 as const, label: "Выкл" },
+                        { id: 1 as const, label: "Чёрный" },
+                        { id: 2 as const, label: "Невидимо" },
+                      ] as opt (opt.id)}
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={captureMode === opt.id}
+                          class:on={captureMode === opt.id}
+                          disabled={privacy === null}
+                          onclick={() => onsetCaptureProtection?.(opt.id)}
+                        >{opt.label}</button>
+                      {/each}
+                    </div>
+                  </div>
+                {/if}
               </div>
             </div>
 
@@ -1839,158 +2044,30 @@
                     </span>
                   </div>
                 {/if}
-              </div>
-            </div>
 
-            <div class="stage-section">
-              <h3 class="group-title">Конфиденциальность и экран</h3>
-              <div class="card-group">
-                <div
-                  class="pref-row"
-                  use:holdDescription={{
-                    title: "Скрытие номера телефона",
-                    text: "Маскирует ваш номер в меню и чужие номера в профиле (открываются по нажатию).",
-                    onshow: (p) => (heldDesc = p),
-                  }}
-                >
-                  <span class="pref-copy">
-                    <span class="pref-title">Скрытие номера телефона</span>
-                    <span class="pref-note">В меню и панели информации</span>
-                  </span>
-                  <div class="segmented" role="radiogroup" aria-label="Скрытие номера телефона">
-                    {#each [
-                      { id: "off" as HidePhoneMode, label: "Без спойлера" },
-                      { id: "spoiler" as HidePhoneMode, label: "Спойлер" },
-                      { id: "hidden" as HidePhoneMode, label: "Скрыт" },
-                    ] as opt (opt.id)}
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={prefs.hidePhoneMode === opt.id}
-                        class:on={prefs.hidePhoneMode === opt.id}
-                        onclick={() => {
-                          prefs.hidePhoneMode = opt.id;
-                          saveSettings();
-                        }}
-                      >{opt.label}</button>
-                    {/each}
-                  </div>
-                </div>
-                {#if onsetCaptureProtection && isWindowsDesktop()}
-                  {@const captureMode = privacy?.captureProtection ?? 0}
-                  <div
-                    class="pref-row"
-                    use:holdDescription={{
-                      title: "Защита от захвата экрана",
-                      text: "Запрещает скриншоты и запись окна на поддерживаемых системах (Windows 10/11).",
-                      onshow: (p) => (heldDesc = p),
-                    }}
-                  >
-                    <span class="pref-copy">
-                      <span class="pref-title">Защита от захвата экрана</span>
-                      <span class="pref-note">Win32 SetWindowDisplayAffinity</span>
-                    </span>
-                    <div class="segmented" role="radiogroup" aria-label="Защита от захвата экрана">
-                      {#each [
-                        { id: 0 as const, label: "Выкл" },
-                        { id: 1 as const, label: "Чёрный" },
-                        { id: 2 as const, label: "Невидимо" },
-                      ] as opt (opt.id)}
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={captureMode === opt.id}
-                          class:on={captureMode === opt.id}
-                          disabled={privacy === null}
-                          onclick={() => onsetCaptureProtection?.(opt.id)}
-                        >{opt.label}</button>
-                      {/each}
-                    </div>
-                  </div>
-                {/if}
+                <div class="shield-subhead">Заблокированные пользователи</div>
+                <label class="pref-row">
+                  <span class="pref-copy"><span class="pref-title">Скрывать сообщения заблокированных</span></span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={Boolean(privacy?.hideBlockedMessages)}
+                    onchange={(event) => ontoggleSetting("hideBlockedMessages", event.currentTarget.checked, event)}
+                  />
+                  <span class="os-switch" class:on={privacy?.hideBlockedMessages} aria-hidden="true"></span>
+                </label>
+                <label class="pref-row" class:dimmed={!privacy?.hideBlockedMessages}>
+                  <span class="pref-copy"><span class="pref-title">Скрывать ответы заблокированным</span></span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={Boolean(privacy?.hideBlockedMessages && privacy?.hideBlockedReplies)}
+                    disabled={!privacy?.hideBlockedMessages}
+                    onchange={(event) => ontoggleSetting("hideBlockedReplies", event.currentTarget.checked, event)}
+                  />
+                  <span class="os-switch" class:on={privacy?.hideBlockedMessages && privacy?.hideBlockedReplies} aria-hidden="true"></span>
+                </label>
               </div>
-            </div>
-
-            <div class="stage-section">
-              <h3 class="group-title">Код-пароль приложения</h3>
-              <form class="card-group" onsubmit={savePinSettings}>
-                <div class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">
-                      {passcodeState.enabled ? "Код-пароль включён" : "Код-пароль выключен"}
-                    </span>
-                    <span class="pref-note">
-                      {passcodeState.enabled
-                        ? passcodeState.hasPanicCode
-                          ? "Настроены основной PIN и код паники (Ctrl+Shift+L)"
-                          : "Быстрая блокировка: Ctrl+Shift+L"
-                        : "Хранится в виде PBKDF2-SHA256 хэша (0 таймеров когда выкл.)"}
-                    </span>
-                  </span>
-                  {#if passcodeState.enabled}
-                    <div class="inline-row">
-                      {#if passcodeState.hasPanicCode}
-                        <button type="button" class="ghost" onclick={removePanicCodeOnly}>
-                          Сбросить код паники
-                        </button>
-                      {/if}
-                      <button type="button" class="ghost danger" onclick={removePinSettings}>
-                        Удалить
-                      </button>
-                    </div>
-                  {/if}
-                </div>
-                <div class="pref-grid-2">
-                  <label class="pref-stack">
-                    <span class="pref-title">{passcodeState.enabled ? "Новый PIN" : "PIN (4–32 символа)"}</span>
-                    <input
-                      class="os-input"
-                      type="password"
-                      autocomplete="new-password"
-                      bind:value={pinDraft}
-                      placeholder="••••"
-                    />
-                  </label>
-                  <label class="pref-stack">
-                    <span class="pref-title">Код паники (опц.)</span>
-                    <input
-                      class="os-input"
-                      type="password"
-                      autocomplete="new-password"
-                      bind:value={panicDraft}
-                      placeholder={passcodeState.hasPanicCode ? "Оставить текущий" : "Не задан"}
-                    />
-                  </label>
-                </div>
-                <div class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Автоблокировка при простое</span>
-                  </span>
-                  <div class="inline-row">
-                    <select
-                      class="os-select"
-                      value={String(passcodeState.autoLockMinutes)}
-                      onchange={(e) => {
-                        const mins = Number(e.currentTarget.value) as AutoLockMinutes;
-                        const next = passcodeState.enabled
-                          ? setPasscodeAutoLock(mins)
-                          : { ...passcodeState, autoLockMinutes: mins };
-                        passcodeState = next;
-                        if (passcodeState.enabled) onpasscodeChanged?.(next);
-                      }}
-                    >
-                      <option value="0">Выкл</option>
-                      <option value="1">1 мин</option>
-                      <option value="5">5 мин</option>
-                      <option value="15">15 мин</option>
-                      <option value="60">60 мин</option>
-                    </select>
-                    <button type="submit" class="ghost" disabled={passcodeBusy || pinDraft.trim().length < 4}>
-                      {passcodeBusy ? "…" : passcodeState.enabled ? "Обновить" : "Включить"}
-                    </button>
-                  </div>
-                </div>
-              </form>
             </div>
           {/if}
           {#if isSearching || activeTab === "appearance"}
@@ -7209,12 +7286,104 @@
   }
 
   .ghost-subhead,
-  .shield-subhead {
+  .shield-subhead,
+  .sec-divider-head {
     padding: 6px 10px 3px;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text-dim);
     letter-spacing: 0.02em;
+  }
+
+  .sec-divider-head {
+    border-top: 1px solid rgb(255 255 255 / 9%);
+    margin-top: 2px;
+    padding-top: 8px;
+  }
+
+  .scope-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    margin: 6px 10px 4px;
+    border-radius: 12px;
+    border: 1px solid rgb(255 255 255 / 10%);
+    background: rgb(0 0 0 / 18%);
+    align-self: flex-start;
+  }
+
+  .scope-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .scope-tab:hover {
+    color: var(--text);
+    background: rgb(255 255 255 / 6%);
+  }
+
+  .scope-tab.on {
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--accent) 44%, rgb(255 255 255 / 14%));
+    background: color-mix(in srgb, var(--accent) 20%, rgb(255 255 255 / 8%));
+  }
+
+  .scope-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
+    background: color-mix(in srgb, var(--accent) 24%, transparent);
+    color: var(--accent);
+  }
+
+  .scope-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex: none;
+  }
+
+  .scope-body,
+  .sec-embedded-form {
+    padding: 0 10px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  :global(:root[data-theme="light"]) .sec-divider-head {
+    border-top-color: rgb(15 23 42 / 9%);
+  }
+
+  :global(:root[data-theme="light"]) .scope-bar {
+    background: rgb(15 23 42 / 5%);
+    border-color: rgb(15 23 42 / 10%);
+  }
+
+  :global(:root[data-theme="light"]) .scope-tab:hover {
+    background: rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .scope-tab.on {
+    background: rgb(255 255 255 / 92%);
+    border-color: color-mix(in srgb, var(--accent) 45%, rgb(15 23 42 / 14%));
   }
 
   .ghost-warn {

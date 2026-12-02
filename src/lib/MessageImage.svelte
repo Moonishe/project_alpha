@@ -459,6 +459,7 @@
   style:width={cover ? undefined : `${width}px`}
   disabled={cacheState === "pending" || (wanted && !failed && !onopen && !src && !playable)}
   onclick={() => {
+    if (!cacheState && !failed && wanted && !onopen) return;
     if (cacheState) {
       if (!allowMessageCacheLoad(cacheSlot, message.peerId, message.id)) return;
       asked = true;

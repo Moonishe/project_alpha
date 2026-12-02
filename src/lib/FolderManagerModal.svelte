@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import Avatar from "./Avatar.svelte";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
@@ -94,12 +94,20 @@
     };
   });
 
+  onDestroy(() => {
+    stopDrag(false);
+  });
+
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape" && !event.repeat) {
       if (overlayAboveDrawerOpen()) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
+      if (dragActive) {
+        stopDrag(false);
+        return;
+      }
       if (view === "edit") {
         cancelEdit();
       } else {
@@ -217,15 +225,23 @@
     }
   }
 
-  async function moveFolder(folderId: number, delta: -1 | 1) {
-    if (busy) return;
-    const ids = orderedFolders.map((f) => f.id);
-    const fromIndex = ids.indexOf(folderId);
-    const targetIndex = fromIndex + delta;
-    if (fromIndex < 0 || targetIndex < 0 || targetIndex >= ids.length) return;
+  let dragFolderId = $state<number | null>(null);
+  let dragActive = $state(false);
+  let dragStartIndex = $state(-1);
+  let dragTargetIndex = $state(-1);
+  let dragOffsetY = $state(0);
+  let dragItemStep = $state(58);
 
+  let dragStartClientY = 0;
+  let dragLastClientY = 0;
+  let dragStartScrollTop = 0;
+  let dragRowCenters: number[] = [];
+  let dragScrollRaf = 0;
+  let dragListenersActive = false;
+
+  async function commitFolderOrder(nextOrder: number[]) {
+    if (busy) return;
     const prevOrder = orderIds;
-    const nextOrder = moveFolderInOrder(ids, folderId, targetIndex);
     orderIds = nextOrder;
     saveFolderOrder(slot, nextOrder);
     busy = true;
@@ -240,6 +256,183 @@
     } finally {
       busy = false;
     }
+  }
+
+  async function moveFolder(folderId: number, delta: -1 | 1) {
+    if (busy) return;
+    const ids = orderedFolders.map((f) => f.id);
+    const fromIndex = ids.indexOf(folderId);
+    const targetIndex = fromIndex + delta;
+    if (fromIndex < 0 || targetIndex < 0 || targetIndex >= ids.length) return;
+    const nextOrder = moveFolderInOrder(ids, folderId, targetIndex);
+    await commitFolderOrder(nextOrder);
+  }
+
+  function computeDragTargetIndex(dy: number): number {
+    const count = orderedFolders.length;
+    if (count <= 1) return 0;
+    const hasMeasured =
+      dragRowCenters.length === count &&
+      dragRowCenters.some((c, idx) => idx > 0 && Math.abs(c - dragRowCenters[0]) > 1);
+    if (hasMeasured) {
+      const draggedCenter = dragRowCenters[dragStartIndex] + dy;
+      if (dy >= 0) {
+        let target = dragStartIndex;
+        for (let i = dragStartIndex + 1; i < count; i += 1) {
+          if (draggedCenter >= dragRowCenters[i]) target = i;
+        }
+        return target;
+      }
+      let target = dragStartIndex;
+      for (let i = dragStartIndex - 1; i >= 0; i -= 1) {
+        if (draggedCenter <= dragRowCenters[i]) target = i;
+      }
+      return target;
+    }
+    return Math.max(0, Math.min(count - 1, dragStartIndex + Math.round(dy / Math.max(24, dragItemStep))));
+  }
+
+  function updateDragPosition(clientY: number) {
+    dragLastClientY = clientY;
+    const scrollDelta = (folderListEl?.scrollTop ?? 0) - dragStartScrollTop;
+    const dy = clientY - dragStartClientY + scrollDelta;
+    if (!dragActive) {
+      if (Math.abs(dy) < 4) return;
+      dragActive = true;
+      if (typeof document !== "undefined") {
+        document.body.style.userSelect = "none";
+      }
+    }
+    dragOffsetY = dy;
+    dragTargetIndex = computeDragTargetIndex(dy);
+  }
+
+  function tickAutoScroll() {
+    dragScrollRaf = 0;
+    if (!dragActive || !folderListEl) return;
+    const rect = folderListEl.getBoundingClientRect();
+    const edge = 36;
+    let delta = 0;
+    if (dragLastClientY < rect.top + edge) {
+      delta = -Math.max(2, Math.round(((rect.top + edge - dragLastClientY) / edge) * 9));
+    } else if (dragLastClientY > rect.bottom - edge) {
+      delta = Math.max(2, Math.round(((dragLastClientY - (rect.bottom - edge)) / edge) * 9));
+    }
+    if (delta !== 0) {
+      const prevTop = folderListEl.scrollTop;
+      folderListEl.scrollTop += delta;
+      if (folderListEl.scrollTop !== prevTop) {
+        updateDragPosition(dragLastClientY);
+      }
+      dragScrollRaf = requestAnimationFrame(tickAutoScroll);
+    }
+  }
+
+  function onDragPointerMove(event: PointerEvent) {
+    updateDragPosition(event.clientY);
+    if (dragActive && folderListEl && dragScrollRaf === 0) {
+      const rect = folderListEl.getBoundingClientRect();
+      if (event.clientY < rect.top + 36 || event.clientY > rect.bottom - 36) {
+        dragScrollRaf = requestAnimationFrame(tickAutoScroll);
+      }
+    }
+  }
+
+  function onDragPointerUp() {
+    stopDrag(true);
+  }
+
+  function onDragPointerCancel() {
+    stopDrag(false);
+  }
+
+  function stopDrag(commit: boolean) {
+    if (dragScrollRaf) {
+      cancelAnimationFrame(dragScrollRaf);
+      dragScrollRaf = 0;
+    }
+    if (dragListenersActive && typeof window !== "undefined") {
+      window.removeEventListener("pointermove", onDragPointerMove);
+      window.removeEventListener("pointerup", onDragPointerUp);
+      window.removeEventListener("pointercancel", onDragPointerCancel);
+      dragListenersActive = false;
+    }
+    if (typeof document !== "undefined") {
+      document.body.style.userSelect = "";
+    }
+    const shouldCommit =
+      commit &&
+      dragActive &&
+      dragFolderId !== null &&
+      dragStartIndex >= 0 &&
+      dragTargetIndex >= 0 &&
+      dragTargetIndex !== dragStartIndex;
+    const movingId = dragFolderId;
+    const targetIdx = dragTargetIndex;
+    const currentIds = orderedFolders.map((f) => f.id);
+
+    dragFolderId = null;
+    dragActive = false;
+    dragStartIndex = -1;
+    dragTargetIndex = -1;
+    dragOffsetY = 0;
+    dragRowCenters = [];
+
+    if (shouldCommit && movingId !== null) {
+      const nextOrder = moveFolderInOrder(currentIds, movingId, targetIdx);
+      void commitFolderOrder(nextOrder);
+    }
+  }
+
+  function startFolderDrag(event: PointerEvent, folderId: number, index: number) {
+    if (event.button !== 0 || busy || confirmDeleteId !== null || orderedFolders.length < 2) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button, input, a, select, textarea")) return;
+
+    stopDrag(false);
+    const cards = folderListEl ? [...folderListEl.querySelectorAll<HTMLElement>(".folder-card")] : [];
+    const scrollTop = folderListEl?.scrollTop ?? 0;
+    dragRowCenters = cards.map((card) => {
+      const rect = card.getBoundingClientRect();
+      return rect.top + rect.height / 2 + scrollTop;
+    });
+    if (cards.length >= 2) {
+      const r0 = cards[0].getBoundingClientRect();
+      const r1 = cards[1].getBoundingClientRect();
+      const measuredStep = r1.top - r0.top;
+      dragItemStep = measuredStep > 10 ? measuredStep : Math.max(48, (r0.height || 50) + 8);
+    } else if (cards.length === 1) {
+      const h = cards[0].getBoundingClientRect().height;
+      dragItemStep = h > 0 ? h + 8 : 58;
+    } else {
+      dragItemStep = 58;
+    }
+
+    dragFolderId = folderId;
+    dragStartIndex = index;
+    dragTargetIndex = index;
+    dragOffsetY = 0;
+    dragStartClientY = event.clientY;
+    dragLastClientY = event.clientY;
+    dragStartScrollTop = scrollTop;
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("pointermove", onDragPointerMove);
+      window.addEventListener("pointerup", onDragPointerUp);
+      window.addEventListener("pointercancel", onDragPointerCancel);
+      dragListenersActive = true;
+    }
+  }
+
+  function cardShiftY(index: number): number {
+    if (!dragActive || dragStartIndex < 0 || dragTargetIndex < 0) return 0;
+    if (dragStartIndex < dragTargetIndex && index > dragStartIndex && index <= dragTargetIndex) {
+      return -dragItemStep;
+    }
+    if (dragStartIndex > dragTargetIndex && index >= dragTargetIndex && index < dragStartIndex) {
+      return dragItemStep;
+    }
+    return 0;
   }
 
   async function confirmDelete(folderId: number) {
@@ -381,8 +574,35 @@
             {@const title = folderLabel(folder)}
             {@const count = folderChatCount(folder)}
             {@const tags = folderFilterTags(folder)}
-            <div class="folder-card" data-folder-id={folder.id}>
+            {@const isDragging = dragActive && dragFolderId === folder.id}
+            {@const shiftY = isDragging ? dragOffsetY : cardShiftY(index)}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="folder-card"
+              class:draggable={orderedFolders.length > 1 && !busy}
+              class:dragging={isDragging}
+              class:drag-shifting={dragActive && !isDragging}
+              data-folder-id={folder.id}
+              style:transform={shiftY !== 0
+                ? `translate3d(0, ${shiftY}px, 0)${isDragging ? " scale(1.015)" : ""}`
+                : isDragging
+                  ? "scale(1.015)"
+                  : undefined}
+              onpointerdown={(event) => startFolderDrag(event, folder.id, index)}
+            >
               <div class="folder-main">
+                {#if orderedFolders.length > 1}
+                  <span class="drag-handle" aria-hidden="true" title="Перетащите для изменения порядка">
+                    <svg viewBox="0 0 12 18" width="12" height="18" fill="currentColor">
+                      <circle cx="3.5" cy="3.5" r="1.25" />
+                      <circle cx="8.5" cy="3.5" r="1.25" />
+                      <circle cx="3.5" cy="9" r="1.25" />
+                      <circle cx="8.5" cy="9" r="1.25" />
+                      <circle cx="3.5" cy="14.5" r="1.25" />
+                      <circle cx="8.5" cy="14.5" r="1.25" />
+                    </svg>
+                  </span>
+                {/if}
                 <span class="folder-emoji" aria-hidden="true">{folder.emoticon || "📁"}</span>
                 <div class="folder-info">
                   <strong class="folder-title">{title}</strong>
@@ -429,8 +649,8 @@
                     onclick={() => moveFolder(folder.id, -1)}
                     use:squish={{ scale: 0.96 }}
                   >
-                    <span class="move-ico up" aria-hidden="true">
-                      <Icon name="chevron-right" size={14} />
+                    <span class="move-ico" aria-hidden="true">
+                      <Icon name="chevron-up" size={14} />
                     </span>
                   </button>
                   <button
@@ -442,8 +662,8 @@
                     onclick={() => moveFolder(folder.id, 1)}
                     use:squish={{ scale: 0.96 }}
                   >
-                    <span class="move-ico down" aria-hidden="true">
-                      <Icon name="chevron-right" size={14} />
+                    <span class="move-ico" aria-hidden="true">
+                      <Icon name="chevron-down" size={14} />
                     </span>
                   </button>
                   <button
@@ -888,12 +1108,53 @@
   }
 
   .folder-card {
+    position: relative;
     flex-direction: row;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
     flex-wrap: nowrap;
     padding: 10px 12px;
+    touch-action: pan-y;
+    transition: box-shadow 160ms ease, border-color 160ms ease, background 160ms ease;
+  }
+
+  .folder-card.draggable {
+    cursor: grab;
+  }
+
+  .folder-card.drag-shifting {
+    transition: transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: transform;
+  }
+
+  .folder-card.dragging {
+    z-index: 20;
+    cursor: grabbing;
+    transition: none;
+    will-change: transform;
+    border-color: color-mix(in srgb, var(--accent) 56%, rgb(255 255 255 / 26%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 18%),
+      0 14px 30px rgb(0 0 0 / 34%);
+  }
+
+  .drag-handle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 24px;
+    flex: none;
+    color: var(--text-dim);
+    opacity: 0.55;
+    transition: opacity 140ms ease, color 140ms ease;
+  }
+
+  .folder-card.draggable:hover .drag-handle,
+  .folder-card.dragging .drag-handle {
+    opacity: 0.95;
+    color: var(--text);
   }
 
   .folder-main {
@@ -967,9 +1228,11 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    width: 28px;
     min-width: 28px;
     height: 28px;
-    padding: 0 6px;
+    padding: 0;
+    flex: none;
     border-radius: var(--radius-control, 12px);
   }
 
@@ -977,14 +1240,6 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-  }
-
-  .move-ico.up {
-    transform: rotate(-90deg);
-  }
-
-  .move-ico.down {
-    transform: rotate(90deg);
   }
 
   .small-btn {
@@ -1290,6 +1545,8 @@
     .emoji-pill,
     .chip-pill,
     .picker-row,
+    .folder-card,
+    .folder-card.drag-shifting,
     button {
       transition: none;
     }

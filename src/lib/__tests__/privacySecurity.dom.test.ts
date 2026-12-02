@@ -66,7 +66,7 @@ describe("PrivacySecuritySection", () => {
 
     await Promise.resolve();
     const readAfterSend = [...container.querySelectorAll("label.pref-row")].find((el) =>
-      el.textContent?.includes("Профиль: читать после отправки"),
+      el.textContent?.includes("Читать после отправки"),
     )?.querySelector('input[type="checkbox"]') as HTMLInputElement;
     expect(readAfterSend).toBeTruthy();
     await fireEvent.click(readAfterSend);
@@ -76,5 +76,31 @@ describe("PrivacySecuritySection", () => {
     await fireEvent.input(pinInput, { target: { value: "2468" } });
     await fireEvent.click(getByText("Сохранить"));
     expect(callsOf("security_set_pin")).toHaveLength(1);
+  });
+
+  it("supports scoped section rendering and cleans up long account pill labels", async () => {
+    const view = render(PrivacySecuritySection, {
+      props: {
+        privacy: makeSettings(),
+        accounts: [
+          {
+            slot: "303",
+            userId: 303,
+            name: "VeryLongAccountNameThatShouldTruncateCleanly",
+            username: "longuser",
+            phone: null,
+            photoId: null,
+            unread: 0,
+            online: true,
+          },
+        ],
+        activeSlot: "303",
+        section: "security",
+        embedded: true,
+      },
+    });
+    await Promise.resolve();
+    expect(view.container.textContent).not.toContain("Не отправлять прочтения");
+    expect(view.container.querySelector(".sec-check span")?.textContent).toContain("VeryLongAccountName");
   });
 });

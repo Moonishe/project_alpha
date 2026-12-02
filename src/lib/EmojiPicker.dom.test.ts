@@ -173,4 +173,22 @@ describe("EmojiPicker keyboard, search, and focus management", () => {
     expect(outer).not.toHaveBeenCalled();
     expect(event.defaultPrevented).toBe(true);
   });
+
+  it("picks emoji and toggles favorites via delegated events without breaking roving tabIndex", async () => {
+    const view = mountPicker();
+    await settle();
+
+    const firstBtn = emojiButtons(view.target)[0];
+    const emoji = firstBtn.dataset.emoji!;
+
+    firstBtn.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    await settle();
+    expect(JSON.parse(localStorage.getItem("kyus.favoriteEmojis") || "[]")).toContain(emoji);
+    expect(view.target.querySelectorAll('.grid button[tabindex="0"]')).toHaveLength(1);
+
+    const favBtn = view.target.querySelector<HTMLButtonElement>('.grid button.fav-emoji[data-emoji]')!;
+    favBtn.click();
+    await settle();
+    expect(view.onpick).toHaveBeenCalledWith(emoji);
+  });
 });
