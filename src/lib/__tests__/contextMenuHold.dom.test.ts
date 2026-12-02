@@ -234,8 +234,10 @@ describe("ContextMenu hold-to-morph, ordering & copy toast", () => {
 
     const css = componentCss(contextMenuSource);
     const stripCss = ruleBody(css, ".strip.glass-surface");
-    expect(declaration(stripCss, "overflow-x")).toBe("auto");
+    expect(declaration(stripCss, "overflow")).toBe("visible");
     expect(declaration(stripCss, "max-width")).toBe("100%");
+    const stripScrollCss = ruleBody(css, ".strip.glass-surface.scrollable");
+    expect(declaration(stripScrollCss, "overflow-x")).toBe("auto");
     const emojiCss = ruleBody(css, ".emoji");
     expect(declaration(emojiCss, "padding")).toBe("0");
   });

@@ -291,6 +291,12 @@
   let scrollGroupRaf = 0;
 
   $effect(() => {
+    void trimmedQuery;
+    activeEmojiKey = null;
+    activeEmojiEl = null;
+  });
+
+  $effect(() => {
     if (!categories.some((c) => c.id === activeCat)) {
       activeCat = categories[0]?.id ?? GROUPS[0].id;
     }
