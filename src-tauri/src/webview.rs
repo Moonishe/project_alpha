@@ -28,9 +28,9 @@ fn should_apply_blur_trim(expected_gen: u64, current_gen: u64, minimized: bool) 
 /// A destroyed window takes its WebView with it, and the next one starts at the
 /// normal level, so the flag must not stay set.
 pub fn on_destroyed<R: Runtime>(window: &Window<R>) {
-    FOCUS_GENERATION.fetch_add(1, Ordering::Relaxed);
-    BLUR_LOW.store(false, Ordering::Relaxed);
-    LOW.store(false, Ordering::Relaxed);
+    FOCUS_GENERATION.fetch_add(1, Ordering::SeqCst);
+    BLUR_LOW.store(false, Ordering::SeqCst);
+    LOW.store(false, Ordering::SeqCst);
     // RAM wave 1: the window is gone (closed to tray) — release SQLite's clean
     // cache pages too, then trim the working set once the async shrink finishes.
     shrink_sqlite_caches(window.app_handle());
@@ -38,15 +38,15 @@ pub fn on_destroyed<R: Runtime>(window: &Window<R>) {
 
 pub fn on_resized<R: Runtime>(window: &Window<R>) {
     let minimized = window.is_minimized().unwrap_or(false);
-    if LOW.swap(minimized, Ordering::Relaxed) == minimized {
+    if LOW.swap(minimized, Ordering::SeqCst) == minimized {
         return;
     }
     let _ = window.emit("kyus:eco", minimized);
     if minimized {
-        FOCUS_GENERATION.fetch_add(1, Ordering::Relaxed);
-        BLUR_LOW.store(false, Ordering::Relaxed);
+        FOCUS_GENERATION.fetch_add(1, Ordering::SeqCst);
+        BLUR_LOW.store(false, Ordering::SeqCst);
     } else {
-        BLUR_LOW.store(false, Ordering::Relaxed);
+        BLUR_LOW.store(false, Ordering::SeqCst);
     }
     if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
         set_low_memory(&webview, minimized);
@@ -59,16 +59,16 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
 }
 
 pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
-    let gen = FOCUS_GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let generation = FOCUS_GENERATION.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     if focused {
-        if BLUR_LOW.swap(false, Ordering::Relaxed) && !LOW.load(Ordering::Relaxed) {
+        if BLUR_LOW.swap(false, Ordering::SeqCst) && !LOW.load(Ordering::SeqCst) {
             if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
                 set_low_memory(&webview, false);
             }
         }
         return;
     }
-    if LOW.load(Ordering::Relaxed) {
+    if LOW.load(Ordering::SeqCst) {
         return;
     }
     let app = window.app_handle().clone();
@@ -76,13 +76,21 @@ pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(BLUR_IDLE_TRIM_DELAY).await;
         if !should_apply_blur_trim(
-            gen,
-            FOCUS_GENERATION.load(Ordering::Relaxed),
-            LOW.load(Ordering::Relaxed),
+            generation,
+            FOCUS_GENERATION.load(Ordering::SeqCst),
+            LOW.load(Ordering::SeqCst),
         ) {
             return;
         }
-        if !BLUR_LOW.swap(true, Ordering::Relaxed) {
+        if !BLUR_LOW.swap(true, Ordering::SeqCst) {
+            if !should_apply_blur_trim(
+                generation,
+                FOCUS_GENERATION.load(Ordering::SeqCst),
+                LOW.load(Ordering::SeqCst),
+            ) {
+                BLUR_LOW.store(false, Ordering::SeqCst);
+                return;
+            }
             if let Some(webview) = app.get_webview_window(&label) {
                 set_low_memory(&webview, true);
             }

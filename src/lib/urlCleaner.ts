@@ -746,7 +746,7 @@ export function getTrackingCleaner(): UrlCleanerImpl | null {
 
 /** Date of the active filter source (override wins), for the settings UI. */
 export function trackingFilterDate(): string | null {
-  if (activeDate !== null) return activeDate;
+  if (loaded) return activeDate;
   const override = readOverride();
   if (override !== null) {
     const overrideDate = parseTimeUpdated(override);

@@ -340,6 +340,14 @@ describe("tracking filter download", () => {
     store.set(OVERRIDE_KEY, DOWNLOADED);
     expect(fresh.trackingFilterDate()).toBe(parseTimeUpdated(DOWNLOADED));
   });
+
+  it("returns null from trackingFilterDate after loading a valid override without TimeUpdated", async () => {
+    vi.resetModules();
+    store.set(OVERRIDE_KEY, "||example.com^$removeparam=utm_source\n");
+    const fresh = await import("./urlCleaner");
+    expect(fresh.getTrackingCleaner()?.ruleCount).toBe(1);
+    expect(fresh.trackingFilterDate()).toBeNull();
+  });
 });
 
 describe("Main tracking filter reset", () => {
