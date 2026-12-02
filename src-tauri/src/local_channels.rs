@@ -529,14 +529,14 @@ mod tests {
         let t1 = tokio::spawn(async move {
             let _guard = super::acquire_refresh_lock("slot-test").await;
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            let mut conn = db1.lock().unwrap();
-            cache::update_local_channel_sync(&mut conn, peer_id, None, &[11, 12], "m12", 200)
+            let conn = db1.lock().unwrap();
+            cache::update_local_channel_sync_in_tx(&conn, peer_id, None, None, &[11, 12], "m12", 200)
                 .unwrap()
         });
         let t2 = tokio::spawn(async move {
             let _guard = super::acquire_refresh_lock("slot-test").await;
-            let mut conn = db2.lock().unwrap();
-            cache::update_local_channel_sync(&mut conn, peer_id, None, &[11, 12], "m12", 200)
+            let conn = db2.lock().unwrap();
+            cache::update_local_channel_sync_in_tx(&conn, peer_id, None, None, &[11, 12], "m12", 200)
                 .unwrap()
         });
 

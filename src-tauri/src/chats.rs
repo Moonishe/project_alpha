@@ -666,16 +666,6 @@ pub async fn set_muted(tg: &Telegram, slot: Option<&str>, peer_id: i64, muted: b
     Ok(())
 }
 
-pub async fn send_message(
-    tg: &Telegram,
-    slot: Option<&str>,
-    peer_id: i64,
-    text: &str,
-    reply_to: Option<i32>,
-) -> Result<MessageRow, UiError> {
-    send_message_with_options(tg, slot, peer_id, text, reply_to, false, None, None).await
-}
-
 pub async fn send_message_with_options(
     tg: &Telegram,
     slot: Option<&str>,
@@ -5269,11 +5259,6 @@ pub async fn read_text_preview(
 /// Whether a read receipt may be sent for `peer_id`: ghost mode keeps the
 /// chat marked read locally while the server never learns about it. The
 /// exception is the per-chat override the user set in the chat's menu.
-pub fn send_read(settings: &crate::settings::AppSettings, peer_id: i64, exception: bool) -> bool {
-    let _ = peer_id;
-    !settings.ghost_read || exception
-}
-
 pub fn send_read_profile(
     profile: &crate::settings::AccountPrivacyProfile,
     peer_id: i64,
@@ -5738,27 +5723,27 @@ mod cache_tests {
 
 #[cfg(test)]
 mod ghost_tests {
-    use super::send_read;
-    use crate::settings::AppSettings;
+    use super::send_read_profile;
+    use crate::settings::AccountPrivacyProfile;
 
-    fn settings(ghost_read: bool) -> AppSettings {
-        AppSettings { ghost_read, ..Default::default() }
+    fn profile(ghost_read: bool) -> AccountPrivacyProfile {
+        AccountPrivacyProfile { ghost_read, ..Default::default() }
     }
 
     #[test]
     fn ghost_read_blocks_the_read_request() {
         // Off: receipts flow as in plain Telegram.
-        assert!(send_read(&settings(false), 1, false));
+        assert!(send_read_profile(&profile(false), 1, false));
         // On with no exception: the server must not learn about the read.
-        assert!(!send_read(&settings(true), 1, false));
+        assert!(!send_read_profile(&profile(true), 1, false));
         // On, but the chat is excepted by hand: the receipt goes out again.
-        assert!(send_read(&settings(true), 1, true));
+        assert!(send_read_profile(&profile(true), 1, true));
     }
 }
 
 #[cfg(test)]
 mod slot_tests {
-    use super::{deleted_media_path, mark_read, message_file, message_image, save_file, send_message, set_muted};
+    use super::{deleted_media_path, mark_read, message_file, message_image, save_file, send_message_with_options, set_muted};
     use crate::tg::Telegram;
 
     /// N-02/N-11: the chat-side commands must route through handles_for (and
@@ -5771,7 +5756,9 @@ mod slot_tests {
         let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
         let bad = "../x";
-        let send_err = send_message(&tg, Some(bad), 1, "hello", None).await.expect_err("send_message must validate the slot");
+        let send_err = send_message_with_options(&tg, Some(bad), 1, "hello", None, false, None, None)
+            .await
+            .expect_err("send_message_with_options must validate the slot");
         assert_eq!(send_err.code, "SLOT_INVALID");
         let read_err = mark_read(&tg, Some(bad), 1).await.expect_err("mark_read must validate the slot");
         assert_eq!(read_err.code, "SLOT_INVALID");
