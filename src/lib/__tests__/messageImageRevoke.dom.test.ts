@@ -400,4 +400,31 @@ describe("MessageImage delayed IPC decode guard and invalidation", () => {
     expect(document.querySelector("img")?.getAttribute("src")).toBe("blob:real-sized");
     createSpy.mockRestore();
   });
+
+  it("shows stripped placeholder near viewport even when autoloadImages is false, without fetching full image", async () => {
+    const createSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:stripped-placeholder");
+    settings.autoloadImages = false;
+    try {
+      const stripped = btoa(String.fromCharCode(1, 16, 16, 0));
+      render(MessageImage, { props: { message: makeMessage(30, { ...photo, stripped }) } });
+      flushSync();
+
+      expect(createSpy).not.toHaveBeenCalled();
+      expect(document.querySelector("img")).toBeNull();
+
+      fire("400px", true);
+      await settle();
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(document.querySelector("img")?.getAttribute("src")).toBe("blob:stripped-placeholder");
+      expect(callsOf("message_image")).toHaveLength(0);
+
+      fire("800px", false);
+      await settle();
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:stripped-placeholder");
+      expect(document.querySelector("img")).toBeNull();
+    } finally {
+      settings.autoloadImages = true;
+      createSpy.mockRestore();
+    }
+  });
 });

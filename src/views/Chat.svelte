@@ -1556,8 +1556,9 @@
       }
     }
     if (rowHeights.size > 1600) {
+      const liveKeys = new Set(untrack(() => items).map((it) => it.key));
       for (const key of rowHeights.keys()) {
-        if (!byId.has(key)) rowHeights.delete(key);
+        if (!liveKeys.has(key)) rowHeights.delete(key);
       }
     }
   });

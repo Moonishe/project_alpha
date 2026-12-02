@@ -324,7 +324,13 @@
   // picture. The stripped placeholder shows instantly; re-entry reloads from
   // the disk cache (hysteresis: load at 400px, release at 800px).
   $effect(() => {
-    if (!box || !wanted) return;
+    const canLoad = wanted;
+    const needsPlaceholder = cacheState !== "evicted" && Boolean(message.stripped);
+    if (!box) return;
+    if (!canLoad && !needsPlaceholder) {
+      nearViewport = false;
+      return;
+    }
     const el = box;
     const generation = retry;
     const { peerId, id } = message;
@@ -404,12 +410,12 @@
     const stopNear = observeInViewport(el, "400px", (entry) => {
       nearViewport = entry.isIntersecting;
       nearState = nearViewport;
-      if (nearState) untrack(load);
+      if (nearState && canLoad) untrack(load);
     });
     const stopFar = observeInViewport(el, "800px", (entry) => {
       if (!entry.isIntersecting) release();
     });
-    if (nearState) untrack(load);
+    if (nearState && canLoad) untrack(load);
     return () => {
       current = false;
       stopNear();

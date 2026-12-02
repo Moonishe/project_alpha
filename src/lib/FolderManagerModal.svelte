@@ -363,16 +363,17 @@
     if (typeof document !== "undefined") {
       document.body.style.userSelect = "";
     }
+    const currentIds = orderedFolders.map((f) => f.id);
     const shouldCommit =
       commit &&
       dragActive &&
       dragFolderId !== null &&
       dragStartIndex >= 0 &&
       dragTargetIndex >= 0 &&
-      dragTargetIndex !== dragStartIndex;
+      dragTargetIndex !== dragStartIndex &&
+      currentIds[dragStartIndex] === dragFolderId;
     const movingId = dragFolderId;
     const targetIdx = dragTargetIndex;
-    const currentIds = orderedFolders.map((f) => f.id);
 
     dragFolderId = null;
     dragActive = false;
@@ -402,8 +403,11 @@
     if (cards.length >= 2) {
       const r0 = cards[0].getBoundingClientRect();
       const r1 = cards[1].getBoundingClientRect();
-      const measuredStep = r1.top - r0.top;
-      dragItemStep = measuredStep > 10 ? measuredStep : Math.max(48, (r0.height || 50) + 8);
+      const draggedHeight = cards[index]?.getBoundingClientRect().height || r0.height;
+      const measuredGap = r1.top - r0.bottom;
+      const gap = measuredGap >= 0 && measuredGap <= 24 ? measuredGap : 8;
+      const measuredStep = draggedHeight > 0 ? draggedHeight + gap : r1.top - r0.top;
+      dragItemStep = measuredStep > 10 ? measuredStep : Math.max(48, (draggedHeight || 50) + 8);
     } else if (cards.length === 1) {
       const h = cards[0].getBoundingClientRect().height;
       dragItemStep = h > 0 ? h + 8 : 58;
@@ -1154,6 +1158,7 @@
     width: 16px;
     height: 24px;
     flex: none;
+    touch-action: none;
     color: var(--text-dim);
     opacity: 0.55;
     transition: opacity 140ms ease, color 140ms ease;
