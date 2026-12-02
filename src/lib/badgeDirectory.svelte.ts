@@ -28,14 +28,38 @@ for (const [badge, ids] of [
   }
 }
 
-let exteraById = $state.raw(new Map<number, ExteraBadge>());
+let exteraDevs = $state.raw<Float64Array>(new Float64Array(0));
+let exteraSupporters = $state.raw<Float64Array>(new Float64Array(0));
 let cacheLoaded = false;
 let refreshAfter = 0;
+
+function hasSortedId(arr: Float64Array, target: number): boolean {
+  let lo = 0;
+  let hi = arr.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const val = arr[mid];
+    if (val === target) return true;
+    if (val < target) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return false;
+}
+
+function toSortedFloat64(ids: Iterable<number>): Float64Array {
+  const unique = Array.from(new Set(ids));
+  unique.sort((a, b) => a - b);
+  return new Float64Array(unique);
+}
 
 export function badgesForPeer(id: number | null, localKyus = false): ClientBadge[] {
   if (!validPeerId(id)) return [];
   const kyus = kyusById.get(id) ?? (localKyus ? "kyus-user" : null);
-  const extera = exteraById.get(id);
+  const extera: ExteraBadge | null = hasSortedId(exteraDevs, id)
+    ? "extera-developer"
+    : hasSortedId(exteraSupporters, id)
+      ? "extera-supporter"
+      : null;
   const badges: ClientBadge[] = [];
   if (kyus) badges.push(kyus);
   if (extera) badges.push(extera);
@@ -46,17 +70,49 @@ function restoreCache(now: number) {
   try {
     const stored = localStorage.getItem(CACHE_KEY);
     if (!stored) return;
-    const { time, roles } = JSON.parse(stored);
-    if (!Number.isSafeInteger(time) || time <= 0 || time > now || !Array.isArray(roles)) return;
-    const loaded = new Map<number, ExteraBadge>();
-    for (const entry of roles) {
-      if (!Array.isArray(entry)) continue;
-      const [id, badge] = entry;
-      if (validPeerId(id) && (badge === "extera-supporter" || badge === "extera-developer")) {
-        loaded.set(id, badge);
+    const parsed = JSON.parse(stored) as {
+      v?: unknown;
+      time?: unknown;
+      d?: unknown;
+      s?: unknown;
+      roles?: unknown;
+    };
+    const time = parsed?.time;
+    if (typeof time !== "number" || !Number.isSafeInteger(time) || time <= 0 || time > now) return;
+
+    const devIds: number[] = [];
+    const supporterIds: number[] = [];
+
+    if (parsed.v === 2 && Array.isArray(parsed.d) && Array.isArray(parsed.s)) {
+      for (const id of parsed.d) {
+        if (validPeerId(id)) devIds.push(id);
       }
+      const devSet = new Set(devIds);
+      for (const id of parsed.s) {
+        if (validPeerId(id) && !devSet.has(id)) supporterIds.push(id);
+      }
+    } else if (Array.isArray(parsed.roles)) {
+      const devSet = new Set<number>();
+      const supSet = new Set<number>();
+      for (const entry of parsed.roles) {
+        if (!Array.isArray(entry)) continue;
+        const [id, badge] = entry;
+        if (!validPeerId(id)) continue;
+        if (badge === "extera-developer") {
+          devSet.add(id);
+          supSet.delete(id);
+        } else if (badge === "extera-supporter" && !devSet.has(id)) {
+          supSet.add(id);
+        }
+      }
+      devIds.push(...devSet);
+      supporterIds.push(...supSet);
+    } else {
+      return;
     }
-    exteraById = loaded;
+
+    exteraDevs = toSortedFloat64(devIds);
+    exteraSupporters = toSortedFloat64(supporterIds);
     refreshAfter = time + REFRESH_MS;
   } catch {
     // An unavailable or corrupt cache can be rebuilt from the public directory.
@@ -108,16 +164,27 @@ export async function refreshExteraBadges(): Promise<void> {
     const profiles = await readProfiles(response);
     if (!Array.isArray(profiles)) return;
 
-    const roles = new Map<number, ExteraBadge>();
+    const devSet = new Set<number>();
+    const supporterSet = new Set<number>();
     for (const profile of profiles) {
       if (!profile || profile.type !== "USER" || profile.deleted === true || !validPeerId(profile.id)) continue;
-      if (profile.status === "DEVELOPER") roles.set(profile.id, "extera-developer");
-      else if (profile.status === "SUPPORTER" && !roles.has(profile.id)) roles.set(profile.id, "extera-supporter");
+      if (profile.status === "DEVELOPER") {
+        devSet.add(profile.id);
+        supporterSet.delete(profile.id);
+      } else if (profile.status === "SUPPORTER" && !devSet.has(profile.id)) {
+        supporterSet.add(profile.id);
+      }
     }
-    exteraById = roles;
+    const nextDevs = toSortedFloat64(devSet);
+    const nextSupporters = toSortedFloat64(supporterSet);
+    exteraDevs = nextDevs;
+    exteraSupporters = nextSupporters;
     const time = Date.now();
     refreshAfter = time + REFRESH_MS;
-    localStorage.setItem(CACHE_KEY, JSON.stringify({ time, roles: [...roles] }));
+    localStorage.setItem(
+      CACHE_KEY,
+      JSON.stringify({ v: 2, time, d: Array.from(nextDevs), s: Array.from(nextSupporters) }),
+    );
   } catch {
     // Keep the last known directory while offline or if the service is unavailable.
   }
