@@ -191,4 +191,59 @@ describe("EmojiPicker keyboard, search, and focus management", () => {
     await settle();
     expect(view.onpick).toHaveBeenCalledWith(emoji);
   });
+
+  it("lazy-loads Sticker and GIF tabs only when opened and fires callbacks on pick", async () => {
+    const { api } = await import("./ipc");
+    const setsSpy = vi.spyOn(api, "stickerSetsList").mockResolvedValue([
+      { id: "10", accessHash: "20", title: "Cats", shortName: "cats", count: 1 },
+    ]);
+    const itemsSpy = vi.spyOn(api, "stickerSetItems").mockResolvedValue([
+      { docId: "555", alt: "😺", mimeType: "image/webp", width: 512, height: 512, animated: false, video: false },
+    ]);
+    const gifsSpy = vi.spyOn(api, "savedGifsList").mockResolvedValue([
+      { docId: "777", mimeType: "video/mp4", width: 320, height: 240 },
+    ]);
+
+    const target = document.createElement("div");
+    document.body.append(target);
+    const onpick = vi.fn();
+    const onpicksticker = vi.fn();
+    const onpickgif = vi.fn();
+    const onclose = vi.fn();
+    const comp = mount(EmojiPicker, {
+      target,
+      props: { slot: "1", onpick, onpicksticker, onpickgif, onclose },
+    });
+    flushSync();
+    await settle();
+
+    // Opening on Emoji tab must make zero sticker/GIF IPC calls.
+    expect(setsSpy).not.toHaveBeenCalled();
+    expect(gifsSpy).not.toHaveBeenCalled();
+
+    const tabs = [...target.querySelectorAll<HTMLButtonElement>('.picker-mode-bar button[role="tab"]')];
+    expect(tabs).toHaveLength(3);
+
+    tabs[1].click();
+    await settle();
+    expect(setsSpy).toHaveBeenCalledTimes(1);
+    expect(itemsSpy).toHaveBeenCalledWith("10", "20", "1");
+
+    target.querySelector<HTMLButtonElement>(".sticker-cell")!.click();
+    await settle();
+    expect(onpicksticker).toHaveBeenCalledWith("555");
+    expect(onclose).toHaveBeenCalledTimes(1);
+
+    tabs[2].click();
+    await settle();
+    expect(gifsSpy).toHaveBeenCalledTimes(1);
+    target.querySelector<HTMLButtonElement>(".gif-cell")!.click();
+    await settle();
+    expect(onpickgif).toHaveBeenCalledWith("777");
+
+    unmount(comp);
+    setsSpy.mockRestore();
+    itemsSpy.mockRestore();
+    gifsSpy.mockRestore();
+  });
 });

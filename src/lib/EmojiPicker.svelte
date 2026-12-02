@@ -1,13 +1,141 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import {
+    api,
+    describeError,
+    pickerMediaThumbUrl,
+    type SavedGifItem,
+    type StickerItem,
+    type StickerSetSummary,
+  } from "./ipc";
   import { createPillSpring } from "./liquidGlass";
   import { saveSettings, settings } from "./settings.svelte";
 
   /**
-   * A small emoji panel. The glyphs come from the system emoji font, so
-   * there are no image assets to load or keep in memory.
+   * Unified Emoji, Sticker & GIF picker. Emoji glyphs come from the system
+   * font (0 IPC); Stickers & GIFs load lazily only when their tab is opened.
    */
-  let { onpick, onclose }: { onpick: (emoji: string) => void; onclose: () => void } = $props();
+  let {
+    onpick,
+    onclose,
+    slot = undefined,
+    onpicksticker = undefined,
+    onpickgif = undefined,
+  }: {
+    onpick: (emoji: string) => void;
+    onclose: () => void;
+    slot?: string;
+    onpicksticker?: (docId: string) => void;
+    onpickgif?: (docId: string) => void;
+  } = $props();
+
+  type PickerTab = "emoji" | "stickers" | "gifs";
+  let pickerTab = $state<PickerTab>("emoji");
+  const hasMediaTabs = $derived(Boolean(onpicksticker || onpickgif));
+
+  let stickerSets = $state<StickerSetSummary[]>([]);
+  let activeSetId = $state<string | null>(null);
+  let stickerItems = $state<StickerItem[]>([]);
+  let stickerLoading = $state(false);
+  let stickerError = $state("");
+  const setItemsCache = new Map<string, StickerItem[]>();
+
+  let savedGifs = $state<SavedGifItem[]>([]);
+  let gifsLoaded = false;
+  let gifsLoading = $state(false);
+  let gifsError = $state("");
+
+  let thumbMap = $state<Record<string, string>>({});
+  let thumbGen = 0;
+  let pickerDestroyed = false;
+
+  async function queuePickerThumbs(docIds: string[]) {
+    const gen = ++thumbGen;
+    const pending = docIds.filter((id) => !thumbMap[id]);
+    const CONCURRENCY = 4;
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < pending.length && !pickerDestroyed && gen === thumbGen) {
+        const docId = pending[cursor++];
+        const url = await pickerMediaThumbUrl(docId, slot);
+        if (pickerDestroyed || gen !== thumbGen || !url) continue;
+        thumbMap = { ...thumbMap, [docId]: url };
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, pending.length) }, worker));
+  }
+
+  async function openStickersTab() {
+    pickerTab = "stickers";
+    if (stickerSets.length > 0 || stickerLoading) return;
+    stickerLoading = true;
+    stickerError = "";
+    try {
+      const sets = await api.stickerSetsList(slot);
+      if (pickerDestroyed) return;
+      stickerSets = sets;
+      if (sets.length > 0) {
+        await selectStickerSet(sets[0]);
+      }
+    } catch (err) {
+      if (!pickerDestroyed) stickerError = describeError(err);
+    } finally {
+      if (!pickerDestroyed) stickerLoading = false;
+    }
+  }
+
+  async function selectStickerSet(set: StickerSetSummary) {
+    activeSetId = set.id;
+    stickerError = "";
+    const cached = setItemsCache.get(set.id);
+    if (cached) {
+      stickerItems = cached;
+      void queuePickerThumbs(cached.slice(0, 32).map((s) => s.docId));
+      return;
+    }
+    stickerLoading = true;
+    try {
+      const items = await api.stickerSetItems(set.id, set.accessHash, slot);
+      if (pickerDestroyed) return;
+      setItemsCache.set(set.id, items);
+      if (activeSetId === set.id) {
+        stickerItems = items;
+        void queuePickerThumbs(items.slice(0, 32).map((s) => s.docId));
+      }
+    } catch (err) {
+      if (!pickerDestroyed) stickerError = describeError(err);
+    } finally {
+      if (!pickerDestroyed) stickerLoading = false;
+    }
+  }
+
+  async function openGifsTab() {
+    pickerTab = "gifs";
+    if (gifsLoaded || gifsLoading) return;
+    gifsLoading = true;
+    gifsError = "";
+    try {
+      const items = await api.savedGifsList(slot);
+      if (pickerDestroyed) return;
+      savedGifs = items;
+      gifsLoaded = true;
+      void queuePickerThumbs(items.slice(0, 24).map((g) => g.docId));
+    } catch (err) {
+      if (!pickerDestroyed) gifsError = describeError(err);
+    } finally {
+      if (!pickerDestroyed) gifsLoading = false;
+    }
+  }
+
+  function pickSticker(docId: string) {
+    onpicksticker?.(docId);
+    if (!settings.emojiKeepOpen) onclose();
+  }
+
+  function pickGif(docId: string) {
+    onpickgif?.(docId);
+    if (!settings.emojiKeepOpen) onclose();
+  }
 
   const RECENT_KEY = "kyus.recentEmoji";
   const RECENT_MAX = 24;
@@ -416,6 +544,9 @@
       allGroupsMounted = true;
     });
     return () => {
+      pickerDestroyed = true;
+      thumbGen += 1;
+      setItemsCache.clear();
       cancelAnimationFrame(mountRestRaf);
       if (scrollGroupRaf) cancelAnimationFrame(scrollGroupRaf);
       if (invoker?.isConnected) invoker.focus();
@@ -599,7 +730,43 @@
   onkeydown={navigate}
 >
   <div class="emoji-head">
-    <div class="emoji-search-row">
+    {#if hasMediaTabs}
+      <div class="picker-mode-bar" role="tablist" aria-label="Режим панели">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={pickerTab === "emoji"}
+          class:on={pickerTab === "emoji"}
+          onclick={() => (pickerTab = "emoji")}
+        >
+          Эмодзи
+        </button>
+        {#if onpicksticker}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={pickerTab === "stickers"}
+            class:on={pickerTab === "stickers"}
+            onclick={() => void openStickersTab()}
+          >
+            Стикеры
+          </button>
+        {/if}
+        {#if onpickgif}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={pickerTab === "gifs"}
+            class:on={pickerTab === "gifs"}
+            onclick={() => void openGifsTab()}
+          >
+            GIF
+          </button>
+        {/if}
+      </div>
+    {/if}
+    {#if pickerTab === "emoji"}
+      <div class="emoji-search-row">
       <input
         class="emoji-search"
         type="search"
@@ -653,8 +820,77 @@
         </button>
       {/each}
     </div>
+    {/if}
   </div>
 
+  {#if pickerTab === "stickers"}
+    <div class="sticker-packs">
+      {#each stickerSets as set (set.id)}
+        <button
+          type="button"
+          class="sticker-pack-pill"
+          class:on={activeSetId === set.id}
+          title={set.title}
+          onclick={() => void selectStickerSet(set)}
+        >
+          {set.title}
+        </button>
+      {/each}
+    </div>
+    <div class="emoji-scroll">
+      {#if stickerLoading && stickerItems.length === 0}
+        <p class="empty">Загрузка стикеров…</p>
+      {:else if stickerError}
+        <p class="empty">{stickerError}</p>
+      {:else if stickerItems.length === 0}
+        <p class="empty">Нет сохранённых стикерпаков</p>
+      {:else}
+        <div class="sticker-grid">
+          {#each stickerItems as st (st.docId)}
+            <button
+              type="button"
+              class="sticker-cell"
+              title={st.alt || "Отправить стикер"}
+              onclick={() => pickSticker(st.docId)}
+            >
+              {#if thumbMap[st.docId]}
+                <img src={thumbMap[st.docId]} alt={st.alt || "Стикер"} loading="lazy" decoding="async" />
+              {:else}
+                <span>{st.alt || "✨"}</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {:else if pickerTab === "gifs"}
+    <div class="emoji-scroll">
+      {#if gifsLoading && savedGifs.length === 0}
+        <p class="empty">Загрузка GIF…</p>
+      {:else if gifsError}
+        <p class="empty">{gifsError}</p>
+      {:else if savedGifs.length === 0}
+        <p class="empty">Нет сохранённых GIF</p>
+      {:else}
+        <div class="gif-grid">
+          {#each savedGifs as gif (gif.docId)}
+            <button
+              type="button"
+              class="gif-cell"
+              title="Отправить GIF"
+              onclick={() => pickGif(gif.docId)}
+            >
+              {#if thumbMap[gif.docId]}
+                <img src={thumbMap[gif.docId]} alt="GIF" loading="lazy" decoding="async" />
+              {:else}
+                <span class="gif-badge">GIF</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {:else}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div
     class="emoji-scroll"
@@ -721,6 +957,7 @@
       <p class="empty">Ничего не найдено</p>
     {/each}
   </div>
+  {/if}
 </div>
 
 <style>
@@ -932,6 +1169,125 @@
   .grid button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
+  }
+
+  .picker-mode-bar {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--bg-input) 72%, transparent);
+  }
+
+  .picker-mode-bar button {
+    height: 26px;
+    border: none;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .picker-mode-bar button.on {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    color: var(--text);
+  }
+
+  .sticker-packs {
+    display: flex;
+    gap: 4px;
+    padding: 6px 0 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    flex: none;
+  }
+
+  .sticker-packs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .sticker-pack-pill {
+    flex: none;
+    max-width: 110px;
+    padding: 4px 9px;
+    border: none;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg-input) 75%, transparent);
+    color: var(--text-dim);
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .sticker-pack-pill.on {
+    background: color-mix(in srgb, var(--accent) 24%, transparent);
+    color: var(--text);
+  }
+
+  .sticker-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+    padding: 4px 0;
+  }
+
+  .sticker-cell {
+    aspect-ratio: 1;
+    padding: 4px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    display: grid;
+    place-items: center;
+    font-size: 24px;
+    cursor: pointer;
+  }
+
+  .sticker-cell:hover {
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+  }
+
+  .sticker-cell img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+
+  .gif-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    padding: 6px 0;
+  }
+
+  .gif-cell {
+    aspect-ratio: 4 / 3;
+    padding: 0;
+    border: none;
+    border-radius: 10px;
+    overflow: hidden;
+    background: color-mix(in srgb, var(--bg-input) 78%, transparent);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+
+  .gif-cell img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .gif-badge {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--text-dim);
   }
 
   @media (prefers-reduced-motion: reduce) {

@@ -3133,6 +3133,18 @@
     field?.setSelectionRange(start + emoji.length, start + emoji.length);
   }
 
+  async function sendPickerDocument(docId: string, label: string) {
+    const slot = accountSlot;
+    const targetPeer = peerId;
+    const replyId = replyTo?.id ?? null;
+    try {
+      await api.sendSavedDocument(targetPeer, docId, replyId, topicId, slot);
+      if (replyTo && replyTo.id === replyId) replyTo = null;
+    } catch (err) {
+      showToast(`Не удалось отправить ${label}: ${describeError(err)}`, "error");
+    }
+  }
+
   /** Arrow Up in an empty input edits the last own text message, as in Telegram. */
   function editLast() {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -8748,7 +8760,13 @@
 
   {#if emojiOpen && EmojiPickerLazy.current}
     {@const EmojiPicker = EmojiPickerLazy.current}
-    <EmojiPicker onpick={insertEmoji} onclose={() => (emojiOpen = false)} />
+    <EmojiPicker
+      slot={accountSlot}
+      onpick={insertEmoji}
+      onpicksticker={(docId) => void sendPickerDocument(docId, "стикер")}
+      onpickgif={(docId) => void sendPickerDocument(docId, "GIF")}
+      onclose={() => (emojiOpen = false)}
+    />
   {/if}
 </div>
 
@@ -10412,6 +10430,33 @@
 
   .row.selected .message {
     box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 52%, transparent);
+  }
+
+  :global(:root[data-glass-selection="on"]) .row.selected .message {
+    box-shadow:
+      inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 62%, transparent),
+      0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent),
+      inset 0 1px 0 rgb(255 255 255 / 22%);
+    animation: msg-select-pop calc(210ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes msg-select-pop {
+    from {
+      transform: scale(0.985);
+    }
+    to {
+      transform: scale(1);
+    }
+  }
+
+  :global([data-eco="true"]) .row.selected .message {
+    animation: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .row.selected .message {
+      animation: none;
+    }
   }
 
   .row.selected .message.out:not(.round-bubble) {

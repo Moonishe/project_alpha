@@ -37,7 +37,7 @@
     pctToListDensity,
     settings,
   } from "../lib/settings.svelte";
-  import { createPillSpring, squish } from "../lib/liquidGlass";
+  import { createPillSpring, glassShine, squish } from "../lib/liquidGlass";
   import VirtualList from "../lib/VirtualList.svelte";
   import Avatar from "../lib/Avatar.svelte";
   import BirthdaysPill from "../lib/BirthdaysPill.svelte";
@@ -1842,6 +1842,7 @@
             class:lens-hovered={lensHoveredId === 0}
             title="Все чаты"
             use:squish={{ scale: 0.96 }}
+            use:glassShine
             onclick={() => chooseFolder(0)}
           >
             <span class="tab-ico" aria-hidden="true">
@@ -1864,6 +1865,7 @@
               class:folder-drop-after={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx > folderDragFromIdx}
               title={sanitizeDisplayLabel(f.title)}
               use:squish={{ scale: 0.96 }}
+              use:glassShine
               onpointerdown={(event) => handleFolderTabPointerDown(event, f.id)}
               onclick={() => {
                 if (suppressFolderDragClick) {
@@ -1936,6 +1938,7 @@
                 class:on={activeFolderId === 0}
                 class:lens-hovered={lensHoveredId === 0}
                 use:squish={{ scale: 0.96 }}
+                use:glassShine
                 onclick={() => chooseFolder(0)}
               >
                 <span class="tab-label">Все чаты</span>
@@ -1955,6 +1958,7 @@
                   class:folder-drop-after={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx > folderDragFromIdx}
                   title={sanitizeDisplayLabel(f.title)}
                   use:squish={{ scale: 0.96 }}
+                  use:glassShine
                   onpointerdown={(event) => handleFolderTabPointerDown(event, f.id)}
                   onclick={() => {
                     if (suppressFolderDragClick) {

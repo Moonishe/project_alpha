@@ -28,6 +28,7 @@ pub mod scam_registry;
 pub mod security;
 mod service;
 mod settings;
+mod stickers;
 mod store;
 mod tg;
 mod transcribe;
@@ -464,6 +465,11 @@ pub fn run() {
             moderation::moderation_set_peer_blocked,
             moderation::moderation_restrictions,
             currency::currency_rates,
+            stickers::sticker_sets_list,
+            stickers::sticker_set_items,
+            stickers::saved_gifs_list,
+            stickers::picker_media_thumb,
+            stickers::send_saved_document,
             welcome::welcome_templates,
             welcome::welcome_template_save,
             welcome::welcome_template_delete,

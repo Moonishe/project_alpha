@@ -1640,3 +1640,33 @@ select:focus-visible {
 [data-scrolling="1"] *::after {
   animation-play-state: paused !important;
 }
+
+.glass-shine-host {
+  position: relative;
+  overflow: hidden;
+}
+
+:root[data-touch-shine="on"]:not([data-eco="true"]) .glass-shine-host::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  opacity: 0;
+  background: radial-gradient(
+    110px circle at var(--shine-x, 50%) var(--shine-y, 50%),
+    rgb(255 255 255 / 16%),
+    transparent 70%
+  );
+  transition: opacity calc(160ms * var(--anim-speed-scale, 1)) ease;
+}
+
+:root[data-touch-shine="on"]:not([data-eco="true"]) .glass-shine-host[data-shining="true"]::after {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glass-shine-host::after {
+    display: none;
+  }
+}

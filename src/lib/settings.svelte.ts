@@ -113,6 +113,10 @@ export type NeuralTypingSettings = {
 
 export const CURRENCY_LENS_TARGETS = ["RUB", "USD", "EUR", "UAH", "KZT", "GBP", "TRY", "BYN", "USDT", "TON"] as const;
 export type CurrencyLensTarget = (typeof CURRENCY_LENS_TARGETS)[number];
+export const PRESS_STYLES = ["soft", "spring", "jelly", "off"] as const;
+export type PressStyle = (typeof PRESS_STYLES)[number];
+export const ANIM_SPEEDS = ["fast", "normal", "smooth"] as const;
+export type AnimSpeed = (typeof ANIM_SPEEDS)[number];
 
 type Stored = {
   textSize: TextSize;
@@ -241,6 +245,10 @@ type Stored = {
   countMutedInFolders: boolean;
   glassGlareEnabled: boolean;
   glassGlareIntensity: number;
+  pressStyle: PressStyle;
+  animSpeed: AnimSpeed;
+  glassTouchShine: boolean;
+  glassSelectionFrame: boolean;
   pauseAnimationsOnScroll: boolean;
   filterExcludePrivate: boolean;
   filterExcludeGroups: boolean;
@@ -427,6 +435,10 @@ const DEFAULTS: Stored = {
   countMutedInFolders: false,
   glassGlareEnabled: true,
   glassGlareIntensity: 78,
+  pressStyle: "spring",
+  animSpeed: "normal",
+  glassTouchShine: true,
+  glassSelectionFrame: true,
   pauseAnimationsOnScroll: true,
   filterExcludePrivate: false,
   filterExcludeGroups: false,
@@ -523,6 +535,8 @@ const BOOL_KEYS = [
   "zeroNotifyDelay",
   "countMutedInFolders",
   "glassGlareEnabled",
+  "glassTouchShine",
+  "glassSelectionFrame",
   "pauseAnimationsOnScroll",
   "filterExcludePrivate",
   "filterExcludeGroups",
@@ -1074,6 +1088,8 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
   out.linkGuardMode = pickEnum(raw.linkGuardMode, LINK_GUARD_MODES, DEFAULTS.linkGuardMode);
   out.hidePhoneMode = pickEnum(raw.hidePhoneMode, HIDE_PHONE_MODES, DEFAULTS.hidePhoneMode);
   out.currencyLensTarget = pickEnum(raw.currencyLensTarget, CURRENCY_LENS_TARGETS, DEFAULTS.currencyLensTarget);
+  out.pressStyle = pickEnum(raw.pressStyle, PRESS_STYLES, DEFAULTS.pressStyle);
+  out.animSpeed = pickEnum(raw.animSpeed, ANIM_SPEEDS, DEFAULTS.animSpeed);
   out.doubleRmbAction = pickEnum(raw.doubleRmbAction, DOUBLE_RMB_ACTIONS, DEFAULTS.doubleRmbAction);
   if (typeof raw.keywordRadarWords === "string" && raw.keywordRadarWords.length <= 2048) {
     out.keywordRadarWords = raw.keywordRadarWords;
@@ -1336,6 +1352,13 @@ export function applyVisualSettings() {
   style.setProperty("--glass-glare-opacity", (0.78 * glareFactor).toFixed(3));
   style.setProperty("--glass-panel-glare-opacity", (0.72 * glareFactor).toFixed(3));
   style.setProperty("--glass-chromatic-glare-opacity", (0.86 * glareFactor).toFixed(3));
+  const pressStyle = pickEnum(settings.pressStyle, PRESS_STYLES, DEFAULTS.pressStyle);
+  const animSpeed = pickEnum(settings.animSpeed, ANIM_SPEEDS, DEFAULTS.animSpeed);
+  ds.pressStyle = pressStyle;
+  ds.animSpeed = animSpeed;
+  ds.touchShine = settings.glassTouchShine && settings.highQuality && ds.eco !== "true" ? "on" : "off";
+  ds.glassSelection = settings.glassSelectionFrame ? "on" : "off";
+  style.setProperty("--anim-speed-scale", animSpeed === "fast" ? "0.72" : animSpeed === "smooth" ? "1.35" : "1");
   syncDesktopAppearance(document.documentElement, resolveDesktopIcon(iconPack));
   refreshAllGlass();
 }
