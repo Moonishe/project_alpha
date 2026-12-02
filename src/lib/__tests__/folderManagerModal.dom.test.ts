@@ -253,6 +253,36 @@ describe("FolderManagerModal", () => {
     expect(onupdated).toHaveBeenCalledWith(reordered);
   });
 
+  it("reorders folders smoothly via mouse pointer drag-and-drop", async () => {
+    const reordered = [
+      makeFolder(3, { title: "Друзья", emoticon: "💬", contacts: true }),
+      makeFolder(2, { title: "Работа", emoticon: "💼", groups: true }),
+    ];
+    stubCommand("reorder_folders", reordered);
+
+    const { onupdated } = mountModal();
+    await settle();
+
+    const firstCard = document.querySelector<HTMLElement>('.folder-card[data-folder-id="2"]')!;
+    expect(firstCard).not.toBeNull();
+
+    await fireEvent.pointerDown(firstCard, { button: 0, clientY: 100 });
+    await fireEvent.pointerMove(window, { clientY: 162 });
+    await settle();
+    expect(firstCard.classList.contains("dragging")).toBe(true);
+
+    await fireEvent.pointerUp(window, { clientY: 162 });
+    await settle();
+
+    expect(lastCallOf("reorder_folders")?.args[0]).toEqual({
+      slot: "acc1",
+      selfId: 1,
+      order: [3, 2],
+    });
+    expect(JSON.parse(localStorage.getItem(folderOrderKey("acc1")) || "[]")).toEqual([3, 2]);
+    expect(onupdated).toHaveBeenCalledWith(reordered);
+  });
+
   it("closes on Escape and backdrop click", async () => {
     const { onclose } = mountModal();
     await settle();

@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
-  import { createPillSpring, liquidGlass } from "./liquidGlass";
+  import { onMount, tick, untrack } from "svelte";
+  import { createPillSpring } from "./liquidGlass";
   import { saveSettings, settings } from "./settings.svelte";
 
   /**
@@ -259,11 +259,33 @@
     return results;
   });
 
-  const defaultFocusEmoji = $derived.by(() => {
-    if (!trimmedQuery && favorites.length > 0) return favorites[0];
-    if (!trimmedQuery && recent.length > 0) return recent[0];
-    return filteredGroups[0]?.emojis[0] ?? null;
+  const defaultActiveKey = $derived.by(() => {
+    if (!trimmedQuery && favorites.length > 0) return `favorites:${favorites[0]}`;
+    if (!trimmedQuery && recent.length > 0) return `recent:${recent[0]}`;
+    const firstGroup = filteredGroups[0];
+    return firstGroup && firstGroup.emojis.length > 0 ? `${firstGroup.id}:0` : null;
   });
+
+  const favoriteSet = $derived(new Set(favorites));
+
+  const renderedKeySet = $derived.by(() => {
+    const set = new Set<string>();
+    if (!trimmedQuery) {
+      for (const e of favorites) set.add(`favorites:${e}`);
+      for (const e of recent) set.add(`recent:${e}`);
+    }
+    for (const g of filteredGroups) {
+      for (let i = 0; i < g.emojis.length; i += 1) {
+        set.add(`${g.id}:${i}`);
+      }
+    }
+    return set;
+  });
+
+  let activeEmojiKey = $state<string | null>(null);
+  const effectiveActiveKey = $derived(
+    activeEmojiKey && renderedKeySet.has(activeEmojiKey) ? activeEmojiKey : defaultActiveKey,
+  );
 
   let activeEmojiEl: HTMLButtonElement | null = null;
   let scrollGroupRaf = 0;
@@ -286,32 +308,32 @@
     if (activeEmojiEl && activeEmojiEl !== target && activeEmojiEl.isConnected) {
       activeEmojiEl.tabIndex = -1;
     }
+    const key = target.dataset.emojiKey ?? null;
+    if (key) activeEmojiKey = key;
     target.tabIndex = 0;
     activeEmojiEl = target;
   }
 
-  // Keep roving tabIndex invariant (exactly one tabbable emoji button) after
-  // favorites/recent/search mutations add or remove buttons.
-  $effect(() => {
-    void favorites.length;
-    void recent.length;
-    void trimmedQuery;
-    void tick().then(() => {
-      const buttons = emojiButtons();
-      if (buttons.length === 0) {
-        activeEmojiEl = null;
-        return;
-      }
-      const keep =
-        activeEmojiEl && activeEmojiEl.isConnected && buttons.includes(activeEmojiEl)
-          ? activeEmojiEl
-          : buttons[0];
-      for (const btn of buttons) {
-        btn.tabIndex = btn === keep ? 0 : -1;
-      }
-      activeEmojiEl = keep;
-    });
-  });
+  function emojiButtonFromEvent(event: Event): HTMLButtonElement | null {
+    return (event.target as Element | null)?.closest<HTMLButtonElement>("button[data-emoji]") ?? null;
+  }
+
+  function handleGridClick(event: MouseEvent) {
+    const btn = emojiButtonFromEvent(event);
+    const emoji = btn?.dataset.emoji;
+    if (emoji) pick(emoji);
+  }
+
+  function handleGridContextMenu(event: MouseEvent) {
+    const btn = emojiButtonFromEvent(event);
+    const emoji = btn?.dataset.emoji;
+    if (emoji) toggleFavorite(emoji, event);
+  }
+
+  function handleGridFocusIn(event: FocusEvent) {
+    const btn = emojiButtonFromEvent(event);
+    if (btn) makeCurrent(btn);
+  }
 
   // Sliding pill spring along the horizontal category bar.
   $effect(() => {
@@ -325,7 +347,7 @@
     }
     const spring = createPillSpring(strip, pill, "x");
     pillSpring = spring;
-    lastPillCat = activeCat;
+    lastPillCat = untrack(() => activeCat);
 
     const syncImmediate = () => {
       spring.sync(strip.querySelector<HTMLElement>('[role="tab"].on'), true);
@@ -370,14 +392,14 @@
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (searchInput) {
-      searchInput.focus();
+      searchInput.focus({ preventScroll: true });
     } else {
       const first = panel?.querySelector<HTMLButtonElement>(".grid button[data-emoji]");
       if (first) {
         makeCurrent(first);
-        first.focus();
+        first.focus({ preventScroll: true });
       } else {
-        panel?.focus();
+        panel?.focus({ preventScroll: true });
       }
     }
     return () => {
@@ -550,13 +572,12 @@
 
 <div class="emoji-backdrop" onclick={onclose} role="presentation"></div>
 <div
-  class="emoji-panel glass-panel"
+  class="emoji-panel glass-panel-static"
   role="dialog"
   aria-modal="true"
   aria-label="Эмодзи"
   tabindex="-1"
   bind:this={panel}
-  use:liquidGlass={{ radius: 22, tier: "panel" }}
   onkeydown={navigate}
 >
   <div class="emoji-head">
@@ -616,21 +637,28 @@
     </div>
   </div>
 
-  <div class="emoji-scroll" bind:this={scrollEl} onscroll={onScrollGroups}>
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+  <div
+    class="emoji-scroll"
+    bind:this={scrollEl}
+    onscroll={onScrollGroups}
+    onclick={handleGridClick}
+    oncontextmenu={handleGridContextMenu}
+    onfocusin={handleGridFocusIn}
+  >
     {#if !trimmedQuery && favorites.length > 0}
       <div class="emoji-group-block">
         <p class="group" data-group="favorites">Избранные ★</p>
         <div class="grid">
           {#each favorites as emoji (emoji)}
+            {@const key = `favorites:${emoji}`}
             <button
               data-emoji={emoji}
+              data-emoji-key={key}
               class="fav-emoji"
               aria-label={`Эмодзи ${emoji}`}
               title={`Вставить ${emoji} (ПКМ — убрать из избранного)`}
-              tabindex={emoji === defaultFocusEmoji ? 0 : -1}
-              onfocus={(event) => makeCurrent(event.currentTarget)}
-              oncontextmenu={(event) => toggleFavorite(emoji, event)}
-              onclick={() => pick(emoji)}
+              tabindex={key === effectiveActiveKey ? 0 : -1}
             >{emoji}</button>
           {/each}
         </div>
@@ -641,34 +669,32 @@
         <p class="group" data-group="recent">Недавние</p>
         <div class="grid">
           {#each recent as emoji (emoji)}
+            {@const key = `recent:${emoji}`}
             <button
               data-emoji={emoji}
-              class:fav-emoji={favorites.includes(emoji)}
+              data-emoji-key={key}
+              class:fav-emoji={favoriteSet.has(emoji)}
               aria-label={`Эмодзи ${emoji}`}
               title={`Вставить ${emoji} (ПКМ — ★ избранное)`}
-              tabindex={favorites.length === 0 && emoji === defaultFocusEmoji ? 0 : -1}
-              onfocus={(event) => makeCurrent(event.currentTarget)}
-              oncontextmenu={(event) => toggleFavorite(emoji, event)}
-              onclick={() => pick(emoji)}
+              tabindex={key === effectiveActiveKey ? 0 : -1}
             >{emoji}</button>
           {/each}
         </div>
       </div>
     {/if}
-    {#each filteredGroups as group, groupIdx (group.id)}
+    {#each filteredGroups as group (group.id)}
       <div class="emoji-group-block">
         <p class="group" data-group={group.id}>{group.title}</p>
         <div class="grid">
           {#each group.emojis as emoji, index (index)}
+            {@const key = `${group.id}:${index}`}
             <button
               data-emoji={emoji}
-              class:fav-emoji={favorites.includes(emoji)}
+              data-emoji-key={key}
+              class:fav-emoji={favoriteSet.has(emoji)}
               aria-label={`Эмодзи ${emoji}`}
               title={`Вставить ${emoji} (ПКМ — ★ избранное)`}
-              tabindex={trimmedQuery || (favorites.length === 0 && recent.length === 0) ? (groupIdx === 0 && index === 0 ? 0 : -1) : -1}
-              onfocus={(event) => makeCurrent(event.currentTarget)}
-              oncontextmenu={(event) => toggleFavorite(emoji, event)}
-              onclick={() => pick(emoji)}
+              tabindex={key === effectiveActiveKey ? 0 : -1}
             >{emoji}</button>
           {/each}
         </div>
@@ -704,11 +730,11 @@
   @keyframes emoji-pop {
     from {
       opacity: 0;
-      transform: translateY(8px) scale(0.96);
+      transform: translateY(6px);
     }
     to {
       opacity: 1;
-      transform: translateY(0) scale(1);
+      transform: translateY(0);
     }
   }
 
@@ -861,7 +887,8 @@
 
   .emoji-group-block {
     content-visibility: auto;
-    contain-intrinsic-size: auto 180px;
+    contain: layout style paint;
+    contain-intrinsic-size: 0 180px;
   }
 
   .grid {

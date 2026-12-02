@@ -8,11 +8,13 @@ vi.mock("@tauri-apps/api/core", async () => {
 import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import { flushSync, tick } from "svelte";
 import ContextMenu from "../ContextMenu.svelte";
+import contextMenuSource from "../ContextMenu.svelte?raw";
 import Toast from "../Toast.svelte";
 import { closeMenu, contextMenu, openMenu } from "../menu.svelte";
 import { toastState } from "../notify.svelte";
 import { mountChat, openContextMenu, settle } from "../test-setup/chat";
 import { makeMessage } from "../test-setup/fixtures";
+import { componentCss, declaration, ruleBody } from "../test-setup/styleCheck";
 
 async function settleMenu(): Promise<void> {
   for (let i = 0; i < 4; i += 1) {
@@ -208,5 +210,33 @@ describe("ContextMenu hold-to-morph, ordering & copy toast", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("focuses .menu container on mouse open (no initial quick-btn focus ring) and moves on ArrowDown", async () => {
+    render(ContextMenu);
+    openMenu(
+      new MouseEvent("contextmenu", { clientX: 80, clientY: 80 }),
+      [{ label: "Копировать", action: vi.fn() }],
+      { emojis: ["👍", "❤️", "🔥", "😁", "😱", "😢", "🙏"], active: null, pick: vi.fn() },
+      undefined,
+      [{ id: "reply", label: "Ответить", icon: "reply", action: vi.fn() }],
+    );
+    await settleMenu();
+
+    const menuEl = document.querySelector<HTMLElement>(".menu")!;
+    const quickBtn = document.querySelector<HTMLButtonElement>(".quick-btn")!;
+    expect(document.activeElement).toBe(menuEl);
+    expect(document.activeElement).not.toBe(quickBtn);
+
+    await fireEvent.keyDown(menuEl, { key: "ArrowDown" });
+    await settleMenu();
+    expect(document.activeElement).toBe(quickBtn);
+
+    const css = componentCss(contextMenuSource);
+    const stripCss = ruleBody(css, ".strip.glass-surface");
+    expect(declaration(stripCss, "overflow-x")).toBe("auto");
+    expect(declaration(stripCss, "max-width")).toBe("100%");
+    const emojiCss = ruleBody(css, ".emoji");
+    expect(declaration(emojiCss, "padding")).toBe("0");
   });
 });

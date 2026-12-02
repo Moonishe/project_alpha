@@ -728,6 +728,19 @@ describe("SettingsModal", () => {
     expect(settings.adBlockEnabled).toBe(false);
     expect(settings.scamRegistryEnabled).toBe(false);
 
+    // Consolidated Privacy tab has 3 unified cards + working Ghost scope and Access sub-tabs.
+    expect(document.querySelectorAll(".stage-panel .stage-section")).toHaveLength(3);
+    const accountScopeTab = document.querySelector<HTMLButtonElement>('[aria-label="Область Ghost Мода"] [role="tab"]:nth-child(2)')!;
+    await fireEvent.click(accountScopeTab);
+    await settle();
+    expect(accountScopeTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.body.textContent).toContain("Нет доступных слотов аккаунтов.");
+
+    const hiddenAccessTab = document.querySelector<HTMLButtonElement>('[aria-label="Режим защиты доступа"] [role="tab"]:nth-child(2)')!;
+    await fireEvent.click(hiddenAccessTab);
+    await settle();
+    expect(document.body.textContent).toContain("Rust PIN");
+
     await fireEvent.click(findTab("Оформление"));
     await settle();
     const atmGroup = document.querySelector<HTMLElement>('[aria-label="Атмосфера фона"]')!;

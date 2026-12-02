@@ -8626,7 +8626,13 @@
             target.value = "";
           }}
         />
-        <button class="attach" use:squish={{ dragPull: true, scale: 0.93 }} onclick={() => (emojiOpen = !emojiOpen)} aria-label="Эмодзи">
+        <button
+          class="attach"
+          use:squish={{ dragPull: true, scale: 0.93 }}
+          onpointerenter={() => void EmojiPickerLazy.load()}
+          onclick={() => (emojiOpen = !emojiOpen)}
+          aria-label="Эмодзи"
+        >
           <Icon name="smile" size={22} strokeWidth={1.8} />
         </button>
         {#if dialog.kind === "user" && !editing}

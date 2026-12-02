@@ -141,7 +141,13 @@
     if (!hasMenu) return;
     const previous = document.activeElement as HTMLElement | null;
     active = 0;
-    tick().then(() => focusButton(0));
+    tick().then(() => {
+      const list = buttons();
+      for (let i = 0; i < list.length; i++) {
+        list[i].tabIndex = i === 0 ? 0 : -1;
+      }
+      box?.focus({ preventScroll: true });
+    });
     return () => {
       clearHoldMorph();
       expandedSubmenuIndex = null;
@@ -159,10 +165,24 @@
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
+      if (document.activeElement === box) {
+        const list = buttons();
+        if (list.length > 0) {
+          focusButton(event.key === "ArrowDown" ? 0 : list.length - 1);
+        }
+        return;
+      }
       move(event.key === "ArrowDown" ? 1 : -1);
     } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       const delta = event.key === "ArrowRight" ? 1 : -1;
       const curEl = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
+      if (!curEl && document.activeElement === box) {
+        const firstStripOrQuick = quickButtons()[0] ?? stripButtons()[0];
+        event.preventDefault();
+        if (firstStripOrQuick) focusElement(firstStripOrQuick);
+        else focusButton(0);
+        return;
+      }
       if (curEl?.classList.contains("quick-btn")) {
         const qBtns = quickButtons();
         const idx = qBtns.indexOf(curEl);
@@ -220,6 +240,13 @@
       if (list.length > 0) focusButton(event.key === "Home" ? 0 : list.length - 1);
     } else if (event.key === "Tab") {
       event.preventDefault();
+      if (document.activeElement === box) {
+        const list = buttons();
+        if (list.length > 0) {
+          focusButton(event.shiftKey ? list.length - 1 : 0);
+        }
+        return;
+      }
       move(event.shiftKey ? -1 : 1);
     } else if (event.key === "Escape") {
       event.stopPropagation();
@@ -481,7 +508,7 @@
     position: fixed;
     z-index: var(--z-menu, 70);
     min-width: 190px;
-    max-width: min(290px, calc(100vw - 16px));
+    max-width: min(324px, calc(100vw - 16px));
     max-height: calc(100vh - 8px);
     overflow-y: auto;
     display: flex;
@@ -491,6 +518,10 @@
     background: var(--bg-raised);
     box-shadow: 0 6px 24px rgb(0 0 0 / 45%);
     visibility: hidden;
+  }
+
+  .menu:focus {
+    outline: none;
   }
 
   .menu.placed {
@@ -569,12 +600,16 @@
   }
 
   .emoji {
-    flex: 1;
+    flex: 1 1 0;
+    min-width: 34px;
+    height: 34px;
+    display: inline-flex;
+    align-items: center;
     justify-content: center;
-    padding: 4px 6px;
-    border-radius: 8px;
-    font-size: calc(20px * var(--text-scale, var(--scale, 1)));
-    line-height: 1.2;
+    padding: 0;
+    border-radius: 999px;
+    font-size: calc(19px * var(--text-scale, var(--scale, 1)));
+    line-height: 1;
   }
 
   .emoji.on {
@@ -594,15 +629,27 @@
   .strip.glass-surface {
     flex: none;
     pointer-events: auto;
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
     display: flex;
+    align-items: center;
+    justify-content: space-between;
     gap: 2px;
     padding: 4px 6px;
     margin-bottom: 0;
     border: none;
     border-radius: 22px;
     background: var(--glass-bg-elevated);
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
     transform-origin: var(--menu-origin, top left);
     animation: menu-pop 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  .strip.glass-surface::-webkit-scrollbar {
+    display: none;
   }
 
   .strip.glass-surface > .emoji {
@@ -612,9 +659,12 @@
   .quick-bar.glass-surface {
     flex: none;
     pointer-events: auto;
+    width: 100%;
+    box-sizing: border-box;
     display: grid;
     grid-auto-flow: column;
     grid-auto-columns: 1fr;
+    align-items: center;
     gap: 2px;
     padding: 4px 6px;
     border-radius: 18px;
@@ -624,8 +674,12 @@
   }
 
   .quick-btn {
+    min-width: 0;
+    height: 34px;
+    display: inline-flex;
+    align-items: center;
     justify-content: center;
-    padding: 6px;
+    padding: 0 8px;
     border-radius: 12px;
   }
 
