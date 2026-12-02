@@ -132,6 +132,15 @@
     saveSettings();
   }
 
+  function selectCategory(catId: string | null) {
+    const hadPeer = selectedPeerId !== null;
+    selectedCategoryId = catId;
+    selectedPeerId = null;
+    if (hadPeer) {
+      void loadInitial();
+    }
+  }
+
   function createCategory() {
     const name = newCatName.trim().slice(0, 32);
     if (!name || newCatPeers.size === 0) return;
@@ -144,8 +153,7 @@
     };
     settings.feedCategories = [...settings.feedCategories, cat].slice(0, 20);
     saveSettings();
-    selectedCategoryId = cat.id;
-    selectedPeerId = null;
+    selectCategory(cat.id);
     newCatName = "";
     newCatPeers = new Set();
     showCategoryCreator = false;
@@ -435,7 +443,7 @@
             type="button"
             class="feed-chip"
             class:on={selectedCategoryId === null}
-            onclick={() => (selectedCategoryId = null)}
+            onclick={() => selectCategory(null)}
           >Все категории</button>
           {#each settings.feedCategories as cat (cat.id)}
             <span class="feed-cat-wrap">
@@ -443,10 +451,7 @@
                 type="button"
                 class="feed-chip"
                 class:on={selectedCategoryId === cat.id}
-                onclick={() => {
-                  selectedCategoryId = cat.id;
-                  selectedPeerId = null;
-                }}
+                onclick={() => selectCategory(cat.id)}
               >{cat.emoji} {cat.name}</button>
               <button
                 type="button"

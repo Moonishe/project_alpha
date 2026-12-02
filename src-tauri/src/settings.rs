@@ -742,6 +742,7 @@ impl Settings {
     pub fn set_media_route(&self, mode: &str, proxy_id: Option<&str>) -> Result<AppSettings, UiError> {
         let normalized_mode = match mode.trim() {
             "direct" | "ws" | "proxy" => mode.trim().to_owned(),
+            "tgWsProxy" => "ws".to_owned(),
             _ => "same".to_owned(),
         };
         let mut cached = self.lock();
@@ -872,10 +873,17 @@ impl Settings {
             _ => "openai".to_owned(),
         };
         crate::translate::validate_llm_config(&llm_provider, llm_base_url, llm_model)?;
+        let provider_changed = llm_provider != current.llm_provider;
+        let same_nonempty_key = !current.llm_api_keys.trim().is_empty()
+            && llm_api_keys.trim() == current.llm_api_keys.trim();
         current.llm_provider = llm_provider;
         current.llm_base_url = llm_base_url.trim().to_owned();
         current.llm_model = llm_model.trim().to_owned();
-        current.llm_api_keys = llm_api_keys.trim().to_owned();
+        current.llm_api_keys = if provider_changed && same_nonempty_key {
+            String::new()
+        } else {
+            llm_api_keys.trim().to_owned()
+        };
         current.llm_system_prompt = llm_system_prompt.trim().to_owned();
         current.llm_temperature_tenths = llm_temperature_tenths.min(20);
         self.persist(&current, cached)?;
@@ -1565,6 +1573,49 @@ mod tests {
         assert!(snap.auto_translate_chats_by_slot.get("slot_b").is_none());
         settings.toggle_auto_translate_chat("slot_a", 42, false).unwrap();
         assert!(settings.get().auto_translate_chats_by_slot.is_empty());
+
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llm_provider_switch_clears_previous_api_key_when_unchanged() {
+        let dir = dir("llm-key-isolation");
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+        settings
+            .set_translation_settings(
+                "llm",
+                "ru",
+                true,
+                "",
+                "openai",
+                "",
+                "gpt-4o-mini",
+                "sk-openai-secret",
+                "",
+                3,
+            )
+            .unwrap();
+        assert_eq!(settings.get().llm_api_keys, "sk-openai-secret");
+
+        // Switching to Groq while passing the stale OpenAI key must drop it.
+        let switched = settings
+            .set_translation_settings(
+                "llm",
+                "ru",
+                true,
+                "",
+                "groq",
+                "",
+                "",
+                "sk-openai-secret",
+                "",
+                3,
+            )
+            .unwrap();
+        assert_eq!(switched.llm_provider, "groq");
+        assert!(switched.llm_api_keys.is_empty());
 
         drop(settings);
         let _ = std::fs::remove_dir_all(&dir);

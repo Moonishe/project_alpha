@@ -272,7 +272,10 @@ async fn handle_socks5_client(
         client.read_exact(&mut plen).await.ok()?;
         let mut passwd = vec![0u8; plen[0] as usize];
         client.read_exact(&mut passwd).await.ok()?;
-        if !(ct_eq(&uname, auth_user.as_bytes()) && ct_eq(&passwd, auth_pass.as_bytes())) {
+        let media_uname = format!("{auth_user}-media");
+        let is_media_client = ct_eq(&uname, media_uname.as_bytes());
+        let is_main_client = ct_eq(&uname, auth_user.as_bytes());
+        if !((is_main_client || is_media_client) && ct_eq(&passwd, auth_pass.as_bytes())) {
             let _ = client.write_all(&[0x01, 0x01]).await;
             return None;
         }
@@ -285,7 +288,7 @@ async fn handle_socks5_client(
             let _ = client.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
             return None;
         }
-        match req_hdr[3] {
+        let target = match req_hdr[3] {
             0x01 => {
                 let mut ip = [0u8; 4];
                 let mut port = [0u8; 2];
@@ -320,17 +323,24 @@ async fn handle_socks5_client(
                 let _ = client.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 None
             }
-        }
+        }?;
+        Some((target, is_media_client))
     })
     .await
     .ok()
     .flatten();
 
-    let Some(target) = target_res else {
+    let Some((target, force_media)) = target_res else {
         return;
     };
 
-    let target_addr = match (&route, target) {
+    let domain_route = if force_media {
+        media_route.as_ref().unwrap_or(&route)
+    } else {
+        &route
+    };
+
+    let target_addr = match (domain_route, target) {
         (ActiveRoute::Socks5 { entry, doh_provider, custom_doh_url, ip_strategy }, SocksTarget::Domain(host, port)) => {
             if client
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -406,19 +416,7 @@ async fn handle_socks5_client(
         }
     };
 
-    let effective_route = match media_route {
-        Some(mr) => {
-            let empty_map = std::collections::HashMap::new();
-            if tg_ws_proxy::classify_telegram_ip(target_addr.ip(), &empty_map)
-                .is_some_and(|t| t.is_media)
-            {
-                mr
-            } else {
-                route
-            }
-        }
-        None => route,
-    };
+    let effective_route = select_effective_route(route, media_route, target_addr.ip(), force_media);
 
     // Reply success immediately so MTProto handshake bytes can flow into the selected transport.
     if client
@@ -565,5 +563,54 @@ async fn handle_socks5_client(
                 stall::relay_with_stall_guard(client, remote, "direct", &target_addr.to_string()).await;
             }
         }
+    }
+}
+
+fn select_effective_route(
+    route: ActiveRoute,
+    media_route: Option<ActiveRoute>,
+    target_ip: IpAddr,
+    force_media: bool,
+) -> ActiveRoute {
+    match media_route {
+        Some(mr) if force_media => mr,
+        Some(mr) => {
+            let empty_map = std::collections::HashMap::new();
+            if tg_ws_proxy::classify_telegram_ip(target_ip, &empty_map)
+                .is_some_and(|t| t.is_media)
+            {
+                mr
+            } else {
+                route
+            }
+        }
+        None => route,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn forced_media_user_routes_regular_dc_ip_through_media_route() {
+        let main = ActiveRoute::TgWsProxy {
+            dc_map: String::new(),
+            doh_provider: 0,
+            custom_doh_url: String::new(),
+            ip_strategy: 0,
+        };
+        let media = ActiveRoute::Direct {
+            doh_provider: 0,
+            custom_doh_url: String::new(),
+            ip_strategy: 0,
+        };
+        let non_media_dc = IpAddr::V4(Ipv4Addr::new(149, 154, 167, 51));
+        let chosen_main = select_effective_route(main.clone(), Some(media.clone()), non_media_dc, false);
+        assert_eq!(chosen_main.label(), "tg-ws-proxy");
+
+        let chosen_media = select_effective_route(main, Some(media), non_media_dc, true);
+        assert_eq!(chosen_media.label(), "direct");
     }
 }

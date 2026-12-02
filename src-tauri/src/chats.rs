@@ -715,6 +715,32 @@ pub(crate) async fn send_rich_message(
     send_prepared_text(tg, slot, peer_id, fallback, Vec::new(), reply_to, false, None, topic_id, Some(rich), None).await
 }
 
+pub(crate) const MIN_SCHEDULE_LEAD_SECS: i64 = 15;
+
+pub(crate) fn validate_schedule_date_at(
+    schedule_date: Option<i32>,
+    now_unix: i64,
+) -> Result<Option<i32>, UiError> {
+    let Some(date) = schedule_date.filter(|&d| d > 0) else {
+        return Ok(None);
+    };
+    if i64::from(date) < now_unix.saturating_add(MIN_SCHEDULE_LEAD_SECS) {
+        return Err(UiError::new(
+            "SCHEDULE_TOO_SOON",
+            "время отложенной отправки должно быть не менее чем через 15 секунд",
+        ));
+    }
+    Ok(Some(date))
+}
+
+pub(crate) fn validate_schedule_date(schedule_date: Option<i32>) -> Result<Option<i32>, UiError> {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    validate_schedule_date_at(schedule_date, now_unix)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_prepared_text(
     tg: &Telegram,
@@ -734,8 +760,8 @@ pub(crate) async fn send_prepared_text(
     }
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     crate::outbox::check_replay(tg, &handles, replay)?;
+    let schedule_date = validate_schedule_date(schedule_date)?;
     let peer = resolve_peer(&handles, peer_id).await?;
-    let schedule_date = schedule_date.filter(|&d| d > 0);
     // **bold**, __italic__, `code`… as typed in Telegram Desktop.
     let mut message = grammers_client::message::InputMessage::new()
         .text(plain.clone())
@@ -779,12 +805,13 @@ pub(crate) async fn send_prepared_text(
         || crate::actions::schedule_send_offline(tg, &handles),
     )
     .await?;
+    let echoed_live = crate::actions::response_has_live_message(&response);
     let pending = crate::actions::accepted_pending_row(peer_id, random_id, plain, reply_to);
     let row = crate::actions::resolve_single_message(
         &handles, peer, peer_id, random_id, response, message, pending,
     )
     .await;
-    if schedule_date.is_none() {
+    if schedule_date.is_none() || echoed_live {
         // Scheduled messages live in the server's schedule queue until delivery,
         // so they must not be cached as live peer history yet.
         crate::actions::cache_sent_rows(&handles, std::slice::from_ref(&row));
@@ -862,7 +889,7 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
         let allow_ttl = tg.settings.privacy_for(&handles.slot).save_ttl;
         let source = media::describe_with(&message, allow_ttl).image.ok_or_else(no_picture)?;
         let path = dir.join(format!("{peer_id}_{message_id}.{}", source.ext));
-        media::fetch_guarded(&handles.client, &source, &path, Some(lease)).await?;
+        media::fetch_guarded(handles.media_client(), &source, &path, Some(lease)).await?;
         if !tg.slot_is_current(&handles.slot, handles.generation) {
             let _ = std::fs::remove_file(&path);
             return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
@@ -916,7 +943,7 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
         crate::download::timed(
             "avatar",
             crate::download::THUMB_TIMEOUT,
-            media::fetch(&handles.client, &media::avatar(peer, photo), &path),
+            media::fetch(handles.media_client(), &media::avatar(peer, photo), &path),
         )
         .await?;
         if !tg.slot_is_current(&handles.slot, handles.generation) {
@@ -962,7 +989,7 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
         crate::download::timed(
             "emoji",
             crate::download::THUMB_TIMEOUT,
-            media::fetch(&handles.client, &source, &path),
+            media::fetch(handles.media_client(), &source, &path),
         )
         .await?;
         if !tg.slot_is_current(&handles.slot, handles.generation) {
@@ -1102,7 +1129,7 @@ pub async fn message_file_with_mode(
         shared_cancel.check()?;
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
-        let download_client = handles.client.clone();
+        let download_client = handles.media_client().clone();
         let refresh_client = handles.client.clone();
         let sink = |bytes: u64| {
             // Followers replay the leader's progress (a no-op without any).
@@ -1239,7 +1266,7 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
                 let _ = std::fs::create_dir_all(parent);
             }
             let _permit = tg.file_downloads.acquire().await.map_err(UiError::internal)?;
-            let download_client = handles.client.clone();
+            let download_client = handles.media_client().clone();
             let refresh_client = handles.client.clone();
             let expected_ext = ext;
             if let Ok(partial) = download_with_recovery(
@@ -2117,7 +2144,7 @@ pub(crate) async fn save_file(
     })
     .await
     .map_err(UiError::internal)??;
-    let download_client = handles.client.clone();
+    let download_client = handles.media_client().clone();
     let refresh_client = handles.client.clone();
     let boost = tg.settings.get().download_boost;
     let partial = match download_with_recovery(
@@ -2255,11 +2282,12 @@ pub(crate) async fn save_rich_document(
         reserve_export_path(&folders, &name)
     }).await.map_err(UiError::internal)??;
     let boost = tg.settings.get().download_boost;
+    let dl_client = handles.media_client();
     let client = &handles.client;
     let partial = download_with_recovery(
         source,
         &path,
-        |media, partial| async move { download_to_boosted(client, &media, &partial, |_| {}, None, boost).await },
+        |media, partial| async move { download_to_boosted(dl_client, &media, &partial, |_| {}, None, boost).await },
         |_| async move {
             let message = crate::download::timed("rich document metadata", crate::download::METADATA_TIMEOUT, async {
                 Ok(client.get_messages_by_id(peer, &[message_id]).await?)
@@ -5166,7 +5194,7 @@ pub async fn read_text_preview(
         .await
         .map_err(UiError::internal)??;
 
-        let dl_client = handles.client.clone();
+        let dl_client = handles.media_client().clone();
         let rf_client = handles.client.clone();
         let boost = tg.settings.get().download_boost;
         let expected_ext = info.file_ext;
@@ -7463,5 +7491,26 @@ mod dialog_cursor_tests {
 
         let bad_utf8 = super::decode_utf8_preview_bytes(&[0xff, 0xfe, 0x41], 16, 3, "txt").unwrap_err();
         assert_eq!(bad_utf8.code, "PREVIEW_BINARY");
+    }
+
+    #[test]
+    fn schedule_date_requires_minimum_lead_time_so_telegram_does_not_deliver_immediately() {
+        let now = 1_700_000_000_i64;
+        assert_eq!(super::validate_schedule_date_at(None, now).unwrap(), None);
+        assert_eq!(super::validate_schedule_date_at(Some(0), now).unwrap(), None);
+
+        for too_soon in [(now - 5) as i32, now as i32, (now + 9) as i32, (now + 14) as i32] {
+            let err = super::validate_schedule_date_at(Some(too_soon), now).unwrap_err();
+            assert_eq!(err.code, "SCHEDULE_TOO_SOON");
+        }
+
+        assert_eq!(
+            super::validate_schedule_date_at(Some((now + 15) as i32), now).unwrap(),
+            Some((now + 15) as i32)
+        );
+        assert_eq!(
+            super::validate_schedule_date_at(Some((now + 3600) as i32), now).unwrap(),
+            Some((now + 3600) as i32)
+        );
     }
 }

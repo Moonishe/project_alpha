@@ -177,6 +177,8 @@ enum Login {
 
 struct Connection {
     client: Client,
+    media_client: Option<Client>,
+    media_pool_task: Option<JoinHandle<()>>,
     session: Arc<SqliteSession>,
     db: Db,
     pool_task: JoinHandle<()>,
@@ -260,6 +262,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct Handles {
     pub client: Client,
+    pub(crate) media_client: Option<Client>,
     pub session: Arc<SqliteSession>,
     pub db: Db,
     /// The account these handles belong to — captured under the manager
@@ -275,6 +278,13 @@ pub struct Handles {
     /// the account's files, so a concurrent logout/adopt makes them no-op
     /// instead of recreating an erased tree (A-C3).
     pub generation: u64,
+}
+
+impl Handles {
+    /// Returns the dedicated split-route media client when configured, otherwise the primary client.
+    pub(crate) fn media_client(&self) -> &Client {
+        self.media_client.as_ref().unwrap_or(&self.client)
+    }
 }
 
 /// Album uploads share token strings only within their account. Keeping the
@@ -2538,6 +2548,7 @@ impl Accounts {
             .ok_or_else(|| UiError::new("NOT_AUTHORIZED", "not signed in"))?;
         Ok(Handles {
             client: connection.client.clone(),
+            media_client: connection.media_client.clone(),
             session: Arc::clone(&connection.session),
             db: Arc::clone(&connection.db),
             slot: slot.to_owned(),
@@ -5342,13 +5353,16 @@ impl Accounts {
                 } else {
                     defaults.transport
                 };
+            let device_model = custom_or(&app_settings.device_model, defaults.device_model);
+            let system_version = custom_or(&app_settings.system_version, defaults.system_version);
+            let app_version = custom_or(
+                &app_settings.app_version,
+                env!("CARGO_PKG_VERSION").to_owned(),
+            );
             let params = ConnectionParams {
-                device_model: custom_or(&app_settings.device_model, defaults.device_model),
-                system_version: custom_or(&app_settings.system_version, defaults.system_version),
-                app_version: custom_or(
-                    &app_settings.app_version,
-                    env!("CARGO_PKG_VERSION").to_owned(),
-                ),
+                device_model: device_model.clone(),
+                system_version: system_version.clone(),
+                app_version: app_version.clone(),
                 // The default policy sleeps through flood waits of up to a
                 // minute, which would look like a frozen button. Wait only for
                 // short ones and report the rest to the user.
@@ -5373,8 +5387,59 @@ impl Accounts {
                 updates,
             } = SenderPool::with_configuration(Arc::clone(&session), keys.api_id, params);
 
+            let (media_client, media_pool_task) =
+                if let Some(ref media_proxy_url) = conn_spec.media_proxy_url {
+                    let media_defaults = ConnectionParams::default();
+                    let media_transport: Box<
+                        dyn Fn() -> Box<dyn grammers_mtproto::transport::Transport + Send> + Send + Sync,
+                    > = if conn_spec.media_padded_intermediate {
+                        Box::new(|| {
+                            Box::new(grammers_mtproto::transport::Obfuscated::new(
+                                crate::net::mtproto_proxy::PaddedIntermediate::new(),
+                            ))
+                        })
+                    } else if conn_spec.media_obfuscated_transport {
+                        Box::new(|| {
+                            Box::new(grammers_mtproto::transport::Obfuscated::new(
+                                grammers_mtproto::transport::Intermediate::new(),
+                            ))
+                        })
+                    } else {
+                        media_defaults.transport
+                    };
+                    let media_params = ConnectionParams {
+                        device_model,
+                        system_version,
+                        app_version,
+                        retry_policy: Box::new(AutoSleep {
+                            tries: NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN),
+                            threshold: Duration::from_secs(3),
+                            io_errors_as_flood_of: Some(Duration::from_secs(1)),
+                        }),
+                        proxy_url: Some(media_proxy_url.clone()),
+                        use_ipv6: conn_spec.use_ipv6,
+                        transport: media_transport,
+                        salt_store: Some(Arc::clone(&session) as Arc<dyn SaltStore>),
+                        ..media_defaults
+                    };
+                    let SenderPool {
+                        runner: media_runner,
+                        handle: media_handle,
+                        updates: media_updates,
+                    } = SenderPool::with_configuration(Arc::clone(&session), keys.api_id, media_params);
+                    drop(media_updates);
+                    (
+                        Some(Client::new(media_handle)),
+                        Some(async_runtime::spawn(media_runner.run())),
+                    )
+                } else {
+                    (None, None)
+                };
+
             account.connection = Some(Connection {
                 client: Client::new(handle),
+                media_client,
+                media_pool_task,
                 session,
                 db,
                 pool_task: async_runtime::spawn(runner.run()),
@@ -5417,8 +5482,13 @@ impl Accounts {
             task.stop().await;
         }
         connection.client.disconnect();
+        if let Some(ref media_client) = connection.media_client {
+            media_client.disconnect();
+        }
         let Connection {
             client,
+            media_client,
+            media_pool_task,
             session,
             db,
             pool_task,
@@ -5426,10 +5496,17 @@ impl Accounts {
             ..
         } = connection;
         pool_task.abort();
+        if let Some(ref task) = media_pool_task {
+            task.abort();
+        }
         // Wait until the runner has really stopped using the session, then
         // drop every handle cleanly: closing the SQLite files is what lets
         // Windows rename (or delete) the directory afterwards.
         let _ = pool_task.await;
+        if let Some(task) = media_pool_task {
+            let _ = task.await;
+        }
+        drop(media_client);
         drop(client);
         drop(updates);
         drop(session);
@@ -11249,6 +11326,8 @@ mod tests {
                 SenderPool::with_configuration(Arc::clone(&session), keys.api_id, ConnectionParams::default());
             Connection {
                 client: Client::new(handle),
+                media_client: None,
+                media_pool_task: None,
                 session,
                 db,
                 pool_task: async_runtime::spawn(runner.run()),

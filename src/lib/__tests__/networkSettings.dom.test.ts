@@ -123,7 +123,7 @@ describe("NetworkSettingsSection", () => {
     expect(getByText(/3\.0 ГБ \/ 100\.0 ГБ/)).toBeTruthy();
 
     const routeSelect = getByLabelText("Маршрут для файлов и медиа") as HTMLSelectElement;
-    await fireEvent.change(routeSelect, { target: { value: "tgWsProxy" } });
+    await fireEvent.change(routeSelect, { target: { value: "ws" } });
     await settle();
     expect(callsOf("net_set_media_route").length).toBe(1);
   });

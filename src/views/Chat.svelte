@@ -3044,9 +3044,14 @@
       return;
     }
     if (btn.kind === "switchInline") {
-      draft = btn.data ?? "";
-      await tick();
-      input?.focus();
+      const q = btn.data?.trim() ?? "";
+      showToast(
+        q
+          ? `Inline-режим ботов пока не поддерживается (запрос: ${q.slice(0, 64)})`
+          : "Inline-режим ботов пока не поддерживается",
+        "info",
+        3500,
+      );
       return;
     }
     if (btn.kind !== "callback" || !btn.data) return;
@@ -5863,13 +5868,17 @@
     let outgoingText = sendOpts?.raw ? text : cleanOutgoingText(text);
     let effectiveReplyToId: number | null = reply?.id ?? null;
     if (reply?.deleted) {
-      const quoted = applyDeletedReplyQuote(
-        outgoingText,
-        reply,
-        dialog.kind === "group" || dialog.kind === "channel",
-      );
-      outgoingText = quoted.text;
-      effectiveReplyToId = quoted.replyToId;
+      if (sendOpts?.raw) {
+        effectiveReplyToId = null;
+      } else {
+        const quoted = applyDeletedReplyQuote(
+          outgoingText,
+          reply,
+          dialog.kind === "group" || dialog.kind === "channel",
+        );
+        outgoingText = quoted.text;
+        effectiveReplyToId = quoted.replyToId;
+      }
     }
     const isScheduled = sendOpts?.scheduleDate != null;
     try {
@@ -6019,16 +6028,18 @@
   }
 
   async function sendP2pSealed(kind: "ink" | "capsule", delaySec = 0) {
-    const raw = draft.trim();
+    const source = draft;
+    const raw = source.trim();
     if (!raw || p2pBusy || sending || dialog.kind !== "user") return;
+    const revision = draftRevision;
+    const reply = replyTo;
     p2pBusy = true;
     try {
       const payload =
         kind === "ink"
           ? await encryptInvisibleInk(accountSlot, peerId, raw)
           : await encryptTimeCapsule(accountSlot, peerId, raw, Math.floor(Date.now() / 1000) + delaySec);
-      const source = draft;
-      await sendTextPayload(payload, replyTo, { source, revision: draftRevision }, undefined, { raw: true });
+      await sendTextPayload(payload, reply, { source, revision }, undefined, { raw: true });
       p2pMenuOpen = false;
     } catch (err) {
       error = describeError(err);

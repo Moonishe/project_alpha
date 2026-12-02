@@ -64,4 +64,22 @@ describe("settings JSON export and import", () => {
     const raw = exportSettingsJson(true, "light");
     expect(importSettingsJson(raw)).toBe("light");
   });
+
+  it("rejects unknown schemaVersion and unrecognized JSON payloads without resetting settings", () => {
+    settings.avatarRadiusPct = 24;
+    settings.hideBubbleTails = true;
+
+    expect(() =>
+      importSettingsJson(JSON.stringify({ schemaVersion: 2, settings: { avatarRadiusPct: 80 } })),
+    ).toThrow(/версия/i);
+    expect(() =>
+      importSettingsJson(JSON.stringify({ schemaVersion: 1, settings: "bad" })),
+    ).toThrow();
+    expect(() =>
+      importSettingsJson(JSON.stringify({ unrelatedKey: true })),
+    ).toThrow();
+
+    expect(settings.avatarRadiusPct).toBe(24);
+    expect(settings.hideBubbleTails).toBe(true);
+  });
 });

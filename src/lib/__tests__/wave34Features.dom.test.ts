@@ -34,6 +34,36 @@ describe("Wave 3 & 4 UI controls", () => {
     expect(callsOf("set_translation_settings")).toHaveLength(1);
   });
 
+  it("clears old LLM API key, model, and baseUrl when switching LLM provider", async () => {
+    const base = makeSettings({
+      translationProvider: "llm",
+      llmProvider: "openai",
+      llmModel: "gpt-4o-mini",
+      llmBaseUrl: "https://api.openai.com/v1/chat/completions",
+      llmApiKeys: "sk-openai-dummy-key",
+    });
+    const { container, getByText } = render(TranslationSettingsSection, {
+      props: { privacy: base },
+    });
+
+    const providerSelect = container.querySelector('select[aria-label="LLM Провайдер"]') as HTMLSelectElement;
+    const keyArea = container.querySelector("textarea.tr-area") as HTMLTextAreaElement;
+    expect(keyArea.value).toBe("sk-openai-dummy-key");
+
+    await fireEvent.change(providerSelect, { target: { value: "groq" } });
+    expect(keyArea.value).toBe("");
+
+    await fireEvent.click(getByText("Сохранить переводчик"));
+    const sent = callsOf("set_translation_settings");
+    expect(sent).toHaveLength(1);
+    expect(sent[0].args[0]).toMatchObject({
+      llmProvider: "groq",
+      llmApiKeys: "",
+      llmModel: "",
+      llmBaseUrl: "",
+    });
+  });
+
   it("shows recent forward targets tab in ForwardPicker", async () => {
     const alice = makeDialog({ id: 10, title: "Alice" });
     const bob = makeDialog({ id: 20, title: "Bob" });

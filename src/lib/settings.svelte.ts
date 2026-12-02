@@ -1406,13 +1406,25 @@ export function importSettingsJson(rawJson: string): "dark" | "light" | undefine
     throw new Error("Некорректный размер файла настроек");
   }
   const parsed = JSON.parse(rawJson) as { schemaVersion?: unknown; themeIncluded?: unknown; theme?: unknown; settings?: unknown };
-  if (!parsed || typeof parsed !== "object") {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Некорректный JSON настроек");
   }
-  const wrapped = parsed.schemaVersion === 1 && parsed.settings && typeof parsed.settings === "object";
-  const payload = (wrapped ? parsed.settings : parsed) as Record<string, unknown>;
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    throw new Error("Неверная структура файла настроек");
+  let wrapped = false;
+  let payload: Record<string, unknown>;
+  if ("schemaVersion" in parsed && parsed.schemaVersion !== undefined) {
+    if (parsed.schemaVersion !== 1) {
+      throw new Error(`Неподдерживаемая версия файла настроек (${String(parsed.schemaVersion)})`);
+    }
+    if (!parsed.settings || typeof parsed.settings !== "object" || Array.isArray(parsed.settings)) {
+      throw new Error("Неверная структура файла настроек");
+    }
+    wrapped = true;
+    payload = parsed.settings as Record<string, unknown>;
+  } else {
+    payload = parsed as Record<string, unknown>;
+    if (!Object.keys(payload).some((key) => Object.prototype.hasOwnProperty.call(DEFAULTS, key))) {
+      throw new Error("Файл не содержит известных настроек Kyus");
+    }
   }
   const preservedGroqKey = settings.groqApiKey;
   const input = { ...payload };

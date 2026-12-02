@@ -48,6 +48,9 @@ pub struct EffectiveConnectionSpec {
     pub obfuscated_transport: bool,
     pub padded_intermediate: bool,
     pub route_sig: String,
+    pub media_proxy_url: Option<String>,
+    pub media_obfuscated_transport: bool,
+    pub media_padded_intermediate: bool,
 }
 
 pub struct NetManager {
@@ -145,6 +148,9 @@ impl NetManager {
                 obfuscated_transport: false,
                 padded_intermediate: false,
                 route_sig: sig,
+                media_proxy_url: None,
+                media_obfuscated_transport: false,
+                media_padded_intermediate: false,
             });
         }
 
@@ -168,6 +174,9 @@ impl NetManager {
                         obfuscated_transport: false,
                         padded_intermediate: false,
                         route_sig: sig,
+                        media_proxy_url: None,
+                        media_obfuscated_transport: false,
+                        media_padded_intermediate: false,
                     });
                 }
             }
@@ -176,12 +185,24 @@ impl NetManager {
         match self.bridge.ensure_started_sync() {
             Ok(port) => {
                 let (u, p) = self.bridge.auth_credentials();
+                let media_proxy_url = media_route
+                    .as_ref()
+                    .map(|_| format!("socks5://{u}-media:{p}@127.0.0.1:{port}"));
+                let media_obfuscated_transport = media_route
+                    .as_ref()
+                    .is_some_and(ActiveRoute::uses_obfuscated_transport);
+                let media_padded_intermediate = media_route
+                    .as_ref()
+                    .is_some_and(ActiveRoute::uses_padded_intermediate);
                 Ok(EffectiveConnectionSpec {
                     proxy_url: Some(format!("socks5://{u}:{p}@127.0.0.1:{port}")),
                     use_ipv6,
                     obfuscated_transport: obfuscated,
                     padded_intermediate,
                     route_sig: sig,
+                    media_proxy_url,
+                    media_obfuscated_transport,
+                    media_padded_intermediate,
                 })
             }
             Err(err) => Err(UiError::new(
@@ -226,7 +247,7 @@ pub fn compute_media_route(settings: &AppSettings, vpn_active: bool) -> Option<A
             custom_doh_url: settings.custom_doh_url.clone(),
             ip_strategy: settings.ip_strategy,
         }),
-        "ws" => Some(ActiveRoute::TgWsProxy {
+        "ws" | "tgWsProxy" => Some(ActiveRoute::TgWsProxy {
             dc_map: settings.tg_ws_proxy_dc_map.clone(),
             doh_provider: settings.doh_provider,
             custom_doh_url: settings.custom_doh_url.clone(),
@@ -346,5 +367,16 @@ mod tests {
             route_signature(&on_route, on_bypass, &settings),
             route_signature(&off_route, off_bypass, &settings)
         );
+    }
+
+    #[tokio::test]
+    async fn split_media_route_exposes_dedicated_media_proxy_url_on_bridge() {
+        let mut settings = AppSettings::default();
+        settings.media_route_mode = "ws".into();
+        let mgr = NetManager::new();
+        let spec = mgr.prepare_connection_sync(&settings).unwrap();
+        let media_url = spec.media_proxy_url.expect("media_proxy_url must be set for split route");
+        assert!(media_url.contains("-media:"));
+        assert!(spec.proxy_url.as_deref().unwrap_or_default().starts_with("socks5://"));
     }
 }

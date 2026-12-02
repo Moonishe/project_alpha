@@ -46,6 +46,21 @@
     llmTempTenths = privacy.llmTemperatureTenths ?? 3;
   });
 
+  function handleLlmProviderChange(e: Event) {
+    const nextProvider = (e.currentTarget as HTMLSelectElement).value;
+    llmProvider = nextProvider;
+    const savedProvider = privacy?.llmProvider || "openai";
+    if (nextProvider === savedProvider) {
+      llmApiKeys = privacy?.llmApiKeys || "";
+      llmModel = privacy?.llmModel || "";
+      llmBaseUrl = privacy?.llmBaseUrl || "";
+    } else {
+      llmApiKeys = "";
+      llmModel = "";
+      llmBaseUrl = "";
+    }
+  }
+
   async function saveTranslation() {
     if (busy) return;
     busy = true;
@@ -140,7 +155,12 @@
         <div class="pref-grid-2">
           <label class="pref-stack">
             <span class="tr-title">LLM Провайдер</span>
-            <select class="os-select" bind:value={llmProvider} aria-label="LLM Провайдер">
+            <select
+              class="os-select"
+              value={llmProvider}
+              onchange={handleLlmProviderChange}
+              aria-label="LLM Провайдер"
+            >
               <option value="openai">OpenAI</option>
               <option value="gemini">Google Gemini</option>
               <option value="groq">Groq</option>
