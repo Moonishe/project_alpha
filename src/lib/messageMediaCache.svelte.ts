@@ -30,3 +30,14 @@ export function beginMessageCacheEviction(slot: string, peerId: number, expected
     for (const id of keys) pending.delete(id);
   };
 }
+
+export function clearEvictedMediaCache(slot?: string) {
+  if (slot === undefined) {
+    evicted.clear();
+    return;
+  }
+  const prefix = `${slot}:`;
+  for (const id of [...evicted]) {
+    if (id.startsWith(prefix)) evicted.delete(id);
+  }
+}

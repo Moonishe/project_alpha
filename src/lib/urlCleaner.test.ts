@@ -333,6 +333,13 @@ describe("tracking filter download", () => {
     // keeps them working while still rejecting a redirect loop.
     expect(init.maxRedirections).toBe(3);
   });
+  it("reads trackingFilterDate without eagerly compiling the full rule filter", async () => {
+    vi.resetModules();
+    const fresh = await import("./urlCleaner");
+    expect(fresh.trackingFilterDate()).toBe(parseTimeUpdated(bundledText));
+    store.set(OVERRIDE_KEY, DOWNLOADED);
+    expect(fresh.trackingFilterDate()).toBe(parseTimeUpdated(DOWNLOADED));
+  });
 });
 
 describe("Main tracking filter reset", () => {

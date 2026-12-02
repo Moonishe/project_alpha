@@ -267,6 +267,10 @@
   });
 
   const favoriteSet = $derived(new Set(favorites));
+  let allGroupsMounted = $state(false);
+  const visibleGroups = $derived(
+    allGroupsMounted || trimmedQuery.length > 0 ? filteredGroups : filteredGroups.slice(0, 1),
+  );
 
   const renderedKeySet = $derived.by(() => {
     const set = new Set<string>();
@@ -274,7 +278,7 @@
       for (const e of favorites) set.add(`favorites:${e}`);
       for (const e of recent) set.add(`recent:${e}`);
     }
-    for (const g of filteredGroups) {
+    for (const g of visibleGroups) {
       for (let i = 0; i < g.emojis.length; i += 1) {
         set.add(`${g.id}:${i}`);
       }
@@ -408,7 +412,11 @@
         panel?.focus({ preventScroll: true });
       }
     }
+    const mountRestRaf = requestAnimationFrame(() => {
+      allGroupsMounted = true;
+    });
     return () => {
+      cancelAnimationFrame(mountRestRaf);
       if (scrollGroupRaf) cancelAnimationFrame(scrollGroupRaf);
       if (invoker?.isConnected) invoker.focus();
     };
@@ -459,6 +467,10 @@
     suppressScrollUntil = performance.now() + 240;
     if (query) {
       query = "";
+      await tick();
+    }
+    if (!allGroupsMounted) {
+      allGroupsMounted = true;
       await tick();
     }
     const target = scrollEl?.querySelector<HTMLElement>(`[data-group="${catId}"]`);
@@ -688,7 +700,7 @@
         </div>
       </div>
     {/if}
-    {#each filteredGroups as group (group.id)}
+    {#each visibleGroups as group (group.id)}
       <div class="emoji-group-block">
         <p class="group" data-group={group.id}>{group.title}</p>
         <div class="grid">

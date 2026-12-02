@@ -158,7 +158,8 @@ impl ScamRegistry {
         })
     }
 
-    /// Releases clean SQLite page-cache pages on the registry connection if open.
+    /// Releases clean SQLite page-cache pages on the registry connection if open,
+    /// then drops the idle connection so it reopens lazily on next access.
     pub fn shrink_memory(&self) {
         let Ok(mut guard) = self.conn.lock() else {
             return;
@@ -166,6 +167,7 @@ impl ScamRegistry {
         if let Some(conn) = guard.as_mut() {
             let _ = conn.execute_batch("PRAGMA shrink_memory");
         }
+        *guard = None;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Connection>> {
@@ -611,6 +613,24 @@ mod tests {
         }
         assert!(validate_evidence_url("https://[::1]:8443/evidence").is_ok());
         assert_eq!(reg.status(500).unwrap().entry_count, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shrink_memory_drops_idle_conn_and_reopens_lazily() {
+        let dir = test_dir("shrink-reopen");
+        let reg = ScamRegistry::new(dir.clone());
+        let raw = r#"[{"userId":"12345","sourceId":"src-1","evidenceUrl":"https://example.com/1","expiresAt":9999}]"#;
+        reg.import_snapshot(raw, 100).unwrap();
+        assert!(reg.lock().is_some());
+
+        reg.shrink_memory();
+        assert!(reg.lock().is_none(), "shrink_memory must drop idle SQLite connection");
+
+        assert_eq!(reg.status(100).unwrap().entry_count, 1);
+        let found = reg.lookup("12345", 100).unwrap();
+        assert!(found.is_some());
+        assert!(reg.lock().is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 }

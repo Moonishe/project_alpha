@@ -1524,18 +1524,21 @@
   const MAX_LIVE_MESSAGES = 800;
   let lightenStart = -1;
   let lightenEnd = -1;
+  let lightenLen = 0;
   $effect(() => {
     const { start, end } = windowed;
     if (messages.length <= LIGHTEN_MIN_ROWS) return;
     if (
       lightenStart >= 0 &&
       Math.abs(start - lightenStart) < 100 &&
-      Math.abs(end - lightenEnd) < 100
+      Math.abs(end - lightenEnd) < 100 &&
+      Math.abs(messages.length - lightenLen) < 50
     ) {
       return;
     }
     lightenStart = start;
     lightenEnd = end;
+    lightenLen = messages.length;
     const list = windowed.list;
     if (list.length === 0) return;
     const firstParts = list[0].parts;
@@ -1545,11 +1548,17 @@
     const release = new Set(
       offWindowStrippedIds(messages, { firstId, lastId }, LIGHTEN_MARGIN),
     );
-    if (release.size === 0) return;
-    for (const message of messages) {
-      // `$state.raw` is shallow: this frees bytes on rows that are not mounted
-      // and does not invalidate the keyed derived maps (stripped is not keyed).
-      if (release.has(message.id)) message.stripped = null;
+    if (release.size > 0) {
+      for (const message of messages) {
+        // `$state.raw` is shallow: this frees bytes on rows that are not mounted
+        // and does not invalidate the keyed derived maps (stripped is not keyed).
+        if (release.has(message.id)) message.stripped = null;
+      }
+    }
+    if (rowHeights.size > 1600) {
+      for (const key of rowHeights.keys()) {
+        if (!byId.has(key)) rowHeights.delete(key);
+      }
     }
   });
 
@@ -2407,6 +2416,10 @@
     }
     const slot = accountSlot;
     const job = startAccountJob(slot);
+    if (richDocumentSaves.size >= 128) {
+      const oldest = richDocumentSaves.keys().next().value;
+      if (oldest !== undefined) richDocumentSaves.delete(oldest);
+    }
     richDocumentSaves.set(key, "");
     try {
       const path = await api.saveRichDocument(message.peerId, message.id, document.id, slot);
@@ -4715,6 +4728,7 @@
     localPins = [];
     searchResults = [];
     saves = {};
+    richDocumentSaves.clear();
     failedOutgoing = [];
     outgoingQueue = [];
     outboxLoad += 1;

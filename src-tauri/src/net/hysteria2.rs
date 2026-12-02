@@ -25,6 +25,16 @@ fn pool() -> &'static Mutex<HashMap<PoolKey, quinn::Connection>> {
     HY2_POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub fn prune_closed_connections() {
+    let Some(pool) = HY2_POOL.get() else {
+        return;
+    };
+    if let Ok(mut guard) = pool.lock() {
+        guard.retain(|_, conn| conn.close_reason().is_none());
+        guard.shrink_to_fit();
+    }
+}
+
 pub fn clear_connection_pool() {
     let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
     for (_, conn) in guard.drain() {
@@ -147,11 +157,9 @@ async fn get_or_connect(
     );
     {
         let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, conn| conn.close_reason().is_none());
         if let Some(conn) = guard.get(&key) {
-            if conn.close_reason().is_none() {
-                return Ok(conn.clone());
-            }
-            guard.remove(&key);
+            return Ok(conn.clone());
         }
     }
 
@@ -223,8 +231,11 @@ async fn get_or_connect(
     }
 
     let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+    guard.retain(|_, conn| conn.close_reason().is_none());
     if guard.len() >= 16 {
-        guard.clear();
+        for (_, old) in guard.drain() {
+            old.close(0u32.into(), b"pool-evict");
+        }
     }
     guard.insert(key, conn.clone());
     Ok(conn)

@@ -27,6 +27,7 @@ import type {
   TranslatedPoll,
 } from "./generated-types";
 import { secondsShown, setShowSecondsFlag } from "./showSeconds.svelte";
+import { clearEvictedMediaCache } from "./messageMediaCache.svelte";
 import { sanitizeDisplayLabel } from "./textSanitize";
 import type { EphemeralEvent } from "./welcomeMessages";
 import type { RichMessage } from "./richMessage";
@@ -2085,6 +2086,7 @@ export function forgetMediaUrls(slot?: string) {
     for (const entry of avatarCache.values()) revokeBlobUrl(entry.url);
     avatarCache.clear();
     imageUrls.clear();
+    clearEvictedMediaCache();
     inFlightFiles.clear();
     // Old Channel closures compare the entry identity/version before notifying;
     // a new download of the same key can never reuse the old listener set.
@@ -2115,6 +2117,7 @@ export function forgetMediaUrls(slot?: string) {
   for (const key of fileProgress.keys()) {
     if (key.startsWith(prefix)) fileProgress.delete(key);
   }
+  clearEvictedMediaCache(slot);
   for (const cb of [...mediaInvalidationListeners]) {
     try {
       cb(slot);

@@ -746,8 +746,13 @@ export function getTrackingCleaner(): UrlCleanerImpl | null {
 
 /** Date of the active filter source (override wins), for the settings UI. */
 export function trackingFilterDate(): string | null {
-  getTrackingCleaner();
-  return activeDate;
+  if (activeDate !== null) return activeDate;
+  const override = readOverride();
+  if (override !== null) {
+    const overrideDate = parseTimeUpdated(override);
+    if (overrideDate !== null) return overrideDate;
+  }
+  return parseTimeUpdated(bundledText);
 }
 
 export function cleanUrlForOpen(url: string): string {
