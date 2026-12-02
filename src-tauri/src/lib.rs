@@ -284,6 +284,11 @@ pub fn run() {
                     mem::wake();
                 }
             }
+            tauri::WindowEvent::Focused(focused) => {
+                if window.label() == "main" {
+                    webview::on_focused(window, *focused);
+                }
+            }
             tauri::WindowEvent::Moved(pos) => {
                 if window.label() == round_window::ROUND_WINDOW_LABEL {
                     if let Some(state) =

@@ -373,4 +373,31 @@ describe("MessageImage delayed IPC decode guard and invalidation", () => {
     expect(document.querySelector("img")).toBeNull();
     expect(document.querySelector(".state")?.textContent).toBe("Не удалось загрузить");
   });
+
+  it("defers stripped placeholder blob until near-viewport and revokes it once real src loads", async () => {
+    const createSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:stripped-placeholder");
+    const deferred = defer<string>();
+    vi.mocked(sizedImageUrl).mockReturnValue(deferred.promise);
+
+    const stripped = btoa(String.fromCharCode(1, 16, 16, 0));
+    render(MessageImage, { props: { message: makeMessage(29, { ...photo, stripped }) } });
+    flushSync();
+
+    // Off-screen mount must not allocate a stripped placeholder blob URL.
+    expect(createSpy).not.toHaveBeenCalled();
+    expect(document.querySelector("img")).toBeNull();
+
+    // Entering near-viewport creates the stripped placeholder immediately.
+    fire("400px", true);
+    await settle();
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(document.querySelector("img")?.getAttribute("src")).toBe("blob:stripped-placeholder");
+
+    // Once the real image loads, the placeholder blob URL is revoked immediately.
+    deferred.resolve("blob:real-sized");
+    await settle();
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:stripped-placeholder");
+    expect(document.querySelector("img")?.getAttribute("src")).toBe("blob:real-sized");
+    createSpy.mockRestore();
+  });
 });

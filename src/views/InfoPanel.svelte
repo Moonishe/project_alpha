@@ -504,7 +504,7 @@
    * Only the media grid is capped (it mounts a MessageImage per cell); the
    * link/file/voice/audio lists stay unbounded. When the cap is hit an explicit
    * "load more" button continues, so older items stay reachable. */
-  const MEDIA_GRID_CAP = 1000;
+  const MEDIA_GRID_CAP = 240;
   let allowMore = $state(false);
 
   async function loadMore(kind: SharedKind) {

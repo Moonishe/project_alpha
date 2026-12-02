@@ -9,17 +9,27 @@
 //! SQLite releases its clean cache pages, and Windows is asked to trim the
 //! Rust process's own working set — cold pages fault back in on access.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use tauri::{Emitter, Manager, Runtime, Window};
 
 /// Whether the low target is currently set, so repeated resize events while
 /// minimized cost nothing.
 static LOW: AtomicBool = AtomicBool::new(false);
+static BLUR_LOW: AtomicBool = AtomicBool::new(false);
+static FOCUS_GENERATION: AtomicU64 = AtomicU64::new(0);
+const BLUR_IDLE_TRIM_DELAY: Duration = Duration::from_secs(25);
+
+fn should_apply_blur_trim(expected_gen: u64, current_gen: u64, minimized: bool) -> bool {
+    expected_gen == current_gen && !minimized
+}
 
 /// A destroyed window takes its WebView with it, and the next one starts at the
 /// normal level, so the flag must not stay set.
 pub fn on_destroyed<R: Runtime>(window: &Window<R>) {
+    FOCUS_GENERATION.fetch_add(1, Ordering::Relaxed);
+    BLUR_LOW.store(false, Ordering::Relaxed);
     LOW.store(false, Ordering::Relaxed);
     // RAM wave 1: the window is gone (closed to tray) — release SQLite's clean
     // cache pages too, then trim the working set once the async shrink finishes.
@@ -32,6 +42,12 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
         return;
     }
     let _ = window.emit("kyus:eco", minimized);
+    if minimized {
+        FOCUS_GENERATION.fetch_add(1, Ordering::Relaxed);
+        BLUR_LOW.store(false, Ordering::Relaxed);
+    } else {
+        BLUR_LOW.store(false, Ordering::Relaxed);
+    }
     if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
         set_low_memory(&webview, minimized);
     }
@@ -40,6 +56,39 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
         // every account database, then trim the host working set.
         shrink_sqlite_caches(window.app_handle());
     }
+}
+
+pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
+    let gen = FOCUS_GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if focused {
+        if BLUR_LOW.swap(false, Ordering::Relaxed) && !LOW.load(Ordering::Relaxed) {
+            if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                set_low_memory(&webview, false);
+            }
+        }
+        return;
+    }
+    if LOW.load(Ordering::Relaxed) {
+        return;
+    }
+    let app = window.app_handle().clone();
+    let label = window.label().to_owned();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(BLUR_IDLE_TRIM_DELAY).await;
+        if !should_apply_blur_trim(
+            gen,
+            FOCUS_GENERATION.load(Ordering::Relaxed),
+            LOW.load(Ordering::Relaxed),
+        ) {
+            return;
+        }
+        if !BLUR_LOW.swap(true, Ordering::Relaxed) {
+            if let Some(webview) = app.get_webview_window(&label) {
+                set_low_memory(&webview, true);
+            }
+            shrink_sqlite_caches(&app);
+        }
+    });
 }
 
 /// RAM wave 1: asks every live account database to release clean SQLite cache
@@ -118,6 +167,18 @@ fn trim_host_working_set() -> bool {
 #[cfg(not(windows))]
 fn trim_host_working_set() -> bool {
     false
+}
+
+#[cfg(test)]
+mod blur_tests {
+    use super::should_apply_blur_trim;
+
+    #[test]
+    fn blur_trim_only_applies_for_matching_unminimized_generation() {
+        assert!(should_apply_blur_trim(7, 7, false));
+        assert!(!should_apply_blur_trim(7, 8, false));
+        assert!(!should_apply_blur_trim(7, 7, true));
+    }
 }
 
 #[cfg(all(test, windows))]

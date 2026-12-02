@@ -37,6 +37,16 @@ async fn acquire_refresh_lock(slot: &str) -> tokio::sync::OwnedMutexGuard<()> {
     mutex.lock_owned().await
 }
 
+pub fn prune_idle_refresh_locks() {
+    let Some(locks) = REFRESH_LOCKS.get() else {
+        return;
+    };
+    if let Ok(mut guard) = locks.lock() {
+        guard.retain(|_, arc| Arc::strong_count(arc) > 1);
+        guard.shrink_to_fit();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]

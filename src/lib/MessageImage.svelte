@@ -68,6 +68,7 @@
 
   let box = $state<HTMLElement>();
   let src = $state<string | null>(null);
+  let nearViewport = $state(false);
   /** The un-resized asset URL, handed to the viewer so it shows the full
    * thumbnail rather than the downscaled bubble re-encode. */
   let originalSrc = $state<string | null>(null);
@@ -172,7 +173,7 @@
   let placeholder = $state<string | null>(null);
   $effect(() => {
     placeholder = null;
-    if (cacheState === "evicted" || !message.stripped) return;
+    if (src || !nearViewport || cacheState === "evicted" || !message.stripped) return;
     const bytes = strippedBytes(message.stripped);
     if (!bytes) return;
     const url = strippedToJpegUrl(bytes);
@@ -316,7 +317,6 @@
   /** With automatic loading switched off, a picture waits for a click. */
   let asked = $state(false);
   let retry = $state(0);
-  let nearViewport = false;
   const wanted = $derived(!cacheState && (settings.autoloadImages || asked));
 
   // Download only when the picture scrolls near the viewport, and release it
@@ -331,7 +331,7 @@
     const stkKey = stickerKey;
     const activeSlot = slot;
     let current = true;
-    let nearState = nearViewport;
+    let nearState = untrack(() => nearViewport);
     let pending = false;
     const load = () => {
       if (src || failed || pending) return;

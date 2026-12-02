@@ -94,7 +94,7 @@ type Result<T> = std::result::Result<T, SessionError>;
 /// The peer cache is write-through and the DB resolves any miss, so it can be
 /// bounded: a long-lived tray session in busy groups otherwise accumulates
 /// every user it ever sees (tens of MB per account, never freed).
-const PEER_CACHE_CAP: usize = 4_000;
+const PEER_CACHE_CAP: usize = 1_000;
 
 struct Cache {
     home_dc: i32,

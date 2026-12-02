@@ -654,6 +654,7 @@
   .strip.glass-surface.scrollable {
     display: flex;
     justify-content: flex-start;
+    padding: 8px 8px 5px;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
@@ -925,6 +926,10 @@
     transform: translateY(-3px) scale(1.26);
   }
 
+  .menu.glass-wrap .strip.glass-surface.scrollable .emoji:hover {
+    transform: translateY(-2px) scale(1.2);
+  }
+
   .menu.glass-wrap .emoji.on {
     background: color-mix(in srgb, var(--accent) 20%, transparent);
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, var(--contour-edge));
@@ -986,7 +991,8 @@
     }
     .menu.glass-wrap button:hover:not(:disabled) .ico,
     .menu.glass-wrap button:focus-visible .ico,
-    .menu.glass-wrap .emoji:hover {
+    .menu.glass-wrap .emoji:hover,
+    .menu.glass-wrap .strip.glass-surface.scrollable .emoji:hover {
       transform: none;
     }
   }

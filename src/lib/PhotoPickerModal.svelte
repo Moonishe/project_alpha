@@ -335,6 +335,10 @@
     clearDatePillTimer();
     clearThumbs();
     disconnectObserver();
+    const keepSelected = new Set(selectedPaths);
+    for (const key of knownItems.keys()) {
+      if (!keepSelected.has(key)) knownItems.delete(key);
+    }
 
     const paths = resolveFolderPaths(folders, activeFolderId);
     if (paths.length === 0) {
@@ -590,6 +594,7 @@
       clearDatePillTimer();
       disconnectObserver();
       clearThumbs();
+      knownItems.clear();
       if (invoker?.isConnected) invoker.focus();
     };
   });
