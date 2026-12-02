@@ -19,9 +19,6 @@ use symphonia::core::probe::Hint;
 
 use crate::error::UiError;
 
-/// The output's bit rate: what Telegram's own clients record at — plenty for
-/// speech at a fraction of the bytes.
-const BIT_RATE: i32 = 32_000;
 /// Every logical stream needs a serial number; a fixed one is fine because
 /// each conversion writes exactly one stream of its own.
 const SERIAL: u32 = 0x4F_58_49_47; // "OXIG"
@@ -302,10 +299,6 @@ impl Resampler {
 /// Streams one input, of any container symphonia probes, to the OGG/Opus
 /// voice format. Returns `VOICE_CONVERT_FAILED` for anything it cannot
 /// transcode; the UI maps that to a generic "voice unavailable".
-pub fn convert(input: Vec<u8>) -> Result<ConvertedVoice, UiError> {
-    convert_with_bitrate(input, 32)
-}
-
 pub fn convert_with_bitrate(input: Vec<u8>, bitrate_kbps: u16) -> Result<ConvertedVoice, UiError> {
     let bps = i32::from(bitrate_kbps.clamp(16, 64)) * 1000;
     convert_inner(input, bps).map_err(|message| UiError::new("VOICE_CONVERT_FAILED", message))
@@ -476,13 +469,15 @@ mod tests {
     /// the converter writes with: the probe must open a stream of exactly
     /// the shape a recording arrives in. `sample(n, i)` yields sample `i`
     /// of frame `n` (100 frames of 20 ms).
+    const TEST_BIT_RATE: i32 = 32_000;
+
     fn generated_voice_with(sample: impl Fn(usize, usize) -> f32) -> Vec<u8> {
         const FRAMES: usize = 100; // 100 * 20 ms = 2 s
 
         let mut encoder =
             opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)
                 .expect("opus encoder");
-        encoder.set_bitrate(opus::Bitrate::Bits(BIT_RATE)).expect("bitrate");
+        encoder.set_bitrate(opus::Bitrate::Bits(TEST_BIT_RATE)).expect("bitrate");
         let pre_skip = encoder.get_lookahead().expect("lookahead") as u32;
 
         let mut stream = Vec::new();
@@ -530,7 +525,7 @@ mod tests {
                 0.5 * (std::f32::consts::TAU * 440.0 * t).sin()
             }
         });
-        let out = convert(stream).expect("converts the generated stream");
+        let out = convert_with_bitrate(stream, 32).expect("converts the generated stream");
         assert_eq!(out.waveform.len(), 100);
         // The silent head stays silent (margin around the mid boundary for
         // codec delay/ringing).
@@ -629,7 +624,7 @@ mod tests {
 
     #[test]
     fn convert_roundtrips_a_generated_stream() {
-        let out = convert(generated_voice()).expect("converts the generated stream");
+        let out = convert_with_bitrate(generated_voice(), 32).expect("converts the generated stream");
         assert_eq!(out.duration, 2);
         assert!(out.ogg.starts_with(b"OggS"), "output is not an OGG stream");
         assert_eq!(out.waveform.len(), 100);
@@ -640,7 +635,7 @@ mod tests {
         // 2 s exactly on a frame boundary: the last page granule must be the
         // real sample count + pre-skip, NOT inflated by an extra 20 ms silent
         // frame (the old finish() always appended one → granule 2.02 s).
-        let out = convert(generated_voice()).expect("converts the generated stream");
+        let out = convert_with_bitrate(generated_voice(), 32).expect("converts the generated stream");
         let mut reader = ogg::PacketReader::new(Cursor::new(out.ogg));
         let mut pre_skip = 0u64;
         let mut last_granule = 0u64;

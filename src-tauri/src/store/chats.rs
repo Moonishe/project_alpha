@@ -1216,28 +1216,6 @@ pub fn mark_local_channel_read(conn: &Connection, peer_id: i64) -> rusqlite::Res
     Ok(())
 }
 
-pub fn update_local_channel_sync(
-    conn: &mut Connection,
-    peer_id: i64,
-    access_hash: Option<i64>,
-    fetched_msg_ids: &[i32],
-    last_text: &str,
-    last_date: i64,
-) -> rusqlite::Result<i32> {
-    let tx = conn.transaction()?;
-    let unread_delta = update_local_channel_sync_in_tx(
-        &tx,
-        peer_id,
-        access_hash,
-        None,
-        fetched_msg_ids,
-        last_text,
-        last_date,
-    )?;
-    tx.commit()?;
-    Ok(unread_delta)
-}
-
 pub fn update_local_channel_sync_in_tx(
     conn: &Connection,
     peer_id: i64,
@@ -5320,7 +5298,7 @@ mod tests {
     #[test]
     fn update_local_channel_sync_uses_current_db_last_msg_id_without_double_counting() {
         let db = store::open(":memory:").unwrap();
-        let mut conn = db.lock().unwrap();
+        let conn = db.lock().unwrap();
         let peer_id = -1001234567890i64;
         upsert_local_channel(
             &conn,
@@ -5341,7 +5319,8 @@ mod tests {
 
         // Initial seed when last_msg_id == 0 sets watermark without incrementing unread.
         let delta0 =
-            update_local_channel_sync(&mut conn, peer_id, None, &[8, 9, 10], "hello", 100).unwrap();
+            update_local_channel_sync_in_tx(&conn, peer_id, None, None, &[8, 9, 10], "hello", 100)
+                .unwrap();
         assert_eq!(delta0, 0);
         let row = list_local_channels(&conn).unwrap().pop().unwrap();
         assert_eq!(row.last_msg_id, 10);
@@ -5349,21 +5328,35 @@ mod tests {
         assert_eq!(row.last_text, "hello");
 
         // Poll 1 sees 11 and 12.
-        let delta1 =
-            update_local_channel_sync(&mut conn, peer_id, Some(222), &[10, 11, 12], "newer", 200)
-                .unwrap();
+        let delta1 = update_local_channel_sync_in_tx(
+            &conn,
+            peer_id,
+            Some(222),
+            None,
+            &[10, 11, 12],
+            "newer",
+            200,
+        )
+        .unwrap();
         assert_eq!(delta1, 2);
 
         // Overlapping/repeated poll with the same IDs (plus duplicates) must compute
         // delta against current DB last_msg_id (12) and never double-increment.
-        let delta_dup =
-            update_local_channel_sync(&mut conn, peer_id, None, &[10, 11, 12, 12], "", 200)
-                .unwrap();
+        let delta_dup = update_local_channel_sync_in_tx(
+            &conn,
+            peer_id,
+            None,
+            None,
+            &[10, 11, 12, 12],
+            "",
+            200,
+        )
+        .unwrap();
         assert_eq!(delta_dup, 0);
 
         // Poll 2 overlaps 11, 12 and adds 13: only 13 counts (+1).
         let delta2 =
-            update_local_channel_sync(&mut conn, peer_id, None, &[11, 12, 13], "newest", 300)
+            update_local_channel_sync_in_tx(&conn, peer_id, None, None, &[11, 12, 13], "newest", 300)
                 .unwrap();
         assert_eq!(delta2, 1);
 
