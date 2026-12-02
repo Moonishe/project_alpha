@@ -1,0 +1,297 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use crate::error::UiError;
+
+const RATES_TTL_SECS: i64 = 6 * 3600;
+const ER_API_URL: &str = "https://open.er-api.com/v6/latest/USD";
+const COINGECKO_URL: &str = "https://api.coingecko.com/api/v3/simple/price?ids=the-open-network,bitcoin,ethereum,tether&vs_currencies=usd";
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrencyRatesSnapshot {
+    pub base: String,
+    pub updated_at: i64,
+    pub rates: HashMap<String, f64>,
+    pub source: String,
+}
+
+pub struct CurrencyCache {
+    path: PathBuf,
+    inner: Mutex<Option<CurrencyRatesSnapshot>>,
+}
+
+impl CurrencyCache {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            inner: Mutex::new(None),
+        }
+    }
+
+    fn load_cached(&self) -> Option<CurrencyRatesSnapshot> {
+        if let Ok(guard) = self.inner.lock() {
+            if let Some(snapshot) = guard.as_ref() {
+                return Some(snapshot.clone());
+            }
+        }
+        let raw = std::fs::read_to_string(&self.path).ok()?;
+        let mut parsed: CurrencyRatesSnapshot = serde_json::from_str(&raw).ok()?;
+        if parsed.rates.is_empty() {
+            return None;
+        }
+        parsed.source = "cache".to_owned();
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(parsed.clone());
+        }
+        Some(parsed)
+    }
+
+    fn store_cached(&self, snapshot: &CurrencyRatesSnapshot) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let mut cached = snapshot.clone();
+            cached.source = "cache".to_owned();
+            *guard = Some(cached);
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string(snapshot) {
+            let tmp = self.path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &self.path);
+            }
+        }
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn is_fresh(snapshot: &CurrencyRatesSnapshot, now: i64) -> bool {
+    snapshot.updated_at > 0 && now.saturating_sub(snapshot.updated_at) < RATES_TTL_SECS
+}
+
+pub fn fallback_rates() -> HashMap<String, f64> {
+    HashMap::from([
+        ("USD".to_owned(), 1.0),
+        ("EUR".to_owned(), 0.92),
+        ("RUB".to_owned(), 92.0),
+        ("UAH".to_owned(), 41.2),
+        ("KZT".to_owned(), 495.0),
+        ("GBP".to_owned(), 0.79),
+        ("CNY".to_owned(), 7.24),
+        ("JPY".to_owned(), 153.0),
+        ("TRY".to_owned(), 34.5),
+        ("BYN".to_owned(), 3.28),
+        ("PLN".to_owned(), 4.05),
+        ("CHF".to_owned(), 0.88),
+        ("AED".to_owned(), 3.6725),
+        ("USDT".to_owned(), 1.0),
+        ("TON".to_owned(), 1.0 / 5.4),
+        ("BTC".to_owned(), 1.0 / 95000.0),
+        ("ETH".to_owned(), 1.0 / 3300.0),
+    ])
+}
+
+fn fallback_snapshot(now: i64) -> CurrencyRatesSnapshot {
+    CurrencyRatesSnapshot {
+        base: "USD".to_owned(),
+        updated_at: now,
+        rates: fallback_rates(),
+        source: "fallback".to_owned(),
+    }
+}
+
+pub fn parse_er_api_rates(body: &str) -> Result<HashMap<String, f64>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("invalid rates JSON: {e}"))?;
+    let Some(obj) = val.get("rates").and_then(|v| v.as_object()) else {
+        return Err("missing rates object".to_owned());
+    };
+    let mut rates = HashMap::new();
+    for (code, raw) in obj {
+        if rates.len() >= 200 {
+            break;
+        }
+        let code = code.trim().to_ascii_uppercase();
+        if !(3..=5).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+            continue;
+        }
+        if let Some(rate) = raw.as_f64() {
+            if rate.is_finite() && rate > 0.0 {
+                rates.insert(code, rate);
+            }
+        }
+    }
+    if rates.is_empty() {
+        return Err("no valid rates parsed".to_owned());
+    }
+    rates.insert("USD".to_owned(), 1.0);
+    Ok(rates)
+}
+
+pub fn merge_coingecko_crypto(rates: &mut HashMap<String, f64>, body: &str) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return;
+    };
+    let mappings = [
+        ("the-open-network", "TON"),
+        ("bitcoin", "BTC"),
+        ("ethereum", "ETH"),
+        ("tether", "USDT"),
+    ];
+    for (id, code) in mappings {
+        if let Some(usd_price) = val
+            .get(id)
+            .and_then(|entry| entry.get("usd"))
+            .and_then(|v| v.as_f64())
+        {
+            if usd_price.is_finite() && usd_price > 0.0 {
+                rates.insert(code.to_owned(), 1.0 / usd_price);
+            }
+        }
+    }
+}
+
+async fn fetch_limited_text(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let resp = client
+        .get(url)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_RESPONSE_BYTES {
+            return Err("response too large".to_owned());
+        }
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err("response body too large".to_owned());
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())
+}
+
+async fn fetch_live_rates() -> Result<CurrencyRatesSnapshot, String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let fiat_body = fetch_limited_text(&client, ER_API_URL, Duration::from_secs(8)).await?;
+    let mut rates = fallback_rates();
+    let parsed_fiat = parse_er_api_rates(&fiat_body)?;
+    rates.extend(parsed_fiat);
+
+    if let Ok(crypto_body) =
+        fetch_limited_text(&client, COINGECKO_URL, Duration::from_secs(5)).await
+    {
+        merge_coingecko_crypto(&mut rates, &crypto_body);
+    }
+
+    Ok(CurrencyRatesSnapshot {
+        base: "USD".to_owned(),
+        updated_at: now_unix_secs(),
+        rates,
+        source: "live".to_owned(),
+    })
+}
+
+#[tauri::command]
+pub async fn currency_rates(
+    window: tauri::Window,
+    cache: State<'_, CurrencyCache>,
+    force_refresh: Option<bool>,
+) -> Result<CurrencyRatesSnapshot, UiError> {
+    if window.label() != "main" {
+        return Err(UiError::new("FORBIDDEN", "main window required"));
+    }
+    let now = now_unix_secs();
+    let cached = cache.load_cached();
+    if !force_refresh.unwrap_or(false) {
+        if let Some(ref snapshot) = cached {
+            if is_fresh(snapshot, now) {
+                return Ok(snapshot.clone());
+            }
+        }
+    }
+
+    match fetch_live_rates().await {
+        Ok(live) => {
+            cache.store_cached(&live);
+            Ok(live)
+        }
+        Err(err) => {
+            tracing::debug!("currency_rates fetch failed, using fallback/cache: {err}");
+            Ok(cached.unwrap_or_else(|| fallback_snapshot(now)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_er_api_and_coingecko_rates() {
+        let er = r#"{"result":"success","rates":{"USD":1,"EUR":0.91,"RUB":94.5,"BAD":-1,"X":2}}"#;
+        let mut rates = parse_er_api_rates(er).unwrap();
+        assert_eq!(rates.get("USD"), Some(&1.0));
+        assert_eq!(rates.get("EUR"), Some(&0.91));
+        assert_eq!(rates.get("RUB"), Some(&94.5));
+        assert!(!rates.contains_key("BAD"));
+        assert!(!rates.contains_key("X"));
+
+        let cg = r#"{"the-open-network":{"usd":5.0},"bitcoin":{"usd":100000.0},"tether":{"usd":1.0}}"#;
+        merge_coingecko_crypto(&mut rates, cg);
+        assert!((rates["TON"] - 0.2).abs() < 1e-9);
+        assert!((rates["BTC"] - 0.00001).abs() < 1e-12);
+        assert!((rates["USDT"] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn disk_cache_roundtrip_and_ttl_freshness() {
+        let dir = std::env::temp_dir().join(format!(
+            "kyus_currency_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let path = dir.join("currency-rates.json");
+        let cache = CurrencyCache::new(path.clone());
+        let snap = CurrencyRatesSnapshot {
+            base: "USD".to_owned(),
+            updated_at: 1_000_000,
+            rates: HashMap::from([("USD".to_owned(), 1.0), ("RUB".to_owned(), 95.0)]),
+            source: "live".to_owned(),
+        };
+        cache.store_cached(&snap);
+
+        let cache2 = CurrencyCache::new(path);
+        let loaded = cache2.load_cached().unwrap();
+        assert_eq!(loaded.source, "cache");
+        assert_eq!(loaded.rates.get("RUB"), Some(&95.0));
+        assert!(is_fresh(&loaded, 1_000_000 + RATES_TTL_SECS - 1));
+        assert!(!is_fresh(&loaded, 1_000_000 + RATES_TTL_SECS));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

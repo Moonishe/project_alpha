@@ -42,6 +42,18 @@ export async function setPeerBlocked(slot: string, peerId: number, blocked: bool
   if (accountJobIsCurrent(job)) acceptBlockedPeers(slot, snapshot);
 }
 
+export type BlockedPeerDetail = {
+  id: number;
+  name: string;
+  username: string | null;
+  isBot: boolean;
+  blockedDate: number;
+};
+
+export function loadBlockedPeerDetails(slot: string): Promise<BlockedPeerDetail[]> {
+  return invoke<BlockedPeerDetail[]>("moderation_blocked_details", { slot });
+}
+
 export function loadRestrictions(slot: string, peerId: number, offset: number): Promise<RestrictionsPage> {
   return invoke("moderation_restrictions", { slot, peerId, offset });
 }

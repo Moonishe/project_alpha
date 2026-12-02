@@ -3,6 +3,7 @@ mod chats;
 mod cleaner;
 mod commands;
 mod config;
+mod currency;
 mod download;
 mod forum;
 mod error;
@@ -169,6 +170,7 @@ pub fn run() {
             app.manage(scam_registry);
             let plugin_store = plugins::PluginStore::new(config_dir.join("plugins"));
             app.manage(plugin_store);
+            app.manage(currency::CurrencyCache::new(config_dir.join("currency-rates.json")));
             let round_window_state = round_window::RoundWindowState::new(config_dir);
             app.manage(round_window_state);
             // Connect the active account right away, not when the window first
@@ -458,8 +460,10 @@ pub fn run() {
             commands::current_session_device,
             commands::group_members,
             moderation::moderation_blocked_peers,
+            moderation::moderation_blocked_details,
             moderation::moderation_set_peer_blocked,
             moderation::moderation_restrictions,
+            currency::currency_rates,
             welcome::welcome_templates,
             welcome::welcome_template_save,
             welcome::welcome_template_delete,

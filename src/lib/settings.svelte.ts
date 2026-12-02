@@ -111,6 +111,9 @@ export type NeuralTypingSettings = {
   maxActive: number;
 };
 
+export const CURRENCY_LENS_TARGETS = ["RUB", "USD", "EUR", "UAH", "KZT", "GBP", "TRY", "BYN", "USDT", "TON"] as const;
+export type CurrencyLensTarget = (typeof CURRENCY_LENS_TARGETS)[number];
+
 type Stored = {
   textSize: TextSize;
   // What costs memory and traffic, each switchable in "Экономия памяти".
@@ -202,6 +205,9 @@ type Stored = {
   doubleTapOutgoing: DoubleTapAction;
   zalgoFilter: boolean;
   codeSyntaxHighlight: boolean;
+  hideBotsInBlacklist: boolean;
+  currencyLensEnabled: boolean;
+  currencyLensTarget: CurrencyLensTarget;
   avatarRadiusPct: number;
   hideBubbleTails: boolean;
   replaceEditedWithIcon: boolean;
@@ -388,6 +394,9 @@ const DEFAULTS: Stored = {
   doubleTapOutgoing: "reply",
   zalgoFilter: true,
   codeSyntaxHighlight: true,
+  hideBotsInBlacklist: true,
+  currencyLensEnabled: true,
+  currencyLensTarget: "RUB",
   avatarRadiusPct: 50,
   hideBubbleTails: false,
   replaceEditedWithIcon: false,
@@ -496,6 +505,8 @@ const BOOL_KEYS = [
   "photoPickerDatePill",
   "zalgoFilter",
   "codeSyntaxHighlight",
+  "hideBotsInBlacklist",
+  "currencyLensEnabled",
   "hideBubbleTails",
   "replaceEditedWithIcon",
   "showPillStack",
@@ -1062,6 +1073,7 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
   out.chatWeekdayMode = pickEnum(raw.chatWeekdayMode, CHAT_WEEKDAY_MODES, DEFAULTS.chatWeekdayMode);
   out.linkGuardMode = pickEnum(raw.linkGuardMode, LINK_GUARD_MODES, DEFAULTS.linkGuardMode);
   out.hidePhoneMode = pickEnum(raw.hidePhoneMode, HIDE_PHONE_MODES, DEFAULTS.hidePhoneMode);
+  out.currencyLensTarget = pickEnum(raw.currencyLensTarget, CURRENCY_LENS_TARGETS, DEFAULTS.currencyLensTarget);
   out.doubleRmbAction = pickEnum(raw.doubleRmbAction, DOUBLE_RMB_ACTIONS, DEFAULTS.doubleRmbAction);
   if (typeof raw.keywordRadarWords === "string" && raw.keywordRadarWords.length <= 2048) {
     out.keywordRadarWords = raw.keywordRadarWords;
