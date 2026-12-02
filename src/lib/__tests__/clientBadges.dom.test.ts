@@ -57,6 +57,22 @@ describe("Client badges", () => {
     expect(badgesForPeer(905)).toEqual(["extera-supporter"]);
   });
 
+  it("restores compact v2 cache as well as legacy v1 cache", async () => {
+    localStorage.setItem(CACHE_KEY, JSON.stringify({
+      v: 2,
+      time: Date.now() - 1_000,
+      d: [501, 502],
+      s: [502, 503],
+    }));
+    const { badgesForPeer, refreshExteraBadges } = await import("../badgeDirectory.svelte");
+    await refreshExteraBadges();
+    expect(fetchProfiles).not.toHaveBeenCalled();
+    expect(badgesForPeer(501)).toEqual(["extera-developer"]);
+    expect(badgesForPeer(502)).toEqual(["extera-developer"]);
+    expect(badgesForPeer(503)).toEqual(["extera-supporter"]);
+    expect(badgesForPeer(504)).toEqual([]);
+  });
+
   it("explains the meaning of K on click and stops propagation", async () => {
     const { fireEvent, render } = await import("@testing-library/svelte");
     const { default: ClientBadges } = await import("../ClientBadges.svelte");

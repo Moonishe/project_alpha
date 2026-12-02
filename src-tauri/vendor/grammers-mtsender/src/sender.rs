@@ -119,6 +119,10 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         self.stream.disconnect().await
     }
 
+    pub(crate) fn has_pending_requests(&self) -> bool {
+        !self.requests.is_empty()
+    }
+
     /// Serializes the given request, enqueues it to the internal buffer,
     /// and repeatedly calls [`Self::step`] until a response for it is received.
     pub async fn invoke<R: RemoteCall>(

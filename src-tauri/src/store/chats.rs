@@ -1426,6 +1426,13 @@ pub fn load_dialogs(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
     stmt.query_map([], map_dialog_row)?.collect()
 }
 
+pub fn load_dialogs_bounded(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<DialogRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {DIALOG_COLUMNS} FROM dialogs ORDER BY position LIMIT ?1"
+    ))?;
+    stmt.query_map([limit as i64], map_dialog_row)?.collect()
+}
+
 /// The locally kept removed chats, in their settled (tail) order. The last
 /// page of a full resync appends them so the window's list shows them right
 /// away — without waiting for a restart.
@@ -3078,6 +3085,17 @@ mod tests {
         // The next pin takes max+1, not the freed slot.
         set_local_pin(&conn, 4, true).unwrap();
         assert_eq!(order(4), 4);
+    }
+
+    #[test]
+    fn load_dialogs_bounded_returns_top_n_in_position_order() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "b"), dialog(3, "c")], false).unwrap();
+        let bounded = load_dialogs_bounded(&conn, 2).unwrap();
+        assert_eq!(bounded.len(), 2);
+        assert_eq!(bounded[0].id, 1);
+        assert_eq!(bounded[1].id, 2);
     }
 
     #[test]

@@ -33,6 +33,7 @@ use crate::{Sender, ServerAddr, connect, connect_with_auth_and_salt};
 
 /// How long to wait after warning the user that the updates was dropped.
 const UPDATES_DROPPED_LOG_COOLDOWN: Duration = Duration::from_secs(300);
+const IDLE_NON_HOME_DC_TIMEOUT: Duration = Duration::from_secs(120);
 
 type InvokeResponse = Vec<u8>;
 
@@ -328,6 +329,8 @@ impl SenderPoolRunner {
     async fn process_request(&mut self, request: Request) -> ControlFlow<()> {
         match request {
             Request::Invoke { dc_id, body, tx } => {
+                self.connections
+                    .retain(|c| !c.rpc_tx.is_closed() && !c.abort_handle.is_finished());
                 let connection = match self
                     .connections
                     .iter()
@@ -560,11 +563,13 @@ async fn run_sender(
     let mut dropped: usize = 0;
     let mut last_update_limit_warn = Instant::now();
     let mut updates_closed = false;
+    let mut last_activity = Instant::now();
 
     loop {
         tokio::select! {
             step = sender.step() => match step {
                 Ok(all_new_updates) => {
+                    last_activity = Instant::now();
                     // Persist server-driven salt/offset changes (bad-salt heal,
                     // future-salt refresh, time correction). Comparing against
                     // the last persisted state means a reconnect that reuses a
@@ -613,9 +618,16 @@ async fn run_sender(
                 },
             },
             rpc = rpc_rx.recv() => match rpc {
-                Some(rpc) => sender.enqueue_body(rpc.body, rpc.tx),
+                Some(rpc) => {
+                    last_activity = Instant::now();
+                    sender.enqueue_body(rpc.body, rpc.tx);
+                }
                 None => break Ok(()),
             },
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(last_activity + IDLE_NON_HOME_DC_TIMEOUT)), if !home_sender && !sender.has_pending_requests() => {
+                debug!(dc_id, "closing idle non-home DC sender");
+                break Ok(());
+            }
         }
     }
 }

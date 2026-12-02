@@ -74,10 +74,10 @@
     { id: "videos", label: "Видео" },
   ];
 
-  const MAX_THUMB_CONCURRENCY = 4;
-  const MAX_THUMB_CACHE = 120;
+  const MAX_THUMB_CONCURRENCY = 2;
+  const MAX_THUMB_CACHE = 64;
   const MAX_SUBMIT_CONCURRENCY = 2;
-  const EAGER_THUMB_COUNT = 24;
+  const EAGER_THUMB_COUNT = 12;
   const THUMB_MAX_WIDTH = 220;
 
   let box = $state<HTMLDivElement>();
