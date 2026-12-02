@@ -24,3 +24,4 @@ export {
   type OverscrollOptions,
 } from "./overscroll";
 export { initPerfEco } from "./perfEco.svelte";
+export { glassShine } from "./shine";

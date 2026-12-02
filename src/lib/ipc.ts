@@ -1188,6 +1188,47 @@ export function effectivePrivacy(
   };
 }
 
+export type StickerSetSummary = {
+  id: string;
+  accessHash: string;
+  title: string;
+  shortName: string;
+  count: number;
+};
+
+export type StickerItem = {
+  docId: string;
+  alt: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  animated: boolean;
+  video: boolean;
+};
+
+export type SavedGifItem = {
+  docId: string;
+  mimeType: string;
+  width: number;
+  height: number;
+};
+
+const pickerThumbUrls = new Map<string, Promise<string | null>>();
+
+export function pickerMediaThumbUrl(docId: string, slot = currentAccountSlot): Promise<string | null> {
+  const key = `${slot}:${docId}`;
+  const cached = pickerThumbUrls.get(key);
+  if (cached) return cached;
+  const req = invoke<string | null>("picker_media_thumb", { slot, docId })
+    .then((path) => (path ? convertFileSrc(path) : null))
+    .catch(() => {
+      pickerThumbUrls.delete(key);
+      return null;
+    });
+  pickerThumbUrls.set(key, req);
+  return req;
+}
+
 export const api = {
   getState: () => invoke<UiState>("get_state"),
   saveKeys: (apiId: number, apiHash: string) =>
@@ -1600,6 +1641,26 @@ export const api = {
       peerId,
       messageId,
       targetLang: targetLang ?? null,
+    }),
+  stickerSetsList: (slot = currentAccountSlot) =>
+    invoke<StickerSetSummary[]>("sticker_sets_list", { slot }),
+  stickerSetItems: (setId: string, accessHash: string, slot = currentAccountSlot) =>
+    invoke<StickerItem[]>("sticker_set_items", { slot, setId, accessHash }),
+  savedGifsList: (slot = currentAccountSlot) =>
+    invoke<SavedGifItem[]>("saved_gifs_list", { slot }),
+  sendSavedDocument: (
+    peerId: number,
+    docId: string,
+    replyTo: number | null,
+    topicId: number | null,
+    slot = currentAccountSlot,
+  ) =>
+    invoke<void>("send_saved_document", {
+      slot,
+      peerId,
+      docId,
+      replyTo,
+      topicId,
     }),
   translateText: (text: string, options?: { slot?: string; targetLang?: string; provider?: string }) =>
     invoke<TranslatedMessage>("translate_text", {
@@ -2086,6 +2147,7 @@ export function forgetMediaUrls(slot?: string) {
     for (const entry of avatarCache.values()) revokeBlobUrl(entry.url);
     avatarCache.clear();
     imageUrls.clear();
+    pickerThumbUrls.clear();
     clearEvictedMediaCache();
     inFlightFiles.clear();
     // Old Channel closures compare the entry identity/version before notifying;
@@ -2110,6 +2172,9 @@ export function forgetMediaUrls(slot?: string) {
   const prefix = `${slot}:`;
   for (const key of imageUrls.keys()) {
     if (key.startsWith(prefix)) imageUrls.delete(key);
+  }
+  for (const key of pickerThumbUrls.keys()) {
+    if (key.startsWith(prefix)) pickerThumbUrls.delete(key);
   }
   for (const key of inFlightFiles.keys()) {
     if (key.startsWith(prefix)) inFlightFiles.delete(key);

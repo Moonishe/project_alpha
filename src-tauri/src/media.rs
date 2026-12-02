@@ -441,6 +441,44 @@ pub fn custom_emoji(document: &tl::types::Document) -> Option<ImageSource> {
     })
 }
 
+/// Static preview thumbnail for a sticker or saved GIF in the picker.
+pub fn document_thumb(document: &tl::types::Document) -> Option<ImageSource> {
+    let location = |thumb_size: String| -> tl::enums::InputFileLocation {
+        tl::types::InputDocumentFileLocation {
+            id: document.id,
+            access_hash: document.access_hash,
+            file_reference: document.file_reference.clone(),
+            thumb_size,
+        }
+        .into()
+    };
+    if document.mime_type == "image/webp" {
+        return Some(ImageSource {
+            location: location(String::new()),
+            dc_id: Some(document.dc_id),
+            refresh: None,
+            expected_size: usize::try_from(document.size).ok().filter(|&sz| sz > 0),
+            width: 256,
+            height: 256,
+            ext: "webp",
+        });
+    }
+    let (thumb_size, width, height, expected_size) = pick_thumb(document.thumbs.as_deref()?)?;
+    Some(ImageSource {
+        location: location(thumb_size),
+        dc_id: Some(document.dc_id),
+        refresh: None,
+        expected_size,
+        width,
+        height,
+        ext: if document.mime_type == "video/mp4" {
+            "jpg"
+        } else {
+            "webp"
+        },
+    })
+}
+
 /// Runs a download and, only for Telegram's FILE_REFERENCE_EXPIRED RPC error,
 /// refreshes its source and makes exactly one more attempt. Transport failures,
 /// storage failures and every other RPC error are returned immediately.

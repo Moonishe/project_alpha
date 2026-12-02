@@ -6378,6 +6378,7 @@ impl Accounts {
         crate::chats::clear_all_birthday_caches();
         crate::net::hysteria2::prune_closed_connections();
         crate::local_channels::prune_idle_refresh_locks();
+        crate::stickers::clear_picker_cache();
         let _ = tauri::async_runtime::spawn_blocking(move || store::shrink_dbs(&dbs)).await;
     }
 

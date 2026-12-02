@@ -40,6 +40,25 @@ function isEcoMode(): boolean {
   return typeof document !== "undefined" && document.documentElement.dataset.eco === "true";
 }
 
+function currentPressProfile(): { disabled: boolean; stiffness: number; damping: number; scaleMul: number } {
+  if (typeof document === "undefined") {
+    return { disabled: false, stiffness: SQUISH_STIFFNESS, damping: SQUISH_DAMPING, scaleMul: 1 };
+  }
+  const mode = document.documentElement.dataset.pressStyle;
+  if (mode === "off") return { disabled: true, stiffness: SQUISH_STIFFNESS, damping: SQUISH_DAMPING, scaleMul: 1 };
+  if (mode === "soft") return { disabled: false, stiffness: 235, damping: 28, scaleMul: 0.55 };
+  if (mode === "jelly") return { disabled: false, stiffness: 330, damping: 16, scaleMul: 1.25 };
+  return { disabled: false, stiffness: SQUISH_STIFFNESS, damping: SQUISH_DAMPING, scaleMul: 1 };
+}
+
+function currentSpeedMultiplier(): number {
+  if (typeof document === "undefined") return 1;
+  const speed = document.documentElement.dataset.animSpeed;
+  if (speed === "fast") return 1.35;
+  if (speed === "smooth") return 0.72;
+  return 1;
+}
+
 /** Exact closed-form analytical step for a damped harmonic oscillator. */
 export function stepScalar(
   value: number,
@@ -210,8 +229,10 @@ export function squish(
 
   function tick(now: number): void {
     rafId = null;
+    const profile = currentPressProfile();
     const dt =
-      lastTime < 0 ? 1 / 60 : Math.min(MAX_FRAME_S, Math.max(0.001, (now - lastTime) / 1000));
+      (lastTime < 0 ? 1 / 60 : Math.min(MAX_FRAME_S, Math.max(0.001, (now - lastTime) / 1000))) *
+      currentSpeedMultiplier();
     lastTime = now;
 
     [scaleX, velScaleX] = stepScalar(
@@ -219,22 +240,22 @@ export function squish(
       velScaleX,
       targetScaleX,
       dt,
-      SQUISH_STIFFNESS,
-      SQUISH_DAMPING,
+      profile.stiffness,
+      profile.damping,
     );
     [scaleY, velScaleY] = stepScalar(
       scaleY,
       velScaleY,
       targetScaleY,
       dt,
-      SQUISH_STIFFNESS,
-      SQUISH_DAMPING,
+      profile.stiffness,
+      profile.damping,
     );
-    [tx, velTx] = stepScalar(tx, velTx, targetTx, dt, SQUISH_STIFFNESS, SQUISH_DAMPING);
-    [ty, velTy] = stepScalar(ty, velTy, targetTy, dt, SQUISH_STIFFNESS, SQUISH_DAMPING);
+    [tx, velTx] = stepScalar(tx, velTx, targetTx, dt, profile.stiffness, profile.damping);
+    [ty, velTy] = stepScalar(ty, velTy, targetTy, dt, profile.stiffness, profile.damping);
     if (options.tilt || Math.abs(rx) >= EPSILON || Math.abs(ry) >= EPSILON) {
-      [rx, velRx] = stepScalar(rx, velRx, targetRx, dt, SQUISH_STIFFNESS, SQUISH_DAMPING);
-      [ry, velRy] = stepScalar(ry, velRy, targetRy, dt, SQUISH_STIFFNESS, SQUISH_DAMPING);
+      [rx, velRx] = stepScalar(rx, velRx, targetRx, dt, profile.stiffness, profile.damping);
+      [ry, velRy] = stepScalar(ry, velRy, targetRy, dt, profile.stiffness, profile.damping);
     }
 
     const settled =
@@ -305,14 +326,16 @@ export function squish(
   }
 
   function onPointerDown(e: PointerEvent): void {
-    if (options.disabled) return;
+    const profile = currentPressProfile();
+    if (options.disabled || profile.disabled) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     pressed = true;
     if (node.dataset) node.dataset.pressed = "true";
     pointerId = e.pointerId;
     startX = e.clientX;
     startY = e.clientY;
-    const pressScale = options.scale ?? resolveAdaptivePressScale(node);
+    const baseScale = options.scale ?? resolveAdaptivePressScale(node);
+    const pressScale = 1 - (1 - baseScale) * profile.scaleMul;
     targetScaleX = pressScale;
     targetScaleY = pressScale;
     targetTx = 0;

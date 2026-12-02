@@ -7,7 +7,7 @@
   import Avatar from "./Avatar.svelte";
   import Icon from "./Icon.svelte";
   import Logo from "./Logo.svelte";
-  import { liquidGlass, createPillSpring, squish } from "./liquidGlass";
+  import { liquidGlass, createPillSpring, glassShine, squish } from "./liquidGlass";
   import { floatingWindow } from "./floatingWindow";
   import { holdDescription, type HoldDescriptionPayload } from "./holdDescription";
   import { ICON_PACK_OPTIONS } from "./iconPacks";
@@ -2361,6 +2361,78 @@
             </div>
 
             <div class="stage-section">
+              <h3 class="group-title">Тактильность (Glass Touch)</h3>
+              <div class="card-group">
+                <div class="pref-stack">
+                  <span class="pref-title">Стиль нажатия</span>
+                  <div class="segmented" role="radiogroup" aria-label="Стиль нажатия">
+                    {#each [["soft", "Мягко"], ["spring", "Пружина"], ["jelly", "Желе"], ["off", "Выкл"]] as [styleId, label] (styleId)}
+                      <label class="seg-option">
+                        <input
+                          type="radio"
+                          name="press-style"
+                          class="sr-only-input"
+                          checked={prefs.pressStyle === styleId}
+                          onchange={() => {
+                            prefs.pressStyle = styleId as typeof prefs.pressStyle;
+                            commitVisual();
+                          }}
+                        />
+                        <span>{label}</span>
+                      </label>
+                    {/each}
+                  </div>
+                </div>
+                <div class="pref-stack">
+                  <span class="pref-title">Скорость анимаций</span>
+                  <div class="segmented" role="radiogroup" aria-label="Скорость анимаций">
+                    {#each [["fast", "Быстро"], ["normal", "Нормально"], ["smooth", "Плавно"]] as [speedId, label] (speedId)}
+                      <label class="seg-option">
+                        <input
+                          type="radio"
+                          name="anim-speed"
+                          class="sr-only-input"
+                          checked={prefs.animSpeed === speedId}
+                          onchange={() => {
+                            prefs.animSpeed = speedId as typeof prefs.animSpeed;
+                            commitVisual();
+                          }}
+                        />
+                        <span>{label}</span>
+                      </label>
+                    {/each}
+                  </div>
+                </div>
+                <label class="pref-row">
+                  <span class="pref-copy"><span class="pref-title">Живой блик за курсором</span></span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.glassTouchShine}
+                    onchange={(event) => {
+                      prefs.glassTouchShine = event.currentTarget.checked;
+                      commitVisual();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.glassTouchShine} aria-hidden="true"></span>
+                </label>
+                <label class="pref-row">
+                  <span class="pref-copy"><span class="pref-title">Стеклянная рамка выделения</span></span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.glassSelectionFrame}
+                    onchange={(event) => {
+                      prefs.glassSelectionFrame = event.currentTarget.checked;
+                      commitVisual();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.glassSelectionFrame} aria-hidden="true"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="stage-section">
               <div class="card-group">
                 <label class="pref-row">
                   <span class="pref-copy">
@@ -4058,6 +4130,7 @@
                   type="button"
                   class="action-card"
                   use:squish={{ dragPull: true, scale: 0.94 }}
+                  use:glassShine
                   use:holdDescription={{
                     title: "Групповые упоминания (@all)",
                     text: "Уведомления и правила тегов в группах",
@@ -4077,6 +4150,7 @@
                   type="button"
                   class="action-card"
                   use:squish={{ dragPull: true, scale: 0.94 }}
+                  use:glassShine
                   use:holdDescription={{
                     title: "Зеркалирование чатов",
                     text: "Автоматическое копирование сообщений между чатами и каналами",
@@ -4091,6 +4165,7 @@
                   type="button"
                   class="action-card"
                   use:squish={{ dragPull: true, scale: 0.94 }}
+                  use:glassShine
                   use:holdDescription={{
                     title: "Плагины",
                     text: "Изолированные JS-плагины, права, фильтры и команды композера",
