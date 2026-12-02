@@ -1,0 +1,829 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::config::{self, ApiKeys, LoadedKeys};
+use crate::error::UiError;
+
+pub const LEGACY_APP_ID: &str = "app.oxigram.desktop";
+const MARKER_FILE: &str = ".legacy_profile_migrated";
+const MARKER_VERSION: &str = "2";
+const TARGET_DB: &str = "kyus.db";
+const ALL_DB_NAMES: [&str; 3] = ["kyus.db", "oxigram.db", "session.sqlite3"];
+const CONFIG_FILES: [&str; 4] = ["config.json", "keys.json", "settings.json", "security.json"];
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub migrated_slots: Vec<String>,
+    pub skipped_existing_slots: Vec<String>,
+    pub copied_configs: Vec<String>,
+    pub copied_flat_session: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SecurityHiddenOnly {
+    hidden_slots: Vec<String>,
+}
+
+fn sibling_dir(current: &Path, legacy_id: &str) -> Option<PathBuf> {
+    let parent = current.parent()?;
+    Some(parent.join(legacy_id))
+}
+
+fn is_db_artifact(file_name: &str) -> bool {
+    for base in ALL_DB_NAMES {
+        if file_name == base
+            || file_name == format!("{base}-wal")
+            || file_name == format!("{base}-shm")
+            || file_name == format!("{base}-journal")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn copy_missing_dir_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_missing_dir_tree(&from, &to)?;
+        } else if file_type.is_file() && !to.exists() {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_missing_non_db_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if is_db_artifact(&name_str) || name_str.starts_with(".snap-") || name_str.starts_with(".migrating-") {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if file_type.is_dir() {
+            copy_missing_non_db_tree(&from, &to)?;
+        } else if file_type.is_file() && !to.exists() {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn find_db_in<'a>(dir: &Path, priority: &[&'a str]) -> Option<&'a str> {
+    for &name in priority {
+        if dir.join(name).is_file() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn is_sqlite_file(path: &Path) -> bool {
+    let mut magic = [0u8; 16];
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    f.read_exact(&mut magic).is_ok() && &magic == b"SQLite format 3\0"
+}
+
+fn rewrite_media_paths_conn(conn: &rusqlite::Connection, src_cache: &Path, dst_cache: &Path) {
+    if src_cache == dst_cache {
+        return;
+    }
+    let has_messages: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
+            [],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if !has_messages {
+        return;
+    }
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let src_native = src_cache
+        .to_string_lossy()
+        .trim_end_matches(['/', '\\'])
+        .to_owned();
+    let dst_native = dst_cache
+        .to_string_lossy()
+        .trim_end_matches(['/', '\\'])
+        .to_owned();
+    if !src_native.is_empty() && src_native != dst_native {
+        pairs.push((src_native.clone(), dst_native.clone()));
+    }
+    let src_fwd = src_native.replace('\\', "/");
+    let dst_fwd = dst_native.replace('\\', "/");
+    if !src_fwd.is_empty() && src_fwd != src_native && src_fwd != dst_fwd {
+        pairs.push((src_fwd, dst_fwd));
+    }
+    if pairs.is_empty() {
+        return;
+    }
+
+    let Ok(mut select) = conn.prepare(
+        "SELECT rowid, media_path FROM messages WHERE media_path IS NOT NULL AND media_path != ''",
+    ) else {
+        return;
+    };
+    let Ok(rows) = select.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+    else {
+        return;
+    };
+    let updates: Vec<(i64, String)> = rows
+        .filter_map(Result::ok)
+        .filter_map(|(rowid, path)| {
+            for (from, to) in &pairs {
+                if let Some(rest) = path.strip_prefix(from.as_str()) {
+                    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+                        return Some((rowid, format!("{to}{rest}")));
+                    }
+                }
+            }
+            None
+        })
+        .collect();
+    drop(select);
+
+    if updates.is_empty() {
+        return;
+    }
+    if let Ok(tx) = conn.unchecked_transaction() {
+        for (rowid, next_path) in updates {
+            let _ = tx.execute(
+                "UPDATE messages SET media_path = ?1 WHERE rowid = ?2",
+                rusqlite::params![next_path, rowid],
+            );
+        }
+        let _ = tx.commit();
+    }
+}
+
+/// Copies `src_db` (+ `-wal` / `-shm`) into a temporary snapshot beside `dst_db`,
+/// checkpoints WAL frames inside the temporary copy (never touching `src_db`),
+/// rewrites cached `media_path` prefixes, and atomically publishes to `dst_db`.
+fn snapshot_sqlite_db(
+    src_db: &Path,
+    dst_db: &Path,
+    src_cache: &Path,
+    dst_cache: &Path,
+) -> Result<(), UiError> {
+    let parent = dst_db
+        .parent()
+        .ok_or_else(|| UiError::internal("missing parent dir for db snapshot"))?;
+    fs::create_dir_all(parent)?;
+
+    if !is_sqlite_file(src_db) {
+        fs::copy(src_db, dst_db)?;
+        if let (Some(src_name), Some(dst_name)) = (
+            src_db.file_name().and_then(|n| n.to_str()),
+            dst_db.file_name().and_then(|n| n.to_str()),
+        ) {
+            if let Some(src_parent) = src_db.parent() {
+                for suffix in ["-wal", "-shm"] {
+                    let s = src_parent.join(format!("{src_name}{suffix}"));
+                    let d = parent.join(format!("{dst_name}{suffix}"));
+                    if s.is_file() && !d.exists() {
+                        fs::copy(&s, &d)?;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let snap = parent.join(format!(".snap-{}.db", std::process::id()));
+    let snap_wal = parent.join(format!(".snap-{}.db-wal", std::process::id()));
+    let snap_shm = parent.join(format!(".snap-{}.db-shm", std::process::id()));
+    for p in [&snap, &snap_wal, &snap_shm] {
+        let _ = fs::remove_file(p);
+    }
+
+    let mut header = [0u8; 16];
+    let is_sqlite = fs::File::open(src_db)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+        .is_ok()
+        && &header == b"SQLite format 3\0";
+
+    if is_sqlite {
+        let rw_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let ro_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let src_conn = rusqlite::Connection::open_with_flags(src_db, rw_flags)
+            .or_else(|_| rusqlite::Connection::open_with_flags(src_db, ro_flags))
+            .map_err(UiError::internal)?;
+        let _ = src_conn.busy_timeout(std::time::Duration::from_secs(5));
+        let snap_str = snap.to_string_lossy().into_owned();
+        if let Err(err) = src_conn.execute("VACUUM INTO ?1", [&snap_str]) {
+            let _ = fs::remove_file(&snap);
+            return Err(UiError::internal(err));
+        }
+        drop(src_conn);
+
+        {
+            let conn = rusqlite::Connection::open(&snap).map_err(UiError::internal)?;
+            rewrite_media_paths_conn(&conn, src_cache, dst_cache);
+        }
+    } else {
+        fs::copy(src_db, &snap)?;
+    }
+
+    let _ = fs::remove_file(&snap_wal);
+    let _ = fs::remove_file(&snap_shm);
+    if let Err(err) = fs::rename(&snap, dst_db) {
+        let _ = fs::remove_file(&snap);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn effective_keys(config_dir: &Path) -> Result<ApiKeys, UiError> {
+    match config::load_keys_status(config_dir) {
+        LoadedKeys::Found(k) => Ok(k),
+        LoadedKeys::Missing => Ok(config::default_keys()),
+        LoadedKeys::Corrupt => Err(UiError::new(
+            "MIGRATION_KEYS_CONFLICT",
+            "corrupt API keys config; refusing legacy profile migration",
+        )),
+    }
+}
+
+fn read_hidden_slots(config_dir: &Path) -> Result<HashSet<String>, UiError> {
+    let path = config_dir.join("security.json");
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(_) => {
+            return Err(UiError::new(
+                "MIGRATION_SECURITY_CONFLICT",
+                "security.json cannot be read; refusing legacy profile migration",
+            ));
+        }
+    };
+    let parsed: SecurityHiddenOnly = serde_json::from_slice(&raw).map_err(|_| {
+        UiError::new(
+            "MIGRATION_SECURITY_CONFLICT",
+            "security.json is corrupt; refusing legacy profile migration",
+        )
+    })?;
+    Ok(parsed.hidden_slots.into_iter().collect())
+}
+
+fn remove_legacy_slot_dbs(slot_dir: &Path) {
+    for legacy in ["oxigram.db", "session.sqlite3"] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let p = slot_dir.join(format!("{legacy}{suffix}"));
+            if p.exists() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn dir_has_slots(accounts_dir: &Path) -> bool {
+    accounts_dir.is_dir()
+        && fs::read_dir(accounts_dir)
+            .map(|mut it| {
+                it.any(|entry| {
+                    entry
+                        .ok()
+                        .and_then(|e| e.file_name().into_string().ok())
+                        .is_some_and(|n| !n.starts_with('.'))
+                })
+            })
+            .unwrap_or(false)
+}
+
+pub fn migrate_legacy_profile(
+    config_dir: &Path,
+    data_dir: &Path,
+    cache_dir: &Path,
+) -> Result<MigrationReport, UiError> {
+    let Some(src_config) = sibling_dir(config_dir, LEGACY_APP_ID) else {
+        return Ok(MigrationReport::default());
+    };
+    let Some(src_data) = sibling_dir(data_dir, LEGACY_APP_ID) else {
+        return Ok(MigrationReport::default());
+    };
+    let Some(src_cache) = sibling_dir(cache_dir, LEGACY_APP_ID) else {
+        return Ok(MigrationReport::default());
+    };
+    migrate_from_roots(
+        &src_config,
+        &src_data,
+        &src_cache,
+        config_dir,
+        data_dir,
+        cache_dir,
+    )
+}
+
+pub fn migrate_from_roots(
+    src_config: &Path,
+    src_data: &Path,
+    src_cache: &Path,
+    dst_config: &Path,
+    dst_data: &Path,
+    dst_cache: &Path,
+) -> Result<MigrationReport, UiError> {
+    if src_data == dst_data || !src_data.is_dir() {
+        return Ok(MigrationReport::default());
+    }
+    let marker = dst_data.join(MARKER_FILE);
+    if fs::read_to_string(&marker).ok().as_deref() == Some(MARKER_VERSION) {
+        return Ok(MigrationReport::default());
+    }
+
+    fs::create_dir_all(dst_config)?;
+    fs::create_dir_all(dst_data)?;
+
+    let mut report = MigrationReport::default();
+    let dst_accounts = dst_data.join("accounts");
+    let has_dst_accounts = dir_has_slots(&dst_accounts);
+
+    // Check API keys & security rules BEFORE copying or publishing any session.
+    let src_keys = effective_keys(src_config)?;
+    let _ = effective_keys(dst_config)?;
+    let src_hidden = read_hidden_slots(src_config)?;
+    let _ = read_hidden_slots(dst_config)?;
+
+    for name in CONFIG_FILES {
+        if name == "config.json" && has_dst_accounts {
+            continue;
+        }
+        let from = src_config.join(name);
+        let to = dst_config.join(name);
+        if from.is_file() && !to.exists() {
+            fs::copy(&from, &to)?;
+            report.copied_configs.push(name.to_owned());
+        }
+    }
+
+    let dst_keys = effective_keys(dst_config)?;
+    if src_keys != dst_keys {
+        return Err(UiError::new(
+            "MIGRATION_KEYS_CONFLICT",
+            "legacy and current API keys differ; refusing to mix sessions",
+        ));
+    }
+    let dst_hidden = read_hidden_slots(dst_config)?;
+
+    let src_accounts = src_data.join("accounts");
+    let mut slot_names: Vec<String> = Vec::new();
+    if src_accounts.is_dir() {
+        for entry in fs::read_dir(&src_accounts)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if !name.starts_with('.') {
+                        slot_names.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        slot_names.sort();
+    }
+
+    let src_media = src_cache.join("media");
+    let dst_media = dst_cache.join("media");
+
+    if !slot_names.is_empty() {
+        fs::create_dir_all(&dst_accounts)?;
+        for slot in slot_names {
+            if src_hidden.contains(&slot) && !dst_hidden.contains(&slot) {
+                report.skipped_existing_slots.push(slot);
+                continue;
+            }
+            let src_slot = src_accounts.join(&slot);
+            let dst_slot = dst_accounts.join(&slot);
+            if dst_slot.exists() {
+                if !dst_slot.join(TARGET_DB).is_file() {
+                    let from_media = src_media.join(&slot);
+                    if from_media.is_dir() {
+                        copy_missing_dir_tree(&from_media, &dst_media.join(&slot))?;
+                    }
+                    copy_missing_non_db_tree(&src_slot, &dst_slot)?;
+                    if let Some(legacy_name) =
+                        find_db_in(&dst_slot, &["oxigram.db", "session.sqlite3"]).or_else(|| {
+                            find_db_in(&src_slot, &ALL_DB_NAMES)
+                        })
+                    {
+                        let db_src = if dst_slot.join(legacy_name).is_file() {
+                            dst_slot.join(legacy_name)
+                        } else {
+                            src_slot.join(legacy_name)
+                        };
+                        let temp_target = dst_slot.join(".migrating-kyus.db");
+                        let _ = fs::remove_file(&temp_target);
+                        snapshot_sqlite_db(&db_src, &temp_target, src_cache, dst_cache)?;
+                        fs::rename(&temp_target, dst_slot.join(TARGET_DB))?;
+                        remove_legacy_slot_dbs(&dst_slot);
+                        report.migrated_slots.push(slot);
+                    } else {
+                        report.skipped_existing_slots.push(slot);
+                    }
+                } else {
+                    report.skipped_existing_slots.push(slot);
+                }
+                continue;
+            }
+
+            let from_media = src_media.join(&slot);
+            if from_media.is_dir() {
+                copy_missing_dir_tree(&from_media, &dst_media.join(&slot))?;
+            }
+
+            let staging = dst_accounts.join(format!(".migrating-{slot}"));
+            if staging.exists() {
+                let _ = fs::remove_dir_all(&staging);
+            }
+            copy_missing_non_db_tree(&src_slot, &staging)?;
+            if let Some(db_name) = find_db_in(&src_slot, &ALL_DB_NAMES) {
+                snapshot_sqlite_db(
+                    &src_slot.join(db_name),
+                    &staging.join(TARGET_DB),
+                    src_cache,
+                    dst_cache,
+                )?;
+            }
+            if let Err(err) = fs::rename(&staging, &dst_slot) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(err.into());
+            }
+            report.migrated_slots.push(slot);
+        }
+    } else {
+        let flat_name = find_db_in(src_data, &["oxigram.db", "kyus.db", "session.sqlite3"]);
+        let dst_flat_db = dst_data.join(TARGET_DB);
+        if let Some(flat_name) = flat_name {
+            if !dst_flat_db.exists() && !has_dst_accounts {
+                if src_media.is_dir() {
+                    copy_missing_dir_tree(&src_media, &dst_media)?;
+                }
+                let staged_flat = dst_data.join(".migrating-flat-kyus.db");
+                let _ = fs::remove_file(&staged_flat);
+                snapshot_sqlite_db(&src_data.join(flat_name), &staged_flat, src_cache, dst_cache)?;
+                fs::rename(&staged_flat, &dst_flat_db)?;
+                report.copied_flat_session = true;
+            }
+        }
+    }
+
+    fs::write(marker, MARKER_VERSION.as_bytes())?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kyus-mig-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn create_messages_db(path: &Path, media_path: &str) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let _: String = conn
+            .query_row("PRAGMA journal_mode=WAL;", [], |r| r.get(0))
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (peer_id INTEGER, id INTEGER, media_path TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (peer_id, id, media_path) VALUES (1, 10, ?1)",
+            [media_path],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn imports_oxigram_slots_with_uncheckpointed_wal_and_rewrites_media_paths() {
+        let root = tmp_dir("disjoint-wal");
+        let src_cfg = root.join("src_cfg");
+        let src_data = root.join("src_data");
+        let src_cache = root.join("app.oxigram.desktop");
+        let dst_cfg = root.join("dst_cfg");
+        let dst_data = root.join("dst_data");
+        let dst_cache = root.join("app.kyus.desktop");
+
+        fs::create_dir_all(&src_cfg).unwrap();
+        fs::write(src_cfg.join("config.json"), br#"{"api_id":123,"api_hash":"0123456789abcdef0123456789abcdef"}"#).unwrap();
+        fs::write(src_cfg.join("keys.json"), br#"{"k":1}"#).unwrap();
+        fs::write(src_cfg.join("settings.json"), br#"{"legacy":true}"#).unwrap();
+
+        fs::create_dir_all(&dst_cfg).unwrap();
+        fs::write(dst_cfg.join("config.json"), br#"{"api_id":123,"api_hash":"0123456789abcdef0123456789abcdef"}"#).unwrap();
+        fs::write(dst_cfg.join("settings.json"), br#"{"kyus":true}"#).unwrap();
+
+        fs::create_dir_all(src_data.join("accounts/slot1")).unwrap();
+        let legacy_media = src_cache
+            .join("media/slot1/deleted_media/1/10.jpg")
+            .to_string_lossy()
+            .into_owned();
+        let wal_media = src_cache
+            .join("media/slot1/deleted_media/1/11.jpg")
+            .to_string_lossy()
+            .into_owned();
+        let db_path = src_data.join("accounts/slot1/oxigram.db");
+        create_messages_db(&db_path, &legacy_media);
+
+        // Hold a reader open and disable autocheckpoint so row id=11 lives ONLY inside oxigram.db-wal.
+        let writer = rusqlite::Connection::open(&db_path).unwrap();
+        let reader = rusqlite::Connection::open(&db_path).unwrap();
+        let _: i64 = reader.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap();
+        writer.execute_batch("PRAGMA wal_autocheckpoint=0;").unwrap();
+        writer
+            .execute(
+                "INSERT INTO messages (peer_id, id, media_path) VALUES (1, 11, ?1)",
+                [wal_media],
+            )
+            .unwrap();
+        assert!(src_data.join("accounts/slot1/oxigram.db-wal").is_file());
+
+        fs::create_dir_all(src_data.join("accounts/slot_raw")).unwrap();
+        fs::write(src_data.join("accounts/slot_raw/oxigram.db"), b"raw-db").unwrap();
+        fs::write(src_data.join("accounts/slot_raw/oxigram.db-wal"), b"wal-bytes").unwrap();
+
+        fs::create_dir_all(src_data.join("accounts/slot2")).unwrap();
+        fs::write(src_data.join("accounts/slot2/oxigram.db"), b"stale-slot2").unwrap();
+
+        fs::create_dir_all(dst_data.join("accounts/slot2")).unwrap();
+        fs::write(dst_data.join("accounts/slot2/kyus.db"), b"existing-slot2").unwrap();
+
+        fs::create_dir_all(src_cache.join("media/slot1")).unwrap();
+        fs::write(src_cache.join("media/slot1/pic.jpg"), b"img1").unwrap();
+
+        let report =
+            migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
+                .unwrap();
+
+        drop(reader);
+        drop(writer);
+
+        assert_eq!(
+            report.migrated_slots,
+            vec!["slot1".to_string(), "slot_raw".to_string()]
+        );
+        assert_eq!(report.skipped_existing_slots, vec!["slot2".to_string()]);
+        assert_eq!(report.copied_configs, vec!["keys.json".to_string()]);
+
+        assert!(dst_data.join("accounts/slot1/kyus.db").is_file());
+        assert!(!dst_data.join("accounts/slot1/oxigram.db").exists());
+        assert_eq!(
+            fs::read(dst_data.join("accounts/slot_raw/kyus.db-wal")).unwrap(),
+            b"wal-bytes"
+        );
+        assert_eq!(fs::read(dst_cache.join("media/slot1/pic.jpg")).unwrap(), b"img1");
+
+        let conn = rusqlite::Connection::open(dst_data.join("accounts/slot1/kyus.db")).unwrap();
+        let migrated_wal_media: String = conn
+            .query_row("SELECT media_path FROM messages WHERE id = 11", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            migrated_wal_media,
+            dst_cache
+                .join("media/slot1/deleted_media/1/11.jpg")
+                .to_string_lossy()
+                .into_owned()
+        );
+        drop(conn);
+
+        assert_eq!(fs::read(dst_cfg.join("settings.json")).unwrap(), br#"{"kyus":true}"#);
+        assert_eq!(
+            fs::read(dst_data.join("accounts/slot2/kyus.db")).unwrap(),
+            b"existing-slot2"
+        );
+
+        let repeat =
+            migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
+                .unwrap();
+        assert_eq!(repeat, MigrationReport::default());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn media_copy_failure_does_not_mark_done_and_resumes_cleanly_after_fix() {
+        let root = tmp_dir("resume-after-media-err");
+        let src_cfg = root.join("src_cfg");
+        let src_data = root.join("src_data");
+        let src_cache = root.join("src_cache");
+        let dst_cfg = root.join("dst_cfg");
+        let dst_data = root.join("dst_data");
+        let dst_cache = root.join("dst_cache");
+
+        fs::create_dir_all(&src_cfg).unwrap();
+        fs::create_dir_all(src_data.join("accounts/slot1")).unwrap();
+        fs::write(src_data.join("accounts/slot1/oxigram.db"), b"slot1-db").unwrap();
+        fs::create_dir_all(src_cache.join("media/slot1")).unwrap();
+        fs::write(src_cache.join("media/slot1/pic.jpg"), b"img1").unwrap();
+
+        // Force copy_missing_dir_tree to fail by placing a regular file where dst_cache/media/slot1 dir belongs.
+        fs::create_dir_all(dst_cache.join("media")).unwrap();
+        fs::write(dst_cache.join("media/slot1"), b"blocker").unwrap();
+
+        let err = migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
+            .unwrap_err();
+        assert!(!dst_data.join(MARKER_FILE).exists(), "marker must NOT be written after error: {}", err.message);
+        assert!(!dst_data.join("accounts/slot1").exists());
+
+        // Remove blocker and retry — migration resumes and finishes completely.
+        fs::remove_file(dst_cache.join("media/slot1")).unwrap();
+        let report = migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache).unwrap();
+        assert_eq!(report.migrated_slots, vec!["slot1".to_string()]);
+        assert_eq!(fs::read(dst_cache.join("media/slot1/pic.jpg")).unwrap(), b"img1");
+        assert!(dst_data.join("accounts/slot1/kyus.db").is_file());
+        assert_eq!(fs::read_to_string(dst_data.join(MARKER_FILE)).unwrap(), MARKER_VERSION);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_migration_when_api_keys_conflict() {
+        let root = tmp_dir("keys-conflict");
+        let src_cfg = root.join("src_cfg");
+        let src_data = root.join("src_data");
+        let src_cache = root.join("src_cache");
+        let dst_cfg = root.join("dst_cfg");
+        let dst_data = root.join("dst_data");
+        let dst_cache = root.join("dst_cache");
+
+        fs::create_dir_all(&src_cfg).unwrap();
+        fs::write(
+            src_cfg.join("config.json"),
+            br#"{"api_id":111,"api_hash":"11111111111111111111111111111111"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(&dst_cfg).unwrap();
+        fs::write(
+            dst_cfg.join("config.json"),
+            br#"{"api_id":222,"api_hash":"22222222222222222222222222222222"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(src_data.join("accounts/101")).unwrap();
+        fs::write(src_data.join("accounts/101/oxigram.db"), b"old").unwrap();
+
+        let err = migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
+            .unwrap_err();
+        assert_eq!(err.code, "MIGRATION_KEYS_CONFLICT");
+        assert!(!dst_data.join("accounts/101").exists());
+        assert!(!dst_data.join(MARKER_FILE).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn imports_flat_oxigram_db_and_upgrades_broken_v1_marker_slots() {
+        let root = tmp_dir("flat-and-v1");
+        let src_cfg = root.join("src_cfg");
+        let src_data = root.join("src_data");
+        let src_cache = root.join("src_cache");
+        let dst_cfg = root.join("dst_cfg");
+        let dst_data = root.join("dst_data");
+        let dst_cache = root.join("dst_cache");
+
+        fs::create_dir_all(&src_cfg).unwrap();
+        fs::create_dir_all(&src_data).unwrap();
+        fs::create_dir_all(&dst_data).unwrap();
+        fs::write(dst_data.join(MARKER_FILE), b"1").unwrap();
+
+        let flat_media = src_cache.join("media/deleted_media/2/9.jpg").to_string_lossy().into_owned();
+        create_messages_db(&src_data.join("oxigram.db"), &flat_media);
+        fs::create_dir_all(src_cache.join("media/files")).unwrap();
+        fs::write(src_cache.join("media/files/a.bin"), b"payload").unwrap();
+
+        let report =
+            migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
+                .unwrap();
+        assert!(report.copied_flat_session);
+        assert!(dst_data.join("kyus.db").is_file());
+        assert_eq!(fs::read(dst_cache.join("media/files/a.bin")).unwrap(), b"payload");
+
+        let conn = rusqlite::Connection::open(dst_data.join("kyus.db")).unwrap();
+        let migrated_media: String = conn
+            .query_row("SELECT media_path FROM messages WHERE id = 10", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            migrated_media,
+            dst_cache
+                .join("media/deleted_media/2/9.jpg")
+                .to_string_lossy()
+                .into_owned()
+        );
+        drop(conn);
+
+        let root2 = tmp_dir("v1-slot-upgrade");
+        let src2_cfg = root2.join("sc");
+        let src2_data = root2.join("sd");
+        let src2_cache = root2.join("sm");
+        let dst2_cfg = root2.join("dc");
+        let dst2_data = root2.join("dd");
+        let dst2_cache = root2.join("dm");
+        fs::create_dir_all(src2_data.join("accounts/777")).unwrap();
+        fs::create_dir_all(&src2_cfg).unwrap();
+        fs::create_dir_all(&src2_cache).unwrap();
+        fs::create_dir_all(dst2_data.join("accounts/777")).unwrap();
+        fs::write(src2_data.join("accounts/777/oxigram.db"), b"slot777").unwrap();
+        fs::write(dst2_data.join("accounts/777/oxigram.db"), b"slot777").unwrap();
+        fs::write(dst2_data.join(MARKER_FILE), b"1").unwrap();
+
+        let rep2 = migrate_from_roots(
+            &src2_cfg,
+            &src2_data,
+            &src2_cache,
+            &dst2_cfg,
+            &dst2_data,
+            &dst2_cache,
+        )
+        .unwrap();
+        assert_eq!(rep2.migrated_slots, vec!["777".to_string()]);
+        assert!(dst2_data.join("accounts/777/kyus.db").is_file());
+        assert!(!dst2_data.join("accounts/777/oxigram.db").exists());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn snapshot_captures_uncheckpointed_wal_rows_under_live_connection() {
+        let root = tmp_dir("live-wal-snapshot");
+        let src_cfg = root.join("src_cfg");
+        let src_data = root.join("src_data");
+        let src_cache = root.join("src_cache");
+        let dst_cfg = root.join("dst_cfg");
+        let dst_data = root.join("dst_data");
+        let dst_cache = root.join("dst_cache");
+
+        fs::create_dir_all(&src_cfg).unwrap();
+        fs::create_dir_all(src_data.join("accounts/live1")).unwrap();
+        fs::create_dir_all(&src_cache).unwrap();
+
+        let src_db = src_data.join("accounts/live1/oxigram.db");
+        let live_conn = rusqlite::Connection::open(&src_db).unwrap();
+        live_conn
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE messages (id INTEGER PRIMARY KEY, media_path TEXT);",
+            )
+            .unwrap();
+        let src_media = src_cache
+            .join("media/live1/photo.jpg")
+            .to_string_lossy()
+            .into_owned();
+        live_conn
+            .execute(
+                "INSERT INTO messages (id, media_path) VALUES (42, ?1)",
+                [&src_media],
+            )
+            .unwrap();
+        assert!(
+            src_data.join("accounts/live1/oxigram.db-wal").is_file(),
+            "committed row should live in WAL before snapshot"
+        );
+
+        let report =
+            migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
+                .unwrap();
+        assert_eq!(report.migrated_slots, vec!["live1".to_string()]);
+        drop(live_conn);
+
+        let dst_db = dst_data.join("accounts/live1/kyus.db");
+        let check = rusqlite::Connection::open(&dst_db).unwrap();
+        let migrated_media: String = check
+            .query_row("SELECT media_path FROM messages WHERE id = 42", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            migrated_media,
+            dst_cache
+                .join("media/live1/photo.jpg")
+                .to_string_lossy()
+                .into_owned()
+        );
+        drop(check);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

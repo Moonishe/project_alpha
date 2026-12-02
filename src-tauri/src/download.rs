@@ -21,6 +21,113 @@ pub(crate) const MAX_CHUNK_SIZE: i32 = 512 * 1024;
 const FILE_MIGRATE_ERROR: i32 = 303;
 const MAX_DOWNLOAD_RETRIES: usize = 8;
 
+const DANGEROUS_AUTO_DOWNLOAD_EXTS: &[&str] = &[
+    "exe", "msi", "msp", "msix", "appx", "appxbundle", "bat", "cmd", "com", "ps1", "psm1",
+    "psd1", "vbs", "vbe", "vb", "vbscript", "js", "jse", "ws", "wsf", "wsh", "wsc", "sct",
+    "hta", "cpl", "pif", "scr", "reg", "msc", "inf", "dll", "jar", "lnk", "url", "scf",
+    "chm", "vhd", "vhdx", "appref-ms", "settingcontent-ms", "library-ms",
+];
+
+const ARCHIVE_AUTO_DOWNLOAD_EXTS: &[&str] = &[
+    "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso", "img", "cab", "lha",
+    "lzh", "apk",
+];
+
+/// Returns `true` when an automatic/background download of `file_name` should be
+/// blocked by the Windows dangerous-file or archive auto-download guard.
+pub(crate) fn is_auto_download_blocked(
+    file_name: &str,
+    block_dangerous: bool,
+    block_archives: bool,
+) -> bool {
+    let cleaned: String = file_name
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{FEFF}'
+            ) && !c.is_control()
+        })
+        .collect();
+    // Strip NTFS Alternate Data Streams (e.g. `payload.exe::$DATA`) and trailing dots/spaces.
+    let without_ads = cleaned.split(':').next().unwrap_or(&cleaned);
+    let trimmed = without_ads.trim().trim_end_matches(['.', ' ']);
+    let Some((_, ext)) = trimmed.rsplit_once('.') else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    (block_dangerous && DANGEROUS_AUTO_DOWNLOAD_EXTS.contains(&ext.as_str()))
+        || (block_archives && ARCHIVE_AUTO_DOWNLOAD_EXTS.contains(&ext.as_str()))
+}
+
+/// Maps user speed-boost level (`0..=2`) to parallel transfer worker count.
+pub(crate) fn boost_worker_count(boost: u8) -> usize {
+    match boost {
+        0 => 4,
+        1 => 8,
+        _ => 12,
+    }
+}
+
+/// Shared DC migration and exported-authorization coordination across parallel
+/// chunk workers of the same media transfer so only one worker exports/imports
+/// DC auth and migrated DC discoveries apply immediately to sibling workers.
+pub(crate) struct SharedDcState {
+    dc: std::sync::atomic::AtomicI32,
+    auth_copied: tokio::sync::Mutex<HashSet<i32>>,
+}
+
+impl SharedDcState {
+    pub(crate) fn new(initial_dc: Option<i32>) -> Self {
+        Self {
+            dc: std::sync::atomic::AtomicI32::new(initial_dc.unwrap_or(0)),
+            auth_copied: tokio::sync::Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub(crate) fn current_dc(&self) -> Option<i32> {
+        let v = self.dc.load(Ordering::Relaxed);
+        (v > 0).then_some(v)
+    }
+
+    pub(crate) fn set_dc(&self, dc: i32) {
+        if dc > 0 {
+            self.dc.store(dc, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) async fn ensure_auth_in_dc(
+        &self,
+        client: &Client,
+        target_dc: i32,
+    ) -> Result<(), UiError> {
+        let mut copied = self.auth_copied.lock().await;
+        if copied.contains(&target_dc) {
+            // A sibling worker already imported auth into `target_dc`.
+            return Ok(());
+        }
+        let tl::enums::auth::ExportedAuthorization::Authorization(exported) = client
+            .invoke(&tl::functions::auth::ExportAuthorization { dc_id: target_dc })
+            .await?;
+        client
+            .invoke_in_dc(
+                target_dc,
+                &tl::functions::auth::ImportAuthorization {
+                    id: exported.id,
+                    bytes: exported.bytes,
+                },
+            )
+            .await?;
+        // Only record after both export & import succeed so a failed attempt
+        // never blocks sibling workers from retrying auth import.
+        copied.insert(target_dc);
+        Ok(())
+    }
+}
+
 /// Metadata round-trips (get_messages_by_id, custom-emoji documents, peer
 /// refreshes): small requests that must fail fast when the network is gone.
 pub(crate) const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
@@ -211,13 +318,22 @@ pub(crate) struct SafeDownloadIter {
     client: Client,
     done: bool,
     size: Option<usize>,
-    dc: Option<i32>,
-    auth_copied: HashSet<i32>,
+    shared_dc: std::sync::Arc<SharedDcState>,
+    retried_auth_dcs: HashSet<i32>,
     variant: SafeVariant,
 }
 
 impl SafeDownloadIter {
     pub(crate) fn new<D: Downloadable>(client: Client, downloadable: &D) -> Self {
+        let shared_dc = std::sync::Arc::new(SharedDcState::new(downloadable.dc_id()));
+        Self::with_shared_dc(client, downloadable, shared_dc)
+    }
+
+    pub(crate) fn with_shared_dc<D: Downloadable>(
+        client: Client,
+        downloadable: &D,
+        shared_dc: std::sync::Arc<SharedDcState>,
+    ) -> Self {
         let (done, size, variant) = if let Some(data) = downloadable.to_data() {
             (false, Some(data.len()), SafeVariant::PreDownloaded(data))
         } else if let Some(location) = downloadable.to_raw_input_location() {
@@ -239,8 +355,8 @@ impl SafeDownloadIter {
             client,
             done,
             size,
-            dc: downloadable.dc_id(),
-            auth_copied: HashSet::new(),
+            shared_dc,
+            retried_auth_dcs: HashSet::new(),
             variant,
         }
     }
@@ -293,29 +409,6 @@ impl SafeDownloadIter {
         }
     }
 
-    async fn ensure_auth_in_dc(&mut self, target_dc: i32) -> Result<(), UiError> {
-        if !self.auth_copied.insert(target_dc) {
-            return Err(UiError::new(
-                "AUTH_KEY_UNREGISTERED",
-                format!("authorization copy to DC {target_dc} did not authenticate"),
-            ));
-        }
-        let tl::enums::auth::ExportedAuthorization::Authorization(exported) = self
-            .client
-            .invoke(&tl::functions::auth::ExportAuthorization { dc_id: target_dc })
-            .await?;
-        self.client
-            .invoke_in_dc(
-                target_dc,
-                &tl::functions::auth::ImportAuthorization {
-                    id: exported.id,
-                    bytes: exported.bytes,
-                },
-            )
-            .await?;
-        Ok(())
-    }
-
     pub(crate) async fn next(&mut self) -> Result<Option<Vec<u8>>, UiError> {
         if self.done {
             return if let SafeVariant::PreFailed(msg) =
@@ -342,7 +435,8 @@ impl SafeDownloadIter {
         };
 
         for _attempt in 0..MAX_DOWNLOAD_RETRIES {
-            let reply = if let Some(dc) = self.dc {
+            let dc = self.shared_dc.current_dc();
+            let reply = if let Some(dc) = dc {
                 self.client.invoke_in_dc(dc, &request).await
             } else {
                 self.client.invoke(&request).await
@@ -361,11 +455,18 @@ impl SafeDownloadIter {
                     ChunkStep::RetryPrecise => continue,
                 },
                 Err(InvocationError::Rpc(err)) if err.name == "AUTH_KEY_UNREGISTERED" => {
-                    let Some(dc) = self.dc else {
+                    let Some(dc) = dc else {
                         self.done = true;
                         return Err(InvocationError::Rpc(err).into());
                     };
-                    if let Err(copy_err) = self.ensure_auth_in_dc(dc).await {
+                    if !self.retried_auth_dcs.insert(dc) {
+                        self.done = true;
+                        return Err(UiError::new(
+                            "AUTH_KEY_UNREGISTERED",
+                            format!("authorization copy to DC {dc} did not authenticate"),
+                        ));
+                    }
+                    if let Err(copy_err) = self.shared_dc.ensure_auth_in_dc(&self.client, dc).await {
                         self.done = true;
                         return Err(copy_err);
                     }
@@ -376,7 +477,7 @@ impl SafeDownloadIter {
                         self.done = true;
                         return Err(InvocationError::Rpc(err).into());
                     };
-                    self.dc = Some(next_dc as i32);
+                    self.shared_dc.set_dc(next_dc as i32);
                     continue;
                 }
                 Err(err) => {
@@ -526,5 +627,44 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err.code, "MEDIA_CDN_REDIRECT");
+    }
+
+    #[test]
+    fn boost_worker_count_maps_levels() {
+        assert_eq!(boost_worker_count(0), 4);
+        assert_eq!(boost_worker_count(1), 8);
+        assert_eq!(boost_worker_count(2), 12);
+        assert_eq!(boost_worker_count(99), 12);
+    }
+
+    #[test]
+    fn shared_dc_state_propagates_migrated_dc() {
+        let state = SharedDcState::new(Some(2));
+        assert_eq!(state.current_dc(), Some(2));
+        state.set_dc(4);
+        assert_eq!(state.current_dc(), Some(4));
+        state.set_dc(-1);
+        assert_eq!(state.current_dc(), Some(4));
+    }
+
+    #[test]
+    fn auto_download_guard_blocks_dangerous_and_optional_archives() {
+        assert!(is_auto_download_blocked("payload.exe", true, false));
+        assert!(is_auto_download_blocked("invoice.pdf.EXE  .. ", true, false));
+        assert!(is_auto_download_blocked("setup.MSI", true, false));
+        assert!(is_auto_download_blocked("run.ps1", true, false));
+        assert!(is_auto_download_blocked("shortcut.lnk", true, false));
+        assert!(is_auto_download_blocked("script.vbs", true, false));
+        assert!(!is_auto_download_blocked("payload.exe", false, false));
+
+        assert!(!is_auto_download_blocked("bundle.zip", true, false));
+        assert!(is_auto_download_blocked("bundle.zip", true, true));
+        assert!(is_auto_download_blocked("disk.ISO", true, true));
+
+        assert!(!is_auto_download_blocked("photo.jpg", true, true));
+        assert!(!is_auto_download_blocked("clip.mp4", true, true));
+        assert!(!is_auto_download_blocked("voice.ogg", true, true));
+        assert!(!is_auto_download_blocked("report.pdf", true, true));
+        assert!(!is_auto_download_blocked("no_extension", true, true));
     }
 }

@@ -24,7 +24,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-http = { version = "2", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "time", "macros", "fs"] }
+tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "time", "macros", "fs", "net", "io-util"] }
 # Raw TL types and `Client::invoke` are outside grammers' semver guarantees,
 # so minor versions are bumped by hand. The `proxy` feature turns on
 # `ConnectionParams::proxy_url` (socks5).
@@ -32,8 +32,28 @@ grammers-client = { version = "~0.12.0", features = ["proxy"] }
 # No default features: the built-in session storage links libsql, whose bundled
 # SQLite clashes with rusqlite's at link time. `store::session` replaces it.
 grammers-session = { version = "~0.12.0", default-features = false }
+grammers-mtproto = "0.12.0"
 rusqlite = { version = "0.42", features = ["bundled"] }
 tauri-plugin-notification = "2"
+# Networking stack: pure-Rust WS/TLS, WebProxy, MTProto dd/ee, DoH, shared HTTP client.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "json"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+webpki-roots = "1"
+tokio-socks = "0.5"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+url = "2"
+aes = "0.9"
+ctr = "0.10"
+cipher = "0.5"
+hmac = "0.13"
+sha2 = "0.11"
+sha1 = "0.11"
+hex = "0.4"
+rand = "0.10"
+ipnet = "2"
 # Voice notes are re-encoded to the one format Telegram plays everywhere
 # (OGG/Opus, 48 kHz mono, 32 kbit/s): symphonia demuxes whatever container a
 # recording arrives in, its 0.5 release has no Opus decoder so `opus` decodes
@@ -63,6 +83,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
@@ -76,6 +99,8 @@ webview2-com = "0.39"
 windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",

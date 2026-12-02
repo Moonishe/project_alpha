@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, RwLock};
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
@@ -19,6 +20,52 @@ const MAX_DETECTED_SUBFOLDERS: usize = 12;
 const MAX_CUSTOM_FOLDERS: usize = 20;
 const DEFAULT_MEDIA_LIMIT: u32 = 180;
 const MAX_MEDIA_LIMIT: u32 = 360;
+
+static ALLOWED_MEDIA_ROOTS: LazyLock<RwLock<Vec<PathBuf>>> = LazyLock::new(|| RwLock::new(Vec::new()));
+
+fn record_allowed_roots(folders: &[LocalMediaFolder]) {
+    let Ok(mut guard) = ALLOWED_MEDIA_ROOTS.write() else {
+        return;
+    };
+    let mut existing: HashSet<String> = guard.iter().map(|p| dir_dedup_key(p)).collect();
+    for folder in folders {
+        if let Some(clean) = validate_real_dir(Path::new(&folder.path)) {
+            if existing.insert(dir_dedup_key(&clean)) {
+                guard.push(clean);
+            }
+        }
+    }
+}
+
+fn current_allowed_roots() -> Vec<PathBuf> {
+    ALLOWED_MEDIA_ROOTS
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn is_path_within_roots(canon_file: &Path, roots: &[PathBuf]) -> bool {
+    let clean_file = normalize_display_path(canon_file);
+    #[cfg(windows)]
+    let file_str = clean_file.to_string_lossy().to_lowercase();
+    roots.iter().any(|root| {
+        let clean_root = normalize_display_path(root);
+        #[cfg(windows)]
+        {
+            let root_str = clean_root.to_string_lossy().to_lowercase();
+            let prefix = if root_str.ends_with('\\') || root_str.ends_with('/') {
+                root_str
+            } else {
+                format!("{root_str}\\")
+            };
+            file_str.starts_with(&prefix)
+        }
+        #[cfg(not(windows))]
+        {
+            clean_file.starts_with(&clean_root)
+        }
+    })
+}
 
 #[derive(Clone, Debug, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -395,6 +442,33 @@ pub(crate) fn read_validated_media_file(path: &Path) -> Result<Vec<u8>, UiError>
     Ok(bytes)
 }
 
+pub(crate) fn read_validated_media_file_in_roots(
+    path: &Path,
+    roots: &[PathBuf],
+) -> Result<Vec<u8>, UiError> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_link(&meta) {
+        return Err(UiError::new(
+            "INVALID_MEDIA",
+            "symbolic links and junctions are not allowed",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(UiError::new(
+            "INVALID_MEDIA",
+            "selected path is not a regular file",
+        ));
+    }
+    let canon = fs::canonicalize(path)?;
+    if roots.is_empty() || !is_path_within_roots(&canon, roots) {
+        return Err(UiError::new(
+            "PATH_NOT_ALLOWED",
+            "media path is outside allowed picker folders",
+        ));
+    }
+    read_validated_media_file(&canon)
+}
+
 pub async fn list_local_media_folders(
     app: tauri::AppHandle,
     custom_folders: Vec<String>,
@@ -454,9 +528,13 @@ pub async fn list_local_media_folders(
         });
     }
 
-    tauri::async_runtime::spawn_blocking(move || scan_media_folders(roots, custom_folders))
-        .await
-        .map_err(UiError::internal)
+    tauri::async_runtime::spawn_blocking(move || {
+        let folders = scan_media_folders(roots, custom_folders);
+        record_allowed_roots(&folders);
+        folders
+    })
+    .await
+    .map_err(UiError::internal)
 }
 
 pub async fn list_local_media(
@@ -474,9 +552,12 @@ pub async fn read_local_media_bytes(path: String) -> Result<Vec<u8>, UiError> {
     if trimmed.is_empty() {
         return Err(UiError::new("INVALID_MEDIA", "empty media path"));
     }
-    tauri::async_runtime::spawn_blocking(move || read_validated_media_file(Path::new(&trimmed)))
-        .await
-        .map_err(UiError::internal)?
+    tauri::async_runtime::spawn_blocking(move || {
+        let roots = current_allowed_roots();
+        read_validated_media_file_in_roots(Path::new(&trimmed), &roots)
+    })
+    .await
+    .map_err(UiError::internal)?
 }
 
 #[cfg(test)]
@@ -490,7 +571,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "oxigram_media_picker_{label}_{}_{}",
+            "kyus_media_picker_{label}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -680,6 +761,34 @@ mod tests {
 
         let err_missing = read_validated_media_file(&root.join("missing.jpg")).unwrap_err();
         assert_eq!(err_missing.code, "STORAGE");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_validated_media_file_in_roots_enforces_allowed_boundaries() {
+        let root = make_temp_dir("roots");
+        let allowed_dir = root.join("allowed");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&allowed_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let in_file = allowed_dir.join("ok.jpg");
+        let out_file = outside_dir.join("secret.jpg");
+        fs::write(&in_file, b"ok-bytes").unwrap();
+        fs::write(&out_file, b"out-bytes").unwrap();
+
+        let allowed_canon = vec![normalize_display_path(&fs::canonicalize(&allowed_dir).unwrap())];
+        assert_eq!(
+            read_validated_media_file_in_roots(&in_file, &allowed_canon).unwrap(),
+            b"ok-bytes"
+        );
+
+        let err_out = read_validated_media_file_in_roots(&out_file, &allowed_canon).unwrap_err();
+        assert_eq!(err_out.code, "PATH_NOT_ALLOWED");
+
+        let err_empty = read_validated_media_file_in_roots(&in_file, &[]).unwrap_err();
+        assert_eq!(err_empty.code, "PATH_NOT_ALLOWED");
 
         let _ = fs::remove_dir_all(&root);
     }

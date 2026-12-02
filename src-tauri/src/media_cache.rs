@@ -1,0 +1,385 @@
+//! Per-message disk eviction. These are the generated cache names under
+//! `media/<slot>/{messages,files}`. Exported and preserved files live elsewhere.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CacheFixture(PathBuf);
+
+    impl CacheFixture {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "kyus-message-cache-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn file(&self, relative: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"fixture").unwrap();
+            path
+        }
+    }
+
+    impl Drop for CacheFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn eviction_matches_only_owned_variants_in_one_peer_and_slot() {
+        let fixture = CacheFixture::new();
+        let cache = fixture.0.join("media");
+        let targets = [
+            fixture.file("media/111/messages/-1000000000007_5.jpg"),
+            fixture.file("media/111/messages/-1000000000007_5.webp"),
+            fixture.file("media/111/messages/-1000000000007_6.123.2.jpg.part"),
+            fixture.file("media/111/files/-1000000000007_5.mp4"),
+            fixture.file("media/111/files/-1000000000007_5.mp4.part"),
+            fixture.file("media/111/files/-1000000000007_5.preview.ts"),
+            fixture.file("media/111/files/-1000000000007_6.preview.123.0.json.part"),
+        ];
+        let preserved = [
+            fixture.file("media/111/messages/-1000000000007_50.jpg"),
+            fixture.file("media/111/messages/-1000000000007_5.manual.jpg"),
+            fixture.file("media/111/files/-1000000000007_5.note"),
+            fixture.file("media/111/files/-1000000000008_5.mp4"),
+            fixture.file("media/222/files/-1000000000007_5.mp4"),
+            fixture.file("media/111/deleted/-1000000000007_5.mp4"),
+            fixture.file("Downloads/-1000000000007_5.mp4"),
+        ];
+
+        let result = remove(&cache, "111", -1000000000007, vec![5, 6]).unwrap();
+
+        assert_eq!(result.removed_files, 7);
+        assert_eq!(result.failed_paths, 0);
+        assert!(targets.iter().all(|path| !path.exists()));
+        assert!(preserved.iter().all(|path| path.exists()));
+    }
+
+    #[test]
+    fn active_writer_prevents_album_eviction_and_new_access_is_blocked_during_removal() {
+        let registry = Registry::default();
+        let writer = registry.access("111", 7, 2).unwrap();
+        let blocking_rename = writer.clone();
+        drop(writer);
+        assert!(registry.evict("111", 7, &[1, 2]).is_err());
+        drop(blocking_rename);
+
+        let eviction = registry.evict("111", 7, &[1, 2]).unwrap();
+        assert!(registry.access("111", 7, 1).is_err());
+        assert!(registry.access("111", 7, 2).is_err());
+        assert!(registry.access("222", 7, 1).is_ok());
+        assert!(registry.access("111", 8, 1).is_ok());
+        drop(eviction);
+        assert!(registry.access("111", 7, 1).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_violation_reports_partial_removal() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let fixture = CacheFixture::new();
+        let locked = fixture.file("media/111/files/7_5.mp4");
+        let thumbnail = fixture.file("media/111/messages/7_5.jpg");
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&locked)
+            .unwrap();
+        let result = remove(&fixture.0.join("media"), "111", 7, vec![5]).unwrap();
+        assert_eq!(result.removed_files, 1);
+        assert_eq!(result.failed_paths, 1);
+        assert!(!thumbnail.exists());
+        assert!(locked.exists());
+        drop(handle);
+        assert_eq!(
+            remove(&fixture.0.join("media"), "111", 7, vec![5])
+                .unwrap()
+                .removed_files,
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_cache_tree_and_entries_do_not_touch_their_targets() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = CacheFixture::new();
+        let outside = fixture.file("Downloads/7_5.mp4");
+        let slot = fixture.0.join("media/111");
+        fs::create_dir_all(slot.join("messages")).unwrap();
+        symlink(outside.parent().unwrap(), slot.join("files")).unwrap();
+        symlink(&outside, slot.join("messages/7_5.jpg")).unwrap();
+        let result = remove(&fixture.0.join("media"), "111", 7, vec![5]).unwrap();
+        assert_eq!(result.removed_files, 0);
+        assert_eq!(result.failed_paths, 2);
+        assert!(outside.exists());
+        assert!(slot.join("messages/7_5.jpg").is_symlink());
+    }
+}
+use crate::error::UiError;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub(crate) const FILE_EXTENSIONS: &[&str] =
+    &["mp4", "mov", "mkv", "webm", "ogg", "mp3", "m4a", "jpg"];
+
+type Key = (String, i64, i32);
+
+enum Access {
+    InUse(usize),
+    Evicting,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Registry(Arc<Mutex<HashMap<Key, Access>>>);
+
+/// Keep this alive in detached blocking tasks too. Dropping the async caller
+/// cannot release the key while a write or publication is still running.
+#[derive(Clone)]
+pub(crate) struct Lease {
+    _use: Arc<LeaseInner>,
+}
+
+struct LeaseInner {
+    registry: Registry,
+    keys: Vec<Key>,
+}
+
+impl Drop for LeaseInner {
+    fn drop(&mut self) {
+        let mut active = self
+            .registry
+            .0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        for key in &self.keys {
+            match active.get_mut(key) {
+                Some(Access::InUse(count)) if *count > 1 => *count -= 1,
+                _ => {
+                    active.remove(key);
+                }
+            }
+        }
+    }
+}
+
+impl Registry {
+    fn lease(&self, keys: Vec<Key>) -> Lease {
+        Lease {
+            _use: Arc::new(LeaseInner {
+                registry: self.clone(),
+                keys,
+            }),
+        }
+    }
+
+    pub(crate) fn access(
+        &self,
+        slot: &str,
+        peer_id: i64,
+        message_id: i32,
+    ) -> Result<Lease, UiError> {
+        let key = (slot.to_owned(), peer_id, message_id);
+        let mut active = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        match active.entry(key.clone()).or_insert(Access::InUse(0)) {
+            Access::InUse(count) => *count += 1,
+            Access::Evicting => return Err(busy()),
+        }
+        Ok(self.lease(vec![key]))
+    }
+
+    pub(crate) fn evict(&self, slot: &str, peer_id: i64, ids: &[i32]) -> Result<Lease, UiError> {
+        let keys: Vec<_> = ids
+            .iter()
+            .map(|&id| (slot.to_owned(), peer_id, id))
+            .collect();
+        let mut active = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if keys.iter().any(|key| active.contains_key(key)) {
+            return Err(busy());
+        }
+        for key in &keys {
+            active.insert(key.clone(), Access::Evicting);
+        }
+        Ok(self.lease(keys))
+    }
+}
+
+fn busy() -> UiError {
+    UiError::new(
+        "MEDIA_CACHE_BUSY",
+        "message media is being downloaded or cleared",
+    )
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaCacheEviction {
+    pub message_ids: Vec<i32>,
+    pub removed_files: u32,
+    pub failed_paths: u32,
+}
+
+struct CacheDirectory {
+    path: PathBuf,
+    #[cfg(windows)]
+    _handle: fs::File,
+}
+
+fn open_directory(
+    path: &Path,
+    parent: Option<&CacheDirectory>,
+) -> io::Result<Option<CacheDirectory>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !metadata.is_dir() || crate::tg::is_link(&metadata) {
+        return Err(io::Error::other("invalid media cache directory"));
+    }
+    // Hold a non-delete-shared handle so Windows cannot replace any of these
+    // directories with a junction between the check and child deletion.
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let metadata = handle.metadata()?;
+        if !metadata.is_dir() || crate::tg::is_link(&metadata) {
+            return Err(io::Error::other("invalid media cache directory"));
+        }
+        handle
+    };
+    let path = path.canonicalize()?;
+    if parent.is_some_and(|parent| path.parent() != Some(parent.path.as_path())) {
+        return Err(io::Error::other("media cache directory escapes its parent"));
+    }
+    Ok(Some(CacheDirectory {
+        path,
+        #[cfg(windows)]
+        _handle: handle,
+    }))
+}
+
+fn owned_filename(name: &str, stems: &HashSet<String>, files: bool) -> bool {
+    let Some((stem, variant)) = name.split_once('.') else {
+        return false;
+    };
+    if !stems.contains(stem) {
+        return false;
+    }
+
+    let (variant, extensions) = if files {
+        if let Some(preview) = variant.strip_prefix("preview.") {
+            (preview, crate::chats::TEXT_PREVIEW_EXTS)
+        } else {
+            (variant, FILE_EXTENSIONS)
+        }
+    } else {
+        (variant, &["jpg", "webp"][..])
+    };
+    let mut pieces = variant.split('.');
+    match (
+        pieces.next(),
+        pieces.next(),
+        pieces.next(),
+        pieces.next(),
+        pieces.next(),
+    ) {
+        (Some(ext), None, None, None, None) | (Some(ext), Some("part"), None, None, None) => {
+            extensions.contains(&ext)
+        }
+        (Some(pid), Some(seq), Some(ext), Some("part"), None) => {
+            pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok() && extensions.contains(&ext)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn remove(
+    root: &Path,
+    slot: &str,
+    peer_id: i64,
+    ids: Vec<i32>,
+) -> Result<MediaCacheEviction, UiError> {
+    let stems: HashSet<_> = ids.iter().map(|id| format!("{peer_id}_{id}")).collect();
+    let mut result = MediaCacheEviction {
+        message_ids: ids,
+        removed_files: 0,
+        failed_paths: 0,
+    };
+    let Some(root) = open_directory(root, None)? else {
+        return Ok(result);
+    };
+    let Some(slot) = open_directory(&root.path.join(slot), Some(&root))? else {
+        return Ok(result);
+    };
+
+    for (directory, files) in [("messages", false), ("files", true)] {
+        let dir = match open_directory(&slot.path.join(directory), Some(&slot)) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(_) => {
+                result.failed_paths += 1;
+                continue;
+            }
+        };
+        let entries = match fs::read_dir(&dir.path) {
+            Ok(entries) => entries,
+            Err(_) => {
+                result.failed_paths += 1;
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    result.failed_paths += 1;
+                    continue;
+                }
+            };
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| owned_filename(name, &stems, files))
+            {
+                continue;
+            }
+            let removed = fs::symlink_metadata(entry.path()).and_then(|metadata| {
+                if !metadata.is_file() || crate::tg::is_link(&metadata) {
+                    return Err(io::Error::other("cache entry is not a regular file"));
+                }
+                fs::remove_file(entry.path())
+            });
+            match removed {
+                Ok(()) => result.removed_files += 1,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => result.failed_paths += 1,
+            }
+        }
+    }
+    Ok(result)
+}

@@ -1,0 +1,217 @@
+//! Bounded in-memory HTTP & transport inspector (max 200 entries, secrets redacted).
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+const MAX_ENTRIES: usize = 200;
+const MAX_DETAIL_CHARS: usize = 2048;
+
+#[derive(Clone, Debug, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NetLogEntry {
+    pub id: u64,
+    pub ts_ms: i64,
+    pub kind: String,
+    pub method: String,
+    pub target: String,
+    pub status: Option<u16>,
+    pub duration_ms: u32,
+    pub ok: bool,
+    pub detail: String,
+}
+
+pub struct NetLog {
+    next_id: AtomicU64,
+    entries: Mutex<VecDeque<NetLogEntry>>,
+}
+
+static INSTANCE: OnceLock<NetLog> = OnceLock::new();
+
+impl NetLog {
+    pub fn global() -> &'static Self {
+        INSTANCE.get_or_init(|| Self {
+            next_id: AtomicU64::new(1),
+            entries: Mutex::new(VecDeque::with_capacity(MAX_ENTRIES)),
+        })
+    }
+
+    pub fn record(
+        &self,
+        kind: &str,
+        method: &str,
+        target: &str,
+        status: Option<u16>,
+        duration_ms: u32,
+        ok: bool,
+        detail: &str,
+    ) {
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let entry = NetLogEntry {
+            id,
+            ts_ms,
+            kind: kind.chars().take(24).collect(),
+            method: method.chars().take(24).collect(),
+            target: redact_secrets(target).chars().take(256).collect(),
+            status,
+            duration_ms,
+            ok,
+            detail: redact_secrets(detail).chars().take(MAX_DETAIL_CHARS).collect(),
+        };
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() >= MAX_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
+
+    pub fn list(&self, limit: usize, query: Option<&str>) -> Vec<NetLogEntry> {
+        let cap = limit.clamp(1, MAX_ENTRIES);
+        let q = query.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .iter()
+            .rev()
+            .filter(|e| {
+                if q.is_empty() {
+                    return true;
+                }
+                e.kind.to_ascii_lowercase().contains(&q)
+                    || e.method.to_ascii_lowercase().contains(&q)
+                    || e.target.to_ascii_lowercase().contains(&q)
+                    || e.detail.to_ascii_lowercase().contains(&q)
+                    || e.status.map(|s| s.to_string().contains(&q)).unwrap_or(false)
+            })
+            .take(cap)
+            .cloned()
+            .collect()
+    }
+
+    pub fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+}
+
+/// Masks tokens, API keys, credentials in URLs, and bridge secrets before storing.
+pub fn redact_secrets(input: &str) -> String {
+    let mut out = input.to_owned();
+    out = redact_scheme_userinfo(&out);
+    for prefix in [
+        "bearer ",
+        "authorization: ",
+        "x-session-token: ",
+        "x-session-token=",
+        "x-api-key: ",
+        "x-api-key=",
+        "sec-websocket-protocol: ",
+        "cookie: ",
+        "api_key=",
+        "apikey=",
+        "token=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "key=",
+        "bootstrap=",
+        "bridge=",
+    ] {
+        out = redact_after_marker_ci(&out, prefix);
+    }
+    out
+}
+
+fn redact_scheme_userinfo(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("://") {
+        let prefix_end = pos + 3;
+        result.push_str(&rest[..prefix_end]);
+        let after = &rest[prefix_end..];
+        let auth_end = after
+            .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n'))
+            .unwrap_or(after.len());
+        let authority = &after[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            result.push_str("***@");
+            result.push_str(&authority[at + 1..]);
+        } else {
+            result.push_str(authority);
+        }
+        rest = &after[auth_end..];
+    }
+    result.push_str(rest);
+    result
+}
+
+fn redact_after_marker_ci(input: &str, marker_lower: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(marker_lower) {
+        let pos = cursor + rel;
+        let start = pos + marker_lower.len();
+        result.push_str(&input[cursor..start]);
+        let after = &input[start..];
+        let end = after
+            .find(|c: char| matches!(c, '&' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ',' | ';'))
+            .unwrap_or(after.len());
+        if end > 0 {
+            result.push_str("***");
+        }
+        cursor = start + end;
+    }
+    result.push_str(&input[cursor..]);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_tokens_keys_and_proxy_credentials() {
+        let raw = "GET https://example.com/?bridge=AbCdEf12345&secret=deadbeef socks5://alice:s3cr3t@127.0.0.1:1080 Authorization: Bearer gsk_secret123";
+        let clean = redact_secrets(raw);
+        assert!(!clean.contains("AbCdEf12345"));
+        assert!(!clean.contains("deadbeef"));
+        assert!(!clean.contains("alice"));
+        assert!(!clean.contains("s3cr3t"));
+        assert!(!clean.contains("gsk_secret123"));
+        assert!(clean.contains("127.0.0.1:1080"));
+    }
+
+    #[test]
+    fn ring_buffer_caps_at_200_entries_and_filters() {
+        let log = NetLog {
+            next_id: AtomicU64::new(1),
+            entries: Mutex::new(VecDeque::with_capacity(MAX_ENTRIES)),
+        };
+        for i in 0..250 {
+            log.record("http", "GET", &format!("https://host/{i}"), Some(200), i, true, "ok");
+        }
+        let all = log.list(500, None);
+        assert_eq!(all.len(), 200);
+        assert_eq!(all[0].target, "https://host/249");
+        assert_eq!(all[199].target, "https://host/50");
+        assert_eq!(log.list(50, Some("249")).len(), 1);
+        log.clear();
+        assert!(log.list(50, None).is_empty());
+    }
+}

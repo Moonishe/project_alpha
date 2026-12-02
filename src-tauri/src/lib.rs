@@ -4,25 +4,38 @@ mod cleaner;
 mod commands;
 mod config;
 mod download;
+mod forum;
 mod error;
 pub mod local_channels;
 mod markup;
 mod media;
+mod media_cache;
 mod media_copy;
 mod media_picker;
 mod mem;
+mod moderation;
+pub mod net;
+pub mod net_log;
+mod rich_message;
+mod signed_gifts;
+mod outbox;
+pub mod plugins;
+mod profile_migration;
 pub mod round_inspect;
 pub mod round_window;
 pub mod scam_registry;
+pub mod security;
 mod service;
 mod settings;
 mod store;
 mod tg;
 mod transcribe;
+pub mod translate;
 mod tray;
 #[cfg(any(windows, test))]
 mod tray_badge;
 mod updates;
+mod welcome;
 mod voice;
 mod webview;
 #[cfg(windows)]
@@ -37,6 +50,7 @@ pub fn run() {
     // The blocking pool still handles transcode/eviction off the workers.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
+        .max_blocking_threads(12)
         .thread_stack_size(512 * 1024)
         .enable_all()
         .build()
@@ -71,7 +85,7 @@ pub fn run() {
             let log_dir = app.path().app_log_dir()?;
             std::fs::create_dir_all(&log_dir)?;
             let (file_writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
-                .buffered_lines_limit(8192)
+                .buffered_lines_limit(512)
                 .finish(tracing_appender::rolling::daily(&log_dir, "kyus.log"));
             use tracing_subscriber::layer::SubscriberExt;
             use tracing_subscriber::util::SubscriberInitExt;
@@ -128,21 +142,33 @@ pub fn run() {
                 prev_hook(info);
             }));
             let paths = app.path();
+            let config_dir = paths.app_config_dir()?;
+            let data_dir = paths.app_data_dir()?;
+            let cache_dir = paths.app_cache_dir()?;
             // A pre-multi-account install moves into its account slot before
             // the manager reads the directories; a failed move must not keep
             // the app from starting (the login can always be redone).
-            let cache_media_root = paths.app_cache_dir()?.join("media");
-            let _ = tg::migrate_legacy_layout(&paths.app_data_dir()?, &cache_media_root);
-            let config_dir = paths.app_config_dir()?;
+            let cache_media_root = cache_dir.join("media");
+            if let Err(err) =
+                profile_migration::migrate_legacy_profile(&config_dir, &data_dir, &cache_dir)
+            {
+                tracing::warn!("legacy profile migration skipped: {}", err.message);
+            }
+            let _ = tg::migrate_legacy_layout(&data_dir, &cache_media_root);
             let accounts = tg::Accounts::new(
                 config_dir.clone(),
-                paths.app_data_dir()?,
+                data_dir,
                 cache_media_root.clone(),
             );
             accounts.set_app(app.handle().clone());
             app.manage(accounts);
+            app.manage(outbox::Queue::default());
+            tg::spawn_logged("outgoing-queue", outbox::work(app.handle().clone()));
+            app.manage(signed_gifts::GiftCheckouts::default());
             let scam_registry = scam_registry::ScamRegistry::new(config_dir.clone());
             app.manage(scam_registry);
+            let plugin_store = plugins::PluginStore::new(config_dir.join("plugins"));
+            app.manage(plugin_store);
             let round_window_state = round_window::RoundWindowState::new(config_dir);
             app.manage(round_window_state);
             // Connect the active account right away, not when the window first
@@ -152,6 +178,19 @@ pub fn run() {
             let handle = app.handle().clone();
             tg::spawn_logged("connect-all", async move {
                 handle.state::<tg::Telegram>().connect_all().await;
+            });
+            let vpn_watch_handle = app.handle().clone();
+            tg::spawn_logged("vpn-route-watcher", async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let tg = vpn_watch_handle.state::<tg::Telegram>();
+                    if tg.settings.get().bypass_proxy_on_vpn {
+                        let _ = tg.sync_route_if_drifted().await;
+                    }
+                }
             });
             // Reclaim upload staging temp files abandoned by a previous session.
             tauri::async_runtime::spawn_blocking(actions::prune_staging);
@@ -212,6 +251,19 @@ pub fn run() {
                     .await;
                 }
             });
+            let sub_handle = app.handle().clone();
+            tg::spawn_logged("subscription-auto-refresh", async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(1800));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    use tauri::Manager;
+                    if let Some(tg) = sub_handle.try_state::<tg::Telegram>() {
+                        let _ = tg.refresh_due_subscriptions(false).await;
+                    }
+                }
+            });
             mem::show_in_title(app.handle().clone());
             // A missing tray is not fatal: the app then quits when closed.
             let _ = tray::init(app.handle());
@@ -237,30 +289,29 @@ pub fn run() {
                     if let Some(state) =
                         window.app_handle().try_state::<round_window::RoundWindowState>()
                     {
-                        let sf = window.scale_factor().ok().filter(|s| *s > 0.0).unwrap_or(1.0);
-                        let logical_x = (pos.x as f64 / sf).round() as i32;
-                        let logical_y = (pos.y as f64 / sf).round() as i32;
                         let monitor = window.current_monitor().ok().flatten();
                         let scale = state.geometry().scale;
-                        let (clamped_x, clamped_y) = round_window::clamp_logical_position(
+                        let (clamped_x, clamped_y) = round_window::clamp_physical_position(
                             window.app_handle(),
                             monitor,
-                            logical_x,
-                            logical_y,
+                            pos.x,
+                            pos.y,
                             scale,
                         );
                         state.update_position_in_memory(clamped_x, clamped_y);
                     }
                 }
             }
-            #[cfg(windows)]
             tauri::WindowEvent::CloseRequested { .. } if window.label() == "main" => {
+                #[cfg(windows)]
                 if let Ok(hwnd) = window.hwnd() {
                     windows_shell::clear(hwnd);
                 }
+                let _ = round_window::close(window.app_handle());
             }
             tauri::WindowEvent::Destroyed => {
                 if window.label() == "main" {
+                    let _ = round_window::close(window.app_handle());
                     webview::on_destroyed(window);
                     // Window gone: let the title task re-evaluate and park at once.
                     mem::wake();
@@ -269,7 +320,7 @@ pub fn run() {
                         window.app_handle().try_state::<round_window::RoundWindowState>()
                     {
                         state.set_latest_session(None);
-                        state.persist_geometry();
+                        state.persist_geometry_async();
                     }
                     let _ = window.app_handle().emit("round:closed", ());
                 }
@@ -301,6 +352,12 @@ pub fn run() {
             commands::prefetch_history,
             commands::messages_around,
             commands::send_message,
+            outbox::submit_outgoing,
+            outbox::outgoing_staging_generation,
+            outbox::outgoing_queue,
+            outbox::change_outgoing,
+            commands::send_rich_message,
+            commands::load_rich_message,
             commands::mark_read,
             commands::message_image,
             commands::avatar,
@@ -309,6 +366,9 @@ pub fn run() {
             commands::cancel_download,
             commands::deleted_media_path,
             commands::save_file,
+            commands::save_rich_document,
+            signed_gifts::quote_signed_gift,
+            signed_gifts::confirm_signed_gift,
             commands::peer_info,
             commands::peer_presence,
             commands::shared_media,
@@ -330,6 +390,7 @@ pub fn run() {
             commands::reorder_folders,
             commands::cache_size,
             commands::clear_cache,
+            commands::evict_message_media_cache,
             commands::search_chat,
             commands::search_global,
             commands::search_people,
@@ -346,6 +407,11 @@ pub fn run() {
             commands::message_read_participants,
             commands::get_discussion_message,
             commands::get_replies,
+            forum::forum_topics,
+            forum::forum_topic_history,
+            forum::forum_topic_mark_read,
+            forum::forum_search,
+            forum::forum_topic_pins,
             commands::edit_message,
             commands::delete_messages,
             commands::pin_message,
@@ -353,6 +419,8 @@ pub fn run() {
             commands::subscribe,
             commands::get_settings,
             commands::set_setting,
+            commands::set_download_boost,
+            commands::set_capture_protection,
             commands::set_proxy,
             commands::ghost_exception,
             commands::ghost_exceptions,
@@ -364,6 +432,9 @@ pub fn run() {
             commands::cached_message,
             commands::burn_ephemeral,
             commands::send_vote,
+            commands::bot_callback_answer,
+            commands::send_poll,
+            commands::channel_feed,
             commands::set_device_fingerprint,
             commands::upcoming_birthdays,
             commands::transcribe_media,
@@ -381,11 +452,22 @@ pub fn run() {
             commands::user_approx_activity,
             commands::current_session_device,
             commands::group_members,
+            moderation::moderation_blocked_peers,
+            moderation::moderation_set_peer_blocked,
+            moderation::moderation_restrictions,
+            welcome::welcome_templates,
+            welcome::welcome_template_save,
+            welcome::welcome_template_delete,
             commands::message_details_export,
             commands::message_technical_details,
             commands::list_local_message_pins,
             commands::set_local_message_pin,
             commands::clear_local_message_pins,
+            commands::read_text_preview,
+            commands::show_local_notification,
+            commands::cross_account_forward,
+            commands::save_ttl_to_downloads,
+            commands::send_video_as_round,
             commands::open_checked_external_url,
             commands::scam_registry_import,
             commands::scam_registry_lookup,
@@ -398,12 +480,66 @@ pub fn run() {
             commands::list_local_media_folders,
             commands::list_local_media,
             commands::read_local_media_bytes,
+            commands::plugins_list,
+            commands::plugins_install,
+            commands::plugins_toggle,
+            commands::plugins_set_pinned,
+            commands::plugins_set_grants,
+            commands::plugins_set_setting,
+            commands::plugins_reset_settings,
+            commands::plugins_remove,
+            commands::plugins_set_safe_mode,
+            commands::plugins_record_strike,
+            commands::plugins_export_backup,
+            commands::plugins_import_backup,
+            commands::net_status,
+            commands::net_save_proxy,
+            commands::net_delete_proxy,
+            commands::net_import_proxies,
+            commands::net_select_proxy,
+            commands::net_set_proxy_enabled,
+            commands::net_check_proxy,
+            commands::net_check_all_proxies,
+            commands::net_check_tg_ws_proxy,
+            commands::net_rotate_proxy,
+            commands::net_set_tg_ws_proxy,
+            commands::net_set_advanced,
+            commands::net_logs_list,
+            commands::net_logs_clear,
+            commands::net_save_subscription,
+            commands::net_delete_subscription,
+            commands::net_refresh_subscription,
+            commands::net_refresh_all_subscriptions,
+            commands::net_set_media_route,
+            commands::set_account_privacy,
+            commands::clear_account_privacy,
+            commands::toggle_spoiler_chat,
+            commands::security_status,
+            commands::security_set_pin,
+            commands::security_clear_pin,
+            commands::security_set_panic_pin,
+            commands::security_verify_pin,
+            commands::security_lock_hidden,
+            commands::security_set_hidden_config,
+            commands::translate_message,
+            commands::translate_poll,
+            commands::translate_text,
+            commands::set_translation_settings,
+            commands::toggle_chat_auto_translate,
+            commands::clear_translations_cache,
+            commands::set_voice_bitrate,
+            commands::ban_member,
+            commands::restrict_member,
+            commands::kick_member,
+            commands::delete_user_messages,
+            commands::set_recording_audio_mute,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, event| {
             #[cfg(windows)]
             if matches!(&event, tauri::RunEvent::ExitRequested { code: Some(_), .. }) {
+                windows_shell::set_recording_system_mute(false);
                 if let Some(window) = _app.get_webview_window("main") {
                     if let Ok(hwnd) = window.hwnd() {
                         windows_shell::clear(hwnd);

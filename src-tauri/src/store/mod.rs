@@ -14,7 +14,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 29;
+const SCHEMA_VERSION: i64 = 38;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -47,9 +47,9 @@ fn wrap_db(conn: Connection) -> Db {
 /// never a new empty database.
 pub fn open_light(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let conn = Connection::open_with_flags(path.as_ref(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    conn.pragma_update(None, "cache_size", -1024)?;
+    conn.pragma_update(None, "cache_size", -128)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
-    conn.set_prepared_statement_cache_capacity(64);
+    conn.set_prepared_statement_cache_capacity(4);
     Ok(wrap_db(conn))
 }
 
@@ -263,7 +263,7 @@ fn sync_parent(_path: &Path) -> rusqlite::Result<()> {
 /// Session/auth state plus every durable local-only capability. Live messages
 /// are refetchable, but deleted/preserved rows are not; dialogs are retained
 /// because older schemas carry removed/ghost/local-pin state only in that row.
-const SALVAGE_QUERIES: [(&str, &str); 15] = [
+const SALVAGE_QUERIES: [(&str, &str); 17] = [
     ("dc_home", "SELECT * FROM dc_home"),
     ("dc_option", "SELECT * FROM dc_option"),
     ("peer_info", "SELECT * FROM peer_info"),
@@ -282,6 +282,8 @@ const SALVAGE_QUERIES: [(&str, &str); 15] = [
     ("ghost_read_peers", "SELECT * FROM ghost_read_peers"),
     ("local_pins", "SELECT * FROM local_pins"),
     ("local_message_pins", "SELECT * FROM local_message_pins"),
+    ("local_channels", "SELECT * FROM local_channels"),
+    ("outgoing_queue", "SELECT * FROM outgoing_queue"),
 ];
 
 fn quoted_columns(columns: &[String]) -> String {
@@ -709,6 +711,11 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
                 "ALTER TABLE messages ADD COLUMN forwards INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
+        if !columns.iter().any(|name| name == "reply_markup_json") {
+            tx.execute_batch(
+                "ALTER TABLE messages ADD COLUMN reply_markup_json TEXT;",
+            )?;
+        }
     }
     if version < 27 {
         tx.execute_batch(
@@ -746,6 +753,106 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
                 ON messages(peer_id, id) WHERE deleted = 0;
              CREATE INDEX IF NOT EXISTS local_message_pins_by_msg
                 ON local_message_pins(message_id, peer_id);",
+        )?;
+    }
+    if version < 31 {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_feed_order
+                ON messages(date DESC, id DESC, peer_id DESC) WHERE deleted = 0;",
+        )?;
+    }
+    if version < 32 {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_live_authors
+                ON messages(peer_id, sender_id, date DESC)
+                WHERE sender_id IS NOT NULL AND sender_id > 0 AND deleted = 0;",
+        )?;
+    }
+    if version < 33 {
+        let has_rich_content: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'rich_content_json')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_rich_content {
+            tx.execute_batch("ALTER TABLE messages ADD COLUMN rich_content_json TEXT;")?;
+        }
+    }
+    if version < 34 {
+        let needs_origin: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'dialogs')
+                AND NOT EXISTS(SELECT 1 FROM pragma_table_info('dialogs') WHERE name = 'last_sender_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        if needs_origin {
+            tx.execute_batch(
+                "ALTER TABLE dialogs ADD COLUMN last_sender_id INTEGER;
+                 ALTER TABLE dialogs ADD COLUMN last_reply_to_id INTEGER;
+                 UPDATE dialogs SET (last_sender_id, last_reply_to_id) = (
+                     SELECT sender_id, reply_to_id FROM messages
+                     WHERE peer_id = dialogs.peer_id AND id = dialogs.last_id
+                 ) WHERE last_id > 0;",
+            )?;
+        }
+    }
+    if version < 35 {
+        let has_export_policy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'export_protected')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_export_policy {
+            tx.execute_batch("ALTER TABLE messages ADD COLUMN export_protected INTEGER;")?;
+        }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS peer_export_policy (
+                 peer_id INTEGER PRIMARY KEY,
+                 protected INTEGER NOT NULL
+             );",
+        )?;
+    }
+    if version < 36 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS outgoing_queue (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 peer_id INTEGER NOT NULL,
+                 topic_id INTEGER,
+                 reply_to INTEGER,
+                 random_ids TEXT NOT NULL,
+                 payload TEXT NOT NULL,
+                 next_try INTEGER NOT NULL,
+                 attempt INTEGER NOT NULL DEFAULT 0,
+                 error TEXT
+             );
+             CREATE INDEX IF NOT EXISTS outgoing_queue_peer ON outgoing_queue(peer_id, topic_id, id);",
+        )?;
+    }
+    if version < 37 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS translations_cache (
+                 peer_id INTEGER NOT NULL,
+                 message_id INTEGER NOT NULL,
+                 target_lang TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 text TEXT NOT NULL,
+                 entities TEXT NOT NULL DEFAULT '[]',
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (peer_id, message_id, target_lang, provider)
+             );",
+        )?;
+    }
+    if version < 38 {
+        let has_topic_id: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'topic_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_topic_id {
+            tx.execute_batch("ALTER TABLE messages ADD COLUMN topic_id INTEGER;")?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_peer_topic_id ON messages(peer_id, topic_id, id);",
         )?;
     }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
@@ -1764,6 +1871,35 @@ mod tests {
     }
 
     #[test]
+    fn local_channels_salvage_and_recovery_preserves_channels() {
+        let dir = std::env::temp_dir().join(format!("kyus-salvage-local-ch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kyus.db");
+        {
+            let db = open(&path).unwrap();
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO local_channels (peer_id, access_hash, title, username, added_at) VALUES (9001, 12345, 'Test Ch', 'testch', 1700000000)",
+                [],
+            )
+            .unwrap();
+        }
+        let source = connect(&path).unwrap();
+        let conn = recover_with_fs(&path, Some(source), &NativeFs).unwrap();
+        let rows: Vec<(i64, String, String)> = conn
+            .prepare("SELECT peer_id, title, username FROM local_channels")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, vec![(9001, "Test Ch".to_owned(), "testch".to_owned())]);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn v29_partial_and_covering_indexes_are_used_by_query_plans() {
         let dir = std::env::temp_dir().join(format!("kyus-v29-indexes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1784,8 +1920,18 @@ mod tests {
         let conn = db.lock().unwrap();
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
-            29
+            SCHEMA_VERSION
         );
+        let has_reply_markup: bool = conn
+            .prepare("PRAGMA table_info(messages)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .iter()
+            .any(|name| name == "reply_markup_json");
+        assert!(has_reply_markup);
 
         let has_index = |table: &str, index: &str| -> bool {
             conn.prepare(&format!("PRAGMA index_list({table})"))
@@ -1799,6 +1945,7 @@ mod tests {
         };
         assert!(has_index("messages", "messages_by_sender_date"));
         assert!(has_index("messages", "messages_live_by_peer"));
+        assert!(has_index("messages", "messages_feed_order"));
         assert!(has_index("local_message_pins", "local_message_pins_by_msg"));
 
         let explain = |sql: &str| -> String {
@@ -1833,6 +1980,42 @@ mod tests {
             live_count_plan.contains("messages_live_by_peer"),
             "expected messages_live_by_peer in plan: {live_count_plan}"
         );
+
+        conn.execute(
+            "INSERT INTO messages (peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited, image_w, image_h, file_name, file_size, playable, reactions, entities, duration, ephemeral, deleted, media_path, reply_markup_json)
+             VALUES (7, 99, 42, 'Bot', 1700000000, 'hi', 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0, 0, 0, '/tmp/file.jpg', '[[{\"text\":\"Tap\",\"kind\":\"callback\",\"data\":\"AQ==\"}]]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO outgoing_queue (peer_id, topic_id, reply_to, random_ids, payload, next_try, attempt, error)
+             VALUES (7, NULL, NULL, '[777]', '{\"kind\":\"text\",\"body\":\"queued\"}', 100, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        let target_dir = std::env::temp_dir().join(format!("kyus-salvage-v30-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&target_dir);
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let target_path = target_dir.join("cache.sqlite3");
+        let target_db = open(&target_path).unwrap();
+        {
+            let mut target_conn = target_db.lock().unwrap();
+            salvage_into(&conn, &mut target_conn).unwrap();
+            let salvaged: Option<String> = target_conn
+                .query_row(
+                    "SELECT reply_markup_json FROM messages WHERE peer_id = 7 AND id = 99",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(salvaged.as_deref().unwrap_or("").contains("Tap"));
+            let salvaged_q: i64 = target_conn
+                .query_row("SELECT COUNT(*) FROM outgoing_queue WHERE peer_id = 7", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(salvaged_q, 1);
+        }
+        drop(target_db);
+        let _ = std::fs::remove_dir_all(&target_dir);
 
         drop(conn);
         drop(db);

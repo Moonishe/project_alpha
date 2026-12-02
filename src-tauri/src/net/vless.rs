@@ -1,0 +1,536 @@
+//! Pure-Rust VLESS v0 client (`TCP`, `TLS`, `WS`, `WS+TLS`) with early-stall watchdog.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+use crate::net::doh;
+use crate::net::proxy_store::{ProxyEntry, parse_uuid_bytes};
+use crate::net::raw_ws::RawWebSocket;
+use crate::net::stall::{EARLY_WINDOW_BYTES, IDLE_TIMEOUT, StallWatchdog, record_stall};
+use crate::net_log::NetLog;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+struct InsecureVerifier;
+
+impl ServerCertVerifier for InsecureVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+pub fn build_tls_config(insecure: bool, alpn_csv: &str) -> Arc<ClientConfig> {
+    static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    let roots = ROOTS
+        .get_or_init(|| {
+            Arc::new(RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            })
+        })
+        .clone();
+
+    let builder = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("tls versions");
+
+    let mut cfg = if insecure {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
+            .with_no_client_auth()
+    } else {
+        let verifier = WebPkiServerVerifier::builder(roots)
+            .build()
+            .expect("webpki verifier");
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+    };
+
+    let alpns: Vec<Vec<u8>> = alpn_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+    if !alpns.is_empty() {
+        cfg.alpn_protocols = alpns;
+    }
+    cfg.resumption = rustls::client::Resumption::in_memory_sessions(32);
+    Arc::new(cfg)
+}
+
+/// Encodes VLESS v0 TCP CONNECT request header (`uuid`, empty addons, cmd=1, target).
+pub fn encode_vless_request(uuid: &[u8; 16], target: SocketAddr) -> Vec<u8> {
+    let mut out = Vec::with_capacity(42);
+    out.push(0x00); // version 0
+    out.extend_from_slice(uuid);
+    out.push(0x00); // addons length
+    out.push(0x01); // CMD = TCP
+    out.extend_from_slice(&target.port().to_be_bytes());
+    match target {
+        SocketAddr::V4(v4) => {
+            out.push(0x01);
+            out.extend_from_slice(&v4.ip().octets());
+        }
+        SocketAddr::V6(v6) => {
+            out.push(0x03);
+            out.extend_from_slice(&v6.ip().octets());
+        }
+    }
+    out
+}
+
+/// Strips the VLESS v0 response header `[version=0, addons_len, ...addons]`, returning how
+/// many header bytes were consumed (or `None` if more bytes are needed).
+pub fn decode_vless_response_prefix(buf: &[u8]) -> Result<Option<usize>, String> {
+    if buf.len() < 2 {
+        return Ok(None);
+    }
+    if buf[0] != 0x00 {
+        return Err(format!("unexpected VLESS response version {}", buf[0]));
+    }
+    let addons_len = buf[1] as usize;
+    let total = 2 + addons_len;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    Ok(Some(total))
+}
+
+async fn connect_tcp_endpoint(
+    entry: &ProxyEntry,
+    doh_provider: u8,
+    custom_doh_url: &str,
+    ip_strategy: u8,
+) -> Result<TcpStream, String> {
+    let ips = doh::resolve_host_prefer_doh(&entry.host, doh_provider, custom_doh_url, ip_strategy)
+        .await
+        .map_err(|e| e.message)?;
+    let mut last_err = String::from("no resolved IP for VLESS server");
+    for ip in ips {
+        let addr = SocketAddr::new(ip, entry.port);
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(tcp)) => {
+                let _ = tcp.set_nodelay(true);
+                return Ok(tcp);
+            }
+            Ok(Err(e)) => last_err = e.to_string(),
+            Err(_) => last_err = "VLESS TCP connect timeout".to_owned(),
+        }
+    }
+    Err(last_err)
+}
+
+pub async fn probe(
+    entry: &ProxyEntry,
+    doh_provider: u8,
+    custom_doh_url: &str,
+    ip_strategy: u8,
+) -> Result<(), String> {
+    if parse_uuid_bytes(&entry.secret).is_none() {
+        return Err("invalid VLESS UUID".to_owned());
+    }
+    let tcp = connect_tcp_endpoint(entry, doh_provider, custom_doh_url, ip_strategy).await?;
+    let sni_host = if !entry.sni.is_empty() {
+        entry.sni.as_str()
+    } else if !entry.ws_host.is_empty() {
+        entry.ws_host.as_str()
+    } else {
+        entry.host.as_str()
+    };
+
+    if entry.transport == "ws" {
+        let path = if entry.path.is_empty() { "/" } else { entry.path.as_str() };
+        let http_host = if !entry.ws_host.is_empty() {
+            entry.ws_host.as_str()
+        } else {
+            sni_host
+        };
+        let ws = if entry.security == "none" {
+            RawWebSocket::connect_plain(tcp, http_host, path, None, None, CONNECT_TIMEOUT).await?
+        } else {
+            RawWebSocket::connect_tls(
+                tcp,
+                sni_host,
+                http_host,
+                path,
+                None,
+                None,
+                !entry.insecure,
+                CONNECT_TIMEOUT,
+            )
+            .await?
+        };
+        ws.close().await;
+        return Ok(());
+    }
+
+    if entry.security == "none" {
+        return Ok(());
+    }
+    let server_name = ServerName::try_from(sni_host.to_owned())
+        .map_err(|_| format!("invalid VLESS SNI: {sni_host}"))?;
+    let connector = TlsConnector::from(build_tls_config(entry.insecure, &entry.alpn));
+    let _tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "VLESS TLS timeout".to_owned())?
+        .map_err(|e| format!("VLESS TLS failed: {e}"))?;
+    Ok(())
+}
+
+pub async fn handle_tunnel(
+    client: TcpStream,
+    target_addr: SocketAddr,
+    entry: &ProxyEntry,
+    doh_provider: u8,
+    custom_doh_url: &str,
+    ip_strategy: u8,
+) {
+    let Some(uuid) = parse_uuid_bytes(&entry.secret) else {
+        return;
+    };
+    let req_hdr = encode_vless_request(&uuid, target_addr);
+    let target_label = format!("{} -> {target_addr}", entry.host);
+
+    let tcp = match connect_tcp_endpoint(entry, doh_provider, custom_doh_url, ip_strategy).await {
+        Ok(s) => s,
+        Err(err) => {
+            NetLog::global().record("proxy", "VLESS", &target_label, None, 0, false, &err);
+            return;
+        }
+    };
+
+    let sni_host = if !entry.sni.is_empty() {
+        entry.sni.as_str()
+    } else if !entry.ws_host.is_empty() {
+        entry.ws_host.as_str()
+    } else {
+        entry.host.as_str()
+    };
+
+    if entry.transport == "ws" {
+        let path = if entry.path.is_empty() { "/" } else { entry.path.as_str() };
+        let http_host = if !entry.ws_host.is_empty() {
+            entry.ws_host.as_str()
+        } else {
+            sni_host
+        };
+        let ws_res = if entry.security == "none" {
+            RawWebSocket::connect_plain(tcp, http_host, path, None, None, CONNECT_TIMEOUT).await
+        } else {
+            RawWebSocket::connect_tls(
+                tcp,
+                sni_host,
+                http_host,
+                path,
+                None,
+                None,
+                !entry.insecure,
+                CONNECT_TIMEOUT,
+            )
+            .await
+        };
+        match ws_res {
+            Ok(ws) => {
+                relay_ws_vless(client, ws, req_hdr, &target_label).await;
+            }
+            Err(err) => {
+                NetLog::global().record("proxy", "VLESS-WS", &target_label, None, 0, false, &err);
+            }
+        }
+        return;
+    }
+
+    if entry.security == "none" {
+        relay_stream_vless(client, tcp, req_hdr, &target_label).await;
+        return;
+    }
+
+    let Ok(server_name) = ServerName::try_from(sni_host.to_owned()) else {
+        NetLog::global().record("proxy", "VLESS", &target_label, None, 0, false, "invalid SNI");
+        return;
+    };
+    let connector = TlsConnector::from(build_tls_config(entry.insecure, &entry.alpn));
+    match tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp)).await {
+        Ok(Ok(tls)) => {
+            relay_stream_vless(client, tls, req_hdr, &target_label).await;
+        }
+        Ok(Err(err)) => {
+            NetLog::global().record("proxy", "VLESS-TLS", &target_label, None, 0, false, &err.to_string());
+        }
+        Err(_) => {
+            NetLog::global().record("proxy", "VLESS-TLS", &target_label, None, 0, false, "TLS handshake timeout");
+        }
+    }
+}
+
+async fn relay_stream_vless<R>(
+    client: TcpStream,
+    remote: R,
+    req_hdr: Vec<u8>,
+    target_label: &str,
+) where
+    R: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let (mut rr, mut rw) = tokio::io::split(remote);
+    if rw.write_all(&req_hdr).await.is_err() {
+        return;
+    }
+    let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
+
+    let up = async {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            let Ok(Ok(n)) = tokio::time::timeout(IDLE_TIMEOUT, cr.read(&mut buf)).await else {
+                break;
+            };
+            if n == 0 {
+                let _ = rw.shutdown().await;
+                break;
+            }
+            if rw.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+            watchdog
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_up(n, Instant::now());
+        }
+    };
+
+    let down = async {
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut header_buf = Vec::new();
+        let mut header_done = false;
+        loop {
+            let Ok(Ok(n)) = tokio::time::timeout(IDLE_TIMEOUT, rr.read(&mut buf)).await else {
+                break;
+            };
+            if n == 0 {
+                let _ = cw.shutdown().await;
+                break;
+            }
+            let slice = &buf[..n];
+            let payload: &[u8] = if header_done {
+                slice
+            } else {
+                header_buf.extend_from_slice(slice);
+                match decode_vless_response_prefix(&header_buf) {
+                    Ok(None) => continue,
+                    Ok(Some(consumed)) => {
+                        header_done = true;
+                        &header_buf[consumed..]
+                    }
+                    Err(_) => break,
+                }
+            };
+            if !payload.is_empty() {
+                watchdog
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_down(payload.len(), Instant::now());
+                if cw.write_all(payload).await.is_err() {
+                    break;
+                }
+            }
+            if header_done && !header_buf.is_empty() {
+                header_buf.clear();
+            }
+        }
+    };
+
+    let guard = async {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let now = Instant::now();
+            let (stalled, down_bytes) = {
+                let g = watchdog.lock().unwrap_or_else(|p| p.into_inner());
+                (g.is_stalled(now), g.bytes_down)
+            };
+            if stalled {
+                record_stall("vless", target_label, down_bytes);
+                break;
+            }
+            if down_bytes >= EARLY_WINDOW_BYTES {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = up => {},
+        _ = down => {},
+        _ = guard => {},
+    }
+}
+
+async fn relay_ws_vless(
+    client: TcpStream,
+    ws: RawWebSocket,
+    req_hdr: Vec<u8>,
+    target_label: &str,
+) {
+    if ws.send_binary(&req_hdr).await.is_err() {
+        return;
+    }
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
+
+    let up = async {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            let Ok(Ok(n)) = tokio::time::timeout(IDLE_TIMEOUT, cr.read(&mut buf)).await else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            if ws.send_binary(&buf[..n]).await.is_err() {
+                break;
+            }
+            watchdog
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_up(n, Instant::now());
+        }
+    };
+
+    let down = async {
+        let mut header_buf = Vec::new();
+        let mut header_done = false;
+        loop {
+            let Ok(data) = ws.recv(IDLE_TIMEOUT).await else {
+                break;
+            };
+            if header_done {
+                if !data.is_empty() {
+                    watchdog
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_down(data.len(), Instant::now());
+                    if cw.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+            } else {
+                header_buf.extend_from_slice(&data);
+                match decode_vless_response_prefix(&header_buf) {
+                    Ok(None) => continue,
+                    Ok(Some(consumed)) => {
+                        header_done = true;
+                        let tail = &header_buf[consumed..];
+                        if !tail.is_empty() {
+                            watchdog
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .record_down(tail.len(), Instant::now());
+                            if cw.write_all(tail).await.is_err() {
+                                break;
+                            }
+                        }
+                        header_buf.clear();
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    };
+
+    let guard = async {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let now = Instant::now();
+            let (stalled, down_bytes) = {
+                let g = watchdog.lock().unwrap_or_else(|p| p.into_inner());
+                (g.is_stalled(now), g.bytes_down)
+            };
+            if stalled {
+                record_stall("vless-ws", target_label, down_bytes);
+                break;
+            }
+            if down_bytes >= EARLY_WINDOW_BYTES {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = up => {},
+        _ = down => {},
+        _ = guard => {},
+    }
+    ws.close().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_vless_request_and_decodes_response_prefix() {
+        let uuid = parse_uuid_bytes("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let req = encode_vless_request(&uuid, "149.154.167.50:443".parse().unwrap());
+        assert_eq!(req[0], 0x00);
+        assert_eq!(&req[1..17], &uuid);
+        assert_eq!(req[17], 0x00);
+        assert_eq!(req[18], 0x01);
+        assert_eq!(u16::from_be_bytes([req[19], req[20]]), 443);
+        assert_eq!(req[21], 0x01);
+        assert_eq!(&req[22..26], &[149, 154, 167, 50]);
+
+        assert_eq!(decode_vless_response_prefix(&[0x00]).unwrap(), None);
+        assert_eq!(decode_vless_response_prefix(&[0x00, 0x00, 0xAA]).unwrap(), Some(2));
+        assert_eq!(decode_vless_response_prefix(&[0x00, 0x02, 0x11, 0x22, 0x33]).unwrap(), Some(4));
+        assert!(decode_vless_response_prefix(&[0x01, 0x00]).is_err());
+    }
+}

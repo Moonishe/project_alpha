@@ -1,11 +1,26 @@
 use std::path::Path;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use windows::{
     Win32::{
         Foundation::{HWND, PROPERTYKEY},
-        System::{Com::StructuredStorage::PROPVARIANT, Variant::VT_LPWSTR},
+        Media::Audio::{
+            Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia,
+            eRender,
+        },
+        System::{
+            Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+            Com::StructuredStorage::PROPVARIANT,
+            Variant::VT_LPWSTR,
+        },
         UI::Shell::{
             PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
             SHStrDupW,
+        },
+        UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE,
         },
     },
     core::{GUID, HSTRING, Result},
@@ -70,6 +85,96 @@ pub fn clear(hwnd: HWND) {
     if let Ok(store) = unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) } {
         clear_properties(&store);
     }
+}
+
+/// Applies Win32 screen-capture protection to a top-level HWND:
+/// `0` = normal (`WDA_NONE`), `1` = black in capture (`WDA_MONITOR`),
+/// `2` = hidden from capture (`WDA_EXCLUDEFROMCAPTURE`, falling back to `WDA_MONITOR`).
+pub fn set_capture_protection(hwnd: HWND, mode: u8) -> Result<()> {
+    let affinity = match mode {
+        1 => WDA_MONITOR,
+        2 => WDA_EXCLUDEFROMCAPTURE,
+        _ => WDA_NONE,
+    };
+    let res = unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
+    if res.is_err() && mode == 2 {
+        return unsafe { SetWindowDisplayAffinity(hwnd, WDA_MONITOR) };
+    }
+    res
+}
+
+static RECORDING_MUTE_LOCK: Mutex<()> = Mutex::new(());
+static RECORDING_MUTE_APPLIED: AtomicBool = AtomicBool::new(false);
+static SYSTEM_WAS_MUTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn compute_mute_transition(
+    already_applied: bool,
+    system_was_muted: bool,
+    current_hw_muted: bool,
+    requested_mute: bool,
+) -> (bool, bool, Option<bool>) {
+    if requested_mute {
+        if already_applied {
+            return (true, system_was_muted, None);
+        }
+        if current_hw_muted {
+            (true, true, None)
+        } else {
+            (true, false, Some(true))
+        }
+    } else if already_applied {
+        if system_was_muted {
+            (false, false, None)
+        } else {
+            (false, false, Some(false))
+        }
+    } else {
+        (false, false, None)
+    }
+}
+
+pub fn set_recording_system_mute(muted: bool) {
+    let Ok(_guard) = RECORDING_MUTE_LOCK.lock() else {
+        return;
+    };
+    let already_applied = RECORDING_MUTE_APPLIED.load(Ordering::SeqCst);
+    let system_was_muted = SYSTEM_WAS_MUTED.load(Ordering::SeqCst);
+    if !muted && !already_applied {
+        return;
+    }
+
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let _com = ComGuard(com_hr.is_ok());
+
+    let Ok(enumerator) = (unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    }) else {
+        return;
+    };
+    let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }) else {
+        return;
+    };
+    let Ok(volume) = (unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }) else {
+        return;
+    };
+    let current_hw_muted = unsafe { volume.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
+    let (next_applied, next_was_muted, action) =
+        compute_mute_transition(already_applied, system_was_muted, current_hw_muted, muted);
+    if let Some(target_mute) = action {
+        if unsafe { volume.SetMute(target_mute, std::ptr::null()) }.is_err() {
+            return;
+        }
+    }
+    RECORDING_MUTE_APPLIED.store(next_applied, Ordering::SeqCst);
+    SYSTEM_WAS_MUTED.store(next_was_muted, Ordering::SeqCst);
 }
 
 #[cfg(test)]
@@ -138,6 +243,13 @@ mod tests {
             let value = unsafe { store.GetValue(&key)? };
             assert_eq!(unsafe { value.Anonymous.Anonymous.vt }, VT_EMPTY);
         }
+        set_capture_protection(hwnd, 1)?;
+        set_capture_protection(hwnd, 2)?;
+        set_capture_protection(hwnd, 0)?;
+        assert_eq!(compute_mute_transition(false, false, false, true), (true, false, Some(true)));
+        assert_eq!(compute_mute_transition(true, false, true, false), (false, false, Some(false)));
+        assert_eq!(compute_mute_transition(false, false, true, true), (true, true, None));
+        assert_eq!(compute_mute_transition(true, true, true, false), (false, false, None));
         Ok(())
     }
 }

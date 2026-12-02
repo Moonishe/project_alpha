@@ -5,6 +5,7 @@
 //! user opts into each feature. The whole struct is rewritten on every change;
 //! the frontend never sees the file, only the `AppSettings` values.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -26,6 +27,13 @@ pub struct AppSettings {
     /// Hide the online status: every send is followed by an offline packet
     /// a second later, closing the window the send itself opened.
     pub ghost_online: bool,
+    /// When `ghost_read` is enabled, automatically mark the chat read after
+    /// sending an outgoing message there.
+    #[serde(default)]
+    pub mark_read_after_send: bool,
+    /// Per-account Ghost Mode & Spoiler Chats overrides keyed by account slot.
+    #[serde(default)]
+    pub account_privacy: HashMap<String, AccountPrivacyProfile>,
     /// Keep messages the other side deleted (anti-delete).
     pub save_deleted: bool,
     /// Keep media past its self-destruct timer (TTL).
@@ -54,6 +62,10 @@ pub struct AppSettings {
     pub lazy_accounts: bool,
     /// Show seconds in message timestamps.
     pub show_seconds: bool,
+    /// Hide incoming messages from peers on Telegram's main block list.
+    pub hide_blocked_messages: bool,
+    /// Also hide incoming replies that directly quote a blocked sender.
+    pub hide_blocked_replies: bool,
     /// A Socks5 proxy every connection goes through, `host:port` (empty:
     /// direct connection).
     pub proxy_url: String,
@@ -66,6 +78,148 @@ pub struct AppSettings {
     /// Custom MTProto `initConnection` app version (empty = crate version).
     #[serde(default)]
     pub app_version: String,
+    /// Parallel chunk workers for media downloads/uploads:
+    /// 0 = normal (4), 1 = fast (8), 2 = extreme (12).
+    #[serde(default)]
+    pub download_boost: u8,
+    /// Win32 capture protection: 0 = off, 1 = black (WDA_MONITOR), 2 = hidden (WDA_EXCLUDEFROMCAPTURE).
+    #[serde(default)]
+    pub capture_protection: u8,
+    /// Block automatic/background downloads of Windows executable/script extensions.
+    #[serde(default = "default_true")]
+    pub block_dangerous_auto_download: bool,
+    /// Block automatic/background downloads of archive formats (.zip, .7z, .rar, .iso, ...).
+    #[serde(default)]
+    pub block_archive_auto_download: bool,
+    /// Built-in TG WS-Proxy (adapted from tg-ws-proxy-android).
+    #[serde(default)]
+    pub tg_ws_proxy_enabled: bool,
+    /// Optional custom `DC:IP` overrides for TG WS-Proxy (comma/newline separated).
+    #[serde(default)]
+    pub tg_ws_proxy_dc_map: String,
+    /// Multi-proxy list (`SOCKS5`, `MTProto`, `WebProxy`).
+    #[serde(default)]
+    pub proxies: Vec<crate::net::proxy_store::ProxyEntry>,
+    /// Selected proxy ID from `proxies`.
+    #[serde(default)]
+    pub active_proxy_id: Option<String>,
+    /// Master switch for the multi-proxy list.
+    #[serde(default)]
+    pub proxy_enabled: bool,
+    /// Auto-switch to the fastest reachable proxy when connection stalls/fails.
+    #[serde(default)]
+    pub proxy_rotation_enabled: bool,
+    /// Stall timeout (seconds) before triggering proxy auto-rotation (`5..=60`).
+    #[serde(default = "default_rotation_timeout")]
+    pub proxy_rotation_timeout_sec: u16,
+    /// Bypass Telegram proxy without overwriting saved config when system VPN is active.
+    #[serde(default)]
+    pub bypass_proxy_on_vpn: bool,
+    /// IP family strategy: 0 = Auto, 1 = IPv4 only, 2 = IPv6 only.
+    #[serde(default)]
+    pub ip_strategy: u8,
+    /// DNS-over-HTTPS provider: 0 = System, 1 = Auto, 2 = Cloudflare, 3 = Google, 4 = AdGuard, 5 = DNS.SB, 6 = Custom.
+    #[serde(default)]
+    pub doh_provider: u8,
+    /// Custom DoH JSON endpoint URL when `doh_provider == 6`.
+    #[serde(default)]
+    pub custom_doh_url: String,
+    /// URL-based proxy subscriptions (VLESS / Hysteria2 / SOCKS5 / MTProto / WebProxy).
+    #[serde(default)]
+    pub proxy_subscriptions: Vec<crate::net::subscription::ProxySubscription>,
+    /// Separate route for Telegram media/files (`same`, `direct`, `ws`, `proxy`).
+    #[serde(default = "default_media_route_mode")]
+    pub media_route_mode: String,
+    /// Proxy ID used when `media_route_mode == "proxy"`.
+    #[serde(default)]
+    pub media_proxy_id: Option<String>,
+    #[serde(default = "default_translation_provider")]
+    pub translation_provider: String,
+    #[serde(default = "default_translation_lang")]
+    pub translation_target_lang: String,
+    #[serde(default = "default_true")]
+    pub translation_keep_markdown: bool,
+    #[serde(default)]
+    pub translation_deepl_key: String,
+    #[serde(default = "default_llm_provider")]
+    pub llm_provider: String,
+    #[serde(default)]
+    pub llm_base_url: String,
+    #[serde(default)]
+    pub llm_model: String,
+    #[serde(default)]
+    pub llm_api_keys: String,
+    #[serde(default)]
+    pub llm_system_prompt: String,
+    #[serde(default = "default_llm_temp")]
+    pub llm_temperature_tenths: u8,
+    #[serde(default)]
+    pub auto_translate_chats: Vec<i64>,
+    #[serde(default)]
+    pub auto_translate_chats_by_slot: std::collections::BTreeMap<String, Vec<i64>>,
+    #[serde(default)]
+    pub spoiler_chats_by_slot: std::collections::BTreeMap<String, Vec<i64>>,
+    #[serde(default)]
+    pub disable_link_previews: bool,
+    #[serde(default)]
+    pub ask_before_sending_sticker: bool,
+    #[serde(default)]
+    pub ask_before_sending_gif: bool,
+    #[serde(default = "default_true")]
+    pub voice_noise_suppression: bool,
+    #[serde(default = "default_true")]
+    pub voice_echo_cancellation: bool,
+    #[serde(default = "default_true")]
+    pub voice_auto_gain: bool,
+    #[serde(default = "default_voice_bitrate")]
+    pub voice_bitrate_kbps: u16,
+}
+
+fn default_voice_bitrate() -> u16 {
+    32
+}
+
+fn default_translation_provider() -> String {
+    "google".to_owned()
+}
+
+fn default_translation_lang() -> String {
+    "ru".to_owned()
+}
+
+fn default_llm_provider() -> String {
+    "openai".to_owned()
+}
+
+fn default_llm_temp() -> u8 {
+    3
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct AccountPrivacyProfile {
+    pub ghost_read: bool,
+    pub ghost_typing: bool,
+    pub ghost_online: bool,
+    pub mark_read_after_send: bool,
+    pub save_deleted: bool,
+    pub save_ttl: bool,
+    pub cache_removed_chats: bool,
+    #[serde(default)]
+    pub spoiler_chat_ids: Vec<i64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_rotation_timeout() -> u16 {
+    10
+}
+
+fn default_media_route_mode() -> String {
+    "same".to_owned()
 }
 
 impl Default for AppSettings {
@@ -79,6 +233,8 @@ impl Default for AppSettings {
             ghost_read: false,
             ghost_typing: false,
             ghost_online: false,
+            mark_read_after_send: false,
+            account_privacy: HashMap::new(),
             save_deleted: false,
             save_ttl: false,
             cache_removed_chats: false,
@@ -90,10 +246,50 @@ impl Default for AppSettings {
             shred_before_delete: false,
             lazy_accounts: false,
             show_seconds: true,
+            hide_blocked_messages: false,
+            hide_blocked_replies: false,
             proxy_url: String::new(),
             device_model: String::new(),
             system_version: String::new(),
             app_version: String::new(),
+            download_boost: 0,
+            capture_protection: 0,
+            block_dangerous_auto_download: true,
+            block_archive_auto_download: false,
+            tg_ws_proxy_enabled: false,
+            tg_ws_proxy_dc_map: String::new(),
+            proxies: Vec::new(),
+            active_proxy_id: None,
+            proxy_enabled: false,
+            proxy_rotation_enabled: false,
+            proxy_rotation_timeout_sec: 10,
+            bypass_proxy_on_vpn: false,
+            ip_strategy: 0,
+            doh_provider: 0,
+            custom_doh_url: String::new(),
+            proxy_subscriptions: Vec::new(),
+            media_route_mode: default_media_route_mode(),
+            media_proxy_id: None,
+            translation_provider: default_translation_provider(),
+            translation_target_lang: default_translation_lang(),
+            translation_keep_markdown: true,
+            translation_deepl_key: String::new(),
+            llm_provider: default_llm_provider(),
+            llm_base_url: String::new(),
+            llm_model: String::new(),
+            llm_api_keys: String::new(),
+            llm_system_prompt: String::new(),
+            llm_temperature_tenths: 3,
+            auto_translate_chats: Vec::new(),
+            auto_translate_chats_by_slot: std::collections::BTreeMap::new(),
+            spoiler_chats_by_slot: std::collections::BTreeMap::new(),
+            disable_link_previews: false,
+            ask_before_sending_sticker: false,
+            ask_before_sending_gif: false,
+            voice_noise_suppression: true,
+            voice_echo_cancellation: true,
+            voice_auto_gain: true,
+            voice_bitrate_kbps: 32,
         }
     }
 }
@@ -120,6 +316,7 @@ impl AppSettings {
             "ghost_read" | "ghostRead" => self.ghost_read = value,
             "ghost_typing" | "ghostTyping" => self.ghost_typing = value,
             "ghost_online" | "ghostOnline" => self.ghost_online = value,
+            "mark_read_after_send" | "markReadAfterSend" => self.mark_read_after_send = value,
             "save_deleted" | "saveDeleted" => self.save_deleted = value,
             "save_ttl" | "saveTtl" => self.save_ttl = value,
             "cache_removed_chats" | "cacheRemovedChats" => self.cache_removed_chats = value,
@@ -133,6 +330,37 @@ impl AppSettings {
             "shred_before_delete" | "shredBeforeDelete" => self.shred_before_delete = value,
             "lazy_accounts" | "lazyAccounts" => self.lazy_accounts = value,
             "show_seconds" | "showSeconds" => self.show_seconds = value,
+            "hide_blocked_messages" | "hideBlockedMessages" => self.hide_blocked_messages = value,
+            "hide_blocked_replies" | "hideBlockedReplies" => self.hide_blocked_replies = value,
+            "block_dangerous_auto_download" | "blockDangerousAutoDownload" => {
+                self.block_dangerous_auto_download = value
+            }
+            "block_archive_auto_download" | "blockArchiveAutoDownload" => {
+                self.block_archive_auto_download = value
+            }
+            "tg_ws_proxy_enabled" | "tgWsProxyEnabled" => self.tg_ws_proxy_enabled = value,
+            "proxy_enabled" | "proxyEnabled" => self.proxy_enabled = value,
+            "proxy_rotation_enabled" | "proxyRotationEnabled" => {
+                self.proxy_rotation_enabled = value
+            }
+            "bypass_proxy_on_vpn" | "bypassProxyOnVpn" => self.bypass_proxy_on_vpn = value,
+            "translation_keep_markdown" | "translationKeepMarkdown" => {
+                self.translation_keep_markdown = value
+            }
+            "disable_link_previews" | "disableLinkPreviews" => self.disable_link_previews = value,
+            "ask_before_sending_sticker" | "askBeforeSendingSticker" => {
+                self.ask_before_sending_sticker = value
+            }
+            "ask_before_sending_gif" | "askBeforeSendingGif" => {
+                self.ask_before_sending_gif = value
+            }
+            "voice_noise_suppression" | "voiceNoiseSuppression" => {
+                self.voice_noise_suppression = value
+            }
+            "voice_echo_cancellation" | "voiceEchoCancellation" => {
+                self.voice_echo_cancellation = value
+            }
+            "voice_auto_gain" | "voiceAutoGain" => self.voice_auto_gain = value,
             _ => return Err(UiError::new("SETTING_UNKNOWN", "unknown setting")),
         }
         Ok(())
@@ -256,6 +484,442 @@ impl Settings {
         current.device_model = sanitize_fingerprint(device_model);
         current.system_version = sanitize_fingerprint(system_version);
         current.app_version = sanitize_fingerprint(app_version);
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    /// Sets the parallel media transfer speed boost level (0 = 4w, 1 = 8w, 2 = 12w).
+    pub fn set_download_boost(&self, level: u8) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        current.download_boost = level.min(2);
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    /// Sets Windows screen-capture protection mode (0 = off, 1 = black, 2 = hidden).
+    pub fn set_capture_protection(&self, mode: u8) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        current.capture_protection = mode.min(2);
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn save_proxy(&self, entry: crate::net::proxy_store::ProxyEntry) -> Result<AppSettings, UiError> {
+        let normalized = entry
+            .normalized()
+            .ok_or_else(|| UiError::new("PROXY_INVALID", "invalid proxy configuration"))?;
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        if let Some(slot) = current.proxies.iter_mut().find(|p| p.id == normalized.id) {
+            *slot = normalized.clone();
+        } else {
+            current.proxies.push(normalized.clone());
+        }
+        if current.active_proxy_id.is_none() {
+            current.active_proxy_id = Some(normalized.id);
+        }
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn delete_proxy(&self, id: &str) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        current.proxies.retain(|p| p.id != id);
+        if current.active_proxy_id.as_deref() == Some(id) {
+            current.active_proxy_id = current.proxies.first().map(|p| p.id.clone());
+            if current.active_proxy_id.is_none() {
+                current.proxy_enabled = false;
+            }
+        }
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn import_proxies(&self, raw: &str) -> Result<(AppSettings, usize), UiError> {
+        let imported = crate::net::proxy_store::parse_proxy_links(raw);
+        if imported.is_empty() {
+            return Err(UiError::new("PROXY_INVALID", "no supported proxy links found"));
+        }
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        let mut added = 0usize;
+        for entry in imported {
+            if !current.proxies.iter().any(|p| p.id == entry.id) {
+                current.proxies.push(entry);
+                added += 1;
+            }
+        }
+        if current.active_proxy_id.is_none() {
+            current.active_proxy_id = current.proxies.first().map(|p| p.id.clone());
+        }
+        self.persist(&current, cached)?;
+        Ok((current, added))
+    }
+
+    pub fn select_proxy(&self, id: Option<&str>) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        match id {
+            Some(target) => {
+                if !current.proxies.iter().any(|p| p.id == target) {
+                    return Err(UiError::new("PROXY_UNKNOWN", "proxy entry not found"));
+                }
+                current.active_proxy_id = Some(target.to_owned());
+                current.proxy_enabled = true;
+            }
+            None => {
+                current.proxy_enabled = false;
+            }
+        }
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn set_proxy_enabled(&self, enabled: bool) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        current.proxy_enabled = enabled;
+        if enabled && current.active_proxy_id.is_none() {
+            current.active_proxy_id = current.proxies.first().map(|p| p.id.clone());
+        }
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn update_proxy_pings(&self, results: &[(String, Option<i32>, i64)]) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        for (id, ping, ts) in results {
+            if let Some(entry) = current.proxies.iter_mut().find(|p| &p.id == id) {
+                entry.last_ping_ms = *ping;
+                entry.last_checked_at = Some(*ts);
+            }
+        }
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn set_tg_ws_proxy(&self, enabled: bool, dc_map: &str) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        current.tg_ws_proxy_enabled = enabled;
+        current.tg_ws_proxy_dc_map = sanitize_fingerprint(dc_map);
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn set_net_advanced(
+        &self,
+        doh_provider: u8,
+        custom_doh_url: &str,
+        ip_strategy: u8,
+        bypass_proxy_on_vpn: bool,
+        proxy_rotation_enabled: bool,
+        proxy_rotation_timeout_sec: u16,
+    ) -> Result<AppSettings, UiError> {
+        let custom_doh = custom_doh_url.trim().to_owned();
+        if doh_provider == 6 && !custom_doh.is_empty() && !custom_doh.starts_with("https://") {
+            return Err(UiError::new("DOH_INVALID", "custom DoH URL must start with https://"));
+        }
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        current.doh_provider = doh_provider.min(6);
+        current.custom_doh_url = custom_doh;
+        current.ip_strategy = ip_strategy.min(2);
+        current.bypass_proxy_on_vpn = bypass_proxy_on_vpn;
+        current.proxy_rotation_enabled = proxy_rotation_enabled;
+        current.proxy_rotation_timeout_sec = proxy_rotation_timeout_sec.clamp(5, 60);
+        self.persist(&current, cached)?;
+        crate::net::doh::clear_cache();
+        Ok(current)
+    }
+
+    pub fn save_subscription(
+        &self,
+        sub: crate::net::subscription::ProxySubscription,
+    ) -> Result<AppSettings, UiError> {
+        let normalized = sub.normalized()?;
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        if let Some(slot) = current
+            .proxy_subscriptions
+            .iter_mut()
+            .find(|s| s.id == normalized.id)
+        {
+            slot.name = normalized.name;
+            slot.url = normalized.url;
+            slot.user_agent = normalized.user_agent;
+            slot.send_hwid = normalized.send_hwid;
+            slot.auto_update_hours = normalized.auto_update_hours;
+        } else {
+            current.proxy_subscriptions.push(normalized);
+        }
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn delete_subscription(&self, id: &str) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        current.proxy_subscriptions.retain(|s| s.id != id);
+        current
+            .proxies
+            .retain(|p| p.subscription_id.as_deref() != Some(id));
+        if let Some(ref active) = current.active_proxy_id {
+            if !current.proxies.iter().any(|p| &p.id == active) {
+                current.active_proxy_id = current.proxies.first().map(|p| p.id.clone());
+                if current.active_proxy_id.is_none() {
+                    current.proxy_enabled = false;
+                }
+            }
+        }
+        if let Some(ref media_id) = current.media_proxy_id {
+            if !current.proxies.iter().any(|p| &p.id == media_id) {
+                current.media_proxy_id = None;
+            }
+        }
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn apply_subscription_refresh(
+        &self,
+        sub_id: &str,
+        result: Result<crate::net::subscription::SubscriptionFetchResult, String>,
+    ) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        match result {
+            Ok(res) => {
+                current
+                    .proxies
+                    .retain(|p| p.subscription_id.as_deref() != Some(sub_id));
+                let count = res.entries.len() as u32;
+                current.proxies.extend(res.entries);
+                if let Some(sub) = current
+                    .proxy_subscriptions
+                    .iter_mut()
+                    .find(|s| s.id == sub_id)
+                {
+                    if let Some(title) = res.profile_title {
+                        if !title.is_empty() && sub.name == url::Url::parse(&sub.url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default() {
+                            sub.name = title;
+                        }
+                    }
+                    sub.last_updated_at = Some(res.fetched_at);
+                    sub.last_error.clear();
+                    sub.upload_bytes = res.upload_bytes;
+                    sub.download_bytes = res.download_bytes;
+                    sub.total_bytes = res.total_bytes;
+                    sub.expire_at = res.expire_at;
+                    sub.node_count = count;
+                }
+                if let Some(ref active) = current.active_proxy_id {
+                    if !current.proxies.iter().any(|p| &p.id == active) {
+                        current.active_proxy_id = current.proxies.first().map(|p| p.id.clone());
+                    }
+                } else {
+                    current.active_proxy_id = current.proxies.first().map(|p| p.id.clone());
+                }
+            }
+            Err(msg) => {
+                if let Some(sub) = current
+                    .proxy_subscriptions
+                    .iter_mut()
+                    .find(|s| s.id == sub_id)
+                {
+                    sub.last_error = msg;
+                }
+            }
+        }
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn set_media_route(&self, mode: &str, proxy_id: Option<&str>) -> Result<AppSettings, UiError> {
+        let normalized_mode = match mode.trim() {
+            "direct" | "ws" | "proxy" => mode.trim().to_owned(),
+            _ => "same".to_owned(),
+        };
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        if normalized_mode == "proxy" {
+            let Some(pid) = proxy_id.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(UiError::new("PROXY_UNKNOWN", "select a proxy for media route"));
+            };
+            if !current.proxies.iter().any(|p| p.id == pid) {
+                return Err(UiError::new("PROXY_UNKNOWN", "media proxy entry not found"));
+            }
+            current.media_proxy_id = Some(pid.to_owned());
+        } else {
+            current.media_proxy_id = proxy_id.map(|s| s.to_owned()).filter(|s| !s.is_empty());
+        }
+        current.media_route_mode = normalized_mode;
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn privacy_for(&self, slot: &str) -> AccountPrivacyProfile {
+        let current = self.get();
+        let mut profile = if let Some(profile) = current.account_privacy.get(slot) {
+            profile.clone()
+        } else {
+            AccountPrivacyProfile {
+                ghost_read: current.ghost_read,
+                ghost_typing: current.ghost_typing,
+                ghost_online: current.ghost_online,
+                mark_read_after_send: current.mark_read_after_send,
+                save_deleted: current.save_deleted,
+                save_ttl: current.save_ttl,
+                cache_removed_chats: current.cache_removed_chats,
+                spoiler_chat_ids: Vec::new(),
+            }
+        };
+        if let Some(extra) = current.spoiler_chats_by_slot.get(slot) {
+            profile.spoiler_chat_ids.extend_from_slice(extra);
+            profile.spoiler_chat_ids.sort_unstable();
+            profile.spoiler_chat_ids.dedup();
+        }
+        profile
+    }
+
+    pub fn set_account_privacy(
+        &self,
+        slot: &str,
+        mut profile: AccountPrivacyProfile,
+    ) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        profile.spoiler_chat_ids.sort_unstable();
+        profile.spoiler_chat_ids.dedup();
+        current.account_privacy.insert(slot.to_owned(), profile);
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn clear_account_privacy(&self, slot: &str) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        current.account_privacy.remove(slot);
+        current.auto_translate_chats_by_slot.remove(slot);
+        current.spoiler_chats_by_slot.remove(slot);
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn toggle_spoiler_chat(
+        &self,
+        slot: &str,
+        peer_id: i64,
+        enabled: bool,
+    ) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        let entry = current
+            .spoiler_chats_by_slot
+            .entry(slot.to_owned())
+            .or_default();
+        if enabled {
+            if !entry.contains(&peer_id) {
+                entry.push(peer_id);
+            }
+        } else {
+            entry.retain(|&id| id != peer_id);
+            if entry.is_empty() {
+                current.spoiler_chats_by_slot.remove(slot);
+            }
+            if let Some(legacy) = current.account_privacy.get_mut(slot) {
+                legacy.spoiler_chat_ids.retain(|&id| id != peer_id);
+            }
+        }
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_translation_settings(
+        &self,
+        translation_provider: &str,
+        translation_target_lang: &str,
+        translation_keep_markdown: bool,
+        translation_deepl_key: &str,
+        llm_provider: &str,
+        llm_base_url: &str,
+        llm_model: &str,
+        llm_api_keys: &str,
+        llm_system_prompt: &str,
+        llm_temperature_tenths: u8,
+    ) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        current.translation_provider = match translation_provider.trim().to_ascii_lowercase().as_str() {
+            "telegram" | "google" | "yandex" | "microsoft" | "deepl" | "llm" => {
+                translation_provider.trim().to_ascii_lowercase()
+            }
+            _ => "google".to_owned(),
+        };
+        let lang = translation_target_lang.trim().to_ascii_lowercase();
+        current.translation_target_lang = if lang.is_empty() { "ru".to_owned() } else { lang };
+        current.translation_keep_markdown = translation_keep_markdown;
+        current.translation_deepl_key = translation_deepl_key.trim().to_owned();
+        let llm_provider = match llm_provider.trim().to_ascii_lowercase().as_str() {
+            "openai" | "gemini" | "groq" | "deepseek" | "openrouter" | "custom" => {
+                llm_provider.trim().to_ascii_lowercase()
+            }
+            _ => "openai".to_owned(),
+        };
+        crate::translate::validate_llm_config(&llm_provider, llm_base_url, llm_model)?;
+        current.llm_provider = llm_provider;
+        current.llm_base_url = llm_base_url.trim().to_owned();
+        current.llm_model = llm_model.trim().to_owned();
+        current.llm_api_keys = llm_api_keys.trim().to_owned();
+        current.llm_system_prompt = llm_system_prompt.trim().to_owned();
+        current.llm_temperature_tenths = llm_temperature_tenths.min(20);
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn toggle_auto_translate_chat(
+        &self,
+        slot: &str,
+        peer_id: i64,
+        enabled: bool,
+    ) -> Result<AppSettings, UiError> {
+        let slot = slot.trim();
+        if slot.is_empty() {
+            return Err(UiError::new("INVALID_SLOT", "account slot is required"));
+        }
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        current.auto_translate_chats.retain(|&id| id != peer_id);
+        let list = current
+            .auto_translate_chats_by_slot
+            .entry(slot.to_owned())
+            .or_default();
+        if enabled {
+            if !list.contains(&peer_id) {
+                list.push(peer_id);
+            }
+        } else {
+            list.retain(|&id| id != peer_id);
+            if list.is_empty() {
+                current.auto_translate_chats_by_slot.remove(slot);
+            }
+        }
+        self.persist(&current, cached)?;
+        Ok(current)
+    }
+
+    pub fn set_voice_bitrate(&self, kbps: u16) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        current.voice_bitrate_kbps = match kbps {
+            16 | 24 | 32 | 48 | 64 => kbps,
+            _ => kbps.clamp(16, 64),
+        };
         self.persist(&current, cached)?;
         Ok(current)
     }
@@ -414,15 +1078,34 @@ fn load(path: &Path) -> SettingsFile {
 /// itself is unknowable; the block stays until `set_proxy_url` resolves it.
 fn raw_mentions_proxy(raw: &[u8]) -> bool {
     let text = String::from_utf8_lossy(raw);
-    let Some(at) = text.find("\"proxyUrl\"") else {
-        return false;
-    };
-    let tail = text[at + "\"proxyUrl\"".len()..].trim_start();
-    let Some(tail) = tail.strip_prefix(':') else {
-        return false;
-    };
-    let tail = tail.trim_start();
-    !(tail.is_empty() || tail.starts_with("\"\""))
+    for key in ["\"proxyUrl\"", "\"proxies\"", "\"proxyEnabled\"", "\"tgWsProxyEnabled\""] {
+        let Some(at) = text.find(key) else {
+            continue;
+        };
+        let tail = text[at + key.len()..].trim_start();
+        let Some(tail) = tail.strip_prefix(':') else {
+            continue;
+        };
+        let tail = tail.trim_start();
+        match key {
+            "\"proxyUrl\"" => {
+                if !(tail.is_empty() || tail.starts_with("\"\"")) {
+                    return true;
+                }
+            }
+            "\"proxies\"" => {
+                if tail.starts_with('[') && !tail.trim_start_matches('[').trim_start().starts_with(']') {
+                    return true;
+                }
+            }
+            _ => {
+                if tail.starts_with("true") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn load_with_status(path: &Path) -> (SettingsFile, bool, bool) {
@@ -796,6 +1479,92 @@ mod tests {
         assert_eq!(cleared.device_model, "");
         assert_eq!(cleared.system_version, "");
         assert_eq!(cleared.app_version, "");
+
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_boost_clamps_and_persists() {
+        let dir = dir("download-boost");
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+        assert_eq!(settings.get().download_boost, 0);
+
+        let updated = settings.set_download_boost(99).unwrap();
+        assert_eq!(updated.download_boost, 2);
+
+        let reloaded = Settings::new(dir.clone()).get();
+        assert_eq!(reloaded.download_boost, 2);
+
+        let reset = settings.set_download_boost(1).unwrap();
+        assert_eq!(reset.download_boost, 1);
+
+        let cap = settings.set_capture_protection(9).unwrap();
+        assert_eq!(cap.capture_protection, 2);
+        assert_eq!(Settings::new(dir.clone()).get().capture_protection, 2);
+
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_account_privacy_and_spoiler_chats_fallback_and_override() {
+        let dir = dir("account-privacy");
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+        settings.set("ghost_read", true).unwrap();
+        settings.set("mark_read_after_send", true).unwrap();
+
+        let fallback = settings.privacy_for("slot_a");
+        assert!(fallback.ghost_read);
+        assert!(fallback.mark_read_after_send);
+        assert!(fallback.spoiler_chat_ids.is_empty());
+
+        settings
+            .set_account_privacy(
+                "slot_a",
+                AccountPrivacyProfile {
+                    ghost_read: false,
+                    ghost_typing: true,
+                    ..AccountPrivacyProfile::default()
+                },
+            )
+            .unwrap();
+        let overridden = settings.privacy_for("slot_a");
+        assert!(!overridden.ghost_read);
+        assert!(overridden.ghost_typing);
+        assert!(settings.privacy_for("slot_b").ghost_read);
+
+        settings.toggle_spoiler_chat("slot_a", -100123, true).unwrap();
+        assert_eq!(settings.privacy_for("slot_a").spoiler_chat_ids, vec![-100123]);
+        settings.toggle_spoiler_chat("slot_a", -100123, false).unwrap();
+        assert!(settings.privacy_for("slot_a").spoiler_chat_ids.is_empty());
+
+        // Adding a spoiler chat on a fallback slot must NOT freeze global ghost settings.
+        settings.toggle_spoiler_chat("slot_b", -100999, true).unwrap();
+        assert!(settings.privacy_for("slot_b").ghost_read);
+        assert!(settings.privacy_for("slot_b").mark_read_after_send);
+        settings.set("ghost_read", false).unwrap();
+        settings.set("mark_read_after_send", false).unwrap();
+        assert!(!settings.privacy_for("slot_b").ghost_read);
+        assert!(!settings.privacy_for("slot_b").mark_read_after_send);
+        assert_eq!(settings.privacy_for("slot_b").spoiler_chat_ids, vec![-100999]);
+        settings.set("ghost_read", true).unwrap();
+        settings.set("mark_read_after_send", true).unwrap();
+
+        settings.clear_account_privacy("slot_a").unwrap();
+        assert!(Settings::new(dir.clone()).privacy_for("slot_a").ghost_read);
+
+        settings.toggle_auto_translate_chat("slot_a", 42, true).unwrap();
+        let snap = settings.get();
+        assert_eq!(
+            snap.auto_translate_chats_by_slot.get("slot_a").cloned().unwrap_or_default(),
+            vec![42]
+        );
+        assert!(snap.auto_translate_chats_by_slot.get("slot_b").is_none());
+        settings.toggle_auto_translate_chat("slot_a", 42, false).unwrap();
+        assert!(settings.get().auto_translate_chats_by_slot.is_empty());
 
         drop(settings);
         let _ = std::fs::remove_dir_all(&dir);

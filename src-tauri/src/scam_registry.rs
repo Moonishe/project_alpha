@@ -158,6 +158,16 @@ impl ScamRegistry {
         })
     }
 
+    /// Releases clean SQLite page-cache pages on the registry connection if open.
+    pub fn shrink_memory(&self) {
+        let Ok(mut guard) = self.conn.lock() else {
+            return;
+        };
+        if let Some(conn) = guard.as_mut() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory");
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Connection>> {
         self.conn
             .lock()
@@ -192,6 +202,7 @@ fn open_and_init(path: &Path) -> Result<Connection, UiError> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "cache_size", -256)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.set_prepared_statement_cache_capacity(4);
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS entries (
              user_id TEXT PRIMARY KEY,

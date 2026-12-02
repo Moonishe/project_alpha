@@ -92,7 +92,7 @@ pub(crate) fn cache_sent_rows(handles: &crate::tg::Handles, rows: &[MessageRow])
 }
 
 pub(crate) fn schedule_send_offline(tg: &Telegram, handles: &crate::tg::Handles) {
-    if tg.settings.get().ghost_online {
+    if tg.settings.privacy_for(&handles.slot).ghost_online {
         tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
 }
@@ -237,6 +237,10 @@ pub(crate) fn accepted_pending_row(
         replies_count: 0,
         invert_media: false,
         forwards: 0,
+        inline_keyboard: None,
+        rich_content: None,
+        export_protected: None,
+        topic_id: None,
     }
 }
 
@@ -252,6 +256,7 @@ fn raw_uploaded_document(
     file: grammers_client::media::Uploaded,
     mime_type: String,
     extra_attributes: Vec<tl::enums::DocumentAttribute>,
+    spoiler: bool,
 ) -> tl::enums::InputMedia {
     let file_name = uploaded_name(&file);
     let mut attributes = Vec::with_capacity(1 + extra_attributes.len());
@@ -260,7 +265,7 @@ fn raw_uploaded_document(
     tl::types::InputMediaUploadedDocument {
         nosound_video: false,
         force_file: false,
-        spoiler: false,
+        spoiler,
         file: file.raw,
         thumb: None,
         mime_type,
@@ -273,9 +278,12 @@ fn raw_uploaded_document(
     .into()
 }
 
-fn raw_uploaded_photo(file: grammers_client::media::Uploaded) -> tl::enums::InputMedia {
+fn raw_uploaded_photo(
+    file: grammers_client::media::Uploaded,
+    spoiler: bool,
+) -> tl::enums::InputMedia {
     tl::types::InputMediaUploadedPhoto {
-        spoiler: false,
+        spoiler,
         file: file.raw,
         stickers: None,
         ttl_seconds: None,
@@ -420,12 +428,28 @@ where
 }
 
 /// Empties the chat for the user only. Not available for channels.
+#[allow(dead_code)]
 pub async fn clear_history(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Result<(), UiError> {
+    clear_history_with_outbox(tg, None, slot, peer_id).await
+}
+
+pub(crate) async fn clear_history_with_outbox(
+    tg: &Telegram,
+    queue: Option<&crate::outbox::Queue>,
+    slot: Option<&str>,
+    peer_id: i64,
+) -> Result<(), UiError> {
     let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     if peer.id.kind() == PeerKind::Channel {
         return Err(UiError::new("CHANNEL_INVALID", "channels cannot be cleared"));
     }
+    let _suppress = queue.map(|q| q.suppress_peer(&handles.slot, handles.generation, peer_id));
+    let peer_mutex = queue.map(|q| q.peer_lock(&handles.slot, handles.generation, peer_id));
+    let _peer_guard = match peer_mutex.as_ref() {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
     let request = tl::functions::messages::DeleteHistory {
         just_clear: true,
         revoke: false,
@@ -442,34 +466,66 @@ pub async fn clear_history(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> R
         Ok(done.offset)
     })
     .await?;
-    with_db(&handles.db, |conn| {
-        // Chat caching keeps the local copy: the server-side wipe must not
-        // take the readable history with it.
-        if tg.settings.get().cache_removed_chats {
-            cache::archive_chat(conn, peer_id)
-        } else {
-            cache::forget_chat(conn, peer_id)
-        }
-    })?;
+    let keep_cached = tg.settings.privacy_for(&handles.slot).cache_removed_chats;
+    let purged = if let Some(q) = queue {
+        let mut epochs = q.peer_epoch.lock().map_err(UiError::internal)?;
+        let purged = with_db(&handles.db, |conn| {
+            cache::clear_or_archive_chat_with_outbox(conn, peer_id, keep_cached)
+        })?;
+        let entry = epochs
+            .entry((handles.slot.clone(), handles.generation, peer_id))
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        purged
+    } else {
+        with_db(&handles.db, |conn| {
+            cache::clear_or_archive_chat_with_outbox(conn, peer_id, keep_cached)
+        })?
+    };
+    crate::outbox::finalize_purged_peer(tg, &handles, peer_id, &purged);
     tg.recompute_unread();
     Ok(())
 }
 
 /// Removes the chat from the list: leaves groups and channels, deletes the
 /// history of a private chat for the user.
+#[allow(dead_code)]
 pub async fn delete_chat(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Result<(), UiError> {
+    delete_chat_with_outbox(tg, None, slot, peer_id).await
+}
+
+pub(crate) async fn delete_chat_with_outbox(
+    tg: &Telegram,
+    queue: Option<&crate::outbox::Queue>,
+    slot: Option<&str>,
+    peer_id: i64,
+) -> Result<(), UiError> {
     let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
+    let _suppress = queue.map(|q| q.suppress_peer(&handles.slot, handles.generation, peer_id));
+    let peer_mutex = queue.map(|q| q.peer_lock(&handles.slot, handles.generation, peer_id));
+    let _peer_guard = match peer_mutex.as_ref() {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
     handles.client.delete_dialog(peer).await?;
-    with_db(&handles.db, |conn| {
-        // Chat caching keeps the chat (archived, history readable) instead
-        // of dropping it from the list entirely.
-        if tg.settings.get().cache_removed_chats {
-            cache::archive_chat(conn, peer_id)
-        } else {
-            cache::forget_chat(conn, peer_id)
-        }
-    })?;
+    let keep_cached = tg.settings.privacy_for(&handles.slot).cache_removed_chats;
+    let purged = if let Some(q) = queue {
+        let mut epochs = q.peer_epoch.lock().map_err(UiError::internal)?;
+        let purged = with_db(&handles.db, |conn| {
+            cache::clear_or_archive_chat_with_outbox(conn, peer_id, keep_cached)
+        })?;
+        let entry = epochs
+            .entry((handles.slot.clone(), handles.generation, peer_id))
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        purged
+    } else {
+        with_db(&handles.db, |conn| {
+            cache::clear_or_archive_chat_with_outbox(conn, peer_id, keep_cached)
+        })?
+    };
+    crate::outbox::finalize_purged_peer(tg, &handles, peer_id, &purged);
     tg.recompute_unread();
     Ok(())
 }
@@ -479,11 +535,12 @@ pub async fn delete_chat(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Res
 /// mode swallows the whole call: the other side must not even suspect typing.
 /// A per-chat exception lifts the ban for that one chat (mirror of the
 /// ghost-read exception), so the override is read before the gate decides.
-pub async fn set_typing(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Result<(), UiError> {
+pub async fn set_typing(tg: &Telegram, slot: Option<&str>, peer_id: i64, topic_id: Option<i32>) -> Result<(), UiError> {
+    crate::forum::validate_optional_topic(peer_id, topic_id)?;
     let handles = handles_for_action(tg, slot).await?;
     // The exception lookup only matters when ghost typing is on; the
     // default path must not pay a DB read on every typing call.
-    if tg.settings.get().ghost_typing {
+    if tg.settings.privacy_for(&handles.slot).ghost_typing {
         let exception = with_db(&handles.db, |conn| cache::ghost_typing_exception(conn, peer_id))?;
         if !exception {
             return Ok(());
@@ -492,7 +549,7 @@ pub async fn set_typing(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Resu
     let peer = resolve_peer(&handles, peer_id).await?;
     let request = tl::functions::messages::SetTyping {
         peer: (&peer).into(),
-        top_msg_id: None,
+        top_msg_id: topic_id,
         action: tl::enums::SendMessageAction::SendMessageTypingAction,
     };
     handles.client.invoke(&request).await?;
@@ -538,7 +595,7 @@ pub async fn react(tg: &Telegram, slot: Option<&str>, peer_id: i64, message_id: 
     handles.client.send_reactions(peer, message_id, reactions).await?;
     // A reaction may reveal online too; the packet is best-effort and
     // coalesced per account, so covering it costs at most one extra RPC.
-    if tg.settings.get().ghost_online {
+    if tg.settings.privacy_for(&handles.slot).ghost_online {
         tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
     Ok(())
@@ -698,11 +755,12 @@ pub async fn edit_message(
     let cached_entities = chats::entities(&entities);
     let message = grammers_client::message::InputMessage::new()
         .text(plain.clone())
-        .fmt_entities(entities);
+        .fmt_entities(entities)
+        .link_preview(!tg.settings.get().disable_link_previews);
     handles.client.edit_message(peer, message_id, message).await?;
     // Editing reveals online just like sending (the reference classifies
     // messages.editMessage as an online request) — close the window.
-    if tg.settings.get().ghost_online {
+    if tg.settings.privacy_for(&handles.slot).ghost_online {
         tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
     // The echo `updateEditMessage` reaches the cache only with the next batch
@@ -796,6 +854,110 @@ async fn shred_before_delete(handles: &crate::tg::Handles, peer: &PeerRef, peer_
     attempted
 }
 
+/// Refreshes a dialog's cached preview (`last_text`/`last_date`/`last_id`)
+/// when a local deletion removed the message currently shown in the dialog list.
+fn fallback_deleted_preview_text(text: &str, kind: &str, file_name: &str) -> String {
+    if !text.trim().is_empty() {
+        return text.to_owned();
+    }
+    match kind {
+        "photo" => "Фото".to_owned(),
+        "video" => "Видео".to_owned(),
+        "round" => "Видеосообщение".to_owned(),
+        "voice" => "Голосовое сообщение".to_owned(),
+        "audio" => {
+            if file_name.trim().is_empty() {
+                "Аудио".to_owned()
+            } else {
+                file_name.to_owned()
+            }
+        }
+        "sticker" => "Стикер".to_owned(),
+        "gif" => "GIF".to_owned(),
+        "poll" => "Опрос".to_owned(),
+        "contact" => "Контакт".to_owned(),
+        "location" => "Геопозиция".to_owned(),
+        "dice" => "Кубик".to_owned(),
+        "document" => {
+            if file_name.trim().is_empty() {
+                "Файл".to_owned()
+            } else {
+                file_name.to_owned()
+            }
+        }
+        "media" => "Медиа".to_owned(),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn refresh_deleted_dialog_preview(
+    conn: &rusqlite::Connection,
+    peer_id: i64,
+    ids: &[i32],
+) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let last_id = conn
+        .prepare_cached("SELECT last_id FROM dialogs WHERE peer_id = ?1")?
+        .query_row([peer_id], |row| row.get::<_, i32>(0))
+        .optional()?;
+    if !last_id.is_some_and(|last_id| ids.contains(&last_id)) {
+        return Ok(());
+    }
+    let latest = conn
+        .prepare_cached(
+            "SELECT id, text, kind, file_name, date, outgoing, sender_id, reply_to_id FROM messages
+             WHERE peer_id = ?1 AND deleted = 0
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([peer_id], |row| {
+            let id: i32 = row.get(0)?;
+            let text: String = row.get(1)?;
+            let kind: String = row.get(2)?;
+            let file_name: String = row.get(3)?;
+            let date: i64 = row.get(4)?;
+            let outgoing: bool = row.get(5)?;
+            let sender_id: Option<i64> = row.get(6)?;
+            let reply_to_id: Option<i32> = row.get(7)?;
+            Ok((
+                id,
+                fallback_deleted_preview_text(&text, &kind, &file_name),
+                date,
+                outgoing,
+                sender_id,
+                reply_to_id,
+            ))
+        })
+        .optional()?;
+    let (last_id, last_text, last_date, last_outgoing, last_sender_id, last_reply_to_id): (
+        i32,
+        String,
+        i64,
+        bool,
+        Option<i64>,
+        Option<i32>,
+    ) = latest.unwrap_or((0, String::new(), 0, false, None, None));
+    conn.prepare_cached(
+        "UPDATE dialogs
+         SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5,
+             last_sender_id = ?6, last_reply_to_id = ?7
+         WHERE peer_id = ?1",
+    )?
+    .execute(rusqlite::params![
+        peer_id,
+        last_text,
+        last_date,
+        last_outgoing,
+        last_id,
+        last_sender_id,
+        last_reply_to_id
+    ])?;
+    Ok(())
+}
+
 /// Deletes messages, for everyone or only for the user. In channels and
 /// supergroups deletion is always for everyone.
 pub async fn delete_messages(
@@ -804,15 +966,17 @@ pub async fn delete_messages(
     peer_id: i64,
     ids: &[i32],
     for_everyone: bool,
+    keep_locally: Option<bool>,
 ) -> Result<(), UiError> {
     let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let snapshot = tg.settings.get();
+    let slot_privacy = tg.settings.privacy_for(&handles.slot);
     if snapshot.shred_before_delete
         && for_everyone
         && matches!(peer.id.kind(), PeerKind::User | PeerKind::Chat)
         && shred_before_delete(&handles, &peer, peer_id, ids).await
-        && snapshot.ghost_online
+        && slot_privacy.ghost_online
     {
         tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
@@ -825,8 +989,11 @@ pub async fn delete_messages(
         };
         handles.client.invoke(&request).await?;
     }
-    let save = tg.settings.get().save_deleted;
-    with_db(&handles.db, |conn| cache::delete_messages(conn, save, Some(peer_id), ids))?;
+    let save = keep_locally.unwrap_or(slot_privacy.save_deleted);
+    with_db(&handles.db, |conn| {
+        cache::delete_messages(conn, save, Some(peer_id), ids)?;
+        refresh_deleted_dialog_preview(conn, peer_id, ids)
+    })?;
     Ok(())
 }
 
@@ -845,7 +1012,7 @@ pub async fn pin_message(
         handles.client.unpin_message(peer, message_id).await?;
     }
     // Same online-window closure as reactions (best effort, coalesced).
-    if tg.settings.get().ghost_online {
+    if tg.settings.privacy_for(&handles.slot).ghost_online {
         tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
     Ok(())
@@ -875,7 +1042,9 @@ pub async fn forward(
     ids: &[i32],
     to_peer_id: i64,
     drop_author: bool,
+    topic_id: Option<i32>,
 ) -> Result<ForwardResult, UiError> {
+    crate::forum::validate_optional_topic(to_peer_id, topic_id)?;
     let handles = handles_for_action(tg, slot).await?;
     let source = resolve_peer(&handles, from_peer_id).await?;
     let destination = resolve_peer(&handles, to_peer_id).await?;
@@ -893,7 +1062,7 @@ pub async fn forward(
         id: ids.to_vec(),
         random_id: random_ids.clone(),
         to_peer: (&destination).into(),
-        top_msg_id: None,
+        top_msg_id: topic_id.filter(|id| *id != crate::forum::GENERAL_TOPIC),
         reply_to: None,
         schedule_date: None,
         schedule_repeat_period: None,
@@ -909,7 +1078,7 @@ pub async fn forward(
         // Telegram refuses the forward from a channel that forbids saving its
         // content; a member can still read it, so copy-and-resend instead.
         Err(err) if forwards_restricted(&err) => {
-            return copy_resend(tg, &handles, source, ids, to_peer_id, destination).await;
+            return copy_resend(tg, &handles, source, ids, to_peer_id, destination, topic_id).await;
         }
         Err(err) => return Err(err.into()),
     };
@@ -923,6 +1092,14 @@ pub async fn forward(
     // get_messages_by_id(&[]) just to confirm what the update stream owns.
     let rows = fetch_message_rows(&handles, destination, &ids, to_peer_id).await;
     cache_sent_rows(&handles, &rows);
+    crate::chats::maybe_mark_read_after_send(
+        tg,
+        &handles,
+        to_peer_id,
+        topic_id,
+        rows.last().map(|r| r.id),
+    )
+    .await;
     Ok(ForwardResult { rows, skipped: 0 })
 }
 
@@ -948,6 +1125,393 @@ enum CopyPlan {
 /// caption carries its original entities verbatim instead of a lossy markup
 /// re-parse. Content with no re-sendable media (polls, locations, contacts,
 /// dice, service messages) is skipped and reported, never silently dropped.
+/// RAII guard that removes a temporary file on normal exit, error, or cancellation.
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Forwards messages from one logged-in account slot directly into a chat on
+/// another logged-in account slot, downloading any media to an RAII-guarded
+/// temporary file and re-uploading it under the target session (zero temp leaks).
+pub async fn cross_account_forward(
+    tg: &Telegram,
+    from_slot: Option<&str>,
+    from_peer_id: i64,
+    ids: &[i32],
+    to_slot: &str,
+    to_peer_id: i64,
+    drop_author: bool,
+    topic_id: Option<i32>,
+) -> Result<ForwardResult, UiError> {
+    crate::forum::validate_optional_topic(to_peer_id, topic_id)?;
+    if ids.is_empty() {
+        return Ok(ForwardResult {
+            rows: Vec::new(),
+            skipped: 0,
+        });
+    }
+    let from_handles = handles_for_action(tg, from_slot).await?;
+    let to_handles = handles_for_action(tg, Some(to_slot)).await?;
+    if from_handles.slot == to_handles.slot {
+        return forward(
+            tg,
+            Some(&from_handles.slot),
+            from_peer_id,
+            ids,
+            to_peer_id,
+            drop_author,
+            topic_id,
+        )
+        .await;
+    }
+    let capped = &ids[..ids.len().min(50)];
+    let source = resolve_peer(&from_handles, from_peer_id).await?;
+    let destination = resolve_peer(&to_handles, to_peer_id).await?;
+    let allow_ttl = tg.settings.privacy_for(&from_handles.slot).save_ttl;
+    let disable_link_previews = tg.settings.get().disable_link_previews;
+
+    let mut source_messages = Vec::new();
+    for chunk in capped.chunks(100) {
+        match from_handles.client.get_messages_by_id(source, chunk).await {
+            Ok(list) => source_messages.extend(list),
+            Err(err) => return Err(UiError::from(err)),
+        }
+    }
+    let mut rows = Vec::new();
+    let mut first_error: Option<UiError> = None;
+    for message in source_messages.into_iter().flatten() {
+        match copy_resend_one(
+            &from_handles,
+            &to_handles,
+            &message,
+            to_peer_id,
+            destination,
+            allow_ttl,
+            topic_id,
+            disable_link_previews,
+        )
+        .await
+        {
+            Ok(CopyPlan::Row(row)) => {
+                schedule_send_offline(tg, &to_handles);
+                rows.push(row);
+            }
+            Ok(CopyPlan::Unsupported) => {}
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if rows.is_empty() {
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        return Err(UiError::new(
+            "FORWARD_UNSUPPORTED",
+            "выбранные сообщения нельзя переслать на другой аккаунт",
+        ));
+    }
+    let skipped = capped.len().saturating_sub(rows.len()) as u32;
+    crate::chats::maybe_mark_read_after_send(
+        tg,
+        &to_handles,
+        to_peer_id,
+        topic_id,
+        rows.last().map(|r| r.id),
+    )
+    .await;
+    Ok(ForwardResult { rows, skipped })
+}
+
+/// Parses duration in seconds from an MP4 `mvhd` box (clamped to 1.0..=60.0),
+/// falling back to 1.0 if the header cannot be read. Avoids spawning `ffprobe`.
+fn parse_mp4_duration_secs(path: &std::path::Path) -> f64 {
+    let Ok(bytes) = std::fs::read(path) else {
+        return 1.0;
+    };
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let size = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
+        let kind = &bytes[i + 4..i + 8];
+        if kind == b"moov" {
+            let end = if size >= 8 { (i + size).min(bytes.len()) } else { bytes.len() };
+            let mut j = i + 8;
+            while j + 8 <= end {
+                let sub_size =
+                    u32::from_be_bytes([bytes[j], bytes[j + 1], bytes[j + 2], bytes[j + 3]]) as usize;
+                let sub_kind = &bytes[j + 4..j + 8];
+                if sub_kind == b"mvhd" && j + 28 <= end {
+                    let version = bytes[j + 8];
+                    if version == 0 && j + 28 <= end {
+                        let timescale = u32::from_be_bytes([
+                            bytes[j + 20],
+                            bytes[j + 21],
+                            bytes[j + 22],
+                            bytes[j + 23],
+                        ]);
+                        let duration = u32::from_be_bytes([
+                            bytes[j + 24],
+                            bytes[j + 25],
+                            bytes[j + 26],
+                            bytes[j + 27],
+                        ]);
+                        if timescale > 0 {
+                            return (f64::from(duration) / f64::from(timescale)).clamp(1.0, 60.0);
+                        }
+                    } else if version == 1 && j + 40 <= end {
+                        let timescale = u32::from_be_bytes([
+                            bytes[j + 28],
+                            bytes[j + 29],
+                            bytes[j + 30],
+                            bytes[j + 31],
+                        ]);
+                        let duration = u64::from_be_bytes([
+                            bytes[j + 32],
+                            bytes[j + 33],
+                            bytes[j + 34],
+                            bytes[j + 35],
+                            bytes[j + 36],
+                            bytes[j + 37],
+                            bytes[j + 38],
+                            bytes[j + 39],
+                        ]);
+                        if timescale > 0 {
+                            return (duration as f64 / f64::from(timescale)).clamp(1.0, 60.0);
+                        }
+                    }
+                    break;
+                }
+                if sub_size < 8 {
+                    break;
+                }
+                j = j.saturating_add(sub_size);
+            }
+            break;
+        }
+        if size < 8 {
+            break;
+        }
+        i = i.saturating_add(size);
+    }
+    1.0
+}
+
+/// Converts a Telegram video message (resolved safely from Kyus's own cache via
+/// `chats::message_file`, never trusting arbitrary IPC paths) to a 480x480 square
+/// H.264/AAC video note using system `ffmpeg` on PATH with strict `-protocol_whitelist file`
+/// and a 90-second kill-on-timeout guard.
+pub async fn send_video_as_round(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    source_peer_id: i64,
+    source_message_id: i32,
+    reply_to: Option<i32>,
+    silent: bool,
+    topic_id: Option<i32>,
+) -> Result<MessageRow, UiError> {
+    crate::forum::validate_optional_topic(peer_id, topic_id)?;
+    let resolved_path =
+        crate::chats::message_file(tg, slot, source_peer_id, source_message_id, |_| {}).await?;
+    let src = std::fs::canonicalize(&resolved_path).map_err(|_| {
+        UiError::new("FILE_NOT_FOUND", "исходный видеофайл не найден")
+    })?;
+    let src_str = src.to_string_lossy();
+    // Reject UNC paths (`\\server\share` or `\\?\UNC\...`) to prevent SMB/NTLM leakage.
+    if src_str.starts_with("\\\\?\\UNC\\")
+        || (src_str.starts_with("\\\\") && !src_str.starts_with("\\\\?\\"))
+    {
+        return Err(UiError::new("INVALID_PATH", "сетевые пути UNC запрещены"));
+    }
+    let meta = std::fs::metadata(&src).map_err(|_| {
+        UiError::new("FILE_NOT_FOUND", "исходный видеофайл не найден")
+    })?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(UiError::new("FILE_EMPTY", "видеофайл пуст"));
+    }
+    if meta.len() > 200 * 1024 * 1024 {
+        return Err(UiError::new("FILE_TOO_BIG", "видеофайл превышает 200 МБ"));
+    }
+
+    let handles = handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let out_path = copy_temp_path(peer_id, "mp4");
+    let guard = TempFileGuard(out_path.clone());
+
+    // Strip Windows extended verbatim prefix for ffmpeg `file:` URI compatibility.
+    let clean_src = src_str.strip_prefix("\\\\?\\").unwrap_or(&src_str).to_owned();
+    let ffmpeg_input = format!("file:{clean_src}");
+    let out_for_ffmpeg = out_path.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .args([
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                &ffmpeg_input,
+                "-t",
+                "60",
+                "-vf",
+                "crop='min(iw,ih)':'min(iw,ih)',scale=480:480,format=yuv420p",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "26",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&out_for_ffmpeg);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(UiError::new(
+                    "FFMPEG_NOT_FOUND",
+                    "ffmpeg не найден в PATH — установите ffmpeg для отправки видео как кружка",
+                ));
+            }
+            Err(err) => return Err(UiError::new("FFMPEG_FAILED", err.to_string())),
+        };
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return Ok(());
+                    }
+                    return Err(UiError::new(
+                        "FFMPEG_FAILED",
+                        "ffmpeg не смог сконвертировать видео в кружок",
+                    ));
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(UiError::new(
+                            "FFMPEG_TIMEOUT",
+                            "превышен лимит времени конвертации видео (90 сек)",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(UiError::new("FFMPEG_FAILED", err.to_string()));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(UiError::internal)??;
+
+    let size = std::fs::metadata(&guard.0).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        return Err(UiError::new("FFMPEG_FAILED", "сконвертированный кружок пуст"));
+    }
+    let duration_secs = parse_mp4_duration_secs(&guard.0);
+
+    let token = format!("round-{}", generate_random_ids(1)[0].unsigned_abs());
+    let uploaded = upload_source(
+        &handles,
+        "video_note.mp4",
+        &token,
+        UploadSource::Staged { path: &guard.0, size },
+        0,
+    )
+    .await?;
+    // Delete temp file immediately after upload finishes, before SendMedia RPC.
+    drop(guard);
+    let attributes = vec![tl::enums::DocumentAttribute::Video(
+        tl::types::DocumentAttributeVideo {
+            round_message: true,
+            supports_streaming: true,
+            nosound: false,
+            duration: duration_secs,
+            w: 480,
+            h: 480,
+            preload_prefix_size: None,
+            video_start_ts: None,
+            video_codec: None,
+        },
+    )];
+    let raw_media = raw_uploaded_document(uploaded, "video/mp4".to_owned(), attributes, false);
+    let random_id = generate_random_ids(1)[0];
+    let request = tl::functions::messages::SendMedia {
+        silent,
+        background: false,
+        clear_draft: false,
+        peer: (&peer).into(),
+        reply_to: crate::forum::topic_reply_to(topic_id, reply_to),
+        media: raw_media,
+        message: String::new(),
+        random_id,
+        reply_markup: None,
+        entities: None,
+        schedule_date: None,
+        schedule_repeat_period: None,
+        send_as: None,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_floodskip: false,
+        allow_paid_stars: None,
+        suggested_post: None,
+    };
+    let response = invoke_accepted(
+        || handles.client.invoke(&request),
+        || schedule_send_offline(tg, &handles),
+    )
+    .await?;
+    let mut pending = accepted_pending_row(peer_id, random_id, String::new(), reply_to);
+    pending.kind = "round".to_owned();
+    pending.file_name = "video_note.mp4".to_owned();
+    pending.file_size = size as i64;
+    pending.playable = true;
+    pending.duration = duration_secs.round() as i32;
+    pending.image_w = 480;
+    pending.image_h = 480;
+    let input = grammers_client::message::InputMessage::new();
+    let row = resolve_single_message(
+        &handles, peer, peer_id, random_id, response, input, pending,
+    )
+    .await;
+    cache_sent_rows(&handles, std::slice::from_ref(&row));
+    crate::chats::maybe_mark_read_after_send(tg, &handles, peer_id, topic_id, Some(row.id)).await;
+    Ok(row)
+}
+
 async fn copy_resend(
     tg: &Telegram,
     handles: &crate::tg::Handles,
@@ -955,8 +1519,10 @@ async fn copy_resend(
     ids: &[i32],
     to_peer_id: i64,
     destination: PeerRef,
+    topic_id: Option<i32>,
 ) -> Result<ForwardResult, UiError> {
-    let allow_ttl = tg.settings.get().save_ttl;
+    let allow_ttl = tg.settings.privacy_for(&handles.slot).save_ttl;
+    let disable_link_previews = tg.settings.get().disable_link_previews;
     // get_messages_by_id takes at most 100 ids per request.
     let mut source_messages = Vec::new();
     for chunk in ids.chunks(100) {
@@ -968,7 +1534,17 @@ async fn copy_resend(
     let mut rows = Vec::new();
     let mut first_error: Option<UiError> = None;
     for message in source_messages.into_iter().flatten() {
-        match copy_resend_one(handles, &message, to_peer_id, destination, allow_ttl).await {
+        match copy_resend_one(
+            handles,
+            handles,
+            &message,
+            to_peer_id,
+            destination,
+            allow_ttl,
+            topic_id,
+            disable_link_previews,
+        )
+        .await {
             Ok(CopyPlan::Row(row)) => {
                 schedule_send_offline(tg, handles);
                 rows.push(row);
@@ -995,17 +1571,28 @@ async fn copy_resend(
         ));
     }
     let skipped = ids.len().saturating_sub(rows.len()) as u32;
+    crate::chats::maybe_mark_read_after_send(
+        tg,
+        handles,
+        to_peer_id,
+        topic_id,
+        rows.last().map(|r| r.id),
+    )
+    .await;
     Ok(ForwardResult { rows, skipped })
 }
 
-/// Download one source message (or none, for text) and re-send it to the
-/// destination as a new message.
+/// Download one source message (or none, for text) via `from_handles` and
+/// re-send it to `destination` via `to_handles` as a new message.
 async fn copy_resend_one(
-    handles: &crate::tg::Handles,
+    from_handles: &crate::tg::Handles,
+    to_handles: &crate::tg::Handles,
     message: &Message,
     to_peer_id: i64,
     destination: PeerRef,
     allow_ttl: bool,
+    topic_id: Option<i32>,
+    disable_link_previews: bool,
 ) -> Result<CopyPlan, UiError> {
     let tl::enums::Message::Message(raw) = &message.raw else {
         // MessageEmpty / MessageService (pins, joins, calls) are not content.
@@ -1025,11 +1612,14 @@ async fn copy_resend_one(
     // not copied (Telegram rebuilds it).
     let media = match raw.media.as_ref() {
         None | Some(tl::enums::MessageMedia::WebPage(_)) => None,
-        Some(tl::enums::MessageMedia::Photo(_)) => {
+        Some(tl::enums::MessageMedia::Photo(photo)) => {
             let Some(media) = message.media() else {
                 return Ok(CopyPlan::Unsupported);
             };
-            Some(MediaCopy::Photo(media))
+            Some(MediaCopy::Photo {
+                media,
+                spoiler: photo.spoiler,
+            })
         }
         Some(tl::enums::MessageMedia::Document(doc)) => {
             let Some(tl::enums::Document::Document(document)) = doc.document.as_ref() else {
@@ -1051,6 +1641,7 @@ async fn copy_resend_one(
                 media,
                 mime: document.mime_type.clone(),
                 attributes,
+                spoiler: doc.spoiler,
             })
         }
         // Polls, locations, contacts, dice, games: no re-sendable media.
@@ -1058,27 +1649,32 @@ async fn copy_resend_one(
     };
 
     let Some(media) = media else {
-        return send_text_copy(handles, destination, to_peer_id, text, entities).await;
+        return send_text_copy(
+            to_handles,
+            destination,
+            to_peer_id,
+            text,
+            entities,
+            topic_id,
+            disable_link_previews,
+        )
+        .await;
     };
-    let info = crate::media::describe_with(message, allow_ttl);
+    let info = crate::media::describe_with_opts(message, allow_ttl, false);
     let kind = info.kind;
     if media.size().map(|size| size as u64).unwrap_or(0) > MAX_SEND_BYTES as u64 {
         return Err(UiError::new("FILE_TOO_BIG", "the file is too big"));
     }
     let ext = info.file_ext.unwrap_or("bin");
-    let path = copy_temp_path(i64::from(raw.id), ext);
+    let guard = TempFileGuard(copy_temp_path(i64::from(raw.id), ext));
     let downloaded = match &media {
-        MediaCopy::Photo(inner) | MediaCopy::Document { media: inner, .. } => {
-            crate::chats::download_to(&handles.client, inner, &path, |_| {}, None).await
+        MediaCopy::Photo { media: inner, .. } | MediaCopy::Document { media: inner, .. } => {
+            crate::chats::download_to(&from_handles.client, inner, &guard.0, |_| {}, None).await
         }
     };
-    if let Err(err) = downloaded {
-        let _ = std::fs::remove_file(&path);
-        return Err(err);
-    }
-    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    downloaded?;
+    let size = std::fs::metadata(&guard.0).map(|meta| meta.len()).unwrap_or(0);
     if size == 0 {
-        let _ = std::fs::remove_file(&path);
         return Err(UiError::new("FILE_EMPTY", "the media could not be downloaded"));
     }
     let name = if info.file_name.is_empty() {
@@ -1088,54 +1684,69 @@ async fn copy_resend_one(
     };
     let token = format!("copy-{}-{}", raw.id, generate_random_ids(1)[0]);
     let uploaded = upload_source(
-        handles,
+        to_handles,
         &name,
         &token,
-        UploadSource::Staged { path: &path, size },
+        UploadSource::Staged { path: &guard.0, size },
+        0,
     )
-    .await;
-    let _ = std::fs::remove_file(&path);
-    let uploaded = uploaded?;
+    .await?;
+    drop(guard);
     let raw_media = match media {
-        MediaCopy::Photo(_) => raw_uploaded_photo(uploaded),
-        MediaCopy::Document { mime, attributes, .. } => {
-            raw_uploaded_document(uploaded, mime, attributes)
-        }
+        MediaCopy::Photo { spoiler, .. } => raw_uploaded_photo(uploaded, spoiler),
+        MediaCopy::Document {
+            mime,
+            attributes,
+            spoiler,
+            ..
+        } => raw_uploaded_document(uploaded, mime, attributes, spoiler),
     };
     let random_id = generate_random_ids(1)[0];
-    let request = send_media_request(&destination, raw_media, &text, &entities, random_id);
-    let response = handles.client.invoke(&request).await.map_err(UiError::from)?;
+    let mut request = send_media_request(&destination, raw_media, &text, &entities, random_id);
+    request.reply_to = crate::forum::topic_reply_to(topic_id, None);
+    let response = to_handles.client.invoke(&request).await.map_err(UiError::from)?;
+    let (image_w, image_h) = info
+        .image
+        .as_ref()
+        .map_or((0, 0), |image| (image.width, image.height));
     let mut pending = accepted_pending_row(to_peer_id, random_id, text.clone(), None);
     pending.kind = kind.to_owned();
+    pending.image_w = image_w;
+    pending.image_h = image_h;
     pending.file_name = info.file_name.clone();
     pending.file_size = info.file_size;
     pending.playable = info.file_ext.is_some();
     pending.duration = info.duration;
+    pending.entities = chats::entities(&entities);
     let input = grammers_client::message::InputMessage::new()
         .text(text.clone())
         .fmt_entities(entities.clone());
     let row = resolve_single_message(
-        handles, destination, to_peer_id, random_id, response, input, pending,
+        to_handles, destination, to_peer_id, random_id, response, input, pending,
     )
     .await;
-    cache_sent_rows(handles, std::slice::from_ref(&row));
+    cache_sent_rows(to_handles, std::slice::from_ref(&row));
     Ok(CopyPlan::Row(row))
 }
 
 /// Which preserved file a copy needs, plus what makes it a document.
 enum MediaCopy {
-    Photo(grammers_client::media::Media),
+    Photo {
+        media: grammers_client::media::Media,
+        spoiler: bool,
+    },
     Document {
         media: grammers_client::media::Media,
         mime: String,
         attributes: Vec<tl::enums::DocumentAttribute>,
+        spoiler: bool,
     },
 }
 
 impl MediaCopy {
     fn size(&self) -> Option<usize> {
         match self {
-            MediaCopy::Photo(media) | MediaCopy::Document { media, .. } => media.size(),
+            MediaCopy::Photo { media, .. } | MediaCopy::Document { media, .. } => media.size(),
         }
     }
 }
@@ -1147,15 +1758,17 @@ async fn send_text_copy(
     to_peer_id: i64,
     text: String,
     entities: Vec<tl::enums::MessageEntity>,
+    topic_id: Option<i32>,
+    disable_link_previews: bool,
 ) -> Result<CopyPlan, UiError> {
     let random_id = generate_random_ids(1)[0];
     let request = tl::functions::messages::SendMessage {
-        no_webpage: false,
+        no_webpage: disable_link_previews,
         silent: false,
         background: false,
         clear_draft: false,
         peer: (&destination).into(),
-        reply_to: None,
+        reply_to: crate::forum::topic_reply_to(topic_id, None),
         message: text.clone(),
         random_id,
         reply_markup: None,
@@ -1345,6 +1958,195 @@ pub async fn send_vote(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotCallbackAnswer {
+    pub message: Option<String>,
+    pub alert: bool,
+    pub url: Option<String>,
+}
+
+/// Triggers an inline bot button callback query and returns its toast/alert/url payload.
+pub async fn bot_callback_answer(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+    data_b64: &str,
+) -> Result<BotCallbackAnswer, UiError> {
+    use base64::Engine as _;
+    if data_b64.len() > 512 {
+        return Err(UiError::new("BAD_REQUEST", "callback button payload is too large"));
+    }
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .map_err(|_| UiError::new("BAD_REQUEST", "invalid callback button payload"))?;
+    if data.len() > 256 {
+        return Err(UiError::new("BAD_REQUEST", "callback button payload is too large"));
+    }
+    let handles = handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let request = tl::functions::messages::GetBotCallbackAnswer {
+        game: false,
+        peer: (&peer).into(),
+        msg_id: message_id,
+        data: Some(data),
+        password: None,
+    };
+    let tl::enums::messages::BotCallbackAnswer::Answer(answer) = crate::download::timed(
+        "bot callback",
+        crate::download::METADATA_TIMEOUT,
+        async { Ok(handles.client.invoke(&request).await?) },
+    )
+    .await?;
+    Ok(BotCallbackAnswer {
+        message: answer.message.filter(|s| !s.is_empty()),
+        alert: answer.alert,
+        url: answer.url.filter(|s| !s.is_empty()),
+    })
+}
+
+pub(crate) fn validate_poll_input(
+    question: &str,
+    options: &[String],
+    quiz: bool,
+    correct_option: Option<usize>,
+) -> Result<(String, Vec<String>, Option<i32>), UiError> {
+    let clean_q = question.trim().to_owned();
+    let q_len = clean_q.encode_utf16().count();
+    if q_len == 0 || q_len > 300 {
+        return Err(UiError::new(
+            "POLL_INVALID",
+            "poll question must be between 1 and 300 characters",
+        ));
+    }
+    let clean_opts: Vec<String> = options
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_opts.len() < 2 || clean_opts.len() > 10 {
+        return Err(UiError::new(
+            "POLL_INVALID",
+            "poll must have between 2 and 10 non-empty options",
+        ));
+    }
+    for opt in &clean_opts {
+        let len = opt.encode_utf16().count();
+        if len == 0 || len > 100 {
+            return Err(UiError::new(
+                "POLL_INVALID",
+                "poll option must be between 1 and 100 characters",
+            ));
+        }
+    }
+    let mapped_correct = if quiz {
+        let Some(idx) = correct_option else {
+            return Err(UiError::new("POLL_INVALID", "quiz requires a correct option"));
+        };
+        if idx >= options.len() {
+            return Err(UiError::new(
+                "POLL_INVALID",
+                "correct quiz option index out of range",
+            ));
+        }
+        if options[idx].trim().is_empty() {
+            return Err(UiError::new(
+                "POLL_INVALID",
+                "correct quiz option cannot be empty",
+            ));
+        }
+        let remapped = options[..idx]
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .count();
+        Some(remapped as i32)
+    } else {
+        None
+    };
+    Ok((clean_q, clean_opts, mapped_correct))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_poll(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    question: String,
+    options: Vec<String>,
+    anonymous: bool,
+    multiple_choice: bool,
+    quiz: bool,
+    correct_option: Option<usize>,
+    reply_to: Option<i32>,
+    topic_id: Option<i32>,
+) -> Result<MessageRow, UiError> {
+    crate::forum::validate_optional_topic(peer_id, topic_id)?;
+    let (clean_q, clean_opts, mapped_correct) =
+        validate_poll_input(&question, &options, quiz, correct_option)?;
+    let handles = handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let answers = clean_opts
+        .into_iter()
+        .map(|opt| {
+            tl::enums::PollAnswer::InputPollAnswer(tl::types::InputPollAnswer {
+                text: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
+                    text: opt,
+                    entities: Vec::new(),
+                }),
+                media: None,
+            })
+        })
+        .collect();
+    let random_id = generate_random_ids(1)[0];
+    let poll = tl::types::Poll {
+        id: random_id,
+        closed: false,
+        public_voters: !anonymous,
+        multiple_choice: !quiz && multiple_choice,
+        quiz,
+        open_answers: false,
+        revoting_disabled: false,
+        shuffle_answers: false,
+        hide_results_until_close: false,
+        creator: true,
+        subscribers_only: false,
+        question: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
+            text: clean_q.clone(),
+            entities: Vec::new(),
+        }),
+        answers,
+        close_period: None,
+        close_date: None,
+        countries_iso2: None,
+        hash: 0,
+    };
+    let media: tl::enums::InputMedia = tl::types::InputMediaPoll {
+        poll: tl::enums::Poll::Poll(poll),
+        correct_answers: mapped_correct.map(|idx| vec![idx]),
+        attached_media: None,
+        solution: None,
+        solution_entities: None,
+        solution_media: None,
+    }
+    .into();
+    let mut request = send_media_request(&peer, media, "", &[], random_id);
+    request.reply_to = crate::forum::topic_reply_to(topic_id, reply_to);
+    let response = invoke_accepted(
+        || handles.client.invoke(&request),
+        || schedule_send_offline(tg, &handles),
+    )
+    .await?;
+    let mut pending = accepted_pending_row(peer_id, random_id, clean_q, reply_to);
+    pending.kind = "poll".to_owned();
+    let input = grammers_client::message::InputMessage::new().reply_to(reply_to);
+    let row = resolve_single_message(&handles, peer, peer_id, random_id, response, input, pending).await;
+    cache_sent_rows(&handles, std::slice::from_ref(&row));
+    crate::chats::maybe_mark_read_after_send(tg, &handles, peer_id, topic_id, Some(row.id)).await;
+    Ok(row)
+}
+
 /// One row of the contacts list.
 #[derive(serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -1422,9 +2224,12 @@ pub async fn contacts(tg: &Telegram, slot: Option<&str>) -> Result<Vec<Contact>,
     Ok(list)
 }
 
-/// Largest file sent from the window in one go. The bytes pass through
-/// memory once, so this bounds the peak; Telegram itself allows 2 GB.
-const MAX_SEND_BYTES: usize = 512 * 1024 * 1024;
+/// Largest file Telegram accepts from standard accounts (2 GiB; chunked
+/// streaming keeps RAM bounded to a few 512 KB part buffers).
+const MAX_SEND_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const BIG_FILE_THRESHOLD: u64 = 10 * 1024 * 1024;
+const UPLOAD_PART_SIZE: usize = 512 * 1024;
+const MAX_BIG_FILE_PARTS: i32 = 4096;
 
 /// The non-staged raw-IPC fallback is a legacy path (the window always stages
 /// large files in chunks); cap it so a caller cannot push a half-gigabyte body
@@ -1473,6 +2278,7 @@ pub struct OutgoingFile {
     pub name: String,
     pub caption: String,
     pub reply_to: Option<i32>,
+    pub topic_id: Option<i32>,
     /// Send a picture compressed as a photo rather than as a file.
     pub as_photo: bool,
     /// Ties upload progress events to this file.
@@ -1480,6 +2286,8 @@ pub struct OutgoingFile {
     /// For a video the window could read: seconds, width, height. With it
     /// the file is sent as a playable video rather than as a plain file.
     pub video: Option<(u64, i32, i32)>,
+    pub silent: bool,
+    pub schedule_date: Option<i32>,
 }
 
 /// Uploads `bytes` and sends them as a photo or a document.
@@ -1488,7 +2296,9 @@ async fn send_file_inner(
     slot: &str,
     file: OutgoingFile,
     source: UploadSource<'_>,
+    replay: Option<crate::outbox::Replay>,
 ) -> Result<MessageRow, UiError> {
+    crate::forum::validate_optional_topic(file.peer_id, file.topic_id)?;
     use grammers_client::message::InputMessage;
 
     let (caption, entities) = crate::markup::parse(file.caption.trim());
@@ -1497,9 +2307,11 @@ async fn send_file_inner(
     }
     tauri::async_runtime::spawn_blocking(prune_staging);
     let handles = tg.handles_for(slot).await?;
+    crate::outbox::check_replay(tg, &handles, replay)?;
     let peer = resolve_peer(&handles, file.peer_id).await?;
     let size = source.size();
-    let uploaded = upload_source(&handles, &file.name, &file.token, source).await?;
+    let boost = tg.settings.get().download_boost;
+    let uploaded = upload_source(&handles, &file.name, &file.token, source, boost).await?;
 
     let raw_attributes = file
         .video
@@ -1517,9 +2329,9 @@ async fn send_file_inner(
         })
         .unwrap_or_default();
     let raw_media = if file.as_photo {
-        raw_uploaded_photo(uploaded.clone())
+        raw_uploaded_photo(uploaded.clone(), false)
     } else {
-        raw_uploaded_document(uploaded.clone(), mime_for_name(&file.name), raw_attributes)
+        raw_uploaded_document(uploaded.clone(), mime_for_name(&file.name), raw_attributes, false)
     };
     let message = InputMessage::new()
         .text(caption.clone())
@@ -1543,19 +2355,20 @@ async fn send_file_inner(
         message.document(uploaded)
     };
 
-    let random_id = generate_random_ids(1)[0];
+    let schedule_date = file.schedule_date.filter(|&d| d > 0);
+    let random_id = replay.map_or_else(|| generate_random_ids(1)[0], |replay| replay.random_id);
     let request = tl::functions::messages::SendMedia {
-        silent: false,
+        silent: file.silent,
         background: false,
         clear_draft: false,
         peer: (&peer).into(),
-        reply_to: file.reply_to.map(input_reply_to),
+        reply_to: crate::forum::topic_reply_to(file.topic_id, file.reply_to),
         media: raw_media,
         message: caption.clone(),
         random_id,
         reply_markup: None,
         entities: (!entities.is_empty()).then_some(entities),
-        schedule_date: None,
+        schedule_date,
         schedule_repeat_period: None,
         send_as: None,
         noforwards: false,
@@ -1567,6 +2380,7 @@ async fn send_file_inner(
         allow_paid_stars: None,
         suggested_post: None,
     };
+    crate::outbox::check_replay(tg, &handles, replay)?;
     let response = invoke_accepted(
         || handles.client.invoke(&request),
         || schedule_send_offline(tg, &handles),
@@ -1599,7 +2413,17 @@ async fn send_file_inner(
         pending,
     )
     .await;
-    cache_sent_rows(&handles, std::slice::from_ref(&row));
+    if schedule_date.is_none() {
+        cache_sent_rows(&handles, std::slice::from_ref(&row));
+        crate::chats::maybe_mark_read_after_send(
+            tg,
+            &handles,
+            file.peer_id,
+            file.topic_id,
+            Some(row.id),
+        )
+        .await;
+    }
     Ok(row)
 }
 
@@ -1610,7 +2434,7 @@ pub async fn send_file(
     file: OutgoingFile,
     bytes: &[u8],
 ) -> Result<MessageRow, UiError> {
-    send_file_inner(tg, slot, file, UploadSource::Bytes(bytes)).await
+    send_file_inner(tg, slot, file, UploadSource::Bytes(bytes), None).await
 }
 
 /// Sends a file staged chunk-by-chunk to a temp file: `upload_stream` reads it
@@ -1622,7 +2446,18 @@ pub async fn send_file_staged(
     path: &std::path::Path,
     size: u64,
 ) -> Result<MessageRow, UiError> {
-    send_file_inner(tg, slot, file, UploadSource::Staged { path, size }).await
+    send_file_inner(tg, slot, file, UploadSource::Staged { path, size }, None).await
+}
+
+pub(crate) async fn resend_staged_file(
+    tg: &Telegram,
+    slot: &str,
+    file: OutgoingFile,
+    path: &std::path::Path,
+    size: u64,
+    replay: crate::outbox::Replay,
+) -> Result<MessageRow, UiError> {
+    send_file_inner(tg, slot, file, UploadSource::Staged { path, size }, Some(replay)).await
 }
 
 /// Uploads `bytes` to Telegram, reporting progress under `token`. The bytes
@@ -1637,7 +2472,7 @@ async fn upload<S: tokio::io::AsyncRead + Unpin>(
     if size == 0 {
         return Err(UiError::new("FILE_EMPTY", "the file is empty"));
     }
-    if size > MAX_SEND_BYTES {
+    if (size as u64) > MAX_SEND_BYTES {
         return Err(UiError::new("FILE_TOO_BIG", "the file is too big"));
     }
     let ui = handles.ui.clone();
@@ -1652,12 +2487,177 @@ async fn upload<S: tokio::io::AsyncRead + Unpin>(
         .client
         .upload_stream(&mut reader, size, name.to_owned())
         .await
-        .map_err(|err| UiError::new("UPLOAD_FAILED", err.to_string()))
+        .map_err(upload_stream_error)
+}
+
+fn upload_stream_error(error: std::io::Error) -> UiError {
+    let message = error.to_string();
+    // Grammers wraps Telegram invocation errors in io::Error::other.
+    match error.into_inner().and_then(|inner| inner.downcast::<grammers_client::InvocationError>().ok()) {
+        Some(invocation) => (*invocation).into(),
+        None => UiError::new("UPLOAD_FAILED", message),
+    }
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        let n = file.seek_read(&mut buf[read_total..], offset + read_total as u64)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "staged file truncated mid-upload",
+            ));
+        }
+        read_total += n;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+fn read_part_at(file: &std::fs::File, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    read_exact_at(file, offset, &mut buf)?;
+    Ok(buf)
+}
+
+fn big_file_total_parts(size: u64) -> Result<i32, UiError> {
+    if size == 0 {
+        return Err(UiError::new("FILE_EMPTY", "the file is empty"));
+    }
+    if size > MAX_SEND_BYTES {
+        return Err(UiError::new("FILE_TOO_BIG", "the file is too big"));
+    }
+    let parts = size.div_ceil(UPLOAD_PART_SIZE as u64);
+    let parts = i32::try_from(parts).map_err(|_| UiError::new("FILE_TOO_BIG", "the file is too big"))?;
+    if parts > MAX_BIG_FILE_PARTS {
+        return Err(UiError::new("FILE_TOO_BIG", "the file is too big"));
+    }
+    Ok(parts)
+}
+
+async fn upload_staged_parallel(
+    handles: &crate::tg::Handles,
+    path: &std::path::Path,
+    size: u64,
+    name: &str,
+    token: &str,
+    boost: u8,
+) -> Result<grammers_client::media::Uploaded, UiError> {
+    use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+
+    let total_parts = big_file_total_parts(size)?;
+    let path_owned = path.to_path_buf();
+    let file = tauri::async_runtime::spawn_blocking(move || std::fs::File::open(&path_owned))
+        .await
+        .map_err(UiError::internal)?
+        .map_err(|err| UiError::new("UPLOAD_FAILED", err.to_string()))?;
+    let file = std::sync::Arc::new(file);
+    let file_id = generate_random_ids(1)[0];
+    let next_part = std::sync::Arc::new(AtomicI32::new(0));
+    let uploaded_bytes = std::sync::Arc::new(AtomicU64::new(0));
+    let reported_bytes = std::sync::Arc::new(AtomicU64::new(0));
+
+    let worker_count = crate::download::boost_worker_count(boost)
+        .min(total_parts.max(1) as usize)
+        .max(1);
+    let mut set = tokio::task::JoinSet::new();
+
+    for _ in 0..worker_count {
+        let client = handles.client.clone();
+        let ui = handles.ui.clone();
+        let token = token.to_owned();
+        let file = std::sync::Arc::clone(&file);
+        let next_part = std::sync::Arc::clone(&next_part);
+        let uploaded_bytes = std::sync::Arc::clone(&uploaded_bytes);
+        let reported_bytes = std::sync::Arc::clone(&reported_bytes);
+        set.spawn(async move {
+            loop {
+                let part = next_part.fetch_add(1, Ordering::Relaxed);
+                if part >= total_parts {
+                    return Ok::<(), UiError>(());
+                }
+                let offset = (part as u64) * (UPLOAD_PART_SIZE as u64);
+                let part_len = ((size - offset).min(UPLOAD_PART_SIZE as u64)) as usize;
+                let f = std::sync::Arc::clone(&file);
+                let bytes = tauri::async_runtime::spawn_blocking(move || {
+                    read_part_at(&f, offset, part_len)
+                })
+                .await
+                .map_err(UiError::internal)?
+                .map_err(|err| UiError::new("UPLOAD_FAILED", err.to_string()))?;
+                let ok = crate::download::timed(
+                    "upload file part",
+                    crate::download::FILE_CHUNK_TIMEOUT,
+                    async {
+                        client
+                            .invoke(&tl::functions::upload::SaveBigFilePart {
+                                file_id,
+                                file_part: part,
+                                file_total_parts: total_parts,
+                                bytes,
+                            })
+                            .await
+                            .map_err(UiError::from)
+                    },
+                )
+                .await?;
+                if !ok {
+                    return Err(UiError::new(
+                        "UPLOAD_FAILED",
+                        "Telegram rejected uploaded file part",
+                    ));
+                }
+                let total_done =
+                    uploaded_bytes.fetch_add(part_len as u64, Ordering::Relaxed) + part_len as u64;
+                let prev_rep = reported_bytes.load(Ordering::Relaxed);
+                if (total_done.saturating_sub(prev_rep) >= 256 * 1024 || total_done >= size)
+                    && reported_bytes
+                        .compare_exchange(prev_rep, total_done, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    ui.upload_progress(&token, total_done);
+                }
+            }
+        });
+    }
+
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                set.abort_all();
+                while set.join_next().await.is_some() {}
+                return Err(err);
+            }
+            Err(join_err) => {
+                set.abort_all();
+                while set.join_next().await.is_some() {}
+                return Err(UiError::internal(join_err));
+            }
+        }
+    }
+
+    Ok(grammers_client::media::Uploaded::from_raw(
+        tl::enums::InputFile::Big(tl::types::InputFileBig {
+            id: file_id,
+            parts: total_parts,
+            name: name.to_owned(),
+        }),
+    ))
 }
 
 /// Where an upload's bytes come from: the raw IPC body (voice, or a fallback)
 /// or a staged temp file written chunk-by-chunk, so a large file never sits
-/// whole in WebView or Rust memory — `upload_stream` reads it back in chunks.
+/// whole in WebView or Rust memory — `upload_stream` / `upload_staged_parallel`
+/// reads it back in chunks.
 #[derive(Clone, Copy)]
 pub enum UploadSource<'a> {
     Bytes(&'a [u8]),
@@ -1678,12 +2678,16 @@ async fn upload_source(
     name: &str,
     token: &str,
     source: UploadSource<'_>,
+    boost: u8,
 ) -> Result<grammers_client::media::Uploaded, UiError> {
     match source {
         UploadSource::Bytes(bytes) => {
             upload(handles, name, token, std::io::Cursor::new(bytes), bytes.len()).await
         }
         UploadSource::Staged { path, size } => {
+            if size > BIG_FILE_THRESHOLD {
+                return upload_staged_parallel(handles, path, size, name, token, boost).await;
+            }
             let file = tokio::fs::File::open(path)
                 .await
                 .map_err(|err| UiError::new("UPLOAD_FAILED", err.to_string()))?;
@@ -1710,7 +2714,7 @@ pub fn stage_chunk(slot: &str, token: &str, bytes: &[u8], offset: u64) -> Result
     // checked_add: a crafted x-offset header must not wrap past the cap.
     offset
         .checked_add(bytes.len() as u64)
-        .filter(|end| *end <= MAX_SEND_BYTES as u64)
+        .filter(|end| *end <= MAX_SEND_BYTES)
         .ok_or_else(|| UiError::new("FILE_TOO_BIG", "the file is too big"))?;
     let mut file = if offset == 0 {
         // The first chunk (re)creates the file, so a retry that reuses the token
@@ -1876,7 +2880,8 @@ async fn upload_file_inner(
     prune_uploads(tg)?;
     tauri::async_runtime::spawn_blocking(prune_staging);
     let size = source.size();
-    let uploaded = upload_source(&handles, name, token, source).await?;
+    let boost = tg.settings.get().download_boost;
+    let uploaded = upload_source(&handles, name, token, source, boost).await?;
     let key = crate::tg::upload_key(&handles.slot, token);
     {
         let mut waiting = tg
@@ -2050,8 +3055,9 @@ pub async fn send_album(
     items: Vec<AlbumItem>,
     caption: &str,
     reply_to: Option<i32>,
+    topic_id: Option<i32>,
 ) -> Result<Vec<MessageRow>, UiError> {
-    use grammers_client::media::Attribute;
+    crate::forum::validate_optional_topic(peer_id, topic_id)?;
 
     // Validate BEFORE draining the waiting room: a too-long caption must
     // leave the uploads in place so the user can retry with the same tokens
@@ -2089,6 +3095,64 @@ pub async fn send_album(
     job.start_sending();
 
     let random_ids = generate_random_ids(items.len());
+    let rows = send_uploaded_album(
+        tg, &handles, peer, peer_id, &items, uploaded, &caption, &entities, reply_to, topic_id, &random_ids,
+    ).await?;
+    job.mark_done();
+    Ok(rows)
+}
+
+pub(crate) struct StagedAlbumFile {
+    pub item: AlbumItem,
+    pub name: String,
+    pub path: std::path::PathBuf,
+    pub size: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resend_staged_album(
+    tg: &Telegram,
+    handles: &crate::tg::Handles,
+    peer_id: i64,
+    files: Vec<StagedAlbumFile>,
+    caption: &str,
+    reply_to: Option<i32>,
+    topic_id: Option<i32>,
+    random_ids: &[i64],
+) -> Result<Vec<MessageRow>, UiError> {
+    crate::forum::validate_optional_topic(peer_id, topic_id)?;
+    let (caption, entities) = crate::markup::parse(caption.trim());
+    if caption.encode_utf16().count() > 1024 {
+        return Err(UiError::new("CAPTION_TOO_LONG", "the caption is too long"));
+    }
+    let peer = resolve_peer(handles, peer_id).await?;
+    let mut uploads = Vec::with_capacity(files.len());
+    let mut items = Vec::with_capacity(files.len());
+    let boost = tg.settings.get().download_boost;
+    for file in files {
+        let uploaded = upload_source(handles, &file.name, &file.item.token,
+            UploadSource::Staged { path: &file.path, size: file.size }, boost).await?;
+        uploads.push(uploaded);
+        items.push(file.item);
+    }
+    send_uploaded_album(tg, handles, peer, peer_id, &items, uploads, &caption, &entities, reply_to, topic_id, random_ids).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_uploaded_album(
+    tg: &Telegram,
+    handles: &crate::tg::Handles,
+    peer: PeerRef,
+    peer_id: i64,
+    items: &[AlbumItem],
+    uploaded: Vec<grammers_client::media::Uploaded>,
+    caption: &str,
+    entities: &[tl::enums::MessageEntity],
+    reply_to: Option<i32>,
+    topic_id: Option<i32>,
+    random_ids: &[i64],
+) -> Result<Vec<MessageRow>, UiError> {
+    use grammers_client::media::Attribute;
     let mut multi_media = Vec::with_capacity(items.len());
     for (index, ((item, file), random_id)) in items
         .iter()
@@ -2098,7 +3162,7 @@ pub async fn send_album(
     {
         let name = uploaded_name(&file);
         let media = if item.as_photo {
-            raw_uploaded_photo(file)
+            raw_uploaded_photo(file, false)
         } else {
             let attributes = parse_video(&item.video)
                 .map(|(seconds, w, h)| {
@@ -2112,7 +3176,7 @@ pub async fn send_album(
                     .into()]
                 })
                 .unwrap_or_default();
-            raw_uploaded_document(file, mime_for_name(&name), attributes)
+            raw_uploaded_document(file, mime_for_name(&name), attributes, false)
         };
         // Match grammers' album preparation: uploaded media is first turned
         // into a server-side reference, then SendMultiMedia carries that
@@ -2127,8 +3191,8 @@ pub async fn send_album(
             tl::types::InputSingleMedia {
                 media,
                 random_id,
-                message: if index == 0 { caption.clone() } else { String::new() },
-                entities: (index == 0 && !entities.is_empty()).then(|| entities.clone()),
+                message: if index == 0 { caption.to_owned() } else { String::new() },
+                entities: (index == 0 && !entities.is_empty()).then(|| entities.to_vec()),
             }
             .into(),
         );
@@ -2139,7 +3203,7 @@ pub async fn send_album(
         background: false,
         clear_draft: false,
         peer: (&peer).into(),
-        reply_to: reply_to.map(input_reply_to),
+        reply_to: crate::forum::topic_reply_to(topic_id, reply_to),
         multi_media,
         schedule_date: None,
         send_as: None,
@@ -2151,19 +3215,29 @@ pub async fn send_album(
         allow_paid_floodskip: false,
         allow_paid_stars: None,
     };
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
     let response = invoke_accepted(
         || handles.client.invoke(&request),
-        || schedule_send_offline(tg, &handles),
+        || schedule_send_offline(tg, handles),
     )
     .await?;
-    job.mark_done();
-    let ids = match classify_send_response(response, &random_ids) {
+    let ids = match classify_send_response(response, random_ids) {
         SendEcho::Ids(ids) => ids,
         SendEcho::Short(short) => vec![short.id],
         SendEcho::Pending => Vec::new(),
     };
-    let rows = fetch_message_rows(&handles, peer, &ids, peer_id).await;
-    cache_sent_rows(&handles, &rows);
+    let rows = fetch_message_rows(handles, peer, &ids, peer_id).await;
+    cache_sent_rows(handles, &rows);
+    crate::chats::maybe_mark_read_after_send(
+        tg,
+        handles,
+        peer_id,
+        topic_id,
+        rows.last().map(|r| r.id),
+    )
+    .await;
     Ok(rows)
 }
 
@@ -2176,7 +3250,21 @@ pub async fn send_voice(
     peer_id: i64,
     reply_to: Option<i32>,
     bytes: &[u8],
+    topic_id: Option<i32>,
 ) -> Result<MessageRow, UiError> {
+    send_voice_with_replay(tg, slot, peer_id, reply_to, bytes, topic_id, None).await
+}
+
+pub(crate) async fn send_voice_with_replay(
+    tg: &Telegram,
+    slot: &str,
+    peer_id: i64,
+    reply_to: Option<i32>,
+    bytes: &[u8],
+    topic_id: Option<i32>,
+    replay: Option<crate::outbox::Replay>,
+) -> Result<MessageRow, UiError> {
+    crate::forum::validate_optional_topic(peer_id, topic_id)?;
     if bytes.is_empty() {
         return Err(UiError::new("VOICE_EMPTY", "the recording is empty"));
     }
@@ -2184,14 +3272,18 @@ pub async fn send_voice(
     // window supplies the slot it captured before Blob.arrayBuffer(), so the
     // whole frontend/backend await chain stays on that one account.
     let handles = tg.handles_for(slot).await?;
+    crate::outbox::check_replay(tg, &handles, replay)?;
     // The transcode is CPU-bound and must not block a tokio worker. The
     // recording is copied into the blocking task because spawn_blocking
     // needs 'static — recordings are a few MB at most, so unlike file
     // uploads this copy is cheap.
     let recording = bytes.to_vec();
-    let converted = tauri::async_runtime::spawn_blocking(move || crate::voice::convert(recording))
-        .await
-        .map_err(UiError::internal)??;
+    let bitrate_kbps = tg.settings.get().voice_bitrate_kbps;
+    let converted = tauri::async_runtime::spawn_blocking(move || {
+        crate::voice::convert_with_bitrate(recording, bitrate_kbps)
+    })
+    .await
+    .map_err(UiError::internal)??;
     let peer = resolve_peer(&handles, peer_id).await?;
     let uploaded = upload(
         &handles,
@@ -2215,19 +3307,20 @@ pub async fn send_voice(
         uploaded.clone(),
         "audio/ogg".to_owned(),
         vec![voice_attribute(Some(converted.waveform.clone())).into()],
+        false,
     );
     let message = grammers_client::message::InputMessage::new()
         .reply_to(reply_to)
         .mime_type("audio/ogg")
         .document(uploaded)
         .attribute(voice_attribute(Some(converted.waveform)));
-    let random_id = generate_random_ids(1)[0];
+    let random_id = replay.map_or_else(|| generate_random_ids(1)[0], |replay| replay.random_id);
     let request = tl::functions::messages::SendMedia {
         silent: false,
         background: false,
         clear_draft: false,
         peer: (&peer).into(),
-        reply_to: reply_to.map(input_reply_to),
+        reply_to: crate::forum::topic_reply_to(topic_id, reply_to),
         media: raw_media,
         message: String::new(),
         random_id,
@@ -2245,6 +3338,7 @@ pub async fn send_voice(
         allow_paid_stars: None,
         suggested_post: None,
     };
+    crate::outbox::check_replay(tg, &handles, replay)?;
     let response = invoke_accepted(
         || handles.client.invoke(&request),
         || schedule_send_offline(tg, &handles),
@@ -2267,7 +3361,201 @@ pub async fn send_voice(
     )
     .await;
     cache_sent_rows(&handles, std::slice::from_ref(&row));
+    crate::chats::maybe_mark_read_after_send(tg, &handles, peer_id, topic_id, Some(row.id)).await;
     Ok(row)
+}
+
+fn channel_of(peer: &PeerRef) -> Option<tl::enums::InputChannel> {
+    let input: tl::enums::InputPeer = peer.into();
+    match input {
+        tl::enums::InputPeer::Channel(c) => Some(
+            tl::types::InputChannel {
+                channel_id: c.channel_id,
+                access_hash: c.access_hash,
+            }
+            .into(),
+        ),
+        _ => None,
+    }
+}
+
+fn full_ban_rights(banned: bool, until_date: i32) -> tl::enums::ChatBannedRights {
+    tl::types::ChatBannedRights {
+        view_messages: banned,
+        send_messages: banned,
+        send_media: banned,
+        send_stickers: banned,
+        send_gifs: banned,
+        send_games: banned,
+        send_inline: banned,
+        embed_links: banned,
+        send_polls: banned,
+        change_info: banned,
+        invite_users: banned,
+        pin_messages: banned,
+        manage_topics: banned,
+        send_photos: banned,
+        send_videos: banned,
+        send_roundvideos: banned,
+        send_audios: banned,
+        send_voices: banned,
+        send_docs: banned,
+        send_plain: banned,
+        edit_rank: banned,
+        send_reactions: banned,
+        manage_linked_peers: banned,
+        until_date,
+    }
+    .into()
+}
+
+pub async fn ban_member(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    user_id: i64,
+    banned: bool,
+) -> Result<(), UiError> {
+    let handles = handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let participant_ref = resolve_peer(&handles, user_id).await?;
+    let tl_peer: tl::enums::InputPeer = (&peer).into();
+    let tl_participant: tl::enums::InputPeer = (&participant_ref).into();
+    if let Some(channel) = channel_of(&peer) {
+        handles
+            .client
+            .invoke(&tl::functions::channels::EditBanned {
+                channel,
+                participant: tl_participant,
+                banned_rights: full_ban_rights(banned, 0),
+            })
+            .await?;
+        Ok(())
+    } else if banned {
+        if let (tl::enums::InputPeer::Chat(chat), tl::enums::InputPeer::User(u)) =
+            (tl_peer, tl_participant)
+        {
+            handles
+                .client
+                .invoke(&tl::functions::messages::DeleteChatUser {
+                    revoke_history: false,
+                    chat_id: chat.chat_id,
+                    user_id: tl::types::InputUser {
+                        user_id: u.user_id,
+                        access_hash: u.access_hash,
+                    }
+                    .into(),
+                })
+                .await?;
+            return Ok(());
+        }
+        Err(UiError::new("ADMIN_UNSUPPORTED", "действие доступно только в группах"))
+    } else {
+        Err(UiError::new("ADMIN_UNSUPPORTED", "разбан доступен только в супергруппах и каналах"))
+    }
+}
+
+pub async fn restrict_member(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    user_id: i64,
+    until_date: i32,
+) -> Result<(), UiError> {
+    let handles = handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let channel = channel_of(&peer)
+        .ok_or_else(|| UiError::new("ADMIN_UNSUPPORTED", "ограничения доступны в супергруппах и каналах"))?;
+    let participant: tl::enums::InputPeer = (&resolve_peer(&handles, user_id).await?).into();
+    let mut rights = full_ban_rights(true, until_date);
+    let tl::enums::ChatBannedRights::Rights(ref mut r) = rights;
+    r.view_messages = false;
+    r.change_info = false;
+    r.invite_users = false;
+    r.pin_messages = false;
+    r.manage_topics = false;
+    r.edit_rank = false;
+    r.manage_linked_peers = false;
+    handles
+        .client
+        .invoke(&tl::functions::channels::EditBanned {
+            channel,
+            participant,
+            banned_rights: rights,
+        })
+        .await?;
+    Ok(())
+}
+
+pub async fn kick_member(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    user_id: i64,
+) -> Result<(), UiError> {
+    let handles = handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let participant_ref = resolve_peer(&handles, user_id).await?;
+    let tl_peer: tl::enums::InputPeer = (&peer).into();
+    let tl_participant: tl::enums::InputPeer = (&participant_ref).into();
+    if let Some(channel) = channel_of(&peer) {
+        handles
+            .client
+            .invoke(&tl::functions::channels::EditBanned {
+                channel: channel.clone(),
+                participant: tl_participant.clone(),
+                banned_rights: full_ban_rights(true, 0),
+            })
+            .await?;
+        handles
+            .client
+            .invoke(&tl::functions::channels::EditBanned {
+                channel,
+                participant: tl_participant,
+                banned_rights: full_ban_rights(false, 0),
+            })
+            .await?;
+        Ok(())
+    } else if let (tl::enums::InputPeer::Chat(chat), tl::enums::InputPeer::User(u)) =
+        (tl_peer, tl_participant)
+    {
+        handles
+            .client
+            .invoke(&tl::functions::messages::DeleteChatUser {
+                revoke_history: false,
+                chat_id: chat.chat_id,
+                user_id: tl::types::InputUser {
+                    user_id: u.user_id,
+                    access_hash: u.access_hash,
+                }
+                .into(),
+            })
+            .await?;
+        Ok(())
+    } else {
+        Err(UiError::new(
+            "ADMIN_UNSUPPORTED",
+            "действие доступно только в группах",
+        ))
+    }
+}
+
+pub async fn delete_user_messages(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    user_id: i64,
+) -> Result<(), UiError> {
+    let handles = handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let channel = channel_of(&peer)
+        .ok_or_else(|| UiError::new("ADMIN_UNSUPPORTED", "удаление сообщений участника доступно в супергруппах"))?;
+    let participant: tl::enums::InputPeer = (&resolve_peer(&handles, user_id).await?).into();
+    handles
+        .client
+        .invoke(&tl::functions::channels::DeleteParticipantHistory { channel, participant })
+        .await?;
+    Ok(())
 }
 
 /// "seconds,width,height" of a video, as the window measured them.
@@ -2376,13 +3664,17 @@ pub async fn search_people(tg: &Telegram, slot: Option<&str>, query: &str, limit
         }
     }
     for chat in found.chats {
-        let (pid, kind, title) = match chat {
-            tl::enums::Chat::Chat(c) => (PeerId::chat(c.id), "group", c.title),
-            tl::enums::Chat::Channel(c) => (PeerId::channel(c.id), "channel", c.title),
+        let (pid, kind, title, photo) = match chat {
+            tl::enums::Chat::Chat(c) => (PeerId::chat(c.id), "group", c.title, c.photo),
+            tl::enums::Chat::Channel(c) => (PeerId::channel(c.id), "channel", c.title, c.photo),
             _ => continue,
         };
         let Some(pid) = pid else { continue };
-        out.push(FoundChat { id: chats::dialog_id(pid), kind: kind.to_owned(), title, photo_id: None });
+        let photo_id = match photo {
+            tl::enums::ChatPhoto::Photo(p) => Some(p.photo_id.to_string()),
+            _ => None,
+        };
+        out.push(FoundChat { id: chats::dialog_id(pid), kind: kind.to_owned(), title, photo_id });
     }
     out.truncate(limit as usize);
     Ok(out)
@@ -2648,6 +3940,14 @@ pub async fn reorder_folders(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn upload_io_preserves_network_errors_for_the_outbox() {
+        let interruption = grammers_client::InvocationError::Io(std::io::Error::other("connection lost"));
+        let rpc = super::upload_stream_error(std::io::Error::other(interruption));
+        let file = super::upload_stream_error(std::io::Error::other("local read failed"));
+        assert_eq!(rpc.code, "NETWORK");
+        assert_eq!(file.code, "UPLOAD_FAILED");
+    }
     use super::{
         AlbumItem, AlbumJobGuard, AlbumJobState, SendEcho, WaitingUploadMeta, accepted_pending_row,
         archive, cache_sent_rows_with, classify_send_response, clear_history, clear_history_until_done,
@@ -3048,6 +4348,7 @@ mod tests {
                 h: 480,
             }
             .into()],
+            false,
         );
         let tl::enums::InputMedia::UploadedDocument(document) = media else {
             panic!("expected an uploaded document");
@@ -3188,7 +4489,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
-        let forward_err = forward(&tg, Some("../x"), 1, &[1], 2, false)
+        let forward_err = forward(&tg, Some("../x"), 1, &[1], 2, false, None)
             .await
             .expect_err("forward must use handles_for for an explicit slot");
         assert_eq!(forward_err.code, "SLOT_INVALID");
@@ -3221,11 +4522,11 @@ mod tests {
         assert_eq!(mark_unread_err.code, "SLOT_INVALID");
         let archive_err = archive(&tg, Some(bad), 1, true).await.expect_err("archive must validate the slot");
         assert_eq!(archive_err.code, "SLOT_INVALID");
-        let typing_err = set_typing(&tg, Some(bad), 1).await.expect_err("set_typing must validate the slot");
+        let typing_err = set_typing(&tg, Some(bad), 1, None).await.expect_err("set_typing must validate the slot");
         assert_eq!(typing_err.code, "SLOT_INVALID");
         let react_err = react(&tg, Some(bad), 1, 1, "👍").await.expect_err("react must validate the slot");
         assert_eq!(react_err.code, "SLOT_INVALID");
-        let delete_err = delete_messages(&tg, Some(bad), 1, &[1], false).await.expect_err("delete_messages must validate the slot");
+        let delete_err = delete_messages(&tg, Some(bad), 1, &[1], false, None).await.expect_err("delete_messages must validate the slot");
         assert_eq!(delete_err.code, "SLOT_INVALID");
         let pin_err = pin_message(&tg, Some(bad), 1, 1, true).await.expect_err("pin_message must validate the slot");
         assert_eq!(pin_err.code, "SLOT_INVALID");
@@ -3273,9 +4574,12 @@ mod tests {
             name: "x.txt".to_owned(),
             caption: "**a**".repeat(300),
             reply_to: None,
+            topic_id: None,
             as_photo: false,
             token: "caption".to_owned(),
             video: None,
+            silent: false,
+            schedule_date: None,
         };
         let err = send_file(&tg, "0", file, b"x")
             .await
@@ -3295,7 +4599,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kyus-voice-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
-        let err = send_voice(&tg, "0", 1, None, &[])
+        let err = send_voice(&tg, "0", 1, None, &[], None)
             .await
             .expect_err("empty bytes are rejected");
         assert_eq!(err.code, "VOICE_EMPTY");
@@ -3312,7 +4616,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kyus-voice-slot-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
-        let err = send_voice(&tg, "missing", 1, None, b"not an opus recording")
+        let err = send_voice(&tg, "missing", 1, None, b"not an opus recording", None)
             .await
             .expect_err("the unavailable account is rejected");
         assert_eq!(err.code, "NOT_AUTHORIZED");
@@ -3568,5 +4872,124 @@ mod tests {
             super::build_dialog_filters_order(&[0, 1, 5, 2, 5, 3, -4]),
             vec![0, 5, 2, 3]
         );
+    }
+
+    #[test]
+    fn read_part_at_reads_exact_multi_part_slices() {
+        let dir = std::env::temp_dir().join(format!("kyus-read-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blob.bin");
+        let payload: Vec<u8> = (0u8..=255).cycle().take(700_000).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let file = std::fs::File::open(&path).unwrap();
+        let first = super::read_part_at(&file, 0, super::UPLOAD_PART_SIZE).unwrap();
+        let second_len = payload.len() - super::UPLOAD_PART_SIZE;
+        let second = super::read_part_at(&file, super::UPLOAD_PART_SIZE as u64, second_len).unwrap();
+
+        assert_eq!(first.as_slice(), &payload[..super::UPLOAD_PART_SIZE]);
+        assert_eq!(second.as_slice(), &payload[super::UPLOAD_PART_SIZE..]);
+
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn big_file_part_count_bounds_2gib() {
+        assert_eq!(super::big_file_total_parts(0).unwrap_err().code, "FILE_EMPTY");
+        assert_eq!(super::big_file_total_parts(super::MAX_SEND_BYTES).unwrap(), 4096);
+        assert_eq!(
+            super::big_file_total_parts(super::MAX_SEND_BYTES + 1).unwrap_err().code,
+            "FILE_TOO_BIG"
+        );
+    }
+
+    #[test]
+    fn validate_poll_input_enforces_bounds_and_quiz_answer() {
+        assert_eq!(
+            super::validate_poll_input("   ", &["a".into(), "b".into()], false, None)
+                .unwrap_err()
+                .code,
+            "POLL_INVALID"
+        );
+        assert_eq!(
+            super::validate_poll_input("Q?", &["only one".into()], false, None)
+                .unwrap_err()
+                .code,
+            "POLL_INVALID"
+        );
+        assert_eq!(
+            super::validate_poll_input("Q?", &["a".into(), "b".into()], true, Some(5))
+                .unwrap_err()
+                .code,
+            "POLL_INVALID"
+        );
+        let (q, opts, mapped) = super::validate_poll_input(
+            "  Favorite? ",
+            &["  ".into(), " Rust ".into(), "  ".into(), " Go ".into()],
+            true,
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(q, "Favorite?");
+        assert_eq!(opts, vec!["Rust", "Go"]);
+        assert_eq!(mapped, Some(0));
+        assert_eq!(
+            super::validate_poll_input("Q?", &["  ".into(), "Rust".into(), "Go".into()], true, Some(0))
+                .unwrap_err()
+                .code,
+            "POLL_INVALID"
+        );
+    }
+
+    #[test]
+    fn refresh_deleted_dialog_preview_updates_fallback_text_and_sender() {
+        let db = crate::store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let d = crate::store::chats::DialogRow {
+            id: 77,
+            kind: "group".into(),
+            title: "Group".into(),
+            last_text: "deleted msg".into(),
+            last_date: 200,
+            last_outgoing: false,
+            last_id: 2,
+            last_sender_id: Some(901),
+            last_reply_to_id: None,
+            last_reply_sender_id: None,
+            unread: 0,
+            pinned: false,
+            local_pin_order: 0,
+            archived: false,
+            photo_id: None,
+            read_outbox: 0,
+            unread_reactions: 0,
+            muted: false,
+            contact: false,
+            bot: false,
+            presence: None,
+        };
+        crate::store::chats::save_dialogs(&mut conn, 0, &[d], false).unwrap();
+        let mut prev = super::accepted_pending_row(77, 1, String::new(), None);
+        prev.id = 1;
+        prev.sender_id = Some(555);
+        prev.date = 150;
+        prev.kind = "photo".into();
+        prev.outgoing = false;
+        let mut deleted_latest = super::accepted_pending_row(77, 2, "deleted msg".into(), None);
+        deleted_latest.id = 2;
+        deleted_latest.sender_id = Some(901);
+        deleted_latest.date = 200;
+        deleted_latest.outgoing = false;
+        crate::store::chats::save_messages(&mut conn, &[prev, deleted_latest]).unwrap();
+        conn.execute("UPDATE messages SET deleted = 1 WHERE peer_id = 77 AND id = 2", [])
+            .unwrap();
+
+        super::refresh_deleted_dialog_preview(&conn, 77, &[2]).unwrap();
+        let dialogs = crate::store::chats::load_dialogs(&conn).unwrap();
+        assert_eq!(dialogs[0].last_id, 1);
+        assert_eq!(dialogs[0].last_text, "Фото");
+        assert_eq!(dialogs[0].last_sender_id, Some(555));
     }
 }

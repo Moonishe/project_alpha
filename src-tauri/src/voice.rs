@@ -147,11 +147,13 @@ struct VoiceEncoder {
 }
 
 impl VoiceEncoder {
-    fn new() -> Result<Self, String> {
+    fn with_bitrate(bit_rate: i32) -> Result<Self, String> {
         let mut encoder =
             opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)
                 .map_err(|e| e.to_string())?;
-        encoder.set_bitrate(opus::Bitrate::Bits(BIT_RATE)).map_err(|e| e.to_string())?;
+        encoder
+            .set_bitrate(opus::Bitrate::Bits(bit_rate.clamp(16_000, 64_000)))
+            .map_err(|e| e.to_string())?;
         let pre_skip = encoder.get_lookahead().map_err(|e| e.to_string())? as u32;
         Ok(Self { encoder, pre_skip, frame: [0.0; FRAME], filled: 0, granule: 0, finished: false, pending: None })
     }
@@ -301,10 +303,15 @@ impl Resampler {
 /// voice format. Returns `VOICE_CONVERT_FAILED` for anything it cannot
 /// transcode; the UI maps that to a generic "voice unavailable".
 pub fn convert(input: Vec<u8>) -> Result<ConvertedVoice, UiError> {
-    convert_inner(input).map_err(|message| UiError::new("VOICE_CONVERT_FAILED", message))
+    convert_with_bitrate(input, 32)
 }
 
-fn convert_inner(input: Vec<u8>) -> Result<ConvertedVoice, String> {
+pub fn convert_with_bitrate(input: Vec<u8>, bitrate_kbps: u16) -> Result<ConvertedVoice, UiError> {
+    let bps = i32::from(bitrate_kbps.clamp(16, 64)) * 1000;
+    convert_inner(input, bps).map_err(|message| UiError::new("VOICE_CONVERT_FAILED", message))
+}
+
+fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String> {
     // Symphonia's stream type owns a 'static source. Taking the input by value
     // moves the caller's buffer straight into the cursor — no second copy.
     let mss = MediaSourceStream::new(Box::new(Cursor::new(input)), Default::default());
@@ -340,7 +347,7 @@ fn convert_inner(input: Vec<u8>) -> Result<ConvertedVoice, String> {
     // at the source rate, then resample (or pass) to 48 kHz.
     let mut decoded = [0.0f32; MAX_DECODED];
     let mut resampled = [0.0f32; MAX_DECODED];
-    let mut encoder = VoiceEncoder::new()?;
+    let mut encoder = VoiceEncoder::with_bitrate(bit_rate)?;
     let mut resampler = Resampler::new(src_rate);
 
     let mut ogg = Vec::new();

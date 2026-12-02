@@ -211,6 +211,8 @@ pub async fn copy_deleted_media(
     downloads: &Arc<Semaphore>,
     peer_id: i64,
     message_ids: &[i32],
+    block_dangerous_auto_download: bool,
+    block_archive_auto_download: bool,
 ) -> Vec<PreservedMedia> {
     // The local pass copies whole cached files and locks SQLite: blocking disk
 // I/O must not run on the async workers that also serve updates/IPC.
@@ -294,8 +296,18 @@ pub async fn copy_deleted_media(
             let cache_dir = cache_dir.to_path_buf();
             tasks.spawn(async move {
                 let _permit = permit;
-                let result =
-                    preserve_message(&client, &cache_dir, &db, peer, peer_id, id, message).await;
+                let result = preserve_message(
+                    &client,
+                    &cache_dir,
+                    &db,
+                    peer,
+                    peer_id,
+                    id,
+                    message,
+                    block_dangerous_auto_download,
+                    block_archive_auto_download,
+                )
+                .await;
                 (id, result)
             });
         }
@@ -347,6 +359,8 @@ async fn preserve_message(
     peer_id: i64,
     id: i32,
     message: grammers_client::message::Message,
+    block_dangerous_auto_download: bool,
+    block_archive_auto_download: bool,
 ) -> Result<Option<PreservedMedia>, UiError> {
     // The local pass already tried the cache; re-check cheaply in case a file
     // appeared, then fall back to the (already fetched) message's media.
@@ -358,6 +372,13 @@ async fn preserve_message(
     if !matches!(
         info.kind,
         "photo" | "video" | "voice" | "audio" | "sticker" | "gif" | "round"
+    ) {
+        return Ok(None);
+    }
+    if crate::download::is_auto_download_blocked(
+        &info.file_name,
+        block_dangerous_auto_download,
+        block_archive_auto_download,
     ) {
         return Ok(None);
     }

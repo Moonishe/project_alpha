@@ -37,30 +37,47 @@ fn path(dir: &Path) -> PathBuf {
     dir.join(FILE_NAME)
 }
 
-/// Returns the keys to use: the user's saved ones, or the built-in defaults
-/// when no config.json exists. The defaults are Telegram Desktop's public
-/// keys (api_id=2040), so a fresh install shows the QR code immediately
-/// without asking for keys.
-pub fn load_keys(dir: &Path) -> Option<ApiKeys> {
+#[derive(Clone, PartialEq, Eq)]
+pub enum LoadedKeys {
+    Found(ApiKeys),
+    Missing,
+    Corrupt,
+}
+
+/// Inspects `config.json`, distinguishing "absent" from "unreadable or corrupt"
+/// so a broken custom config does not silently swap the user's API keys for the
+/// built-in Telegram Desktop ones.
+pub fn load_keys_status(dir: &Path) -> LoadedKeys {
     let raw = match fs::read(path(dir)) {
         Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return LoadedKeys::Missing,
         Err(err) => {
-            // Not "no file": a broken config must not silently swap the user's
-            // keys for the built-in Telegram Desktop ones.
-            tracing::warn!("config.json cannot be read ({err}); using built-in keys");
-            return None;
+            tracing::warn!("config.json cannot be read ({err}); refusing built-in key fallback");
+            return LoadedKeys::Corrupt;
         }
     };
     let file: ConfigFile = match serde_json::from_slice(&raw) {
         Ok(file) => file,
         Err(err) => {
-            tracing::warn!("config.json is corrupt ({err}); using built-in keys");
-            return None;
+            tracing::warn!("config.json is corrupt ({err}); refusing built-in key fallback");
+            return LoadedKeys::Corrupt;
         }
     };
-    file.keys
-        .and_then(|keys| ApiKeys::parse(keys.api_id, &keys.api_hash))
+    match file.keys {
+        Some(keys) => match ApiKeys::parse(keys.api_id, &keys.api_hash) {
+            Some(parsed) => LoadedKeys::Found(parsed),
+            None => LoadedKeys::Corrupt,
+        },
+        None => LoadedKeys::Missing,
+    }
+}
+
+/// Returns the user's saved keys when present and valid.
+pub fn load_keys(dir: &Path) -> Option<ApiKeys> {
+    match load_keys_status(dir) {
+        LoadedKeys::Found(keys) => Some(keys),
+        LoadedKeys::Missing | LoadedKeys::Corrupt => None,
+    }
 }
 
 /// Built-in keys used when the user has not supplied their own. These are the

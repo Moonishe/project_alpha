@@ -20,10 +20,12 @@ use tokio::time::sleep;
 
 use crate::chats::{self, PeerSummary};
 use crate::media_copy;
+use crate::moderation::{self, BlockList, BlockedPeersSnapshot};
 use crate::settings::Settings;
 use crate::store::Db;
 use crate::store::session::{SqliteSession, write_update_state_in_tx};
 use crate::store::chats::{self as cache, MessageRow, Presence};
+use crate::welcome::{self, EphemeralChatMessage};
 
 /// Updates arriving within this window travel to the window as one batch,
 /// so a burst costs one IPC hop and one redraw.
@@ -65,9 +67,33 @@ pub enum UiEvent {
         message: MessageRow,
         /// Enough to show a chat that is not in the list yet.
         peer: PeerSummary,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        topic_id: Option<i32>,
+        /// Local visibility projection. The full message still goes to history.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        hidden_by_block_list: Option<bool>,
     },
     Edited {
         message: MessageRow,
+    },
+    BlockedPeers {
+        peers: Vec<i64>,
+        revision: u64,
+        ready: bool,
+    },
+    EphemeralMessage {
+        message: EphemeralChatMessage,
+        edited: bool,
+    },
+    EphemeralMessagesDeleted {
+        peer_id: i64,
+        ids: Vec<i32>,
+    },
+    ForumTopicsChanged {
+        peer_id: i64,
+        topic_ids: Vec<i32>,
     },
     /// `peer_id` is only known for channels and supergroups.
     Deleted {
@@ -76,6 +102,11 @@ pub enum UiEvent {
     },
     Connection {
         online: bool,
+    },
+    OutgoingQueue {
+        peer_id: i64,
+        messages: Vec<MessageRow>,
+        topic_id: Option<i32>,
     },
     /// The other side read own messages in `peer_id` up to `max_id`.
     ReadOutbox {
@@ -100,6 +131,9 @@ pub enum UiEvent {
     Typing {
         peer_id: i64,
         user_id: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        topic_id: Option<i32>,
         // Closed value set: see `typing_action` below.
         #[ts(type = "\"typing\" | \"cancel\" | \"voice\" | \"round\" | \"video\" | \"photo\" | \"file\" | \"sticker\"")]
         action: &'static str,
@@ -161,6 +195,9 @@ pub struct UiSink {
     /// the cache and the backend notifications still process everything.
     /// Defaults to true: a sink without a manager (tests) behaves as active.
     window_active: std::sync::atomic::AtomicBool,
+    security: std::sync::OnceLock<Arc<crate::security::SecurityStore>>,
+    settings: std::sync::OnceLock<Arc<crate::settings::Settings>>,
+    pub(crate) block_list: BlockList,
 }
 
 /// How many accounts are registered right now. Notification titles carry
@@ -184,7 +221,18 @@ impl UiSink {
             app: std::sync::OnceLock::new(),
             active_chat: std::sync::atomic::AtomicI64::new(0),
             window_active: std::sync::atomic::AtomicBool::new(true),
+            security: std::sync::OnceLock::new(),
+            settings: std::sync::OnceLock::new(),
+            block_list: BlockList::default(),
         }
+    }
+
+    pub fn set_security(&self, security: Arc<crate::security::SecurityStore>) {
+        let _ = self.security.set(security);
+    }
+
+    pub fn set_settings(&self, settings: Arc<crate::settings::Settings>) {
+        let _ = self.settings.set(settings);
     }
 
     /// The manager marks exactly the shown account's sink active; the rest
@@ -213,6 +261,11 @@ impl UiSink {
         if message.outgoing {
             return;
         }
+        if let Some(sec) = self.security.get() {
+            if sec.should_hide_notifications(&self.account) {
+                return;
+            }
+        }
         let Some(app) = self.app.get() else { return };
         let looking = app.get_webview_window("main").is_some_and(|window| {
             window.is_focused().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
@@ -233,9 +286,16 @@ impl UiSink {
         }
         #[cfg(windows)]
         crate::tray::pulse(app);
+        let is_spoiler_chat = self
+            .settings
+            .get()
+            .map(|s| s.privacy_for(&self.account).spoiler_chat_ids.contains(&message.peer_id))
+            .unwrap_or(false);
         // Updates do not always carry the chat's details; the list has its
         // name, and in a private chat the sender is the chat.
-        let mut title = if peer.kind == "saved" {
+        let mut title = if is_spoiler_chat {
+            "Скрытый чат".to_owned()
+        } else if peer.kind == "saved" {
             "Избранное".to_owned()
         } else if !peer.title.is_empty() {
             peer.title.clone()
@@ -250,13 +310,19 @@ impl UiSink {
         if ACCOUNTS.load(std::sync::atomic::Ordering::Relaxed) > 1 {
             title = format!("{} · {title}", self.name);
         }
-        let text = notification_text(message);
-        let in_group = peer.kind == "group" || (peer.kind.is_empty() && message.peer_id < 0);
-        let body = if in_group && !sender.is_empty() && sender != title {
-            format!("{sender}: {text}")
+        let body = if is_spoiler_chat {
+            "Новое сообщение".to_owned()
         } else {
-            text
+            let text = notification_text(message);
+            let in_group = peer.kind == "group" || (peer.kind.is_empty() && message.peer_id < 0);
+            if in_group && !sender.is_empty() && sender != title {
+                format!("{sender}: {text}")
+            } else {
+                text
+            }
         };
+        let title = sanitize_notification_text(&title);
+        let body = sanitize_notification_text(&body);
         let _ = app.notification().builder().title(title).body(body).show();
     }
 
@@ -284,6 +350,12 @@ impl UiSink {
         if !self.window_active.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
+        let Ok(mut slot) = self.channel.lock() else {
+            return;
+        };
+        if slot.is_none() {
+            return;
+        }
         // The account tag travels with every event, so the window can tell
         // its own chats from another account's.
         let batch: Vec<UiEventEnvelope> = events
@@ -293,9 +365,6 @@ impl UiSink {
                 event,
             })
             .collect();
-        let Ok(mut slot) = self.channel.lock() else {
-            return;
-        };
         // A failed send means the window is gone: stop trying until it returns.
         if slot.as_ref().is_some_and(|channel| channel.send(batch).is_err()) {
             *slot = None;
@@ -357,6 +426,8 @@ pub async fn run(
     let mut online_state = true;
     let mut backoff = Duration::from_secs(1);
     let mut stashed = None;
+    let mut refresh_block_list = true;
+    let mut next_block_refresh = tokio::time::Instant::now();
     loop {
         let next_item = match stashed.take() {
             Some(item) => Some(item),
@@ -389,21 +460,26 @@ pub async fn run(
         let mut events = Vec::new();
         let mut ops = Vec::new();
         let mut media = Vec::new();
+        let mut block_changes = Vec::new();
+        let mut batch_updates = 1usize;
         if !online_state {
             online_state = true;
             online.store(true, Ordering::Relaxed);
+            refresh_block_list = true;
+            next_block_refresh = tokio::time::Instant::now();
             events.push(UiEvent::Connection { online: true });
         }
-        events.extend(apply(&mut ops, &mut media, first, &settings, self_id));
+        events.extend(apply(&mut ops, &mut media, &mut block_changes, first, &settings, &ui.account, self_id));
         // Gather whatever else arrives within one anchored BATCH_WINDOW without
         // ever cancelling `stream.next_raw()` mid-RPC.
         let deadline = tokio::time::Instant::now() + BATCH_WINDOW;
-        while events.len() + ops.len() < MAX_BATCH {
+        while batch_updates < MAX_BATCH {
             match tokio::time::timeout_at(deadline, raw_rx.recv()).await {
                 Ok(Some(Ok((raw, state, peers)))) => {
+                    batch_updates += 1;
                     watermark.observe(&state);
                     let update = Update::from_raw(&client, raw, state, peers);
-                    events.extend(apply(&mut ops, &mut media, update, &settings, self_id));
+                    events.extend(apply(&mut ops, &mut media, &mut block_changes, update, &settings, &ui.account, self_id));
                 }
                 Ok(Some(Err(err))) => {
                     stashed = Some(Err(err));
@@ -486,6 +562,24 @@ pub async fn run(
         );
         // Notifications also wait for durability: a rolled-back message
         // must not ring as if it had been stored.
+        let mut block_snapshot = apply_block_changes(&ui.block_list, block_changes);
+        let privacy = settings.get();
+        if privacy.hide_blocked_messages && refresh_block_list && tokio::time::Instant::now() >= next_block_refresh {
+            next_block_refresh = tokio::time::Instant::now() + Duration::from_secs(30);
+            if let Ok(Ok(snapshot)) = tokio::time::timeout(
+                Duration::from_secs(3), ui.block_list.refresh(&client, true),
+            ).await {
+                block_snapshot = Some(snapshot);
+                refresh_block_list = false;
+            }
+        }
+        if let Some(snapshot) = block_snapshot {
+            // The window applies the same list before projecting this batch's messages.
+            events.insert(0, snapshot.into());
+        }
+        if privacy.hide_blocked_messages {
+            classify_blocked_messages(&ui.block_list, &db, &mut events, privacy.hide_blocked_replies);
+        }
         notify_new(&ui, &db, &events);
         // Messages arriving, being read or deleted move the unread count.
         let unread_moved = events.iter().any(changed_unread);
@@ -602,31 +696,41 @@ fn coalesce_ops(ops: Vec<CacheOp>) -> Vec<CacheOp> {
         }
         deduped.push(op);
     }
-    // Pass 2 — adjacent coalescing (bumps sum; disjoint-id Saves merge).
+    // Pass 2 — contiguous Save/BumpUnread coalescing.
+    // `Save` writes `messages` + `dialogs.last_*` and `BumpUnread` updates only
+    // `dialogs.unread`, so they commute across a contiguous Save/BumpUnread run:
+    // alternating `[Save, BumpUnread, Save, BumpUnread]` coalesces into one
+    // disjoint `Save` plus one summed `BumpUnread` per peer.
     let mut merged: Vec<CacheOp> = Vec::with_capacity(deduped.len());
-    // Keys of the TRAILING Save op's accumulated rows, kept in step as Saves
-    // merge so a run of N Saves stays O(total rows) instead of rebuilding a
-    // HashSet of every accumulated row per comparison.
+    // Index and accumulated `(peer_id, id)` keys of the active `Save` op in the
+    // current contiguous `Save`/`BumpUnread` run, kept in step as `Save`s merge
+    // so a run of N Saves stays O(total rows).
+    let mut active_save_idx: Option<usize> = None;
     let mut save_keys: std::collections::HashSet<(i64, i32)> =
         std::collections::HashSet::new();
+    // Per-peer index of the active `BumpUnread` op in the current contiguous
+    // `Save`/`BumpUnread` run.
+    let mut bump_indices: HashMap<i64, usize> = HashMap::new();
     for op in deduped {
         match op {
             CacheOp::BumpUnread { peer_id, delta } => {
-                save_keys.clear();
-                if let Some(CacheOp::BumpUnread { peer_id: prev, delta: sum }) = merged.last_mut() {
-                    if *prev == peer_id {
+                if let Some(&idx) = bump_indices.get(&peer_id) {
+                    if let CacheOp::BumpUnread { delta: sum, .. } = &mut merged[idx] {
                         *sum += delta;
                         continue;
                     }
                 }
+                bump_indices.insert(peer_id, merged.len());
                 merged.push(CacheOp::BumpUnread { peer_id, delta });
             }
             CacheOp::Save(rows) => {
-                let merge = matches!(merged.last(), Some(CacheOp::Save(_)))
-                    && rows.iter().all(|row| !save_keys.contains(&(row.peer_id, row.id)));
-                if merge {
+                let merge_idx = active_save_idx.filter(|_| {
+                    rows.iter()
+                        .all(|row| !save_keys.contains(&(row.peer_id, row.id)))
+                });
+                if let Some(idx) = merge_idx {
                     save_keys.extend(rows.iter().map(|row| (row.peer_id, row.id)));
-                    if let Some(CacheOp::Save(prev_rows)) = merged.last_mut() {
+                    if let CacheOp::Save(prev_rows) = &mut merged[idx] {
                         // Move, not clone: the merged payload owns its rows.
                         prev_rows.extend(rows);
                     }
@@ -634,10 +738,13 @@ fn coalesce_ops(ops: Vec<CacheOp>) -> Vec<CacheOp> {
                 }
                 save_keys.clear();
                 save_keys.extend(rows.iter().map(|row| (row.peer_id, row.id)));
+                active_save_idx = Some(merged.len());
                 merged.push(CacheOp::Save(rows));
             }
             other => {
+                active_save_idx = None;
                 save_keys.clear();
+                bump_indices.clear();
                 merged.push(other);
             }
         }
@@ -646,7 +753,7 @@ fn coalesce_ops(ops: Vec<CacheOp>) -> Vec<CacheOp> {
 }
 
 /// Collapses transient presence/typing indicators to their LAST value within
-/// the batch: Presence per peer, Typing per `(peer, user)` (a group has several
+/// the batch: Presence per peer, Typing per `(peer, topic, user)` (a group has several
 /// typists — per-peer alone would drop the others). The last occurrence keeps
 /// its place; earlier duplicates are removed and every other event keeps its
 /// arrival order. These indicators are ephemeral: only the latest value can
@@ -654,14 +761,14 @@ fn coalesce_ops(ops: Vec<CacheOp>) -> Vec<CacheOp> {
 /// invisible. Message/Edited/Deleted/Read*/poll events are never touched.
 fn dedup_ephemeral_events(events: &mut Vec<UiEvent>) {
     let mut last_presence: HashMap<i64, usize> = HashMap::new();
-    let mut last_typing: HashMap<(i64, i64), usize> = HashMap::new();
+    let mut last_typing: HashMap<(i64, Option<i32>, i64), usize> = HashMap::new();
     for (index, event) in events.iter().enumerate() {
         match event {
             UiEvent::Presence { peer_id, .. } => {
                 last_presence.insert(*peer_id, index);
             }
-            UiEvent::Typing { peer_id, user_id, .. } => {
-                last_typing.insert((*peer_id, *user_id), index);
+            UiEvent::Typing { peer_id, user_id, topic_id, .. } => {
+                last_typing.insert((*peer_id, *topic_id, *user_id), index);
             }
             _ => {}
         }
@@ -670,8 +777,8 @@ fn dedup_ephemeral_events(events: &mut Vec<UiEvent>) {
     events.retain(|event| {
         let keep = match event {
             UiEvent::Presence { peer_id, .. } => last_presence.get(peer_id) == Some(&index),
-            UiEvent::Typing { peer_id, user_id, .. } => {
-                last_typing.get(&(*peer_id, *user_id)) == Some(&index)
+            UiEvent::Typing { peer_id, user_id, topic_id, .. } => {
+                last_typing.get(&(*peer_id, *topic_id, *user_id)) == Some(&index)
             }
             _ => true,
         };
@@ -767,7 +874,8 @@ fn fresh_message_notifications(events: &[UiEvent], now: i64) -> Vec<(&MessageRow
     events
         .iter()
         .filter_map(|event| match event {
-            UiEvent::Message { message, peer } if message_is_fresh(message.date, now) => {
+            UiEvent::Message { message, peer, hidden_by_block_list, .. }
+                if hidden_by_block_list != &Some(true) && message_is_fresh(message.date, now) => {
                 Some((message, peer))
             }
             _ => None,
@@ -784,6 +892,170 @@ fn notify_new(ui: &UiSink, db: &Db, events: &[UiEvent]) {
     for (message, peer) in fresh_message_notifications(events, now) {
         ui.notify(db, message, peer, &message.sender_name);
     }
+}
+
+fn classify_blocked_messages(list: &BlockList, db: &Db, events: &mut [UiEvent], hide_replies: bool) {
+    let Ok(conn) = db.lock() else { return };
+    for event in events {
+        if let UiEvent::Message { message, hidden_by_block_list, .. } = event {
+            *hidden_by_block_list = list.hides(&conn, message, hide_replies).then_some(true);
+        }
+    }
+}
+
+fn apply_block_changes(list: &BlockList, changes: Vec<(i64, bool)>) -> Option<BlockedPeersSnapshot> {
+    let mut snapshot = None;
+    for (peer, blocked) in changes {
+        if let Some(next) = list.set(peer, blocked) {
+            snapshot = Some(next);
+        }
+    }
+    snapshot
+}
+
+pub(crate) fn sanitize_notification_text(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut mark_run = 0u8;
+    let mut zwj_run = 0u8;
+    let mut vs_run = 0u8;
+    let mut wide_run = 0u8;
+
+    for ch in raw.chars() {
+        let cp = ch as u32;
+        if matches!(cp, 0x09 | 0x0A | 0x0D | 0x2028 | 0x2029 | 0x2800) {
+            mark_run = 0;
+            zwj_run = 0;
+            vs_run = 0;
+            wide_run = 0;
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            continue;
+        }
+        if cp < 0x20
+            || (0x7F..=0x9F).contains(&cp)
+            || matches!(
+                cp,
+                0x00AD
+                    | 0x034F
+                    | 0x061C
+                    | 0x115F
+                    | 0x1160
+                    | 0x17B4..=0x17B5
+                    | 0x180B..=0x180F
+                    | 0x200B..=0x200C
+                    | 0x200E..=0x200F
+                    | 0x202A..=0x202E
+                    | 0x2060..=0x206F
+                    | 0x3164
+                    | 0xFDD0..=0xFDEF
+                    | 0xFEFF
+                    | 0xFFA0
+                    | 0xFFF9..=0xFFFB
+                    | 0xFFFE..=0xFFFF
+                    | 0x1D173..=0x1D17A
+                    | 0xE0000..=0xE007F
+            )
+        {
+            continue;
+        }
+        if (0x12000..=0x1254F).contains(&cp)
+            || (0x13000..=0x1467F).contains(&cp)
+            || matches!(cp, 0xFDFA | 0xFDFB | 0xFDFD | 0xA9C1..=0xA9C5 | 0x0BF5 | 0x0BF8 | 0x0C7F | 0x102A)
+        {
+            mark_run = 0;
+            zwj_run = 0;
+            vs_run = 0;
+            if wide_run < 3 {
+                out.push('□');
+                wide_run += 1;
+            }
+            continue;
+        }
+        if matches!(cp, 0x2E3A | 0x2E3B) {
+            mark_run = 0;
+            zwj_run = 0;
+            vs_run = 0;
+            if wide_run < 3 {
+                out.push('—');
+                wide_run += 1;
+            }
+            continue;
+        }
+        if cp == 0x200D {
+            wide_run = 0;
+            if zwj_run < 1 {
+                out.push(ch);
+                zwj_run += 1;
+            }
+            continue;
+        }
+        if matches!(cp, 0xFE0E | 0xFE0F) {
+            wide_run = 0;
+            if vs_run < 1 {
+                out.push(ch);
+                vs_run += 1;
+            }
+            continue;
+        }
+        if matches!(
+            cp,
+            0x0300..=0x036F
+                | 0x0483..=0x0489
+                | 0x0591..=0x05C7
+                | 0x0610..=0x061A
+                | 0x064B..=0x065F
+                | 0x0670
+                | 0x06D6..=0x06ED
+                | 0x0711
+                | 0x0730..=0x074A
+                | 0x0900..=0x0903
+                | 0x093A..=0x0957
+                | 0x0962..=0x0963
+                | 0x0981..=0x0983
+                | 0x09BC..=0x09CD
+                | 0x0C3E..=0x0C4D
+                | 0x0C55..=0x0C56
+                | 0x0E31
+                | 0x0E34..=0x0E3A
+                | 0x0E47..=0x0E4E
+                | 0x0F18..=0x0F19
+                | 0x0F35
+                | 0x0F37
+                | 0x0F39
+                | 0x0F71..=0x0F84
+                | 0x0F8D..=0x0FBC
+                | 0x102B..=0x103E
+                | 0x1056..=0x109D
+                | 0x17B6..=0x17D3
+                | 0x17DD
+                | 0x1AB0..=0x1AFF
+                | 0x1DC0..=0x1DFF
+                | 0x20D0..=0x20FF
+                | 0x2DE0..=0x2DFF
+                | 0xA66F..=0xA67F
+                | 0xFE00..=0xFE0D
+                | 0xFE20..=0xFE2F
+                | 0x1D165..=0x1D1AD
+                | 0xE0100..=0xE01EF
+        ) {
+            wide_run = 0;
+            if mark_run < 2 {
+                out.push(ch);
+                mark_run += 1;
+            }
+            continue;
+        }
+        out.push(ch);
+        mark_run = 0;
+        zwj_run = 0;
+        vs_run = 0;
+        wide_run = 0;
+    }
+    out
 }
 
 /// The body of a notification: the text, or what kind of message it is.
@@ -816,12 +1088,15 @@ fn notification_text(message: &MessageRow) -> String {
 fn apply(
     ops: &mut Vec<CacheOp>,
     media: &mut Vec<(Option<i64>, Vec<i32>)>,
+    block_changes: &mut Vec<(i64, bool)>,
     update: Update,
     settings: &Settings,
+    account: &str,
     self_id: i64,
 ) -> Option<UiEvent> {
     match update {
         Update::NewMessage(message) => {
+            let message = message.into_inner();
             let peer_id = chats::dialog_id(message.peer_id());
             let row = chats::message_row(&message, peer_id);
             let peer = chats::peer_summary(message.peer());
@@ -833,7 +1108,8 @@ fn apply(
             if !outgoing {
                 ops.push(CacheOp::BumpUnread { peer_id, delta: 1 });
             }
-            Some(UiEvent::Message { message: row, peer })
+            let topic_id = crate::forum::message_topic_id(&message.raw);
+            Some(UiEvent::Message { message: row, peer, topic_id, hidden_by_block_list: None })
         }
         Update::MessageEdited(message) => {
             let peer_id = chats::dialog_id(message.peer_id());
@@ -860,7 +1136,7 @@ fn apply(
                 .and_then(PeerId::channel)
                 .map(chats::dialog_id);
             let ids = deletion.into_messages();
-            if settings.get().save_deleted {
+            if settings.privacy_for(account).save_deleted {
                 ops.push(CacheOp::MarkDeleted { peer_id, ids: ids.clone() });
                 media.push((peer_id, ids.clone()));
             } else {
@@ -868,15 +1144,22 @@ fn apply(
             }
             Some(UiEvent::Deleted { peer_id, ids })
         }
-        Update::Raw(raw) => raw_event(ops, raw.raw, settings, self_id),
+        Update::Raw(raw) => raw_event(ops, block_changes, raw.raw, settings, account, self_id),
         _ => None,
     }
 }
 
 /// Updates grammers has no wrapper for yet.
-fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Settings, self_id: i64) -> Option<UiEvent> {
+fn raw_event(ops: &mut Vec<CacheOp>, block_changes: &mut Vec<(i64, bool)>, update: tl::enums::Update, settings: &Settings, account: &str, self_id: i64) -> Option<UiEvent> {
     use tl::enums::Update as U;
     match update {
+        U::PeerBlocked(change) => {
+            block_changes.push(moderation::main_block_delta(&change));
+            None
+        }
+        U::NewEphemeralMessage(update) => welcome::received(update.message, self_id, false),
+        U::EditEphemeralMessage(update) => welcome::received(update.message, self_id, true),
+        U::DeleteEphemeralMessages(update) => welcome::removed(update),
         U::ReadHistoryOutbox(read) => {
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
             ops.push(CacheOp::ReadOutbox { peer_id, max_id: read.max_id });
@@ -924,8 +1207,8 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
             })
         }
         U::MessageReactions(update) => {
-            // Threads of forums and Saved Messages tags are not shown.
-            if update.top_msg_id.is_some() || update.saved_peer_id.is_some() {
+            // Saved Messages tags are not shown; forum topic reactions (top_msg_id) apply normally.
+            if update.saved_peer_id.is_some() {
                 return None;
             }
             let peer_id = chats::dialog_id(PeerId::from(update.peer));
@@ -955,17 +1238,20 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
             Some(UiEvent::Typing {
                 peer_id,
                 user_id: peer_id,
+                topic_id: None,
                 action: typing_action(&typing.action),
             })
         }
         U::ChatUserTyping(typing) => Some(UiEvent::Typing {
             peer_id: chats::dialog_id(PeerId::chat(typing.chat_id)?),
             user_id: chats::dialog_id(PeerId::from(typing.from_id)),
+            topic_id: None,
             action: typing_action(&typing.action),
         }),
-        U::ChannelUserTyping(typing) if typing.top_msg_id.is_none() => Some(UiEvent::Typing {
+        U::ChannelUserTyping(typing) => Some(UiEvent::Typing {
             peer_id: chats::dialog_id(PeerId::channel(typing.channel_id)?),
             user_id: chats::dialog_id(PeerId::from(typing.from_id)),
+            topic_id: typing.top_msg_id,
             action: typing_action(&typing.action),
         }),
         U::PinnedMessages(pinned) => Some(UiEvent::Pinned {
@@ -973,6 +1259,26 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
         }),
         U::PinnedChannelMessages(pinned) => Some(UiEvent::Pinned {
             peer_id: chats::dialog_id(PeerId::channel(pinned.channel_id)?),
+        }),
+        U::PinnedForumTopic(topic) => Some(UiEvent::ForumTopicsChanged {
+            peer_id: chats::dialog_id(PeerId::from(topic.peer)),
+            topic_ids: vec![topic.topic_id],
+        }),
+        U::PinnedForumTopics(topics) => Some(UiEvent::ForumTopicsChanged {
+            peer_id: chats::dialog_id(PeerId::from(topics.peer)),
+            topic_ids: Vec::new(),
+        }),
+        U::EditForumTopic(topic) => Some(UiEvent::ForumTopicsChanged {
+            peer_id: chats::dialog_id(PeerId::from(topic.peer)),
+            topic_ids: vec![topic.topic_id],
+        }),
+        U::ReadChannelDiscussionInbox(read) if read.broadcast_id.is_none() => Some(UiEvent::ForumTopicsChanged {
+            peer_id: chats::dialog_id(PeerId::channel(read.channel_id)?),
+            topic_ids: vec![read.top_msg_id],
+        }),
+        U::ReadChannelDiscussionOutbox(read) => Some(UiEvent::ForumTopicsChanged {
+            peer_id: chats::dialog_id(PeerId::channel(read.channel_id)?),
+            topic_ids: vec![read.top_msg_id],
         }),
         U::DialogPinned(upd) if upd.folder_id.unwrap_or(0) == 0 && !settings.get().unlimited_pins => {
             if let tl::enums::DialogPeer::Peer(dp) = upd.peer {
@@ -1013,7 +1319,7 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
             // looks like: the server no longer shares the list with us. With
             // chat caching on, archive the chat so its history stays readable
             // (the next dialog sync would otherwise drop it from the list).
-            if settings.get().cache_removed_chats {
+            if settings.privacy_for(account).cache_removed_chats {
                 if let tl::enums::ChatParticipants::Forbidden(forbidden) = &participants.participants {
                     if let Some(peer_id) = PeerId::chat(forbidden.chat_id).map(chats::dialog_id) {
                         ops.push(CacheOp::Archive { peer_id });
@@ -1028,7 +1334,7 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
             // updateChannel carries only an id in this TL layer, so THIS is
             // the kick signal — archiving on every channel event would be
             // wrong.
-            if settings.get().cache_removed_chats
+            if settings.privacy_for(account).cache_removed_chats
                 && upd.user_id == self_id
                 && upd.prev_participant.is_some()
                 && matches!(
@@ -1046,7 +1352,7 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
         }
         U::ChatParticipant(upd) => {
             // Same for basic groups: our membership vanished.
-            if settings.get().cache_removed_chats
+            if settings.privacy_for(account).cache_removed_chats
                 && upd.user_id == self_id
                 && upd.prev_participant.is_some()
                 && upd.new_participant.is_none()
@@ -1059,7 +1365,7 @@ fn raw_event(ops: &mut Vec<CacheOp>, update: tl::enums::Update, settings: &Setti
         }
         U::ChatParticipantDelete(upd) => {
             // The legacy removal update for basic groups.
-            if settings.get().cache_removed_chats && upd.user_id == self_id {
+            if settings.privacy_for(account).cache_removed_chats && upd.user_id == self_id {
                 if let Some(peer_id) = PeerId::chat(upd.chat_id).map(chats::dialog_id) {
                     ops.push(CacheOp::Archive { peer_id });
                 }
@@ -1353,8 +1659,9 @@ pub(crate) fn apply_raw_updates(
 ) {
     let mut ops = Vec::new();
     let mut events = Vec::new();
+    let mut block_changes = Vec::new();
     for update in updates {
-        events.extend(raw_event(&mut ops, update, settings, self_id));
+        events.extend(raw_event(&mut ops, &mut block_changes, update, settings, &ui.account, self_id));
     }
     // The same durability rule as the live stream: if any op or the commit
     // fails, the transaction rolls back and no event is published as saved.
@@ -1392,6 +1699,9 @@ pub(crate) fn apply_raw_updates(
         }
     }
     if durable {
+        if let Some(snapshot) = apply_block_changes(&ui.block_list, block_changes) {
+            events.insert(0, snapshot.into());
+        }
         ui.send(events);
     }
 }
@@ -1489,15 +1799,17 @@ fn update_dialog_previews(
     known: &std::collections::HashSet<(i64, i32)>,
 ) -> rusqlite::Result<()> {
     let mut newer = conn.prepare_cached(
-        "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5
+        "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5,
+                            last_sender_id = ?6, last_reply_to_id = ?7
          WHERE peer_id = ?1 AND last_id < ?5",
     )?;
     let mut edit = conn.prepare_cached(
-        "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5
+        "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5,
+                            last_sender_id = ?6, last_reply_to_id = ?7
          WHERE peer_id = ?1 AND last_id <= ?5",
     )?;
     for row in rows {
-        let params = rusqlite::params![row.peer_id, row.text, row.date, row.outgoing, row.id];
+        let params = rusqlite::params![row.peer_id, row.text, row.date, row.outgoing, row.id, row.sender_id, row.reply_to_id];
         if known.contains(&(row.peer_id, row.id)) {
             edit.execute(params)?;
         } else {
@@ -1511,7 +1823,7 @@ fn update_dialog_previews(
 /// live cached row. Preserved anti-delete/burn rows are not live successors.
 /// An empty result is represented by last_id = 0 and an empty preview, the
 /// refetch marker used until the next server dialog sync supplies the truth.
-fn refresh_deleted_previews(
+pub(crate) fn refresh_deleted_previews(
     conn: &rusqlite::Connection,
     channel_peer_id: Option<i64>,
     ids: &[i32],
@@ -1549,21 +1861,23 @@ fn refresh_deleted_previews(
     for peer_id in targets {
         let latest = conn
             .prepare_cached(
-                "SELECT id, text, date, outgoing FROM messages
+                "SELECT id, text, date, outgoing, sender_id, reply_to_id FROM messages
                  WHERE peer_id = ?1 AND deleted = 0 AND media_path IS NULL
                  ORDER BY id DESC LIMIT 1",
             )?
             .query_row([peer_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
             })
             .optional()?;
-        let (last_id, last_text, last_date, last_outgoing): (i32, String, i64, bool) =
-            latest.unwrap_or((0, String::new(), 0, false));
+        let (last_id, last_text, last_date, last_outgoing, last_sender, last_reply):
+            (i32, String, i64, bool, Option<i64>, Option<i32>) =
+            latest.unwrap_or((0, String::new(), 0, false, None, None));
         conn.prepare_cached(
-            "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5
+            "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5,
+                                last_sender_id = ?6, last_reply_to_id = ?7
              WHERE peer_id = ?1",
         )?
-        .execute(rusqlite::params![peer_id, last_text, last_date, last_outgoing, last_id])?;
+        .execute(rusqlite::params![peer_id, last_text, last_date, last_outgoing, last_id, last_sender, last_reply])?;
     }
     Ok(())
 }
@@ -1700,6 +2014,17 @@ fn spawn_media_copies(
             let ui = Arc::clone(ui);
             crate::tg::spawn_logged("media-copy", async move {
                 let _in_flight = in_flight_guard;
+                let (block_dangerous, block_archives) = ui
+                    .settings
+                    .get()
+                    .map(|s| {
+                        let snap = s.get();
+                        (
+                            snap.block_dangerous_auto_download,
+                            snap.block_archive_auto_download,
+                        )
+                    })
+                    .unwrap_or((true, false));
                 let preserved = media_copy::copy_deleted_media(
                     &client,
                     &cache_dir,
@@ -1708,6 +2033,8 @@ fn spawn_media_copies(
                     &downloads,
                     target_peer,
                     &claimed_ids,
+                    block_dangerous,
+                    block_archives,
                 )
                 .await;
                 // Tell the open chat the preserved paths so deleted rows show
@@ -1768,6 +2095,10 @@ mod tests {
             replies_count: 0,
             invert_media: false,
             forwards: 0,
+            inline_keyboard: None,
+            rich_content: None,
+            export_protected: None,
+            topic_id: None,
         }
     }
 
@@ -2154,6 +2485,9 @@ mod tests {
             last_date: 100,
             last_outgoing: false,
             last_id,
+            last_sender_id: None,
+            last_reply_to_id: None,
+            last_reply_sender_id: None,
             unread: 0,
             pinned: false,
             local_pin_order: 0,
@@ -2325,6 +2659,8 @@ mod tests {
         let msg = |id: i32, date: i64| UiEvent::Message {
             message: MessageRow { date, ..row(id, "hi") },
             peer: peer.clone(),
+            topic_id: None,
+            hidden_by_block_list: None,
         };
         let events = vec![
             msg(1, now - 120),                      // stale catch-up: skip
@@ -2339,6 +2675,16 @@ mod tests {
             .map(|(message, _)| message.id)
             .collect();
         assert_eq!(ids, vec![2, 3, 5], "only fresh messages ring; stale catch-up is skipped");
+    }
+
+    #[test]
+    fn notification_text_sanitizes_oversized_bidi_and_zalgo_floods() {
+        let dirty = format!("User\u{202E} 𒐫𒐫 𒐫𒐫﷽ﷺ A{}\u{E0041}B\u{2800}\u{2800}!", "\u{0301}".repeat(20));
+        assert_eq!(super::sanitize_notification_text(&dirty), "User □□ □□□ A\u{0301}\u{0301}B !");
+        assert_eq!(
+            super::sanitize_notification_text("Привет 👨‍👩‍👧‍👦 ёжик ❤️"),
+            "Привет 👨‍👩‍👧‍👦 ёжик ❤️"
+        );
     }
 
     #[test]
@@ -2509,6 +2855,7 @@ mod tests {
         let typing = |peer_id: i64, user_id: i64, action: &'static str| UiEvent::Typing {
             peer_id,
             user_id,
+            topic_id: None,
             action,
         };
         let mut events = vec![
@@ -2533,7 +2880,7 @@ mod tests {
         let typings: Vec<(i64, i64, &'static str)> = events
             .iter()
             .filter_map(|e| match e {
-                UiEvent::Typing { peer_id, user_id, action } => Some((*peer_id, *user_id, *action)),
+                UiEvent::Typing { peer_id, user_id, action, .. } => Some((*peer_id, *user_id, *action)),
                 _ => None,
             })
             .collect();
@@ -2653,6 +3000,25 @@ mod tests {
     }
 
     #[test]
+    fn alternating_save_and_bump_unread_coalesce() {
+        let ops = vec![
+            CacheOp::Save(vec![row(1, "m1")]),
+            CacheOp::BumpUnread { peer_id: 7, delta: 1 },
+            CacheOp::Save(vec![row(2, "m2")]),
+            CacheOp::BumpUnread { peer_id: 7, delta: 1 },
+            CacheOp::Save(vec![MessageRow { peer_id: 8, ..row(3, "m3") }]),
+            CacheOp::BumpUnread { peer_id: 8, delta: 1 },
+            CacheOp::Save(vec![row(4, "m4")]),
+            CacheOp::BumpUnread { peer_id: 7, delta: 1 },
+        ];
+        let merged = coalesce_ops(ops);
+        assert_eq!(merged.len(), 3);
+        assert!(matches!(&merged[0], CacheOp::Save(rows) if rows.len() == 4));
+        assert!(matches!(&merged[1], CacheOp::BumpUnread { peer_id: 7, delta: 3 }));
+        assert!(matches!(&merged[2], CacheOp::BumpUnread { peer_id: 8, delta: 1 }));
+    }
+
+    #[test]
     fn media_copy_dedup_releases_on_drop_and_panic() {
         let slot = "dedup-test-slot";
         // Claim [10, 11, 10] -> deduplicates within batch to [10, 11].
@@ -2684,5 +3050,48 @@ mod tests {
         let (reclaimed, _guard3) =
             super::claim_media_copy_ids(slot, 1, 777, &[10, 11]).unwrap();
         assert_eq!(reclaimed, vec![10, 11]);
+    }
+
+    #[test]
+    fn forum_topic_reactions_update_cache_and_ui() {
+        let mut ops = Vec::new();
+        let mut block_changes = Vec::new();
+        let settings = Settings::new(std::env::temp_dir());
+        let update = tl::types::UpdateMessageReactions {
+            peer: tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 10 }),
+            msg_id: 42,
+            top_msg_id: Some(7),
+            saved_peer_id: None,
+            reactions: tl::enums::MessageReactions::Reactions(tl::types::MessageReactions {
+                min: false,
+                can_see_list: false,
+                reactions_as_tags: false,
+                results: vec![tl::enums::ReactionCount::Count(tl::types::ReactionCount {
+                    chosen_order: Some(0),
+                    reaction: tl::enums::Reaction::Emoji(tl::types::ReactionEmoji {
+                        emoticon: "👍".into(),
+                    }),
+                    count: 3,
+                })],
+                recent_reactions: None,
+                top_reactors: None,
+            }),
+        };
+        let event = super::raw_event(
+            &mut ops,
+            &mut block_changes,
+            tl::enums::Update::MessageReactions(update),
+            &settings,
+            "42",
+            0,
+        );
+        assert!(matches!(
+            event,
+            Some(UiEvent::Reactions { id: 42, .. })
+        ));
+        assert!(matches!(
+            ops.first(),
+            Some(CacheOp::Reactions { id: 42, .. })
+        ));
     }
 }

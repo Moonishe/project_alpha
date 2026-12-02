@@ -6,10 +6,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 
 use crate::error::UiError;
 
@@ -79,6 +80,8 @@ pub struct RoundWindowState {
     path: PathBuf,
     geometry: Mutex<RoundWindowGeometry>,
     latest_session: Mutex<Option<RoundWindowSession>>,
+    lifecycle: Mutex<()>,
+    close_epoch: AtomicU64,
 }
 
 impl RoundWindowState {
@@ -89,7 +92,21 @@ impl RoundWindowState {
             path,
             geometry: Mutex::new(geometry),
             latest_session: Mutex::new(None),
+            lifecycle: Mutex::new(()),
+            close_epoch: AtomicU64::new(0),
         }
+    }
+
+    pub fn current_lifecycle_epoch(&self) -> u64 {
+        self.close_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn bump_close_epoch(&self) -> u64 {
+        self.close_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn lock_lifecycle(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lifecycle.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn geometry(&self) -> RoundWindowGeometry {
@@ -97,6 +114,18 @@ impl RoundWindowState {
     }
 
     pub fn set_geometry(&self, x: Option<i32>, y: Option<i32>, scale: u32) -> RoundWindowGeometry {
+        let next = self.set_geometry_in_memory(x, y, scale);
+        let _ = save_geometry(&self.path, &next);
+        next
+    }
+
+    /// Updates geometry in memory without blocking on disk I/O.
+    pub fn set_geometry_in_memory(
+        &self,
+        x: Option<i32>,
+        y: Option<i32>,
+        scale: u32,
+    ) -> RoundWindowGeometry {
         let next = RoundWindowGeometry {
             x,
             y,
@@ -104,7 +133,6 @@ impl RoundWindowState {
         };
         let mut guard = self.lock_geometry();
         *guard = next;
-        let _ = save_geometry(&self.path, &next);
         next
     }
 
@@ -123,10 +151,22 @@ impl RoundWindowState {
         *guard
     }
 
-    /// Persists the current in-memory geometry to disk.
+    /// Returns a cloned `(path, geometry)` pair so callers can write it on a
+    /// blocking worker without holding the state mutex or UI thread.
+    pub fn persistence_snapshot(&self) -> (PathBuf, RoundWindowGeometry) {
+        (self.path.clone(), *self.lock_geometry())
+    }
+
+    /// Persists the current in-memory geometry to disk synchronously.
     pub fn persist_geometry(&self) {
         let current = *self.lock_geometry();
         let _ = save_geometry(&self.path, &current);
+    }
+
+    /// Persists the current in-memory geometry to disk on the blocking pool.
+    pub fn persist_geometry_async(&self) {
+        let (path, current) = self.persistence_snapshot();
+        spawn_save_geometry(path, current);
     }
 
     pub fn set_latest_session(&self, session: Option<RoundWindowSession>) {
@@ -159,6 +199,15 @@ pub fn window_diameter_for_scale(scale: u32) -> i32 {
     (BASE_DIAMETER_PX * (clamped as f64) / 100.0).round() as i32
 }
 
+pub fn physical_diameter_for_scale(scale: u32, scale_factor: f64) -> i32 {
+    let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    (window_diameter_for_scale(scale) as f64 * sf).round().max(1.0) as i32
+}
+
 pub fn clamp_to_work_area(x: i32, y: i32, size: i32, area: MonitorWorkArea) -> (i32, i32) {
     let min_x = area.x;
     let min_y = area.y;
@@ -167,63 +216,82 @@ pub fn clamp_to_work_area(x: i32, y: i32, size: i32, area: MonitorWorkArea) -> (
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
 
-/// Clamps a logical `(x, y)` coordinate against `monitor`'s work area (or the
-/// resolved monitor for that coordinate when `monitor` is unavailable).
-pub fn clamp_logical_position(
+/// Clamps a physical virtual-desktop `(x, y)` coordinate against `monitor`'s
+/// physical work area (or the resolved monitor for that coordinate when
+/// `monitor` is unavailable).
+pub fn clamp_physical_position(
     app: &tauri::AppHandle,
     monitor: Option<tauri::Monitor>,
-    logical_x: i32,
-    logical_y: i32,
+    physical_x: i32,
+    physical_y: i32,
     scale: u32,
 ) -> (i32, i32) {
-    let area = monitor
+    let (area, sf) = monitor
         .as_ref()
-        .map(monitor_to_work_area)
-        .unwrap_or_else(|| resolve_work_area(app, Some(logical_x), Some(logical_y)));
+        .map(|m| (monitor_to_work_area(m), monitor_scale_factor(m)))
+        .unwrap_or_else(|| resolve_work_area(app, Some(physical_x), Some(physical_y)));
     let max_fit = area.width.min(area.height).max(120);
-    let size = window_diameter_for_scale(scale).min(max_fit);
-    clamp_to_work_area(logical_x, logical_y, size, area)
+    let size = physical_diameter_for_scale(scale, sf).min(max_fit);
+    clamp_to_work_area(physical_x, physical_y, size, area)
 }
 
-/// Opens `"round-pip"` or updates its size/position and shows it without
-/// stealing keyboard focus from `"main"`.
-pub fn open_or_update(app: &tauri::AppHandle, scale: u32) -> Result<(), UiError> {
+fn apply_capture_protection(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    if let Some(tg) = app.try_state::<crate::tg::Telegram>() {
+        let mode = tg.settings.get().capture_protection;
+        if mode > 0 {
+            if let Ok(hwnd) = win.hwnd() {
+                let _ = crate::windows_shell::set_capture_protection(hwnd, mode);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (app, win);
+}
+
+fn open_or_update_in_memory(
+    app: &tauri::AppHandle,
+    scale: u32,
+) -> Result<Option<(PathBuf, RoundWindowGeometry)>, UiError> {
     let clamped_scale = clamp_scale(scale);
     let saved = app
         .try_state::<RoundWindowState>()
         .map(|s| s.geometry())
         .unwrap_or_default();
 
-    let area = resolve_work_area(app, saved.x, saved.y);
-    let raw_size = window_diameter_for_scale(clamped_scale);
-    let max_fit = area.width.min(area.height).max(120);
-    let size = raw_size.min(max_fit);
+    let (area, sf) = resolve_work_area(app, saved.x, saved.y);
+    let max_fit_phys = area.width.min(area.height).max(120);
+    let phys_size = physical_diameter_for_scale(clamped_scale, sf).min(max_fit_phys);
+    let logical_size = (phys_size as f64 / sf).round().max(1.0);
+    let margin_phys = (DEFAULT_MARGIN_PX as f64 * sf).round() as i32;
 
     let (default_x, default_y) = (
-        area.x + area.width - size - DEFAULT_MARGIN_PX,
-        area.y + area.height - size - DEFAULT_MARGIN_PX,
+        area.x + area.width - phys_size - margin_phys,
+        area.y + area.height - phys_size - margin_phys,
     );
     let (target_x, target_y) = clamp_to_work_area(
         saved.x.unwrap_or(default_x),
         saved.y.unwrap_or(default_y),
-        size,
+        phys_size,
         area,
     );
 
-    if let Some(state) = app.try_state::<RoundWindowState>() {
-        state.set_geometry(Some(target_x), Some(target_y), clamped_scale);
-    }
+    let to_persist = app.try_state::<RoundWindowState>().map(|state| {
+        state.set_geometry_in_memory(Some(target_x), Some(target_y), clamped_scale);
+        state.persistence_snapshot()
+    });
 
     if let Some(win) = app.get_webview_window(ROUND_WINDOW_LABEL) {
-        let _ = win.set_size(LogicalSize::new(size as f64, size as f64));
-        let _ = win.set_position(LogicalPosition::new(target_x as f64, target_y as f64));
+        let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
+        let _ = win.set_size(PhysicalSize::new(phys_size as u32, phys_size as u32));
+        apply_capture_protection(app, &win);
         if !win.is_visible().unwrap_or(false) {
             let _ = win.show();
         }
-        return Ok(());
+        return Ok(to_persist);
     }
 
-    WebviewWindowBuilder::new(
+    let win = WebviewWindowBuilder::new(
         app,
         ROUND_WINDOW_LABEL,
         WebviewUrl::App("index.html?window=round-pip".into()),
@@ -237,39 +305,78 @@ pub fn open_or_update(app: &tauri::AppHandle, scale: u32) -> Result<(), UiError>
     .focused(false)
     .shadow(false)
     .visible(true)
-    .inner_size(size as f64, size as f64)
-    .position(target_x as f64, target_y as f64)
+    .inner_size(logical_size, logical_size)
+    .position(target_x as f64 / sf, target_y as f64 / sf)
     .build()
     .map_err(|e| UiError::new("ROUND_WINDOW_OPEN_FAILED", e.to_string()))?;
+    let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
+    let _ = win.set_size(PhysicalSize::new(phys_size as u32, phys_size as u32));
+    apply_capture_protection(app, &win);
 
+    Ok(to_persist)
+}
+
+/// Opens `"round-pip"` or updates its size/position and shows it without
+/// stealing keyboard focus from `"main"`, persisting geometry on the blocking
+/// pool so the UI thread never blocks on disk I/O.
+pub fn open_or_update(app: &tauri::AppHandle, scale: u32) -> Result<(), UiError> {
+    if let Some((path, geom)) = open_or_update_in_memory(app, scale)? {
+        spawn_save_geometry(path, geom);
+    }
     Ok(())
 }
 
-/// Closes `"round-pip"` if open, persisting its clamped position first.
-pub fn close(app: &tauri::AppHandle) -> Result<(), UiError> {
+/// Async variant of [`open_or_update`] for async Tauri commands: awaits
+/// `save_geometry` on `tokio::task::spawn_blocking` off the Win32 UI thread.
+pub async fn open_or_update_async(app: &tauri::AppHandle, scale: u32) -> Result<(), UiError> {
+    if let Some((path, geom)) = open_or_update_in_memory(app, scale)? {
+        persist_geometry_blocking(path, geom).await;
+    }
+    Ok(())
+}
+
+fn close_in_memory(app: &tauri::AppHandle) -> Result<Option<(PathBuf, RoundWindowGeometry)>, UiError> {
     let Some(win) = app.get_webview_window(ROUND_WINDOW_LABEL) else {
-        return Ok(());
+        return Ok(None);
     };
 
+    let mut to_persist = None;
     if let Some(state) = app.try_state::<RoundWindowState>() {
-        if let (Ok(pos), Ok(sf)) = (win.outer_position(), win.scale_factor()) {
-            let sf = if sf > 0.0 { sf } else { 1.0 };
-            let logical_x = (pos.x as f64 / sf).round() as i32;
-            let logical_y = (pos.y as f64 / sf).round() as i32;
+        if let Ok(pos) = win.outer_position() {
             let monitor = win.current_monitor().ok().flatten();
-            let (clamped_x, clamped_y) = clamp_logical_position(
+            let (clamped_x, clamped_y) = clamp_physical_position(
                 app,
                 monitor,
-                logical_x,
-                logical_y,
+                pos.x,
+                pos.y,
                 state.geometry().scale,
             );
-            state.set_position(clamped_x, clamped_y);
+            state.update_position_in_memory(clamped_x, clamped_y);
+            to_persist = Some(state.persistence_snapshot());
         }
     }
 
     win.close()
-        .map_err(|e| UiError::new("ROUND_WINDOW_CLOSE_FAILED", e.to_string()))
+        .map_err(|e| UiError::new("ROUND_WINDOW_CLOSE_FAILED", e.to_string()))?;
+    Ok(to_persist)
+}
+
+/// Closes `"round-pip"` if open, persisting its clamped physical position off
+/// the UI thread.
+pub fn close(app: &tauri::AppHandle) -> Result<(), UiError> {
+    if let Some((path, geom)) = close_in_memory(app)? {
+        spawn_save_geometry(path, geom);
+    }
+    Ok(())
+}
+
+/// Async variant of [`close`] for async Tauri commands: awaits `save_geometry`
+/// on `tokio::task::spawn_blocking` off the Win32 UI thread.
+pub async fn close_async(app: &tauri::AppHandle) -> Result<(), UiError> {
+    if let Some((path, geom)) = close_in_memory(app)? {
+        persist_geometry_blocking(path, geom).await;
+    }
+    Ok(())
 }
 
 /// Relays playback session state from `"main"` to `"round-pip"`.
@@ -287,15 +394,18 @@ pub fn emit_command(app: &tauri::AppHandle, command: &RoundWindowCommand) -> Res
         .map_err(|e| UiError::new("ROUND_WINDOW_EMIT_FAILED", e.to_string()))
 }
 
+fn monitor_scale_factor(monitor: &tauri::Monitor) -> f64 {
+    let sf = monitor.scale_factor();
+    if sf.is_finite() && sf > 0.0 { sf } else { 1.0 }
+}
+
 fn monitor_to_work_area(monitor: &tauri::Monitor) -> MonitorWorkArea {
     let wa = monitor.work_area();
-    let sf = monitor.scale_factor();
-    let sf = if sf > 0.0 { sf } else { 1.0 };
     MonitorWorkArea {
-        x: (wa.position.x as f64 / sf).round() as i32,
-        y: (wa.position.y as f64 / sf).round() as i32,
-        width: ((wa.size.width as f64 / sf).round() as i32).max(1),
-        height: ((wa.size.height as f64 / sf).round() as i32).max(1),
+        x: wa.position.x,
+        y: wa.position.y,
+        width: (wa.size.width as i32).max(1),
+        height: (wa.size.height as i32).max(1),
     }
 }
 
@@ -303,7 +413,7 @@ fn resolve_work_area(
     app: &tauri::AppHandle,
     saved_x: Option<i32>,
     saved_y: Option<i32>,
-) -> MonitorWorkArea {
+) -> (MonitorWorkArea, f64) {
     if let (Some(x), Some(y)) = (saved_x, saved_y) {
         if let Ok(monitors) = app.available_monitors() {
             for monitor in monitors {
@@ -313,7 +423,7 @@ fn resolve_work_area(
                     && y >= area.y
                     && y < area.y + area.height
                 {
-                    return area;
+                    return (area, monitor_scale_factor(&monitor));
                 }
             }
         }
@@ -321,26 +431,29 @@ fn resolve_work_area(
 
     if let Some(main) = app.get_webview_window("main") {
         if let Ok(Some(monitor)) = main.current_monitor() {
-            return monitor_to_work_area(&monitor);
+            return (monitor_to_work_area(&monitor), monitor_scale_factor(&monitor));
         }
     }
 
     if let Ok(Some(monitor)) = app.primary_monitor() {
-        return monitor_to_work_area(&monitor);
+        return (monitor_to_work_area(&monitor), monitor_scale_factor(&monitor));
     }
 
     if let Ok(monitors) = app.available_monitors() {
         if let Some(first) = monitors.first() {
-            return monitor_to_work_area(first);
+            return (monitor_to_work_area(first), monitor_scale_factor(first));
         }
     }
 
-    MonitorWorkArea {
-        x: 0,
-        y: 0,
-        width: 1280,
-        height: 720,
-    }
+    (
+        MonitorWorkArea {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        },
+        1.0,
+    )
 }
 
 fn load_geometry(path: &Path) -> RoundWindowGeometry {
@@ -355,6 +468,19 @@ fn load_geometry(path: &Path) -> RoundWindowGeometry {
 fn save_geometry(path: &Path, geometry: &RoundWindowGeometry) -> std::io::Result<()> {
     let raw = serde_json::to_vec(geometry).map_err(std::io::Error::other)?;
     crate::config::write_private_json(path, &raw)
+}
+
+fn spawn_save_geometry(path: PathBuf, geometry: RoundWindowGeometry) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = save_geometry(&path, &geometry);
+    });
+}
+
+async fn persist_geometry_blocking(path: PathBuf, geometry: RoundWindowGeometry) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = save_geometry(&path, &geometry);
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -431,5 +557,31 @@ mod tests {
         assert_eq!(after_persist.geometry(), mem_geom);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn physical_diameter_and_mixed_dpi_clamping() {
+        assert_eq!(physical_diameter_for_scale(100, 1.0), 220);
+        assert_eq!(physical_diameter_for_scale(100, 1.5), 330);
+        assert_eq!(physical_diameter_for_scale(100, 2.0), 440);
+        assert_eq!(physical_diameter_for_scale(100, 0.0), 220);
+        assert_eq!(physical_diameter_for_scale(100, f64::NAN), 220);
+
+        // Secondary 4K @ 200% monitor sitting right of a 1920x1080 @ 100% primary.
+        let secondary_phys = MonitorWorkArea {
+            x: 1920,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        let phys_size = physical_diameter_for_scale(100, 2.0);
+        assert_eq!(
+            clamp_to_work_area(2500, 300, phys_size, secondary_phys),
+            (2500, 300)
+        );
+        assert_eq!(
+            clamp_to_work_area(6000, 3000, phys_size, secondary_phys),
+            (1920 + 3840 - 440, 2160 - 440)
+        );
     }
 }
