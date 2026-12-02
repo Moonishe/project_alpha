@@ -439,6 +439,29 @@ pub fn pick_rotated_order(keys: &[String], cursor: &AtomicUsize) -> Vec<String> 
     out
 }
 
+fn resolve_source_and_cached(
+    conn: &rusqlite::Connection,
+    peer_id: i64,
+    message_id: i32,
+    lang: &str,
+    provider: &str,
+    force: bool,
+) -> Result<(crate::store::chats::MessageRow, Option<cache::CachedTranslation>), UiError> {
+    let msg = cache::get_message_checked(conn, peer_id, message_id)
+        .map_err(UiError::internal)?
+        .ok_or_else(|| UiError::new("MESSAGE_NOT_FOUND", "сообщение не найдено в кэше"))?;
+    if msg.text.trim().is_empty() {
+        return Err(UiError::new("TRANSLATE_EMPTY", "в сообщении нет текста для перевода"));
+    }
+    let hit = if force {
+        None
+    } else {
+        cache::cached_translation(conn, peer_id, message_id, lang, provider)
+            .map_err(UiError::internal)?
+    };
+    Ok((msg, hit))
+}
+
 pub async fn translate_message(
     tg: &Telegram,
     slot: Option<&str>,
@@ -453,27 +476,22 @@ pub async fn translate_message(
     let lang = normalize_lang(target_lang, &settings);
     let provider = normalize_provider(provider_override, &settings);
 
-    if !force {
-        if let Some(hit) = with_db(&handles.db, |conn| {
-            cache::cached_translation(conn, peer_id, message_id, &lang, &provider)
-        })? {
-            return Ok(TranslatedMessage {
-                text: hit.text,
-                entities: hit.entities,
-                provider,
-                target_lang: lang,
-                from_cache: true,
-            });
-        }
-    }
+    let (msg, cached_hit) = {
+        let guard = handles
+            .db
+            .lock()
+            .map_err(|_| UiError::internal("db lock poisoned"))?;
+        resolve_source_and_cached(&guard, peer_id, message_id, &lang, &provider, force)?
+    };
 
-    let msg = with_db(&handles.db, |conn| {
-        cache::get_message_checked(conn, peer_id, message_id)
-    })?
-    .ok_or_else(|| UiError::new("MESSAGE_NOT_FOUND", "сообщение не найдено в кэше"))?;
-
-    if msg.text.trim().is_empty() {
-        return Err(UiError::new("TRANSLATE_EMPTY", "в сообщении нет текста для перевода"));
+    if let Some(hit) = cached_hit {
+        return Ok(TranslatedMessage {
+            text: hit.text,
+            entities: hit.entities,
+            provider,
+            target_lang: lang,
+            from_cache: true,
+        });
     }
 
     let context_lines: Vec<(String, String)> = Vec::new();
@@ -1410,5 +1428,15 @@ mod tests {
         assert_eq!(ents.len(), 1);
         assert_eq!(ents[0].length, 3);
         assert_eq!(strip_llm_code_fences("```html\n<b>Ok</b>\n```"), "<b>Ok</b>");
+    }
+
+    #[test]
+    fn orphan_translation_cache_is_never_served_for_missing_message() {
+        let db = crate::store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        // Seed orphan cached translation without an existing source row in `messages`.
+        cache::save_translation(&conn, 7, 99, "ru", "google", "сиротский перевод", &[], 123).unwrap();
+        let err = resolve_source_and_cached(&conn, 7, 99, "ru", "google", false).unwrap_err();
+        assert_eq!(err.code, "MESSAGE_NOT_FOUND");
     }
 }

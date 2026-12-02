@@ -684,7 +684,7 @@
       >
         <option value="same">Как основной трафик</option>
         <option value="direct">Напрямую</option>
-        <option value="tgWsProxy">Через TG WS-Proxy</option>
+        <option value="ws">Через TG WS-Proxy</option>
         <option value="proxy">Отдельный прокси</option>
       </select>
     </div>

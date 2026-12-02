@@ -15,6 +15,8 @@ import Chat from "../Chat.svelte";
 import ContextMenu from "../../lib/ContextMenu.svelte";
 import { activateAccount } from "../../lib/ipc";
 import { closeMenu } from "../../lib/menu.svelte";
+import { acceptKeyOffer, clearP2pKeysForSlot, createKeyOffer, decryptInvisibleInk, parseP2pEnvelope } from "../../lib/p2pCrypto";
+import { messageMenuAction, settle } from "../../lib/test-setup/chat";
 import { callsOf, resetTauriMock, stubCommand } from "../../lib/test-setup/tauri";
 import { makeDialog, makeMessage } from "../../lib/test-setup/fixtures";
 
@@ -26,6 +28,8 @@ describe("Chat silent and scheduled send options", () => {
   });
 
   afterEach(() => {
+    clearP2pKeysForSlot("1");
+    clearP2pKeysForSlot("peer-bob");
     closeMenu();
     cleanup();
   });
@@ -117,5 +121,77 @@ describe("Chat silent and scheduled send options", () => {
     expect(await screen.findByRole("dialog", { name: "Отложить отправку" }, { timeout: 4000 })).toBeTruthy();
     await fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Отложить отправку" })).toBeNull();
+  });
+
+  it("preserves draft on switchInline button click and protects P2P sealed envelopes on deleted reply & async typing", async () => {
+    const bobOffer = parseP2pEnvelope(await createKeyOffer("peer-bob", 1));
+    await createKeyOffer("1", 55);
+    if (!bobOffer || bobOffer.kind !== "key") throw new Error("expected key offer");
+    await acceptKeyOffer("1", 55, bobOffer.pubKey);
+
+    const aliceOffer = parseP2pEnvelope(await createKeyOffer("1", 55));
+    if (!aliceOffer || aliceOffer.kind !== "key") throw new Error("expected key offer");
+    await acceptKeyOffer("peer-bob", 1, aliceOffer.pubKey);
+
+    stubCommand("history", () => [
+      makeMessage(10, {
+        text: "Deleted secret prompt",
+        deleted: true,
+        outgoing: false,
+      }),
+      makeMessage(11, {
+        text: "Bot message",
+        outgoing: false,
+        inlineKeyboard: [[{ text: "Switch", kind: "switchInline", data: "bot_query" }]],
+      }),
+    ]);
+    stubCommand("submit_outgoing", (args: unknown[]) => {
+      const body = (args[0] as { submission?: { body?: string } }).submission?.body ?? "";
+      return { queued: false, messages: [makeMessage(301, { text: body, outgoing: true })] };
+    });
+
+    render(ContextMenu);
+    render(Chat, {
+      props: {
+        dialog: makeDialog({ id: 55, kind: "user", title: "Bob" }),
+        slot: "1",
+        now: 1700000000,
+        onread: vi.fn(),
+        onsent: vi.fn(),
+        oninfo: vi.fn(),
+        onforward: vi.fn(),
+        onopenchat: vi.fn(),
+        ondraft: vi.fn(),
+        onjumped: vi.fn(),
+      },
+    });
+
+    const box = screen.getByPlaceholderText("Сообщение") as HTMLTextAreaElement;
+    await screen.findByText("Bot message");
+
+    // 1. Clicking switchInline must NOT overwrite existing composer draft.
+    await fireEvent.input(box, { target: { value: "Не стирать черновик" } });
+    await fireEvent.click(screen.getByRole("button", { name: /Switch/ }));
+    expect(box.value).toBe("Не стирать черновик");
+
+    // 2. Sending P2P invisible ink while replying to a deleted message must keep valid kyus-ink envelope (no plaintext quote prefix).
+    messageMenuAction(10, "Ответить").action();
+    await settle();
+    expect(document.querySelector(".compose-bar")?.textContent).toContain("Deleted secret prompt");
+
+    await fireEvent.click(screen.getByRole("button", { name: "P2P чернила и капсула времени" }));
+    await fireEvent.click(await screen.findByRole("button", { name: /Невидимые чернила/ }));
+    await new Promise((r) => setTimeout(r, 40));
+
+    const calls = callsOf("submit_outgoing");
+    expect(calls).toHaveLength(1);
+    const callPayload = calls[0].args[0] as { replyTo: number | null; submission: { body: string } };
+    expect(callPayload.replyTo).toBeNull();
+    expect(callPayload.submission.body.startsWith("kyus-ink:v1:")).toBe(true);
+    const env = parseP2pEnvelope(callPayload.submission.body);
+    expect(env?.kind).toBe("ink");
+    if (env && env.kind === "ink") {
+      expect(await decryptInvisibleInk("peer-bob", 1, env)).toBe("Не стирать черновик");
+    }
   });
 });

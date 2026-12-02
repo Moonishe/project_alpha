@@ -800,6 +800,7 @@ const FORGET_CHAT_TABLES: &[&str] = &[
     "local_pins",
     "local_message_pins",
     "peer_export_policy",
+    "translations_cache",
     "outgoing_queue",
 ];
 
@@ -2276,17 +2277,25 @@ pub fn delete_messages_inner(
     let mut unpin_elsewhere = conn.prepare_cached(
         "DELETE FROM local_message_pins WHERE message_id = ?1 AND peer_id > ?2",
     )?;
+    let mut untranslate_in_channel = conn.prepare_cached(
+        "DELETE FROM translations_cache WHERE peer_id = ?1 AND message_id = ?2",
+    )?;
+    let mut untranslate_elsewhere = conn.prepare_cached(
+        "DELETE FROM translations_cache WHERE message_id = ?1 AND peer_id > ?2",
+    )?;
     for id in ids {
         match channel_peer_id {
             Some(peer_id) => {
                 in_channel.execute(params![peer_id, id])?;
                 keep_in_channel.execute(params![peer_id, id, now])?;
                 unpin_in_channel.execute(params![peer_id, id])?;
+                untranslate_in_channel.execute(params![peer_id, id])?;
             }
             None => {
                 elsewhere.execute(params![id, CHANNEL_ID_CEILING])?;
                 keep_elsewhere.execute(params![id, CHANNEL_ID_CEILING, now])?;
                 unpin_elsewhere.execute(params![id, CHANNEL_ID_CEILING])?;
+                untranslate_elsewhere.execute(params![id, CHANNEL_ID_CEILING])?;
             }
         };
     }
@@ -5608,5 +5617,35 @@ mod tests {
         save_messages(&mut conn, &[edited]).unwrap();
         assert!(conn.total_changes() > before, "changed row must still write");
         assert_eq!(get_message(&conn, 7, 1).unwrap().text, "edited");
+    }
+
+    #[test]
+    fn delete_messages_and_clear_chat_purge_translations_cache() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let ch = -10077_i64;
+        save_dialogs(&mut conn, 0, &[dialog(7, "Alice"), dialog(ch, "Chan")], false).unwrap();
+        save_messages(
+            &mut conn,
+            &[
+                MessageRow { peer_id: 7, id: 10, text: "secret dm".into(), ..message(10) },
+                MessageRow { peer_id: 7, id: 11, text: "keep dm".into(), ..message(11) },
+                MessageRow { peer_id: ch, id: 20, text: "secret ch".into(), ..message(20) },
+            ],
+        )
+        .unwrap();
+        save_translation(&conn, 7, 10, "ru", "google", "секрет", &[], 100).unwrap();
+        save_translation(&conn, 7, 11, "ru", "google", "оставить", &[], 100).unwrap();
+        save_translation(&conn, ch, 20, "ru", "google", "канал", &[], 100).unwrap();
+
+        delete_messages(&mut conn, false, None, &[10]).unwrap();
+        assert!(cached_translation(&conn, 7, 10, "ru", "google").unwrap().is_none());
+        assert!(cached_translation(&conn, 7, 11, "ru", "google").unwrap().is_some());
+
+        delete_messages(&mut conn, false, Some(ch), &[20]).unwrap();
+        assert!(cached_translation(&conn, ch, 20, "ru", "google").unwrap().is_none());
+
+        clear_or_archive_chat_with_outbox(&mut conn, 7, false).unwrap();
+        assert!(cached_translation(&conn, 7, 11, "ru", "google").unwrap().is_none());
     }
 }

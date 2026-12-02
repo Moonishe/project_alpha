@@ -122,6 +122,25 @@ enum SendEcho {
 /// Non-panicking replacement for grammers 0.12's private
 /// `map_random_ids_to_messages`, which accepts only `Updates::Updates` and
 /// manufactures `MessageEmpty(id=0)` when the echo is absent.
+pub(crate) fn response_has_live_message(response: &tl::enums::Updates) -> bool {
+    match response {
+        tl::enums::Updates::UpdateShortSentMessage(_) => true,
+        tl::enums::Updates::Updates(updates) => updates.updates.iter().any(|u| {
+            matches!(
+                u,
+                tl::enums::Update::NewMessage(_) | tl::enums::Update::NewChannelMessage(_)
+            )
+        }),
+        tl::enums::Updates::Combined(combined) => combined.updates.iter().any(|u| {
+            matches!(
+                u,
+                tl::enums::Update::NewMessage(_) | tl::enums::Update::NewChannelMessage(_)
+            )
+        }),
+        _ => false,
+    }
+}
+
 fn classify_send_response(response: tl::enums::Updates, random_ids: &[i64]) -> SendEcho {
     use std::collections::{HashMap, HashSet};
 
@@ -444,7 +463,7 @@ pub(crate) async fn clear_history_with_outbox(
     if peer.id.kind() == PeerKind::Channel {
         return Err(UiError::new("CHANNEL_INVALID", "channels cannot be cleared"));
     }
-    let _suppress = queue.map(|q| q.suppress_peer(&handles.slot, handles.generation, peer_id));
+    let mut suppress = queue.map(|q| q.suppress_peer(&handles.slot, handles.generation, peer_id));
     let peer_mutex = queue.map(|q| q.peer_lock(&handles.slot, handles.generation, peer_id));
     let _peer_guard = match peer_mutex.as_ref() {
         Some(lock) => Some(lock.lock().await),
@@ -466,6 +485,9 @@ pub(crate) async fn clear_history_with_outbox(
         Ok(done.offset)
     })
     .await?;
+    if let Some(guard) = suppress.as_mut() {
+        guard.mark_remote_confirmed();
+    }
     let keep_cached = tg.settings.privacy_for(&handles.slot).cache_removed_chats;
     let purged = if let Some(q) = queue {
         let mut epochs = q.peer_epoch.lock().map_err(UiError::internal)?;
@@ -482,6 +504,9 @@ pub(crate) async fn clear_history_with_outbox(
             cache::clear_or_archive_chat_with_outbox(conn, peer_id, keep_cached)
         })?
     };
+    if let Some(guard) = suppress.as_mut() {
+        guard.complete_local_cleanup();
+    }
     crate::outbox::finalize_purged_peer(tg, &handles, peer_id, &purged);
     tg.recompute_unread();
     Ok(())
@@ -502,13 +527,16 @@ pub(crate) async fn delete_chat_with_outbox(
 ) -> Result<(), UiError> {
     let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
-    let _suppress = queue.map(|q| q.suppress_peer(&handles.slot, handles.generation, peer_id));
+    let mut suppress = queue.map(|q| q.suppress_peer(&handles.slot, handles.generation, peer_id));
     let peer_mutex = queue.map(|q| q.peer_lock(&handles.slot, handles.generation, peer_id));
     let _peer_guard = match peer_mutex.as_ref() {
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
     handles.client.delete_dialog(peer).await?;
+    if let Some(guard) = suppress.as_mut() {
+        guard.mark_remote_confirmed();
+    }
     let keep_cached = tg.settings.privacy_for(&handles.slot).cache_removed_chats;
     let purged = if let Some(q) = queue {
         let mut epochs = q.peer_epoch.lock().map_err(UiError::internal)?;
@@ -525,6 +553,9 @@ pub(crate) async fn delete_chat_with_outbox(
             cache::clear_or_archive_chat_with_outbox(conn, peer_id, keep_cached)
         })?
     };
+    if let Some(guard) = suppress.as_mut() {
+        guard.complete_local_cleanup();
+    }
     crate::outbox::finalize_purged_peer(tg, &handles, peer_id, &purged);
     tg.recompute_unread();
     Ok(())
@@ -1669,7 +1700,7 @@ async fn copy_resend_one(
     let guard = TempFileGuard(copy_temp_path(i64::from(raw.id), ext));
     let downloaded = match &media {
         MediaCopy::Photo { media: inner, .. } | MediaCopy::Document { media: inner, .. } => {
-            crate::chats::download_to(&from_handles.client, inner, &guard.0, |_| {}, None).await
+            crate::chats::download_to(from_handles.media_client(), inner, &guard.0, |_| {}, None).await
         }
     };
     downloaded?;
@@ -2308,6 +2339,7 @@ async fn send_file_inner(
     tauri::async_runtime::spawn_blocking(prune_staging);
     let handles = tg.handles_for(slot).await?;
     crate::outbox::check_replay(tg, &handles, replay)?;
+    let schedule_date = crate::chats::validate_schedule_date(file.schedule_date)?;
     let peer = resolve_peer(&handles, file.peer_id).await?;
     let size = source.size();
     let boost = tg.settings.get().download_boost;
@@ -2355,7 +2387,7 @@ async fn send_file_inner(
         message.document(uploaded)
     };
 
-    let schedule_date = file.schedule_date.filter(|&d| d > 0);
+    let schedule_date = crate::chats::validate_schedule_date(schedule_date)?;
     let random_id = replay.map_or_else(|| generate_random_ids(1)[0], |replay| replay.random_id);
     let request = tl::functions::messages::SendMedia {
         silent: file.silent,
@@ -2386,6 +2418,7 @@ async fn send_file_inner(
         || schedule_send_offline(tg, &handles),
     )
     .await?;
+    let echoed_live = response_has_live_message(&response);
     let mut pending = accepted_pending_row(file.peer_id, random_id, caption, file.reply_to);
     pending.kind = if file.as_photo {
         "photo"
@@ -2413,7 +2446,7 @@ async fn send_file_inner(
         pending,
     )
     .await;
-    if schedule_date.is_none() {
+    if schedule_date.is_none() || echoed_live {
         cache_sent_rows(&handles, std::slice::from_ref(&row));
         crate::chats::maybe_mark_read_after_send(
             tg,
@@ -2484,7 +2517,7 @@ async fn upload<S: tokio::io::AsyncRead + Unpin>(
         report: Box::new(move |done| ui.upload_progress(&token, done)),
     };
     handles
-        .client
+        .media_client()
         .upload_stream(&mut reader, size, name.to_owned())
         .await
         .map_err(upload_stream_error)
@@ -2571,7 +2604,7 @@ async fn upload_staged_parallel(
     let mut set = tokio::task::JoinSet::new();
 
     for _ in 0..worker_count {
-        let client = handles.client.clone();
+        let client = handles.media_client().clone();
         let ui = handles.ui.clone();
         let token = token.to_owned();
         let file = std::sync::Arc::clone(&file);
@@ -3551,10 +3584,13 @@ pub async fn delete_user_messages(
     let channel = channel_of(&peer)
         .ok_or_else(|| UiError::new("ADMIN_UNSUPPORTED", "удаление сообщений участника доступно в супергруппах"))?;
     let participant: tl::enums::InputPeer = (&resolve_peer(&handles, user_id).await?).into();
-    handles
-        .client
-        .invoke(&tl::functions::channels::DeleteParticipantHistory { channel, participant })
-        .await?;
+    let request = tl::functions::channels::DeleteParticipantHistory { channel, participant };
+    clear_history_until_done(|| async {
+        let tl::enums::messages::AffectedHistory::History(done) =
+            handles.client.invoke(&request).await?;
+        Ok(done.offset)
+    })
+    .await?;
     Ok(())
 }
 

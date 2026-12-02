@@ -12,7 +12,7 @@ use crate::{
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -619,6 +619,7 @@ type PeerKey = (String, u64, i64);
 pub(crate) struct Queue {
     active: Mutex<HashMap<Account, i64>>,
     suppressed: Mutex<HashMap<PeerKey, usize>>,
+    sticky_suppressed: Mutex<HashSet<PeerKey>>,
     pub(crate) peer_epoch: Mutex<HashMap<PeerKey, u64>>,
     peer_locks: Mutex<HashMap<PeerKey, Arc<tokio::sync::Mutex<()>>>>,
     wake: Notify,
@@ -627,10 +628,31 @@ pub(crate) struct Queue {
 pub(crate) struct PeerSuppressGuard<'a> {
     queue: &'a Queue,
     key: PeerKey,
+    remote_confirmed: bool,
+    local_cleaned: bool,
+}
+
+impl<'a> PeerSuppressGuard<'a> {
+    pub(crate) fn mark_remote_confirmed(&mut self) {
+        self.remote_confirmed = true;
+    }
+
+    pub(crate) fn complete_local_cleanup(&mut self) {
+        self.local_cleaned = true;
+        if let Ok(mut sticky) = self.queue.sticky_suppressed.lock() {
+            sticky.remove(&self.key);
+        }
+    }
 }
 
 impl Drop for PeerSuppressGuard<'_> {
     fn drop(&mut self) {
+        let stick = self.remote_confirmed && !self.local_cleaned;
+        if stick {
+            if let Ok(mut sticky) = self.queue.sticky_suppressed.lock() {
+                sticky.insert(self.key.clone());
+            }
+        }
         if let Ok(mut map) = self.queue.suppressed.lock() {
             if let Some(count) = map.get_mut(&self.key) {
                 if *count <= 1 {
@@ -640,7 +662,9 @@ impl Drop for PeerSuppressGuard<'_> {
                 }
             }
         }
-        self.queue.wake.notify_one();
+        if !stick {
+            self.queue.wake.notify_one();
+        }
     }
 }
 
@@ -668,7 +692,12 @@ impl Queue {
         if let Ok(mut map) = self.suppressed.lock() {
             *map.entry(key.clone()).or_insert(0) += 1;
         }
-        PeerSuppressGuard { queue: self, key }
+        PeerSuppressGuard {
+            queue: self,
+            key,
+            remote_confirmed: false,
+            local_cleaned: false,
+        }
     }
 
     pub(crate) fn is_suppressed(&self, slot: &str, generation: u64, peer_id: i64) -> bool {
@@ -677,6 +706,11 @@ impl Queue {
             .lock()
             .map(|map| map.contains_key(&key))
             .unwrap_or(false)
+            || self
+                .sticky_suppressed
+                .lock()
+                .map(|map| map.contains(&key))
+                .unwrap_or(false)
     }
 
     pub(crate) fn peer_lock(
@@ -708,7 +742,8 @@ impl Queue {
     }
 
     fn blocked_peers(&self, slot: &str, generation: u64) -> Vec<i64> {
-        self.suppressed
+        let mut peers: Vec<i64> = self
+            .suppressed
             .lock()
             .map(|map| {
                 map.keys()
@@ -716,7 +751,15 @@ impl Queue {
                     .map(|(_, _, peer_id)| *peer_id)
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Ok(sticky) = self.sticky_suppressed.lock() {
+            for (s, g, peer_id) in sticky.iter() {
+                if s == slot && *g == generation && !peers.contains(peer_id) {
+                    peers.push(*peer_id);
+                }
+            }
+        }
+        peers
     }
 
     fn claim(
@@ -1497,5 +1540,35 @@ mod tests {
             assert!(res.is_err());
         }
         assert!(get(&db, j_keep).unwrap().is_some(), "rollback must preserve outgoing_queue row");
+    }
+
+    #[test]
+    fn sticky_suppression_persists_after_confirmed_delete_when_local_cleanup_fails() {
+        let queue = Queue::default();
+
+        // Pre-confirm drop releases suppression (e.g., RPC failed before Telegram deleted).
+        {
+            let _guard = queue.suppress_peer("1", 2, 99);
+            assert!(queue.is_suppressed("1", 2, 99));
+        }
+        assert!(!queue.is_suppressed("1", 2, 99));
+        assert!(!queue.blocked_peers("1", 2).contains(&99));
+
+        // Post-confirm drop without local cleanup keeps queue suppressed cleanly.
+        {
+            let mut guard = queue.suppress_peer("1", 2, 99);
+            guard.mark_remote_confirmed();
+        }
+        assert!(queue.is_suppressed("1", 2, 99));
+        assert!(queue.blocked_peers("1", 2).contains(&99));
+
+        // Succeeding on retry lifts sticky suppression.
+        {
+            let mut guard = queue.suppress_peer("1", 2, 99);
+            guard.mark_remote_confirmed();
+            guard.complete_local_cleanup();
+        }
+        assert!(!queue.is_suppressed("1", 2, 99));
+        assert!(!queue.blocked_peers("1", 2).contains(&99));
     }
 }

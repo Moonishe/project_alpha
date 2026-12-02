@@ -285,7 +285,7 @@ export type DiscussionInfo = { discussionPeerId: number, topMsgId: number, readI
 
 export type EditedText = { text: string, entities: Array<Entity>, };
 
-export type EffectiveConnectionSpec = { proxyUrl: string | null, useIpv6: boolean, obfuscatedTransport: boolean, paddedIntermediate: boolean, routeSig: string, };
+export type EffectiveConnectionSpec = { proxyUrl: string | null, useIpv6: boolean, obfuscatedTransport: boolean, paddedIntermediate: boolean, routeSig: string, mediaProxyUrl: string | null, mediaObfuscatedTransport: boolean, mediaPaddedIntermediate: boolean, };
 
 /**
  * One span of formatting or a link inside a message text.
