@@ -16,6 +16,8 @@
   import NetworkSettingsSection from "./NetworkSettingsSection.svelte";
   import PrivacySecuritySection from "./PrivacySecuritySection.svelte";
   import TranslationSettingsSection from "./TranslationSettingsSection.svelte";
+  import BlockedUsersModal from "./BlockedUsersModal.svelte";
+  import { CURRENCY_LABELS, getCurrencyRates } from "./currencyLens";
   import { showToast } from "./notify.svelte";
   import {
     clearPanicCode,
@@ -34,6 +36,7 @@
   import { formatMaskedPhone, type HidePhoneMode } from "./phoneMask";
   import {
     ATMOSPHERE_OPTIONS,
+    CURRENCY_LENS_TARGETS,
     DOUBLE_TAP_INCOMING_OPTIONS,
     DOUBLE_TAP_OUTGOING_OPTIONS,
     applyTextSize,
@@ -467,6 +470,8 @@
   let scamStatus = $state<string | null>(null);
   let scamFileInput = $state<HTMLInputElement>();
   let heldDesc = $state<HoldDescriptionPayload | null>(null);
+  let blockedModalOpen = $state(false);
+  let currencyBusy = $state(false);
 
   const ghostMasterOn = $derived(
     Boolean(
@@ -2072,6 +2077,30 @@
                   />
                   <span class="os-switch" class:on={privacy?.hideBlockedMessages && privacy?.hideBlockedReplies} aria-hidden="true"></span>
                 </label>
+                <label class="pref-row">
+                  <span class="pref-copy"><span class="pref-title">Скрывать ботов в чёрном списке</span></span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.hideBotsInBlacklist}
+                    onchange={(event) => {
+                      prefs.hideBotsInBlacklist = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.hideBotsInBlacklist} aria-hidden="true"></span>
+                </label>
+                <div class="pref-row">
+                  <span class="pref-copy"><span class="pref-title">Список заблокированных</span></span>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    use:squish={{ scale: 0.95 }}
+                    onclick={() => (blockedModalOpen = true)}
+                  >
+                    Открыть
+                  </button>
+                </div>
               </div>
             </div>
           {/if}
@@ -4405,6 +4434,65 @@
                 </div>
               </div>
             </div>
+            <div class="stage-section">
+              <h3 class="group-title">Конвертер валют (Currency Lens)</h3>
+              <div class="card-group">
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Подсвечивать цены в сообщениях</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.currencyLensEnabled}
+                    onchange={(event) => {
+                      prefs.currencyLensEnabled = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.currencyLensEnabled} aria-hidden="true"></span>
+                </label>
+                <label class="pref-row compact">
+                  <span class="pref-copy">
+                    <span class="pref-title">Целевая валюта</span>
+                  </span>
+                  <select
+                    class="os-select"
+                    value={prefs.currencyLensTarget}
+                    onchange={(event) => {
+                      prefs.currencyLensTarget = event.currentTarget.value as typeof prefs.currencyLensTarget;
+                      saveSettings();
+                    }}
+                  >
+                    {#each CURRENCY_LENS_TARGETS as code (code)}
+                      <option value={code}>{CURRENCY_LABELS[code] ?? code}</option>
+                    {/each}
+                  </select>
+                </label>
+                <div class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Курсы валют и крипты</span>
+                  </span>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    disabled={currencyBusy}
+                    use:squish={{ scale: 0.95 }}
+                    onclick={async () => {
+                      currencyBusy = true;
+                      try {
+                        const snap = await getCurrencyRates(true);
+                        showToast(snap.source === "live" ? "Курсы валют обновлены" : "Используется кэшированный курс");
+                      } finally {
+                        currencyBusy = false;
+                      }
+                    }}
+                  >
+                    {currencyBusy ? "…" : "Обновить курсы"}
+                  </button>
+                </div>
+              </div>
+            </div>
             <TranslationSettingsSection
               {privacy}
               {onprivacyUpdated}
@@ -4929,6 +5017,9 @@
       </div>
       <p class="hold-desc-body">{heldDesc.text}</p>
     </div>
+  {/if}
+  {#if blockedModalOpen}
+    <BlockedUsersModal slot={accountSlot} onclose={() => (blockedModalOpen = false)} />
   {/if}
   </div>
 </div>

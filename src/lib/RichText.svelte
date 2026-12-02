@@ -2,6 +2,8 @@
   import type { Entity } from "./ipc";
   import type { LinkOpenRequest } from "./linkGuard";
   import { tokenizeCodeBlock } from "./codeHighlight";
+  import { extractCurrencyMatches } from "./currencyLens";
+  import { openCurrencyPopover } from "./currencyPopoverState.svelte";
   import { autoLinkEntities, allowedLinkHref, groupPieces, type Piece } from "./richText";
   import { settings } from "./settings.svelte";
   import { sanitizeTextWithEntities } from "./textSanitize";
@@ -196,7 +198,30 @@
       }}>{outText}</span
     >
   {:else}
-    {outText}
+    {@const prices = settings.currencyLensEnabled ? extractCurrencyMatches(outText) : []}
+    {#if prices.length === 0}
+      {outText}
+    {:else}
+      {@const parts = (() => {
+        const list: { text: string; match?: (typeof prices)[number] }[] = [];
+        let cursor = 0;
+        for (const m of prices) {
+          if (m.start > cursor) list.push({ text: outText.slice(cursor, m.start) });
+          list.push({ text: m.raw, match: m });
+          cursor = m.end;
+        }
+        if (cursor < outText.length) list.push({ text: outText.slice(cursor) });
+        return list;
+      })()}
+      {#each parts as part, idx (idx)}{#if part.match}<button
+            type="button"
+            class="currency-chip"
+            onclick={(event) => {
+              event.stopPropagation();
+              openCurrencyPopover([part.match!], event.currentTarget.getBoundingClientRect(), 0);
+            }}
+          >{part.text}</button>{:else}{part.text}{/if}{/each}
+    {/if}
   {/if}
 {/snippet}
 
@@ -401,5 +426,23 @@
     text-decoration-color: var(--link);
     background: color-mix(in srgb, var(--link) 12%, transparent);
     border-radius: 3px;
+  }
+
+  .currency-chip {
+    display: inline;
+    padding: 0 2px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    line-height: inherit;
+    cursor: pointer;
+    text-decoration: underline dotted color-mix(in srgb, var(--accent) 68%, transparent);
+    text-underline-offset: 2px;
+  }
+
+  .currency-chip:hover {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
   }
 </style>

@@ -179,6 +179,8 @@
   import Confirm from "../lib/Confirm.svelte";
   import Icon from "../lib/Icon.svelte";
   import { formatLookerStatus, getLookerEntry } from "../lib/theLooker.svelte";
+  import { extractCurrencyMatches } from "../lib/currencyLens";
+  import { openCurrencyPopover } from "../lib/currencyPopoverState.svelte";
 
   const MediaViewerLazy = lazyComponent(() => import("../lib/MediaViewer.svelte"));
   const CommentsPanelLazy = lazyComponent(() => import("../lib/CommentsPanel.svelte"));
@@ -4088,6 +4090,15 @@
       }
     }
     const anchor = (event.target as HTMLElement).closest("a, button[data-copy-url]");
+    const detectedPrices = prefs.currencyLensEnabled && first.text ? extractCurrencyMatches(first.text) : [];
+    if (detectedPrices.length > 1) {
+      toolsGroup.push({
+        label: `Пересчитать все суммы (${detectedPrices.length})`,
+        icon: "search",
+        action: () =>
+          openCurrencyPopover(detectedPrices, new DOMRect(event.clientX, event.clientY, 0, 0), -1),
+      });
+    }
     const link = anchor
       ? canonicalMessageLink(
           item.parts, anchor.textContent ?? "", anchor.getAttribute("href") ?? anchor.getAttribute("data-copy-url") ?? "",

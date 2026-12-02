@@ -79,6 +79,7 @@
   const SettingsModalLazy = lazyComponent(() => import("../lib/SettingsModal.svelte"));
   const ForwardPickerLazy = lazyComponent(() => import("../lib/ForwardPicker.svelte"));
   import Toast from "../lib/Toast.svelte";
+  import CurrencyPopover from "../lib/CurrencyPopover.svelte";
   import { showToast } from "../lib/notify.svelte";
   import {
     resetTrackingFilter,
@@ -3057,6 +3058,7 @@
 {/if}
 
 <Toast />
+<CurrencyPopover />
 
 {#if prefs.showPillStack}
   <div class="pill-stack-dock">
