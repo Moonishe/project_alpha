@@ -36,6 +36,7 @@ type SurfaceMeta = {
   opts: GlassOptions;
   lastKey: string;
   lastRimKey: string;
+  lastStateKey: string;
 };
 
 const DEFS_SVG_ID = "kyus-lg-defs";
@@ -699,6 +700,7 @@ function clearSurfaceFilter(node: HTMLElement, meta: SurfaceMeta): void {
     meta.lastKey = "";
   }
   meta.lastRimKey = "";
+  meta.lastStateKey = "";
 }
 
 function updateSurface(node: HTMLElement): void {
@@ -707,9 +709,17 @@ function updateSurface(node: HTMLElement): void {
 
   const { eco, hq, glass } = readEnvironment();
   if (meta.opts.disabled || eco || !hq) {
+    if (meta.lastStateKey === "off") return;
     clearSurfaceFilter(node, meta);
+    meta.lastStateKey = "off";
     return;
   }
+
+  const tier = meta.opts.tier ?? "surface";
+  const chromatic = Boolean(meta.opts.chromatic && glass === "realistic");
+  const stateKey = `on|${tier}|${chromatic ? "1" : "0"}`;
+  if (meta.lastStateKey === stateKey) return;
+  meta.lastStateKey = stateKey;
 
   node.removeAttribute("data-lensing");
   node.removeAttribute("data-rim");
@@ -722,8 +732,8 @@ function updateSurface(node: HTMLElement): void {
   meta.lastRimKey = "";
 
   node.setAttribute("data-glass-active", "on");
-  node.setAttribute("data-glass-tier", meta.opts.tier ?? "surface");
-  if (meta.opts.chromatic && glass === "realistic") {
+  node.setAttribute("data-glass-tier", tier);
+  if (chromatic) {
     node.setAttribute("data-glass-chromatic", "on");
   } else {
     node.removeAttribute("data-glass-chromatic");
@@ -741,7 +751,7 @@ export function liquidGlass(
     registry.delete(node);
   }
   const id = `ox-lg-f-${++idCounter}`;
-  const meta: SurfaceMeta = { id, opts: { ...opts }, lastKey: "", lastRimKey: "" };
+  const meta: SurfaceMeta = { id, opts: { ...opts }, lastKey: "", lastRimKey: "", lastStateKey: "" };
   registry.set(node, meta);
 
   updateSurface(node);

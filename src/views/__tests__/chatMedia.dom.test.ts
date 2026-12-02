@@ -6,10 +6,11 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 import { forgetMediaUrls } from "../../lib/ipc";
+import { toastState } from "../../lib/notify.svelte";
 import { settings } from "../../lib/settings.svelte";
-import { click, mountChat, query, settle } from "../../lib/test-setup/chat";
+import { click, messageMenuAction, mountChat, openContextMenu, query, runMenuAction, settle } from "../../lib/test-setup/chat";
 import { makeMessage } from "../../lib/test-setup/fixtures";
-import { callsOf, stubCommand } from "../../lib/test-setup/tauri";
+import { callsOf, deferredInvoke, stubCommand } from "../../lib/test-setup/tauri";
 
 // MessageImage only learns that a bubble scrolled near the viewport through an
 // IntersectionObserver, and the global stub is inert: install a controllable
@@ -76,6 +77,170 @@ function preservedMedia(overrides: Parameters<typeof makeMessage>[1] = {}) {
     ...overrides,
   });
 }
+
+describe("message media cache eviction", () => {
+  const photo = (id: number, groupedId: string | null = null) => makeMessage(id, {
+    text: "", kind: "photo", imageW: 400, imageH: 240, groupedId,
+  });
+  const loaded = (id: number) => query(`.message[data-key="${id}"] .image img`);
+
+  it("invalidates an individual photo and waits for a click before fetching it again", async () => {
+    stubCommand("message_image", (args: unknown[]) => `C:/cache/${(args[0] as { messageId: number }).messageId}.jpg`);
+    stubCommand("evict_message_media_cache", () => ({ messageIds: [88], removedFiles: 2, failedPaths: 0 }));
+    mountChat({ cached: [photo(88), photo(89)] });
+    await settle();
+    fire("400px", true);
+    await vi.waitFor(() => expect(loaded(88)).not.toBeNull());
+    await vi.waitFor(() => expect(loaded(89)).not.toBeNull());
+
+    messageMenuAction(88, "Очистить кэш файла");
+    await settle();
+    expect(callsOf("evict_message_media_cache")[0].args[0]).toEqual({
+      slot: "111", peerId: 7, messageId: 88, album: false,
+    });
+    expect(loaded(88)).toBeNull();
+    expect(loaded(89)).not.toBeNull();
+    fire("400px", false);
+    fire("400px", true);
+    await settle();
+    expect(callsOf("message_image")).toHaveLength(2);
+
+    click('.message[data-key="88"] button.image');
+    fire("400px", true);
+    await vi.waitFor(() => expect(loaded(88)).not.toBeNull());
+    expect(callsOf("message_image")).toHaveLength(3);
+  });
+
+  it("targets the clicked album cell and waits for the server-reported local album IDs", async () => {
+    stubCommand("message_image", (args: unknown[]) => `C:/cache/${(args[0] as { messageId: number }).messageId}.jpg`);
+    stubCommand("evict_message_media_cache", () => ({ messageIds: [90, 91], removedFiles: 3, failedPaths: 1 }));
+    mountChat({ cached: [photo(90, "122"), photo(91, "122")] });
+    await settle();
+    fire("400px", true);
+    await vi.waitFor(() => expect(document.querySelectorAll(".album .image img")).toHaveLength(2));
+
+    const second = [...document.querySelectorAll<HTMLElement>(".album button.image")][1];
+    openContextMenu(second);
+    runMenuAction("Очистить кэш альбома");
+    await settle();
+    expect(callsOf("evict_message_media_cache")[0].args[0]).toEqual({
+      slot: "111", peerId: 7, messageId: 91, album: true,
+    });
+    expect(document.querySelectorAll(".album .image img")).toHaveLength(0);
+    expect(toastState.text).toContain("Не удалось удалить: 1");
+  });
+
+  it("keeps the existing image when the backend reports a busy writer", async () => {
+    stubCommand("message_image", () => "C:/cache/92.jpg");
+    const eviction = deferredInvoke("evict_message_media_cache");
+    mountChat({ cached: [photo(92)] });
+    await settle();
+    fire("400px", true);
+    await vi.waitFor(() => expect(loaded(92)).not.toBeNull());
+
+    messageMenuAction(92, "Очистить кэш файла");
+    eviction.reject({ code: "MEDIA_CACHE_BUSY", message: "busy", waitSeconds: null });
+    await settle();
+    expect(loaded(92)).not.toBeNull();
+    expect(toastState.text).toContain("Файл загружается или очищается");
+    expect(callsOf("message_image")).toHaveLength(1);
+  });
+
+  it("ignores a stale thumbnail result delivered after eviction", async () => {
+    const old = deferredInvoke<string>("message_image");
+    stubCommand("evict_message_media_cache", () => ({ messageIds: [93], removedFiles: 1, failedPaths: 0 }));
+    mountChat({ cached: [photo(93)] });
+    await settle();
+    fire("400px", true);
+    expect(callsOf("message_image")).toHaveLength(1);
+
+    messageMenuAction(93, "Очистить кэш файла");
+    await settle();
+    old.resolve("C:/cache/93.jpg");
+    await settle();
+    expect(loaded(93)).toBeNull();
+    expect(callsOf("message_image")).toHaveLength(1);
+  });
+
+  it("discards a cached text preview and leaves the explicit preview button available", async () => {
+    let version = 0;
+    stubCommand("read_text_preview", () => ({ text: `preview ${++version}`, totalBytes: 9, truncated: false, ext: "txt" }));
+    stubCommand("evict_message_media_cache", () => ({ messageIds: [94], removedFiles: 1, failedPaths: 0 }));
+    mountChat({ cached: [makeMessage(94, { kind: "document", text: "", fileName: "notes.txt", fileSize: 9 })] });
+    await settle();
+    click(".tfp-load-btn");
+    await settle();
+    expect(query(".tfp-code")?.textContent).toBe("preview 1");
+
+    messageMenuAction(94, "Очистить кэш файла");
+    await settle();
+    expect(query(".tfp-code")).toBeNull();
+    expect(ios.some((io) => io.opts.threshold === 0.05 && io.targets.length > 0)).toBe(false);
+    expect(callsOf("read_text_preview")).toHaveLength(1);
+
+    click(".tfp-load-btn");
+    await settle();
+    expect(query(".tfp-code")?.textContent).toBe("preview 2");
+  });
+});
+
+it("opens an inline GIF at its displayed frame and starts viewer navigation from zero", async () => {
+  settings.autoplayGifs = true;
+  stubCommand("message_file", (args: unknown[]) => `C:/cache/${(args[0] as { messageId: number }).messageId}.mp4`);
+  const media = { text: "", imageW: 400, imageH: 240, playable: true };
+  mountChat({ cached: [makeMessage(96, { ...media, kind: "gif" }), makeMessage(97, { ...media, kind: "video" })] });
+  await settle();
+  fire("100px", true);
+  await vi.waitFor(() => expect(query('.message[data-key="96"] video')).not.toBeNull());
+  const inline = query('.message[data-key="96"] video') as HTMLVideoElement;
+  inline.currentTime = 3.75;
+
+  click('.message[data-key="96"] button.image');
+  await settle();
+  const firstView = query(".viewer video") as HTMLVideoElement;
+  Object.defineProperties(firstView, { readyState: { value: 1 }, duration: { value: 6 } });
+  firstView.dispatchEvent(new Event("loadedmetadata"));
+  expect(firstView.currentTime).toBe(3.75);
+
+  click(".viewer-next");
+  await settle();
+  const next = query(".viewer video") as HTMLVideoElement;
+  expect(next.currentTime).toBe(0);
+  expect(next.autoplay).toBe(true);
+
+  click(".viewer-prev");
+  await settle();
+  const back = query(".viewer video") as HTMLVideoElement;
+  expect(back.currentTime).toBe(0);
+  expect(back.autoplay).toBe(true);
+});
+
+it("keeps protected attachments readable while hiding export actions", async () => {
+  mountChat({ cached: [makeMessage(191, {
+    kind: "photo", imageW: 400, imageH: 240, text: "Protected photo", exportProtected: true,
+  })] });
+  await settle();
+  const menu = openContextMenu(query('.message[data-key="191"]')!);
+  expect(menu.some((entry) => entry.label.startsWith("Сохранить"))).toBe(false);
+  expect(menu.some((entry) => entry.label === "Ответить")).toBe(true);
+  click('.message[data-key="191"] button.image');
+  await settle();
+  expect(query(".viewer")).not.toBeNull();
+  expect(query(".viewer-save")).toBeNull();
+  expect(callsOf("save_file")).toHaveLength(0);
+});
+
+it("reports the path returned by the save command when it uses a fallback folder", async () => {
+  stubCommand("save_file", () => "C:/Users/Test/Documents/Kyus/notes.txt");
+  mountChat({ cached: [makeMessage(192, { kind: "document", text: "", fileName: "notes.txt" })] });
+  await settle();
+  const menu = openContextMenu(query('.message[data-key="192"]')!);
+  const save = menu.find((entry) => entry.label.startsWith("Сохранить"));
+  expect(save).toBeDefined();
+  runMenuAction(save!.label);
+  await settle();
+  expect(toastState.text).toContain("C:/Users/Test/Documents/Kyus/notes.txt");
+});
 
 describe("preserved media without dimensions opens from the UI (N-10)", () => {
   it("opens a preserved photo inline through deleted_media_path, not a download", async () => {

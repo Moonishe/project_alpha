@@ -44,6 +44,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ghostRead: false,
   ghostTyping: false,
   ghostOnline: false,
+  markReadAfterSend: false,
+  accountPrivacy: {},
   saveDeleted: false,
   saveTtl: false,
   cacheRemovedChats: false,
@@ -53,20 +55,70 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showResultsBeforeVoting: true,
   unlimitedPins: false,
   showSeconds: false,
+  hideBlockedMessages: false,
+  hideBlockedReplies: false,
   lazyAccounts: false,
   shredBeforeDelete: false,
   proxyUrl: "",
   deviceModel: "",
   systemVersion: "",
   appVersion: "",
+  downloadBoost: 0,
+  captureProtection: 0,
+  blockDangerousAutoDownload: true,
+  blockArchiveAutoDownload: false,
+  tgWsProxyEnabled: false,
+  tgWsProxyDcMap: "",
+  proxies: [],
+  proxySubscriptions: [],
+  activeProxyId: null,
+  proxyEnabled: false,
+  mediaRouteMode: "same",
+  mediaProxyId: null,
+  proxyRotationEnabled: false,
+  proxyRotationTimeoutSec: 10,
+  bypassProxyOnVpn: false,
+  ipStrategy: 0,
+  dohProvider: 0,
+  customDohUrl: "",
+  translationProvider: "google",
+  translationTargetLang: "ru",
+  translationKeepMarkdown: true,
+  translationDeeplKey: "",
+  llmProvider: "openai",
+  llmBaseUrl: "",
+  llmModel: "",
+  llmApiKeys: "",
+  llmSystemPrompt: "",
+  llmTemperatureTenths: 3,
+  autoTranslateChats: [],
+  autoTranslateChatsBySlot: {},
+  spoilerChatsBySlot: {},
+  disableLinkPreviews: false,
+  askBeforeSendingSticker: false,
+  askBeforeSendingGif: false,
+  voiceNoiseSuppression: true,
+  voiceEchoCancellation: true,
+  voiceAutoGain: true,
+  voiceBitrateKbps: 32,
 };
 
 export function resetTauriMock(): void {
   calls = [];
   routes = [];
   perCommand = new Map();
+  let mockSafeMode = false;
+  const mockPlugins = new Map<string, Record<string, unknown>>();
   const fallbacks: [string, Resolver][] = [
     ["get_settings", () => ({ ...DEFAULT_SETTINGS })],
+    ["set_download_boost", (args: unknown[]) => {
+      const level = Math.max(0, Math.min(2, Math.trunc(Number((args[0] as { level?: number })?.level ?? 0))));
+      return { ...DEFAULT_SETTINGS, downloadBoost: level };
+    }],
+    ["set_capture_protection", (args: unknown[]) => {
+      const mode = Math.max(0, Math.min(2, Math.trunc(Number((args[0] as { mode?: number })?.mode ?? 0))));
+      return { ...DEFAULT_SETTINGS, captureProtection: mode };
+    }],
     ["allowed_reactions", () => null],
     ["search_people", () => []],
     ["chat_receipts", () => []],
@@ -75,6 +127,52 @@ export function resetTauriMock(): void {
     ["history", () => []],
     ["quote_previews", () => []],
     ["mark_read", () => undefined],
+    ["read_text_preview", () => ({ text: "", truncated: false, totalBytes: 0, ext: "txt" })],
+    ["net_status", () => ({
+      effectiveRoute: "direct",
+      mediaRoute: "same",
+      vpnActive: false,
+      vpnBypassed: false,
+      bridgePort: null,
+      activeProxyId: null,
+      tgWsProxyEnabled: false,
+      stallEvents: 0,
+      wsStats: { activeTunnels: 0, wsConnections: 0, tcpFallbacks: 0, bytesUp: 0, bytesDown: 0, lastDc: 0, lastError: "" },
+    })],
+    ["net_logs_list", () => []],
+    ["net_logs_clear", () => undefined],
+    ["security_status", () => ({
+      hasPin: false,
+      hasPanicPin: false,
+      revealed: false,
+      hiddenSlots: [],
+      safeSlot: null,
+      autoHideTimeoutSec: 120,
+      hideNotifications: true,
+      hideSettingsWhenMasked: true,
+    })],
+    ["security_lock_hidden", () => ({
+      hasPin: false,
+      hasPanicPin: false,
+      revealed: false,
+      hiddenSlots: [],
+      safeSlot: null,
+      autoHideTimeoutSec: 120,
+      hideNotifications: true,
+      hideSettingsWhenMasked: true,
+    })],
+    ["toggle_spoiler_chat", () => ({ ...DEFAULT_SETTINGS })],
+    ["translate_message", () => ({ text: "", entities: [], provider: "google", targetLang: "ru", fromCache: false })],
+    ["translate_poll", () => ({ question: "", answers: [], solution: "", provider: "google", targetLang: "ru" })],
+    ["set_translation_settings", () => ({ ...DEFAULT_SETTINGS })],
+    ["toggle_chat_auto_translate", () => ({ ...DEFAULT_SETTINGS })],
+    ["clear_translations_cache", () => 0],
+    ["set_voice_bitrate", () => ({ ...DEFAULT_SETTINGS })],
+    ["ban_member", () => undefined],
+    ["restrict_member", () => undefined],
+    ["kick_member", () => undefined],
+    ["delete_user_messages", () => undefined],
+    ["show_local_notification", () => undefined],
     ["subscribe", () => undefined],
     ["set_typing", () => undefined],
     ["react", () => undefined],
@@ -83,6 +181,49 @@ export function resetTauriMock(): void {
     ["deleted_media_path", () => ""],
     ["message_file", () => ""],
     ["send_message", (args: unknown[]) => sentMessageFrom(args)],
+    ["outgoing_queue", () => []],
+    ["outgoing_staging_generation", () => "0"],
+    ["submit_outgoing", (args: unknown[]) => {
+      const payload = (args[0] ?? {}) as { peerId?: number; replyTo?: number; submission?: { body?: string; caption?: string; markdown?: string } };
+      const text = payload.submission?.body ?? payload.submission?.caption ?? payload.submission?.markdown ?? "";
+      return { queued: false, messages: [sentMessageFrom([{ ...payload, text }])] };
+    }],
+    ["stage_file", () => undefined],
+    ["bot_callback_answer", () => ({ message: null, alert: false, url: null })],
+    ["channel_feed", () => []],
+    ["send_poll", (args: unknown[]) => {
+      const p = (args[0] ?? {}) as { peerId?: number; question?: string };
+      return {
+        id: 777,
+        peerId: p.peerId ?? 7,
+        senderId: 1,
+        senderName: "Me",
+        date: 1_700_000_000,
+        text: p.question ?? "",
+        kind: "poll",
+        outgoing: true,
+        edited: false,
+        imageW: 0,
+        imageH: 0,
+        fileName: "",
+        fileSize: 0,
+        playable: false,
+        groupedId: null,
+        reactions: [],
+        duration: 0,
+        entities: [],
+        web: null,
+        replyToId: null,
+        deleted: false,
+        deletedAt: null,
+        mediaPath: null,
+        ephemeral: false,
+        stripped: null,
+        fwdName: "",
+        fwdDate: 0,
+        poll: null,
+      };
+    }],
     ["message_details_export", () => null],
     ["message_technical_details", () => null],
     ["list_local_message_pins", () => []],
@@ -100,6 +241,100 @@ export function resetTauriMock(): void {
     ["save_folder", () => []],
     ["delete_folder", () => []],
     ["reorder_folders", () => []],
+    ["plugins_list", () => ({ safeMode: mockSafeMode, plugins: Array.from(mockPlugins.values()) })],
+    ["plugins_install", (args: unknown[]) => {
+      const input = ((args[0] as { input?: Record<string, unknown> })?.input ?? {}) as Record<string, unknown>;
+      const id = String(input.id ?? "");
+      const existing = mockPlugins.get(id);
+      const rec = {
+        id,
+        name: String(input.name ?? id),
+        version: String(input.version ?? "1.0.0"),
+        author: String(input.author ?? "Unknown"),
+        description: String(input.description ?? ""),
+        enabled: Boolean(input.enabled),
+        pinned: Boolean(existing?.pinned ?? false),
+        builtin: Boolean(input.builtin),
+        permissions: Array.isArray(input.permissions) ? [...input.permissions] : [],
+        grantedPermissions: Array.isArray(input.grantedPermissions) ? [...input.grantedPermissions] : [],
+        settings: existing?.settings && typeof existing.settings === "object" ? { ...(existing.settings as Record<string, unknown>) } : {},
+        crashStrikes: 0,
+        lastError: null,
+        installedAt: Number(existing?.installedAt ?? Math.floor(Date.now() / 1000)),
+        source: String(input.source ?? ""),
+      };
+      mockPlugins.set(id, rec);
+      return rec;
+    }],
+    ["plugins_toggle", (args: unknown[]) => {
+      const p = args[0] as { id: string; enabled: boolean };
+      const rec = mockPlugins.get(p.id);
+      if (!rec) throw new Error("plugin not found");
+      rec.enabled = Boolean(p.enabled);
+      if (rec.enabled) {
+        rec.crashStrikes = 0;
+        rec.lastError = null;
+      }
+      return { ...rec };
+    }],
+    ["plugins_set_pinned", (args: unknown[]) => {
+      const p = args[0] as { id: string; pinned: boolean };
+      const rec = mockPlugins.get(p.id);
+      if (!rec) throw new Error("plugin not found");
+      rec.pinned = Boolean(p.pinned);
+      return { ...rec };
+    }],
+    ["plugins_set_grants", (args: unknown[]) => {
+      const p = args[0] as { id: string; grantedPermissions: string[] };
+      const rec = mockPlugins.get(p.id);
+      if (!rec) throw new Error("plugin not found");
+      rec.grantedPermissions = [...(p.grantedPermissions ?? [])];
+      return { ...rec };
+    }],
+    ["plugins_set_setting", (args: unknown[]) => {
+      const p = args[0] as { id: string; key: string; value: unknown };
+      const rec = mockPlugins.get(p.id);
+      if (!rec) throw new Error("plugin not found");
+      const settings = { ...((rec.settings as Record<string, unknown>) ?? {}), [p.key]: p.value };
+      rec.settings = settings;
+      return { ...rec };
+    }],
+    ["plugins_reset_settings", (args: unknown[]) => {
+      const p = args[0] as { id: string };
+      const rec = mockPlugins.get(p.id);
+      if (!rec) throw new Error("plugin not found");
+      rec.settings = {};
+      return { ...rec };
+    }],
+    ["plugins_remove", (args: unknown[]) => {
+      const p = args[0] as { id: string };
+      return mockPlugins.delete(p.id);
+    }],
+    ["plugins_set_safe_mode", (args: unknown[]) => {
+      mockSafeMode = Boolean((args[0] as { safeMode?: boolean })?.safeMode);
+      return { safeMode: mockSafeMode, plugins: Array.from(mockPlugins.values()) };
+    }],
+    ["plugins_record_strike", (args: unknown[]) => {
+      const p = args[0] as { id: string; reason: string };
+      const rec = mockPlugins.get(p.id);
+      if (!rec) throw new Error("plugin not found");
+      const strikes = Number(rec.crashStrikes ?? 0) + 1;
+      rec.crashStrikes = strikes;
+      rec.lastError = String(p.reason ?? "error");
+      if (strikes >= 2) rec.enabled = false;
+      return { ...rec };
+    }],
+    ["plugins_export_backup", () => JSON.stringify({ schemaVersion: 1, safeMode: mockSafeMode, plugins: Array.from(mockPlugins.values()) })],
+    ["plugins_import_backup", (args: unknown[]) => {
+      const p = args[0] as { rawJson: string };
+      const parsed = JSON.parse(p.rawJson) as { safeMode?: boolean; plugins?: Record<string, unknown>[] };
+      mockSafeMode = Boolean(parsed.safeMode);
+      mockPlugins.clear();
+      for (const item of parsed.plugins ?? []) {
+        mockPlugins.set(String(item.id), item);
+      }
+      return { safeMode: mockSafeMode, plugins: Array.from(mockPlugins.values()) };
+    }],
   ];
   defaults = new Map(fallbacks);
 }
@@ -164,6 +399,14 @@ export function deferredInvoke<T = unknown>(
     get settled() {
       return route.settled;
     },
+  };
+}
+
+export function deferredOutgoing() {
+  const request = deferredInvoke<{ queued: boolean; messages: Message[] }>("submit_outgoing");
+  return {
+    resolve: (message: Message) => request.resolve({ queued: false, messages: [message] }),
+    reject: request.reject,
   };
 }
 

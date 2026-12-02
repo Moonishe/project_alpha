@@ -1,7 +1,10 @@
 <script lang="ts">
   import type { Entity } from "./ipc";
   import type { LinkOpenRequest } from "./linkGuard";
+  import { tokenizeCodeBlock } from "./codeHighlight";
   import { autoLinkEntities, allowedLinkHref, groupPieces, type Piece } from "./richText";
+  import { settings } from "./settings.svelte";
+  import { sanitizeTextWithEntities } from "./textSanitize";
 
   /**
    * A message text with Telegram's formatting: bold, italic, code, spoilers,
@@ -30,15 +33,19 @@
   let revealed = $state<Set<number>>(new Set());
 
   const blocks = $derived.by(() => {
-    const spans: Entity[] = entities.length > 0 ? entities : autoLinkEntities(text);
-    if (spans.length === 0) return groupPieces([{ text, styles: new Set(), spoiler: -1 }]);
+    const clean = settings.zalgoFilter
+      ? sanitizeTextWithEntities(text, entities)
+      : { text, entities };
+    const cleanText = clean.text;
+    const spans: Entity[] = clean.entities.length > 0 ? clean.entities : autoLinkEntities(cleanText);
+    if (spans.length === 0) return groupPieces([{ text: cleanText, styles: new Set(), spoiler: -1 }]);
 
     // Cut the text at every entity edge, then give each slice the entities
     // that cover it.
-    const cuts = new Set<number>([0, text.length]);
+    const cuts = new Set<number>([0, cleanText.length]);
     for (const span of spans) {
-      cuts.add(clamp(span.offset));
-      cuts.add(clamp(span.offset + span.length));
+      cuts.add(clampTo(span.offset, cleanText.length));
+      cuts.add(clampTo(span.offset + span.length, cleanText.length));
     }
     const edges = [...cuts].sort((a, b) => a - b);
     const out: Piece[] = [];
@@ -46,11 +53,11 @@
       const start = edges[i];
       const end = edges[i + 1];
       if (start === end) continue;
-      const slice = text.slice(start, end);
+      const slice = cleanText.slice(start, end);
       const piece: Piece = { text: slice, styles: new Set(), spoiler: -1 };
       spans.forEach((span, index) => {
         if (span.offset > start || span.offset + span.length < end) return;
-        const whole = text.slice(span.offset, span.offset + span.length);
+        const whole = cleanText.slice(span.offset, span.offset + span.length);
         switch (span.kind) {
           case "url":
             piece.link = { kind: "url", value: whole, label: whole };
@@ -65,10 +72,10 @@
             piece.link = { kind: "mentionId", value: span.target ?? "" };
             break;
           case "email":
-            piece.link = { kind: "email", value: whole };
+            piece.link = { kind: "email", value: span.target ?? whole, label: whole };
             break;
           case "phone":
-            piece.link = { kind: "phone", value: whole };
+            piece.link = { kind: "phone", value: span.target ?? whole };
             break;
           case "spoiler":
             piece.spoiler = index;
@@ -87,8 +94,8 @@
     return groupPieces(out);
   });
 
-  function clamp(index: number): number {
-    return Math.max(0, Math.min(text.length, index));
+  function clampTo(index: number, maxLen: number): number {
+    return Math.max(0, Math.min(maxLen, index));
   }
 
   function follow(event: MouseEvent, piece: Piece) {
@@ -135,24 +142,45 @@
 {#snippet pieceView(piece: Piece)}
   {@const visible = piece.spoiler < 0 || revealed.has(piece.spoiler)}
   {@const copyUrl = piece.copyUrl}
+  {@const outText = piece.text}
   {#if copyUrl && visible && oncopyurl}
     <button
       type="button"
       class="copy-url {classes(piece)}"
       data-copy-url={copyUrl}
       onclick={(event) => oncopyurl?.(copyUrl, event)}
-    >{piece.text}</button>
+    >{outText}</button>
   {:else if piece.link && visible}
     <a
       href={hrefFor(piece)}
       class={classes(piece)}
+      data-mention-username={piece.link.kind === "mention" ? piece.link.value : undefined}
+      data-mention-id={piece.link.kind === "mentionId" ? piece.link.value : undefined}
       onclick={(event) => follow(event, piece)}
       onauxclick={(event) => {
         // Middle-click must go through openLink too (tracking strip, t.me
         // routing); the right button keeps the native context menu.
         if (event.button === 1) follow(event, piece);
-      }}>{piece.text}</a
+      }}>{outText}</a
     >
+  {:else if piece.styles.has("pre") && settings.codeSyntaxHighlight && visible}
+    <span class={classes(piece)}>
+      <button
+        type="button"
+        class="pre-copy-btn"
+        aria-label="Копировать код"
+        title="Копировать код"
+        onclick={(event) => {
+          event.stopPropagation();
+          void navigator.clipboard?.writeText?.(piece.text);
+        }}
+      >
+        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <path d="M8 8h11v12H8zM5 16V4h11" />
+        </svg>
+      </button>
+      {#each tokenizeCodeBlock(outText) as tok, idx (idx)}{#if tok.kind === "plain"}{tok.text}{:else}<span class="tok-{tok.kind}">{tok.text}</span>{/if}{/each}
+    </span>
   {:else if piece.styles.size > 0}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <span
@@ -165,10 +193,10 @@
           event.preventDefault();
           reveal(piece);
         }
-      }}>{piece.text}</span
+      }}>{outText}</span
     >
   {:else}
-    {piece.text}
+    {outText}
   {/if}
 {/snippet}
 
@@ -222,11 +250,67 @@
   }
 
   .pre {
+    position: relative;
     display: block;
     margin: 4px 0;
-    padding: 8px 10px;
+    padding: 8px 30px 8px 10px;
     border-radius: 10px;
     white-space: pre-wrap;
+  }
+
+  .pre-copy-btn {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    border: 0;
+    background: color-mix(in srgb, currentColor 12%, transparent);
+    color: inherit;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    opacity: 0.55;
+    transition: opacity 140ms ease;
+  }
+
+  .pre:hover .pre-copy-btn,
+  .pre-copy-btn:focus-visible {
+    opacity: 1;
+  }
+
+  .tok-kw {
+    color: #c084fc;
+  }
+  .tok-str {
+    color: #4ade80;
+  }
+  .tok-num {
+    color: #fb923c;
+  }
+  .tok-cmt {
+    opacity: 0.55;
+    font-style: italic;
+  }
+  .tok-fn {
+    color: #60a5fa;
+  }
+  :global(:root[data-theme="light"]) .tok-kw {
+    color: #7e22ce;
+  }
+  :global(:root[data-theme="light"]) .tok-str {
+    color: #15803d;
+  }
+  :global(:root[data-theme="light"]) .tok-num {
+    color: #c2410c;
+  }
+  :global(:root[data-theme="light"]) .tok-cmt {
+    color: var(--text-dim);
+    opacity: 0.85;
+  }
+  :global(:root[data-theme="light"]) .tok-fn {
+    color: #1d4ed8;
   }
 
   .copy-url {

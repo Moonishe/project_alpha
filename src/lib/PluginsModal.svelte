@@ -1,0 +1,1546 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import Icon from "./Icon.svelte";
+  import { floatingWindow } from "./floatingWindow";
+  import { liquidGlass, squish } from "./liquidGlass";
+  import { showToast } from "./notify.svelte";
+  import { trapFocusInContainer } from "./overlay";
+  import { tokenizeCodeBlock } from "./codeHighlight";
+  import { isBuiltinAyuFilter } from "./plugins/builtins";
+  import type { RuleDiagnostic } from "./plugins/ayuFilter";
+  import { pluginEngine } from "./plugins/engine.svelte";
+  import { computePluginSha256, parsePluginManifest, scanPluginSource } from "./plugins/scanner";
+  import Confirm from "./Confirm.svelte";
+  import {
+    PERMISSION_LABELS,
+    PLUGIN_PROTECTION_LEVELS,
+    type PluginPermission,
+    type PluginProtectionLevel,
+    type PluginSettingItem,
+  } from "./plugins/types";
+  import { saveSettings, settings } from "./settings.svelte";
+
+  let { onclose }: { onclose: () => void } = $props();
+
+  type Tab = "installed" | "install" | "logs" | "backup";
+  let activeTab = $state<Tab>("installed");
+  let search = $state("");
+  let box = $state<HTMLDivElement>();
+  let invoker: HTMLElement | null = null;
+  let busyId = $state<string | null>(null);
+
+  // Subviews for per-plugin declarative settings, permissions, source viewer, or activity log
+  let settingsPluginId = $state<string | null>(null);
+  let settingsSchema = $state<PluginSettingItem[]>([]);
+  let settingsLoading = $state(false);
+  let permsPluginId = $state<string | null>(null);
+  let sourcePluginId = $state<string | null>(null);
+  let activityPluginId = $state<string | null>(null);
+  let sourceSha256 = $state("");
+
+  // Install tab state
+  let draftSource = $state("");
+  let draftSha256 = $state("");
+  let selectedGrants = $state<Set<PluginPermission>>(new Set(["ui"]));
+  let lastScannedId = $state("");
+  let confirmInstallDeps = $state(false);
+  let pendingDepToggle = $state<{ id: string; name: string; disabled: string[] } | null>(null);
+  let installBusy = $state(false);
+  let installError = $state("");
+  let fileInput = $state<HTMLInputElement>();
+
+  // Backup tab state
+  let backupJson = $state("");
+  let backupBusy = $state(false);
+  let backupError = $state("");
+
+  const PROTECTION_LABELS: Record<PluginProtectionLevel, string> = {
+    maximum: "Максимум",
+    standard: "Стандарт",
+    optimal: "Оптимально",
+  };
+
+  $effect(() => {
+    const src = draftSource;
+    const hasBlocklist = settings.pluginBlockedHashes.length > 0;
+    draftSha256 = "";
+    if (!hasBlocklist || !src.trim()) return;
+    let alive = true;
+    const timer = setTimeout(() => {
+      void computePluginSha256(src).then((h) => {
+        if (alive) draftSha256 = h;
+      });
+    }, 150);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  });
+
+  const scanReport = $derived(
+    scanPluginSource(draftSource, {
+      level: settings.pluginProtectionLevel,
+      blockedHashes: settings.pluginBlockedHashes,
+      sha256: draftSha256 || undefined,
+    }),
+  );
+
+  const scanDepStatus = $derived(
+    scanReport.manifest.requires.length > 0
+      ? pluginEngine.getDependencyStatus(scanReport.manifest.requires, scanReport.manifest.id)
+      : { missing: [], disabled: [], satisfied: [] },
+  );
+
+  $effect(() => {
+    const rep = scanReport;
+    if (rep.manifest.id && rep.manifest.id !== lastScannedId) {
+      lastScannedId = rep.manifest.id;
+      selectedGrants = new Set(rep.manifest.permissions);
+      confirmInstallDeps = false;
+    }
+  });
+
+  const filteredPlugins = $derived.by(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return pluginEngine.plugins;
+    return pluginEngine.plugins.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.id.toLowerCase().includes(q) ||
+        p.description.toLowerCase().includes(q) ||
+        p.author.toLowerCase().includes(q),
+    );
+  });
+
+  const activeSettingsPlugin = $derived(
+    settingsPluginId ? pluginEngine.plugins.find((p) => p.id === settingsPluginId) ?? null : null,
+  );
+  const activePermsPlugin = $derived(
+    permsPluginId ? pluginEngine.plugins.find((p) => p.id === permsPluginId) ?? null : null,
+  );
+  const activeSourcePlugin = $derived(
+    sourcePluginId ? pluginEngine.plugins.find((p) => p.id === sourcePluginId) ?? null : null,
+  );
+  const activeActivityPlugin = $derived(
+    activityPluginId ? pluginEngine.plugins.find((p) => p.id === activityPluginId) ?? null : null,
+  );
+
+  let showAllSourceLines = $state(false);
+  let settingsSeq = 0;
+
+  $effect(() => {
+    const plugin = activeSourcePlugin;
+    sourceSha256 = "";
+    showAllSourceLines = false;
+    if (!plugin) return;
+    let alive = true;
+    void computePluginSha256(plugin.source).then((h) => {
+      if (alive) sourceSha256 = h;
+    });
+    return () => {
+      alive = false;
+    };
+  });
+
+  const sourceTotalLines = $derived(
+    activeSourcePlugin ? activeSourcePlugin.source.split("\n").length : 0,
+  );
+
+  const highlightedSourceLines = $derived.by(() => {
+    const plugin = activeSourcePlugin;
+    if (!plugin) return [];
+    const lines = plugin.source.split("\n");
+    const cap = showAllSourceLines ? lines.length : Math.min(lines.length, 1500);
+    const out: { num: number; tokens: ReturnType<typeof tokenizeCodeBlock> }[] = [];
+    for (let i = 0; i < cap; i++) {
+      out.push({ num: i + 1, tokens: tokenizeCodeBlock(lines[i] ?? "") });
+    }
+    return out;
+  });
+
+  const isSourceHashBlocked = $derived(
+    Boolean(sourceSha256) && settings.pluginBlockedHashes.includes(sourceSha256),
+  );
+
+  async function toggleBlockSourceHash() {
+    if (!sourceSha256) return;
+    if (settings.pluginBlockedHashes.includes(sourceSha256)) {
+      settings.pluginBlockedHashes = settings.pluginBlockedHashes.filter((h) => h !== sourceSha256);
+      showToast("SHA-256 хэш удалён из чёрного списка");
+    } else {
+      settings.pluginBlockedHashes = [sourceSha256, ...settings.pluginBlockedHashes].slice(0, 200);
+      showToast("SHA-256 хэш добавлен в чёрный список");
+    }
+    saveSettings();
+    await pluginEngine.enforceBlockedHashes();
+  }
+
+  function setProtectionLevel(level: PluginProtectionLevel) {
+    settings.pluginProtectionLevel = level;
+    saveSettings();
+    void pluginEngine.enforceBlockedHashes();
+  }
+
+  onMount(() => {
+    invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    box?.focus();
+    void pluginEngine.init();
+    return () => {
+      if (invoker?.isConnected) invoker.focus();
+    };
+  });
+
+  function onkeydown(event: KeyboardEvent) {
+    // Yield keyboard handling when a higher-priority alertdialog (e.g. PluginDlpModal) is active.
+    if (document.querySelector('[role="alertdialog"]')) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      if (activityPluginId) {
+        activityPluginId = null;
+        return;
+      }
+      if (sourcePluginId) {
+        sourcePluginId = null;
+        return;
+      }
+      if (permsPluginId) {
+        permsPluginId = null;
+        return;
+      }
+      if (settingsPluginId) {
+        settingsPluginId = null;
+        return;
+      }
+      onclose();
+    } else if (event.key === "Tab") {
+      trapFocusInContainer(event, box);
+    }
+  }
+
+  async function togglePlugin(id: string, next: boolean, enableDependencies = false) {
+    if (next && !enableDependencies) {
+      const target = pluginEngine.plugins.find((p) => p.id === id);
+      if (target) {
+        const manifest = parsePluginManifest(target.source);
+        const deps = pluginEngine.getDependencyStatus(manifest.requires, id);
+        if (deps.missing.length > 0) {
+          showToast(`Отсутствуют зависимости: ${deps.missing.join(", ")}`);
+          return;
+        }
+        if (deps.disabled.length > 0) {
+          pendingDepToggle = { id, name: target.name, disabled: deps.disabled };
+          return;
+        }
+      }
+    }
+    busyId = id;
+    try {
+      await pluginEngine.toggle(id, next, { enableDependencies });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      busyId = null;
+    }
+  }
+
+  async function togglePin(id: string, next: boolean) {
+    busyId = id;
+    try {
+      await pluginEngine.setPinned(id, next);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      busyId = null;
+    }
+  }
+
+  async function removePlugin(id: string) {
+    busyId = id;
+    try {
+      await pluginEngine.remove(id);
+      if (settingsPluginId === id) settingsPluginId = null;
+      if (permsPluginId === id) permsPluginId = null;
+      if (sourcePluginId === id) sourcePluginId = null;
+      if (activityPluginId === id) activityPluginId = null;
+      showToast("Плагин удалён");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      busyId = null;
+    }
+  }
+
+  async function openSettings(id: string) {
+    const seq = ++settingsSeq;
+    settingsPluginId = id;
+    settingsLoading = true;
+    settingsSchema = [];
+    try {
+      const schema = await pluginEngine.getPluginSettingsSchema(id);
+      if (seq !== settingsSeq || settingsPluginId !== id) return;
+      settingsSchema = schema;
+      void pluginEngine.validateAyuFilter(id);
+    } finally {
+      if (seq === settingsSeq && settingsPluginId === id) {
+        settingsLoading = false;
+      }
+    }
+  }
+
+  async function updatePluginSetting(id: string, key: string, value: unknown) {
+    try {
+      await pluginEngine.setSetting(id, key, value);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function ayuIssueText(issue: RuleDiagnostic): string {
+    if (issue.kind === "syntax") return `Некорректное выражение (${issue.details})`;
+    if (issue.kind === "probe-timeout") return "Превышено время проверки. Правило пропущено.";
+    if (issue.kind === "worker-error") return "Ошибка при обработке. Правило пропущено.";
+    return "Превышено время сопоставления. Правило пропущено.";
+  }
+
+  async function toggleGrant(id: string, perm: PluginPermission) {
+    const plugin = pluginEngine.plugins.find((p) => p.id === id);
+    if (!plugin) return;
+    const set = new Set(plugin.grantedPermissions as PluginPermission[]);
+    if (perm === "ui") return;
+    if (set.has(perm)) set.delete(perm);
+    else set.add(perm);
+    try {
+      await pluginEngine.setGrants(id, Array.from(set));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleInstall() {
+    installError = "";
+    if (!scanReport.valid) {
+      installError = scanReport.validationError || "Проверьте код плагина";
+      return;
+    }
+    if (scanDepStatus.missing.length > 0) {
+      installError = `Отсутствуют зависимости: ${scanDepStatus.missing.join(", ")}`;
+      return;
+    }
+    if (scanDepStatus.disabled.length > 0 && !confirmInstallDeps) {
+      installError = `Подтвердите включение зависимостей: ${scanDepStatus.disabled.join(", ")}`;
+      return;
+    }
+    installBusy = true;
+    try {
+      const grants = Array.from(selectedGrants);
+      if (!grants.includes("ui")) grants.unshift("ui");
+      await pluginEngine.installFromSource(draftSource, grants, true, {
+        enableDependencies: confirmInstallDeps,
+      });
+      draftSource = "";
+      lastScannedId = "";
+      confirmInstallDeps = false;
+      activeTab = "installed";
+      showToast("Плагин установлен и включён");
+    } catch (err) {
+      installError = err instanceof Error ? err.message : String(err);
+    } finally {
+      installBusy = false;
+    }
+  }
+
+  async function handleFilePick(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    if (file.size > 256 * 1024) {
+      installError = "Файл превышает лимит 256 КБ";
+      return;
+    }
+    draftSource = await file.text();
+    installError = "";
+  }
+
+  async function handleExportBackup() {
+    backupBusy = true;
+    backupError = "";
+    try {
+      const raw = await pluginEngine.exportBackup();
+      backupJson = raw;
+      await navigator.clipboard?.writeText?.(raw).catch(() => {});
+      showToast("Бэкап экспортирован и скопирован");
+    } catch (err) {
+      backupError = err instanceof Error ? err.message : String(err);
+    } finally {
+      backupBusy = false;
+    }
+  }
+
+  async function handleImportBackup() {
+    if (!backupJson.trim()) {
+      backupError = "Вставьте JSON бэкапа";
+      return;
+    }
+    backupBusy = true;
+    backupError = "";
+    try {
+      await pluginEngine.importBackup(backupJson);
+      activeTab = "installed";
+      showToast("Бэкап плагинов восстановлен");
+    } catch (err) {
+      backupError = err instanceof Error ? err.message : String(err);
+    } finally {
+      backupBusy = false;
+    }
+  }
+
+  function permTitle(p: string): string {
+    return PERMISSION_LABELS[p as PluginPermission]?.title ?? p;
+  }
+
+  function riskLabel(risk: "low" | "medium" | "high"): string {
+    return risk === "high" ? "Высокий риск" : risk === "medium" ? "Средний риск" : "Низкий риск";
+  }
+</script>
+
+<svelte:window onkeydowncapture={onkeydown} />
+
+<div class="backdrop" onclick={onclose} role="presentation"></div>
+
+<div
+  class="modal plugins-modal glass-panel"
+  role="dialog"
+  aria-modal="true"
+  aria-label="Плагины"
+  tabindex="-1"
+  bind:this={box}
+  use:liquidGlass={{ radius: 22, tier: "panel" }}
+  use:floatingWindow={{ key: "plugins", minWidth: 520, minHeight: 420 }}
+>
+  <header class="pm-head">
+    <div class="pm-title-wrap">
+      <Icon name="command" size={18} />
+      <h2>Плагины</h2>
+      {#if pluginEngine.activeCount > 0 && !pluginEngine.safeMode}
+        <span class="pm-pill">{pluginEngine.activeCount} актив.</span>
+      {:else}
+        <span class="pm-pill muted">0 МБ в простое</span>
+      {/if}
+    </div>
+    <div class="pm-head-actions">
+      <label class="pm-safe-toggle" title="Отключает выполнение всех плагинов без удаления">
+        <input
+          type="checkbox"
+          class="sr-only-input"
+          checked={pluginEngine.safeMode}
+          onchange={async (e) => {
+            try {
+              await pluginEngine.setSafeMode(e.currentTarget.checked);
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            }
+          }}
+        />
+        <span class="pm-safe-label">Безопасный режим</span>
+        <span class="os-switch" class:on={pluginEngine.safeMode} aria-hidden="true"></span>
+      </label>
+      <button type="button" class="close-btn" aria-label="Закрыть" onclick={onclose}>
+        <Icon name="close" size={16} />
+      </button>
+    </div>
+  </header>
+
+  <nav class="pm-tabs" aria-label="Разделы плагинов">
+    {#each [
+      ["installed", "Установленные"],
+      ["install", "Установить"],
+      ["logs", `Логи (${pluginEngine.logs.length})`],
+      ["backup", "Бэкап"],
+    ] as [id, label] (id)}
+      <button
+        type="button"
+        aria-current={activeTab === id ? "page" : undefined}
+        class="pm-tab"
+        class:active={activeTab === id}
+        use:squish={{ scale: 0.96 }}
+        onclick={() => {
+          activeTab = id as Tab;
+          settingsPluginId = null;
+          permsPluginId = null;
+          sourcePluginId = null;
+          activityPluginId = null;
+        }}
+      >
+        {label}
+      </button>
+    {/each}
+  </nav>
+
+  <div class="pm-body">
+    {#if activeSourcePlugin}
+      <div class="pm-subview">
+        <div class="pm-sub-head">
+          <button type="button" class="ghost" onclick={() => (sourcePluginId = null)}>← Назад</button>
+          <h3>Код: {activeSourcePlugin.name}</h3>
+          {#if sourceSha256 && !activeSourcePlugin.builtin}
+            <button
+              type="button"
+              class="ghost"
+              class:danger={!isSourceHashBlocked}
+              onclick={() => void toggleBlockSourceHash()}
+            >
+              {isSourceHashBlocked ? "Разблокировать хэш" : "Заблокировать хэш"}
+            </button>
+          {/if}
+        </div>
+        {#if sourceSha256}
+          <div class="pm-hash-row">
+            <span class="dim">SHA-256:</span>
+            <code class="pm-hash-val" title={sourceSha256}>{sourceSha256}</code>
+          </div>
+        {/if}
+        <div class="pm-code-view pm-code-lines" role="region" aria-label="Исходный код плагина">
+          {#each highlightedSourceLines as line (line.num)}
+            <div class="pm-code-line">
+              <span class="pm-line-no">{line.num}</span>
+              <span class="pm-line-code">{#if line.tokens.length === 0}&nbsp;{:else}{#each line.tokens as tok, idx (idx)}{#if tok.kind === "plain"}{tok.text}{:else}<span class={`tok-${tok.kind}`}>{tok.text}</span>{/if}{/each}{/if}</span>
+            </div>
+          {/each}
+        </div>
+        {#if !showAllSourceLines && sourceTotalLines > 1500}
+          <div class="pm-hash-row">
+            <span class="dim">Показаны первые 1500 из {sourceTotalLines} строк.</span>
+            <button type="button" class="mini-btn" onclick={() => (showAllSourceLines = true)}>
+              Показать все строки
+            </button>
+          </div>
+        {/if}
+      </div>
+    {:else if activeActivityPlugin}
+      {@const entries = pluginEngine.getActivity(activeActivityPlugin.id)}
+      <div class="pm-subview">
+        <div class="pm-sub-head">
+          <button type="button" class="ghost" onclick={() => (activityPluginId = null)}>← Назад</button>
+          <h3>Журнал: {activeActivityPlugin.name}</h3>
+          <button
+            type="button"
+            class="ghost"
+            disabled={entries.length === 0}
+            onclick={() => pluginEngine.clearActivity(activeActivityPlugin.id)}
+          >
+            Очистить
+          </button>
+        </div>
+        {#if entries.length === 0}
+          <p class="dim">Для этого плагина событий пока не зафиксировано.</p>
+        {:else}
+          <div class="pm-logs-list">
+            {#each entries as entry (entry.id)}
+              <div class="pm-log-row" data-level={entry.kind === "dlp" || entry.kind === "sandbox" ? "warn" : entry.kind === "error" ? "error" : "info"}>
+                <span class="pm-log-time">{new Date(entry.at).toLocaleTimeString()}</span>
+                <span class="pm-log-id">[{entry.hook ?? entry.kind}]</span>
+                <span class="pm-log-msg">{entry.detail}</span>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {:else if activePermsPlugin}
+      <div class="pm-subview">
+        <div class="pm-sub-head">
+          <button type="button" class="ghost" onclick={() => (permsPluginId = null)}>← Назад</button>
+          <h3>Разрешения: {activePermsPlugin.name}</h3>
+          <button
+            type="button"
+            class="ghost danger"
+            onclick={async () => {
+              try {
+                await pluginEngine.resetAllPermissions(activePermsPlugin.id);
+                showToast("Все дополнительные разрешения сброшены");
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : String(err));
+              }
+            }}
+          >
+            Сбросить все разрешения
+          </button>
+        </div>
+        <div class="pm-perm-list">
+          {#each activePermsPlugin.permissions as perm (perm)}
+            {@const info = PERMISSION_LABELS[perm as PluginPermission]}
+            {@const granted = activePermsPlugin.grantedPermissions.includes(perm)}
+            <label class="pm-perm-row">
+              <div class="pm-perm-copy">
+                <span class="pm-perm-title">{info?.title ?? perm}</span>
+                {#if info?.detail}<span class="pm-perm-sub">{info.detail}</span>{/if}
+              </div>
+              <input
+                type="checkbox"
+                class="sr-only-input"
+                checked={granted}
+                disabled={perm === "ui"}
+                onchange={() => void toggleGrant(activePermsPlugin.id, perm as PluginPermission)}
+              />
+              <span class="os-switch" class:on={granted} aria-hidden="true"></span>
+            </label>
+          {/each}
+        </div>
+      </div>
+    {:else if activeSettingsPlugin}
+      <div class="pm-subview">
+        <div class="pm-sub-head">
+          <button type="button" class="ghost" onclick={() => (settingsPluginId = null)}>← Назад</button>
+          <h3>Настройки: {activeSettingsPlugin.name}</h3>
+          <button
+            type="button"
+            class="ghost"
+            onclick={async () => {
+              try {
+                await pluginEngine.resetSettings(activeSettingsPlugin.id);
+                showToast("Настройки сброшены");
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : String(err));
+              }
+            }}
+          >
+            Сбросить
+          </button>
+        </div>
+        {#if settingsLoading}
+          <p class="dim">Загрузка настроек…</p>
+        {:else if settingsSchema.length === 0}
+          <p class="dim">У этого плагина нет настраиваемых параметров.</p>
+        {:else}
+          <div class="pm-settings-list">
+            {#each settingsSchema as item, idx (idx)}
+              {#if item.type === "header"}
+                <h4 class="pm-set-header">{item.text}</h4>
+              {:else if item.type === "divider"}
+                <hr class="pm-set-divider" />
+              {:else if item.type === "text"}
+                <p class="pm-set-text">
+                  {item.text}
+                  {#if item.subtext}<span class="dim">{item.subtext}</span>{/if}
+                </p>
+              {:else if item.type === "switch"}
+                {@const val = Boolean(activeSettingsPlugin.settings[item.key] ?? item.default ?? false)}
+                <label class="pm-set-row">
+                  <span>
+                    <span class="pm-set-title">{item.text}</span>
+                    {#if item.subtext}<span class="pm-set-sub">{item.subtext}</span>{/if}
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={val}
+                    onchange={(e) => void updatePluginSetting(activeSettingsPlugin.id, item.key, e.currentTarget.checked)}
+                  />
+                  <span class="os-switch" class:on={val} aria-hidden="true"></span>
+                </label>
+              {:else if item.type === "input"}
+                {@const val = String(activeSettingsPlugin.settings[item.key] ?? item.default ?? "")}
+                <label class="pm-set-col">
+                  <span class="pm-set-title">{item.text}</span>
+                  <input
+                    class="os-input"
+                    value={val}
+                    placeholder={item.placeholder ?? ""}
+                    onchange={(e) => void updatePluginSetting(activeSettingsPlugin.id, item.key, e.currentTarget.value)}
+                  />
+                </label>
+              {:else if item.type === "textarea"}
+                {@const val = String(activeSettingsPlugin.settings[item.key] ?? item.default ?? "")}
+                {@const isAyuRules = item.key === "rules" && isBuiltinAyuFilter(activeSettingsPlugin)}
+                <label class="pm-set-col">
+                  <span class="pm-set-title">{item.text}</span>
+                  <textarea
+                    class="os-textarea"
+                    rows={item.rows ?? 4}
+                    value={val}
+                    placeholder={item.placeholder ?? ""}
+                    aria-describedby={isAyuRules ? "ayu-filter-diagnostics" : undefined}
+                    onchange={(e) => void updatePluginSetting(activeSettingsPlugin.id, item.key, e.currentTarget.value)}
+                  ></textarea>
+                </label>
+                {#if isAyuRules}
+                  <div id="ayu-filter-diagnostics" aria-live="polite">
+                    {#if pluginEngine.ayuFilterValidationFailed}
+                      <p class="pm-err-note">Не удалось проверить правила фильтра.</p>
+                    {/if}
+                    {#if pluginEngine.ayuFilterDiagnostics.length > 0}
+                      <ul class="pm-findings pm-err-note">
+                        {#each pluginEngine.ayuFilterDiagnostics as issue (issue.line)}
+                          <li>Строка {issue.line}. {ayuIssueText(issue)}</li>
+                        {/each}
+                      </ul>
+                    {/if}
+                  </div>
+                {/if}
+              {:else if item.type === "select"}
+                {@const val = String(activeSettingsPlugin.settings[item.key] ?? item.default ?? item.options[0]?.value ?? "")}
+                <label class="pm-set-row">
+                  <span class="pm-set-title">{item.text}</span>
+                  <select
+                    class="os-select"
+                    value={val}
+                    onchange={(e) => void updatePluginSetting(activeSettingsPlugin.id, item.key, e.currentTarget.value)}
+                  >
+                    {#each item.options as opt (opt.value)}
+                      <option value={opt.value}>{opt.label}</option>
+                    {/each}
+                  </select>
+                </label>
+              {:else if item.type === "slider"}
+                {@const val = Number(activeSettingsPlugin.settings[item.key] ?? item.default ?? item.min)}
+                <label class="pm-set-col">
+                  <span class="pm-set-row-head">
+                    <span class="pm-set-title">{item.text}</span>
+                    <span class="dim">{val}</span>
+                  </span>
+                  <input
+                    class="os-range"
+                    type="range"
+                    min={item.min}
+                    max={item.max}
+                    step={item.step ?? 1}
+                    value={val}
+                    onchange={(e) => void updatePluginSetting(activeSettingsPlugin.id, item.key, Number(e.currentTarget.value))}
+                  />
+                </label>
+              {:else if item.type === "button"}
+                <button
+                  type="button"
+                  class="ghost"
+                  class:danger={item.danger}
+                  onclick={async () => {
+                    const res = await pluginEngine.invokeSettingButton(activeSettingsPlugin.id, item.id);
+                    if (res?.toast) showToast(res.toast);
+                  }}
+                >
+                  {item.text}
+                </button>
+              {/if}
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {:else if activeTab === "installed"}
+      <div class="pm-toolbar">
+        <input
+          class="os-input pm-search"
+          type="search"
+          aria-label="Поиск плагинов"
+          placeholder="Поиск плагинов…"
+          bind:value={search}
+        />
+        <div class="pm-guard-seg" role="group" aria-label="Уровень защиты PluginGuard">
+          {#each PLUGIN_PROTECTION_LEVELS as lvl (lvl)}
+            <button
+              type="button"
+              class="pm-guard-btn"
+              class:active={settings.pluginProtectionLevel === lvl}
+              aria-pressed={settings.pluginProtectionLevel === lvl}
+              onclick={() => setProtectionLevel(lvl)}
+            >
+              {PROTECTION_LABELS[lvl]}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      {#if pluginEngine.safeMode}
+        <div class="pm-banner warn">
+          Безопасный режим активен: все хуки остановлены, Worker выгружен.
+        </div>
+      {/if}
+
+      <div class="pm-list">
+        {#each filteredPlugins as plugin (plugin.id)}
+          {@const stat = pluginEngine.stats[plugin.id]}
+          <div class="pm-card" class:enabled={plugin.enabled && !pluginEngine.safeMode}>
+            <div class="pm-card-top">
+              <div class="pm-card-info">
+                <div class="pm-card-title-row">
+                  <span class="pm-card-name">{plugin.name}</span>
+                  <span class="pm-ver">v{plugin.version}</span>
+                  {#if plugin.builtin}<span class="pm-tag">Встроенный</span>{/if}
+                  {#if plugin.pinned}<span class="pm-tag accent">Закреплён</span>{/if}
+                  {#if plugin.crashStrikes > 0}
+                    <span class="pm-tag danger">Сбои: {plugin.crashStrikes}/2</span>
+                  {/if}
+                </div>
+                {#if plugin.description}
+                  <p class="pm-card-desc">{plugin.description}</p>
+                {/if}
+                <div class="pm-meta-row">
+                  <span class="dim">@{plugin.id} · {plugin.author}</span>
+                  {#if stat && stat.calls > 0}
+                    <span class="dim">· Вызовы: {stat.calls} ({stat.avgMs} мс)</span>
+                  {/if}
+                </div>
+                {#if plugin.lastError}
+                  <p class="pm-err-note">{plugin.lastError}</p>
+                {/if}
+                <div class="pm-chips">
+                  {#each plugin.permissions as perm (perm)}
+                    <span class="pm-chip" class:revoked={!plugin.grantedPermissions.includes(perm)}>
+                      {permTitle(perm)}
+                    </span>
+                  {/each}
+                </div>
+              </div>
+              <label class="pm-switch-wrap">
+                <input
+                  type="checkbox"
+                  class="sr-only-input"
+                  checked={plugin.enabled}
+                  disabled={busyId === plugin.id}
+                  aria-label={`Включить ${plugin.name}`}
+                  onchange={(e) => void togglePlugin(plugin.id, e.currentTarget.checked)}
+                />
+                <span class="os-switch" class:on={plugin.enabled} aria-hidden="true"></span>
+              </label>
+            </div>
+            <div class="pm-card-actions">
+              <button type="button" class="mini-btn" onclick={() => void openSettings(plugin.id)}>Настройки</button>
+              <button type="button" class="mini-btn" onclick={() => (permsPluginId = plugin.id)}>Права</button>
+              <button type="button" class="mini-btn" onclick={() => (sourcePluginId = plugin.id)}>Код</button>
+              <button type="button" class="mini-btn" onclick={() => (activityPluginId = plugin.id)}>
+                Журнал{#if pluginEngine.getActivity(plugin.id).length > 0} ({pluginEngine.getActivity(plugin.id).length}){/if}
+              </button>
+              <button type="button" class="mini-btn" onclick={() => void togglePin(plugin.id, !plugin.pinned)}>
+                {plugin.pinned ? "Открепить" : "Закрепить"}
+              </button>
+              {#if !plugin.builtin}
+                <button
+                  type="button"
+                  class="mini-btn danger"
+                  disabled={busyId === plugin.id}
+                  onclick={() => void removePlugin(plugin.id)}
+                >
+                  Удалить
+                </button>
+              {/if}
+            </div>
+          </div>
+        {/each}
+      </div>
+    {:else if activeTab === "install"}
+      <div class="pm-install">
+        <div class="pm-install-head">
+          <input
+            type="file"
+            accept=".js,.txt"
+            tabindex="-1"
+            aria-hidden="true"
+            class="sr-only-input"
+            bind:this={fileInput}
+            onchange={handleFilePick}
+          />
+          <button type="button" class="ghost" onclick={() => fileInput?.click()}>
+            Выбрать .js файл…
+          </button>
+          <span class="dim">Песочница Worker без доступа к сети, DOM и IPC</span>
+        </div>
+
+        <textarea
+          class="os-textarea pm-code-input"
+          rows={9}
+          placeholder={`// @id my-plugin\n// @name Мой плагин\n// @version 1.0.0\n// @author User\n// @description Заменяет .hi на приветствие\n// @permissions ui, messages.send\nreturn {\n  onSendMessage(ctx) {\n    if (ctx.text === ".hi") return { action: "modify", text: "Привет!" };\n    return { action: "default" };\n  }\n};`}
+          bind:value={draftSource}
+        ></textarea>
+
+        {#if draftSource.trim()}
+          <div class="pm-scan-box">
+            <div class="pm-scan-head">
+              <strong>{scanReport.manifest.name}</strong>
+              <span class="pm-risk" data-risk={scanReport.risk}>{riskLabel(scanReport.risk)}</span>
+            </div>
+            {#if !scanReport.valid && scanReport.validationError}
+              <p class="pm-err-note">{scanReport.validationError}</p>
+            {/if}
+            {#if scanReport.findings.length > 0}
+              <ul class="pm-findings">
+                {#each scanReport.findings as f, i (i)}
+                  <li class={f.severity}><strong>{f.pattern}:</strong> {f.reason}</li>
+                {/each}
+              </ul>
+            {:else if scanReport.valid}
+              <p class="pm-ok-note">Подозрительных вызовов не обнаружено.</p>
+            {/if}
+
+            {#if scanReport.manifest.permissions.length > 0}
+              <div class="pm-grant-checks">
+                {#each scanReport.manifest.permissions as perm (perm)}
+                  <label class="pm-grant-check">
+                    <input
+                      type="checkbox"
+                      checked={selectedGrants.has(perm)}
+                      disabled={perm === "ui"}
+                      onchange={(e) => {
+                        const next = new Set(selectedGrants);
+                        if (e.currentTarget.checked) next.add(perm);
+                        else next.delete(perm);
+                        selectedGrants = next;
+                      }}
+                    />
+                    <span>{permTitle(perm)}</span>
+                  </label>
+                {/each}
+              </div>
+            {/if}
+
+            {#if scanReport.manifest.requires.length > 0}
+              <div class="pm-deps-box">
+                <span class="pm-deps-label">Зависимости:</span>
+                <div class="pm-chips">
+                  {#each scanReport.manifest.requires as depId (depId)}
+                    <span
+                      class="pm-chip"
+                      class:revoked={scanDepStatus.missing.includes(depId)}
+                      class:warn-chip={scanDepStatus.disabled.includes(depId)}
+                    >
+                      @{depId}{scanDepStatus.missing.includes(depId) ? " (не найден)" : scanDepStatus.disabled.includes(depId) ? " (выкл)" : " (активен)"}
+                    </span>
+                  {/each}
+                </div>
+                {#if scanDepStatus.disabled.length > 0}
+                  <label class="pm-grant-check">
+                    <input type="checkbox" bind:checked={confirmInstallDeps} />
+                    <span>Включить требуемые плагины ({scanDepStatus.disabled.join(", ")})</span>
+                  </label>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        {#if installError}
+          <p class="pm-err-note">{installError}</p>
+        {/if}
+
+        <div class="pm-install-foot">
+          <button
+            type="button"
+            class="primary-btn"
+            disabled={!scanReport.valid || installBusy || scanDepStatus.missing.length > 0 || (scanDepStatus.disabled.length > 0 && !confirmInstallDeps)}
+            onclick={handleInstall}
+          >
+            {installBusy ? "Установка…" : "Установить и включить"}
+          </button>
+        </div>
+      </div>
+    {:else if activeTab === "logs"}
+      <div class="pm-logs-head">
+        <span class="dim">Последние события песочницы и watchdog</span>
+        <button type="button" class="ghost" onclick={() => pluginEngine.clearLogs()} disabled={pluginEngine.logs.length === 0}>
+          Очистить
+        </button>
+      </div>
+      {#if pluginEngine.logs.length === 0}
+        <p class="dim">Журнал событий пуст.</p>
+      {:else}
+        <div class="pm-logs-list">
+          {#each pluginEngine.logs as entry (entry.id)}
+            <div class="pm-log-row" data-level={entry.level}>
+              <span class="pm-log-time">{new Date(entry.at).toLocaleTimeString()}</span>
+              <span class="pm-log-id">[{entry.pluginId}]</span>
+              <span class="pm-log-msg">{entry.message}</span>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    {:else if activeTab === "backup"}
+      <div class="pm-backup">
+        <div class="pm-backup-actions">
+          <button type="button" class="ghost" disabled={backupBusy} onclick={handleExportBackup}>
+            Экспортировать JSON
+          </button>
+          <button type="button" class="primary-btn" disabled={backupBusy || !backupJson.trim()} onclick={handleImportBackup}>
+            Импортировать JSON
+          </button>
+        </div>
+        {#if backupError}
+          <p class="pm-err-note">{backupError}</p>
+        {/if}
+        <textarea
+          class="os-textarea pm-code-input"
+          rows={10}
+          placeholder="Вставьте JSON резервной копии плагинов или нажмите «Экспортировать JSON»…"
+          bind:value={backupJson}
+        ></textarea>
+      </div>
+    {/if}
+  </div>
+</div>
+
+{#if pendingDepToggle}
+  {@const pending = pendingDepToggle}
+  <Confirm
+    title={`Включить зависимости для «${pending.name}»?`}
+    text={`Плагин требует включить отключённые зависимости: ${pending.disabled.join(", ")}.`}
+    confirmLabel="Включить всё"
+    onconfirm={async () => {
+      pendingDepToggle = null;
+      await togglePlugin(pending.id, true, true);
+    }}
+    oncancel={() => (pendingDepToggle = null)}
+  />
+{/if}
+
+<style>
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgba(5, 10, 18, 0.5);
+    backdrop-filter: blur(4px);
+  }
+  .plugins-modal {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 61;
+    width: min(720px, calc(100vw - 32px));
+    height: min(640px, calc(100vh - 40px));
+    border-radius: 22px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    outline: none;
+    color: var(--text);
+  }
+  .pm-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 18px;
+    border-bottom: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
+  }
+  .pm-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .pm-title-wrap h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .pm-pill {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--accent);
+  }
+  .pm-pill.muted {
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    color: var(--text-dim);
+  }
+  .pm-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .pm-safe-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+  .close-btn {
+    border: 0;
+    background: color-mix(in srgb, var(--text) 8%, transparent);
+    color: var(--text);
+    width: 30px;
+    height: 30px;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+  .pm-tabs {
+    display: flex;
+    gap: 6px;
+    padding: 10px 18px 8px;
+    border-bottom: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
+  }
+  .pm-tab {
+    border: 0;
+    background: transparent;
+    color: var(--text-dim);
+    padding: 6px 12px;
+    border-radius: 10px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .pm-tab.active {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--text);
+  }
+  .pm-body {
+    flex: 1;
+    overflow: auto;
+    padding: 14px 18px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .pm-toolbar {
+    display: flex;
+    gap: 8px;
+  }
+  .pm-search {
+    width: 100%;
+  }
+  .pm-banner.warn {
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: color-mix(in srgb, #f59e0b 16%, transparent);
+    font-size: 12.5px;
+  }
+  .pm-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .pm-card {
+    padding: 12px 14px;
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--text) 5%, transparent);
+    border: 1px solid color-mix(in srgb, var(--text) 9%, transparent);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .pm-card.enabled {
+    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  }
+  .pm-card-top {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .pm-card-info {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .pm-card-title-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .pm-card-name {
+    font-weight: 600;
+    font-size: 14px;
+  }
+  .pm-ver {
+    font-size: 11.5px;
+    color: var(--text-dim);
+  }
+  .pm-tag {
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+  }
+  .pm-tag.accent {
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
+    color: var(--accent);
+  }
+  .pm-tag.danger {
+    background: color-mix(in srgb, var(--danger, #e55353) 20%, transparent);
+    color: var(--danger, #ff7b7b);
+  }
+  .pm-card-desc {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--text-dim);
+  }
+  .pm-meta-row {
+    font-size: 11.5px;
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .pm-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 2px;
+  }
+  .pm-chip {
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--text) 8%, transparent);
+  }
+  .pm-chip.revoked {
+    opacity: 0.45;
+    text-decoration: line-through;
+  }
+  .pm-card-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .mini-btn {
+    border: 0;
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--text) 9%, transparent);
+    color: var(--text);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .mini-btn.danger {
+    color: var(--danger, #ff7b7b);
+  }
+  .pm-switch-wrap {
+    cursor: pointer;
+    align-self: flex-start;
+  }
+  .os-input,
+  .os-textarea,
+  .os-select {
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
+    border-radius: 10px;
+    padding: 7px 10px;
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+  }
+  .pm-code-input,
+  .pm-code-view {
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .pm-code-view {
+    margin: 0;
+    padding: 12px;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--text) 6%, transparent);
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .pm-subview,
+  .pm-install,
+  .pm-backup,
+  .pm-settings-list,
+  .pm-perm-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .pm-sub-head,
+  .pm-install-head,
+  .pm-logs-head,
+  .pm-backup-actions,
+  .pm-scan-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .pm-sub-head h3 {
+    margin: 0;
+    font-size: 14.5px;
+    flex: 1;
+  }
+  .pm-set-row,
+  .pm-perm-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--text) 4%, transparent);
+  }
+  .pm-set-col {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .pm-set-row-head {
+    display: flex;
+    justify-content: space-between;
+  }
+  .pm-set-header {
+    margin: 6px 0 0;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-dim);
+  }
+  .pm-set-divider {
+    border: 0;
+    border-top: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
+    margin: 4px 0;
+  }
+  .pm-set-title,
+  .pm-perm-title {
+    display: block;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .pm-set-sub,
+  .pm-perm-sub {
+    display: block;
+    font-size: 11.5px;
+    color: var(--text-dim);
+  }
+  .pm-set-text {
+    margin: 0;
+    font-size: 12.5px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .pm-scan-box {
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--text) 5%, transparent);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pm-risk {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .pm-risk[data-risk="low"] {
+    background: color-mix(in srgb, #22c55e 20%, transparent);
+  }
+  .pm-risk[data-risk="medium"] {
+    background: color-mix(in srgb, #f59e0b 20%, transparent);
+  }
+  .pm-risk[data-risk="high"] {
+    background: color-mix(in srgb, #ef4444 25%, transparent);
+  }
+  .pm-findings {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 12px;
+  }
+  .pm-grant-checks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .pm-grant-check {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+  }
+  .pm-err-note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--danger, #ff7b7b);
+  }
+  .pm-ok-note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--ok);
+  }
+  .pm-logs-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 11.5px;
+  }
+  .pm-log-row {
+    display: flex;
+    gap: 8px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--text) 4%, transparent);
+  }
+  .pm-log-row[data-level="error"] {
+    background: color-mix(in srgb, #ef4444 15%, transparent);
+  }
+  .pm-log-row[data-level="warn"] {
+    background: color-mix(in srgb, #f59e0b 15%, transparent);
+  }
+  .pm-log-time {
+    color: var(--text-dim);
+  }
+  .pm-log-id {
+    color: var(--accent);
+  }
+  .ghost,
+  .primary-btn {
+    border: 0;
+    border-radius: 10px;
+    padding: 7px 14px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .ghost {
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    color: var(--text);
+  }
+  .primary-btn {
+    background: var(--accent);
+    color: var(--accent-text);
+  }
+  .primary-btn:disabled,
+  .ghost:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .sr-only-input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .os-switch {
+    display: inline-block;
+    width: 36px;
+    height: 20px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--text) 18%, transparent);
+    position: relative;
+    transition: background 140ms ease;
+  }
+  .os-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #fff;
+    transition: transform 140ms ease;
+  }
+  .os-switch.on {
+    background: var(--accent);
+  }
+  .os-switch.on::after {
+    transform: translateX(16px);
+  }
+  .sr-only-input:focus-visible ~ .os-switch {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .pm-guard-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    flex-shrink: 0;
+  }
+  .pm-guard-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 11.5px;
+    padding: 4px 8px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  .pm-guard-btn.active {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .pm-hash-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+  .pm-hash-val {
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    opacity: 0.85;
+  }
+  .pm-code-lines {
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    overflow: auto;
+    padding: 8px 0;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--bg, #0d1117) 72%, #000);
+  }
+  .pm-code-line {
+    display: flex;
+    gap: 12px;
+    padding: 0 12px;
+    white-space: pre;
+  }
+  .pm-line-no {
+    min-width: 34px;
+    text-align: right;
+    color: var(--text-dim);
+    opacity: 0.55;
+    user-select: none;
+  }
+  .pm-line-code {
+    flex: 1;
+  }
+  .pm-code-lines :global(.tok-kw) { color: #c792ea; }
+  .pm-code-lines :global(.tok-str) { color: #c3e88d; }
+  .pm-code-lines :global(.tok-num) { color: #f78c6c; }
+  .pm-code-lines :global(.tok-cmt) { color: #697098; font-style: italic; }
+  .pm-code-lines :global(.tok-fn) { color: #82aaff; }
+  :global(:root[data-theme="light"]) .pm-code-lines {
+    background: color-mix(in srgb, var(--bg-input) 88%, #eef2f7);
+  }
+  :global(:root[data-theme="light"]) .pm-code-lines :global(.tok-kw) { color: #7e22ce; }
+  :global(:root[data-theme="light"]) .pm-code-lines :global(.tok-str) { color: #15803d; }
+  :global(:root[data-theme="light"]) .pm-code-lines :global(.tok-num) { color: #c2410c; }
+  :global(:root[data-theme="light"]) .pm-code-lines :global(.tok-cmt) { color: var(--text-dim); }
+  :global(:root[data-theme="light"]) .pm-code-lines :global(.tok-fn) { color: #1d4ed8; }
+  .ghost.danger {
+    color: var(--danger, #ff7b7b);
+  }
+  .pm-deps-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--text) 12%, transparent);
+    background: rgb(255 255 255 / 3%);
+  }
+  .pm-deps-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-dim);
+  }
+  .pm-chip.warn-chip {
+    border-color: color-mix(in srgb, var(--warning-border, #f59e0b) 65%, transparent);
+    color: var(--warning-fg, #fbbf24);
+  }
+</style>

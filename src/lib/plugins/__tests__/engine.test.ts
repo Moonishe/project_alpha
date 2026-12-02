@@ -1,0 +1,426 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/core", async () => {
+  const mock = await import("../../test-setup/tauri");
+  return mock.tauriCoreMock();
+});
+vi.mock("../ayuFilterBrowser", async () => {
+  const { createTestWorker } = await import("./ayuFilterTestWorker");
+  return { createAyuFilterWorker: createTestWorker };
+});
+
+import { pluginEngine } from "../engine.svelte";
+import { registerPluginDlpHandler } from "../dlp";
+import { makeMessage } from "../../test-setup/fixtures";
+import { resetTauriMock } from "../../test-setup/tauri";
+import { settings } from "../../settings.svelte";
+
+describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
+  beforeEach(() => {
+    resetTauriMock();
+    pluginEngine.reset();
+  });
+
+  afterEach(() => {
+    registerPluginDlpHandler(null);
+    settings.pluginProtectionLevel = "standard";
+    settings.pluginBlockedHashes = [];
+    pluginEngine.reset();
+  });
+
+  it("keeps zero worker and zero active hooks when no plugins are enabled", async () => {
+    await pluginEngine.init();
+    expect(pluginEngine.initialized).toBe(true);
+    expect(pluginEngine.activeCount).toBe(0);
+    expect(pluginEngine.isWorkerAlive).toBe(false);
+    expect(pluginEngine.hasSendHooks).toBe(false);
+    expect(pluginEngine.hasRenderHooks).toBe(false);
+
+    const res = await pluginEngine.runSendMessage({
+      peerId: 1,
+      chatKind: "user",
+      text: "= 2+2",
+      slot: "1",
+    });
+    expect(res.action).toBe("default");
+  });
+
+  it("runs built-in inline-calc and text-tools send hooks", async () => {
+    await pluginEngine.init();
+    await pluginEngine.toggle("inline-calc", true);
+    await pluginEngine.toggle("text-tools", true);
+
+    expect(pluginEngine.hasSendHooks).toBe(true);
+
+    const mathRes = await pluginEngine.runSendMessage({
+      peerId: 1,
+      chatKind: "user",
+      text: "= 2+3*4",
+      slot: "1",
+    });
+    expect(mathRes).toEqual({ action: "modify", text: "14", toast: undefined });
+
+    const powNegRes = await pluginEngine.runSendMessage({
+      peerId: 1,
+      chatKind: "user",
+      text: "= -2^2",
+      slot: "1",
+    });
+    expect(powNegRes).toEqual({ action: "modify", text: "-4", toast: undefined });
+
+    const powParenRes = await pluginEngine.runSendMessage({
+      peerId: 1,
+      chatKind: "user",
+      text: "= (-2)^2",
+      slot: "1",
+    });
+    expect(powParenRes).toEqual({ action: "modify", text: "4", toast: undefined });
+
+    const powNegExpRes = await pluginEngine.runSendMessage({
+      peerId: 1,
+      chatKind: "user",
+      text: "= 2^-2",
+      slot: "1",
+    });
+    expect(powNegExpRes).toEqual({ action: "modify", text: "0.25", toast: undefined });
+
+    const unitRes = await pluginEngine.runSendMessage({
+      peerId: 1,
+      chatKind: "user",
+      text: ".calc 100 km -> mi",
+      slot: "1",
+    });
+    expect(unitRes).toEqual({ action: "modify", text: "62.14 mi", toast: undefined });
+
+    const shrugRes = await pluginEngine.runSendMessage({
+      peerId: 1,
+      chatKind: "user",
+      text: ".shrug",
+      slot: "1",
+    });
+    expect(shrugRes.action).toBe("modify");
+    expect(shrugRes.text).toContain("ツ");
+
+    const mockRes = await pluginEngine.runSendMessage({
+      peerId: 1,
+      chatKind: "user",
+      text: ".mock abcd",
+      slot: "1",
+    });
+    expect(mockRes).toEqual({ action: "modify", text: "aBcD", toast: undefined });
+  });
+
+  it("runs regex-filter render decoration and msg-stats menu action", async () => {
+    await pluginEngine.init();
+    await pluginEngine.toggle("regex-filter", true);
+    await pluginEngine.setSetting("regex-filter", "rules", "казино|ставки");
+    await pluginEngine.toggle("msg-stats", true);
+
+    expect(pluginEngine.hasRenderHooks).toBe(true);
+    const menus = pluginEngine.getMenuItems("message");
+    expect(menus.some((m) => m.pluginId === "msg-stats" && m.id === "inspect-stats")).toBe(true);
+
+    const msg = makeMessage(10, { peerId: 5, text: "Лучшее КАЗИНО дня!", outgoing: false });
+    // First call triggers async decoration; wait a tick and read cached result.
+    expect(pluginEngine.getRenderDecoration(msg, "group")).toBeNull();
+    await new Promise((r) => setTimeout(r, 20));
+    const dec = pluginEngine.getRenderDecoration(msg, "group");
+    expect(dec?.hidden).toBe(true);
+    expect(dec?.hideReason).toContain("казино|ставки");
+
+    const statsRes = await pluginEngine.invokeMenuItem("msg-stats", "inspect-stats", {
+      peerId: 5,
+      messageId: 10,
+      chatKind: "group",
+      text: "Hello https://example.com",
+    });
+    expect(statsRes?.toast).toContain("Слов: 2");
+    expect(statsRes?.toast).toContain("Ссылок: 1");
+
+    // Same-length re-edit on the same message must not collide in renderCache.
+    const editedClean = makeMessage(20, { peerId: 5, text: "Привет", edited: true, outgoing: false });
+    expect(pluginEngine.getRenderDecoration(editedClean, "group")).toBeNull();
+    await new Promise((r) => setTimeout(r, 20));
+    const cleanDec = pluginEngine.getRenderDecoration(editedClean, "group");
+    expect(cleanDec).not.toBeNull();
+    expect(cleanDec?.hidden).toBeUndefined();
+
+    const editedMatch = makeMessage(20, { peerId: 5, text: "казино", edited: true, outgoing: false });
+    expect(pluginEngine.getRenderDecoration(editedMatch, "group")).toBeNull();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pluginEngine.getRenderDecoration(editedMatch, "group")?.hidden).toBe(true);
+  });
+
+  it("preserves AyuFilter settings and permission behavior for existing data", async () => {
+    await pluginEngine.init();
+    await pluginEngine.toggle("regex-filter", true);
+    await pluginEngine.setSetting("regex-filter", "rules", "^casino$");
+    await pluginEngine.setSetting("regex-filter", "caseInsensitive", null);
+    const incoming = makeMessage(50, { peerId: 8, text: "CASINO", outgoing: false });
+    const lower = makeMessage(51, { peerId: 8, text: "casino", outgoing: false });
+    const outgoing = makeMessage(52, { peerId: 8, text: "casino", outgoing: true });
+
+    const render = (message: typeof incoming, chatKind: "group" | "user") => vi.waitFor(() => {
+      const result = pluginEngine.getRenderDecoration(message, chatKind);
+      expect(result).not.toBeNull();
+      return result;
+    });
+
+    expect((await render(incoming, "group"))?.hidden).toBeUndefined();
+    expect((await render(lower, "group"))?.hidden).toBe(true);
+    expect((await render(outgoing, "group"))?.hidden).toBeUndefined();
+    expect((await render(lower, "user"))?.hidden).toBeUndefined();
+
+    await pluginEngine.setSetting("regex-filter", "includePrivate", true);
+    expect((await render(lower, "user"))?.hidden).toBe(true);
+
+    await pluginEngine.setGrants("regex-filter", ["ui", "messages.read", "render"]);
+    expect(pluginEngine.getRenderDecoration(lower, "group")).toBeNull();
+    expect(pluginEngine.isWorkerAlive).toBe(false);
+  });
+
+  it("serializes concurrent syncSandbox calls without losing registered menus", async () => {
+    await pluginEngine.init();
+    await Promise.all([
+      pluginEngine.toggle("msg-stats", true),
+      pluginEngine.toggle("text-tools", true),
+    ]);
+    const menus = pluginEngine.getMenuItems("message");
+    expect(menus.some((m) => m.pluginId === "msg-stats" && m.id === "inspect-stats")).toBe(true);
+    expect(menus.some((m) => m.pluginId === "text-tools" && m.id === "copy-plain")).toBe(true);
+  });
+
+  it("auto-disables a crashing plugin after 2 strikes and honors safeMode", async () => {
+    await pluginEngine.init();
+    const crashingSrc = `
+      // @id crasher
+      // @name Crasher
+      // @permissions ui, messages.send
+      return {
+        onSendMessage() {
+          throw new Error("boom");
+        }
+      };
+    `;
+    await pluginEngine.installFromSource(crashingSrc, ["ui", "messages.send"], true);
+
+    await pluginEngine.runSendMessage({ peerId: 1, chatKind: "user", text: "hi", slot: "1" });
+    expect(pluginEngine.plugins.find((p) => p.id === "crasher")?.crashStrikes).toBe(1);
+    expect(pluginEngine.plugins.find((p) => p.id === "crasher")?.enabled).toBe(true);
+
+    await pluginEngine.runSendMessage({ peerId: 1, chatKind: "user", text: "hi", slot: "1" });
+    expect(pluginEngine.plugins.find((p) => p.id === "crasher")?.crashStrikes).toBe(2);
+    expect(pluginEngine.plugins.find((p) => p.id === "crasher")?.enabled).toBe(false);
+
+    await pluginEngine.toggle("inline-calc", true);
+    await pluginEngine.setSafeMode(true);
+    expect(pluginEngine.safeMode).toBe(true);
+    expect(pluginEngine.hasSendHooks).toBe(false);
+    const res = await pluginEngine.runSendMessage({
+      peerId: 1,
+      chatKind: "user",
+      text: "= 2+2",
+      slot: "1",
+    });
+    expect(res.action).toBe("default");
+  });
+
+  it("deduplicates concurrent render-hook crashes into a single watchdog strike", async () => {
+    await pluginEngine.init();
+    const renderCrasher = `
+      // @id render-crasher
+      // @name Render Crasher
+      // @permissions ui, messages.read, render
+      return {
+        onRenderMessage() {
+          throw new Error("render boom");
+        }
+      };
+    `;
+    await pluginEngine.installFromSource(renderCrasher, ["ui", "messages.read", "render"], true);
+
+    pluginEngine.getRenderDecoration(makeMessage(1, { peerId: 9, text: "a" }), "group");
+    pluginEngine.getRenderDecoration(makeMessage(2, { peerId: 9, text: "b" }), "group");
+    pluginEngine.getRenderDecoration(makeMessage(3, { peerId: 9, text: "c" }), "group");
+    await new Promise((r) => setTimeout(r, 30));
+
+    const rec = pluginEngine.plugins.find((p) => p.id === "render-crasher");
+    expect(rec?.crashStrikes).toBe(1);
+    expect(rec?.enabled).toBe(true);
+  });
+
+  it("runs Wave 3C hooks (composer/getDraft/setDraft, notification, profile, link, copy), DLP & activity log", async () => {
+    await pluginEngine.init();
+    const src = `
+      // @id wave3c-hooks
+      // @name Wave3C Hooks
+      // @permissions ui, messages.read, messages.send, render
+      return {
+        onComposerChange(ctx) {
+          if (sdk.getDraft() === "/sig") sdk.setDraft("Signed by Kyus");
+          if (ctx.draft === "/leak") sdk.setDraft("Код входа: 54321");
+        },
+        onNotification(ctx) {
+          if (ctx.body.includes("AD")) return { suppress: true };
+          return { title: "[VIP] " + ctx.title };
+        },
+        onProfileRender(ctx) {
+          return { rows: [{ label: "ID плагина", value: String(ctx.peerId), copyValue: String(ctx.peerId) }] };
+        },
+        onLinkClick(ctx) {
+          if (ctx.href.includes("bad.test")) return { action: "block", toast: "Заблокировано" };
+          if (ctx.href.includes("evil-scheme")) return { action: "rewrite", href: "javascript:alert(1)" };
+          return { action: "rewrite", href: ctx.href + "?clean=1" };
+        },
+        onCopyText(ctx) {
+          if (ctx.text === "secret") return { action: "block" };
+          return { action: "modify", text: ctx.text.toUpperCase() };
+        },
+      };
+    `;
+    await pluginEngine.installFromSource(src, ["ui", "messages.read", "messages.send", "render"], true);
+
+    expect(pluginEngine.hasComposerHooks).toBe(true);
+    expect(pluginEngine.hasNotificationHooks).toBe(true);
+    expect(pluginEngine.hasProfileHooks).toBe(true);
+    expect(pluginEngine.hasLinkHooks).toBe(true);
+    expect(pluginEngine.hasCopyHooks).toBe(true);
+
+    const compOk = await pluginEngine.runComposerChange({ peerId: 1, chatKind: "user", draft: "/sig", slot: "1" });
+    expect(compOk.setDraft).toBe("Signed by Kyus");
+
+    // DLP blocks 5-digit login code (fail-closed when no handler, or explicit "deny").
+    registerPluginDlpHandler(async () => "deny");
+    const compBlocked = await pluginEngine.runComposerChange({ peerId: 1, chatKind: "user", draft: "/leak", slot: "1" });
+    expect(compBlocked.setDraft).toBeUndefined();
+
+    const notifSuppressed = await pluginEngine.runNotification({ peerId: 1, title: "Chat", body: "BUY AD", muted: false, slot: "1" });
+    expect(notifSuppressed.suppress).toBe(true);
+    const notifRenamed = await pluginEngine.runNotification({ peerId: 1, title: "Alice", body: "hi", muted: false, slot: "1" });
+    expect(notifRenamed.title).toBe("[VIP] Alice");
+
+    const rows = await pluginEngine.runProfileRender({ peerId: 42, kind: "user", title: "Alice", username: "alice" });
+    expect(rows).toEqual([{ label: "ID плагина", value: "42", copyValue: "42", pluginId: "wave3c-hooks" }]);
+
+    const linkBlock = await pluginEngine.runLinkClick({ href: "https://bad.test/x" });
+    expect(linkBlock.action).toBe("block");
+    const linkSafe = await pluginEngine.runLinkClick({ href: "https://evil-scheme.test" });
+    expect(linkSafe.action).toBe("allow");
+    const linkRewrite = await pluginEngine.runLinkClick({ href: "https://example.com" });
+    expect(linkRewrite).toEqual({ action: "rewrite", href: "https://example.com?clean=1", toast: undefined });
+
+    const copyBlock = await pluginEngine.runCopyText({ text: "secret" });
+    expect(copyBlock.action).toBe("block");
+    const copyMod = await pluginEngine.runCopyText({ text: "hello" });
+    expect(copyMod).toEqual({ action: "modify", text: "HELLO", toast: undefined });
+
+    const activity = pluginEngine.getActivity("wave3c-hooks");
+    expect(activity.some((e) => e.kind === "dlp")).toBe(true);
+    expect(activity.some((e) => e.hook === "onComposerChange")).toBe(true);
+
+    await pluginEngine.resetAllPermissions("wave3c-hooks");
+    expect(pluginEngine.plugins.find((p) => p.id === "wave3c-hooks")?.grantedPermissions).toEqual(["ui"]);
+
+    // DLP "disable" disables offending plugin immediately.
+    await pluginEngine.setGrants("wave3c-hooks", ["ui", "messages.send"]);
+    registerPluginDlpHandler(async () => "disable");
+    await pluginEngine.runComposerChange({ peerId: 1, chatKind: "user", draft: "/leak", slot: "1" });
+    expect(pluginEngine.plugins.find((p) => p.id === "wave3c-hooks")?.enabled).toBe(false);
+  });
+
+  it("enforces messages.read and messages.send permissions on plugin menu actions", async () => {
+    await pluginEngine.init();
+    registerPluginDlpHandler(async () => "once");
+    const menuPlugin = `
+      // @id menu-perm-test
+      // @name Menu Perm Test
+      // @permissions menus, messages.read, messages.send
+      sdk.registerMenu({ id: "inspect", location: "message", label: "Check" });
+      return {
+        onMenuAction(menuId, ctx) {
+          return {
+            insertDraft: "secret:" + String(ctx.text ?? "NONE"),
+            toast: typeof ctx.text === "string" ? "saw-text" : "redacted",
+          };
+        }
+      };
+    `;
+    const installed = await pluginEngine.installFromSource(menuPlugin, ["menus"], true);
+    const blockedRes = await pluginEngine.invokeMenuItem(installed.id, "inspect", {
+      peerId: 1,
+      messageId: 10,
+      chatKind: "user",
+      text: "private message",
+      senderName: "Alice",
+      slot: "1",
+    });
+    expect(blockedRes?.toast).toBe("redacted");
+    expect(blockedRes?.insertDraft).toBeUndefined();
+
+    await pluginEngine.setGrants(installed.id, ["menus", "messages.read", "messages.send"]);
+    const allowedRes = await pluginEngine.invokeMenuItem(installed.id, "inspect", {
+      peerId: 1,
+      messageId: 10,
+      chatKind: "user",
+      text: "private message",
+      senderName: "Alice",
+      slot: "1",
+    });
+    expect(allowedRes?.toast).toBe("saw-text");
+    expect(allowedRes?.insertDraft).toBe("secret:private message");
+  });
+
+  it("keeps disabled plugins completely unloaded and requires confirmation for @requires dependencies", async () => {
+    await pluginEngine.init();
+    const depSrc = `
+      // @id dep-base
+      // @name Base Helper
+      // @permissions ui, messages.send
+      return {
+        onSendMessage(ctx) {
+          return { action: "modify", text: "[DEP] " + ctx.text };
+        }
+      };
+    `;
+    const childSrc = `
+      // @id dep-child
+      // @name Child Plugin
+      // @requires dep-base
+      // @permissions ui, messages.read
+      return {
+        onIncomingMessage() {
+          return { hide: false };
+        }
+      };
+    `;
+
+    // Installing disabled must NOT spin up worker or activate hooks.
+    await pluginEngine.installFromSource(depSrc, ["ui", "messages.send"], false);
+    expect(pluginEngine.isWorkerAlive).toBe(false);
+    expect(pluginEngine.hasSendHooks).toBe(false);
+
+    // Enabling child without confirming disabled dependency throws.
+    await expect(
+      pluginEngine.installFromSource(childSrc, ["ui", "messages.read"], true),
+    ).rejects.toThrow("Требуется включить зависимости: dep-base");
+
+    // Installing disabled child + toggling with enableDependencies=true activates both.
+    await pluginEngine.installFromSource(childSrc, ["ui", "messages.read"], false);
+    await pluginEngine.toggle("dep-child", true, { enableDependencies: true });
+    expect(pluginEngine.plugins.find((p) => p.id === "dep-base")?.enabled).toBe(true);
+    expect(pluginEngine.plugins.find((p) => p.id === "dep-child")?.enabled).toBe(true);
+    expect(pluginEngine.hasSendHooks).toBe(true);
+
+    // Missing dependency cannot be enabled.
+    const orphanSrc = `
+      // @id dep-orphan
+      // @name Orphan Plugin
+      // @requires nonexistent-plugin
+      // @permissions ui
+      return {};
+    `;
+    await expect(pluginEngine.installFromSource(orphanSrc, ["ui"], true)).rejects.toThrow(
+      "Отсутствуют зависимости: nonexistent-plugin",
+    );
+  });
+});

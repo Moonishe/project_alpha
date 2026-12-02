@@ -5,7 +5,7 @@ vi.mock("@tauri-apps/api/core", async () => {
   return mock.tauriCoreMock();
 });
 
-import { activateAccount, type Message } from "../../lib/ipc";
+import { activateAccount } from "../../lib/ipc";
 import {
   click,
   clickSend,
@@ -18,7 +18,7 @@ import {
   typeDraft,
 } from "../../lib/test-setup/chat";
 import { makeMessage } from "../../lib/test-setup/fixtures";
-import { callsOf, deferredInvoke, lastCallOf } from "../../lib/test-setup/tauri";
+import { callsOf, deferredInvoke, deferredOutgoing, lastCallOf } from "../../lib/test-setup/tauri";
 
 describe("Chat delete account binding (N-02/N-11)", () => {
   it("carries the captured slot and publishes nothing after a switch", async () => {
@@ -87,7 +87,7 @@ describe("Chat delete account binding (N-02/N-11)", () => {
 
 describe("Chat send account binding (N-02/N-11)", () => {
   it("carries the captured slot and drops the result after a switch", async () => {
-    const send = deferredInvoke<Message>("send_message");
+    const send = deferredOutgoing();
     const view = mountChat({ slot: "111" });
     await settle();
 
@@ -95,11 +95,12 @@ describe("Chat send account binding (N-02/N-11)", () => {
     clickSend();
     await settle();
 
-    expect(callsOf("send_message")).toHaveLength(1);
-    expect(lastCallOf("send_message")?.args[0]).toEqual({
+    expect(callsOf("submit_outgoing")).toHaveLength(1);
+    expect(lastCallOf("submit_outgoing")?.args[0]).toEqual({
       slot: "111",
       peerId: 7,
-      text: "cross account",
+      topicId: null,
+      submission: { kind: "text", body: "cross account", silent: false },
       replyTo: null,
     });
 

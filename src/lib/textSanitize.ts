@@ -1,36 +1,280 @@
 const BIDI_CONTROL_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 const NON_SPACE_ASCII_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
-const TAB_NEWLINE_RE = /[\u0009\u000A\u000D]+/g;
-// Cap consecutive combining marks (Mn/Me) to 2 per base char while preserving variation selectors.
-const EXCESS_COMBINING_RE =
-  /((?:(?!\uFE0E|\uFE0F)[\p{Mn}\p{Me}]){2})(?:(?!\uFE0E|\uFE0F)[\p{Mn}\p{Me}])+/gu;
-const NON_BASE_CHAR_RE = /^[\p{Mn}\p{Me}\p{Z}\p{C}]$/u;
+const TAB_NEWLINE_RE = /[\u0009\u000A\u000D\u2028\u2029]+/g;
+const BRAILLE_BLANK_RUN_RE = /\u2800+/g;
+const NON_BASE_CHAR_RE = /^[\p{Mn}\p{Me}\p{Mc}\p{Z}\p{C}]$/u;
+const COMBINING_MARK_RE = /^[\p{Mn}\p{Me}\p{Mc}]$/u;
+
+let unicodeShieldEnabled = true;
+
+export function setUnicodeShieldEnabled(enabled: boolean): void {
+  unicodeShieldEnabled = enabled;
+}
+
+export function isUnicodeShieldEnabled(): boolean {
+  return unicodeShieldEnabled;
+}
+
+function isOversizedGlyph(cp: number): boolean {
+  return (
+    (cp >= 0x12000 && cp <= 0x1254f) ||
+    (cp >= 0x13000 && cp <= 0x1467f) ||
+    cp === 0xfdfa ||
+    cp === 0xfdfb ||
+    cp === 0xfdfd ||
+    (cp >= 0xa9c1 && cp <= 0xa9c5) ||
+    cp === 0x0bf5 ||
+    cp === 0x0bf8 ||
+    cp === 0x0c7f ||
+    cp === 0x102a
+  );
+}
+
+function isWideDash(cp: number): boolean {
+  return cp === 0x2e3a || cp === 0x2e3b;
+}
+
+function isControlOrZeroWidth(cp: number): boolean {
+  return (
+    (cp < 0x20 && cp !== 0x09 && cp !== 0x0a && cp !== 0x0d) ||
+    (cp >= 0x7f && cp <= 0x9f) ||
+    cp === 0x00ad ||
+    cp === 0x034f ||
+    cp === 0x061c ||
+    cp === 0x115f ||
+    cp === 0x1160 ||
+    cp === 0x17b4 ||
+    cp === 0x17b5 ||
+    (cp >= 0x180b && cp <= 0x180f) ||
+    (cp >= 0x200b && cp <= 0x200f && cp !== 0x200d) ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    (cp >= 0x2060 && cp <= 0x206f) ||
+    cp === 0x3164 ||
+    (cp >= 0xfdd0 && cp <= 0xfdef) ||
+    cp === 0xfeff ||
+    cp === 0xffa0 ||
+    (cp >= 0xfff9 && cp <= 0xfffb) ||
+    cp === 0xfffe ||
+    cp === 0xffff ||
+    (cp >= 0x1d173 && cp <= 0x1d17a) ||
+    (cp >= 0xe0000 && cp <= 0xe007f)
+  );
+}
+
+function isFastSuspectBmp(cu: number): boolean {
+  return (
+    (cu >= 0x0300 && cu <= 0x036f) ||
+    (cu >= 0x0483 && cu <= 0x0489) ||
+    (cu >= 0x0591 && cu <= 0x05c7) ||
+    (cu >= 0x0610 && cu <= 0x061a) ||
+    (cu >= 0x064b && cu <= 0x065f) ||
+    cu === 0x0670 ||
+    (cu >= 0x06d6 && cu <= 0x06ed) ||
+    cu === 0x0711 ||
+    (cu >= 0x0730 && cu <= 0x074a) ||
+    (cu >= 0x0900 && cu <= 0x0dff) ||
+    (cu >= 0x0e31 && cu <= 0x0e4e) ||
+    (cu >= 0x0eb1 && cu <= 0x0ecd) ||
+    (cu >= 0x0f18 && cu <= 0x0fbc) ||
+    (cu >= 0x102a && cu <= 0x109d) ||
+    (cu >= 0x17b4 && cu <= 0x17dd) ||
+    (cu >= 0x180b && cu <= 0x180f) ||
+    cu === 0x18a9 ||
+    (cu >= 0x1920 && cu <= 0x1b44) ||
+    (cu >= 0x1ab0 && cu <= 0x1aff) ||
+    (cu >= 0x1dc0 && cu <= 0x1dff) ||
+    (cu >= 0x20d0 && cu <= 0x20ff) ||
+    cu === 0x2800 ||
+    (cu >= 0x2de0 && cu <= 0x2dff) ||
+    cu === 0x2e3a ||
+    cu === 0x2e3b ||
+    (cu >= 0xa66f && cu <= 0xa67f) ||
+    (cu >= 0xa980 && cu <= 0xa9df) ||
+    (cu >= 0xfdd0 && cu <= 0xfdef) ||
+    (cu >= 0xfdfa && cu <= 0xfdfd) ||
+    (cu >= 0xfe00 && cu <= 0xfe0f) ||
+    (cu >= 0xfe20 && cu <= 0xfe2f) ||
+    (cu >= 0xfff9 && cu <= 0xffff) ||
+    cu === 0x200d ||
+    isControlOrZeroWidth(cu)
+  );
+}
+
+/** O(N) zero-allocation check for combining marks, Zalgo, bidi overrides, oversized glyphs, or invisible filler floods. */
+export function hasZalgoOrControl(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const cu = text.charCodeAt(i);
+    if (isFastSuspectBmp(cu)) {
+      return true;
+    }
+    if (cu >= 0xd800 && cu <= 0xdbff && i + 1 < text.length) {
+      const cp = text.codePointAt(i)!;
+      if (
+        (cp >= 0x12000 && cp <= 0x1467f) ||
+        (cp >= 0x1d165 && cp <= 0x1d1ad) ||
+        (cp >= 0xe0000 && cp <= 0xe01ef)
+      ) {
+        return true;
+      }
+      i++;
+    }
+  }
+  return false;
+}
+
+const EMPTY_ENTITIES: readonly { offset: number; length: number }[] = [];
+
+/**
+ * Strips Zalgo stacks (>2 combining marks per base char), bidi overrides,
+ * ASCII/C1 controls (excluding whitespace), repeated ZWJ/VS floods, invisible
+ * zero-width fillers, and oversized/layout-breaking glyphs while remapping
+ * UTF-16 entity ranges without offset drift.
+ */
+export function sanitizeTextWithEntities<T extends { offset: number; length: number }>(
+  text: string,
+  entities: readonly T[],
+): { text: string; entities: T[] } {
+  if (!unicodeShieldEnabled || !text || !hasZalgoOrControl(text)) {
+    return { text, entities: entities as T[] };
+  }
+
+  const len = text.length;
+  const shift = new Int32Array(len + 1);
+  let out = "";
+  let markRun = 0;
+  let zwjRun = 0;
+  let vsRun = 0;
+  let wideRun = 0;
+  let brailleBlankRun = 0;
+
+  let i = 0;
+  while (i < len) {
+    const cp = text.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = text.slice(i, i + step);
+
+    shift[i] = out.length;
+    if (step === 2) shift[i + 1] = out.length;
+
+    if (isControlOrZeroWidth(cp)) {
+      i += step;
+      continue;
+    }
+
+    if (isOversizedGlyph(cp)) {
+      markRun = 0;
+      zwjRun = 0;
+      vsRun = 0;
+      brailleBlankRun = 0;
+      if (wideRun < 3) {
+        out += "□";
+        wideRun += 1;
+      }
+    } else if (isWideDash(cp)) {
+      markRun = 0;
+      zwjRun = 0;
+      vsRun = 0;
+      brailleBlankRun = 0;
+      if (wideRun < 3) {
+        out += "—";
+        wideRun += 1;
+      }
+    } else if (cp === 0x2800) {
+      markRun = 0;
+      zwjRun = 0;
+      vsRun = 0;
+      wideRun = 0;
+      if (brailleBlankRun < 2) {
+        out += ch;
+        brailleBlankRun += 1;
+      }
+    } else if (cp === 0x200d) {
+      wideRun = 0;
+      brailleBlankRun = 0;
+      if (zwjRun < 1) {
+        out += ch;
+        zwjRun += 1;
+      }
+    } else if (cp === 0xfe0e || cp === 0xfe0f) {
+      wideRun = 0;
+      brailleBlankRun = 0;
+      if (vsRun < 1) {
+        out += ch;
+        vsRun += 1;
+      }
+    } else if (COMBINING_MARK_RE.test(ch)) {
+      wideRun = 0;
+      brailleBlankRun = 0;
+      if (markRun < 2) {
+        out += ch;
+        markRun += 1;
+      }
+    } else {
+      out += ch;
+      markRun = 0;
+      zwjRun = 0;
+      vsRun = 0;
+      wideRun = 0;
+      brailleBlankRun = 0;
+    }
+
+    i += step;
+  }
+  shift[len] = out.length;
+
+  if (entities.length === 0) {
+    return { text: out, entities: entities as T[] };
+  }
+
+  const remapped: T[] = [];
+  for (const entity of entities) {
+    const start = Math.max(0, Math.min(len, entity.offset));
+    const end = Math.max(start, Math.min(len, entity.offset + entity.length));
+    const nextOffset = shift[start];
+    const nextLen = shift[end] - nextOffset;
+    if (nextLen > 0) {
+      remapped.push({ ...entity, offset: nextOffset, length: nextLen });
+    }
+  }
+  return { text: out, entities: remapped };
+}
 
 /**
  * Sanitizes a display label (user name, chat title, etc.) by removing bidi
- * override/isolate controls, stripping ASCII control characters (collapsing
- * tabs/newlines to spaces), and capping Zalgo-style combining mark floods
- * while preserving legitimate accents, Cyrillic `ё`/`й`, ZWJ, and emoji VS.
+ * override/isolate controls, stripping ASCII/C1 control characters (collapsing
+ * tabs/newlines/line-separators and Braille blank runs to spaces), neutralizing
+ * oversized glyphs, and capping Zalgo-style combining mark floods while preserving
+ * legitimate accents, Cyrillic `ё`/`й`, ZWJ, and emoji VS.
  */
 export function sanitizeDisplayLabel(raw: string): string {
   if (!raw) return "";
-  return raw
+  if (!unicodeShieldEnabled) {
+    return raw.replace(NON_SPACE_ASCII_CONTROL_RE, "").replace(TAB_NEWLINE_RE, " ");
+  }
+  const collapsed = raw
     .replace(BIDI_CONTROL_RE, "")
     .replace(NON_SPACE_ASCII_CONTROL_RE, "")
     .replace(TAB_NEWLINE_RE, " ")
-    .replace(EXCESS_COMBINING_RE, "$1");
+    .replace(BRAILLE_BLANK_RUN_RE, " ");
+  return sanitizeTextWithEntities(collapsed, EMPTY_ENTITIES).text;
 }
 
 /**
  * Extracts a safe uppercase avatar initial from a display title after
- * sanitizing control characters and skipping leading combining marks/spaces.
+ * sanitizing control characters and skipping leading combining marks, spaces,
+ * and neutralized oversized placeholders.
  */
 export function safeInitial(title: string): string {
   const clean = sanitizeDisplayLabel(title).trim();
   for (const ch of clean) {
-    if (!NON_BASE_CHAR_RE.test(ch)) {
+    if (ch !== "□" && !NON_BASE_CHAR_RE.test(ch)) {
       return ch.toUpperCase();
     }
   }
   return "?";
+}
+
+/** Strips Zalgo towers, zero-width/filler floods, and bidi controls in O(N). */
+export function stripZalgo(text: string): string {
+  return sanitizeTextWithEntities(text, EMPTY_ENTITIES).text;
 }

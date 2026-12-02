@@ -1,6 +1,9 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, describeError, isOnline, presenceText, type Contact } from "../lib/ipc";
+  import { sanitizeDisplayLabel } from "../lib/textSanitize";
+  import { downloadContactsVcf } from "../lib/vcfExport";
+  import { showToast } from "../lib/notify.svelte";
   import Avatar from "../lib/Avatar.svelte";
   import Icon from "../lib/Icon.svelte";
   import VirtualList from "../lib/VirtualList.svelte";
@@ -113,9 +116,24 @@
   >
     <header class="contacts-head">
       <h2>Контакты</h2>
-      <button type="button" class="sheet-close-btn" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onclose} aria-label="Закрыть">
-        <Icon name="close" size={16} />
-      </button>
+      <div class="contacts-actions">
+        <button
+          type="button"
+          class="contacts-export-btn"
+          disabled={loading || contacts.length === 0}
+          use:squish={{ dragPull: true, scale: 0.94 }}
+          onclick={() => {
+            if (downloadContactsVcf(contacts)) {
+              showToast(`Экспортировано контактов: ${contacts.length}`, "ok");
+            }
+          }}
+        >
+          Экспорт .VCF
+        </button>
+        <button type="button" class="sheet-close-btn" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onclose} aria-label="Закрыть">
+          <Icon name="close" size={16} />
+        </button>
+      </div>
     </header>
     <input class="search" type="search" bind:this={input} bind:value={query} placeholder="Поиск" spellcheck="false" />
     <div class="list">
@@ -129,7 +147,7 @@
             <button class="contact" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => onpick(contact)}>
               <Avatar peerId={contact.id} photoId={contact.photoId} title={contact.title} size={42} />
               <span class="body">
-                <span class="title">{contact.title || "Без имени"}</span>
+                <span class="title">{sanitizeDisplayLabel(contact.title) || "Без имени"}</span>
                 <span class="status" class:online={isOnline(contact.presence, now)}
                   >{presenceText(contact.presence, now)}</span
                 >
@@ -179,6 +197,33 @@
     gap: 12px;
     padding: 12px 16px;
     border-bottom: 1px solid color-mix(in srgb, var(--contour-edge) 55%, transparent);
+  }
+
+  .contacts-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .contacts-export-btn {
+    height: 30px;
+    padding: 0 11px;
+    border: 1px solid color-mix(in srgb, var(--contour-edge) 75%, transparent);
+    border-radius: var(--radius-pill, 9999px);
+    background: rgb(255 255 255 / 7%);
+    color: var(--text);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .contacts-export-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .contacts-export-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 
   h2 {

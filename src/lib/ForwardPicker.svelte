@@ -1,36 +1,187 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { dialogTitle, type Dialog } from "./ipc";
+  import { onMount, tick } from "svelte";
+  import { accountJobIsCurrent, api, describeError, dialogTitle, startAccountJob, type AccountInfo, type Dialog } from "./ipc";
   import Avatar from "./Avatar.svelte";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
   import { squish } from "./liquidGlass";
+  import ForumSidebar from "./ForumSidebar.svelte";
+  import { forumApi, isPossibleForum, mergeForumTopics, type ForumCursor, type ForumTopic } from "./forum";
 
   let {
     dialogs,
+    accounts = [],
+    activeSlot = "",
+    initialDropAuthor = false,
     onpick,
     onclose,
   }: {
     dialogs: Dialog[];
+    accounts?: AccountInfo[];
+    activeSlot?: string;
+    initialDropAuthor?: boolean;
     // dropAuthor rides along so the picker owns the "without author" choice;
-    // the caller forwards it to api.forwardMessages.
-    onpick: (dialog: Dialog, dropAuthor: boolean) => void;
+    // targetSlot is present when forwarding to another logged-in account.
+    onpick: (dialog: Dialog, dropAuthor: boolean, targetSlot?: string, topicId?: number) => void;
     onclose: () => void;
   } = $props();
 
   const LIMIT = 100;
+  const RECENT_KEY_PREFIX = "kyus.recentForwards.v1:";
+  const RECENT_MAX = 15;
+
+  function loadRecentForwardIds(slotKey: string): number[] {
+    try {
+      const raw = localStorage.getItem(`${RECENT_KEY_PREFIX}${slotKey || "default"}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed)
+        ? parsed.filter((x): x is number => typeof x === "number" && Number.isFinite(x))
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function recordRecentForward(slotKey: string, peerId: number): number[] {
+    const next = [peerId, ...loadRecentForwardIds(slotKey).filter((id) => id !== peerId)].slice(
+      0,
+      RECENT_MAX,
+    );
+    try {
+      localStorage.setItem(`${RECENT_KEY_PREFIX}${slotKey || "default"}`, JSON.stringify(next));
+    } catch {
+      // Ignore quota errors.
+    }
+    return next;
+  }
+
+  let tab = $state<"all" | "recent">("all");
+  // svelte-ignore state_referenced_locally
+  let recentIds = $state<number[]>(loadRecentForwardIds(activeSlot));
   let query = $state("");
   let input = $state<HTMLInputElement>();
   let box = $state<HTMLDivElement>();
   let invoker: HTMLElement | null = null;
   // Telegram's drop_author flag: the forwarded copy hides the original sender.
-  let dropAuthor = $state(false);
+  // svelte-ignore state_referenced_locally
+  let dropAuthor = $state(initialDropAuthor);
+  // svelte-ignore state_referenced_locally
+  let selectedSlot = $state(activeSlot);
+  let foreignDialogs = $state<Dialog[] | null>(null);
+  let loadingForeign = $state(false);
+  let foreignLoadSeq = 0;
+  let topicSeq = 0;
+  let forumDestination = $state.raw<{ dialog: Dialog; topics: ForumTopic[]; next: ForumCursor | null; loading: boolean; error: string } | null>(null);
+
+  const signedInAccounts = $derived(accounts.filter((a) => Boolean(a.slot) && a.userId > 0));
+  const isCrossAccount = $derived(Boolean(activeSlot && selectedSlot && selectedSlot !== activeSlot));
+  const activeDialogs = $derived(isCrossAccount ? (foreignDialogs ?? []) : dialogs);
+
+  // svelte-ignore state_referenced_locally
+  let prevActiveSlot = activeSlot;
+  $effect(() => {
+    if (activeSlot !== prevActiveSlot) {
+      prevActiveSlot = activeSlot;
+      foreignLoadSeq += 1;
+      topicSeq += 1;
+      forumDestination = null;
+      selectedSlot = activeSlot;
+      recentIds = loadRecentForwardIds(activeSlot);
+      foreignDialogs = null;
+      loadingForeign = false;
+    }
+  });
+
+  async function selectTargetAccount(slot: string) {
+    topicSeq += 1;
+    forumDestination = null;
+    const seq = ++foreignLoadSeq;
+    selectedSlot = slot;
+    recentIds = loadRecentForwardIds(slot || activeSlot);
+    if (!slot || slot === activeSlot) {
+      foreignDialogs = null;
+      loadingForeign = false;
+      return;
+    }
+    loadingForeign = true;
+    foreignDialogs = [];
+    try {
+      let list = await api.cachedDialogs(slot);
+      if (seq !== foreignLoadSeq) return;
+      if (list.length === 0) {
+        const page = await api.loadDialogs(true, slot);
+        if (seq !== foreignLoadSeq) return;
+        list = page.dialogs;
+      }
+      foreignDialogs = list;
+    } catch {
+      if (seq === foreignLoadSeq) foreignDialogs = [];
+    } finally {
+      if (seq === foreignLoadSeq) loadingForeign = false;
+    }
+  }
+
+  function finishPick(dialog: Dialog, topicId?: number) {
+    recentIds = recordRecentForward(selectedSlot || activeSlot, dialog.id);
+    onpick(dialog, isCrossAccount || dropAuthor, isCrossAccount ? selectedSlot : undefined, topicId);
+  }
+
+  function pickDialog(dialog: Dialog) {
+    if (!isPossibleForum(dialog)) {
+      finishPick(dialog);
+      return;
+    }
+    forumDestination = { dialog, topics: [], next: null, loading: false, error: "" };
+    void loadDestinationTopics();
+    void tick().then(() => box?.querySelector<HTMLButtonElement>(".destination-topics button")?.focus());
+  }
+
+  function backToDialogs() {
+    topicSeq += 1;
+    forumDestination = null;
+    void tick().then(() => input?.focus());
+  }
+
+  async function loadDestinationTopics() {
+    const state = forumDestination;
+    if (!state || state.loading) return;
+    const seq = ++topicSeq;
+    const slot = selectedSlot || activeSlot;
+    const job = startAccountJob(activeSlot);
+    const live = () => seq === topicSeq && slot === (selectedSlot || activeSlot) && accountJobIsCurrent(job);
+    forumDestination = { ...state, loading: true, error: "" };
+    try {
+      const page = await forumApi.topics(slot, state.dialog.id, state.next);
+      if (!live()) return;
+      if (!page && state.next === null) {
+        finishPick(state.dialog);
+        return;
+      }
+      if (!page) {
+        forumDestination = { ...state, loading: false, error: "Темы группы недоступны" };
+        return;
+      }
+      forumDestination = { ...state, topics: mergeForumTopics(state.topics, page.topics, page.deletedIds), next: page.next, loading: false, error: "" };
+    } catch (error) {
+      if (live()) forumDestination = { ...state, loading: false, error: describeError(error) };
+    }
+  }
+
+  $effect(() => {
+    recentIds = loadRecentForwardIds(selectedSlot || activeSlot);
+  });
+
+  const recentDialogs = $derived.by(() => {
+    const byId = new Map(activeDialogs.map((d) => [d.id, d]));
+    return recentIds.map((id) => byId.get(id)).filter((d): d is Dialog => Boolean(d));
+  });
 
   const shown = $derived.by(() => {
     const needle = query.trim().toLocaleLowerCase();
+    const base = tab === "recent" ? recentDialogs : activeDialogs;
     const all = needle
-      ? dialogs.filter((dialog) => dialogTitle(dialog).toLocaleLowerCase().includes(needle))
-      : dialogs;
+      ? base.filter((dialog) => dialogTitle(dialog).toLocaleLowerCase().includes(needle))
+      : base;
     return all.slice(0, LIMIT);
   });
 
@@ -39,6 +190,8 @@
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     input?.focus();
     return () => {
+      foreignLoadSeq += 1;
+      topicSeq += 1;
       if (invoker?.isConnected) invoker.focus();
     };
   });
@@ -75,7 +228,8 @@
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
-      onclose();
+      if (forumDestination) backToDialogs();
+      else onclose();
     } else if (event.key === "Tab") {
       trapTab(event);
     }
@@ -107,6 +261,40 @@
         <Icon name="close" size={16} />
       </button>
     </header>
+    {#if forumDestination}
+      <div class="destination-topics">
+        <ForumSidebar
+          title={dialogTitle(forumDestination.dialog)}
+          slot={selectedSlot || activeSlot}
+          topics={forumDestination.topics}
+          loading={forumDestination.loading}
+          hasMore={forumDestination.next !== null}
+          error={forumDestination.error}
+          showPreviews={false}
+          sendTarget
+          onback={backToDialogs}
+          onnext={loadDestinationTopics}
+          onselect={(topicId) => {
+            if (topicId !== null && forumDestination) finishPick(forumDestination.dialog, topicId);
+          }}
+        />
+      </div>
+    {:else}
+    {#if signedInAccounts.length > 1}
+      <div class="acct-strip" role="group" aria-label="Аккаунт получателя">
+        {#each signedInAccounts as acc (acc.slot)}
+          <button
+            type="button"
+            class="acct-chip"
+            class:on={selectedSlot === acc.slot}
+            aria-pressed={selectedSlot === acc.slot}
+            onclick={() => void selectTargetAccount(acc.slot)}
+          >
+            {acc.name || acc.username || acc.slot}
+          </button>
+        {/each}
+      </div>
+    {/if}
     <input
       bind:this={input}
       bind:value={query}
@@ -116,30 +304,63 @@
       spellcheck="false"
     />
     <label class="drop-author">
-      <input type="checkbox" bind:checked={dropAuthor} />
-      Без автора
+      <input
+        type="checkbox"
+        checked={isCrossAccount ? true : dropAuthor}
+        disabled={isCrossAccount}
+        onchange={(e) => (dropAuthor = e.currentTarget.checked)}
+      />
+      Без автора{isCrossAccount ? " (копия на другой аккаунт)" : ""}
     </label>
-    <div class="list">
-      {#each shown as dialog (dialog.id)}
-        <button
-          type="button"
-          class="row"
-          onclick={() => onpick(dialog, dropAuthor)}
-          use:squish={{ dragPull: true, scale: 0.94 }}
-        >
-          <Avatar
-            peerId={dialog.id}
-            photoId={dialog.photoId}
-            title={dialogTitle(dialog)}
-            saved={dialog.kind === "saved"}
-            size={36}
-          />
-          <span class="name">{dialogTitle(dialog)}</span>
-        </button>
-      {:else}
-        <p class="empty">Ничего не найдено</p>
-      {/each}
+    <div class="acct-strip" role="group" aria-label="Раздел чатов для пересылки">
+      <button
+        type="button"
+        aria-pressed={tab === "all"}
+        class="acct-chip"
+        class:on={tab === "all"}
+        onclick={() => (tab = "all")}
+      >
+        Все чаты
+      </button>
+      <button
+        type="button"
+        aria-pressed={tab === "recent"}
+        class="acct-chip"
+        class:on={tab === "recent"}
+        onclick={() => (tab = "recent")}
+      >
+        Недавние ({recentDialogs.length})
+      </button>
     </div>
+    <div class="list">
+      {#if loadingForeign}
+        <p class="empty">Загрузка чатов аккаунта…</p>
+      {:else}
+        {#each shown as dialog (dialog.id)}
+          <button
+            type="button"
+            class="row"
+            onclick={() => pickDialog(dialog)}
+            use:squish={{ dragPull: true, scale: 0.94 }}
+          >
+            <Avatar
+              peerId={dialog.id}
+              photoId={dialog.photoId}
+              title={dialogTitle(dialog)}
+              saved={dialog.kind === "saved"}
+              slot={isCrossAccount ? selectedSlot : activeSlot}
+              size={36}
+            />
+            <span class="name">{dialogTitle(dialog)}</span>
+          </button>
+        {:else}
+          <p class="empty">
+            {tab === "recent" && !query.trim() ? "Нет недавних пересылок" : "Ничего не найдено"}
+          </p>
+        {/each}
+      {/if}
+    </div>
+    {/if}
   </div>
 </div>
 
@@ -181,6 +402,12 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+  }
+
+  .destination-topics {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
   }
 
   h2 {
@@ -254,6 +481,8 @@
     font-weight: 400;
     text-align: left;
     transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 52px;
   }
 
   .row:hover {
@@ -290,6 +519,57 @@
     padding: 20px 16px;
     text-align: center;
     color: var(--text-dim);
+  }
+
+  .acct-strip {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+
+  .acct-chip {
+    flex: none;
+    border: 1px solid rgb(255 255 255 / 12%);
+    background: color-mix(in srgb, var(--bg-input) 70%, transparent);
+    color: var(--text-dim);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    cursor: pointer;
+    max-width: 210px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .acct-chip:hover {
+    color: var(--text);
+    border-color: rgb(255 255 255 / 22%);
+  }
+
+  .acct-chip.on {
+    background: color-mix(in srgb, var(--accent) 24%, transparent);
+    border-color: var(--accent);
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  :global(:root[data-theme="light"]) .acct-chip {
+    border-color: rgb(15 23 42 / 14%);
+    background: rgb(15 23 42 / 5%);
+  }
+
+  :global(:root[data-theme="light"]) .acct-chip:hover {
+    background: rgb(15 23 42 / 9%);
+    border-color: rgb(15 23 42 / 24%);
+  }
+
+  :global(:root[data-theme="light"]) .acct-chip.on {
+    background: color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 80%));
+    border-color: var(--accent);
+    color: var(--text);
   }
 
   @media (prefers-reduced-motion: reduce) {

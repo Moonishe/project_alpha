@@ -37,7 +37,7 @@ describe("Wave 7 chat polish", () => {
     saveSettings();
 
     const sentMsg = makeMessage(901, { outgoing: true, text: "Delayed hello" });
-    stubCommand("send_message", () => sentMsg);
+    stubCommand("submit_outgoing", () => ({ queued: false, messages: [sentMsg] }));
 
     mountChat({
       cached: [makeMessage(1, { text: "hi" })],
@@ -50,11 +50,11 @@ describe("Wave 7 chat polish", () => {
     await settle();
 
     expect(document.querySelector(".undo-bar")).not.toBeNull();
-    expect(callsOf("send_message")).toHaveLength(0);
+    expect(callsOf("submit_outgoing")).toHaveLength(0);
 
     await fireEvent.click(screen.getByRole("button", { name: "Отправить сейчас" }));
     await settle(12);
-    expect(callsOf("send_message")).toHaveLength(1);
+    expect(callsOf("submit_outgoing")).toHaveLength(1);
     expect(document.querySelector(".undo-bar")).toBeNull();
 
     // Now test Cancel restoring draft
@@ -68,7 +68,7 @@ describe("Wave 7 chat polish", () => {
     await settle();
     expect(document.querySelector(".undo-bar")).toBeNull();
     expect(textarea.value).toBe("Restore me\n\nNew text");
-    expect(callsOf("send_message")).toHaveLength(1);
+    expect(callsOf("submit_outgoing")).toHaveLength(1);
   });
 
   it("keeps the queued text and a newer draft when leaving the chat", async () => {
@@ -84,13 +84,13 @@ describe("Wave 7 chat polish", () => {
     chat.unmount();
 
     expect(chat.handlers.ondraft).toHaveBeenLastCalledWith("Queued text\n\nNew draft", expect.anything());
-    expect(callsOf("send_message")).toHaveLength(0);
+    expect(callsOf("submit_outgoing")).toHaveLength(0);
   });
 
   it("revokes the sent message for everyone in the originating account", async () => {
     settings.undoSendEnabled = true;
     settings.undoSendMode = "revoke";
-    stubCommand("send_message", () => makeMessage(901, { outgoing: true, text: "Revoke me" }));
+    stubCommand("submit_outgoing", () => ({ queued: false, messages: [makeMessage(901, { outgoing: true, text: "Revoke me" })] }));
     stubCommand("delete_messages", () => undefined);
 
     const chat = mountChat({ cached: [makeMessage(1)] });
@@ -99,7 +99,7 @@ describe("Wave 7 chat polish", () => {
     await fireEvent.input(document.querySelector("textarea")!, { target: { value: "Revoke me" } });
     await fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
     await settle(12);
-    expect(callsOf("send_message")).toHaveLength(1);
+    expect(callsOf("submit_outgoing")).toHaveLength(1);
 
     await fireEvent.click(screen.getByRole("button", { name: "Отменить" }));
     await settle();
@@ -110,7 +110,7 @@ describe("Wave 7 chat polish", () => {
 
   it("queues a second delayed message without leaving a duplicate in the composer", async () => {
     settings.undoSendEnabled = true;
-    stubCommand("send_message", () => makeMessage(901, { outgoing: true, text: "First" }));
+    stubCommand("submit_outgoing", () => ({ queued: false, messages: [makeMessage(901, { outgoing: true, text: "First" })] }));
     mountChat({ cached: [makeMessage(1)] });
     await settle(12);
 
@@ -121,7 +121,7 @@ describe("Wave 7 chat polish", () => {
       await settle(12);
     }
 
-    expect(callsOf("send_message")).toHaveLength(1);
+    expect(callsOf("submit_outgoing")).toHaveLength(1);
     expect(document.querySelector(".undo-bar")?.textContent).toContain("Second");
     expect(textarea.value).toBe("");
     await fireEvent.click(screen.getByRole("button", { name: "Отменить" }));
@@ -236,7 +236,7 @@ describe("Wave 7 chat polish", () => {
       { id: 3, username: "helper_bot", firstName: "Bot", lastName: "", isBot: true, isSelf: false },
       { id: 42, username: "me", firstName: "Me", lastName: "", isBot: false, isSelf: true },
     ]);
-    stubCommand("send_message", () => makeMessage(501, { outgoing: true, text: "sent" }));
+    stubCommand("submit_outgoing", () => ({ queued: false, messages: [makeMessage(501, { outgoing: true, text: "sent" })] }));
 
     mountChat({
       cached: [makeMessage(1, { peerId: -100, text: "hi" })],
@@ -258,9 +258,9 @@ describe("Wave 7 chat polish", () => {
     await settle(12);
 
     expect(callsOf("group_members")).toHaveLength(1);
-    const sendCalls = callsOf("send_message");
+    const sendCalls = callsOf("submit_outgoing");
     expect(sendCalls).toHaveLength(1);
-    const sentText = (sendCalls[0].args[0] as { text: string }).text;
+    const sentText = (sendCalls[0].args[0] as { submission: { body: string } }).submission.body;
     expect(sentText).toContain("@alice");
     expect(sentText).toContain("[Bob S](tg://user?id=2)");
     expect(sentText).not.toContain("helper_bot");

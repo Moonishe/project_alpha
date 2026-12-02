@@ -1,0 +1,327 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import Icon from "./Icon.svelte";
+  import { trapFocusInContainer } from "./overlay";
+  import { liquidGlass } from "./liquidGlass";
+
+  let {
+    busy = false,
+    onsubmit,
+    onclose,
+  }: {
+    busy?: boolean;
+    onsubmit: (payload: {
+      question: string;
+      options: string[];
+      anonymous: boolean;
+      multipleChoice: boolean;
+      quiz: boolean;
+      correctOption: number | null;
+    }) => void | Promise<void>;
+    onclose: () => void;
+  } = $props();
+
+  let boxEl = $state<HTMLDivElement | null>(null);
+  let questionInput = $state<HTMLInputElement | null>(null);
+  let question = $state("");
+  let options = $state<string[]>(["", ""]);
+  let anonymous = $state(true);
+  let multipleChoice = $state(false);
+  let quiz = $state(false);
+  let correctOption = $state(0);
+  let error = $state("");
+
+  onMount(() => {
+    const invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    questionInput?.focus();
+    return () => {
+      if (invoker?.isConnected) invoker.focus();
+    };
+  });
+
+  function onkeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      onclose();
+    } else if (event.key === "Tab") {
+      trapFocusInContainer(event, boxEl ?? undefined);
+    }
+  }
+
+  function addOption() {
+    if (options.length >= 10) return;
+    options = [...options, ""];
+  }
+
+  function removeOption(idx: number) {
+    if (options.length <= 2) return;
+    options = options.filter((_, i) => i !== idx);
+    if (correctOption >= options.length) {
+      correctOption = Math.max(0, options.length - 1);
+    }
+  }
+
+  function updateOption(idx: number, val: string) {
+    options = options.map((o, i) => (i === idx ? val : o));
+  }
+
+  async function submitForm(event: Event) {
+    event.preventDefault();
+    if (busy) return;
+    const cleanQ = question.trim();
+    const cleanOpts = options.map((o) => o.trim()).filter(Boolean);
+    if (!cleanQ) {
+      error = "Введите вопрос";
+      return;
+    }
+    if (cleanOpts.length < 2) {
+      error = "Добавьте минимум 2 варианта ответа";
+      return;
+    }
+    let resolvedCorrect: number | null = null;
+    if (quiz) {
+      if (!(options[correctOption]?.trim())) {
+        error = "Выберите заполненный правильный ответ для викторины";
+        return;
+      }
+      let mapped = 0;
+      for (let i = 0; i < correctOption; i += 1) {
+        if (options[i]?.trim()) mapped += 1;
+      }
+      resolvedCorrect = mapped;
+    }
+    error = "";
+    await onsubmit({
+      question: cleanQ,
+      options: cleanOpts,
+      anonymous,
+      multipleChoice: quiz ? false : multipleChoice,
+      quiz,
+      correctOption: resolvedCorrect,
+    });
+  }
+</script>
+
+<svelte:window onkeydowncapture={onkeydown} />
+
+<div class="backdrop" onclick={onclose} role="presentation"></div>
+
+<div
+  class="modal poll-modal glass-panel"
+  role="dialog"
+  aria-modal="true"
+  aria-label="Создать опрос"
+  tabindex="-1"
+  bind:this={boxEl}
+  use:liquidGlass={{ radius: 22, tier: "panel" }}
+>
+  <header class="poll-head">
+    <h2>Создать опрос</h2>
+    <button type="button" class="ghost icon-btn" onclick={onclose} aria-label="Закрыть">
+      <Icon name="close" size={16} />
+    </button>
+  </header>
+
+  <form class="poll-form" onsubmit={submitForm}>
+    <label class="poll-field">
+      <span>Вопрос</span>
+      <input
+        bind:this={questionInput}
+        bind:value={question}
+        class="os-input"
+        type="text"
+        maxlength="300"
+        placeholder="Задайте вопрос…"
+      />
+    </label>
+
+    <div class="poll-options">
+      <span class="poll-label">Варианты ({options.length}/10)</span>
+      {#each options as opt, i (i)}
+        <div class="poll-opt-row">
+          {#if quiz}
+            <input
+              type="radio"
+              name="quiz-correct"
+              checked={correctOption === i}
+              aria-label={`Правильный ответ ${i + 1}`}
+              onchange={() => (correctOption = i)}
+            />
+          {/if}
+          <input
+            class="os-input flex-input"
+            type="text"
+            maxlength="100"
+            value={opt}
+            placeholder={`Вариант ${i + 1}`}
+            oninput={(e) => updateOption(i, e.currentTarget.value)}
+          />
+          {#if options.length > 2}
+            <button
+              type="button"
+              class="ghost icon-btn"
+              aria-label={`Удалить вариант ${i + 1}`}
+              onclick={() => removeOption(i)}
+            >
+              <Icon name="minus" size={14} />
+            </button>
+          {/if}
+        </div>
+      {/each}
+      {#if options.length < 10}
+        <button type="button" class="ghost add-opt-btn" onclick={addOption}>
+          <Icon name="plus" size={14} />
+          <span>Добавить вариант</span>
+        </button>
+      {/if}
+    </div>
+
+    <div class="poll-toggles">
+      <label class="poll-switch-row">
+        <span>Анонимное голосование</span>
+        <input type="checkbox" class="sr-only-input" bind:checked={anonymous} />
+        <span class="os-switch" class:on={anonymous} aria-hidden="true"></span>
+      </label>
+      <label class="poll-switch-row">
+        <span>Несколько ответов</span>
+        <input type="checkbox" class="sr-only-input" bind:checked={multipleChoice} disabled={quiz} />
+        <span class="os-switch" class:on={!quiz && multipleChoice} aria-hidden="true"></span>
+      </label>
+      <label class="poll-switch-row">
+        <span>Режим викторины</span>
+        <input type="checkbox" class="sr-only-input" bind:checked={quiz} />
+        <span class="os-switch" class:on={quiz} aria-hidden="true"></span>
+      </label>
+    </div>
+
+    {#if error}
+      <p class="poll-error" role="alert">{error}</p>
+    {/if}
+
+    <div class="poll-actions">
+      <button type="button" class="ghost" onclick={onclose}>Отмена</button>
+      <button type="submit" class="primary-btn" disabled={busy}>
+        {busy ? "Отправка…" : "Создать"}
+      </button>
+    </div>
+  </form>
+</div>
+
+<style>
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal, 50);
+    background: rgb(0 0 0 / 42%);
+  }
+
+  .poll-modal {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    z-index: calc(var(--z-modal, 50) + 1);
+    width: min(440px, calc(100vw - 24px));
+    max-height: min(86vh, 660px);
+    overflow: auto;
+    padding: 16px 18px;
+    border-radius: 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .poll-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .poll-head h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 650;
+  }
+
+  .poll-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .poll-field,
+  .poll-options {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .poll-field span,
+  .poll-label {
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+
+  .poll-opt-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .flex-input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .add-opt-btn {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+  }
+
+  .poll-toggles {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 4px;
+  }
+
+  .poll-switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    cursor: pointer;
+  }
+
+  .poll-error {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--danger, #f87171);
+  }
+
+  .poll-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .primary-btn {
+    padding: 7px 14px;
+    border: 0;
+    border-radius: 10px;
+    background: var(--accent);
+    color: var(--accent-text);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .icon-btn {
+    padding: 5px;
+    border-radius: 8px;
+  }
+</style>

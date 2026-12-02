@@ -12,7 +12,7 @@
     onclose,
   }: {
     dialogs: Dialog[];
-    accountSlot: number;
+    accountSlot: string | number;
     onclose: () => void;
   } = $props();
 
@@ -277,7 +277,7 @@
   });
 
   const progressPct = $derived(
-    scannedCount > 0 && copiedCount > 0 ? Math.min(100, Math.round((copiedCount / Math.max(copiedCount, 1)) * 100)) : 0,
+    scannedCount > 0 && copiedCount > 0 ? Math.min(100, Math.round((copiedCount / Math.max(scannedCount, 1)) * 100)) : 0,
   );
 </script>
 

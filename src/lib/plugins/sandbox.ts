@@ -1,0 +1,566 @@
+import type {
+  ComposerChangeHookCtx,
+  ComposerChangeHookResult,
+  CopyTextHookCtx,
+  CopyTextHookResult,
+  IncomingMessageHookCtx,
+  IncomingMessageHookResult,
+  LinkClickHookCtx,
+  LinkClickHookResult,
+  NotificationHookCtx,
+  NotificationHookResult,
+  PluginMenuActionCtx,
+  PluginMenuActionResult,
+  PluginMenuRegistration,
+  PluginPermission,
+  PluginSettingItem,
+  ProfileRenderHookCtx,
+  ProfileRenderHookResult,
+  RenderMessageHookCtx,
+  RenderMessageHookResult,
+  SendMessageHookCtx,
+  SendMessageHookResult,
+} from "./types";
+
+export type ActiveSandboxPlugin = {
+  id: string;
+  source: string;
+  grantedPermissions: PluginPermission[];
+  settings: Record<string, unknown>;
+};
+
+export type SandboxHooks = {
+  createSettings?: () => PluginSettingItem[];
+  onSendMessage?: (ctx: SendMessageHookCtx) => SendMessageHookResult | void | Promise<SendMessageHookResult | void>;
+  onIncomingMessage?: (
+    ctx: IncomingMessageHookCtx,
+  ) => IncomingMessageHookResult | void | Promise<IncomingMessageHookResult | void>;
+  onRenderMessage?: (
+    ctx: RenderMessageHookCtx,
+  ) => RenderMessageHookResult | void | Promise<RenderMessageHookResult | void>;
+  onMenuAction?: (
+    menuId: string,
+    ctx: PluginMenuActionCtx,
+  ) => PluginMenuActionResult | void | Promise<PluginMenuActionResult | void>;
+  onSettingButton?: (
+    buttonId: string,
+  ) => PluginMenuActionResult | void | Promise<PluginMenuActionResult | void>;
+  onComposerChange?: (
+    ctx: ComposerChangeHookCtx,
+  ) => ComposerChangeHookResult | void | Promise<ComposerChangeHookResult | void>;
+  onNotification?: (
+    ctx: NotificationHookCtx,
+  ) => NotificationHookResult | void | Promise<NotificationHookResult | void>;
+  onProfileRender?: (
+    ctx: ProfileRenderHookCtx,
+  ) => ProfileRenderHookResult | void | Promise<ProfileRenderHookResult | void>;
+  onLinkClick?: (
+    ctx: LinkClickHookCtx,
+  ) => LinkClickHookResult | void | Promise<LinkClickHookResult | void>;
+  onCopyText?: (
+    ctx: CopyTextHookCtx,
+  ) => CopyTextHookResult | void | Promise<CopyTextHookResult | void>;
+};
+
+const HOOK_TIMEOUT_MS = 450;
+
+export class SandboxDisposedError extends Error {
+  readonly sandboxDisposed = true;
+  constructor(message = "plugin sandbox disposed") {
+    super(message);
+    this.name = "SandboxDisposedError";
+  }
+}
+
+export function isSandboxDisposedError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === "object" &&
+      (err as { sandboxDisposed?: boolean }).sandboxDisposed === true,
+  );
+}
+
+/**
+ * Generates an isolated, CSP-safe single-plugin Worker script (zero eval / zero new Function).
+ * Runs one plugin per Blob Worker, strips hazardous globals on both `self` and its prototype chain
+ * (`WorkerGlobalScope.prototype` / `DedicatedWorkerGlobalScope.prototype`), captures a private
+ * message transport, and locks `self.postMessage` / `self.onmessage` before executing plugin code.
+ */
+export function buildWorkerScript(plugin: ActiveSandboxPlugin): string {
+  const pluginIdLit = JSON.stringify(plugin.id);
+  return `"use strict";
+const __kyusPlugin = (() => {
+  const post = self.postMessage.bind(self);
+  const addListener = self.addEventListener.bind(self);
+  const pluginId = ${pluginIdLit};
+  const blockedGlobals = [
+    "fetch",
+    "XMLHttpRequest",
+    "WebSocket",
+    "EventSource",
+    "WebTransport",
+    "importScripts",
+    "indexedDB",
+    "caches",
+    "BroadcastChannel",
+    "SharedWorker",
+    "Worker",
+    "navigator",
+    "close",
+  ];
+  const targets = [];
+  let proto = self;
+  for (let i = 0; i < 4 && proto; i++) {
+    if (!targets.includes(proto)) targets.push(proto);
+    try { proto = Object.getPrototypeOf(proto); } catch { break; }
+  }
+  for (const target of targets) {
+    for (const k of blockedGlobals) {
+      try {
+        Object.defineProperty(target, k, {
+          value: undefined,
+          writable: false,
+          configurable: false,
+        });
+      } catch {}
+    }
+  }
+  for (const target of targets) {
+    for (const k of [
+      "postMessage",
+      "onmessage",
+      "onmessageerror",
+      "addEventListener",
+      "removeEventListener",
+      "dispatchEvent",
+    ]) {
+      try {
+        Object.defineProperty(target, k, {
+          value: undefined,
+          writable: false,
+          configurable: false,
+        });
+      } catch {}
+    }
+  }
+
+  let activeEntry = null;
+  let currentDraft = "";
+  let pendingDraftPatch = null;
+  let callChain = Promise.resolve();
+  function makeSdk(perms, settings) {
+    const has = (p) => perms.includes(p);
+    const menus = [];
+    return {
+      menus,
+      sdk: Object.freeze({
+        id: pluginId,
+        hasPermission: has,
+        getSetting(key, fallback) {
+          if (!has("storage") && !has("ui")) return fallback;
+          return Object.prototype.hasOwnProperty.call(settings, key) ? settings[key] : fallback;
+        },
+        getDraft() {
+          if (!has("messages.send") && !has("ui")) return "";
+          return currentDraft;
+        },
+        setDraft(next) {
+          if (!has("messages.send")) return;
+          if (typeof next === "string") pendingDraftPatch = next;
+        },
+        registerMenu(item) {
+          if (!has("menus") || !item || typeof item.id !== "string" || typeof item.label !== "string") return;
+          const loc = item.location === "chat_header" || item.location === "drawer" ? item.location : "message";
+          menus.push({
+            pluginId,
+            id: item.id,
+            location: loc,
+            label: String(item.label).slice(0, 64),
+            icon: typeof item.icon === "string" ? item.icon : undefined,
+            danger: Boolean(item.danger),
+          });
+        },
+      }),
+    };
+  }
+
+  let registeredFactory = null;
+  function bindFactory(fn) {
+    if (!registeredFactory && typeof fn === "function") {
+      registeredFactory = fn;
+    }
+  }
+
+  addListener("message", async (ev) => {
+    const msg = ev.data || {};
+    try {
+      if (msg.type === "sync" || msg.type === "updateSettings") {
+        const p = msg.plugin || {};
+        const settings = p.settings && typeof p.settings === "object" ? p.settings : {};
+        const perms = Array.isArray(p.grantedPermissions) ? p.grantedPermissions : [];
+        const { sdk, menus } = makeSdk(perms, settings);
+        let hooks = null;
+        if (typeof registeredFactory === "function") {
+          hooks = registeredFactory(sdk);
+        }
+        activeEntry = hooks && typeof hooks === "object" ? { perms, settings, hooks } : null;
+        post({ reqId: msg.reqId, ok: true, result: { menus, error: null } });
+        return;
+      }
+      if (msg.type === "call") {
+        if (!activeEntry || !activeEntry.hooks || typeof activeEntry.hooks[msg.method] !== "function") {
+          post({ reqId: msg.reqId, ok: true, result: null });
+          return;
+        }
+        const entry = activeEntry;
+        const args = msg.args || [];
+        const run = async () => {
+          if (msg.method === "onComposerChange" && args[0] && typeof args[0].draft === "string") {
+            currentDraft = args[0].draft;
+          }
+          pendingDraftPatch = null;
+          let res = await entry.hooks[msg.method](...args);
+          if (pendingDraftPatch !== null && msg.method === "onComposerChange") {
+            res = Object.assign({}, res && typeof res === "object" ? res : {}, { setDraft: pendingDraftPatch });
+          }
+          post({ reqId: msg.reqId, ok: true, result: res ?? null });
+        };
+        callChain = callChain.then(run, run).catch((err) => {
+          post({ reqId: msg.reqId, ok: false, error: String(err && err.message ? err.message : err) });
+        });
+        return;
+      }
+      post({ reqId: msg.reqId, ok: false, error: "unknown message type" });
+    } catch (err) {
+      post({ reqId: msg.reqId, ok: false, error: String(err && err.message ? err.message : err) });
+    }
+  });
+
+  return Object.freeze({ bindFactory });
+})();
+__kyusPlugin.bindFactory(function(sdk) {
+"use strict";
+${plugin.source}
+});
+`;
+}
+
+type PendingReq = {
+  resolve: (value: unknown) => void;
+  reject: (reason: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+type WorkerSlot = {
+  pluginId: string;
+  worker: Worker;
+  url: string;
+  source: string;
+  loaded: boolean;
+  pending: Map<number, PendingReq>;
+};
+
+export class PluginSandboxHost {
+  private workers = new Map<string, WorkerSlot>();
+  private reqSeq = 0;
+  private activePlugins: ActiveSandboxPlugin[] = [];
+  private inMemory = new Map<
+    string,
+    {
+      perms: PluginPermission[];
+      hooks: SandboxHooks;
+      draftBox?: { current: string; patch: string | null };
+    }
+  >();
+  private onTimeoutStrike?: (pluginId: string, reason: string) => void;
+  private syncChain: Promise<void> = Promise.resolve();
+
+  constructor(onTimeoutStrike?: (pluginId: string, reason: string) => void) {
+    this.onTimeoutStrike = onTimeoutStrike;
+  }
+
+  get isWorkerAlive(): boolean {
+    return this.workers.size > 0;
+  }
+
+  private canUseWebWorker(): boolean {
+    return (
+      typeof Worker !== "undefined" &&
+      typeof Blob !== "undefined" &&
+      typeof URL !== "undefined" &&
+      typeof URL.createObjectURL === "function"
+    );
+  }
+
+  disposePlugin(
+    pluginId: string,
+    reason = "plugin sandbox disposed",
+    expectedSlot?: WorkerSlot,
+  ): void {
+    const slot = this.workers.get(pluginId);
+    if (!slot || (expectedSlot && slot !== expectedSlot)) return;
+    this.workers.delete(pluginId);
+    for (const req of slot.pending.values()) {
+      clearTimeout(req.timer);
+      req.reject(new SandboxDisposedError(reason));
+    }
+    slot.pending.clear();
+    slot.worker.terminate();
+    try {
+      URL.revokeObjectURL(slot.url);
+    } catch {
+      // Ignore URL revoke issues in test environments.
+    }
+  }
+
+  dispose(): void {
+    for (const id of Array.from(this.workers.keys())) {
+      this.disposePlugin(id);
+    }
+    this.workers.clear();
+    this.inMemory.clear();
+  }
+
+  private spawnPluginWorker(plugin: ActiveSandboxPlugin): WorkerSlot {
+    this.disposePlugin(plugin.id);
+    const script = buildWorkerScript(plugin);
+    const blob = new Blob([script], { type: "text/javascript" });
+    const url = URL.createObjectURL(blob);
+    const pending = new Map<number, PendingReq>();
+    let worker: Worker;
+    try {
+      worker = new Worker(url);
+    } catch (err) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke failures in test environments.
+      }
+      throw err;
+    }
+
+    const slot: WorkerSlot = {
+      pluginId: plugin.id,
+      worker,
+      url,
+      source: plugin.source,
+      loaded: false,
+      pending,
+    };
+
+    worker.onmessage = (ev: MessageEvent<{ reqId: number; ok: boolean; result?: unknown; error?: string }>) => {
+      const data = ev.data;
+      if (!data || typeof data.reqId !== "number") return;
+      const req = slot.pending.get(data.reqId);
+      if (!req) return;
+      slot.pending.delete(data.reqId);
+      clearTimeout(req.timer);
+      if (data.ok) req.resolve(data.result);
+      else req.reject(new Error(data.error || "plugin worker error"));
+    };
+
+    worker.onerror = (err) => {
+      if (this.workers.get(plugin.id) !== slot) return;
+      const msg = err?.message || "plugin worker crashed";
+      this.activePlugins = this.activePlugins.filter((p) => p.id !== plugin.id);
+      this.disposePlugin(plugin.id, msg, slot);
+      this.onTimeoutStrike?.(plugin.id, msg);
+    };
+
+    this.workers.set(plugin.id, slot);
+    return slot;
+  }
+
+  private postToSlot(slot: WorkerSlot, payload: Record<string, unknown>): Promise<unknown> {
+    const reqId = ++this.reqSeq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        slot.pending.delete(reqId);
+        // Kill hung plugin worker immediately to reclaim CPU/RAM without affecting siblings.
+        const reason = `Превышен лимит времени (${HOOK_TIMEOUT_MS} мс)`;
+        if (this.workers.get(slot.pluginId) === slot) {
+          this.activePlugins = this.activePlugins.filter((p) => p.id !== slot.pluginId);
+          this.disposePlugin(slot.pluginId, reason, slot);
+          this.onTimeoutStrike?.(slot.pluginId, reason);
+        }
+        reject(new SandboxDisposedError(`Plugin ${slot.pluginId} timed out after ${HOOK_TIMEOUT_MS}ms`));
+      }, HOOK_TIMEOUT_MS);
+
+      slot.pending.set(reqId, { resolve, reject, timer });
+      try {
+        slot.worker.postMessage({ ...payload, reqId });
+      } catch (err) {
+        slot.pending.delete(reqId);
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  syncPlugins(
+    plugins: ActiveSandboxPlugin[],
+  ): Promise<{ menus: PluginMenuRegistration[]; errors: { id: string; error: string }[] }> {
+    const task = this.syncChain.then(() => this.runSyncPlugins(plugins));
+    this.syncChain = task.then(
+      () => {},
+      () => {},
+    );
+    return task;
+  }
+
+  private async runSyncPlugins(
+    plugins: ActiveSandboxPlugin[],
+  ): Promise<{ menus: PluginMenuRegistration[]; errors: { id: string; error: string }[] }> {
+    this.activePlugins = plugins.map((p) => ({
+      id: p.id,
+      source: p.source,
+      grantedPermissions: [...p.grantedPermissions],
+      settings: JSON.parse(JSON.stringify(p.settings ?? {})) as Record<string, unknown>,
+    }));
+
+    // Zero RAM overhead when no plugins are enabled.
+    if (this.activePlugins.length === 0) {
+      this.dispose();
+      return { menus: [], errors: [] };
+    }
+
+    if (this.canUseWebWorker()) {
+      const nextIds = new Set(this.activePlugins.map((p) => p.id));
+      for (const existingId of Array.from(this.workers.keys())) {
+        if (!nextIds.has(existingId)) {
+          this.disposePlugin(existingId);
+        }
+      }
+
+      const menus: PluginMenuRegistration[] = [];
+      const errors: { id: string; error: string }[] = [];
+
+      await Promise.all(
+        this.activePlugins.map(async (p) => {
+          const existing = this.workers.get(p.id);
+          const reuse = existing && existing.loaded && existing.source === p.source;
+          let slot: WorkerSlot;
+          try {
+            slot = reuse ? existing : this.spawnPluginWorker(p);
+          } catch (err) {
+            errors.push({
+              id: p.id,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            return;
+          }
+          const slim = {
+            id: p.id,
+            grantedPermissions: p.grantedPermissions,
+            settings: p.settings,
+          };
+          try {
+            const res = (await this.postToSlot(slot, {
+              type: reuse ? "updateSettings" : "sync",
+              plugin: slim,
+            })) as { menus?: PluginMenuRegistration[]; error?: string | null } | undefined;
+            if (this.workers.get(p.id) !== slot) return;
+            slot.loaded = true;
+            if (Array.isArray(res?.menus)) {
+              for (const m of res.menus) menus.push(m);
+            }
+            if (res?.error) {
+              errors.push({ id: p.id, error: res.error });
+            }
+          } catch (err) {
+            this.disposePlugin(p.id, "plugin sync failed", slot);
+            if (!isSandboxDisposedError(err)) {
+              errors.push({
+                id: p.id,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+        }),
+      );
+      return { menus, errors };
+    }
+
+    // Deterministic fallback when Worker is unavailable (e.g. happy-dom tests).
+    this.inMemory.clear();
+    const menus: PluginMenuRegistration[] = [];
+    const errors: { id: string; error: string }[] = [];
+    for (const p of this.activePlugins) {
+      try {
+        const has = (perm: PluginPermission) => p.grantedPermissions.includes(perm);
+        const draftBox = { current: "", patch: null as string | null };
+        const sdk = Object.freeze({
+          id: p.id,
+          hasPermission: has,
+          getSetting<T>(key: string, fallback: T): T {
+            if (!has("storage") && !has("ui")) return fallback;
+            return Object.prototype.hasOwnProperty.call(p.settings, key)
+              ? (p.settings[key] as T)
+              : fallback;
+          },
+          getDraft(): string {
+            if (!has("messages.send") && !has("ui")) return "";
+            return draftBox.current;
+          },
+          setDraft(next: string): void {
+            if (!has("messages.send")) return;
+            if (typeof next === "string") draftBox.patch = next;
+          },
+          registerMenu(item: Omit<PluginMenuRegistration, "pluginId">) {
+            if (!has("menus") || !item?.id || !item?.label) return;
+            const loc = item.location === "chat_header" || item.location === "drawer" ? item.location : "message";
+            menus.push({
+              pluginId: p.id,
+              id: item.id,
+              location: loc,
+              label: String(item.label).slice(0, 64),
+              icon: typeof item.icon === "string" ? item.icon : undefined,
+              danger: Boolean(item.danger),
+            });
+          },
+        });
+        const factory = new Function("sdk", `"use strict";\n${p.source}`) as (s: typeof sdk) => SandboxHooks;
+        const hooks = factory(sdk);
+        if (hooks && typeof hooks === "object") {
+          this.inMemory.set(p.id, { perms: p.grantedPermissions, hooks, draftBox });
+        }
+      } catch (err) {
+        errors.push({ id: p.id, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return { menus, errors };
+  }
+
+  async callHook<T = unknown>(pluginId: string, method: keyof SandboxHooks, ...args: unknown[]): Promise<T | null> {
+    if (this.activePlugins.length === 0) return null;
+
+    if (this.canUseWebWorker()) {
+      const slot = this.workers.get(pluginId);
+      if (!slot || !slot.loaded) return null;
+      const res = await this.postToSlot(slot, {
+        type: "call",
+        method,
+        args,
+      });
+      return (res as T | null) ?? null;
+    }
+
+    const entry = this.inMemory.get(pluginId);
+    const fn = entry?.hooks?.[method] as ((...a: unknown[]) => unknown) | undefined;
+    if (typeof fn !== "function") return null;
+    if (entry?.draftBox) {
+      if (method === "onComposerChange" && args[0] && typeof (args[0] as { draft?: unknown }).draft === "string") {
+        entry.draftBox.current = (args[0] as { draft: string }).draft;
+      }
+      entry.draftBox.patch = null;
+    }
+    let result = await fn(...args);
+    if (entry?.draftBox && entry.draftBox.patch !== null && method === "onComposerChange") {
+      result = {
+        ...(result && typeof result === "object" ? (result as Record<string, unknown>) : {}),
+        setDraft: entry.draftBox.patch,
+      };
+    }
+    return (result as T | null) ?? null;
+  }
+}

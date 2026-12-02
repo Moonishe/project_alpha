@@ -4,6 +4,10 @@
 import { refreshAllGlass } from "./liquidGlass/optics";
 import { ICON_PACKS, type IconPack } from "./iconPacks";
 import { resolveDesktopIcon, syncDesktopAppearance } from "./desktopAppearance";
+import { HIDE_PHONE_MODES, type HidePhoneMode } from "./phoneMask";
+import { PLUGIN_PROTECTION_LEVELS, type PluginProtectionLevel } from "./plugins/types";
+import { NOTIFY_SOUND_PRESETS, type NotifySoundPreset } from "./notifySound";
+import { setUnicodeShieldEnabled } from "./textSanitize";
 
 const KEY = "kyus.settings";
 
@@ -60,6 +64,25 @@ export type ChatHeaderStyle = (typeof CHAT_HEADER_STYLES)[number];
 export type NeuralMoveDir = "up" | "down" | "left" | "right" | "none";
 export type NeuralGlowColor = "iridescent" | "accent" | "cyan" | "violet";
 export type NeuralCursorStyle = "orb" | "bar" | "underline" | "dot" | "none";
+export const DOUBLE_TAP_ACTIONS = ["reply", "none", "react", "copy", "edit", "save", "repeat"] as const;
+export type DoubleTapAction = (typeof DOUBLE_TAP_ACTIONS)[number];
+export const DOUBLE_TAP_INCOMING_OPTIONS: readonly { id: DoubleTapAction; label: string }[] = [
+  { id: "reply", label: "Ответить" },
+  { id: "react", label: "Быстрая реакция" },
+  { id: "copy", label: "Копировать текст" },
+  { id: "save", label: "В «Избранное»" },
+  { id: "repeat", label: "Повторить (переслать сюда)" },
+  { id: "none", label: "Ничего" },
+];
+export const DOUBLE_TAP_OUTGOING_OPTIONS: readonly { id: DoubleTapAction; label: string }[] = [
+  { id: "reply", label: "Ответить" },
+  { id: "edit", label: "Редактировать" },
+  { id: "react", label: "Быстрая реакция" },
+  { id: "copy", label: "Копировать текст" },
+  { id: "save", label: "В «Избранное»" },
+  { id: "repeat", label: "Повторить (переслать сюда)" },
+  { id: "none", label: "Ничего" },
+];
 
 export type NeuralTypingSettings = {
   enabled: boolean;
@@ -174,7 +197,91 @@ type Stored = {
   photoPickerPlus: boolean;
   photoPickerDatePill: boolean;
   photoPickerCustomFolders: string[];
+  // Wave 1 (Nagram / exteraGram UX & Visual).
+  doubleTapIncoming: DoubleTapAction;
+  doubleTapOutgoing: DoubleTapAction;
+  zalgoFilter: boolean;
+  codeSyntaxHighlight: boolean;
+  avatarRadiusPct: number;
+  hideBubbleTails: boolean;
+  replaceEditedWithIcon: boolean;
+  showPillStack: boolean;
+  emojiKeepOpen: boolean;
+  wideChannelPosts: boolean;
+  hidePhoneMode: HidePhoneMode;
+  keepLocallyPeers: number[];
+  // Wave 3B (Smart flood, Keyword Radar, Inline preview, Inline Math, Context menu).
+  smartFloodCollapse: boolean;
+  keywordRadarEnabled: boolean;
+  keywordRadarWords: string;
+  keywordRadarAutoSelf: boolean;
+  keywordRadarBreakMute: boolean;
+  inlineTextPreview: boolean;
+  inlineMathEnabled: boolean;
+  contextQuickActions: QuickContextActionId[];
+  doubleRmbAction: DoubleRmbAction;
+  // Wave 3C (PluginGuard protection level & SHA-256 blocklist).
+  pluginProtectionLevel: PluginProtectionLevel;
+  pluginBlockedHashes: string[];
+  // Wave 3D (Channel Feed 2.0, Round/Sticker sizes, View-Once auto-save, Notify sound/delay).
+  feedCategories: FeedCategory[];
+  feedHiddenPeers: number[];
+  feedIncludeArchived: boolean;
+  roundVideoSize: RoundVideoSize;
+  stickerSizePx: number;
+  autoSaveTtlDownloads: boolean;
+  customNotifySound: NotifySoundPreset;
+  zeroNotifyDelay: boolean;
+  countMutedInFolders: boolean;
+  glassGlareEnabled: boolean;
+  glassGlareIntensity: number;
+  pauseAnimationsOnScroll: boolean;
+  filterExcludePrivate: boolean;
+  filterExcludeGroups: boolean;
+  filterExcludeChannels: boolean;
+  // Wave 6 (Adaptive peer tint, profile accent, collapsible header, timeline scrubber, record mute).
+  peerTintedGlass: boolean;
+  profileAccentBackground: boolean;
+  collapseHeaderOnScroll: boolean;
+  chatTimelineScrubber: boolean;
+  muteSystemOnRecord: boolean;
 };
+
+export type FeedCategory = {
+  id: string;
+  name: string;
+  emoji: string;
+  peerIds: number[];
+};
+
+export const ROUND_VIDEO_SIZES = ["default", "large", "xlarge"] as const;
+export type RoundVideoSize = (typeof ROUND_VIDEO_SIZES)[number];
+
+export function roundVideoSizeToPx(size: RoundVideoSize): number {
+  return size === "xlarge" ? 400 : size === "large" ? 320 : 240;
+}
+
+export const QUICK_CONTEXT_ACTION_IDS = [
+  "reply",
+  "copy",
+  "forward",
+  "pin",
+  "delete",
+  "edit",
+  "select",
+] as const;
+export type QuickContextActionId = (typeof QUICK_CONTEXT_ACTION_IDS)[number];
+
+export const DOUBLE_RMB_ACTIONS = [
+  "none",
+  "reply",
+  "copy",
+  "forward",
+  "pin",
+  "delete",
+  "select",
+] as const;
+export type DoubleRmbAction = (typeof DOUBLE_RMB_ACTIONS)[number];
 
 const DEFAULT_NEURAL_TYPING: NeuralTypingSettings = {
   enabled: true,
@@ -277,6 +384,49 @@ const DEFAULTS: Stored = {
   photoPickerPlus: true,
   photoPickerDatePill: true,
   photoPickerCustomFolders: [],
+  doubleTapIncoming: "reply",
+  doubleTapOutgoing: "reply",
+  zalgoFilter: true,
+  codeSyntaxHighlight: true,
+  avatarRadiusPct: 50,
+  hideBubbleTails: false,
+  replaceEditedWithIcon: false,
+  showPillStack: false,
+  emojiKeepOpen: false,
+  wideChannelPosts: false,
+  hidePhoneMode: "off",
+  keepLocallyPeers: [],
+  smartFloodCollapse: false,
+  keywordRadarEnabled: false,
+  keywordRadarWords: "",
+  keywordRadarAutoSelf: true,
+  keywordRadarBreakMute: false,
+  inlineTextPreview: true,
+  inlineMathEnabled: true,
+  contextQuickActions: ["reply", "copy", "forward", "pin", "delete"],
+  doubleRmbAction: "none",
+  pluginProtectionLevel: "standard",
+  pluginBlockedHashes: [],
+  feedCategories: [],
+  feedHiddenPeers: [],
+  feedIncludeArchived: false,
+  roundVideoSize: "default",
+  stickerSizePx: 168,
+  autoSaveTtlDownloads: false,
+  customNotifySound: "default",
+  zeroNotifyDelay: false,
+  countMutedInFolders: false,
+  glassGlareEnabled: true,
+  glassGlareIntensity: 78,
+  pauseAnimationsOnScroll: true,
+  filterExcludePrivate: false,
+  filterExcludeGroups: false,
+  filterExcludeChannels: false,
+  peerTintedGlass: true,
+  profileAccentBackground: true,
+  collapseHeaderOnScroll: false,
+  chatTimelineScrubber: true,
+  muteSystemOnRecord: true,
 };
 
 const SIZES: readonly TextSize[] = ["small", "normal", "large"];
@@ -344,6 +494,33 @@ const BOOL_KEYS = [
   "chatEnterAnim",
   "photoPickerPlus",
   "photoPickerDatePill",
+  "zalgoFilter",
+  "codeSyntaxHighlight",
+  "hideBubbleTails",
+  "replaceEditedWithIcon",
+  "showPillStack",
+  "emojiKeepOpen",
+  "wideChannelPosts",
+  "smartFloodCollapse",
+  "keywordRadarEnabled",
+  "keywordRadarAutoSelf",
+  "keywordRadarBreakMute",
+  "inlineTextPreview",
+  "inlineMathEnabled",
+  "feedIncludeArchived",
+  "autoSaveTtlDownloads",
+  "zeroNotifyDelay",
+  "countMutedInFolders",
+  "glassGlareEnabled",
+  "pauseAnimationsOnScroll",
+  "filterExcludePrivate",
+  "filterExcludeGroups",
+  "filterExcludeChannels",
+  "peerTintedGlass",
+  "profileAccentBackground",
+  "collapseHeaderOnScroll",
+  "chatTimelineScrubber",
+  "muteSystemOnRecord",
 ] as const;
 
 function pickEnum<T extends string>(raw: unknown, allowed: readonly T[], fallback: T): T {
@@ -641,6 +818,11 @@ function load(): Stored {
     const out: Stored = {
       ...DEFAULTS,
       adBlockWhitelist: [...DEFAULTS.adBlockWhitelist],
+      keepLocallyPeers: [...DEFAULTS.keepLocallyPeers],
+      contextQuickActions: [...DEFAULTS.contextQuickActions],
+      pluginBlockedHashes: [...DEFAULTS.pluginBlockedHashes],
+      feedCategories: [],
+      feedHiddenPeers: [],
       linkGuardAllowlist: [...DEFAULTS.linkGuardAllowlist],
       photoPickerCustomFolders: [...DEFAULTS.photoPickerCustomFolders],
       neuralTyping: { ...DEFAULT_NEURAL_TYPING },
@@ -680,12 +862,87 @@ function load(): Stored {
     out.undoSendMode = pickEnum(raw.undoSendMode, UNDO_MODES, DEFAULTS.undoSendMode);
     out.chatWeekdayMode = pickEnum(raw.chatWeekdayMode, CHAT_WEEKDAY_MODES, DEFAULTS.chatWeekdayMode);
     out.linkGuardMode = pickEnum(raw.linkGuardMode, LINK_GUARD_MODES, DEFAULTS.linkGuardMode);
+    out.hidePhoneMode = pickEnum(raw.hidePhoneMode, HIDE_PHONE_MODES, DEFAULTS.hidePhoneMode);
+    out.doubleRmbAction = pickEnum(raw.doubleRmbAction, DOUBLE_RMB_ACTIONS, DEFAULTS.doubleRmbAction);
+    if (typeof raw.keywordRadarWords === "string" && raw.keywordRadarWords.length <= 2048) {
+      out.keywordRadarWords = raw.keywordRadarWords;
+    }
+    if (Array.isArray(raw.contextQuickActions)) {
+      const picked: QuickContextActionId[] = [];
+      for (const id of raw.contextQuickActions) {
+        if (
+          typeof id === "string" &&
+          (QUICK_CONTEXT_ACTION_IDS as readonly string[]).includes(id) &&
+          !picked.includes(id as QuickContextActionId)
+        ) {
+          picked.push(id as QuickContextActionId);
+          if (picked.length >= 5) break;
+        }
+      }
+      out.contextQuickActions = picked;
+    }
+    out.pluginProtectionLevel = pickEnum(
+      raw.pluginProtectionLevel,
+      PLUGIN_PROTECTION_LEVELS,
+      DEFAULTS.pluginProtectionLevel,
+    );
+    if (Array.isArray(raw.pluginBlockedHashes)) {
+      const uniq = new Set<string>();
+      for (const h of raw.pluginBlockedHashes) {
+        if (typeof h === "string") {
+          const norm = h.trim().toLowerCase();
+          if (/^[0-9a-f]{16,64}$/.test(norm)) {
+            uniq.add(norm);
+            if (uniq.size >= 200) break;
+          }
+        }
+      }
+      out.pluginBlockedHashes = [...uniq];
+    }
+    out.roundVideoSize = pickEnum(raw.roundVideoSize, ROUND_VIDEO_SIZES, DEFAULTS.roundVideoSize);
+    out.stickerSizePx = Math.round(pickNum(raw.stickerSizePx, 120, 260, DEFAULTS.stickerSizePx));
+    out.customNotifySound = pickEnum(raw.customNotifySound, NOTIFY_SOUND_PRESETS, DEFAULTS.customNotifySound);
+    if (Array.isArray(raw.feedHiddenPeers)) {
+      const uniq = new Set<number>();
+      for (const id of raw.feedHiddenPeers) {
+        if (typeof id === "number" && Number.isSafeInteger(id)) {
+          uniq.add(id);
+          if (uniq.size >= 500) break;
+        }
+      }
+      out.feedHiddenPeers = [...uniq];
+    }
+    if (Array.isArray(raw.feedCategories)) {
+      const cats: FeedCategory[] = [];
+      for (const c of raw.feedCategories) {
+        if (!c || typeof c !== "object") continue;
+        const obj = c as Partial<FeedCategory>;
+        const id = typeof obj.id === "string" ? obj.id.trim().slice(0, 32) : "";
+        const name = typeof obj.name === "string" ? obj.name.trim().slice(0, 32) : "";
+        const emoji = typeof obj.emoji === "string" ? obj.emoji.trim().slice(0, 8) : "📁";
+        const peerIds = Array.isArray(obj.peerIds)
+          ? [...new Set(obj.peerIds.filter((p): p is number => typeof p === "number" && Number.isSafeInteger(p)))].slice(0, 200)
+          : [];
+        if (id && name) {
+          cats.push({ id, name, emoji: emoji || "📁", peerIds });
+          if (cats.length >= 20) break;
+        }
+      }
+      out.feedCategories = cats;
+    }
     out.overscrollPreset = pickEnum(raw.overscrollPreset, OVERSCROLL_PRESETS, DEFAULTS.overscrollPreset);
     out.chatHeaderStyle = pickEnum(raw.chatHeaderStyle, CHAT_HEADER_STYLES, DEFAULTS.chatHeaderStyle);
+    out.doubleTapIncoming = pickEnum(
+      raw.doubleTapIncoming,
+      DOUBLE_TAP_ACTIONS.filter((a) => a !== "edit") as DoubleTapAction[],
+      DEFAULTS.doubleTapIncoming,
+    );
+    out.doubleTapOutgoing = pickEnum(raw.doubleTapOutgoing, DOUBLE_TAP_ACTIONS, DEFAULTS.doubleTapOutgoing);
     for (const key of BOOL_KEYS) {
       if (typeof raw[key] === "boolean") out[key] = raw[key] as boolean;
     }
     out.defaultJpegQuality = Math.round(pickNum(raw.defaultJpegQuality, 1, 100, DEFAULTS.defaultJpegQuality));
+    out.avatarRadiusPct = Math.round(pickNum(raw.avatarRadiusPct, 0, 50, DEFAULTS.avatarRadiusPct));
     out.undoSendSeconds = Math.round(pickNum(raw.undoSendSeconds, 1, 60, DEFAULTS.undoSendSeconds));
     out.autoArchiveInactiveHours = Math.round(
       pickNum(raw.autoArchiveInactiveHours, 1, 8760, DEFAULTS.autoArchiveInactiveHours),
@@ -694,6 +951,7 @@ function load(): Stored {
       pickNum(raw.localChannelsIntervalMin, 1, 1440, DEFAULTS.localChannelsIntervalMin),
     );
     out.floatingRoundScale = Math.round(pickNum(raw.floatingRoundScale, 100, 200, DEFAULTS.floatingRoundScale));
+    out.glassGlareIntensity = Math.round(pickNum(raw.glassGlareIntensity, 0, 100, DEFAULTS.glassGlareIntensity));
     if (typeof raw.adBlockKeywords === "string" && raw.adBlockKeywords.length <= 4096) {
       out.adBlockKeywords = raw.adBlockKeywords;
     }
@@ -701,6 +959,16 @@ function load(): Stored {
       out.adBlockWhitelist = raw.adBlockWhitelist.filter(
         (id): id is number => typeof id === "number" && Number.isFinite(id),
       );
+    }
+    if (Array.isArray(raw.keepLocallyPeers)) {
+      const uniq = new Set<number>();
+      for (const id of raw.keepLocallyPeers) {
+        if (typeof id === "number" && Number.isSafeInteger(id)) {
+          uniq.add(id);
+          if (uniq.size >= 500) break;
+        }
+      }
+      out.keepLocallyPeers = [...uniq];
     }
     if (Array.isArray(raw.linkGuardAllowlist)) {
       out.linkGuardAllowlist = raw.linkGuardAllowlist
@@ -735,6 +1003,11 @@ function load(): Stored {
     return {
       ...DEFAULTS,
       adBlockWhitelist: [...DEFAULTS.adBlockWhitelist],
+      keepLocallyPeers: [...DEFAULTS.keepLocallyPeers],
+      contextQuickActions: [...DEFAULTS.contextQuickActions],
+      pluginBlockedHashes: [...DEFAULTS.pluginBlockedHashes],
+      feedCategories: [],
+      feedHiddenPeers: [],
       linkGuardAllowlist: [...DEFAULTS.linkGuardAllowlist],
       photoPickerCustomFolders: [...DEFAULTS.photoPickerCustomFolders],
       neuralTyping: { ...DEFAULT_NEURAL_TYPING },
@@ -742,7 +1015,193 @@ function load(): Stored {
   }
 }
 
+function parseFromRaw(raw: Record<string, unknown>): Stored {
+  const out: Stored = {
+    ...DEFAULTS,
+    adBlockWhitelist: [...DEFAULTS.adBlockWhitelist],
+    keepLocallyPeers: [...DEFAULTS.keepLocallyPeers],
+    contextQuickActions: [...DEFAULTS.contextQuickActions],
+    pluginBlockedHashes: [...DEFAULTS.pluginBlockedHashes],
+    feedCategories: [],
+    feedHiddenPeers: [],
+    linkGuardAllowlist: [...DEFAULTS.linkGuardAllowlist],
+    photoPickerCustomFolders: [...DEFAULTS.photoPickerCustomFolders],
+    neuralTyping: { ...DEFAULT_NEURAL_TYPING },
+  };
+  out.textSize = pickEnum(raw.textSize, SIZES, DEFAULTS.textSize);
+  if (typeof raw.textScalePct === "number" && Number.isFinite(raw.textScalePct)) {
+    out.textScalePct = Math.round(pickNum(raw.textScalePct, 0, 200, DEFAULTS.textScalePct));
+  } else {
+    out.textScalePct = textSizeToPct(out.textSize);
+  }
+  out.glassTier = pickEnum(raw.glassTier, GLASS_TIERS, DEFAULTS.glassTier);
+  out.glassTransparency = Math.round(
+    pickNum(raw.glassTransparency, 0, 100, DEFAULTS.glassTransparency),
+  );
+  out.atmosphere = pickEnum(raw.atmosphere, ATMOSPHERES, DEFAULTS.atmosphere);
+  out.folderPosition = pickEnum(raw.folderPosition, FOLDER_POSITIONS, DEFAULTS.folderPosition);
+  out.accentPalette = pickEnum(raw.accentPalette, ACCENT_PALETTES, DEFAULTS.accentPalette);
+  out.customAccentColor = normalizeHexColor(raw.customAccentColor, DEFAULTS.customAccentColor);
+  out.iconPack = pickEnum(raw.iconPack, ICON_PACKS, DEFAULTS.iconPack);
+  out.iconTint = pickEnum(raw.iconTint, ICON_TINT_MODES, DEFAULTS.iconTint);
+  out.bubbleRadius = pickEnum(raw.bubbleRadius, BUBBLE_RADII, DEFAULTS.bubbleRadius);
+  if (typeof raw.bubbleRadiusPct === "number" && Number.isFinite(raw.bubbleRadiusPct)) {
+    out.bubbleRadiusPct = Math.round(pickNum(raw.bubbleRadiusPct, 0, 100, DEFAULTS.bubbleRadiusPct));
+    out.bubbleRadius = pctToBubbleRadius(out.bubbleRadiusPct);
+  } else {
+    out.bubbleRadiusPct = bubbleRadiusToPct(out.bubbleRadius);
+  }
+  out.listDensity = pickEnum(raw.listDensity, LIST_DENSITIES, DEFAULTS.listDensity);
+  if (typeof raw.listDensityPct === "number" && Number.isFinite(raw.listDensityPct)) {
+    out.listDensityPct = Math.round(pickNum(raw.listDensityPct, 0, 100, DEFAULTS.listDensityPct));
+    out.listDensity = pctToListDensity(out.listDensityPct);
+  } else {
+    out.listDensityPct = listDensityToPct(out.listDensity);
+  }
+  out.undoSendMode = pickEnum(raw.undoSendMode, UNDO_MODES, DEFAULTS.undoSendMode);
+  out.chatWeekdayMode = pickEnum(raw.chatWeekdayMode, CHAT_WEEKDAY_MODES, DEFAULTS.chatWeekdayMode);
+  out.linkGuardMode = pickEnum(raw.linkGuardMode, LINK_GUARD_MODES, DEFAULTS.linkGuardMode);
+  out.hidePhoneMode = pickEnum(raw.hidePhoneMode, HIDE_PHONE_MODES, DEFAULTS.hidePhoneMode);
+  out.doubleRmbAction = pickEnum(raw.doubleRmbAction, DOUBLE_RMB_ACTIONS, DEFAULTS.doubleRmbAction);
+  if (typeof raw.keywordRadarWords === "string" && raw.keywordRadarWords.length <= 2048) {
+    out.keywordRadarWords = raw.keywordRadarWords;
+  }
+  if (Array.isArray(raw.contextQuickActions)) {
+    const picked: QuickContextActionId[] = [];
+    for (const id of raw.contextQuickActions) {
+      if (
+        typeof id === "string" &&
+        (QUICK_CONTEXT_ACTION_IDS as readonly string[]).includes(id) &&
+        !picked.includes(id as QuickContextActionId)
+      ) {
+        picked.push(id as QuickContextActionId);
+        if (picked.length >= 5) break;
+      }
+    }
+    out.contextQuickActions = picked;
+  }
+  out.pluginProtectionLevel = pickEnum(
+    raw.pluginProtectionLevel,
+    PLUGIN_PROTECTION_LEVELS,
+    DEFAULTS.pluginProtectionLevel,
+  );
+  if (Array.isArray(raw.pluginBlockedHashes)) {
+    const uniq = new Set<string>();
+    for (const h of raw.pluginBlockedHashes) {
+      if (typeof h === "string") {
+        const norm = h.trim().toLowerCase();
+        if (/^[0-9a-f]{16,64}$/.test(norm)) {
+          uniq.add(norm);
+          if (uniq.size >= 200) break;
+        }
+      }
+    }
+    out.pluginBlockedHashes = [...uniq];
+  }
+  out.roundVideoSize = pickEnum(raw.roundVideoSize, ROUND_VIDEO_SIZES, DEFAULTS.roundVideoSize);
+  out.stickerSizePx = Math.round(pickNum(raw.stickerSizePx, 120, 260, DEFAULTS.stickerSizePx));
+  out.customNotifySound = pickEnum(raw.customNotifySound, NOTIFY_SOUND_PRESETS, DEFAULTS.customNotifySound);
+  if (Array.isArray(raw.feedHiddenPeers)) {
+    const uniq = new Set<number>();
+    for (const id of raw.feedHiddenPeers) {
+      if (typeof id === "number" && Number.isSafeInteger(id)) {
+        uniq.add(id);
+        if (uniq.size >= 500) break;
+      }
+    }
+    out.feedHiddenPeers = [...uniq];
+  }
+  if (Array.isArray(raw.feedCategories)) {
+    const cats: FeedCategory[] = [];
+    for (const c of raw.feedCategories) {
+      if (!c || typeof c !== "object") continue;
+      const obj = c as Partial<FeedCategory>;
+      const id = typeof obj.id === "string" ? obj.id.trim().slice(0, 32) : "";
+      const name = typeof obj.name === "string" ? obj.name.trim().slice(0, 32) : "";
+      const emoji = typeof obj.emoji === "string" ? obj.emoji.trim().slice(0, 8) : "📁";
+      const peerIds = Array.isArray(obj.peerIds)
+        ? [...new Set(obj.peerIds.filter((p): p is number => typeof p === "number" && Number.isSafeInteger(p)))].slice(0, 200)
+        : [];
+      if (id && name) {
+        cats.push({ id, name, emoji: emoji || "📁", peerIds });
+        if (cats.length >= 20) break;
+      }
+    }
+    out.feedCategories = cats;
+  }
+  out.overscrollPreset = pickEnum(raw.overscrollPreset, OVERSCROLL_PRESETS, DEFAULTS.overscrollPreset);
+  out.chatHeaderStyle = pickEnum(raw.chatHeaderStyle, CHAT_HEADER_STYLES, DEFAULTS.chatHeaderStyle);
+  out.doubleTapIncoming = pickEnum(
+    raw.doubleTapIncoming,
+    DOUBLE_TAP_ACTIONS.filter((a) => a !== "edit") as DoubleTapAction[],
+    DEFAULTS.doubleTapIncoming,
+  );
+  out.doubleTapOutgoing = pickEnum(raw.doubleTapOutgoing, DOUBLE_TAP_ACTIONS, DEFAULTS.doubleTapOutgoing);
+  for (const key of BOOL_KEYS) {
+    if (typeof raw[key] === "boolean") out[key] = raw[key] as boolean;
+  }
+  out.defaultJpegQuality = Math.round(pickNum(raw.defaultJpegQuality, 1, 100, DEFAULTS.defaultJpegQuality));
+  out.avatarRadiusPct = Math.round(pickNum(raw.avatarRadiusPct, 0, 50, DEFAULTS.avatarRadiusPct));
+  out.undoSendSeconds = Math.round(pickNum(raw.undoSendSeconds, 1, 60, DEFAULTS.undoSendSeconds));
+  out.autoArchiveInactiveHours = Math.round(
+    pickNum(raw.autoArchiveInactiveHours, 1, 8760, DEFAULTS.autoArchiveInactiveHours),
+  );
+  out.localChannelsIntervalMin = Math.round(
+    pickNum(raw.localChannelsIntervalMin, 1, 1440, DEFAULTS.localChannelsIntervalMin),
+  );
+  out.floatingRoundScale = Math.round(pickNum(raw.floatingRoundScale, 100, 200, DEFAULTS.floatingRoundScale));
+  out.glassGlareIntensity = Math.round(pickNum(raw.glassGlareIntensity, 0, 100, DEFAULTS.glassGlareIntensity));
+  if (typeof raw.adBlockKeywords === "string" && raw.adBlockKeywords.length <= 4096) {
+    out.adBlockKeywords = raw.adBlockKeywords;
+  }
+  if (Array.isArray(raw.adBlockWhitelist)) {
+    out.adBlockWhitelist = raw.adBlockWhitelist.filter(
+      (id): id is number => typeof id === "number" && Number.isFinite(id),
+    );
+  }
+  if (Array.isArray(raw.keepLocallyPeers)) {
+    const uniq = new Set<number>();
+    for (const id of raw.keepLocallyPeers) {
+      if (typeof id === "number" && Number.isSafeInteger(id)) {
+        uniq.add(id);
+        if (uniq.size >= 500) break;
+      }
+    }
+    out.keepLocallyPeers = [...uniq];
+  }
+  if (Array.isArray(raw.linkGuardAllowlist)) {
+    out.linkGuardAllowlist = raw.linkGuardAllowlist
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim().toLowerCase())
+      .filter((item) => item.length > 0)
+      .slice(0, 500);
+  }
+  if (Array.isArray(raw.photoPickerCustomFolders)) {
+    out.photoPickerCustomFolders = raw.photoPickerCustomFolders
+      .filter((item): item is string => typeof item === "string")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s.length <= 512)
+      .slice(0, 20);
+  }
+  out.neuralTyping = loadNeuralTyping(raw.neuralTyping);
+  if (typeof raw.groqApiKey === "string" && raw.groqApiKey.length <= 256) {
+    out.groqApiKey = raw.groqApiKey.trim();
+  }
+  if (
+    typeof raw.groqModel === "string" &&
+    raw.groqModel.trim().length > 0 &&
+    raw.groqModel.trim().length <= 128
+  ) {
+    out.groqModel = raw.groqModel.trim();
+  }
+  if (typeof raw.groqLanguage === "string" && raw.groqLanguage.trim().length <= 16) {
+    out.groqLanguage = raw.groqLanguage.trim();
+  }
+  return out;
+}
+
 export const settings = $state<Stored>(load());
+setUnicodeShieldEnabled(settings.zalgoFilter);
 
 /** Applies the text size to the whole interface. */
 export function applyTextSize() {
@@ -799,8 +1258,13 @@ export function applyVisualSettings() {
   style.setProperty("--glass-panel-alpha", panelAlpha.toFixed(3));
   style.setProperty("--glass-elevated-alpha", elevatedAlpha.toFixed(3));
   style.setProperty("--glass-drawer-alpha", drawerAlpha.toFixed(3));
-  style.setProperty("--glass-blur", `blur(${blurPx}px) saturate(${sat})${contrastPart} brightness(${bright})`);
-  style.setProperty("--glass-panel-blur", `blur(${panelBlurPx}px) saturate(${Math.max(1.1, sat - 0.1).toFixed(2)})${contrastPart} brightness(${bright})`);
+  if (!settings.highQuality || ds.eco === "true") {
+    style.removeProperty("--glass-blur");
+    style.removeProperty("--glass-panel-blur");
+  } else {
+    style.setProperty("--glass-blur", `blur(${blurPx}px) saturate(${sat})${contrastPart} brightness(${bright})`);
+    style.setProperty("--glass-panel-blur", `blur(${panelBlurPx}px) saturate(${Math.max(1.1, sat - 0.1).toFixed(2)})${contrastPart} brightness(${bright})`);
+  }
   ds.atmosphere = pickEnum(settings.atmosphere, ATMOSPHERES, DEFAULTS.atmosphere);
   ds.folders = pickEnum(settings.folderPosition, FOLDER_POSITIONS, DEFAULTS.folderPosition);
   const iconPack = pickEnum(settings.iconPack, ICON_PACKS, DEFAULTS.iconPack);
@@ -846,6 +1310,20 @@ export function applyVisualSettings() {
   style.setProperty("--list-row-pad-x", `${densityMetrics.padX}px`);
   style.setProperty("--list-row-gap", `${densityMetrics.gap}px`);
   style.setProperty("--list-row-radius", `${densityMetrics.radius}px`);
+  const avatarRadius = Math.round(pickNum(settings.avatarRadiusPct, 0, 50, DEFAULTS.avatarRadiusPct));
+  style.setProperty("--avatar-radius", `${avatarRadius}%`);
+  const roundPx = roundVideoSizeToPx(pickEnum(settings.roundVideoSize, ROUND_VIDEO_SIZES, DEFAULTS.roundVideoSize));
+  style.setProperty("--round-size", `${roundPx}px`);
+  const stickerPx = Math.round(pickNum(settings.stickerSizePx, 120, 260, DEFAULTS.stickerSizePx));
+  style.setProperty("--sticker-size", `${stickerPx}px`);
+  ds.hideBubbleTails = settings.hideBubbleTails ? "true" : "false";
+  setUnicodeShieldEnabled(settings.zalgoFilter);
+  const glarePct = Math.round(pickNum(settings.glassGlareIntensity, 0, 100, DEFAULTS.glassGlareIntensity));
+  const glareFactor = settings.glassGlareEnabled ? glarePct / 100 : 0;
+  ds.glare = glareFactor > 0 ? "on" : "off";
+  style.setProperty("--glass-glare-opacity", (0.78 * glareFactor).toFixed(3));
+  style.setProperty("--glass-panel-glare-opacity", (0.72 * glareFactor).toFixed(3));
+  style.setProperty("--glass-chromatic-glare-opacity", (0.86 * glareFactor).toFixed(3));
   syncDesktopAppearance(document.documentElement, resolveDesktopIcon(iconPack));
   refreshAllGlass();
 }
@@ -877,4 +1355,77 @@ export function saveSettings() {
   applyTextSize();
   applyVisualSettings();
   persistSettingsNow();
+}
+
+export function getSettingsDefaultsSnapshot(): Record<string, unknown> {
+  return {
+    ...DEFAULTS,
+    adBlockWhitelist: [...DEFAULTS.adBlockWhitelist],
+    keepLocallyPeers: [...DEFAULTS.keepLocallyPeers],
+    contextQuickActions: [...DEFAULTS.contextQuickActions],
+    pluginBlockedHashes: [...DEFAULTS.pluginBlockedHashes],
+    feedCategories: [],
+    feedHiddenPeers: [],
+    linkGuardAllowlist: [...DEFAULTS.linkGuardAllowlist],
+    photoPickerCustomFolders: [...DEFAULTS.photoPickerCustomFolders],
+    neuralTyping: { ...DEFAULT_NEURAL_TYPING },
+  };
+}
+
+const BACKUP_APPEARANCE_KEYS = [
+  "textSize", "textScalePct", "highQuality", "glassTier", "glassTransparency", "atmosphere",
+  "folderPosition", "accentPalette", "customAccentColor", "iconPack", "iconTint",
+  "bubbleRadius", "bubbleRadiusPct", "listDensity", "listDensityPct", "avatarRadiusPct",
+  "hideBubbleTails", "chatHeaderStyle", "chatHeaderUnreadBadge", "chatEnterAnim",
+  "overscrollPreset", "overscrollBounce", "overscrollZoom", "roundVideoSize", "stickerSizePx",
+] as const satisfies readonly (keyof Stored)[];
+
+export function exportSettingsJson(includeTheme = true, theme?: "dark" | "light"): string {
+  const snapshot: Record<string, unknown> = {
+    ...settings,
+    adBlockWhitelist: [...settings.adBlockWhitelist],
+    keepLocallyPeers: [...settings.keepLocallyPeers],
+    contextQuickActions: [...settings.contextQuickActions],
+    pluginBlockedHashes: [...settings.pluginBlockedHashes],
+    feedCategories: settings.feedCategories.map((c) => ({ ...c, peerIds: [...c.peerIds] })),
+    feedHiddenPeers: [...settings.feedHiddenPeers],
+    linkGuardAllowlist: [...settings.linkGuardAllowlist],
+    photoPickerCustomFolders: [...settings.photoPickerCustomFolders],
+    neuralTyping: { ...settings.neuralTyping },
+    // Redact sensitive API token from portable backups.
+    groqApiKey: "",
+  };
+  if (!includeTheme) {
+    for (const key of BACKUP_APPEARANCE_KEYS) delete snapshot[key];
+  }
+  return JSON.stringify({ schemaVersion: 1, themeIncluded: includeTheme, theme: includeTheme ? theme : undefined, settings: snapshot }, null, 2);
+}
+
+export function importSettingsJson(rawJson: string): "dark" | "light" | undefined {
+  if (!rawJson.trim() || rawJson.length > 512 * 1024) {
+    throw new Error("Некорректный размер файла настроек");
+  }
+  const parsed = JSON.parse(rawJson) as { schemaVersion?: unknown; themeIncluded?: unknown; theme?: unknown; settings?: unknown };
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Некорректный JSON настроек");
+  }
+  const wrapped = parsed.schemaVersion === 1 && parsed.settings && typeof parsed.settings === "object";
+  const payload = (wrapped ? parsed.settings : parsed) as Record<string, unknown>;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error("Неверная структура файла настроек");
+  }
+  const preservedGroqKey = settings.groqApiKey;
+  const input = { ...payload };
+  if (wrapped && parsed.themeIncluded === false) {
+    for (const key of BACKUP_APPEARANCE_KEYS) input[key] = settings[key];
+  }
+  const next = parseFromRaw(input);
+  if (!next.groqApiKey && preservedGroqKey) {
+    next.groqApiKey = preservedGroqKey;
+  }
+  Object.assign(settings, next);
+  saveSettings();
+  if (wrapped && parsed.themeIncluded !== false && (parsed.theme === "light" || parsed.theme === "dark")) {
+    return parsed.theme;
+  }
 }

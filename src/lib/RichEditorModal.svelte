@@ -1,0 +1,99 @@
+<script lang="ts">
+  import { onMount, tick, untrack } from "svelte";
+  import { trapFocusInContainer } from "./overlay";
+  import { describeError } from "./ipc";
+  import Icon from "./Icon.svelte";
+
+  let { initial, onsend, onclose }: {
+    initial: string;
+    onsend: (markdown: string) => Promise<void>;
+    onclose: (markdown: string) => void;
+  } = $props();
+
+  const limit = 32_768;
+  let markdown = $state(untrack(() => initial));
+  let field = $state<HTMLTextAreaElement>();
+  let panel = $state<HTMLElement>();
+  let busy = $state(false);
+  let error = $state("");
+
+  onMount(() => field?.focus());
+
+  async function insert(before: string, after = "") {
+    const start = field?.selectionStart ?? markdown.length;
+    const end = field?.selectionEnd ?? start;
+    const value = markdown.slice(0, start) + before + markdown.slice(start, end) + after + markdown.slice(end);
+    if (value.length > limit) return;
+    markdown = value;
+    await tick();
+    field?.focus();
+    field?.setSelectionRange(start + before.length, end + before.length);
+  }
+
+  async function submit(event: SubmitEvent) {
+    event.preventDefault();
+    if (busy || !markdown.trim() || markdown.length > limit) return;
+    busy = true;
+    error = "";
+    try { await onsend(markdown); }
+    catch (err) { error = describeError(err); }
+    finally { busy = false; }
+  }
+
+  function keydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!busy) onclose(markdown);
+    } else if (event.key === "Tab") {
+      trapFocusInContainer(event, panel);
+    }
+  }
+</script>
+
+<svelte:window onkeydowncapture={keydown} />
+<div class="modal rich-editor" role="dialog" aria-modal="true" aria-label="Редактор сообщения" bind:this={panel}>
+  <button type="button" class="editor-backdrop" tabindex="-1" aria-label="Закрыть редактор" onclick={() => !busy && onclose(markdown)}></button>
+  <form class="glass-panel" onsubmit={submit}>
+    <header>
+      <h2>Форматированное сообщение</h2>
+      <button type="button" class="close" aria-label="Закрыть" disabled={busy} onclick={() => onclose(markdown)}><Icon name="close" size={17} /></button>
+    </header>
+    <div class="tools" aria-label="Форматирование">
+      <button type="button" disabled={busy} onclick={() => void insert("**", "**")}><strong>Жирный</strong></button>
+      <button type="button" disabled={busy} onclick={() => void insert("_", "_")}><em>Курсив</em></button>
+      <button type="button" disabled={busy} onclick={() => void insert("\n## ")}>Заголовок</button>
+      <button type="button" disabled={busy} onclick={() => void insert("\n- ")}>Список</button>
+      <button type="button" disabled={busy} onclick={() => void insert("`", "`")}>Код</button>
+    </div>
+    <textarea aria-label="Текст Markdown" maxlength={limit} rows="9" bind:this={field} bind:value={markdown} disabled={busy}></textarea>
+    {#if error}<div class="editor-error" role="alert">{error}</div>{/if}
+    <footer>
+      <span>{markdown.length.toLocaleString("ru-RU")} / {limit.toLocaleString("ru-RU")}</span>
+      <button type="submit" disabled={busy || !markdown.trim() || markdown.length > limit}>{busy ? "Отправка…" : "Отправить"}</button>
+    </footer>
+  </form>
+</div>
+
+<style>
+  .rich-editor { position: fixed; inset: 0; z-index: 51; display: grid; place-items: center; padding: 14px; }
+  .editor-backdrop { position: absolute; inset: 0; border: 0; border-radius: 0; background: rgb(0 0 0 / 45%); }
+  form {
+    position: relative; z-index: 1; display: grid; gap: 12px; width: min(100%, 560px);
+    max-height: 100%; overflow: auto; padding: 16px; border-radius: 14px;
+    background: var(--surface, #222b33);
+  }
+  header, footer { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+  h2 { margin: 0; font-size: 16px; }
+  .tools { display: flex; flex-wrap: wrap; gap: 5px; }
+  button { padding: 5px 9px; color: inherit; background: transparent; border: 1px solid var(--contour-edge); border-radius: 7px; }
+  button.close { line-height: 0; border: 0; }
+  textarea {
+    box-sizing: border-box; min-width: 0; width: 100%; min-height: 90px; max-height: 40dvh; resize: vertical;
+    padding: 9px; color: inherit; background: var(--bubble-in); border: 1px solid var(--contour-edge);
+    border-radius: 8px; font: 13px/1.5 "Cascadia Mono", Consolas, monospace;
+  }
+  footer span { color: var(--muted); font-size: 12px; }
+  footer button:not(:disabled) { background: var(--accent); color: var(--accent-contrast, #111); }
+  .editor-error { color: var(--danger, #f49898); }
+</style>

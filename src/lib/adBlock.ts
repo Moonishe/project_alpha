@@ -10,7 +10,22 @@ export type AdBlockConfig = {
   adBlockEnabled: boolean;
   adBlockKeywords: string;
   adBlockWhitelist: number[];
+  filterExcludeChannels?: boolean;
 };
+
+export function isChatFilterExcluded(
+  kind: string,
+  cfg: {
+    filterExcludePrivate?: boolean;
+    filterExcludeGroups?: boolean;
+    filterExcludeChannels?: boolean;
+  },
+): boolean {
+  if ((kind === "user" || kind === "saved") && cfg.filterExcludePrivate) return true;
+  if (kind === "group" && cfg.filterExcludeGroups) return true;
+  if (kind === "channel" && cfg.filterExcludeChannels) return true;
+  return false;
+}
 
 export type AdDetectionResult = {
   isAd: boolean;
@@ -38,7 +53,7 @@ export function isAdMessage(
   dialog: AdBlockDialogRef | null,
   cfg: AdBlockConfig,
 ): AdDetectionResult {
-  if (!cfg.adBlockEnabled) return { isAd: false, reason: "" };
+  if (!cfg.adBlockEnabled || cfg.filterExcludeChannels) return { isAd: false, reason: "" };
   if (!dialog || dialog.kind !== "channel") return { isAd: false, reason: "" };
   if (cfg.adBlockWhitelist.includes(dialog.id)) return { isAd: false, reason: "" };
 

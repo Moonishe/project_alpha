@@ -247,7 +247,7 @@ describe("Chat link copying", () => {
     });
   });
 
-  it("cleanUrlsOnSend strips tracking parameters before send_message", async () => {
+  it("cleanUrlsOnSend strips tracking parameters before putting text in the queue", async () => {
     const prev = settings.cleanUrlsOnSend;
     settings.cleanUrlsOnSend = true;
     try {
@@ -261,10 +261,10 @@ describe("Chat link copying", () => {
       clickSend();
       await settle();
 
-      const sent = callsOf("send_message");
+      const sent = callsOf("submit_outgoing");
       expect(sent).toHaveLength(1);
       expect(sent[0].args[0]).toMatchObject({
-        text: "see https://example.com/item?id=42 now",
+        submission: { body: "see https://example.com/item?id=42 now" },
       });
     } finally {
       settings.cleanUrlsOnSend = prev;

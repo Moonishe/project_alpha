@@ -5,6 +5,47 @@ import mediaViewerSource from "../MediaViewer.svelte?raw";
 import { makeMessage } from "../test-setup/fixtures";
 import { componentCss, declaration, ruleBody } from "../test-setup/styleCheck";
 
+it("applies a GIF hand-off once after metadata and retries a seek that initially throws", async () => {
+  const viewer = {
+    video: true, src: "blob:gif", loading: false, error: "", size: 1024,
+    message: makeMessage(52, { kind: "gif", playable: true }), resumeAt: 4.25,
+  };
+  const { container, rerender } = render(MediaViewer, { props: { viewer, onclose: vi.fn() } });
+  const first = container.querySelector("video")!;
+  const play = vi.spyOn(first, "play").mockResolvedValue();
+  let time = 0;
+  let canSeek = false;
+  Object.defineProperties(first, {
+    readyState: { get: () => 1 },
+    duration: { get: () => 7 },
+    currentTime: {
+      get: () => time,
+      set: (value: number) => {
+        if (!canSeek) throw new DOMException("waiting for seekable data", "InvalidStateError");
+        time = value;
+      },
+    },
+  });
+  expect(first.autoplay).toBe(false);
+  await fireEvent(first, new Event("loadedmetadata"));
+  expect(time).toBe(0);
+  expect(play).not.toHaveBeenCalled();
+
+  canSeek = true;
+  await fireEvent(first, new Event("canplay"));
+  expect(time).toBe(4.25);
+  expect(play).toHaveBeenCalledTimes(1);
+  time = 5;
+  await fireEvent(first, new Event("durationchange"));
+  expect(time).toBe(5);
+
+  await rerender({ viewer: { ...viewer, resumeAt: 0, src: "blob:next", message: makeMessage(53, { kind: "video" }) } });
+  const next = container.querySelector("video")!;
+  expect(next).not.toBe(first);
+  expect(next.autoplay).toBe(true);
+  expect(next.currentTime).toBe(0);
+});
+
 describe("MediaViewer error and loading exclusivity", () => {
   it("never renders loading spinner together with unplayable error state", () => {
     render(MediaViewer, {

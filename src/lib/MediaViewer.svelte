@@ -8,6 +8,8 @@
     error: string;
     size: number;
     message: Message;
+    /** A one-shot seek captured from a playing inline GIF. */
+    resumeAt?: number;
   };
 </script>
 
@@ -21,6 +23,8 @@
   let {
     viewer,
     bytes = 0,
+    index = undefined,
+    total = undefined,
     saveState,
     canSave = false,
     hasPrev = false,
@@ -33,6 +37,8 @@
   }: {
     viewer: ViewerState;
     bytes?: number;
+    index?: number;
+    total?: number;
     saveState?: { busy: boolean; path: string | null; error: string };
     canSave?: boolean;
     hasPrev?: boolean;
@@ -54,13 +60,18 @@
   let ty = $state(0);
   let rotate = $state(0);
   let dragging = $state(false);
+  let naturalW = $state(0);
+  let naturalH = $state(0);
+  let oneToOneActive = $state(false);
 
   let viewportEl = $state<HTMLDivElement>();
   let stageEl = $state<HTMLDivElement>();
   let videoEl = $state<HTMLVideoElement>();
+  let imgEl = $state<HTMLImageElement>();
 
   let openedAt = 0;
   let lastMessageId = $state<number | null>(null);
+  let lastSrc = "";
   let playbackError = $state("");
   let invoker: HTMLElement | null = null;
   let viewerEl = $state<HTMLDivElement>();
@@ -118,6 +129,7 @@
     scale = 1;
     tx = 0;
     ty = 0;
+    oneToOneActive = false;
   }
 
   function resetTransform() {
@@ -126,13 +138,22 @@
     tx = 0;
     ty = 0;
     rotate = 0;
+    naturalW = 0;
+    naturalH = 0;
+    oneToOneActive = false;
   }
 
-  // Reset transform and any previous decoder error when switching messages.
+  // Reset transform and any previous decoder error when switching messages or source.
   $effect(() => {
     const id = viewer.message.id;
-    void viewer.src;
+    const src = viewer.src ?? "";
     playbackError = "";
+    if (src !== lastSrc) {
+      naturalW = 0;
+      naturalH = 0;
+      oneToOneActive = false;
+      lastSrc = src;
+    }
     if (lastMessageId !== null && id !== lastMessageId) {
       resetTransform();
     }
@@ -140,8 +161,10 @@
   });
 
   const displayError = $derived(viewer.error || playbackError);
+  const resumeAt = $derived(Number.isFinite(viewer.resumeAt) ? Math.max(0, viewer.resumeAt ?? 0) : 0);
 
-  function handleVideoError() {
+  function handleVideoError(event: Event) {
+    if (event.currentTarget !== videoEl) return;
     playbackError = "Этот формат видео пока не воспроизводится.";
   }
 
@@ -153,10 +176,46 @@
   }
 
   // Explicitly release the WebView2 video decoder only when this <video> unmounts.
-  function videoLifecycle(node: HTMLVideoElement) {
+  function videoLifecycle(node: HTMLVideoElement, startAt: number) {
+    // With a hand-off, delay autoplay so WebView never flashes the first
+    // frame. Some sources can be sought only once data becomes playable.
+    let pending = startAt > 0;
+    const seek = (event?: Event) => {
+      if (!pending || node.readyState < 1) return;
+      const duration = node.duration;
+      const time = Number.isFinite(duration) ? Math.min(startAt, Math.max(0, duration - 0.001)) : startAt;
+      try {
+        node.currentTime = time;
+      } catch {
+        if (event?.type !== "canplay") return;
+      }
+      pending = false;
+      void node.play().catch(() => {});
+    };
+    if (pending) {
+      node.addEventListener("loadedmetadata", seek);
+      node.addEventListener("durationchange", seek);
+      node.addEventListener("canplay", seek);
+      seek();
+    }
     return {
       destroy() {
+        node.removeEventListener("loadedmetadata", seek);
+        node.removeEventListener("durationchange", seek);
+        node.removeEventListener("canplay", seek);
         releaseVideo(node);
+      },
+    };
+  }
+
+  function imageLifecycle(node: HTMLImageElement) {
+    if (node.complete && node.naturalWidth > 0) {
+      naturalW = node.naturalWidth;
+      naturalH = node.naturalHeight;
+    }
+    return {
+      destroy() {
+        node.removeAttribute("src");
       },
     };
   }
@@ -186,6 +245,22 @@
       ty = dy - (dy - ty) * ratio;
     }
     scale = nextScale;
+    oneToOneActive = false;
+  }
+
+  function toggleOneToOne() {
+    if (!imgEl || naturalW <= 0) return;
+    if (oneToOneActive) {
+      resetZoom();
+      return;
+    }
+    const renderedW = imgEl.clientWidth;
+    if (renderedW <= 0) return;
+    const target = clampScale(naturalW / renderedW);
+    tx = 0;
+    ty = 0;
+    scale = target;
+    oneToOneActive = true;
   }
 
   function zoomIn() {
@@ -402,6 +477,9 @@
   {oncontextmenu}
 >
   <div class="viewer-toolbar glass-surface" use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}>
+    {#if index !== undefined && index >= 0 && total !== undefined && total > 0}
+      <span class="viewer-counter">{index + 1} / {total}</span>
+    {/if}
     <button type="button" class="viewer-tool" onclick={zoomOut} disabled={scale <= MIN_SCALE} aria-label="Уменьшить" use:squish={{ dragPull: true, scale: 0.92 }}>
       <Icon name="minus" size={16} tone="solid" />
     </button>
@@ -409,6 +487,17 @@
     <button type="button" class="viewer-tool" onclick={zoomIn} disabled={scale >= MAX_SCALE} aria-label="Увеличить" use:squish={{ dragPull: true, scale: 0.92 }}>
       <Icon name="plus" size={16} tone="solid" />
     </button>
+    {#if !viewer.video && naturalW > 0}
+      <button
+        type="button"
+        class="viewer-tool"
+        class:active={oneToOneActive}
+        title={`1:1 (${naturalW}×${naturalH})`}
+        aria-label="Исходный размер 1 к 1"
+        use:squish={{ dragPull: true, scale: 0.92 }}
+        onclick={toggleOneToOne}
+      >1:1</button>
+    {/if}
     <button type="button" class="viewer-tool" onclick={rotateRight} aria-label="Повернуть" use:squish={{ dragPull: true, scale: 0.92 }}>
       <Icon name="rotate" size={16} tone="solid" />
     </button>
@@ -464,15 +553,15 @@
         ondblclick={handleDoubleClick}
         onpointerdown={handlePointerDown}
       >
-        {#key viewer.message.id}
+        {#key `${viewer.message.peerId}:${viewer.message.id}:${viewer.src}:${resumeAt}`}
           {#if isRound}
             <div class="round-frame">
               <!-- svelte-ignore a11y_media_has_caption -->
-              <video use:videoLifecycle bind:this={videoEl} src={viewer.src} controls autoplay onerror={handleVideoError}></video>
+              <video use:videoLifecycle={resumeAt} bind:this={videoEl} src={viewer.src} controls autoplay={!resumeAt} onerror={handleVideoError}></video>
             </div>
           {:else}
             <!-- svelte-ignore a11y_media_has_caption -->
-            <video use:videoLifecycle bind:this={videoEl} src={viewer.src} controls autoplay onerror={handleVideoError}></video>
+            <video use:videoLifecycle={resumeAt} bind:this={videoEl} src={viewer.src} controls autoplay={!resumeAt} onerror={handleVideoError}></video>
           {/if}
         {/key}
       </div>
@@ -487,7 +576,20 @@
         ondblclick={handleDoubleClick}
         onpointerdown={handlePointerDown}
       >
-        <img src={viewer.src} alt="" draggable="false" decoding="async" />
+        {#key viewer.src}
+          <img
+            use:imageLifecycle
+            bind:this={imgEl}
+            src={viewer.src}
+            alt=""
+            draggable="false"
+            decoding="async"
+            onload={() => {
+              naturalW = imgEl?.naturalWidth ?? 0;
+              naturalH = imgEl?.naturalHeight ?? 0;
+            }}
+          />
+        {/key}
       </div>
     {/if}
 
@@ -495,6 +597,10 @@
       <p class="viewer-state error">{displayError}</p>
     {/if}
   </div>
+
+  {#if viewer.message.text}
+    <div class="viewer-caption glass-surface">{viewer.message.text}</div>
+  {/if}
 
   <button type="button" class="viewer-backdrop" onclick={handleBackdropClick} tabindex="-1" aria-hidden="true"></button>
 </div>
@@ -614,6 +720,11 @@
     background: rgb(255 255 255 / 20%);
   }
 
+  .viewer-tool.active {
+    background: var(--accent, #5ea5e8);
+    color: #fff;
+  }
+
   .viewer-tool:disabled,
   .viewer-save:disabled {
     opacity: 0.55;
@@ -692,9 +803,12 @@
 
   .viewer-stage img,
   .viewer-stage video {
+    width: auto;
+    height: auto;
     max-width: 100%;
     max-height: calc(100vh - 56px);
     min-height: 0;
+    object-fit: contain;
     border-radius: 6px;
     display: block;
   }
@@ -742,6 +856,32 @@
     color: rgb(255 255 255 / 75%);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     pointer-events: none;
+  }
+
+  .viewer-counter {
+    padding: 0 8px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: rgb(255 255 255 / 78%);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .viewer-caption {
+    position: absolute;
+    bottom: 18px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 3;
+    max-width: min(640px, calc(100vw - 48px));
+    max-height: 110px;
+    overflow: auto;
+    padding: 8px 14px;
+    border-radius: 14px;
+    background: rgb(16 22 32 / 72%);
+    color: #fff;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.4;
+    white-space: pre-wrap;
+    word-break: break-word;
   }
 
   @media (prefers-reduced-motion: reduce) {

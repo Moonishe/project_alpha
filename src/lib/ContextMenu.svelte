@@ -2,7 +2,7 @@
   import { tick } from "svelte";
   import Icon, { ICON_PATHS, type IconName } from "./Icon.svelte";
   import { createPillSpring, liquidGlass } from "./liquidGlass";
-  import { closeMenu, contextMenu, nextMenuIndex, type MenuItem } from "./menu.svelte";
+  import { closeMenu, contextMenu, nextMenuIndex, type MenuItem, type MenuQuickAction } from "./menu.svelte";
   import { rememberToastAnchor } from "./notify.svelte";
 
   let box = $state<HTMLDivElement>();
@@ -21,6 +21,7 @@
   let chargingIndex = $state<number | null>(null);
   let chargeMs = $state(450);
   let pressedIndex = $state<number | null>(null);
+  let expandedSubmenuIndex = $state<number | null>(null);
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
 
   function clearHoldMorph() {
@@ -44,10 +45,11 @@
     }, delayMs);
   }
 
-  // Keep the menu inside the window when opened near an edge.
+  // Keep the menu inside the window when opened near an edge or when a submenu expands.
   $effect(() => {
-    const { x, y, items, strip } = contextMenu;
-    if (!box || (items.length === 0 && !strip)) {
+    const { x, y, items, strip, quickActions } = contextMenu;
+    void expandedSubmenuIndex;
+    if (!box || (items.length === 0 && !strip && quickActions.length === 0)) {
       placed = false;
       return;
     }
@@ -58,6 +60,11 @@
     originX = clampedLeft < x ? "right" : "left";
     originY = clampedTop < y ? "bottom" : "top";
     placed = true;
+    const focused =
+      document.activeElement instanceof HTMLButtonElement && scrollEl?.contains(document.activeElement)
+        ? document.activeElement
+        : null;
+    hoverSpring?.sync(focused);
   });
 
   $effect(() => {
@@ -78,6 +85,10 @@
     return box ? Array.from(box.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")) : [];
   }
 
+  function quickButtons(): HTMLButtonElement[] {
+    return box ? Array.from(box.querySelectorAll<HTMLButtonElement>(".quick-bar button.quick-btn:not(:disabled)")) : [];
+  }
+
   function stripButtons(): HTMLButtonElement[] {
     return box ? Array.from(box.querySelectorAll<HTMLButtonElement>(".strip button.emoji:not(:disabled)")) : [];
   }
@@ -85,9 +96,12 @@
   function focusButton(index: number) {
     const list = buttons();
     if (list.length === 0) return;
-    active = index;
-    const target = list[index];
-    target.tabIndex = 0;
+    const clamped = Math.max(0, Math.min(index, list.length - 1));
+    active = clamped;
+    for (let i = 0; i < list.length; i++) {
+      list[i].tabIndex = i === clamped ? 0 : -1;
+    }
+    const target = list[clamped];
     target.focus({ preventScroll: true });
     if (scrollEl?.contains(target)) {
       target.scrollIntoView?.({ block: "nearest" });
@@ -99,23 +113,44 @@
     }
   }
 
+  function focusElement(target: HTMLButtonElement | null) {
+    if (!target) return;
+    const list = buttons();
+    const idx = list.indexOf(target);
+    if (idx >= 0) focusButton(idx);
+  }
+
   function move(delta: number) {
-    const index = nextMenuIndex(active, delta, buttons().length);
+    const list = buttons();
+    if (list.length === 0) return;
+    const curEl = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
+    const curIdx = curEl ? list.indexOf(curEl) : -1;
+    const index = nextMenuIndex(curIdx >= 0 ? curIdx : active, delta, list.length);
     if (index >= 0) focusButton(index);
   }
 
   // Focus enters on open and returns to the invoking row on close. The effect
   // depends on the menu state only, not on `active` (which arrows change).
   $effect(() => {
-    const hasMenu = contextMenu.items.length > 0 || Boolean(contextMenu.strip);
+    const hasMenu =
+      contextMenu.items.length > 0 ||
+      Boolean(contextMenu.strip) ||
+      contextMenu.quickActions.length > 0;
     clearHoldMorph();
+    expandedSubmenuIndex = null;
     if (!hasMenu) return;
     const previous = document.activeElement as HTMLElement | null;
     active = 0;
     tick().then(() => focusButton(0));
     return () => {
       clearHoldMorph();
-      if (contextMenu.items.length === 0 && !contextMenu.strip && previous) {
+      expandedSubmenuIndex = null;
+      if (
+        contextMenu.items.length === 0 &&
+        !contextMenu.strip &&
+        contextMenu.quickActions.length === 0 &&
+        previous
+      ) {
         previous.focus({ preventScroll: true });
       }
     };
@@ -126,30 +161,57 @@
       event.preventDefault();
       move(event.key === "ArrowDown" ? 1 : -1);
     } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-      const stripCount = contextMenu.strip ? stripButtons().length : 0;
-      const itemIdx = active - stripCount;
-      const focusedItem = itemIdx >= 0 ? contextMenu.items[itemIdx] : undefined;
-      if (focusedItem?.holdVariant) {
-        event.preventDefault();
-        if (holdTimer !== null) {
-          clearTimeout(holdTimer);
-          holdTimer = null;
+      const delta = event.key === "ArrowRight" ? 1 : -1;
+      const curEl = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
+      if (curEl?.classList.contains("quick-btn")) {
+        const qBtns = quickButtons();
+        const idx = qBtns.indexOf(curEl);
+        if (idx >= 0 && qBtns.length > 0) {
+          event.preventDefault();
+          const next = nextMenuIndex(idx, delta, qBtns.length);
+          if (next >= 0) focusElement(qBtns[next]);
         }
-        chargingIndex = null;
-        morphedIndex = event.key === "ArrowRight" ? itemIdx : null;
         return;
       }
-      if (contextMenu.strip) {
+      if (curEl?.classList.contains("emoji")) {
         const emojis = stripButtons();
-        if (emojis.length > 0) {
-          const current = document.activeElement as HTMLButtonElement | null;
-          const idx = current ? emojis.indexOf(current) : -1;
-          const inStrip = idx >= 0 ? idx : active < emojis.length ? active : -1;
-          if (inStrip >= 0) {
-            event.preventDefault();
-            const next = nextMenuIndex(inStrip, event.key === "ArrowRight" ? 1 : -1, emojis.length);
-            if (next >= 0) focusButton(next);
+        const idx = emojis.indexOf(curEl);
+        if (idx >= 0 && emojis.length > 0) {
+          event.preventDefault();
+          const next = nextMenuIndex(idx, delta, emojis.length);
+          if (next >= 0) focusElement(emojis[next]);
+        }
+        return;
+      }
+      if (curEl?.dataset.parentIdx !== undefined) {
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          const parentIdx = Number(curEl.dataset.parentIdx);
+          expandedSubmenuIndex = null;
+          void tick().then(() => {
+            const parentBtn = box?.querySelector<HTMLButtonElement>(`button[data-item-idx="${parentIdx}"]`) ?? null;
+            focusElement(parentBtn);
+          });
+        }
+        return;
+      }
+      if (curEl?.dataset.itemIdx !== undefined) {
+        const itemIdx = Number(curEl.dataset.itemIdx);
+        const focusedItem = contextMenu.items[itemIdx];
+        if (focusedItem?.submenu?.length) {
+          event.preventDefault();
+          expandedSubmenuIndex = event.key === "ArrowRight" ? itemIdx : null;
+          return;
+        }
+        if (focusedItem?.holdVariant) {
+          event.preventDefault();
+          if (holdTimer !== null) {
+            clearTimeout(holdTimer);
+            holdTimer = null;
           }
+          chargingIndex = null;
+          morphedIndex = event.key === "ArrowRight" ? itemIdx : null;
+          return;
         }
       }
     } else if (event.key === "Home" || event.key === "End") {
@@ -166,8 +228,26 @@
     }
   }
 
+  async function runQuickAction(qa: MenuQuickAction) {
+    rememberToastAnchor(contextMenu.x, contextMenu.y);
+    clearHoldMorph();
+    closeMenu();
+    await tick();
+    qa.action();
+  }
+
+  function runSubmenuItem(sub: MenuItem, event?: MouseEvent) {
+    if (sub.disabled) return;
+    rememberToastAnchor(event?.clientX || contextMenu.x, event?.clientY || contextMenu.y);
+    sub.action();
+  }
+
   async function run(item: MenuItem, index: number, event?: MouseEvent) {
     if (item.disabled) return;
+    if (item.submenu?.length) {
+      expandedSubmenuIndex = expandedSubmenuIndex === index ? null : index;
+      return;
+    }
     rememberToastAnchor(event?.clientX || contextMenu.x, event?.clientY || contextMenu.y);
     const useHold = morphedIndex === index && Boolean(item.holdVariant);
     const fn = useHold ? item.holdVariant!.action : item.action;
@@ -178,11 +258,6 @@
     await tick();
     fn();
   }
-
-  const enabledIndices = $derived.by(() => {
-    let count = contextMenu.strip ? contextMenu.strip.emojis.length : 0;
-    return contextMenu.items.map((item) => (item.disabled ? -1 : count++));
-  });
 
   function clearHoverPill() {
     hoveredDanger = false;
@@ -233,7 +308,7 @@
 
 <svelte:window
   onkeydowncapture={(event) => {
-    if ((contextMenu.items.length > 0 || contextMenu.strip) && event.key === "Escape") {
+    if ((contextMenu.items.length > 0 || contextMenu.strip || contextMenu.quickActions.length > 0) && event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
       closeMenu();
@@ -251,7 +326,7 @@
   ontouchmovecapture={(event) => !box?.contains(event.target as Node) && closeMenu()}
 />
 
-{#if contextMenu.items.length > 0 || contextMenu.strip}
+{#if contextMenu.items.length > 0 || contextMenu.strip || contextMenu.quickActions.length > 0}
   <div
     class="menu glass-wrap"
     class:placed
@@ -262,14 +337,39 @@
     style:top="{top}px"
     style:--menu-origin="{originX} {originY}"
     onkeydown={handleKeydown}
+    oncontextmenu={(e) => {
+      if (contextMenu.onRepeatRmb?.(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }}
   >
+    {#if contextMenu.quickActions.length > 0}
+      <div class="quick-bar glass-surface" use:liquidGlass={{ radius: 18, tier: "capsule", chromatic: true }}>
+        {#each contextMenu.quickActions as qa (qa.id)}
+          <button
+            type="button"
+            class="quick-btn"
+            class:danger={qa.danger}
+            title={qa.label}
+            aria-label={qa.label}
+            tabindex="-1"
+            onclick={() => void runQuickAction(qa)}
+          >
+            {#if qa.icon in ICON_PATHS}
+              <Icon name={qa.icon as IconName} size={17} tone={qa.danger ? "danger" : "auto"} />
+            {/if}
+          </button>
+        {/each}
+      </div>
+    {/if}
     {#if contextMenu.strip}
       <div class="strip glass-surface" use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}>
-        {#each contextMenu.strip.emojis as emoji, emojiIndex (emoji)}
+        {#each contextMenu.strip.emojis as emoji (emoji)}
           <button
             class="emoji"
             class:on={emoji === contextMenu.strip.active}
-            tabindex={active === emojiIndex ? 0 : -1}
+            tabindex="-1"
             onclick={() => pick(emoji)}>{emoji}</button
           >
         {/each}
@@ -292,13 +392,14 @@
             {/if}
             <button
               role="menuitem"
+              data-item-idx={index}
               class:danger={item.danger}
               class:has-hold={Boolean(item.holdVariant)}
               class:morphed={isMorphed}
               class:charging={isCharging}
               style:--charge-ms="{chargeMs}ms"
               disabled={item.disabled}
-              tabindex={!item.disabled && active === enabledIndices[index] ? 0 : -1}
+              tabindex="-1"
               aria-label={isMorphed && item.holdVariant ? item.holdVariant.label : item.label}
               onpointerenter={(event) => hoverItem(item, index, event.currentTarget)}
               onpointerdown={(event) => pointerDownItem(event, item, index)}
@@ -345,10 +446,29 @@
                 </span>
                 <span class="menu-label">{item.label}</span>
               {/if}
-              {#if item.shortcut}
+              {#if item.submenu?.length}
+                <span class="shortcut">{expandedSubmenuIndex === index ? "▾" : "▸"}</span>
+              {:else if item.shortcut}
                 <span class="shortcut">{item.shortcut}</span>
               {/if}
             </button>
+            {#if item.submenu?.length && expandedSubmenuIndex === index}
+              <div class="submenu-list" role="group">
+                {#each item.submenu as sub, subIdx (sub.label + subIdx)}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="submenu-row"
+                    data-parent-idx={index}
+                    tabindex="-1"
+                    disabled={sub.disabled}
+                    onclick={(e) => runSubmenuItem(sub, e)}
+                  >
+                    <span class="menu-label">{sub.label}</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
           {/each}
         </div>
       </div>
@@ -487,6 +607,43 @@
 
   .strip.glass-surface > .emoji {
     animation: menu-content-fade 130ms ease-out both;
+  }
+
+  .quick-bar.glass-surface {
+    flex: none;
+    pointer-events: auto;
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    gap: 2px;
+    padding: 4px 6px;
+    border-radius: 18px;
+    background: var(--glass-bg-elevated);
+    transform-origin: var(--menu-origin, top left);
+    animation: menu-pop 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  .quick-btn {
+    justify-content: center;
+    padding: 6px;
+    border-radius: 12px;
+  }
+
+  .submenu-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 2px 4px 4px 20px;
+  }
+
+  .submenu-row {
+    padding: 4px 8px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+  }
+
+  .submenu-row:hover {
+    color: var(--text);
   }
 
   .menu-items.glass-surface {

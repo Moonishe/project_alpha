@@ -9,29 +9,31 @@
  * handler cancels the compose bar and stops the key before the panel's own
  * bubble handler can close it (final-accept HIGH-1). */
 const LAYERS =
-  ".menu[role=menu], .viewer, .confirm, .picker, .compose-bar, .sendbox, .pp-box, .select-bar, .emoji-panel, .chat-search, .recorder, .revisions, .compact-search, .link-modal, .comments-panel, .bday-popover, .panel:not(.docked), .round-report-modal, .spam-confirm-pop, .date-jump-popover, .pins-drawer";
+  ".lock-overlay, .hidden-pin-backdrop, .dlp-overlay, .dlp-box, .fap-wrap, .fap-modal, .mirror-modal, .local-modal, .poll-modal, .channel-feed-modal, .menu[role=menu], .viewer, .confirm, .picker, .compose-bar, .sendbox, .pp-box, .select-bar, .emoji-panel, .chat-search, .recorder, .revisions, .compact-search, .link-modal, .comments-panel, .bday-popover, .modal, .panel:not(.docked), .round-report-modal, .spam-confirm-pop, .date-jump-popover, .pins-drawer";
 
 /** Layers foreign to Chat: it must not cancel its compose bar under them.
  * Chat's own viewer/revisions are peeled before this guard is consulted. */
 const FOREIGN =
-  ".menu[role=menu], .viewer, .confirm, .picker, .sendbox, .pp-box, .emoji-panel, .recorder, .revisions, .compact-search, .comments-panel, .bday-popover, .modal, .panel:not(.docked)";
+  ".lock-overlay, .hidden-pin-backdrop, .dlp-overlay, .dlp-box, .fap-wrap, .fap-modal, .mirror-modal, .local-modal, .poll-modal, .channel-feed-modal, .menu[role=menu], .viewer, .confirm, .picker, .sendbox, .pp-box, .emoji-panel, .recorder, .revisions, .compact-search, .comments-panel, .bday-popover, .modal, .panel:not(.docked), .round-report-modal, .spam-confirm-pop";
 
 /** Modal-like layers that swallow Ctrl+Tab / Ctrl+F entirely. `.drawer` and
  * `.modal` are Main's own menu/settings/saver/contacts surfaces. */
 const MODALS =
-  ".menu[role=menu], .viewer, .confirm, .picker, .sendbox, .pp-box, .emoji-panel, .recorder, .revisions, .drawer, .modal, .link-modal, .comments-panel, .bday-popover, .panel:not(.docked)";
+  ".lock-overlay, .hidden-pin-backdrop, .dlp-overlay, .dlp-box, .fap-wrap, .fap-modal, .mirror-modal, .local-modal, .poll-modal, .channel-feed-modal, .menu[role=menu], .viewer, .confirm, .picker, .sendbox, .pp-box, .emoji-panel, .recorder, .revisions, .drawer, .modal, .link-modal, .comments-panel, .bday-popover, .panel:not(.docked), .round-report-modal, .spam-confirm-pop, .date-jump-popover";
 
-/** Layers that sit above Main's drawer/modals and own Escape first. */
+/** Layers that sit above Main's drawer/modals and own Escape first.
+ * Excludes SettingsModal (`.settings-hub`) and FolderManagerModal (`.fm-modal`)
+ * because those modals consult `overlayAboveDrawerOpen()` for their own Escape/Tab handlers. */
 const OVERLAY_ABOVE_DRAWER =
-  ".menu[role=menu], .confirm, .picker, .viewer, .emoji-panel, .sendbox, .pp-box, .link-modal, .comments-panel, .bday-popover";
+  ".lock-overlay, .hidden-pin-backdrop, .dlp-overlay, .dlp-box, .fap-wrap, .fap-modal, .mirror-modal, .local-modal, .poll-modal, .channel-feed-modal, .menu[role=menu], .confirm, .picker, .viewer, .emoji-panel, .sendbox, .pp-box, .link-modal, .comments-panel, .bday-popover, .round-report-modal, .spam-confirm-pop, .date-jump-popover, .modal:not(.settings-hub):not(.fm-modal)";
 
 /** Layers that sit above DialogList's compact search bar and own Escape first. */
 const LAYER_ABOVE_COMPACT_SEARCH =
-  ".menu[role=menu], .confirm, .picker, .viewer, .emoji-panel, .chat-search, .revisions, .sendbox, .pp-box, .panel:not(.docked), .modal, .drawer, .link-modal, .comments-panel, .bday-popover";
+  ".lock-overlay, .hidden-pin-backdrop, .dlp-overlay, .dlp-box, .fap-wrap, .fap-modal, .mirror-modal, .local-modal, .poll-modal, .channel-feed-modal, .menu[role=menu], .confirm, .picker, .viewer, .emoji-panel, .chat-search, .revisions, .sendbox, .pp-box, .panel:not(.docked), .modal, .drawer, .link-modal, .comments-panel, .bday-popover, .round-report-modal, .spam-confirm-pop, .date-jump-popover, .pins-drawer";
 
 /** Layers that sit above BirthdaysPill popover and own Escape first. */
 const LAYER_ABOVE_BIRTHDAYS =
-  ".menu[role=menu], .confirm, .picker, .viewer, .emoji-panel, .sendbox, .pp-box, .revisions, .link-modal, .comments-panel, .modal, .drawer, .panel:not(.docked)";
+  ".lock-overlay, .hidden-pin-backdrop, .dlp-overlay, .dlp-box, .fap-wrap, .fap-modal, .mirror-modal, .local-modal, .poll-modal, .channel-feed-modal, .menu[role=menu], .confirm, .picker, .viewer, .emoji-panel, .sendbox, .pp-box, .revisions, .link-modal, .comments-panel, .modal, .drawer, .panel:not(.docked), .round-report-modal, .spam-confirm-pop, .date-jump-popover, .pins-drawer";
 
 /** Whether any layer wants Escape before the chat below it. */
 export function layerOpen(): boolean {

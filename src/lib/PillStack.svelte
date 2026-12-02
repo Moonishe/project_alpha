@@ -1,0 +1,124 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import Icon from "./Icon.svelte";
+  import { api, effectivePrivacy, formatFileSize, type AppSettings } from "./ipc";
+  import { liquidGlass } from "./liquidGlass";
+  import { pluginEngine } from "./plugins/engine.svelte";
+  import { settings as prefs } from "./settings.svelte";
+
+  let {
+    privacy = null,
+    slot = "",
+    onopenplugins,
+  }: {
+    privacy?: AppSettings | null;
+    slot?: string;
+    onopenplugins?: () => void;
+  } = $props();
+
+  let cacheBytes = $state<number | null>(null);
+
+  const eff = $derived(effectivePrivacy(privacy, slot));
+  const ghostOn = $derived(
+    Boolean(eff && (eff.ghostRead || eff.ghostTyping || eff.ghostOnline)),
+  );
+  const pluginsOn = $derived(!pluginEngine.safeMode ? pluginEngine.activeCount : 0);
+
+  onMount(() => {
+    let alive = true;
+    const isPaused = () =>
+      typeof document !== "undefined" &&
+      (document.visibilityState !== "visible" || document.documentElement.dataset.eco === "true");
+    const refresh = () => {
+      if (!alive || isPaused()) return;
+      api.cacheSize().then((b) => {
+        if (alive) cacheBytes = b;
+      }).catch(() => {});
+    };
+    void refresh();
+    const timer = setInterval(refresh, 30_000);
+    const onVis = () => {
+      if (!isPaused()) void refresh();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  });
+</script>
+
+{#if prefs.showPillStack}
+  <div class="pill-stack" role="status" aria-label="Статус">
+    {#if ghostOn}
+      <span class="ps-pill glass-surface accent" use:liquidGlass={{ radius: 14, tier: "capsule" }}>
+        <Icon name="ghost" size={12} />
+        <span>Призрак</span>
+      </span>
+    {/if}
+    {#if pluginEngine.safeMode}
+      <button
+        type="button"
+        class="ps-pill glass-surface warn"
+        use:liquidGlass={{ radius: 14, tier: "capsule" }}
+        onclick={() => onopenplugins?.()}
+      >
+        <Icon name="command" size={12} />
+        <span>Safe Mode</span>
+      </button>
+    {:else if pluginsOn > 0}
+      <button
+        type="button"
+        class="ps-pill glass-surface"
+        use:liquidGlass={{ radius: 14, tier: "capsule" }}
+        onclick={() => onopenplugins?.()}
+      >
+        <Icon name="command" size={12} />
+        <span>Плагины: {pluginsOn}</span>
+      </button>
+    {/if}
+    {#if cacheBytes !== null}
+      <span class="ps-pill glass-surface" use:liquidGlass={{ radius: 14, tier: "capsule" }}>
+        <Icon name="cpu" size={12} />
+        <span>Кэш: {formatFileSize(cacheBytes)}</span>
+      </span>
+    {/if}
+  </div>
+{/if}
+
+<style>
+  .pill-stack {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 4px 10px 6px;
+  }
+
+  .ps-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--fg) 10%, transparent);
+    background: color-mix(in srgb, var(--fg) 6%, transparent);
+    color: var(--text-dim);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  button.ps-pill {
+    cursor: pointer;
+  }
+
+  .ps-pill.accent {
+    color: var(--accent-text, var(--accent));
+    border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+
+  .ps-pill.warn {
+    color: #fbbf24;
+    border-color: color-mix(in srgb, #f59e0b 40%, transparent);
+  }
+</style>

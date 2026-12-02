@@ -1,32 +1,73 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type {
+  AccountPrivacyProfile,
   ApproxActivity,
+  BotCallbackAnswer,
+  FeedPost,
   GroupMemberRow,
+  InlineButton,
+  LinkedDiscussion,
   LocalMessagePin,
   MessageDetailsExport,
   MessageTechnicalDetails,
+  PeerTechnicalInfo,
+  PinOutcome,
+  PinVerifyResult,
+  PluginRecord,
+  PluginRegistrySnapshot,
   RoundWindowCommand,
   RoundWindowSession,
   ScamRegistryMatch,
   ScamRegistryStatus,
+  SecurityStatus,
   SessionDeviceInfo,
   TelegramPeerWarnings,
+  TextFilePreview,
+  TranslatedMessage,
+  TranslatedPoll,
 } from "./generated-types";
 import { secondsShown, setShowSecondsFlag } from "./showSeconds.svelte";
 import { sanitizeDisplayLabel } from "./textSanitize";
+import type { EphemeralEvent } from "./welcomeMessages";
+import type { RichMessage } from "./richMessage";
 
 export type {
+  AccountPrivacyProfile,
   ApproxActivity,
+  BotCallbackAnswer,
+  FeedPost,
   GroupMemberRow,
+  InlineButton,
   LocalMessagePin,
   MessageDetailsExport,
   MessageTechnicalDetails,
+  PinOutcome,
+  PinVerifyResult,
+  PluginRecord,
+  PluginRegistrySnapshot,
   RoundWindowCommand,
   RoundWindowSession,
   ScamRegistryMatch,
   ScamRegistryStatus,
+  SecurityStatus,
   SessionDeviceInfo,
   TelegramPeerWarnings,
+  TextFilePreview,
+  TranslatedMessage,
+  TranslatedPoll,
+};
+
+export type PluginInstallInput = {
+  id: string;
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  permissions: string[];
+  grantedPermissions: string[];
+  source: string;
+  enabled: boolean;
+  builtin: boolean;
 };
 
 /** Identity of one UI operation at the account/epoch where it started. */
@@ -111,12 +152,89 @@ export type UiError = {
   waitSeconds: number | null;
 };
 
+export type ProxyKind = "socks5" | "mtproto" | "webProxy" | "tgWsProxy" | "vless" | "hysteria2";
+
+export type ProxyEntry = {
+  id: string;
+  label: string;
+  kind: ProxyKind;
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  secret: string;
+  sni: string;
+  transport: string;
+  path: string;
+  wsHost: string;
+  security: string;
+  alpn: string;
+  insecure: boolean;
+  flow: string;
+  subscriptionId: string | null;
+  enabled: boolean;
+  lastPingMs: number | null;
+  lastCheckedAt: number | null;
+};
+
+export type ProxySubscription = {
+  id: string;
+  name: string;
+  url: string;
+  userAgent: string;
+  sendHwid: boolean;
+  autoUpdateHours: number;
+  lastUpdatedAt: number | null;
+  lastError: string;
+  uploadBytes: number | null;
+  downloadBytes: number | null;
+  totalBytes: number | null;
+  expireAt: number | null;
+  nodeCount: number;
+};
+
+export type TgWsProxyStats = {
+  activeTunnels: number;
+  wsConnections: number;
+  tcpFallbacks: number;
+  bytesUp: number;
+  bytesDown: number;
+  lastDc: number;
+  lastError: string;
+};
+
+export type NetStatus = {
+  effectiveRoute: string;
+  mediaRoute: string;
+  vpnActive: boolean;
+  vpnBypassed: boolean;
+  bridgePort: number | null;
+  activeProxyId: string | null;
+  tgWsProxyEnabled: boolean;
+  stallEvents: number;
+  wsStats: TgWsProxyStats;
+};
+
+export type NetLogEntry = {
+  id: number;
+  tsMs: number;
+  kind: string;
+  method: string;
+  target: string;
+  status: number | null;
+  durationMs: number;
+  ok: boolean;
+  detail: string;
+};
+
 /** Mirrors `AppSettings` in src-tauri/src/settings.rs; privacy off by
  * default, the display features on (local pins opt-in). */
 export type AppSettings = {
   ghostRead: boolean;
   ghostTyping: boolean;
   ghostOnline: boolean;
+  markReadAfterSend: boolean;
+  accountPrivacy: Record<string, AccountPrivacyProfile>;
   saveDeleted: boolean;
   saveTtl: boolean;
   cacheRemovedChats: boolean;
@@ -126,12 +244,52 @@ export type AppSettings = {
   showResultsBeforeVoting: boolean;
   unlimitedPins: boolean;
   showSeconds: boolean;
+  hideBlockedMessages: boolean;
+  hideBlockedReplies: boolean;
   lazyAccounts: boolean;
   shredBeforeDelete: boolean;
   proxyUrl: string;
   deviceModel: string;
   systemVersion: string;
   appVersion: string;
+  downloadBoost: number;
+  captureProtection: number;
+  blockDangerousAutoDownload: boolean;
+  blockArchiveAutoDownload: boolean;
+  tgWsProxyEnabled: boolean;
+  tgWsProxyDcMap: string;
+  proxies: ProxyEntry[];
+  proxySubscriptions: ProxySubscription[];
+  activeProxyId: string | null;
+  proxyEnabled: boolean;
+  mediaRouteMode: string;
+  mediaProxyId: string | null;
+  proxyRotationEnabled: boolean;
+  proxyRotationTimeoutSec: number;
+  bypassProxyOnVpn: boolean;
+  ipStrategy: number;
+  dohProvider: number;
+  customDohUrl: string;
+  translationProvider: string;
+  translationTargetLang: string;
+  translationKeepMarkdown: boolean;
+  translationDeeplKey: string;
+  llmProvider: string;
+  llmBaseUrl: string;
+  llmModel: string;
+  llmApiKeys: string;
+  llmSystemPrompt: string;
+  llmTemperatureTenths: number;
+  autoTranslateChats: number[];
+  autoTranslateChatsBySlot: Record<string, number[]>;
+  spoilerChatsBySlot: Record<string, number[]>;
+  disableLinkPreviews: boolean;
+  askBeforeSendingSticker: boolean;
+  askBeforeSendingGif: boolean;
+  voiceNoiseSuppression: boolean;
+  voiceEchoCancellation: boolean;
+  voiceAutoGain: boolean;
+  voiceBitrateKbps: number;
 };
 
 /** Mirrors `DialogRow` in src-tauri/src/store/chats.rs. */
@@ -144,6 +302,8 @@ export type Dialog = {
   lastOutgoing: boolean;
   /** ID of the last message; with `readOutbox` it tells if an own one was read. */
   lastId: number;
+  lastSenderId?: number;
+  lastReplySenderId?: number;
   unread: number;
   pinned: boolean;
   /** Device-only pin order (unlimitedPins mode); 0 on server rows. */
@@ -701,6 +861,10 @@ export type Message = {
   repliesCount?: number;
   invertMedia?: boolean;
   forwards?: number;
+  inlineKeyboard?: InlineButton[][] | null;
+  richContent?: RichMessage | null;
+  exportProtected?: boolean | null;
+  topicId?: number | null;
 };
 
 export type RoundVideoReport = {
@@ -767,6 +931,8 @@ export function mergeEditedMessage(old: Message, fresh: Message): Message {
     ...fresh,
     text: liveEdit ? old.text : fresh.text,
     entities: liveEdit ? old.entities : fresh.entities,
+    richContent: liveEdit ? old.richContent : fresh.richContent,
+    exportProtected: fresh.exportProtected ?? old.exportProtected,
     edited: old.edited || fresh.edited,
     deleted: old.deleted || fresh.deleted,
     deletedAt: old.deletedAt ?? fresh.deletedAt,
@@ -846,6 +1012,8 @@ export type PeerInfo = {
   /** Shared content by kind; only non-zero counts. */
   media: { kind: "photo" | "video" | "file" | "audio" | "link" | "voice" | "gif"; count: number }[];
   telegramWarnings: TelegramPeerWarnings | null;
+  linkedDiscussion?: LinkedDiscussion;
+  technical?: PeerTechnicalInfo;
 };
 
 export type SharedKind = "media" | "file" | "link" | "voice" | "audio";
@@ -879,16 +1047,20 @@ export type ReadOutboxSource = "snapshot" | "live";
 
 /** Mirrors `UiEvent` in src-tauri/src/updates.rs. */
 export type UiEvent =
-  | { type: "message"; message: Message; peer: PeerSummary }
+  | EphemeralEvent
+  | { type: "message"; message: Message; peer: PeerSummary; hiddenByBlockList?: boolean; topicId?: number }
   | { type: "edited"; message: Message }
+  | { type: "blockedPeers"; peers: number[]; revision: number; ready: boolean }
+  | { type: "forumTopicsChanged"; peerId: number; topicIds: number[] }
   | { type: "deleted"; peerId: number | null; ids: number[] }
   | { type: "connection"; online: boolean }
+  | { type: "outgoingQueue"; peerId: number; messages: Message[]; topicId: number | null }
   | { type: "readOutbox"; peerId: number; maxId: number; source: ReadOutboxSource }
   | { type: "readInbox"; peerId: number; stillUnread: number }
   | { type: "presence"; peerId: number; presence: Presence }
   | { type: "reactions"; peerId: number; id: number; reactions: Reaction[] }
   | { type: "upload"; token: string; bytes: number }
-  | { type: "typing"; peerId: number; userId: number; action: TypingAction }
+  | { type: "typing"; peerId: number; userId: number; action: TypingAction; topicId?: number }
   | { type: "pinned"; peerId: number }
   | { type: "dialogPinned"; peerId: number; pinned: boolean }
   | { type: "pinnedDialogs"; order: number[] }
@@ -937,10 +1109,10 @@ export type DialogPage = {
  * file. The backend appends each chunk to a temp file and streams it back to
  * Telegram in chunks, so neither side holds a large file whole in memory. */
 const UPLOAD_CHUNK_BYTES = 1024 * 1024;
-/** Matches the backend MAX_SEND_BYTES: fail fast before staging gigabytes. */
-const UPLOAD_MAX_BYTES = 512 * 1024 * 1024;
+/** Matches the backend MAX_SEND_BYTES: 2 GiB (streamed in parallel chunks). */
+const UPLOAD_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
-async function stageFile(file: File, token: string, slot: string): Promise<void> {
+export async function stageFile(file: Blob, token: string, slot: string): Promise<void> {
   if (file.size > UPLOAD_MAX_BYTES) throw new Error("the file is too big");
   let offset = 0;
   // do/while so an empty file still stages one (empty) chunk: the backend then
@@ -962,6 +1134,8 @@ export type EditedText = { text: string; entities: Entity[] };
 export type ForwardResult = { rows: Message[]; skipped: number };
 
 export type PinnedSummary = { total: number; latest: Message | null };
+export type ForumSearchHit = { message: Message; topicId: number };
+export type ForumPinsPage = { rows: Message[]; total: number; nextBeforeId: number | null };
 
 export interface QuotePreview {
   id: number;
@@ -992,6 +1166,27 @@ export interface LocalMediaItem {
   folderName: string;
 }
 
+/** Effective per-account privacy snapshot (falls back to global `AppSettings`). */
+export function effectivePrivacy(
+  settings: AppSettings | null | undefined,
+  slot?: string | null,
+): AccountPrivacyProfile | null {
+  if (!settings) return null;
+  if (slot && settings.accountPrivacy?.[slot]) {
+    return settings.accountPrivacy[slot];
+  }
+  return {
+    ghostRead: settings.ghostRead,
+    ghostTyping: settings.ghostTyping,
+    ghostOnline: settings.ghostOnline,
+    markReadAfterSend: settings.markReadAfterSend,
+    saveDeleted: settings.saveDeleted,
+    saveTtl: settings.saveTtl,
+    cacheRemovedChats: settings.cacheRemovedChats,
+    spoilerChatIds: [],
+  };
+}
+
 export const api = {
   getState: () => invoke<UiState>("get_state"),
   saveKeys: (apiId: number, apiHash: string) =>
@@ -1017,8 +1212,18 @@ export const api = {
     invoke<void>("prefetch_history", { slot, peerId, limit }),
   /** `slot` binds the send to the account captured before the first await:
    * a later account switch must not retarget the RPC (N-02/N-11). */
-  sendMessage: (peerId: number, text: string, replyTo: number | null, slot: string) =>
-    invoke<Message>("send_message", { slot, peerId, text, replyTo }),
+  sendMessage: (
+    peerId: number,
+    text: string,
+    replyTo: number | null,
+    slot: string,
+    options?: { silent?: boolean; scheduleDate?: number | null },
+  ) => {
+    const payload: Record<string, unknown> = { slot, peerId, text, replyTo };
+    if (options?.silent) payload.silent = true;
+    if (options?.scheduleDate != null) payload.scheduleDate = options.scheduleDate;
+    return invoke<Message>("send_message", payload);
+  },
   pinDialog: (peerId: number, pinned: boolean, slot: string) =>
     invoke<void>("pin_dialog", { slot, peerId, pinned }),
   markUnread: (peerId: number, unread: boolean, slot: string) =>
@@ -1034,8 +1239,20 @@ export const api = {
     invoke<void>("react", { slot, peerId, messageId, emoji }),
   editMessage: (peerId: number, messageId: number, text: string, slot: string) =>
     invoke<EditedText | void>("edit_message", { slot, peerId, messageId, text }),
-  deleteMessages: (peerId: number, ids: number[], forEveryone: boolean, slot: string) =>
-    invoke<void>("delete_messages", { slot, peerId, ids, forEveryone }),
+  deleteMessages: (
+    peerId: number,
+    ids: number[],
+    forEveryone: boolean,
+    slot: string,
+    keepLocally?: boolean | null,
+  ) =>
+    invoke<void>("delete_messages", {
+      slot,
+      peerId,
+      ids,
+      forEveryone,
+      ...(keepLocally !== undefined ? { keepLocally } : {}),
+    }),
   pinMessage: (peerId: number, messageId: number, pinned: boolean, slot: string) =>
     invoke<void>("pin_message", { slot, peerId, messageId, pinned }),
   pinnedSummary: (peerId: number, slot = currentAccountSlot) =>
@@ -1043,8 +1260,49 @@ export const api = {
   messagesAround: (peerId: number, messageId: number, limit = 50, slot = currentAccountSlot) =>
     invoke<Message[]>("messages_around", { slot, peerId, messageId, limit }),
   /** `dropAuthor` forwards without the original sender ("без автора"). */
-  forwardMessages: (fromPeerId: number, ids: number[], toPeerId: number, dropAuthor: boolean, slot: string) =>
-    invoke<ForwardResult>("forward_messages", { slot, fromPeerId, ids, toPeerId, dropAuthor }),
+  forwardMessages: (fromPeerId: number, ids: number[], toPeerId: number, dropAuthor: boolean, slot: string, topicId?: number) =>
+    invoke<ForwardResult>("forward_messages", { slot, fromPeerId, ids, toPeerId, dropAuthor, ...(topicId === undefined ? {} : { topicId }) }),
+  /** Cross-account forward: downloads media via RAII temp file on `fromSlot` and uploads on `toSlot`. */
+  crossAccountForward: (
+    fromSlot: string,
+    fromPeerId: number,
+    ids: number[],
+    toSlot: string,
+    toPeerId: number,
+    dropAuthor: boolean,
+    topicId?: number,
+  ) =>
+    invoke<ForwardResult>("cross_account_forward", {
+      fromSlot,
+      fromPeerId,
+      ids,
+      toSlot,
+      toPeerId,
+      dropAuthor,
+      ...(topicId === undefined ? {} : { topicId }),
+    }),
+  /** Auto-saves a View-Once (TTL) attachment into `Downloads/Kyus/View Once` (gated on `saveTtl`). */
+  saveTtlToDownloads: (peerId: number, messageId: number, slot = currentAccountSlot) =>
+    invoke<string>("save_ttl_to_downloads", { slot, peerId, messageId }),
+  /** Converts a cached/Telegram video message to a 480x480 square video note via system `ffmpeg` on PATH and sends it. */
+  sendVideoAsRound: (
+    peerId: number,
+    sourcePeerId: number,
+    sourceMessageId: number,
+    replyTo: number | null,
+    silent = false,
+    slot = currentAccountSlot,
+    topicId?: number,
+  ) =>
+    invoke<Message>("send_video_as_round", {
+      slot,
+      peerId,
+      sourcePeerId,
+      sourceMessageId,
+      replyTo,
+      silent,
+      ...(topicId === undefined ? {} : { topicId }),
+    }),
   markRead: (peerId: number, slot: string) => invoke<void>("mark_read", { slot, peerId }),
   /** One cached message (deleted rows included) for a reply quote whose target
    * is no longer in the loaded window. */
@@ -1072,10 +1330,15 @@ export const api = {
   reorderFolders: (selfId: number, order: number[], slot = currentAccountSlot) =>
     invoke<Folder[]>("reorder_folders", { slot, selfId, order }),
   searchChat: (peerId: number, query: string, slot = currentAccountSlot) => invoke<Message[]>("search_chat", { slot, peerId, query }),
+  searchForum: (slot: string, peerId: number, topicId: number | null, query: string) =>
+    invoke<ForumSearchHit[]>("forum_search", { slot, peerId, topicId, query }),
+  forumTopicPins: (slot: string, peerId: number, topicId: number, beforeId: number | null, limit: number) =>
+    invoke<ForumPinsPage>("forum_topic_pins", { slot, peerId, topicId, beforeId, limit }),
   searchGlobal: (query: string, slot = currentAccountSlot) => invoke<FoundMessage[]>("search_global", { slot, query }),
   searchPeople: (query: string, slot = currentAccountSlot) => invoke<FoundChat[]>("search_people", { slot, query }),
   resolveUsername: (username: string, slot = currentAccountSlot) => invoke<FoundChat>("resolve_username", { slot, username }),
-  setTyping: (peerId: number, slot: string) => invoke<void>("set_typing", { slot, peerId }),
+  setTyping: (peerId: number, slot: string, topicId?: number) =>
+    invoke<void>("set_typing", { slot, peerId, ...(topicId === undefined ? {} : { topicId }) }),
   ghostException: (peerId: number, on: boolean, slot = currentAccountSlot) =>
     invoke<void>("ghost_exception", { slot, peerId, on }),
   ghostExceptions: (slot = currentAccountSlot) => invoke<number[]>("ghost_exceptions", { slot }),
@@ -1098,6 +1361,52 @@ export const api = {
   /** Votes in a poll; options are the payload's base64 option bytes. */
   sendVote: (peerId: number, messageId: number, options: string[], slot: string) =>
     invoke<void>("send_vote", { slot, peerId, messageId, options }),
+  botCallbackAnswer: (peerId: number, messageId: number, data: string, slot: string) =>
+    invoke<BotCallbackAnswer>("bot_callback_answer", { slot, peerId, messageId, data }),
+  sendPoll: (
+    peerId: number,
+    payload: {
+      question: string;
+      options: string[];
+      anonymous: boolean;
+      multipleChoice: boolean;
+      quiz: boolean;
+      correctOption: number | null;
+      replyTo?: number | null;
+      topicId?: number;
+    },
+    slot: string,
+  ) =>
+    invoke<Message>("send_poll", {
+      slot,
+      peerId,
+      question: payload.question,
+      options: payload.options,
+      anonymous: payload.anonymous,
+      multipleChoice: payload.multipleChoice,
+      quiz: payload.quiz,
+      correctOption: payload.correctOption,
+      ...(payload.topicId === undefined ? {} : { topicId: payload.topicId }),
+      replyTo: payload.replyTo ?? null,
+    }),
+  channelFeed: (opts?: {
+    slot?: string;
+    limit?: number;
+    beforeDate?: number | null;
+    beforeId?: number | null;
+    beforePeerId?: number | null;
+    peerId?: number | null;
+    includeArchived?: boolean;
+  }) =>
+    invoke<FeedPost[]>("channel_feed", {
+      slot: opts?.slot ?? currentAccountSlot,
+      limit: opts?.limit ?? 40,
+      beforeDate: opts?.beforeDate ?? null,
+      beforeId: opts?.beforeId ?? null,
+      beforePeerId: opts?.beforePeerId ?? null,
+      peerId: opts?.peerId ?? null,
+      includeArchived: opts?.includeArchived ?? false,
+    }),
   setActiveChat: (peerId: number | null) => invoke<void>("set_active_chat", { peerId }),
   setUnread: (unread: number) => invoke<void>("set_unread", { unread }),
   /** The accounts on disk, with per-account unread, never opening a session. */
@@ -1124,6 +1433,7 @@ export const api = {
       video: string;
       replyTo: number | null;
       token: string;
+      topicId?: number;
     },
     slot: string,
   ) => {
@@ -1137,6 +1447,7 @@ export const api = {
         "x-caption": encodeURIComponent(options.caption),
         "x-as-photo": options.asPhoto ? "1" : "0",
         "x-reply-to": options.replyTo === null ? "" : String(options.replyTo),
+        ...(options.topicId === undefined ? {} : { "x-topic-id": String(options.topicId) }),
         "x-token": options.token,
         "x-staged": "1",
       },
@@ -1158,12 +1469,13 @@ export const api = {
    * Sends a voice recording. The bytes go as the raw request body (no base64
    * copy), like `sendFile`; the backend converts them to OGG/Opus.
    */
-  sendVoice: async (peerId: number, blob: Blob, replyTo: number | null, slot: string) =>
+  sendVoice: async (peerId: number, blob: Blob, replyTo: number | null, slot: string, topicId?: number) =>
     invoke<Message>("send_voice", new Uint8Array(await blob.arrayBuffer()), {
       headers: {
         "x-slot": slot,
         "x-peer": String(peerId),
         "x-reply-to": replyTo === null ? "" : String(replyTo),
+        ...(topicId === undefined ? {} : { "x-topic-id": String(topicId) }),
       },
     }),
   sendAlbum: (
@@ -1172,11 +1484,18 @@ export const api = {
     caption: string,
     replyTo: number | null,
     slot: string,
-  ) => invoke<Message[]>("send_album", { slot, peerId, items, caption, replyTo }),
+    topicId?: number,
+  ) => invoke<Message[]>("send_album", { slot, peerId, items, caption, replyTo, ...(topicId === undefined ? {} : { topicId }) }),
   peerPresence: (peerId: number, slot = currentAccountSlot) => invoke<Presence | null>("peer_presence", { slot, peerId }),
-  /** Saves the attachment to Downloads; resolves to the saved file's path. */
+  /** Resolves to the actual path in Downloads or Documents/Kyus. */
   saveFile: (peerId: number, messageId: number, slot: string) =>
     invoke<string>("save_file", { slot, peerId, messageId }),
+  saveRichDocument: (peerId: number, messageId: number, documentId: string, slot: string) =>
+    invoke<string>("save_rich_document", { slot, peerId, messageId, documentId }),
+  loadRichMessage: (peerId: number, messageId: number, slot: string) =>
+    invoke<RichMessage>("load_rich_message", { slot, peerId, messageId }),
+  sendRichMessage: (peerId: number, markdown: string, replyTo: number | null, slot: string, topicId: number | null) =>
+    invoke<Message>("send_rich_message", { slot, peerId, markdown, replyTo, topicId }),
   /** Cancels an in-flight full-file download (viewer closed / file switched).
    *  A miss is not an error; per-chunk timeouts bound it even without this. */
   cancelDownload: (peerId: number, messageId: number, slot?: string) =>
@@ -1202,8 +1521,117 @@ export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   setSetting: (key: string, value: boolean) =>
     invoke<AppSettings>("set_setting", { key, value }),
+  setDownloadBoost: (level: number) =>
+    invoke<AppSettings>("set_download_boost", { level }),
+  setCaptureProtection: (mode: 0 | 1 | 2) =>
+    invoke<AppSettings>("set_capture_protection", { mode }),
   /** Sets the Socks5 proxy (`host:port` or `socks5://host:port`; "" clears). */
   setProxy: (url: string) => invoke<AppSettings>("set_proxy", { url }),
+  netStatus: () => invoke<NetStatus>("net_status"),
+  netSaveProxy: (entry: ProxyEntry) => invoke<AppSettings>("net_save_proxy", { entry }),
+  netDeleteProxy: (id: string) => invoke<AppSettings>("net_delete_proxy", { id }),
+  netImportProxies: (raw: string) => invoke<AppSettings>("net_import_proxies", { raw }),
+  netSelectProxy: (id: string | null) => invoke<AppSettings>("net_select_proxy", { id }),
+  netSetProxyEnabled: (enabled: boolean) => invoke<AppSettings>("net_set_proxy_enabled", { enabled }),
+  netCheckProxy: (id: string) => invoke<AppSettings>("net_check_proxy", { id }),
+  netCheckAllProxies: () => invoke<AppSettings>("net_check_all_proxies"),
+  netCheckTgWsProxy: () => invoke<number | null>("net_check_tg_ws_proxy"),
+  netRotateProxy: () => invoke<AppSettings | null>("net_rotate_proxy"),
+  netSaveSubscription: (subscription: ProxySubscription) =>
+    invoke<AppSettings>("net_save_subscription", { subscription }),
+  netDeleteSubscription: (id: string) => invoke<AppSettings>("net_delete_subscription", { id }),
+  netRefreshSubscription: (id: string) => invoke<AppSettings>("net_refresh_subscription", { id }),
+  netRefreshAllSubscriptions: () => invoke<AppSettings>("net_refresh_all_subscriptions"),
+  netSetMediaRoute: (mode: string, proxyId: string | null) =>
+    invoke<AppSettings>("net_set_media_route", { mode, proxyId }),
+  netSetTgWsProxy: (enabled: boolean, dcMap: string) =>
+    invoke<AppSettings>("net_set_tg_ws_proxy", { enabled, dcMap }),
+  netSetAdvanced: (params: {
+    dohProvider: number;
+    customDohUrl: string;
+    ipStrategy: number;
+    bypassProxyOnVpn: boolean;
+    proxyRotationEnabled: boolean;
+    proxyRotationTimeoutSec: number;
+  }) => invoke<AppSettings>("net_set_advanced", params),
+  netLogsList: (limit = 200, query?: string) =>
+    invoke<NetLogEntry[]>("net_logs_list", { limit, query: query ?? null }),
+  netLogsClear: () => invoke<void>("net_logs_clear"),
+  setAccountPrivacy: (slot: string, profile: AccountPrivacyProfile) =>
+    invoke<AppSettings>("set_account_privacy", { slot, profile }),
+  clearAccountPrivacy: (slot: string) =>
+    invoke<AppSettings>("clear_account_privacy", { slot }),
+  toggleSpoilerChat: (slot: string, peerId: number, enabled: boolean) =>
+    invoke<AppSettings>("toggle_spoiler_chat", { slot, peerId, enabled }),
+  securityStatus: () => invoke<SecurityStatus>("security_status"),
+  securitySetPin: (currentPin: string | null, newPin: string) =>
+    invoke<SecurityStatus>("security_set_pin", { currentPin, newPin }),
+  securityClearPin: (currentPin: string) =>
+    invoke<SecurityStatus>("security_clear_pin", { currentPin }),
+  securitySetPanicPin: (currentPin: string | null, panicPin: string | null) =>
+    invoke<SecurityStatus>("security_set_panic_pin", { currentPin, panicPin }),
+  securityVerifyPin: (pin: string) =>
+    invoke<PinVerifyResult>("security_verify_pin", { pin }),
+  securityLockHidden: () => invoke<SecurityStatus>("security_lock_hidden"),
+  securitySetHiddenConfig: (params: {
+    hiddenSlots: string[];
+    safeSlot: string | null;
+    autoHideTimeoutSec: number;
+    hideNotifications: boolean;
+    hideSettingsWhenMasked: boolean;
+  }) => invoke<SecurityStatus>("security_set_hidden_config", params),
+  translateMessage: (
+    peerId: number,
+    messageId: number,
+    options?: { slot?: string; targetLang?: string; provider?: string; force?: boolean },
+  ) =>
+    invoke<TranslatedMessage>("translate_message", {
+      slot: options?.slot ?? currentAccountSlot,
+      peerId,
+      messageId,
+      targetLang: options?.targetLang ?? null,
+      provider: options?.provider ?? null,
+      force: options?.force ?? false,
+    }),
+  translatePoll: (peerId: number, messageId: number, slot = currentAccountSlot, targetLang?: string) =>
+    invoke<TranslatedPoll>("translate_poll", {
+      slot,
+      peerId,
+      messageId,
+      targetLang: targetLang ?? null,
+    }),
+  translateText: (text: string, options?: { slot?: string; targetLang?: string; provider?: string }) =>
+    invoke<TranslatedMessage>("translate_text", {
+      slot: options?.slot ?? currentAccountSlot,
+      text,
+      targetLang: options?.targetLang ?? null,
+      provider: options?.provider ?? null,
+    }),
+  setTranslationSettings: (params: {
+    translationProvider: string;
+    translationTargetLang: string;
+    translationKeepMarkdown: boolean;
+    translationDeeplKey: string;
+    llmProvider: string;
+    llmBaseUrl: string;
+    llmModel: string;
+    llmApiKeys: string;
+    llmSystemPrompt: string;
+    llmTemperatureTenths: number;
+  }) => invoke<AppSettings>("set_translation_settings", params),
+  toggleChatAutoTranslate: (peerId: number, enabled: boolean, slot = currentAccountSlot) =>
+    invoke<AppSettings>("toggle_chat_auto_translate", { slot, peerId, enabled }),
+  clearTranslationsCache: (slot = currentAccountSlot) =>
+    invoke<number>("clear_translations_cache", { slot }),
+  setVoiceBitrate: (kbps: number) => invoke<AppSettings>("set_voice_bitrate", { kbps }),
+  banMember: (peerId: number, userId: number, banned: boolean, slot = currentAccountSlot) =>
+    invoke<void>("ban_member", { slot, peerId, userId, banned }),
+  restrictMember: (peerId: number, userId: number, untilDate: number, slot = currentAccountSlot) =>
+    invoke<void>("restrict_member", { slot, peerId, userId, untilDate }),
+  kickMember: (peerId: number, userId: number, slot = currentAccountSlot) =>
+    invoke<void>("kick_member", { slot, peerId, userId }),
+  deleteUserMessages: (peerId: number, userId: number, slot = currentAccountSlot) =>
+    invoke<void>("delete_user_messages", { slot, peerId, userId }),
   messageReactionsList: (peerId: number, messageId: number, slot = currentAccountSlot) =>
     invoke<MessageReactionEntry[]>("message_reactions_list", { slot, peerId, messageId }),
   messageReadAt: (peerId: number, messageId: number, slot = currentAccountSlot) =>
@@ -1246,6 +1674,14 @@ export const api = {
     invoke<void>("set_local_message_pin", { slot, peerId, messageId, pinned }),
   clearLocalMessagePins: (peerId: number, slot = currentAccountSlot) =>
     invoke<void>("clear_local_message_pins", { slot, peerId }),
+  readTextPreview: (peerId: number, messageId: number, slot = currentAccountSlot, background = false) =>
+    invoke<TextFilePreview>("read_text_preview", { slot, peerId, messageId, background }),
+  evictMessageMediaCache: (peerId: number, messageId: number, album: boolean, slot: string) =>
+    invoke<{ messageIds: number[]; removedFiles: number; failedPaths: number }>(
+      "evict_message_media_cache", { slot, peerId, messageId, album },
+    ),
+  showLocalNotification: (title: string, body: string) =>
+    invoke<void>("show_local_notification", { title, body }),
   openCheckedExternalUrl: (url: string) =>
     invoke<void>("open_checked_external_url", { url }),
   scamRegistryImport: (rawJson: string) =>
@@ -1270,6 +1706,28 @@ export const api = {
     invoke<LocalMediaItem[]>("list_local_media", { folderPaths, filter, limit }),
   readLocalMediaBytes: (path: string) =>
     invoke<ArrayBuffer>("read_local_media_bytes", { path }),
+  pluginsList: () => invoke<PluginRegistrySnapshot>("plugins_list"),
+  pluginsInstall: (input: PluginInstallInput) =>
+    invoke<PluginRecord>("plugins_install", { input }),
+  pluginsToggle: (id: string, enabled: boolean) =>
+    invoke<PluginRecord>("plugins_toggle", { id, enabled }),
+  pluginsSetPinned: (id: string, pinned: boolean) =>
+    invoke<PluginRecord>("plugins_set_pinned", { id, pinned }),
+  pluginsSetGrants: (id: string, grantedPermissions: string[]) =>
+    invoke<PluginRecord>("plugins_set_grants", { id, grantedPermissions }),
+  pluginsSetSetting: (id: string, key: string, value: unknown) =>
+    invoke<PluginRecord>("plugins_set_setting", { id, key, value }),
+  pluginsResetSettings: (id: string) =>
+    invoke<PluginRecord>("plugins_reset_settings", { id }),
+  pluginsRemove: (id: string) =>
+    invoke<boolean>("plugins_remove", { id }),
+  pluginsSetSafeMode: (safeMode: boolean) =>
+    invoke<PluginRegistrySnapshot>("plugins_set_safe_mode", { safeMode }),
+  pluginsRecordStrike: (id: string, reason: string) =>
+    invoke<PluginRecord>("plugins_record_strike", { id, reason }),
+  pluginsExportBackup: () => invoke<string>("plugins_export_backup"),
+  pluginsImportBackup: (rawJson: string) =>
+    invoke<PluginRegistrySnapshot>("plugins_import_backup", { rawJson }),
 };
 
 /**
@@ -1331,6 +1789,10 @@ const MESSAGES: Record<string, string> = {
   AUTH_KEY_UNREGISTERED: "Сессия завершена на сервере. Войдите заново.",
   PEER_UNKNOWN: "Этот чат пока недоступен. Обновите список диалогов.",
   MEDIA_EMPTY: "Файл недоступен.",
+  MEDIA_PROTECTED: "Файл защищён от сохранения.",
+  MEDIA_PROTECTION_UNKNOWN: "Не удалось проверить защиту файла. Подключитесь к Telegram и повторите.",
+  MEDIA_EXPORT_DIRECTORY: "Не удалось записать файл ни в «Загрузки», ни в «Документы/Kyus».",
+  MEDIA_CACHE_BUSY: "Файл загружается или очищается. Повторите после завершения.",
   MEDIA_CDN_REDIRECT: "Telegram перенаправил этот файл на CDN-сервер (пока не поддерживается).",
   USERNAME_NOT_OCCUPIED: "Такого имени пользователя нет.",
   USERNAME_INVALID: "Неверное имя пользователя.",
@@ -1515,6 +1977,7 @@ export function hasOwnMessageIds(peerId: number): boolean {
 // retaining every avatar and thumbnail forever.
 const IMAGE_URL_LIMIT = 256;
 const imageUrls = new Map<string, Promise<string>>();
+const stickerUrlOwners = new WeakMap<Promise<string>, string>();
 
 type InFlightFileEntry = {
   token: symbol;
@@ -1661,9 +2124,41 @@ export function forgetMediaUrls(slot?: string) {
   }
 }
 
-/** Invalidates every URL and progress generation for one preserved message. */
+/** Invalidates every URL, sized blob cache entry, and progress generation for one message. */
 export function invalidateMessageMedia(peerId: number, messageId: number, slot = currentAccountSlot) {
-  for (const kind of ["m", "d", "f"]) imageUrls.delete(`${slot}:${kind}:${peerId}:${messageId}`);
+  invalidateCachedMessageUrls(peerId, messageId, slot, true);
+}
+
+/** Clears disposable cache aliases while keeping the preserved attachment URL. */
+export function invalidateEvictedMessageMedia(peerId: number, messageId: number, slot: string) {
+  invalidateCachedMessageUrls(peerId, messageId, slot, false);
+}
+
+function invalidateCachedMessageUrls(peerId: number, messageId: number, slot: string, preserved: boolean) {
+  const normalizedSlot = slot ? slot : null;
+  const keys = (preserved ? ["m", "d", "f"] : ["m", "f"])
+    .map((kind) => `${slot}:${kind}:${peerId}:${messageId}`);
+  const owner = `${slot}:${peerId}:${messageId}`;
+  for (const [key, pending] of imageUrls) {
+    if (stickerUrlOwners.get(pending) === owner) keys.push(key);
+  }
+  for (const key of keys) {
+    const existing = imageUrls.get(key);
+    imageUrls.delete(key);
+    if (existing) {
+      void existing.then(
+        (assetUrl) => {
+          const prefix = `${normalizedSlot ?? ""}|${assetUrl}|`;
+          for (const [cacheKey, entry] of avatarCache) {
+            if (!cacheKey.startsWith(prefix)) continue;
+            avatarCache.delete(cacheKey);
+            if (entry.refs === 0) revokeBlobUrl(entry.url);
+          }
+        },
+        () => {},
+      );
+    }
+  }
   inFlightFiles.delete(`${slot}:f:${peerId}:${messageId}`);
   fileProgress.delete(`${slot}:f:${peerId}:${messageId}`);
 }
@@ -1705,6 +2200,7 @@ export async function sizedImageUrl(assetUrl: string, widthPx: number): Promise<
           bitmap.close();
         }
       };
+      let canvas: HTMLCanvasElement | null = null;
       try {
         // Already at or below the drawn size: a re-encode would only trade a compact
         // WebP/JPEG for a fatter PNG blob and cost a canvas allocation. Hand back the
@@ -1736,10 +2232,12 @@ export async function sizedImageUrl(assetUrl: string, widthPx: number): Promise<
             if (mime === "image/webp" && (out === null || out.size === 0 || out.type !== mime)) {
               out = await off.convertToBlob({ type: "image/png", quality: 0.85 }).catch(() => null);
             }
+            off.width = 0;
+            off.height = 0;
             return out && out.size > 0 ? URL.createObjectURL(out) : assetUrl;
           }
         }
-        const canvas = document.createElement("canvas");
+        canvas = document.createElement("canvas");
         canvas.width = targetW;
         canvas.height = targetH;
         const ctx = canvas.getContext("2d");
@@ -1750,7 +2248,7 @@ export async function sizedImageUrl(assetUrl: string, widthPx: number): Promise<
         closeBitmap();
         const encodeCanvas = (targetMime: string) =>
           new Promise<Blob | null>((resolve) => {
-            canvas.toBlob((out) => resolve(out), targetMime, 0.85);
+            canvas!.toBlob((out) => resolve(out), targetMime, 0.85);
           });
         let out = await encodeCanvas(mime);
         if (mime === "image/webp" && (out === null || out.size === 0 || out.type !== mime)) {
@@ -1759,6 +2257,10 @@ export async function sizedImageUrl(assetUrl: string, widthPx: number): Promise<
         return out && out.size > 0 ? URL.createObjectURL(out) : assetUrl;
       } finally {
         closeBitmap();
+        if (canvas) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
       }
     });
   } catch {
@@ -1871,7 +2373,9 @@ export const acquireSharedSizedImage = acquireSizedAvatar;
  */
 export function stickerContentKey(m: Message, slot: string | number = currentAccountSlot): string | null {
   if (!m.kind.toLowerCase().includes("sticker")) return null;
-  if (m.fileSize <= 0 && m.imageW <= 0 && !m.fileName) return null;
+  // Require a known positive fileSize so distinct stickers sharing a generic
+  // file name and 512x512 dimensions never collide in the shared cache.
+  if (m.fileSize <= 0) return null;
   return `${String(slot)}:stk:${m.kind}:${m.fileName}:${m.fileSize}:${m.imageW}x${m.imageH}:${m.duration}`;
 }
 
@@ -1883,6 +2387,7 @@ export function stickerImageUrl(
 ): Promise<string> {
   return cachedUrl(key, () =>
     invoke<string>("message_image", { slot: String(slot), peerId, messageId }),
+    `${slot}:${peerId}:${messageId}`,
   );
 }
 
@@ -1895,7 +2400,7 @@ export function stickerFileUrl(
   return cachedUrl(`${key}:file`, () => {
     const onProgress = new Channel<number>();
     return invoke<string>("message_file", { slot: String(slot), peerId, messageId, onProgress });
-  });
+  }, `${slot}:${peerId}:${messageId}`);
 }
 
 function setCachedImageUrl(key: string, pending: Promise<string>): void {
@@ -1907,7 +2412,7 @@ function setCachedImageUrl(key: string, pending: Promise<string>): void {
   }
 }
 
-function cachedUrl(key: string, load: () => Promise<string>): Promise<string> {
+function cachedUrl(key: string, load: () => Promise<string>, stickerOwner?: string): Promise<string> {
   const cached = imageUrls.get(key);
   if (cached) {
     imageUrls.delete(key);
@@ -1915,6 +2420,7 @@ function cachedUrl(key: string, load: () => Promise<string>): Promise<string> {
     return cached;
   }
   const pending = load().then(convertFileSrc);
+  if (stickerOwner) stickerUrlOwners.set(pending, stickerOwner);
   // A failed download may succeed later, but an old failure must not evict a
   // replacement installed by forgetMediaUrls() or an explicit invalidation.
   pending.catch(() => {
@@ -1959,6 +2465,7 @@ export function acquireMessageFileUrl(
   messageId: number,
   onprogress?: (bytes: number) => void,
   slot = currentAccountSlot,
+  auto = false,
 ): { promise: Promise<string>; release: () => void } {
   const key = `${slot}:f:${peerId}:${messageId}`;
   const cached = imageUrls.get(key);
@@ -1968,17 +2475,18 @@ export function acquireMessageFileUrl(
     return { promise: cached, release: () => {} };
   }
 
-  let entry = inFlightFiles.get(key);
-  let progressEntry = fileProgress.get(key);
+  const flightKey = auto ? `${key}:auto` : key;
+  let entry = inFlightFiles.get(flightKey);
+  let progressEntry = fileProgress.get(flightKey);
   if (!entry) {
     progressEntry = { version: ++fileProgressVersion, listeners: new Set() };
-    fileProgress.set(key, progressEntry);
+    fileProgress.set(flightKey, progressEntry);
     const token = Symbol("flight");
     const onProgress = new Channel<number>();
     const version = progressEntry.version;
     const capturedProgressEntry = progressEntry;
     onProgress.onmessage = (bytes) => {
-      const current = fileProgress.get(key);
+      const current = fileProgress.get(flightKey);
       if (current !== capturedProgressEntry || current.version !== version) return;
       current.listeners.forEach((listener) => listener(bytes));
     };
@@ -1989,36 +2497,39 @@ export function acquireMessageFileUrl(
       consumers: new Set(),
       settled: false,
     };
-    created.promise = invoke<string>("message_file", { slot, peerId, messageId, onProgress })
+    created.promise = invoke<string>(
+      "message_file",
+      auto ? { slot, peerId, messageId, auto: true, onProgress } : { slot, peerId, messageId, onProgress },
+    )
       .then((raw) => {
         const url = convertFileSrc(raw);
         created.settled = true;
-        if (inFlightFiles.get(key)?.token === token) {
-          inFlightFiles.delete(key);
+        if (inFlightFiles.get(flightKey)?.token === token) {
+          inFlightFiles.delete(flightKey);
           setCachedImageUrl(key, Promise.resolve(url));
         }
         return url;
       })
       .catch((err) => {
         created.settled = true;
-        if (inFlightFiles.get(key)?.token === token) {
-          inFlightFiles.delete(key);
+        if (inFlightFiles.get(flightKey)?.token === token) {
+          inFlightFiles.delete(flightKey);
         }
         throw err;
       })
       .finally(() => {
         if (
-          fileProgress.get(key) === capturedProgressEntry &&
+          fileProgress.get(flightKey) === capturedProgressEntry &&
           capturedProgressEntry.listeners.size === 0
         ) {
-          fileProgress.delete(key);
+          fileProgress.delete(flightKey);
         }
       });
     entry = created;
-    inFlightFiles.set(key, entry);
+    inFlightFiles.set(flightKey, entry);
   } else if (!progressEntry) {
     progressEntry = { version: ++fileProgressVersion, listeners: new Set() };
-    fileProgress.set(key, progressEntry);
+    fileProgress.set(flightKey, progressEntry);
   }
 
   const consumerToken = Symbol("consumer");
@@ -2035,19 +2546,19 @@ export function acquireMessageFileUrl(
     if (
       capturedEntry.settled &&
       capturedProgress.listeners.size === 0 &&
-      fileProgress.get(key) === capturedProgress
+      fileProgress.get(flightKey) === capturedProgress
     ) {
-      fileProgress.delete(key);
+      fileProgress.delete(flightKey);
     }
     capturedEntry.consumers.delete(consumerToken);
     if (
       !capturedEntry.settled &&
       capturedEntry.consumers.size === 0 &&
-      inFlightFiles.get(key)?.token === capturedEntry.token
+      inFlightFiles.get(flightKey)?.token === capturedEntry.token
     ) {
-      inFlightFiles.delete(key);
-      if (fileProgress.get(key) === capturedProgress) {
-        fileProgress.delete(key);
+      inFlightFiles.delete(flightKey);
+      if (fileProgress.get(flightKey) === capturedProgress) {
+        fileProgress.delete(flightKey);
       }
       void api.cancelDownload(peerId, messageId, slot).catch(() => {});
     }
@@ -2065,8 +2576,9 @@ export async function messageFileUrl(
   messageId: number,
   onprogress?: (bytes: number) => void,
   slot = currentAccountSlot,
+  auto = false,
 ): Promise<string> {
-  const flight = acquireMessageFileUrl(peerId, messageId, onprogress, slot);
+  const flight = acquireMessageFileUrl(peerId, messageId, onprogress, slot, auto);
   try {
     return await flight.promise;
   } finally {
@@ -2162,4 +2674,8 @@ export function cleanerPurgeOwn(
 
 export function cleanerCancel(): Promise<void> {
   return invoke<void>("cleaner_cancel");
+}
+
+export function setRecordingAudioMute(muted: boolean): Promise<void> {
+  return invoke<void>("set_recording_audio_mute", { muted });
 }

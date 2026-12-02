@@ -1,0 +1,326 @@
+<script module lang="ts">
+  import type { TextFilePreview } from "./ipc";
+
+  const PREVIEW_CACHE_CAP = 32;
+  const previewCache = new Map<string, TextFilePreview>();
+
+  function getCachedPreview(key: string): TextFilePreview | undefined {
+    const hit = previewCache.get(key);
+    if (!hit) return undefined;
+    previewCache.delete(key);
+    previewCache.set(key, hit);
+    return hit;
+  }
+
+  function setCachedPreview(key: string, value: TextFilePreview): void {
+    if (previewCache.has(key)) previewCache.delete(key);
+    previewCache.set(key, value);
+    if (previewCache.size > PREVIEW_CACHE_CAP) {
+      const oldest = previewCache.keys().next().value;
+      if (oldest !== undefined) previewCache.delete(oldest);
+    }
+  }
+
+  export function clearTextPreviewCache(slot?: string): void {
+    if (!slot) {
+      previewCache.clear();
+      return;
+    }
+    const prefix = `${slot}:`;
+    for (const key of Array.from(previewCache.keys())) {
+      if (key.startsWith(prefix)) previewCache.delete(key);
+    }
+  }
+</script>
+
+<script lang="ts">
+  import { onDestroy } from "svelte";
+  import { tokenizeCodeBlock } from "./codeHighlight";
+  import {
+    accountJobIsCurrent,
+    api,
+    describeError,
+    errorCode,
+    formatFileSize,
+    startAccountJob,
+  } from "./ipc";
+  import { DEFAULT_PREVIEW_CHARS, DEFAULT_PREVIEW_LINES, slicePreviewLines } from "./textPreview";
+  import { allowMessageCacheLoad, messageCacheState } from "./messageMediaCache.svelte";
+  import { settings } from "./settings.svelte";
+
+  let {
+    peerId,
+    messageId,
+    slot,
+    fileName,
+  }: {
+    peerId: number;
+    messageId: number;
+    slot: string;
+    fileName: string;
+  } = $props();
+
+  let preview = $state.raw<TextFilePreview | null>(null);
+  let loading = $state(false);
+  let error = $state("");
+  let expanded = $state(false);
+  let rootEl = $state<HTMLDivElement>();
+  let requested = false;
+  let observer: IntersectionObserver | null = null;
+  let dwellTimer: ReturnType<typeof setTimeout> | null = null;
+  let loadSeq = 0;
+  const cacheState = $derived(messageCacheState(slot, peerId, messageId));
+
+  function cleanupTrigger() {
+    if (dwellTimer !== null) {
+      clearTimeout(dwellTimer);
+      dwellTimer = null;
+    }
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+  }
+
+  async function loadPreview(explicit = false) {
+    if (!explicit && !settings.autoloadImages) return;
+    if (explicit ? !allowMessageCacheLoad(slot, peerId, messageId) : Boolean(cacheState)) return;
+    if (loading || preview) return;
+    const cacheKey = `${slot}:${peerId}:${messageId}`;
+    const cached = getCachedPreview(cacheKey);
+    if (cached) {
+      preview = cached;
+      return;
+    }
+    const reqKey = cacheKey;
+    const seq = ++loadSeq;
+    requested = true;
+    loading = true;
+    error = "";
+    const job = startAccountJob(slot);
+    try {
+      const res = await api.readTextPreview(peerId, messageId, slot, !explicit);
+      if (seq !== loadSeq || !accountJobIsCurrent(job) || reqKey !== `${slot}:${peerId}:${messageId}`) return;
+      setCachedPreview(reqKey, res);
+      preview = res;
+    } catch (err) {
+      if (seq === loadSeq && accountJobIsCurrent(job) && reqKey === `${slot}:${peerId}:${messageId}`) {
+        if (!explicit && errorCode(err) === "AUTO_DOWNLOAD_BLOCKED") {
+          error = "";
+        } else {
+          error = describeError(err);
+        }
+      }
+    } finally {
+      if (seq === loadSeq && reqKey === `${slot}:${peerId}:${messageId}`) {
+        loading = false;
+      }
+    }
+  }
+
+  $effect(() => {
+    const key = `${slot}:${peerId}:${messageId}`;
+    loadSeq += 1;
+    const cached = getCachedPreview(key);
+    preview = cached ?? null;
+    loading = false;
+    error = "";
+    expanded = false;
+    requested = Boolean(cached);
+  });
+
+  $effect(() => {
+    if (cacheState !== "evicted") return;
+    loadSeq += 1;
+    previewCache.delete(`${slot}:${peerId}:${messageId}`);
+    preview = null;
+    loading = false;
+    error = "";
+    expanded = false;
+    requested = false;
+  });
+
+  $effect(() => {
+    if (!settings.autoloadImages || cacheState || requested || !rootEl) return;
+    if (typeof IntersectionObserver === "undefined") {
+      return;
+    }
+    observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.some((entry) => entry.isIntersecting);
+        if (!visible) {
+          if (dwellTimer !== null) {
+            clearTimeout(dwellTimer);
+            dwellTimer = null;
+          }
+          return;
+        }
+        if (dwellTimer !== null || requested) return;
+        dwellTimer = setTimeout(() => {
+          dwellTimer = null;
+          cleanupTrigger();
+          void loadPreview();
+        }, 140);
+      },
+      { threshold: 0.05 },
+    );
+    observer.observe(rootEl);
+
+    return () => {
+      cleanupTrigger();
+    };
+  });
+
+  onDestroy(() => {
+    loadSeq += 1;
+    cleanupTrigger();
+  });
+
+  const sliced = $derived.by(() => {
+    if (!preview) return null;
+    if (expanded) {
+      return {
+        visible: preview.text,
+        hasMore: true,
+        totalLines: 0,
+      };
+    }
+    return slicePreviewLines(preview.text, DEFAULT_PREVIEW_LINES, DEFAULT_PREVIEW_CHARS);
+  });
+
+  const tokens = $derived(sliced ? tokenizeCodeBlock(sliced.visible) : []);
+  const canToggleExpand = $derived(
+    Boolean(preview && (expanded || (sliced && sliced.hasMore) || preview.truncated)),
+  );
+</script>
+
+<div class="text-file-preview" bind:this={rootEl}>
+  {#if preview && sliced}
+    <div class="tfp-head">
+      <span class="tfp-meta">
+        .{preview.ext || "txt"} · {formatFileSize(preview.totalBytes)}{preview.truncated ? " · 16 КБ" : ""}
+      </span>
+      {#if canToggleExpand}
+        <button
+          type="button"
+          class="tfp-toggle"
+          onclick={(e) => {
+            e.stopPropagation();
+            expanded = !expanded;
+          }}
+        >
+          {expanded ? "Свернуть" : "Развернуть"}
+        </button>
+      {/if}
+    </div>
+    <pre class="tfp-code" class:expanded>{#each tokens as tok}<span class="tok-{tok.kind}">{tok.text}</span>{/each}{#if preview.truncated && expanded}…{/if}</pre>
+  {:else if loading}
+    <div class="tfp-status">Загрузка предпросмотра {fileName}…</div>
+  {:else if error}
+    <div class="tfp-status tfp-err">
+      <span>Предпросмотр недоступен</span>
+      <button
+        type="button"
+        class="tfp-toggle"
+        onclick={(e) => {
+          e.stopPropagation();
+          void loadPreview(true);
+        }}
+      >Повторить</button>
+    </div>
+  {:else}
+    <button
+      type="button"
+      class="tfp-load-btn"
+      disabled={cacheState === "pending"}
+      onclick={(e) => {
+        e.stopPropagation();
+        void loadPreview(true);
+      }}
+    >Предпросмотр {fileName}</button>
+  {/if}
+</div>
+
+<style>
+  .text-file-preview {
+    margin-top: 6px;
+    border-radius: 10px;
+    border: 1px solid var(--contour-edge, rgb(255 255 255 / 12%));
+    background: color-mix(in srgb, var(--bg-input) 78%, transparent);
+    overflow: hidden;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .tfp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 9px;
+    border-bottom: 1px solid var(--contour-edge, rgb(255 255 255 / 10%));
+    background: color-mix(in srgb, var(--bg-raised) 50%, transparent);
+  }
+
+  .tfp-meta {
+    color: var(--text-dim);
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+  }
+
+  .tfp-toggle,
+  .tfp-load-btn {
+    border: none;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    cursor: pointer;
+    padding: 2px 4px;
+  }
+
+  .tfp-load-btn {
+    display: block;
+    width: 100%;
+    padding: 6px 9px;
+    text-align: left;
+  }
+
+  .tfp-status {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    color: var(--text-dim);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .tfp-code {
+    margin: 0;
+    padding: 8px 10px;
+    max-height: 240px;
+    overflow: auto;
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.42;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--text);
+  }
+
+  .tfp-code.expanded {
+    max-height: 440px;
+  }
+
+  .tok-kw { color: #c792ea; }
+  .tok-str { color: #c3e88d; }
+  .tok-num { color: #f78c6c; }
+  .tok-cmt { color: var(--text-dim); font-style: italic; }
+  .tok-fn { color: #82aaff; }
+  :global(:root[data-theme="light"]) .tok-kw { color: #7e22ce; }
+  :global(:root[data-theme="light"]) .tok-str { color: #15803d; }
+  :global(:root[data-theme="light"]) .tok-num { color: #c2410c; }
+  :global(:root[data-theme="light"]) .tok-fn { color: #1d4ed8; }
+</style>

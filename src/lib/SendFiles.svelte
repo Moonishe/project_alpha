@@ -20,6 +20,7 @@
     onpick,
     onremove,
     onclose,
+    initialCaption = "",
   }: {
     files: File[];
     /** `asPhoto`: send pictures compressed as photos rather than as files. */
@@ -30,6 +31,7 @@
     onpick: (files: FileList) => void;
     onremove: (index: number) => void;
     onclose: () => void;
+    initialCaption?: string;
   } = $props();
 
   let box = $state<HTMLDivElement>();
@@ -92,8 +94,8 @@
     }
   }
 
-  /** Formats Telegram accepts as a compressed photo. */
-  const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/bmp"]);
+  /** Formats Telegram accepts as a compressed photo (WebP stickers stay raw). */
+  const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/bmp"]);
   /** Telegram's limit for a photo; larger pictures go as files. */
   const PHOTO_MAX = 10 * 1024 * 1024;
 
@@ -108,9 +110,9 @@
     return (subtype || "FILE").slice(0, 5);
   }
 
-  const pictures = $derived(files.filter((file) => PHOTO_TYPES.has(file.type) && file.size <= PHOTO_MAX));
+  const pictures = $derived(files.filter((file) => isPictureFile(file)));
   let asPhoto = $state(settings.sendImagesCompressed);
-  let caption = $state("");
+  let caption = $state(untrack(() => initialCaption));
   let jpegQuality = $state(Math.max(10, Math.min(100, settings.defaultJpegQuality || 88)));
   let rememberChoice = $state(settings.rememberImageCompression);
   let flipped = $state<Record<number, boolean>>({});
@@ -510,6 +512,7 @@
   const originalPictureBytes = $derived(pictures.reduce((sum, f) => sum + f.size, 0));
 
   function isPictureFile(file: File): boolean {
+    if (file.type === "image/webp" || /\.webp$/i.test(file.name)) return false;
     return PHOTO_TYPES.has(file.type) && file.size <= PHOTO_MAX;
   }
 
@@ -683,14 +686,19 @@
         const mime =
           file.type === "image/png" || file.type === "image/webp" ? "image/png" : "image/jpeg";
         let out: Blob | null = null;
-        if (typeof canvas.toBlob === "function") {
-          out = await new Promise<Blob | null>((resolve) => {
-            try {
-              canvas!.toBlob((blob) => resolve(blob), mime, 0.8);
-            } catch {
-              resolve(null);
-            }
-          });
+        try {
+          if (typeof canvas.toBlob === "function") {
+            out = await new Promise<Blob | null>((resolve) => {
+              try {
+                canvas!.toBlob((blob) => resolve(blob), mime, 0.8);
+              } catch {
+                resolve(null);
+              }
+            });
+          }
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
         }
         publish(out ? URL.createObjectURL(out) : URL.createObjectURL(file), index);
       });
@@ -997,6 +1005,13 @@
       maxlength="1024"
       placeholder="Подпись"
     ></textarea>
+    {#if caption.length > 0}
+      <div
+        class="caption-counter"
+        class:near={caption.length >= 800}
+        class:danger={caption.length >= 960}
+      >{caption.length}/1024</div>
+    {/if}
 
     <div class="actions">
       <button
@@ -1408,6 +1423,23 @@
 
   textarea:focus {
     border-color: var(--accent);
+  }
+
+  .caption-counter {
+    text-align: right;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-variant-numeric: tabular-nums;
+    color: var(--text-dim);
+    margin-top: -4px;
+  }
+
+  .caption-counter.near {
+    color: #f59e0b;
+  }
+
+  .caption-counter.danger {
+    color: var(--danger);
+    font-weight: 600;
   }
 
   .actions {

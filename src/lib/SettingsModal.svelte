@@ -1,102 +1,9 @@
 <script module lang="ts">
-  export const DEVICE_PRESETS = [
-    { id: "default", label: "По умолчанию", deviceModel: "", systemVersion: "", appVersion: "" },
-    {
-      id: "iphone17pm",
-      label: "iPhone 17 Pro Max (iOS 26)",
-      deviceModel: "iPhone 17 Pro Max",
-      systemVersion: "iOS 26.0",
-      appVersion: "11.9",
-    },
-    {
-      id: "iphone16pm",
-      label: "iPhone 16 Pro Max (iOS 18.4)",
-      deviceModel: "iPhone 16 Pro Max",
-      systemVersion: "iOS 18.4",
-      appVersion: "11.9",
-    },
-    {
-      id: "ipadprom4",
-      label: "iPad Pro M4 (iPadOS 18.4)",
-      deviceModel: "iPad Pro (M4)",
-      systemVersion: "iPadOS 18.4",
-      appVersion: "11.9",
-    },
-    {
-      id: "s25u",
-      label: "Samsung Galaxy S25 Ultra (Android 15)",
-      deviceModel: "Samsung Galaxy S25 Ultra",
-      systemVersion: "SDK 35",
-      appVersion: "11.9.0",
-    },
-    {
-      id: "s24u",
-      label: "Samsung Galaxy S24 Ultra (Android 15)",
-      deviceModel: "Samsung Galaxy S24 Ultra",
-      systemVersion: "SDK 35",
-      appVersion: "11.9.0",
-    },
-    {
-      id: "pixel9p",
-      label: "Google Pixel 9 Pro (Android 15)",
-      deviceModel: "Google Pixel 9 Pro",
-      systemVersion: "SDK 35",
-      appVersion: "11.9.0",
-    },
-    {
-      id: "xiaomi15u",
-      label: "Xiaomi 15 Ultra (HyperOS 2)",
-      deviceModel: "Xiaomi 15 Ultra",
-      systemVersion: "SDK 35",
-      appVersion: "11.9.0",
-    },
-    {
-      id: "oneplus13",
-      label: "OnePlus 13 (OxygenOS 15)",
-      deviceModel: "OnePlus 13",
-      systemVersion: "SDK 35",
-      appVersion: "11.9.0",
-    },
-    {
-      id: "nothing3",
-      label: "Nothing Phone (3) (Android 15)",
-      deviceModel: "Nothing Phone (3)",
-      systemVersion: "SDK 35",
-      appVersion: "11.9.0",
-    },
-    {
-      id: "mbpm4",
-      label: "MacBook Pro M4 (macOS 15.4)",
-      deviceModel: "MacBook Pro (M4)",
-      systemVersion: "macOS 15.4",
-      appVersion: "11.9",
-    },
-    {
-      id: "win11",
-      label: "Windows 11 (Telegram Desktop 5.13)",
-      deviceModel: "PC 64bit",
-      systemVersion: "Windows 11",
-      appVersion: "5.13.1",
-    },
-    {
-      id: "linux_arch",
-      label: "Linux Desktop (Arch x86_64)",
-      deviceModel: "PC 64bit",
-      systemVersion: "Linux Arch x86_64",
-      appVersion: "5.13.1",
-    },
-    {
-      id: "steamdeck",
-      label: "Steam Deck (SteamOS)",
-      deviceModel: "Steam Deck",
-      systemVersion: "SteamOS 3.6",
-      appVersion: "5.13.1",
-    },
-  ] as const;
+  export { DEVICE_PRESETS, type SettingsTab } from "./devicePresets";
 </script>
 
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import Avatar from "./Avatar.svelte";
   import Icon from "./Icon.svelte";
   import Logo from "./Logo.svelte";
@@ -104,24 +11,41 @@
   import { floatingWindow } from "./floatingWindow";
   import { holdDescription, type HoldDescriptionPayload } from "./holdDescription";
   import { ICON_PACK_OPTIONS } from "./iconPacks";
-  import { isWindowsDesktop, resolveDesktopIcon } from "./desktopAppearance";
-  import gearIcon from "../../src-tauri/icons/system/32x32.png";
-  import nothingIcon from "../../src-tauri/icons/system/nothing.png";
-  import upixelIcon from "../../src-tauri/icons/system/upixel.png";
-  import { api, formatFileSize, type AppSettings, type Me, type SessionDeviceInfo } from "./ipc";
+  import { desktopIconAsset, isWindowsDesktop } from "./desktopAppearance";
+  import { api, formatFileSize, type AccountInfo, type AppSettings, type Me, type SecurityStatus, type SessionDeviceInfo } from "./ipc";
+  import NetworkSettingsSection from "./NetworkSettingsSection.svelte";
+  import PrivacySecuritySection from "./PrivacySecuritySection.svelte";
+  import TranslationSettingsSection from "./TranslationSettingsSection.svelte";
   import { showToast } from "./notify.svelte";
+  import {
+    clearPanicCode,
+    clearPasscode,
+    getPasscodeState,
+    setPasscode,
+    setPasscodeAutoLock,
+    type AutoLockMinutes,
+    type PasscodeState,
+  } from "./passcode";
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import { sanitizeDisplayLabel } from "./textSanitize";
+  import { buildSettingsDeeplink } from "./settingsDeeplink";
   import NeuralTypingPreview from "./NeuralTypingPreview.svelte";
   import { CUSTOM_NEURAL_PRESET_ID, NEURAL_PRESETS, applyNeuralPreset } from "./neuralTyping";
+  import { formatMaskedPhone, type HidePhoneMode } from "./phoneMask";
   import {
     ATMOSPHERE_OPTIONS,
+    DOUBLE_TAP_INCOMING_OPTIONS,
+    DOUBLE_TAP_OUTGOING_OPTIONS,
     applyTextSize,
     applyVisualSettings,
     bubblePctToPx,
+    exportSettingsJson,
+    importSettingsJson,
     listDensityPctToMetrics,
     listDensityToPct,
     normalizeHexColor,
+    ROUND_VIDEO_SIZES,
+    type RoundVideoSize,
     pctToBubbleRadius,
     pctToListDensity,
     pctToTextSize,
@@ -133,6 +57,8 @@
     type BubbleRadius,
     type ChatHeaderStyle,
     type ChatWeekdayMode,
+    type DoubleTapAction,
+    type DoubleRmbAction,
     type GlassTier,
     type IconTintMode,
     type LinkGuardMode,
@@ -140,27 +66,37 @@
     type NeuralCursorStyle,
     type NeuralGlowColor,
     type OverscrollPreset,
+    type QuickContextActionId,
     type UndoSendMode,
+    DOUBLE_RMB_ACTIONS,
+    QUICK_CONTEXT_ACTION_IDS,
   } from "./settings.svelte";
   import type { Theme } from "./theme";
+  import { NOTIFY_SOUND_PRESETS, playCustomNotifySound, type NotifySoundPreset } from "./notifySound";
+  import {
+    applySettingsPreset,
+    buildSavedMessagesBackupPayload,
+    deleteSettingsPreset,
+    listSettingsPresets,
+    parseSavedMessagesBackupPayload,
+    SAVED_PRESET_TAG,
+    saveSettingsPreset,
+    type SettingsPreset,
+  } from "./settingsPresets";
 
-  const desktopIconImages = { gear: gearIcon, nothing: nothingIcon, upixel: upixelIcon };
 
-  export type SettingsTab =
-    | "privacy"
-    | "appearance"
-    | "interface"
-    | "tools"
-    | "memory"
-    | "account";
+  import { DEVICE_PRESETS, type SettingsTab } from "./devicePresets";
 
   export type SettingKey =
     | "ghostRead"
     | "ghostTyping"
     | "ghostOnline"
+    | "markReadAfterSend"
     | "saveDeleted"
     | "saveTtl"
     | "cacheRemovedChats"
+    | "hideBlockedMessages"
+    | "hideBlockedReplies"
     | "stripTrackingOnOpen"
     | "stripTrackingOnPaste"
     | "dateOfForwardedMsg"
@@ -168,7 +104,14 @@
     | "unlimitedPins"
     | "showSeconds"
     | "lazyAccounts"
-    | "shredBeforeDelete";
+    | "shredBeforeDelete"
+    | "translationKeepMarkdown"
+    | "disableLinkPreviews"
+    | "askBeforeSendingSticker"
+    | "askBeforeSendingGif"
+    | "voiceNoiseSuppression"
+    | "voiceEchoCancellation"
+    | "voiceAutoGain";
 
   const SAVER = [
     {
@@ -352,6 +295,9 @@
   let {
     mode = "settings",
     me,
+    accountSlot = "",
+    accounts = [],
+    initialTab: propInitialTab = "privacy",
     version,
     theme,
     ontoggleTheme,
@@ -371,6 +317,9 @@
     deviceBusy,
     confirmSignOut,
     ontoggleSetting,
+    onsetDownloadBoost,
+    onsetCaptureProtection,
+    onpasscodeChanged,
     ontoggleAutostart,
     onclearMedia,
     onrefreshFilter,
@@ -385,16 +334,23 @@
     onopenGroupMentions,
     onopenCleaner,
     onopenmirror,
+    onopenPlugins,
     onrunautoarchive,
     onrefreshDialogs,
     oncheckSessionDevice,
     scamRegistryCount,
+    securityStatus = null,
     onimportScamRegistry,
     onclearScamRegistry,
+    onprivacyUpdated,
+    onsecurityUpdated,
     onclose,
   }: {
     mode: "settings" | "saver";
     me: Me;
+    accountSlot?: string;
+    accounts?: AccountInfo[];
+    initialTab?: SettingsTab;
     version: string;
     theme: Theme;
     ontoggleTheme: () => void;
@@ -414,6 +370,8 @@
     deviceBusy: boolean;
     confirmSignOut: boolean;
     ontoggleSetting: (key: SettingKey, value: boolean, event?: Event) => void;
+    onsetDownloadBoost?: (level: number) => void;
+    onsetCaptureProtection?: (mode: 0 | 1 | 2) => void;
     ontoggleAutostart: () => void;
     onclearMedia: () => void;
     onrefreshFilter: () => void;
@@ -428,18 +386,68 @@
     onopenGroupMentions: () => void;
     onopenCleaner: () => void;
     onopenmirror?: () => void;
+    onopenPlugins?: () => void;
     onrunautoarchive?: () => Promise<number>;
     onrefreshDialogs: () => void;
     oncheckSessionDevice?: () => Promise<SessionDeviceInfo>;
     scamRegistryCount?: number;
+    securityStatus?: SecurityStatus | null;
     onimportScamRegistry?: (jsonText: string) => Promise<void>;
     onclearScamRegistry?: () => Promise<void>;
+    onpasscodeChanged?: (state: PasscodeState) => void;
+    onprivacyUpdated?: (next: AppSettings) => void;
+    onsecurityUpdated?: (status: SecurityStatus, meta?: { wipedSlots?: string[] }) => void;
     onclose: () => void;
   } = $props();
 
-  // svelte-ignore state_referenced_locally
-  const initialTab: SettingsTab = mode === "saver" ? "memory" : "privacy";
-  let activeTab = $state<SettingsTab>(initialTab);
+  let passcodeState = $state<PasscodeState>(getPasscodeState());
+  let pinDraft = $state("");
+  let panicDraft = $state("");
+  let passcodeBusy = $state(false);
+
+  async function savePinSettings(event: Event) {
+    event.preventDefault();
+    if (passcodeBusy) return;
+    passcodeBusy = true;
+    try {
+      const next = await setPasscode(pinDraft, panicDraft, passcodeState.autoLockMinutes, {
+        keepExistingPanic: passcodeState.hasPanicCode && panicDraft.trim().length === 0,
+      });
+      passcodeState = next;
+      pinDraft = "";
+      panicDraft = "";
+      onpasscodeChanged?.(next);
+      showToast("Код-пароль сохранён", "ok");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      passcodeBusy = false;
+    }
+  }
+
+  function removePinSettings() {
+    const next = clearPasscode();
+    passcodeState = next;
+    pinDraft = "";
+    panicDraft = "";
+    onpasscodeChanged?.(next);
+    showToast("Код-пароль удалён");
+  }
+
+  function removePanicCodeOnly() {
+    const next = clearPanicCode();
+    passcodeState = next;
+    panicDraft = "";
+    onpasscodeChanged?.(next);
+    showToast("Код паники сброшен");
+  }
+
+  let activeTab = $state<SettingsTab>(untrack(() => (mode === "saver" ? "memory" : (propInitialTab ?? "privacy"))));
+  $effect(() => {
+    if (mode !== "saver" && propInitialTab) {
+      activeTab = propInitialTab;
+    }
+  });
   let tabDir = $state<1 | -1>(1);
   let searchQuery = $state("");
   const normalizedQuery = $derived(searchQuery.trim().toLowerCase());
@@ -741,10 +749,152 @@
   }
 
   let phoneRevealed = $state(false);
+  let backupDraft = $state("");
+  let backupFileInput = $state<HTMLInputElement>();
+  let backupStatus = $state("");
+  let includeBackupTheme = $state(true);
   $effect(() => {
     void me.id;
     phoneRevealed = false;
   });
+
+  async function handleExportSettingsBackup() {
+    const json = exportSettingsJson(includeBackupTheme, theme);
+    backupDraft = json;
+    try {
+      await navigator.clipboard?.writeText?.(json);
+      backupStatus = "Настройки экспортированы и скопированы в буфер";
+      showToast("Настройки скопированы", "ok");
+    } catch {
+      backupStatus = "JSON готов ниже для копирования";
+    }
+  }
+
+  function handleImportSettingsBackup(raw = backupDraft) {
+    try {
+      applyBackupTheme(importSettingsJson(raw));
+      backupStatus = "Настройки импортированы";
+      showToast("Настройки импортированы", "ok");
+    } catch (err) {
+      backupStatus = err instanceof Error ? err.message : "Ошибка импорта настроек";
+    }
+  }
+
+  function applyBackupTheme(restored: typeof theme | undefined) {
+    if (restored && restored !== theme) ontoggleTheme();
+  }
+
+  let presets = $state<SettingsPreset[]>(listSettingsPresets());
+  let presetNameDraft = $state("");
+  let savedBackupBusy = $state(false);
+
+  const ROUND_SIZE_LABELS: Record<RoundVideoSize, string> = {
+    default: "240px",
+    large: "320px",
+    xlarge: "400px",
+  };
+
+  const NOTIFY_SOUND_LABELS: Record<NotifySoundPreset, string> = {
+    default: "По умолчанию",
+    chime: "Перезвон",
+    pop: "Поп",
+    bell: "Колокольчик",
+    mute: "Без звука",
+  };
+
+  function handleSavePreset() {
+    try {
+      saveSettingsPreset(presetNameDraft, theme);
+      presets = listSettingsPresets();
+      presetNameDraft = "";
+      showToast("Пресет настроек сохранён", "ok");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Ошибка сохранения пресета", "error");
+    }
+  }
+
+  function handleApplyPreset(id: string) {
+    try {
+      const applied = applySettingsPreset(id, applyBackupTheme);
+      showToast(`Применён пресет «${applied.name}»`, "ok");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Ошибка применения пресета", "error");
+    }
+  }
+
+  function handleDeletePreset(id: string) {
+    presets = deleteSettingsPreset(id);
+    showToast("Пресет удалён", "ok");
+  }
+
+  let modalAlive = true;
+  onDestroy(() => {
+    modalAlive = false;
+  });
+
+  async function handleSavePresetToSavedMessages() {
+    if (savedBackupBusy) return;
+    const targetSlot = accountSlot || String(me.id);
+    const targetMeId = me.id;
+    savedBackupBusy = true;
+    try {
+      const payload = buildSavedMessagesBackupPayload(presetNameDraft || "Kyus", includeBackupTheme, theme);
+      await api.sendMessage(targetMeId, payload, null, targetSlot);
+      if (!modalAlive || (accountSlot && accountSlot !== targetSlot)) return;
+      backupStatus = "Пресет отправлен в «Избранное» (без секретных ключей)";
+      showToast("Пресет сохранён в «Избранное»", "ok");
+    } catch (err) {
+      if (modalAlive) {
+        backupStatus = err instanceof Error ? err.message : "Не удалось сохранить в «Избранное»";
+      }
+    } finally {
+      if (modalAlive) savedBackupBusy = false;
+    }
+  }
+
+  async function handleLoadPresetFromSavedMessages() {
+    if (savedBackupBusy) return;
+    const targetSlot = accountSlot || String(me.id);
+    const targetMeId = me.id;
+    savedBackupBusy = true;
+    try {
+      const found = await api.searchChat(targetMeId, SAVED_PRESET_TAG, targetSlot);
+      if (!modalAlive || (accountSlot && accountSlot !== targetSlot)) return;
+      let parsed: { name: string; json: string } | null = null;
+      for (const m of found) {
+        if (!m.text.includes(SAVED_PRESET_TAG)) continue;
+        try {
+          parsed = parseSavedMessagesBackupPayload(m.text);
+          break;
+        } catch {
+          // Ignore casual messages mentioning the tag and inspect older matches.
+        }
+      }
+      if (!parsed) {
+        backupStatus = "В «Избранном» не найдено сохранённых пресетов Kyus";
+        return;
+      }
+      applyBackupTheme(importSettingsJson(parsed.json));
+      backupStatus = `Загружен пресет «${parsed.name}» из «Избранного»`;
+      showToast(`Пресет «${parsed.name}» восстановлен`, "ok");
+    } catch (err) {
+      if (modalAlive) {
+        backupStatus = err instanceof Error ? err.message : "Не удалось загрузить из «Избранного»";
+      }
+    } finally {
+      if (modalAlive) savedBackupBusy = false;
+    }
+  }
+
+  async function handleImportSettingsFile(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    const raw = await file.text();
+    backupDraft = raw;
+    handleImportSettingsBackup(raw);
+  }
 
   async function copyAccountText(text: string, label: string, event?: MouseEvent) {
     const anchor =
@@ -905,6 +1055,12 @@
   }
 
   const previewBubbleRadius = $derived(`${bubblePctToPx(prefs.bubbleRadiusPct).outer}px`);
+  let doubleTapPreview = $state<"incoming" | "outgoing" | null>(null);
+  const doubleTapPreviewLabel = $derived(
+    doubleTapPreview === "incoming"
+      ? DOUBLE_TAP_INCOMING_OPTIONS.find((opt) => opt.id === prefs.doubleTapIncoming)?.label
+      : DOUBLE_TAP_OUTGOING_OPTIONS.find((opt) => opt.id === prefs.doubleTapOutgoing)?.label,
+  );
 
   // Draggable Crystal Glass Preview Stage state (Appearance tab).
   let stageEl = $state<HTMLDivElement>();
@@ -1008,6 +1164,19 @@
           </button>
         {/if}
       </div>
+      <button
+        type="button"
+        class="hub-deeplink-btn"
+        title="Скопировать ссылку на этот раздел настроек"
+        aria-label="Скопировать ссылку на раздел настроек"
+        use:squish={{ dragPull: true, scale: 0.94 }}
+        onclick={() => {
+          void navigator.clipboard?.writeText(buildSettingsDeeplink(activeTab));
+          showToast("Ссылка на раздел скопирована", "ok");
+        }}
+      >
+        <Icon name="link" size={14} />
+      </button>
       <button
         type="button"
         class="sheet-close-btn"
@@ -1175,6 +1344,18 @@
                         />
                         <span class="os-switch" class:on={privacy?.ghostOnline ?? false} aria-hidden="true"></span>
                       </label>
+                      <label class="pref-row compact">
+                        <span class="pref-copy">
+                          <span class="pref-title">Читать после отправки</span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          class="sr-only-input"
+                          checked={privacy?.markReadAfterSend ?? false}
+                          onchange={(event) => ontoggleSetting("markReadAfterSend", event.currentTarget.checked, event)}
+                        />
+                        <span class="os-switch" class:on={privacy?.markReadAfterSend ?? false} aria-hidden="true"></span>
+                      </label>
                     </div>
 
                     <div class="ghost-subhead">Anti-Delete и безопасное удаление</div>
@@ -1203,6 +1384,62 @@
                         />
                         <span class="os-switch" class:on={privacy?.saveTtl ?? false} aria-hidden="true"></span>
                       </label>
+                      {#if privacy?.saveTtl}
+                        <label class="pref-row compact">
+                          <span class="pref-copy">
+                            <span class="pref-title">Авто-сохранение View-Once в Downloads/Kyus/View Once</span>
+                            <span class="pref-note">Сохраняет входящие исчезающие фото и видео прямо в папку загрузок</span>
+                          </span>
+                          <input
+                            type="checkbox"
+                            class="sr-only-input"
+                            checked={prefs.autoSaveTtlDownloads}
+                            onchange={(event) => {
+                              prefs.autoSaveTtlDownloads = event.currentTarget.checked;
+                              saveSettings();
+                            }}
+                          />
+                          <span class="os-switch" class:on={prefs.autoSaveTtlDownloads} aria-hidden="true"></span>
+                        </label>
+                      {/if}
+                      <label class="pref-row compact">
+                        <span class="pref-copy">
+                          <span class="pref-title">Без задержки уведомлений</span>
+                          <span class="pref-note">Мгновенно показывает системное уведомление при свёрнутом окне</span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          class="sr-only-input"
+                          checked={prefs.zeroNotifyDelay}
+                          onchange={(event) => {
+                            prefs.zeroNotifyDelay = event.currentTarget.checked;
+                            saveSettings();
+                          }}
+                        />
+                        <span class="os-switch" class:on={prefs.zeroNotifyDelay} aria-hidden="true"></span>
+                      </label>
+                      <div class="pref-row compact">
+                        <span class="pref-copy">
+                          <span class="pref-title">Звук уведомлений</span>
+                          <span class="pref-note">Лёгкий встроенный сигнал Web Audio (0 МБ в простое)</span>
+                        </span>
+                        <div class="pref-actions">
+                          <select
+                            class="os-select"
+                            aria-label="Звук уведомлений"
+                            value={prefs.customNotifySound}
+                            onchange={(event) => {
+                              prefs.customNotifySound = event.currentTarget.value as NotifySoundPreset;
+                              saveSettings();
+                              playCustomNotifySound(prefs.customNotifySound);
+                            }}
+                          >
+                            {#each NOTIFY_SOUND_PRESETS as preset (preset)}
+                              <option value={preset}>{NOTIFY_SOUND_LABELS[preset]}</option>
+                            {/each}
+                          </select>
+                        </div>
+                      </div>
                       <label
                         class="pref-row compact"
                         use:holdDescription={{
@@ -1268,6 +1505,40 @@
                     </label>
                   </div>
                 </div>
+              </div>
+            </div>
+            <PrivacySecuritySection
+              {privacy}
+              {accounts}
+              activeSlot={accountSlot}
+              {securityStatus}
+              {onprivacyUpdated}
+              {onsecurityUpdated}
+            />
+            <div class="stage-section">
+              <h3 class="group-title">Заблокированные пользователи</h3>
+              <div class="card-group">
+                <label class="pref-row">
+                  <span class="pref-copy"><span class="pref-title">Скрывать сообщения заблокированных</span></span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={Boolean(privacy?.hideBlockedMessages)}
+                    onchange={(event) => ontoggleSetting("hideBlockedMessages", event.currentTarget.checked, event)}
+                  />
+                  <span class="os-switch" class:on={privacy?.hideBlockedMessages} aria-hidden="true"></span>
+                </label>
+                <label class="pref-row" class:dimmed={!privacy?.hideBlockedMessages}>
+                  <span class="pref-copy"><span class="pref-title">Скрывать ответы заблокированным</span></span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={Boolean(privacy?.hideBlockedMessages && privacy?.hideBlockedReplies)}
+                    disabled={!privacy?.hideBlockedMessages}
+                    onchange={(event) => ontoggleSetting("hideBlockedReplies", event.currentTarget.checked, event)}
+                  />
+                  <span class="os-switch" class:on={privacy?.hideBlockedMessages && privacy?.hideBlockedReplies} aria-hidden="true"></span>
+                </label>
               </div>
             </div>
 
@@ -1570,6 +1841,157 @@
                 {/if}
               </div>
             </div>
+
+            <div class="stage-section">
+              <h3 class="group-title">Конфиденциальность и экран</h3>
+              <div class="card-group">
+                <div
+                  class="pref-row"
+                  use:holdDescription={{
+                    title: "Скрытие номера телефона",
+                    text: "Маскирует ваш номер в меню и чужие номера в профиле (открываются по нажатию).",
+                    onshow: (p) => (heldDesc = p),
+                  }}
+                >
+                  <span class="pref-copy">
+                    <span class="pref-title">Скрытие номера телефона</span>
+                    <span class="pref-note">В меню и панели информации</span>
+                  </span>
+                  <div class="segmented" role="radiogroup" aria-label="Скрытие номера телефона">
+                    {#each [
+                      { id: "off" as HidePhoneMode, label: "Без спойлера" },
+                      { id: "spoiler" as HidePhoneMode, label: "Спойлер" },
+                      { id: "hidden" as HidePhoneMode, label: "Скрыт" },
+                    ] as opt (opt.id)}
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={prefs.hidePhoneMode === opt.id}
+                        class:on={prefs.hidePhoneMode === opt.id}
+                        onclick={() => {
+                          prefs.hidePhoneMode = opt.id;
+                          saveSettings();
+                        }}
+                      >{opt.label}</button>
+                    {/each}
+                  </div>
+                </div>
+                {#if onsetCaptureProtection && isWindowsDesktop()}
+                  {@const captureMode = privacy?.captureProtection ?? 0}
+                  <div
+                    class="pref-row"
+                    use:holdDescription={{
+                      title: "Защита от захвата экрана",
+                      text: "Запрещает скриншоты и запись окна на поддерживаемых системах (Windows 10/11).",
+                      onshow: (p) => (heldDesc = p),
+                    }}
+                  >
+                    <span class="pref-copy">
+                      <span class="pref-title">Защита от захвата экрана</span>
+                      <span class="pref-note">Win32 SetWindowDisplayAffinity</span>
+                    </span>
+                    <div class="segmented" role="radiogroup" aria-label="Защита от захвата экрана">
+                      {#each [
+                        { id: 0 as const, label: "Выкл" },
+                        { id: 1 as const, label: "Чёрный" },
+                        { id: 2 as const, label: "Невидимо" },
+                      ] as opt (opt.id)}
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={captureMode === opt.id}
+                          class:on={captureMode === opt.id}
+                          disabled={privacy === null}
+                          onclick={() => onsetCaptureProtection?.(opt.id)}
+                        >{opt.label}</button>
+                      {/each}
+                    </div>
+                  </div>
+                {/if}
+              </div>
+            </div>
+
+            <div class="stage-section">
+              <h3 class="group-title">Код-пароль приложения</h3>
+              <form class="card-group" onsubmit={savePinSettings}>
+                <div class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">
+                      {passcodeState.enabled ? "Код-пароль включён" : "Код-пароль выключен"}
+                    </span>
+                    <span class="pref-note">
+                      {passcodeState.enabled
+                        ? passcodeState.hasPanicCode
+                          ? "Настроены основной PIN и код паники (Ctrl+Shift+L)"
+                          : "Быстрая блокировка: Ctrl+Shift+L"
+                        : "Хранится в виде PBKDF2-SHA256 хэша (0 таймеров когда выкл.)"}
+                    </span>
+                  </span>
+                  {#if passcodeState.enabled}
+                    <div class="inline-row">
+                      {#if passcodeState.hasPanicCode}
+                        <button type="button" class="ghost" onclick={removePanicCodeOnly}>
+                          Сбросить код паники
+                        </button>
+                      {/if}
+                      <button type="button" class="ghost danger" onclick={removePinSettings}>
+                        Удалить
+                      </button>
+                    </div>
+                  {/if}
+                </div>
+                <div class="pref-grid-2">
+                  <label class="pref-stack">
+                    <span class="pref-title">{passcodeState.enabled ? "Новый PIN" : "PIN (4–32 символа)"}</span>
+                    <input
+                      class="os-input"
+                      type="password"
+                      autocomplete="new-password"
+                      bind:value={pinDraft}
+                      placeholder="••••"
+                    />
+                  </label>
+                  <label class="pref-stack">
+                    <span class="pref-title">Код паники (опц.)</span>
+                    <input
+                      class="os-input"
+                      type="password"
+                      autocomplete="new-password"
+                      bind:value={panicDraft}
+                      placeholder={passcodeState.hasPanicCode ? "Оставить текущий" : "Не задан"}
+                    />
+                  </label>
+                </div>
+                <div class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Автоблокировка при простое</span>
+                  </span>
+                  <div class="inline-row">
+                    <select
+                      class="os-select"
+                      value={String(passcodeState.autoLockMinutes)}
+                      onchange={(e) => {
+                        const mins = Number(e.currentTarget.value) as AutoLockMinutes;
+                        const next = passcodeState.enabled
+                          ? setPasscodeAutoLock(mins)
+                          : { ...passcodeState, autoLockMinutes: mins };
+                        passcodeState = next;
+                        if (passcodeState.enabled) onpasscodeChanged?.(next);
+                      }}
+                    >
+                      <option value="0">Выкл</option>
+                      <option value="1">1 мин</option>
+                      <option value="5">5 мин</option>
+                      <option value="15">15 мин</option>
+                      <option value="60">60 мин</option>
+                    </select>
+                    <button type="submit" class="ghost" disabled={passcodeBusy || pinDraft.trim().length < 4}>
+                      {passcodeBusy ? "…" : passcodeState.enabled ? "Обновить" : "Включить"}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </div>
           {/if}
           {#if isSearching || activeTab === "appearance"}
             <div class="stage-section">
@@ -1764,6 +2186,108 @@
             </div>
 
             <div class="stage-section">
+              <div class="card-group" class:dimmed={!prefs.highQuality}>
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Эффект бликов стекла</span>
+                    <span class="pref-note">Контурные отражения и хроматическая окантовка</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    disabled={!prefs.highQuality}
+                    checked={prefs.glassGlareEnabled}
+                    onchange={(event) => {
+                      prefs.glassGlareEnabled = event.currentTarget.checked;
+                      commitVisual();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.glassGlareEnabled} aria-hidden="true"></span>
+                </label>
+
+                <div class="pref-stack" class:dimmed={!prefs.glassGlareEnabled}>
+                  <div class="range-head">
+                    <label for="glass-glare-pct" class="pref-title">Интенсивность бликов</label>
+                    <span class="text-scale-meta">
+                      <span class="pref-note">{prefs.glassGlareIntensity}%</span>
+                      <button
+                        type="button"
+                        class="ghost compact-reset"
+                        disabled={!prefs.highQuality || !prefs.glassGlareEnabled || prefs.glassGlareIntensity === 78}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
+                        onclick={() => {
+                          prefs.glassGlareIntensity = 78;
+                          commitVisual();
+                        }}
+                      >
+                        Сброс
+                      </button>
+                    </span>
+                  </div>
+                  <div class="range-control-row">
+                    <input
+                      id="glass-glare-pct"
+                      class="os-range"
+                      type="range"
+                      min="0"
+                      max="100"
+                      step="1"
+                      disabled={!prefs.highQuality || !prefs.glassGlareEnabled}
+                      value={prefs.glassGlareIntensity}
+                      oninput={(event) => {
+                        prefs.glassGlareIntensity = Number(event.currentTarget.value);
+                        applyVisualSettings();
+                        saveSettingsDebounced();
+                      }}
+                      onchange={(event) => {
+                        prefs.glassGlareIntensity = Number(event.currentTarget.value);
+                        commitVisual();
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="stage-section">
+              <div class="card-group">
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Стекло в цвет собеседника</span>
+                    <span class="pref-note">Мягкое тонирование шапки, плеера и поля ввода</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.peerTintedGlass}
+                    onchange={(event) => {
+                      prefs.peerTintedGlass = event.currentTarget.checked;
+                      commitVisual();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.peerTintedGlass} aria-hidden="true"></span>
+                </label>
+
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Акцентный фон профиля</span>
+                    <span class="pref-note">Подсветка панели профиля и карточек в цвет аватарки</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.profileAccentBackground}
+                    onchange={(event) => {
+                      prefs.profileAccentBackground = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.profileAccentBackground} aria-hidden="true"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="stage-section">
               <h3 class="group-title">Атмосфера фона</h3>
               <div class="atm-group" role="radiogroup" aria-label="Атмосфера фона">
                 {#each ATMOSPHERE_OPTIONS as atm (atm.id)}
@@ -1910,7 +2434,7 @@
               </div>
               {#if isWindowsDesktop()}
                 <div class="desktop-icon-preview">
-                  <img src={desktopIconImages[resolveDesktopIcon(prefs.iconPack)]} width="22" height="22" alt="" />
+                  <img src={desktopIconAsset(prefs.iconPack)} width="22" height="22" alt="" />
                   <span class="pref-note">Значок Windows</span>
                 </div>
               {/if}
@@ -1962,6 +2486,157 @@
                     </div>
                   </div>
                 </div>
+
+                <div class="pref-stack">
+                  <div class="range-head">
+                    <label for="avatar-radius-pct" class="pref-title">Скругление аватаров</label>
+                    <span class="text-scale-meta">
+                      <span class="pref-note">{prefs.avatarRadiusPct === 50 ? "Круг (50%)" : `${prefs.avatarRadiusPct}%`}</span>
+                      <button
+                        type="button"
+                        class="ghost compact-reset"
+                        disabled={prefs.avatarRadiusPct === 50}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
+                        onclick={() => {
+                          prefs.avatarRadiusPct = 50;
+                          commitVisual();
+                        }}
+                      >
+                        Сброс
+                      </button>
+                    </span>
+                  </div>
+                  <div class="range-control-row">
+                    <span
+                      role="img"
+                      aria-label="Предпросмотр скругления аватара"
+                      style:--avatar-radius={`${prefs.avatarRadiusPct}%`}
+                    >
+                      <Avatar peerId={me.id} photoId={me.photoId} title={me.name} size={40} slot={accountSlot} />
+                    </span>
+                    <input
+                      id="avatar-radius-pct"
+                      class="os-range"
+                      type="range"
+                      min="0"
+                      max="50"
+                      step="1"
+                      value={prefs.avatarRadiusPct}
+                      oninput={(event) => {
+                        prefs.avatarRadiusPct = Number(event.currentTarget.value);
+                        applyVisualSettings();
+                        saveSettingsDebounced();
+                      }}
+                      onchange={() => commitVisual()}
+                    />
+                    <div class="chip-row">
+                      {#each [
+                        { pct: 0, label: "Квадрат" },
+                        { pct: 22, label: "Squircle" },
+                        { pct: 50, label: "Круг" },
+                      ] as opt (opt.pct)}
+                        <button
+                          type="button"
+                          class="chip-pill"
+                          class:on={prefs.avatarRadiusPct === opt.pct}
+                          use:squish={{ dragPull: true, scale: 0.94 }}
+                          onclick={() => {
+                            prefs.avatarRadiusPct = opt.pct;
+                            commitVisual();
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Убрать хвосты пузырей</span></span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.hideBubbleTails}
+                      onchange={(event) => {
+                        prefs.hideBubbleTails = event.currentTarget.checked;
+                        commitVisual();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.hideBubbleTails} aria-hidden="true"></span>
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Карандаш вместо «изменено»</span></span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.replaceEditedWithIcon}
+                      onchange={(event) => {
+                        prefs.replaceEditedWithIcon = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.replaceEditedWithIcon} aria-hidden="true"></span>
+                  </label>
+                </div>
+
+                <label class="pref-row compact">
+                  <span class="pref-copy">
+                    <span class="pref-title">Широкие посты в каналах</span>
+                    <span class="pref-note">Увеличивает максимальную ширину постов и подложек в каналах</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.wideChannelPosts}
+                    onchange={(event) => {
+                      prefs.wideChannelPosts = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.wideChannelPosts} aria-hidden="true"></span>
+                </label>
+                <div class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Размер видеокружков в чате</span>
+                    <span class="pref-note">Чистая CSS-переменная (0 МБ RAM)</span>
+                  </span>
+                  <div class="privacy-presets" role="group" aria-label="Размер кружков">
+                    {#each ROUND_VIDEO_SIZES as sz (sz)}
+                      <button
+                        type="button"
+                        class="preset-chip"
+                        class:on={prefs.roundVideoSize === sz}
+                        aria-pressed={prefs.roundVideoSize === sz}
+                        onclick={() => {
+                          prefs.roundVideoSize = sz;
+                          saveSettings();
+                        }}
+                      >{ROUND_SIZE_LABELS[sz]}</button>
+                    {/each}
+                  </div>
+                </div>
+                <label class="pref-stack">
+                  <span class="pref-row">
+                    <span class="pref-title">Размер стикеров</span>
+                    <span class="pref-note">{prefs.stickerSizePx}px</span>
+                  </span>
+                  <input
+                    type="range"
+                    class="os-range"
+                    min="120"
+                    max="260"
+                    step="4"
+                    value={prefs.stickerSizePx}
+                    oninput={(event) => {
+                      prefs.stickerSizePx = Number(event.currentTarget.value);
+                      applyVisualSettings();
+                      saveSettingsDebounced();
+                    }}
+                  />
+                </label>
               </div>
             </div>
 
@@ -2444,6 +3119,23 @@
                   <span class="layout-title">Сверху</span>
                 </button>
               </div>
+              <div class="card-group" style="margin-top: 8px;">
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Учитывать чаты без звука в счётчиках папок</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.countMutedInFolders}
+                    onchange={(event) => {
+                      prefs.countMutedInFolders = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.countMutedInFolders} aria-hidden="true"></span>
+                </label>
+              </div>
             </div>
 
             <div class="stage-section">
@@ -2563,6 +3255,87 @@
                       }}
                     />
                     <span class="os-switch" class:on={prefs.antiSpamCollapse} aria-hidden="true"></span>
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Умное схлопывание флуда (+N)</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.smartFloodCollapse}
+                      onchange={(event) => {
+                        prefs.smartFloodCollapse = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.smartFloodCollapse} aria-hidden="true"></span>
+                  </label>
+
+                  <div class="pref-stack">
+                    <span class="pref-title">Исключить фильтры (спам / реклама)</span>
+                    <div class="chip-row">
+                      <button
+                        type="button"
+                        class="preset-chip"
+                        class:on={prefs.filterExcludePrivate}
+                        onclick={() => {
+                          prefs.filterExcludePrivate = !prefs.filterExcludePrivate;
+                          saveSettings();
+                        }}
+                      >Личные</button>
+                      <button
+                        type="button"
+                        class="preset-chip"
+                        class:on={prefs.filterExcludeGroups}
+                        onclick={() => {
+                          prefs.filterExcludeGroups = !prefs.filterExcludeGroups;
+                          saveSettings();
+                        }}
+                      >Группы</button>
+                      <button
+                        type="button"
+                        class="preset-chip"
+                        class:on={prefs.filterExcludeChannels}
+                        onclick={() => {
+                          prefs.filterExcludeChannels = !prefs.filterExcludeChannels;
+                          saveSettings();
+                        }}
+                      >Каналы</button>
+                    </div>
+                  </div>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Предпросмотр .txt / .md / кода в чате</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.inlineTextPreview}
+                      onchange={(event) => {
+                        prefs.inlineTextPreview = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.inlineTextPreview} aria-hidden="true"></span>
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Вычисления в поле ввода (2+2=)</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.inlineMathEnabled}
+                      onchange={(event) => {
+                        prefs.inlineMathEnabled = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.inlineMathEnabled} aria-hidden="true"></span>
                   </label>
 
                   <label class="pref-row compact">
@@ -2859,6 +3632,312 @@
                 </label>
               </div>
             </div>
+
+            <div class="stage-section">
+              <h3 class="group-title">Радар упоминаний (Keyword Radar)</h3>
+              <div class="card-group">
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Включить радар пинг-слов</span>
+                    <span class="pref-note">Подсветка сообщений, падежи и защита от подмены букв</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.keywordRadarEnabled}
+                    onchange={(event) => {
+                      prefs.keywordRadarEnabled = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.keywordRadarEnabled} aria-hidden="true"></span>
+                </label>
+
+                <label class="pref-stack">
+                  <span class="pref-title">Слова и фразы (через запятую)</span>
+                  <input
+                    class="os-input"
+                    maxlength="2048"
+                    value={prefs.keywordRadarWords}
+                    placeholder="релиз, дедлайн, срочно"
+                    onchange={(event) => {
+                      prefs.keywordRadarWords = event.currentTarget.value.slice(0, 2048);
+                      saveSettings();
+                    }}
+                  />
+                </label>
+
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Авто-детект моего имени/ника</span></span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.keywordRadarAutoSelf}
+                      onchange={(event) => {
+                        prefs.keywordRadarAutoSelf = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.keywordRadarAutoSelf} aria-hidden="true"></span>
+                  </label>
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Пробивать мьют уведомлений</span></span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.keywordRadarBreakMute}
+                      onchange={(event) => {
+                        prefs.keywordRadarBreakMute = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.keywordRadarBreakMute} aria-hidden="true"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="stage-section">
+              <h3 class="group-title">Контекстное меню и ПКМ</h3>
+              <div class="card-group">
+                <div class="pref-stack">
+                  <span class="pref-title">Быстрые иконки в шапке меню (до 5)</span>
+                  <div class="chip-row">
+                    {#each QUICK_CONTEXT_ACTION_IDS as qId (qId)}
+                      {@const selected = prefs.contextQuickActions.includes(qId)}
+                      <button
+                        type="button"
+                        class="preset-chip"
+                        class:on={selected}
+                        onclick={() => {
+                          if (selected) {
+                            prefs.contextQuickActions = prefs.contextQuickActions.filter((x) => x !== qId);
+                          } else if (prefs.contextQuickActions.length < 5) {
+                            prefs.contextQuickActions = [...prefs.contextQuickActions, qId];
+                          }
+                          saveSettings();
+                        }}
+                      >
+                        {{
+                          reply: "Ответить",
+                          copy: "Копировать",
+                          forward: "Переслать",
+                          pin: "Закрепить",
+                          delete: "Удалить",
+                          edit: "Изменить",
+                          select: "Выделить",
+                        }[qId]}
+                      </button>
+                    {/each}
+                  </div>
+                </div>
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Двойной правый клик (ПКМ) по сообщению</span>
+                  </span>
+                  <select
+                    class="os-select"
+                    value={prefs.doubleRmbAction}
+                    onchange={(event) => {
+                      prefs.doubleRmbAction = event.currentTarget.value as DoubleRmbAction;
+                      saveSettings();
+                    }}
+                  >
+                    {#each DOUBLE_RMB_ACTIONS as act (act)}
+                      <option value={act}>{{
+                        none: "Выкл",
+                        reply: "Ответить",
+                        copy: "Копировать",
+                        forward: "Переслать",
+                        pin: "Закрепить",
+                        delete: "Удалить",
+                        select: "Выделить",
+                      }[act]}</option>
+                    {/each}
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div class="stage-section">
+              <h3 class="group-title">Взаимодействия и текст (Nagram / exteraGram)</h3>
+              <div class="card-group">
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Двойной клик: входящее сообщение</span>
+                  </span>
+                  <select
+                    class="os-select"
+                    value={prefs.doubleTapIncoming}
+                    onchange={(event) => {
+                      prefs.doubleTapIncoming = event.currentTarget.value as DoubleTapAction;
+                      saveSettings();
+                    }}
+                  >
+                    {#each DOUBLE_TAP_INCOMING_OPTIONS as opt (opt.id)}
+                      <option value={opt.id}>{opt.label}</option>
+                    {/each}
+                  </select>
+                </label>
+
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Двойной клик: исходящее сообщение</span>
+                  </span>
+                  <select
+                    class="os-select"
+                    value={prefs.doubleTapOutgoing}
+                    onchange={(event) => {
+                      prefs.doubleTapOutgoing = event.currentTarget.value as DoubleTapAction;
+                      saveSettings();
+                    }}
+                  >
+                    {#each DOUBLE_TAP_OUTGOING_OPTIONS as opt (opt.id)}
+                      <option value={opt.id}>{opt.label}</option>
+                    {/each}
+                  </select>
+                </label>
+
+                <div class="pref-stack">
+                  <span class="pref-note">Дважды нажмите на сообщение, чтобы проверить действие.</span>
+                  <div class="double-tap-preview" class:without-tail={prefs.hideBubbleTails}>
+                    <button
+                      type="button"
+                      class="preview-incoming"
+                      aria-label="Входящее сообщение в предпросмотре"
+                      onclick={(event) => { if (event.detail === 0) doubleTapPreview = "incoming"; }}
+                      ondblclick={() => { doubleTapPreview = "incoming"; }}
+                    >Входящее</button>
+                    <button
+                      type="button"
+                      class="preview-outgoing"
+                      aria-label="Исходящее сообщение в предпросмотре"
+                      onclick={(event) => { if (event.detail === 0) doubleTapPreview = "outgoing"; }}
+                      ondblclick={() => { doubleTapPreview = "outgoing"; }}
+                    >Исходящее</button>
+                  </div>
+                  <span class="pref-note" role="status" aria-label="Действие в предпросмотре">
+                    {doubleTapPreview ? doubleTapPreviewLabel : ""}
+                  </span>
+                </div>
+
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Фильтр Zalgo и краш-символов</span>
+                      <span class="pref-note">Блокирует 𒐫, ﷽, bidi, Zalgo и невидимый флуд</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.zalgoFilter}
+                      onchange={(event) => {
+                        prefs.zalgoFilter = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.zalgoFilter} aria-hidden="true"></span>
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Пауза анимаций при прокрутке</span>
+                      <span class="pref-note">Снижает нагрузку на GPU при быстром скролле</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.pauseAnimationsOnScroll}
+                      onchange={(event) => {
+                        prefs.pauseAnimationsOnScroll = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.pauseAnimationsOnScroll} aria-hidden="true"></span>
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Подсветка синтаксиса кода</span></span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.codeSyntaxHighlight}
+                      onchange={(event) => {
+                        prefs.codeSyntaxHighlight = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.codeSyntaxHighlight} aria-hidden="true"></span>
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Панель статусов (PillStack)</span></span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.showPillStack}
+                      onchange={(event) => {
+                        prefs.showPillStack = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.showPillStack} aria-hidden="true"></span>
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Прятать шапку чата при прокрутке</span>
+                      <span class="pref-note">Сворачивает шапку вверх в компактную плашку</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.collapseHeaderOnScroll}
+                      onchange={(event) => {
+                        prefs.collapseHeaderOnScroll = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.collapseHeaderOnScroll} aria-hidden="true"></span>
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Шкала времени в чатах</span>
+                      <span class="pref-note">Правый ползунок навигации с датами и закрепами</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.chatTimelineScrubber}
+                      onchange={(event) => {
+                        prefs.chatTimelineScrubber = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.chatTimelineScrubber} aria-hidden="true"></span>
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Глушить системные звуки при записи</span>
+                      <span class="pref-note">Приглушает звук Windows на время записи голосовых</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.muteSystemOnRecord}
+                      onchange={(event) => {
+                        prefs.muteSystemOnRecord = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.muteSystemOnRecord} aria-hidden="true"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
           {/if}
           {#if isSearching || activeTab === "tools"}
             <div class="stage-section">
@@ -2896,6 +3975,20 @@
                   disabled={!onopenmirror}
                 >
                   <span class="action-title">Зеркалирование чатов</span>
+                </button>
+                <button
+                  type="button"
+                  class="action-card"
+                  use:squish={{ dragPull: true, scale: 0.94 }}
+                  use:holdDescription={{
+                    title: "Плагины",
+                    text: "Изолированные JS-плагины, права, фильтры и команды композера",
+                    onshow: (p) => (heldDesc = p),
+                  }}
+                  onclick={() => onopenPlugins?.()}
+                  disabled={!onopenPlugins}
+                >
+                  <span class="action-title">Плагины</span>
                 </button>
               </div>
             </div>
@@ -3230,6 +4323,12 @@
                 </div>
               </div>
             </div>
+            <TranslationSettingsSection
+              {privacy}
+              {onprivacyUpdated}
+              ontoggleSetting={(k, v, e) => ontoggleSetting(k as SettingKey, v, e)}
+              onclearCache={() => api.clearTranslationsCache(accountSlot || undefined)}
+            />
           {/if}
           {#if isSearching || activeTab === "memory"}
             <div class="stage-section">
@@ -3327,6 +4426,39 @@
                   />
                   <span class="os-switch" class:on={privacy?.lazyAccounts ?? false} aria-hidden="true"></span>
                 </label>
+
+                {#if onsetDownloadBoost}
+                  {@const boostLevel = privacy?.downloadBoost ?? 0}
+                  <div
+                    class="pref-row"
+                    use:holdDescription={{
+                      title: "Ускорение загрузки и отправки медиа",
+                      text: "Параллельные потоки чанков по 512 КБ (4 / 8 / 12). Буфер держит 2 / 4 / 6 МБ только во время передачи и 0 МБ в простое.",
+                      onshow: (p) => (heldDesc = p),
+                    }}
+                  >
+                    <span class="pref-copy">
+                      <span class="pref-title">Ускорение медиа</span>
+                      <span class="pref-note">Потоки загрузки и отправки</span>
+                    </span>
+                    <div class="segmented" role="radiogroup" aria-label="Ускорение медиа">
+                      {#each [
+                        { id: 0, label: "4×" },
+                        { id: 1, label: "8×" },
+                        { id: 2, label: "12×" },
+                      ] as opt (opt.id)}
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={boostLevel === opt.id}
+                          class:on={boostLevel === opt.id}
+                          disabled={privacy === null}
+                          onclick={() => onsetDownloadBoost?.(opt.id)}
+                        >{opt.label}</button>
+                      {/each}
+                    </div>
+                  </div>
+                {/if}
               </div>
             </div>
 
@@ -3370,6 +4502,13 @@
                   <span class="os-switch" class:on={autostart} aria-hidden="true"></span>
                 </label>
               </div>
+            </div>
+            <div
+              class="stage-section"
+              data-search-notes="сеть прокси socks5 mtproto dd ee fake tls webproxy https wss doh dns vpn ws-proxy tg-ws-proxy ротация авто-выбор загрузка exe скрипты архивы инспектор сети"
+            >
+              <h3 class="group-title">Сеть, Прокси, DoH и Защита загрузок</h3>
+              <NetworkSettingsSection {privacy} onupdated={onprivacyUpdated} />
             </div>
 
             <div class="stage-section">
@@ -3440,7 +4579,7 @@
                         <button
                           type="button"
                           class="account-copy-btn account-phone-btn"
-                          class:blurred={!phoneRevealed}
+                          class:blurred={prefs.hidePhoneMode !== "hidden" && !phoneRevealed}
                           aria-label={phoneRevealed ? "Скопировать номер телефона" : "Показать номер телефона"}
                           title={phoneRevealed ? "Нажмите ещё раз, чтобы скопировать номер" : "Нажмите, чтобы показать номер"}
                           onclick={(e) => {
@@ -3451,7 +4590,7 @@
                             void copyAccountText(`+${me.phone}`, "Номер скопирован", e);
                           }}
                         >
-                          +{me.phone}
+                          {formatMaskedPhone(me.phone, prefs.hidePhoneMode, phoneRevealed)}
                         </button>
                       {/if}
                     </div>
@@ -3562,6 +4701,104 @@
                     {/if}
                   </div>
                 {/if}
+              </div>
+            </div>
+
+            <div class="stage-section">
+              <h3 class="group-title">Резервная копия настроек</h3>
+              <div class="card-group">
+                <label class="pref-row compact">
+                  <span class="pref-copy"><span class="pref-title">Включать оформление в копию</span></span>
+                  <input type="checkbox" class="sr-only-input" bind:checked={includeBackupTheme} />
+                  <span class="os-switch" class:on={includeBackupTheme} aria-hidden="true"></span>
+                </label>
+                <div class="pref-stack">
+                  <span class="pref-note">Экспорт и импорт настроек интерфейса в JSON (API-ключи не включаются).</span>
+                  <div class="pref-actions">
+                    <input
+                      type="file"
+                      accept=".json"
+                      class="sr-only-input"
+                      bind:this={backupFileInput}
+                      onchange={handleImportSettingsFile}
+                    />
+                    <button type="button" class="ghost" use:squish={{ dragPull: true, scale: 0.94 }} onclick={handleExportSettingsBackup}>
+                      Экспортировать JSON
+                    </button>
+                    <button type="button" class="ghost" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => backupFileInput?.click()}>
+                      Загрузить файл…
+                    </button>
+                    <button type="button" class="ghost" disabled={!backupDraft.trim()} use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => handleImportSettingsBackup()}>
+                      Применить JSON
+                    </button>
+                  </div>
+                  <textarea
+                    class="os-input"
+                    rows="3"
+                    placeholder="JSON настроек…"
+                    bind:value={backupDraft}
+                  ></textarea>
+                  {#if backupStatus}
+                    <span class="pref-note">{backupStatus}</span>
+                  {/if}
+                  <div class="pref-actions">
+                    <button
+                      type="button"
+                      class="ghost"
+                      disabled={savedBackupBusy}
+                      use:squish={{ dragPull: true, scale: 0.94 }}
+                      onclick={() => void handleSavePresetToSavedMessages()}
+                    >
+                      Сохранить в «Избранное»
+                    </button>
+                    <button
+                      type="button"
+                      class="ghost"
+                      disabled={savedBackupBusy}
+                      use:squish={{ dragPull: true, scale: 0.94 }}
+                      onclick={() => void handleLoadPresetFromSavedMessages()}
+                    >
+                      Загрузить из «Избранного»
+                    </button>
+                  </div>
+                </div>
+                <div class="pref-stack">
+                  <span class="pref-title">Именованные пресеты настроек</span>
+                  <div class="pref-actions">
+                    <input
+                      type="text"
+                      class="os-input"
+                      placeholder="Название пресета (напр. Работа / Ночь)"
+                      bind:value={presetNameDraft}
+                    />
+                    <button
+                      type="button"
+                      class="ghost"
+                      disabled={!presetNameDraft.trim()}
+                      use:squish={{ dragPull: true, scale: 0.94 }}
+                      onclick={handleSavePreset}
+                    >
+                      Сохранить пресет
+                    </button>
+                  </div>
+                  {#if presets.length > 0}
+                    <div class="pref-stack">
+                      {#each presets as preset (preset.id)}
+                        <div class="pref-row compact">
+                          <span class="pref-title">{preset.name}</span>
+                          <div class="pref-actions">
+                            <button type="button" class="ghost" onclick={() => handleApplyPreset(preset.id)}>
+                              Применить
+                            </button>
+                            <button type="button" class="ghost danger" onclick={() => handleDeletePreset(preset.id)}>
+                              Удалить
+                            </button>
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
               </div>
             </div>
 
@@ -3719,6 +4956,26 @@
   .hub-search-input:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
+  }
+
+  .hub-deeplink-btn {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    border: 1px solid rgb(255 255 255 / 12%);
+    background: rgb(255 255 255 / 6%);
+    color: var(--text-dim);
+    cursor: pointer;
+    flex: none;
+  }
+
+  .hub-deeplink-btn:hover {
+    color: var(--text);
+    background: var(--bg-hover);
   }
 
   .hub-search-clear {
@@ -3967,6 +5224,34 @@
   .range-control-row .os-range {
     flex: 1;
     min-width: 140px;
+  }
+
+  .double-tap-preview {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .double-tap-preview button {
+    padding: 7px 12px;
+    border: 1px solid var(--contour-edge);
+    border-radius: var(--bubble-radius, 18px);
+    background: var(--bubble-in);
+    color: var(--text);
+  }
+
+  .double-tap-preview .preview-outgoing {
+    background: var(--bubble-out);
+    color: var(--bubble-out-text, #fff);
+  }
+
+  .double-tap-preview:not(.without-tail) .preview-incoming {
+    border-bottom-left-radius: var(--bubble-inner-radius, 6px);
+  }
+
+  .double-tap-preview:not(.without-tail) .preview-outgoing {
+    border-bottom-right-radius: var(--bubble-inner-radius, 6px);
   }
 
   .pref-grid-2 {

@@ -75,6 +75,8 @@
   ];
 
   const MAX_THUMB_CONCURRENCY = 4;
+  const MAX_THUMB_CACHE = 120;
+  const MAX_SUBMIT_CONCURRENCY = 2;
   const EAGER_THUMB_COUNT = 24;
   const THUMB_MAX_WIDTH = 220;
 
@@ -100,6 +102,7 @@
 
   let thumbUrls = $state<Record<string, string>>({});
   const trackedUrls = new Set<string>();
+  const thumbOrder: string[] = [];
   const requestedThumbs = new Set<string>();
   const thumbQueue: LocalMediaItem[] = [];
   let activeThumbReads = 0;
@@ -107,6 +110,8 @@
   let scrollDateLabel = $state("");
   let datePillVisible = $state(false);
   let datePillTimer: ReturnType<typeof setTimeout> | null = null;
+  let scrollRaf = 0;
+  let scrollPending = false;
 
   let unmounted = false;
   let loadGen = 0;
@@ -139,6 +144,7 @@
   function clearThumbs() {
     thumbGen += 1;
     thumbQueue.length = 0;
+    thumbOrder.length = 0;
     requestedThumbs.clear();
     for (const url of trackedUrls) {
       URL.revokeObjectURL(url);
@@ -193,17 +199,28 @@
         bitmap = null;
       }
     }
-    if (isStale() || !canvas) return null;
+    if (isStale() || !canvas) {
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      return null;
+    }
     const outMime = mime === "image/png" || mime === "image/webp" ? "image/png" : "image/jpeg";
     let outBlob: Blob | null = null;
-    if (typeof canvas.toBlob === "function") {
-      outBlob = await new Promise<Blob | null>((resolve) => {
-        try {
-          canvas!.toBlob((result) => resolve(result), outMime, 0.78);
-        } catch {
-          resolve(null);
-        }
-      });
+    try {
+      if (typeof canvas.toBlob === "function") {
+        outBlob = await new Promise<Blob | null>((resolve) => {
+          try {
+            canvas!.toBlob((result) => resolve(result), outMime, 0.78);
+          } catch {
+            resolve(null);
+          }
+        });
+      }
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
     }
     if (isStale()) return null;
     return URL.createObjectURL(outBlob ?? blob);
@@ -226,7 +243,20 @@
             return;
           }
           trackedUrls.add(url);
-          thumbUrls = { ...thumbUrls, [next.path]: url };
+          const nextMap = { ...thumbUrls, [next.path]: url };
+          thumbOrder.push(next.path);
+          while (thumbOrder.length > MAX_THUMB_CACHE) {
+            const evictPath = thumbOrder.shift()!;
+            if (evictPath === next.path) continue;
+            const oldUrl = nextMap[evictPath];
+            if (oldUrl) {
+              URL.revokeObjectURL(oldUrl);
+              trackedUrls.delete(oldUrl);
+              delete nextMap[evictPath];
+            }
+            requestedThumbs.delete(evictPath);
+          }
+          thumbUrls = nextMap;
         } catch {
           // Keep tile fallback icon when thumbnail bytes cannot be read.
         } finally {
@@ -428,15 +458,21 @@
     submitting = true;
     submitError = "";
     try {
-      const files = await Promise.all(
-        targets.map(async (item) => {
+      const files = new Array<File>(targets.length);
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < targets.length) {
+          const idx = cursor++;
+          const item = targets[idx];
           const buf = await api.readLocalMediaBytes(item.path);
-          return new File([buf], item.name, {
+          files[idx] = new File([buf], item.name, {
             type: item.mime || "application/octet-stream",
             lastModified: item.modifiedMs || Date.now(),
           });
-        }),
-      );
+        }
+      };
+      const workerCount = Math.min(MAX_SUBMIT_CONCURRENCY, targets.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
       if (unmounted) return;
       onpick(files);
     } catch (err) {
@@ -447,7 +483,7 @@
     }
   }
 
-  function onGridScroll() {
+  function updateDatePillOnScroll() {
     if (!settings.photoPickerDatePill || !gridViewport || items.length === 0) return;
 
     const viewportRect = gridViewport.getBoundingClientRect();
@@ -487,6 +523,22 @@
       datePillVisible = false;
       datePillTimer = null;
     }, 1100);
+  }
+
+  function onGridScroll() {
+    if (!settings.photoPickerDatePill || !gridViewport || items.length === 0) return;
+    if (!scrollRaf) {
+      updateDatePillOnScroll();
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        if (!unmounted && scrollPending) {
+          scrollPending = false;
+          updateDatePillOnScroll();
+        }
+      });
+    } else {
+      scrollPending = true;
+    }
   }
 
   function trapTab(event: KeyboardEvent) {
@@ -531,6 +583,10 @@
     return () => {
       unmounted = true;
       loadGen += 1;
+      if (scrollRaf) {
+        cancelAnimationFrame(scrollRaf);
+        scrollRaf = 0;
+      }
       clearDatePillTimer();
       disconnectObserver();
       clearThumbs();
@@ -1108,6 +1164,8 @@
     align-items: center;
     justify-content: center;
     transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 110px;
   }
 
   .pp-tile:hover {

@@ -3,6 +3,7 @@
   import { dialogTitle, type AccountInfo, type Dialog, type Folder } from "./ipc";
   import { createPillSpring, squish } from "./liquidGlass";
   import { floatingWindow } from "./floatingWindow";
+  import { loadRecentChatIds, prioritizeRecentChats } from "./recentChats";
   import type { Theme } from "./theme";
   import Avatar from "./Avatar.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
@@ -43,6 +44,15 @@
         subtitle?: string;
         dialog: Dialog;
         run: () => void;
+      }
+    | {
+        key: string;
+        section: "settings";
+        label: string;
+        subtitle?: string;
+        keywords?: string[];
+        icon: IconName;
+        run: () => void;
       };
 
   let {
@@ -60,6 +70,8 @@
     onopencontacts,
     onopencleaner,
     ontoggletheme,
+    onopenplugins,
+    onopenfeed,
   }: {
     dialogs: Dialog[];
     folders: Folder[];
@@ -71,10 +83,12 @@
     onselectfolder: (id: number | null) => void;
     onswitchaccount: (account: AccountInfo) => void;
     onopensaved: () => void;
-    onopensettings: () => void;
+    onopensettings: (tab?: string) => void;
     onopencontacts: () => void;
     onopencleaner: () => void;
     ontoggletheme: () => void;
+    onopenplugins?: () => void;
+    onopenfeed?: () => void;
   } = $props();
 
   const DIALOG_LIMIT = 30;
@@ -83,7 +97,74 @@
     folders: "Папки",
     accounts: "Аккаунты",
     commands: "Команды",
+    settings: "Настройки",
   };
+
+  const SETTINGS_CATALOG: Array<{
+    id: string;
+    tab: string;
+    label: string;
+    subtitle: string;
+    keywords: string[];
+    icon: IconName;
+  }> = [
+    {
+      id: "ghost",
+      tab: "privacy",
+      label: "Ghost Мод и поаккаунтная приватность",
+      subtitle: "Приватность · AyuGhost, markReadAfterSend",
+      keywords: ["ghost", "призрак", "невидимка", "прочтение", "anti-delete"],
+      icon: "ghost",
+    },
+    {
+      id: "hidden-pin",
+      tab: "privacy",
+      label: "Скрытые аккаунты и Rust Panic PIN",
+      subtitle: "Приватность · PBKDF2 PIN, маскировка слотов",
+      keywords: ["pin", "panic", "скрытые", "пароль", "безопасность"],
+      icon: "shield",
+    },
+    {
+      id: "network",
+      tab: "memory",
+      label: "TG WS-Proxy, WebProxy, MTProto и DoH",
+      subtitle: "Память и сеть · Мульти-прокси, VPN bypass, Network Inspector",
+      keywords: ["proxy", "прокси", "ws", "doh", "dns", "mtproto", "webproxy", "inspector"],
+      icon: "wrench",
+    },
+    {
+      id: "translate",
+      tab: "tools",
+      label: "Переводчик сообщений и LLM (OpenAI / Gemini)",
+      subtitle: "Инструменты · Google, DeepL, ротация ключей, сущности",
+      keywords: ["translate", "перевод", "llm", "openai", "gemini", "groq", "deepl"],
+      icon: "sparkle",
+    },
+    {
+      id: "voice-media",
+      tab: "tools",
+      label: "Голосовые (шумоподавление, битрейт) и медиа",
+      subtitle: "Инструменты · Превью ссылок, подтверждение стикеров/GIF",
+      keywords: ["voice", "голос", "opus", "шумоподавление", "ссылки", "стикер", "gif"],
+      icon: "mic",
+    },
+    {
+      id: "appearance",
+      tab: "appearance",
+      label: "Оформление, цвета и тема",
+      subtitle: "Внешний вид и палитры",
+      keywords: ["тема", "обои", "шрифт", "glass", "оформление"],
+      icon: "sun",
+    },
+    {
+      id: "interface",
+      tab: "interface",
+      label: "Интерфейс, папки и плотность списка",
+      subtitle: "Папки, поиск, навигация",
+      keywords: ["папки", "интерфейс", "список", "компактный"],
+      icon: "layout",
+    },
+  ];
 
   let query = $state("");
   let activeIndex = $state(0);
@@ -190,6 +271,32 @@
       icon: theme === "dark" ? "sun" : "moon",
       run: () => runAction(ontoggletheme),
     },
+    ...(onopenplugins
+      ? [
+          {
+            key: "cmd:plugins",
+            section: "commands" as const,
+            label: "Плагины",
+            subtitle: "Управление расширениями и песочницей",
+            keywords: ["plugins", "расширения"],
+            icon: "command" as const,
+            run: () => runAction(onopenplugins),
+          },
+        ]
+      : []),
+    ...(onopenfeed
+      ? [
+          {
+            key: "cmd:feed",
+            section: "commands" as const,
+            label: "Лента каналов",
+            subtitle: "Свежие посты из всех каналов",
+            keywords: ["feed", "каналы", "лента"],
+            icon: "sparkle" as const,
+            run: () => runAction(onopenfeed),
+          },
+        ]
+      : []),
   ]);
 
   const folderItems = $derived.by<Array<Extract<QuickSwitcherItem, { section: "folders" }>>>(() => [
@@ -213,9 +320,10 @@
 
   const results = $derived.by<QuickSwitcherItem[]>(() => {
     const needle = query.trim().toLocaleLowerCase();
+    const orderedDialogs = needle ? dialogs : prioritizeRecentChats(dialogs, loadRecentChatIds(activeSlot));
 
     const matchedDialogs: Array<{ score: number; item: QuickSwitcherItem }> = [];
-    for (const dialog of dialogs) {
+    for (const dialog of orderedDialogs) {
       const title = dialogTitle(dialog);
       const username = (dialog as Dialog & { username?: string | null }).username;
       const usernameHandle = username
@@ -280,8 +388,26 @@
       }
     }
 
+    const matchedSettings = needle
+      ? SETTINGS_CATALOG.map((entry) => ({
+          entry,
+          score: bestFieldScore([entry.label, entry.subtitle, ...entry.keywords], needle),
+        }))
+          .filter((hit) => hit.score >= 500)
+          .sort((a, b) => b.score - a.score)
+          .map<QuickSwitcherItem>(({ entry }) => ({
+            key: `setting:${entry.id}`,
+            section: "settings",
+            label: entry.label,
+            subtitle: entry.subtitle,
+            keywords: entry.keywords,
+            icon: entry.icon,
+            run: () => runAction(() => onopensettings(entry.tab)),
+          }))
+      : [];
+
     return needle
-      ? [...topDialogs, ...matchedFolders, ...matchedAccounts, ...matchedCommands]
+      ? [...topDialogs, ...matchedFolders, ...matchedAccounts, ...matchedCommands, ...matchedSettings]
       : [...matchedCommands, ...matchedFolders, ...matchedAccounts, ...topDialogs];
   });
 

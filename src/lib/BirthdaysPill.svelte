@@ -9,6 +9,7 @@
     type UpcomingBirthday,
   } from "./birthdays";
   import { upcomingBirthdays } from "./ipc";
+  import { sanitizeDisplayLabel } from "./textSanitize";
   import { squish } from "./liquidGlass";
   import { layerAboveBirthdaysOpen, trapFocusInContainer } from "./overlay";
   import { settings } from "./settings.svelte";
@@ -190,7 +191,7 @@
                 >
                   <Avatar peerId={person.peerId} photoId={person.photoId} title={person.name} size={32} />
                   <span class="bday-info">
-                    <span class="bday-name">{person.name}</span>
+                    <span class="bday-name">{sanitizeDisplayLabel(person.name)}</span>
                     {#if subtitle}
                       <span class="bday-age">{subtitle}</span>
                     {/if}

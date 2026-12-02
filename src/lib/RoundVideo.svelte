@@ -1,24 +1,27 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import type { RoundWindowCommand, RoundWindowSession } from "./generated-types";
   import {
+    acquireMessageFileUrl,
     api,
     deletedMediaUrl,
-    messageFileUrl,
     messageImageUrl,
     formatDuration,
+    getCurrentAccountSlot,
     type Message,
   } from "./ipc";
   import { skipsPosterFetch } from "./mediaPoster";
+  import { allowMessageCacheLoad, messageCacheState } from "./messageMediaCache.svelte";
   import { roundPlayback, type RoundSession } from "./roundPlayback.svelte";
   import { settings } from "./settings.svelte";
+  import { sanitizeDisplayLabel } from "./textSanitize";
   import { observeInViewport, pageVisible } from "./viewport.svelte";
   import Icon from "./Icon.svelte";
 
   type RoundApiExt = {
     roundWindowOpen?: (scale?: number | null, session?: RoundWindowSession | null) => Promise<void>;
-    roundWindowUpdate?: (session?: RoundWindowSession | null, scale?: number | null) => Promise<void>;
+    roundWindowUpdate?: (scale?: number | null, session?: RoundWindowSession | null) => Promise<void>;
     roundWindowClose?: () => Promise<void>;
   };
 
@@ -46,8 +49,16 @@
   let position = $state(0);
   let duration = $state(0);
   let inPip = $state(false);
+  let fileHandle: { promise: Promise<string>; release: () => void } | null = null;
+  function releaseFileHandle() {
+    fileHandle?.release();
+    fileHandle = null;
+  }
 
   const preserved = $derived(message.deleted && !!message.mediaPath);
+  const cacheSlot = $derived(slot ?? getCurrentAccountSlot());
+  const cacheState = $derived(preserved ? null : messageCacheState(cacheSlot, message.peerId, message.id));
+  let loadSeq = 0;
   const allowSession = $derived(!message.ephemeral && !message.deleted);
   const canPip = $derived(
     Boolean(
@@ -89,7 +100,7 @@
 
   function updateRoundWindow(session: RoundWindowSession, scale: number): Promise<void> {
     const fn = (api as unknown as RoundApiExt).roundWindowUpdate;
-    return fn ? fn(session, scale) : invoke<void>("round_window_update", { session, scale });
+    return fn ? fn(scale, session) : invoke<void>("round_window_update", { scale, session });
   }
 
   function closeRoundWindow(): Promise<void> {
@@ -109,7 +120,7 @@
       messageId: message.id,
       slot: slot ?? null,
       src,
-      title: message.senderName || "Видеосообщение",
+      title: sanitizeDisplayLabel(message.senderName) || "Видеосообщение",
       playing: isPlaying,
       muted,
       positionSec: pos,
@@ -289,7 +300,7 @@
   // Poster (thumbnail) loads lazily near the viewport; a preserved video file
   // is not worth fetching just to draw a poster (the viewer loads it on play).
   $effect(() => {
-    if (!box || skipsPosterFetch(message)) return;
+    if (!box || cacheState || skipsPosterFetch(message)) return;
     const el = box;
     let current = true;
     const load = () => {
@@ -318,6 +329,28 @@
     el.load();
   }
 
+  $effect(() => {
+    if (cacheState !== "evicted") return;
+    untrack(() => {
+      loadSeq += 1;
+      releaseFileHandle();
+      exitBrowserPip(video);
+      releaseVideo(video);
+      poster = null;
+      src = null;
+      loading = false;
+      error = "";
+      playing = false;
+      position = 0;
+      duration = 0;
+      const session = roundPlayback.session;
+      if (matchesSession(session)) {
+        roundPlayback.clearSession("close");
+        if (session.owner === "floating") void closeRoundWindow().catch(() => {});
+      }
+    });
+  });
+
   function videoLifecycle(node: HTMLVideoElement) {
     return {
       destroy() {
@@ -334,6 +367,7 @@
     const stopFar = observeInViewport(el, "600px", (entry) => {
       withinFar = entry.isIntersecting;
       if (!entry.isIntersecting && !inPip && !isFloatingOwner()) {
+        releaseFileHandle();
         releaseVideo(video);
         src = null;
         playing = false;
@@ -375,8 +409,18 @@
       prevIdentity = nextIdentity;
     } else if (nextIdentity !== prevIdentity) {
       prevIdentity = nextIdentity;
+      loadSeq += 1;
       registeredInController = false;
       exitBrowserPip(video);
+      releaseFileHandle();
+      releaseVideo(video);
+      poster = null;
+      src = null;
+      loading = false;
+      error = "";
+      playing = false;
+      position = 0;
+      duration = 0;
     }
     if (isDeleted || isEphemeral) {
       exitBrowserPip(video);
@@ -426,9 +470,10 @@
     }
   });
 
-  // Window focus/blur & visibilitychange listeners for floating round handoff.
+  // Window focus/blur & visibilitychange listeners — attach only for the active, playing, or floating round.
   $effect(() => {
     if (typeof window === "undefined") return;
+    if (!allowSession || (!active && !playing && !isFloatingOwner())) return;
     const onBlur = () => {
       if (allowSession && settings.floatingRoundVideo && playing && src && !inPip) {
         void initiateFloatingHandoff();
@@ -458,9 +503,10 @@
     };
   });
 
-  // Listen to commands emitted from the floating "round-pip" window.
+  // Listen to commands emitted from the floating "round-pip" window (only when active/playing/floating).
   $effect(() => {
     if (typeof window === "undefined" || !allowSession) return;
+    if (!active && !playing && !isFloatingOwner()) return;
     let cancelled = false;
     let unlisten: (() => void) | null = null;
     import("@tauri-apps/api/event")
@@ -556,6 +602,8 @@
 
   onDestroy(() => {
     destroyed = true;
+    loadSeq += 1;
+    releaseFileHandle();
     exitBrowserPip(video);
     releaseVideo(video);
     if (matchesSession(roundPlayback.session)) {
@@ -567,6 +615,7 @@
   });
 
   async function start() {
+    if (!preserved && !allowMessageCacheLoad(cacheSlot, message.peerId, message.id)) return;
     onstart?.();
     if (src) {
       video?.play().catch(() => {});
@@ -577,16 +626,29 @@
     error = "";
     const reqPeer = message.peerId;
     const reqId = message.id;
+    const seq = ++loadSeq;
     try {
-      const resolved = preserved
-        ? await deletedMediaUrl(reqPeer, reqId, slot)
-        : await messageFileUrl(reqPeer, reqId, undefined, slot);
-      if (destroyed || !withinFar || message.peerId !== reqPeer || message.id !== reqId) return;
+      let resolved: string;
+      if (preserved) {
+        resolved = await deletedMediaUrl(reqPeer, reqId, slot);
+      } else {
+        releaseFileHandle();
+        const handle = acquireMessageFileUrl(reqPeer, reqId, undefined, slot, true);
+        fileHandle = handle;
+        resolved = await handle.promise;
+      }
+      if (seq !== loadSeq) return;
+      if (destroyed || !withinFar || message.peerId !== reqPeer || message.id !== reqId) {
+        releaseFileHandle();
+        return;
+      }
       src = resolved;
     } catch {
+      if (seq !== loadSeq) return;
+      releaseFileHandle();
       if (!destroyed) error = "Не удалось загрузить";
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 
@@ -777,7 +839,7 @@
 <style>
   .round-wrap {
     position: relative;
-    width: min(240px, 58vw);
+    width: min(var(--round-size, 240px), 74vw);
   }
 
   .round-player {
