@@ -1,5 +1,5 @@
 <script lang="ts" generics="T">
-  import { onDestroy, type Snippet } from "svelte";
+  import { onDestroy, untrack, type Snippet } from "svelte";
   import { overscroll } from "./liquidGlass";
 
   // Fixed-height rows: only the rows in view (plus a small margin) exist in
@@ -25,12 +25,16 @@
   let scrollTop = $state(0);
   let height = $state(0);
 
+  const totalHeight = $derived(items.length * rowHeight);
+  const effectiveScrollTop = $derived(
+    Math.max(0, Math.min(scrollTop, Math.max(0, totalHeight - height))),
+  );
   const first = $derived(
-    rowHeight > 0 ? Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN) : 0,
+    rowHeight > 0 ? Math.max(0, Math.floor(effectiveScrollTop / rowHeight) - OVERSCAN) : 0,
   );
   const last = $derived(
     rowHeight > 0
-      ? Math.min(items.length, Math.ceil((scrollTop + height) / rowHeight) + OVERSCAN)
+      ? Math.min(items.length, Math.ceil((effectiveScrollTop + height) / rowHeight) + OVERSCAN)
       : items.length,
   );
   const visible = $derived(items.slice(first, last));
@@ -54,7 +58,9 @@
 
   // Fires on scroll and also when a short list does not fill the viewport.
   $effect(() => {
-    if (height > 0 && last >= items.length - OVERSCAN) onend?.();
+    if (height > 0 && last >= items.length - OVERSCAN) {
+      untrack(() => onend?.());
+    }
   });
 
   let scrollRaf = 0;
@@ -95,7 +101,7 @@
   bind:this={viewport}
   onscroll={scheduleScroll}
 >
-  <div class="spacer" use:overscroll={{ scroller: viewport }} style:height="{items.length * rowHeight}px">
+  <div class="spacer" use:overscroll={{ scroller: viewport }} style:height="{totalHeight}px">
     <div class="rows" class:scrolling={isScrolling} style:transform="translateY({first * rowHeight}px)">
       {#each visible as item (key(item))}
         <div class="row" style:height="{rowHeight}px">{@render row(item)}</div>

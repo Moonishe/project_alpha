@@ -126,7 +126,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    border-radius: 50%;
+    border-radius: var(--avatar-radius, 50%);
     overflow: hidden;
     color: #fff;
     font-weight: 600;

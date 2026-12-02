@@ -28,11 +28,12 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import {
+    acquireMessageFileUrl,
     acquireSharedSizedImage,
     deletedMediaUrl,
     formatDuration,
+    getCurrentAccountSlot,
     invalidateMessageMedia,
-    messageFileUrl,
     messageImageUrl,
     sizedImageUrl,
     stickerContentKey,
@@ -43,6 +44,7 @@
     type SizedAvatar,
   } from "./ipc";
   import { settings } from "./settings.svelte";
+  import { allowMessageCacheLoad, messageCacheState } from "./messageMediaCache.svelte";
   import { strippedBytes, strippedToJpegUrl } from "./stripped";
   import { skipsPosterFetch } from "./mediaPoster";
   import { observeInViewport, pageVisible } from "./viewport.svelte";
@@ -61,7 +63,7 @@
     slot?: string;
     /** Optional max width cap (e.g., compact media grids) to avoid oversized decode. */
     targetWidth?: number;
-    onopen?: (src: string) => void;
+    onopen?: (src: string, resumeAt?: number) => void;
   } = $props();
 
   let box = $state<HTMLElement>();
@@ -74,6 +76,10 @@
   let hadMediaPath = false;
   let sharedHandle: SizedAvatar | null = null;
   let assetRetryCount = 0;
+  const cacheSlot = $derived(slot ?? getCurrentAccountSlot());
+  const cacheState = $derived(message.deleted && message.mediaPath
+    ? null
+    : messageCacheState(cacheSlot, message.peerId, message.id));
 
   function releaseVideo(el: HTMLVideoElement | undefined) {
     if (!el) return;
@@ -112,6 +118,18 @@
       failed = true;
     }
   }
+
+  $effect(() => {
+    if (cacheState !== "evicted") return;
+    untrack(() => {
+      releaseSrc();
+      releaseVideo(video);
+      loopSrc = null;
+      failed = false;
+      assetRetryCount = 0;
+      asked = false;
+    });
+  });
 
   $effect(() => {
     const identity = `${message.peerId}:${message.id}`;
@@ -154,7 +172,7 @@
   let placeholder = $state<string | null>(null);
   $effect(() => {
     placeholder = null;
-    if (!message.stripped) return;
+    if (cacheState === "evicted" || !message.stripped) return;
     const bytes = strippedBytes(message.stripped);
     if (!bytes) return;
     const url = strippedToJpegUrl(bytes);
@@ -182,7 +200,7 @@
 
   $effect(() => {
     void retry;
-    if (!loops) {
+    if (!loops || cacheState) {
       // Disabling autoplay must also release the already playing element.
       visible = false;
       hasLoopSlot = false;
@@ -196,6 +214,11 @@
     const loopToken = Symbol("loop");
     let current = true;
     let pending = false;
+    let fileHandle: { promise: Promise<string>; release: () => void } | null = null;
+    const releaseLoopFile = () => {
+      fileHandle?.release();
+      fileHandle = null;
+    };
 
     const load = () => {
       if (loopSrc || pending || !hasLoopSlot) return;
@@ -221,7 +244,10 @@
           },
         );
       } else {
-        messageFileUrl(peerId, id, undefined, slot).then(
+        releaseLoopFile();
+        const handle = acquireMessageFileUrl(peerId, id, undefined, slot, true);
+        fileHandle = handle;
+        handle.promise.then(
           (url) => {
             pending = false;
             if (current && visible && hasLoopSlot) loopSrc = url;
@@ -259,6 +285,7 @@
     const stopFar = observeInViewport(el, "300px", (entry) => {
       if (!entry.isIntersecting) {
         hasLoopSlot = false;
+        releaseLoopFile();
         releaseVideo(video);
         loopSrc = null;
         releaseLoopSlot(loopToken, onGrant);
@@ -273,6 +300,7 @@
     return () => {
       current = false;
       hasLoopSlot = false;
+      releaseLoopFile();
       releaseLoopSlot(loopToken, onGrant);
       stopNear();
       stopFar();
@@ -289,7 +317,7 @@
   let asked = $state(false);
   let retry = $state(0);
   let nearViewport = false;
-  const wanted = $derived(settings.autoloadImages || asked);
+  const wanted = $derived(!cacheState && (settings.autoloadImages || asked));
 
   // Download only when the picture scrolls near the viewport, and release it
   // again well off-screen so a long scrollback does not retain every decoded
@@ -352,7 +380,10 @@
               // Apply only while still within the load margin: a far-release that
               // fired while the fetch was in flight must not leave the bubble
               // disabled with a src that then gets cleared again.
-              if (current && generation === retry && nearState) src = url;
+              if (current && generation === retry && nearState) {
+                releaseSrc();
+                src = url;
+              }
               // A late re-encode (unmount, far-release, row replacement) produced
               // a blob URL nobody will ever display or revoke — release it here.
               // Asset URLs fall through: they belong to the shared ipc cache.
@@ -426,8 +457,23 @@
   bind:this={box}
   style:aspect-ratio={cover ? undefined : `${message.imageW || 320} / ${message.imageH || 240}`}
   style:width={cover ? undefined : `${width}px`}
-  disabled={wanted && !failed && !onopen && !src && !playable}
+  disabled={cacheState === "pending" || (wanted && !failed && !onopen && !src && !playable)}
   onclick={() => {
+    if (cacheState) {
+      if (!allowMessageCacheLoad(cacheSlot, message.peerId, message.id)) return;
+      asked = true;
+      if (playable) onopen?.("");
+      return;
+    }
+    // The preview may have been released while scrolled away. Capture only
+    // the video mounted for this GIF at the instant the viewer is opened.
+    if (onopen && message.kind === "gif" && loops && hasLoopSlot && video?.isConnected) {
+      const time = video.currentTime;
+      const thumbnail = originalSrc ?? src ?? "";
+      if (Number.isFinite(time) && time > 0) onopen(thumbnail, time);
+      else onopen(thumbnail);
+      return;
+    }
     if (failed) {
       // A failed preview no longer blocks opening: a playable file opens in the
       // viewer (which fetches it itself); a photo retries its thumbnail in place.

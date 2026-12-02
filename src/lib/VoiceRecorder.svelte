@@ -12,10 +12,16 @@
   let {
     onsend,
     oncancel,
+    noiseSuppression = true,
+    echoCancellation = true,
+    autoGainControl = true,
   }: {
     /** The user wants the accumulated recording sent. */
     onsend: (blob: Blob) => void;
     oncancel: () => void;
+    noiseSuppression?: boolean;
+    echoCancellation?: boolean;
+    autoGainControl?: boolean;
   } = $props();
 
   /** Telegram cuts a voice note at 10 minutes; stop there on our own. */
@@ -108,7 +114,12 @@
   async function start() {
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+        audio: {
+          echoCancellation,
+          noiseSuppression,
+          autoGainControl,
+          channelCount: 1,
+        },
       });
     } catch (err) {
       if (disposed) return;
@@ -162,6 +173,7 @@
       if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
         audio = new AudioContext();
         const node = audio.createAnalyser();
+        node.fftSize = 256;
         audio.createMediaStreamSource(stream).connect(node);
         analyser = node;
         const data = new Uint8Array(node.fftSize);
@@ -169,7 +181,14 @@
           typeof node.getByteFrequencyData === "function"
             ? new Uint8Array(node.frequencyBinCount)
             : null;
+        let lastPulseMs = 0;
         const pulse = () => {
+          const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+          if (lastPulseMs !== 0 && nowMs - lastPulseMs < 45) {
+            frame = requestAnimationFrame(pulse);
+            return;
+          }
+          lastPulseMs = nowMs;
           node.getByteTimeDomainData(data);
           // RMS of the signal (its 0..255 bytes centered at 128) as 0..1.
           let sum = 0;
@@ -178,8 +197,6 @@
             sum += centered * centered;
           }
           level = Math.min(1, Math.sqrt(sum / data.length) / 64);
-
-          const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
           if (freq) {
             node.getByteFrequencyData(freq);
             const usable = Math.max(WAVE_BARS, Math.floor(freq.length * 0.25));

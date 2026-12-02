@@ -1,0 +1,133 @@
+<script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
+  import { onMount } from "svelte";
+  import { accountJobIsCurrent, describeError, errorCode, startAccountJob } from "./ipc";
+  import { showToast } from "./notify.svelte";
+  import { trapFocusInContainer } from "./overlay";
+  import { sanitizeDisplayLabel } from "./textSanitize";
+  import Icon from "./Icon.svelte";
+
+  let { slot, recipientId, recipientName, onclose }: {
+    slot: string;
+    recipientId: number;
+    recipientName: string;
+    onclose: () => void;
+  } = $props();
+
+  type Quote = { token: string; slug: string; stars: string; expiresInSeconds: number };
+  let giftLink = $state("");
+  let comment = $state("");
+  let quote = $state<Quote | null>(null);
+  let expiresAt = 0;
+  let busy = $state(false);
+  let uncertain = $state(false);
+  let error = $state("");
+  let panel = $state<HTMLElement>();
+  let field = $state<HTMLInputElement>();
+  let changed = false;
+
+  onMount(() => { field?.focus(); return () => { changed = true; }; });
+
+  async function getQuote(event: SubmitEvent) {
+    event.preventDefault();
+    if (busy || uncertain || !giftLink.trim()) return;
+    const job = startAccountJob(slot);
+    if (!accountJobIsCurrent(job)) return;
+    busy = true;
+    error = "";
+    try {
+      const current = await invoke<Quote>("quote_signed_gift", { slot, recipientId, giftLink, comment });
+      if (changed || !accountJobIsCurrent(job)) return;
+      expiresAt = Date.now() + current.expiresInSeconds * 1000;
+      quote = current;
+    } catch (err) {
+      if (!changed && accountJobIsCurrent(job)) error = describeError(err);
+    } finally { busy = false; }
+  }
+
+  async function confirm() {
+    if (busy || uncertain || !quote) return;
+    if (Date.now() >= expiresAt) {
+      quote = null;
+      error = "Цена устарела. Запросите её ещё раз.";
+      return;
+    }
+    const job = startAccountJob(slot);
+    if (!accountJobIsCurrent(job)) return;
+    busy = true;
+    error = "";
+    try {
+      await invoke("confirm_signed_gift", { slot, token: quote.token });
+      if (!changed && accountJobIsCurrent(job)) {
+        showToast("Подарок отправлен", "ok");
+        onclose();
+      }
+    } catch (err) {
+      quote = null;
+      if (!changed && accountJobIsCurrent(job)) {
+        const code = errorCode(err);
+        uncertain = code === "GIFT_PAYMENT_UNCERTAIN" || code === "GIFT_PAYMENT_VERIFICATION";
+        error = describeError(err);
+      }
+    } finally { busy = false; }
+  }
+
+  function keydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!busy) onclose();
+    } else if (event.key === "Tab") trapFocusInContainer(event, panel);
+  }
+</script>
+
+<svelte:window onkeydowncapture={keydown} />
+<div class="modal gift-checkout" role="dialog" aria-modal="true" aria-label="Подписанный подарок" bind:this={panel}>
+  <button class="gift-backdrop" type="button" tabindex="-1" aria-label="Закрыть" disabled={busy} onclick={onclose}></button>
+  <form class="glass-panel" onsubmit={getQuote}>
+    <header>
+      <h2>Подписанный подарок</h2>
+      <button type="button" class="close" aria-label="Закрыть" disabled={busy} onclick={onclose}><Icon name="close" size={17} /></button>
+    </header>
+    <span class="recipient">Получатель · {sanitizeDisplayLabel(recipientName)}</span>
+    {#if quote}
+      <section class="price" aria-label="К оплате">
+        <span>{quote.slug}</span>
+        <strong>{BigInt(quote.stars).toLocaleString("ru-RU")} ★</strong>
+      </section>
+      {#if comment}<p class="comment">{comment}</p>{/if}
+      <footer>
+        <button type="button" disabled={busy} onclick={() => { quote = null; }}>Изменить</button>
+        <button type="button" class="primary" disabled={busy} onclick={() => void confirm()}>
+          {busy ? "Оплата…" : `Подтвердить оплату ${BigInt(quote.stars).toLocaleString("ru-RU")} ★`}
+        </button>
+      </footer>
+    {:else}
+      <label>
+        Ссылка на подарок
+        <input bind:this={field} bind:value={giftLink} maxlength="150" placeholder="https://t.me/nft/…" disabled={busy || uncertain} />
+      </label>
+      <label>
+        Комментарий к подарку
+        <textarea bind:value={comment} maxlength="128" rows="3" disabled={busy || uncertain}></textarea>
+      </label>
+      <footer><button type="submit" class="primary" disabled={busy || uncertain || !giftLink.trim()}>{busy ? "Запрашиваем…" : "Узнать цену"}</button></footer>
+    {/if}
+    {#if error}<span class="error" role="alert">{error}</span>{/if}
+  </form>
+</div>
+
+<style>
+  .gift-checkout { position: fixed; inset: 0; z-index: 98; display: grid; place-items: center; padding: 14px; }
+  .gift-backdrop { position: absolute; inset: 0; border: 0; border-radius: 0; background: rgb(0 0 0 / 46%); }
+  form { position: relative; display: grid; gap: 12px; width: min(100%, 410px); max-height: 100%; overflow: auto; padding: 16px; border-radius: 14px; background: var(--surface, #222b33); }
+  header, footer, .price { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+  h2 { margin: 0; font-size: 16px; }
+  .recipient { color: var(--muted); font-size: 13px; }
+  label { display: grid; gap: 5px; }
+  input, textarea, button { min-width: 0; padding: 6px 9px; color: inherit; background: transparent; border: 1px solid var(--contour-edge); border-radius: 7px; }
+  button.close { line-height: 0; border: 0; }
+  button.primary:not(:disabled) { background: var(--accent); color: var(--accent-contrast, #111); }
+  .comment { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .error { color: var(--danger, #f49898); }
+</style>

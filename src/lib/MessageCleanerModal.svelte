@@ -500,6 +500,8 @@
     cursor: pointer;
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     transition: background 140ms ease, border-color 140ms ease;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 42px;
   }
 
   .dialog-row:hover {

@@ -1,0 +1,243 @@
+<script lang="ts">
+  import {
+    buildTimelineMarkers,
+    formatScrubberDate,
+    ratioToItemIndex,
+  } from "./timelineScrubber";
+  import { liquidGlass } from "./liquidGlass";
+
+  type TimelineItemLike = {
+    first: {
+      id: number;
+      date: number;
+      reactions?: readonly unknown[];
+    };
+  };
+
+  let {
+    items,
+    scrollRatio = 1,
+    visible = false,
+    pinnedId = null,
+    localPinIds = new Set<number>(),
+    onscrub,
+    onbottom,
+  }: {
+    items: readonly TimelineItemLike[];
+    scrollRatio?: number;
+    visible?: boolean;
+    pinnedId?: number | null;
+    localPinIds?: ReadonlySet<number>;
+    onscrub: (index: number) => void;
+    onbottom: () => void;
+  } = $props();
+
+  let railEl = $state<HTMLDivElement>();
+  let hovering = $state(false);
+  let dragging = $state(false);
+  let dragRatio = $state(1);
+
+  const clampedRatio = $derived(
+    dragging ? dragRatio : Math.min(1, Math.max(0, Number.isFinite(scrollRatio) ? scrollRatio : 1)),
+  );
+  const shown = $derived(items.length > 0 && (visible || hovering || dragging));
+  const markers = $derived(shown ? buildTimelineMarkers(items, pinnedId, localPinIds) : []);
+  const activeIdx = $derived(ratioToItemIndex(clampedRatio, items.length));
+  const dateLabel = $derived(
+    items[activeIdx] ? formatScrubberDate(items[activeIdx].first.date) : "",
+  );
+
+  function ratioFromClientY(clientY: number): number {
+    if (!railEl) return 1;
+    const rect = railEl.getBoundingClientRect();
+    if (rect.height <= 0) return 1;
+    return Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+  }
+
+  function scrubAtClientY(clientY: number) {
+    const r = ratioFromClientY(clientY);
+    dragRatio = r;
+    onscrub(ratioToItemIndex(r, items.length));
+  }
+
+  function handlePointerDown(event: PointerEvent) {
+    if (event.button !== 0 || items.length === 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragging = true;
+    (event.currentTarget as HTMLElement | null)?.setPointerCapture?.(event.pointerId);
+    scrubAtClientY(event.clientY);
+  }
+
+  function handlePointerMove(event: PointerEvent) {
+    if (!dragging) return;
+    event.preventDefault();
+    scrubAtClientY(event.clientY);
+  }
+
+  function finishDrag(event: PointerEvent) {
+    if (!dragging) return;
+    dragging = false;
+    (event.currentTarget as HTMLElement | null)?.releasePointerCapture?.(event.pointerId);
+  }
+</script>
+
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  class="timeline-scrubber"
+  class:shown
+  class:dragging
+  onpointerenter={() => (hovering = true)}
+  onpointerleave={() => (hovering = false)}
+>
+  <div
+    class="timeline-rail"
+    bind:this={railEl}
+    role="slider"
+    tabindex="-1"
+    aria-label="Шкала времени чата"
+    aria-valuemin={0}
+    aria-valuemax={Math.max(0, items.length - 1)}
+    aria-valuenow={activeIdx}
+    onpointerdown={handlePointerDown}
+    onpointermove={handlePointerMove}
+    onpointerup={finishDrag}
+    onpointercancel={finishDrag}
+  >
+    {#each markers as marker (`${marker.kind}:${marker.messageId}`)}
+      <span
+        class="timeline-marker"
+        class:pin={marker.kind === "pin"}
+        style:top="{(marker.ratio * 100).toFixed(2)}%"
+        aria-hidden="true"
+      ></span>
+    {/each}
+    <span class="timeline-thumb" style:top="{(clampedRatio * 100).toFixed(2)}%"></span>
+    {#if (dragging || hovering) && dateLabel}
+      <div
+        class="timeline-date-pill glass-surface"
+        style:top="clamp(14px, {(clampedRatio * 100).toFixed(2)}%, calc(100% - 14px))"
+        use:liquidGlass={{ radius: 14, tier: "capsule" }}
+      >
+        {dateLabel}
+      </div>
+    {/if}
+  </div>
+
+  <button
+    type="button"
+    class="timeline-bottom-btn glass-surface"
+    title="К последним сообщениям"
+    aria-label="К последним сообщениям"
+    onclick={onbottom}
+  >↓</button>
+</div>
+
+<style>
+  .timeline-scrubber {
+    position: absolute;
+    right: 6px;
+    top: calc(var(--chat-top-inset, 68px) + 12px);
+    bottom: calc(var(--chat-bottom-inset, 72px) + 124px);
+    width: 24px;
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms ease;
+  }
+
+  .timeline-scrubber.shown {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .timeline-rail {
+    position: relative;
+    flex: 1;
+    width: 14px;
+    min-height: 72px;
+    border-radius: 999px;
+    background: rgb(255 255 255 / 7%);
+    border: 1px solid color-mix(in srgb, var(--contour-edge) 55%, transparent);
+    cursor: ns-resize;
+    touch-action: none;
+  }
+
+  .timeline-marker {
+    position: absolute;
+    left: 50%;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    background: var(--accent, #5ea5e8);
+    opacity: 0.72;
+    pointer-events: none;
+  }
+
+  .timeline-marker.pin {
+    width: 7px;
+    height: 7px;
+    background: #fbbf24;
+    opacity: 0.96;
+  }
+
+  .timeline-thumb {
+    position: absolute;
+    left: 50%;
+    width: 10px;
+    height: 22px;
+    border-radius: 999px;
+    transform: translate(-50%, -50%);
+    background: var(--accent, #5ea5e8);
+    box-shadow: 0 2px 8px rgb(0 0 0 / 35%);
+    pointer-events: none;
+  }
+
+  .timeline-date-pill {
+    position: absolute;
+    right: 22px;
+    transform: translateY(-50%);
+    padding: 4px 10px;
+    border-radius: 14px;
+    white-space: nowrap;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    color: var(--text);
+    pointer-events: none;
+  }
+
+  .timeline-bottom-btn {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border-radius: 50%;
+    border: 1px solid color-mix(in srgb, var(--contour-edge) 65%, transparent);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex: none;
+  }
+
+  :global(:root[data-theme="light"]) .timeline-rail {
+    background: rgb(15 23 42 / 7%);
+  }
+
+  :global(:root[data-eco="true"]) .timeline-scrubber {
+    transition: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .timeline-scrubber {
+      transition: none;
+    }
+  }
+</style>

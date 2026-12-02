@@ -13,8 +13,9 @@
   }
 
   function setPinnedCache(key: string, val: CachedPinnedMessage | null) {
+    const stored = val?.stripped ? { ...val, stripped: null } : val;
     pinnedCache.delete(key);
-    pinnedCache.set(key, val);
+    pinnedCache.set(key, stored);
     if (pinnedCache.size > MAX_PINNED_CACHE) {
       const oldest = pinnedCache.keys().next().value;
       if (oldest !== undefined) pinnedCache.delete(oldest);
@@ -89,13 +90,20 @@
 </script>
 
 <script lang="ts">
-  import { tick, flushSync, onDestroy } from "svelte";
+  import { hiddenByBlockList } from "../lib/moderation";
+  import { blockedPeersFor } from "../lib/moderation.svelte";
+  import { sanitizeDisplayLabel } from "../lib/textSanitize";
+  import EphemeralChatOverlay from "../lib/EphemeralChatOverlay.svelte";
+  import { forumApi, forumDraftKey, GENERAL_TOPIC_ID, type ForumTopic } from "../lib/forum";
+  import { tick, flushSync, onDestroy, untrack } from "svelte";
   import { allowedLinkHref } from "../lib/richText";
   import { EST_ROW_H, OVERSCAN_PX } from "../lib/windowing";
+  import { pluginEngine } from "../lib/plugins/engine.svelte";
   import { revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
     api,
     acquireMessageFileUrl,
+    avatarUrl,
     videoInfo,
     accountJobIsCurrent,
     canonicalMessageLink,
@@ -103,6 +111,7 @@
     describeError,
     deletedMediaUrl,
     dialogTitle,
+    effectivePrivacy,
     errorCode,
     formatDay,
     formatCount,
@@ -115,8 +124,10 @@
     isOnline,
     mergeEditedMessage,
     mergeHistoryPage,
+    invalidateEvictedMessageMedia,
     invalidateMessageMedia,
     presenceText,
+    setRecordingAudioMute,
     setShowSeconds,
     startAccountJob,
     transcribeMedia,
@@ -133,6 +144,7 @@
     type ChatUiEvent,
     type Dialog,
     type DraftUpdate,
+    type InlineButton,
     type LastSeen,
     type LocalMessagePin,
     type Message,
@@ -142,6 +154,8 @@
     type QuotePreview,
     type ReadParticipant,
     type Revision,
+    type TranslatedMessage,
+    type TranslatedPoll,
     type TypingAction,
     typingText,
   } from "../lib/ipc";
@@ -150,21 +164,34 @@
   import CustomEmoji from "../lib/CustomEmoji.svelte";
   import { settings as prefs, saveSettings } from "../lib/settings.svelte";
   import MessageImage from "../lib/MessageImage.svelte";
-  import MediaViewer, { type ViewerState } from "../lib/MediaViewer.svelte";
-  import CommentsPanel from "../lib/CommentsPanel.svelte";
+  import { allowMessageCacheLoad, beginMessageCacheEviction } from "../lib/messageMediaCache.svelte";
+  import type { ViewerState } from "../lib/MediaViewer.svelte";
+  import { lazyComponent } from "../lib/lazy.svelte";
   import RoundVideo from "../lib/RoundVideo.svelte";
-  import SendFiles from "../lib/SendFiles.svelte";
-  import PhotoPickerModal from "../lib/PhotoPickerModal.svelte";
   import RichText from "../lib/RichText.svelte";
+  import RichMessageBlocks from "../lib/RichMessageBlocks.svelte";
+  import { outboxApi, type QueueEntry } from "../lib/outbox";
+  import type { RichDocument } from "../lib/richMessage";
   import NeuralText from "../lib/NeuralText.svelte";
   import UndoSendBar from "../lib/UndoSendBar.svelte";
-  import EmojiPicker from "../lib/EmojiPicker.svelte";
+  import InlineKeyboard from "../lib/InlineKeyboard.svelte";
+  import { localIsoDate, toLocalDateTimeInput } from "../lib/chatSchedule";
   import Confirm from "../lib/Confirm.svelte";
   import Icon from "../lib/Icon.svelte";
   import { formatLookerStatus, getLookerEntry } from "../lib/theLooker.svelte";
-  import VoiceRecorder from "../lib/VoiceRecorder.svelte";
+
+  const MediaViewerLazy = lazyComponent(() => import("../lib/MediaViewer.svelte"));
+  const CommentsPanelLazy = lazyComponent(() => import("../lib/CommentsPanel.svelte"));
+  const FullAudioPlayerModalLazy = lazyComponent(() => import("../lib/FullAudioPlayerModal.svelte"));
+  const SendFilesLazy = lazyComponent(() => import("../lib/SendFiles.svelte"));
+  const PhotoPickerModalLazy = lazyComponent(() => import("../lib/PhotoPickerModal.svelte"));
+  const RichEditorModalLazy = lazyComponent(() => import("../lib/RichEditorModal.svelte"));
+  const EmojiPickerLazy = lazyComponent(() => import("../lib/EmojiPicker.svelte"));
+  const CreatePollModalLazy = lazyComponent(() => import("../lib/CreatePollModal.svelte"));
+  const ScheduleSendModalLazy = lazyComponent(() => import("../lib/ScheduleSendModal.svelte"));
+  const VoiceRecorderLazy = lazyComponent(() => import("../lib/VoiceRecorder.svelte"));
   import { getRecentToastAnchor, showToast, type ToastAnchor } from "../lib/notify.svelte";
-  import { closeMenuForOwner, openMenu, type MenuItem } from "../lib/menu.svelte";
+  import { closeMenu, closeMenuForOwner, openMenu, type MenuItem, type MenuQuickAction } from "../lib/menu.svelte";
   import { offWindowStrippedIds } from "../lib/ramLighten";
   import { foreignLayerOpen, modalOpen, trapFocusInContainer } from "../lib/overlay";
   import {
@@ -177,9 +204,26 @@
   import { liquidGlass, overscroll, squish } from "../lib/liquidGlass";
   import { floatingWindow } from "../lib/floatingWindow";
   import { collapseSpamItems, type SpamCollapsedItem } from "../lib/antiSpam";
+  import { applyDeletedReplyQuote } from "../lib/deletedReplyQuote";
+  import TextFilePreview from "../lib/TextFilePreview.svelte";
+  import { isTextPreviewableFile } from "../lib/textPreview";
+  import { extractTrailingInlineMath } from "../lib/inlineMath";
+  import { getCompiledKeywordRadar, matchKeywordRadar } from "../lib/keywordRadar";
   import { expandGroupMentions, loadGroupMentions, saveGroupMentions } from "../lib/groupMentions";
   import { detectRoundClientFromFilename, formatRoundReport } from "../lib/roundDetector";
-  import { isAdMessage } from "../lib/adBlock";
+  import { isAdMessage, isChatFilterExcluded } from "../lib/adBlock";
+  import { parseSettingsDeeplink } from "../lib/settingsDeeplink";
+  import type { SettingsTab } from "../lib/devicePresets";
+  import { fallbackPeerTint, extractImageDominantHex } from "../lib/peerTint";
+  import ChatTimelineScrubber from "../lib/ChatTimelineScrubber.svelte";
+  import P2pSealedMessage from "../lib/P2pSealedMessage.svelte";
+  import {
+    createKeyOffer,
+    encryptInvisibleInk,
+    encryptTimeCapsule,
+    hasPeerKey,
+    parseP2pEnvelope,
+  } from "../lib/p2pCrypto";
   import { formatChatDay } from "../lib/chatDay";
   import { mergeMessagePins } from "../lib/messagePins";
   import {
@@ -215,21 +259,33 @@
     jumpTo = null,
     onjumped,
     appSettings = null,
+    onsettingsUpdated,
     onclean,
+    forumTopic = null,
+    onforum,
+    onforumresult,
+    onforumread,
+    selfName = "",
+    selfUsername = null,
+    onopensettings = undefined,
   }: {
     /** Live app settings from Main; null keeps the open() snapshot. */
     appSettings?: AppSettings | null;
+    onsettingsUpdated?: (next: AppSettings) => void;
+    onopensettings?: (tab: SettingsTab) => void;
+    selfName?: string;
+    selfUsername?: string | null;
     /** Scroll to this message once the history is loaded. */
     jumpTo?: number | null;
     onjumped: () => void;
     /** Unsent text left in this chat earlier. */
     initialDraft?: string;
     /** Legacy text first while Main migrates; the second argument is the immutable captured draft payload. */
-    ondraft: (text: string, update?: DraftUpdate) => void;
+    ondraft: (text: string, update?: DraftUpdate & { topicId?: number }) => void;
     /** Open another chat: by @username (mentions, t.me links) or by ID. */
     onopenchat: (target: { username?: string; id?: number }) => void;
     /** The user wants to forward these messages of this chat. */
-    onforward: (ids: number[]) => void;
+    onforward: (ids: number[], dropAuthor?: boolean) => void;
     dialog: Dialog;
     /** Account captured by Main when this chat was mounted. */
     slot: string;
@@ -245,7 +301,18 @@
     onsent: (message: Message) => void;
     oninfo: () => void;
     onclean?: () => void;
+    forumTopic?: ForumTopic | null;
+    onforum?: () => void;
+    onforumresult?: (topicId: number, messageId: number) => void;
+    onforumread?: (topicId: number, maxId: number) => void;
   } = $props();
+
+  // Main keys the mounted chat by account, peer and topic.
+  // svelte-ignore state_referenced_locally
+  const topicId = forumTopic?.id ?? null;
+  const scopeUnread = $derived(forumTopic?.unread ?? dialog.unread);
+  let topicNextBeforeId: number | null = null;
+  let topicReadSent = 0;
 
   const PAGE = 50;
   // Props can outlive an async continuation by one microtask; this immutable
@@ -383,9 +450,12 @@
   // Seconds and tracking-on-open live in module globals — not duplicated here.
   $effect(() => {
     if (!appSettings) return;
-    saveDeleted = appSettings.saveDeleted;
-    saveTtl = appSettings.saveTtl;
-    ghostRead = appSettings.ghostRead;
+    const eff = effectivePrivacy(appSettings, accountSlot);
+    if (eff) {
+      saveDeleted = eff.saveDeleted;
+      saveTtl = eff.saveTtl;
+      ghostRead = eff.ghostRead;
+    }
     stripOnPaste = appSettings.stripTrackingOnPaste;
     dateOfForwardedMsg = appSettings.dateOfForwardedMsg;
     showResultsBeforeVoting = appSettings.showResultsBeforeVoting;
@@ -396,6 +466,336 @@
    *  can lag: a chat opened from search starts as a stub with readOutbox 0. */
   let readBox = $state(0);
   let approxActivity = $state<ApproxActivity | null>(null);
+  let translations = $state<Record<number, TranslatedMessage>>({});
+  let translatingIds = $state<Record<number, boolean>>({});
+  let pollTranslations = $state<Record<number, TranslatedPoll>>({});
+  let translatingPollIds = $state<Record<number, boolean>>({});
+  let autoTranslateOverride = $state<boolean | null>(null);
+  const autoTranslateEnabled = $derived(
+    autoTranslateOverride ?? Boolean(appSettings?.autoTranslateChatsBySlot?.[accountSlot]?.includes(dialog.id)),
+  );
+  const autoTranslateTried = new Set<number>();
+  let autoTranslateGen = 0;
+  let autoTranslateActive = 0;
+  const autoTranslateQueue: Array<{ msg: Message; gen: number; reqPeer: number; reqSlot: string }> = [];
+  let pendingMediaConfirm = $state<{
+    files: File[];
+    caption: string;
+    asPhoto: boolean;
+    kind: "sticker" | "gif";
+  } | null>(null);
+  let adminConfirm = $state<{ kind: "ban" | "purge"; userId: number; label: string } | null>(null);
+  let cachedSelfId = $state<number | null>(null);
+  let avatarHoldTimer: ReturnType<typeof setTimeout> | null = null;
+  let peerTint = $state("#65aadd");
+  let appliedRecordMute = false;
+
+  $effect(() => {
+    const pid = dialog.id;
+    const photoId = dialog.photoId;
+    const slotCopy = accountSlot;
+    const enabled = prefs.peerTintedGlass;
+    const fb = fallbackPeerTint(pid);
+    peerTint = fb;
+    if (!enabled || !photoId) return;
+    let live = true;
+    void Promise.resolve(avatarUrl(pid, photoId, slotCopy))
+      .then((url) => {
+        if (!live || !url) return;
+        return extractImageDominantHex(url, fb).then((hex) => {
+          if (live) peerTint = hex;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  });
+
+  $effect(() => {
+    if (recording && prefs.muteSystemOnRecord) {
+      stopAudio();
+      if (typeof document !== "undefined") {
+        document.querySelectorAll("audio, video").forEach((m) => {
+          try {
+            (m as HTMLMediaElement).pause();
+          } catch {
+            // ignore
+          }
+        });
+      }
+      if (!appliedRecordMute) {
+        appliedRecordMute = true;
+        void setRecordingAudioMute(true).catch(() => {});
+      }
+    } else if (appliedRecordMute) {
+      appliedRecordMute = false;
+      void setRecordingAudioMute(false).catch(() => {});
+    }
+  });
+
+  $effect(() => {
+    if (commentsPost) void CommentsPanelLazy.load();
+    if (fullAudioOpen && activeAudioMessage && activeAudioPlayer) void FullAudioPlayerModalLazy.load();
+    if (recording) void VoiceRecorderLazy.load();
+    if (emojiOpen) void EmojiPickerLazy.load();
+    if (photoPickerOpen) void PhotoPickerModalLazy.load();
+    if (picked) void SendFilesLazy.load();
+    if (richEditorOpen) void RichEditorModalLazy.load();
+    if (scheduleOpen) void ScheduleSendModalLazy.load();
+    if (pollModalOpen) void CreatePollModalLazy.load();
+    if (viewer) void MediaViewerLazy.load();
+  });
+
+  function cancelAvatarHold() {
+    if (avatarHoldTimer !== null) {
+      clearTimeout(avatarHoldTimer);
+      avatarHoldTimer = null;
+    }
+  }
+
+  function startAvatarHold(event: PointerEvent, userId: number, label: string) {
+    if (event.button !== 0) return;
+    cancelAvatarHold();
+    const synth = { clientX: event.clientX, clientY: event.clientY } as MouseEvent;
+    avatarHoldTimer = setTimeout(() => {
+      avatarHoldTimer = null;
+      openMemberAdminMenu(synth, userId, label);
+    }, 500);
+  }
+
+  $effect(() => {
+    const targetSlot = accountSlot;
+    cachedSelfId = null;
+    void resolveSelfPeerId().then((id) => {
+      if (accountSlot === targetSlot) cachedSelfId = id;
+    });
+  });
+
+  $effect(() => {
+    void dialog.id;
+    void accountSlot;
+    cancelAvatarHold();
+    translations = {};
+    translatingIds = {};
+    pollTranslations = {};
+    translatingPollIds = {};
+    autoTranslateOverride = null;
+    autoTranslateTried.clear();
+    autoTranslateGen += 1;
+    autoTranslateQueue.length = 0;
+    pendingMediaConfirm = null;
+    adminConfirm = null;
+    pickedCaption = "";
+  });
+
+  const hasTranslations = $derived(Object.keys(translations).length > 0);
+
+  function itemTranslation(parts: Message[], fallbackId: number): TranslatedMessage | undefined {
+    if (!hasTranslations) return undefined;
+    for (const part of parts) {
+      const tr = translations[part.id];
+      if (tr) return tr;
+    }
+    return translations[fallbackId];
+  }
+
+  async function translateSingleMessage(msg: Message, force = false) {
+    if (!msg.text?.trim() || translatingIds[msg.id]) return;
+    const reqPeer = peerId;
+    const reqSlot = accountSlot;
+    translatingIds = { ...translatingIds, [msg.id]: true };
+    try {
+      const res = await api.translateMessage(reqPeer, msg.id, { slot: reqSlot, force });
+      if (peerId === reqPeer && accountSlot === reqSlot) {
+        translations = { ...translations, [msg.id]: res };
+      }
+    } catch (err) {
+      showToast(describeError(err));
+    } finally {
+      const next = { ...translatingIds };
+      delete next[msg.id];
+      translatingIds = next;
+    }
+  }
+
+  async function translateSinglePoll(msg: Message) {
+    if (pollTranslations[msg.id]) {
+      const next = { ...pollTranslations };
+      delete next[msg.id];
+      pollTranslations = next;
+      return;
+    }
+    if (translatingPollIds[msg.id]) return;
+    const reqPeer = peerId;
+    const reqSlot = accountSlot;
+    translatingPollIds = { ...translatingPollIds, [msg.id]: true };
+    try {
+      const res = await api.translatePoll(reqPeer, msg.id, reqSlot);
+      if (peerId === reqPeer && accountSlot === reqSlot) {
+        pollTranslations = { ...pollTranslations, [msg.id]: res };
+      }
+    } catch (err) {
+      showToast(describeError(err));
+    } finally {
+      const next = { ...translatingPollIds };
+      delete next[msg.id];
+      translatingPollIds = next;
+    }
+  }
+
+  async function toggleChatAutoTranslate() {
+    const target = !autoTranslateEnabled;
+    autoTranslateOverride = target;
+    try {
+      const updated = await api.toggleChatAutoTranslate(peerId, target, accountSlot);
+      onsettingsUpdated?.(updated);
+      showToast(target ? "Автоперевод чата включён" : "Автоперевод чата выключен");
+    } catch (err) {
+      autoTranslateOverride = !target;
+      showToast(describeError(err));
+    }
+  }
+
+  function pumpAutoTranslateQueue() {
+    while (autoTranslateActive < 3 && autoTranslateQueue.length > 0) {
+      const job = autoTranslateQueue.shift()!;
+      if (job.gen !== autoTranslateGen || peerId !== job.reqPeer || accountSlot !== job.reqSlot) {
+        continue;
+      }
+      autoTranslateActive += 1;
+      void api
+        .translateMessage(job.reqPeer, job.msg.id, { slot: job.reqSlot })
+        .then((res) => {
+          if (job.gen !== autoTranslateGen || peerId !== job.reqPeer || accountSlot !== job.reqSlot) return;
+          translations = { ...translations, [job.msg.id]: res };
+        })
+        .catch(() => {
+          // Allow manual retry without thrashing auto-translate.
+        })
+        .finally(() => {
+          autoTranslateActive -= 1;
+          pumpAutoTranslateQueue();
+        });
+    }
+  }
+
+  $effect(() => {
+    const enabled = autoTranslateEnabled;
+    const reqPeer = peerId;
+    const reqSlot = accountSlot;
+    if (!enabled) {
+      autoTranslateGen += 1;
+      autoTranslateQueue.length = 0;
+      return;
+    }
+    const gen = autoTranslateGen;
+    const candidates = messages
+      .slice(-15)
+      .filter(
+        (m) =>
+          !m.outgoing &&
+          !m.deleted &&
+          Boolean(m.text?.trim()) &&
+          !autoTranslateTried.has(m.id) &&
+          !untrack(() => Boolean(translations[m.id])),
+      );
+    if (candidates.length === 0) return;
+    if (autoTranslateTried.size > 500) autoTranslateTried.clear();
+    for (const msg of candidates) {
+      autoTranslateTried.add(msg.id);
+      autoTranslateQueue.push({ msg, gen, reqPeer, reqSlot });
+    }
+    pumpAutoTranslateQueue();
+  });
+
+  async function runMemberAdminAction(
+    kind: "mute1h" | "mute24h" | "kick" | "ban" | "purge",
+    userId: number,
+    label: string,
+  ) {
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (kind === "mute1h") {
+        await api.restrictMember(peerId, userId, nowSec + 3600, accountSlot);
+        showToast(`${label}: мут на 1 час`);
+      } else if (kind === "mute24h") {
+        await api.restrictMember(peerId, userId, nowSec + 86400, accountSlot);
+        showToast(`${label}: мут на 24 часа`);
+      } else if (kind === "kick") {
+        await api.kickMember(peerId, userId, accountSlot);
+        showToast(`${label}: исключён`);
+      } else if (kind === "ban") {
+        await api.banMember(peerId, userId, true, accountSlot);
+        showToast(`${label}: заблокирован`);
+      } else {
+        await api.deleteUserMessages(peerId, userId, accountSlot);
+        showToast(`${label}: сообщения удалены`);
+      }
+    } catch (err) {
+      showToast(describeError(err));
+    }
+  }
+
+  function openMemberAdminMenu(event: MouseEvent, userId: number, label: string) {
+    if (dialog.kind !== "group" || !Number.isSafeInteger(userId) || userId <= 0) return;
+    if (userId === dialog.id || (cachedSelfId !== null && userId === cachedSelfId)) return;
+    openMenu(
+      event,
+      [
+        {
+          label: `Замутить ${label} (1 ч)`,
+          icon: "mute",
+          action: () => void runMemberAdminAction("mute1h", userId, label),
+        },
+        {
+          label: "Замутить (24 ч)",
+          icon: "mute",
+          action: () => void runMemberAdminAction("mute24h", userId, label),
+        },
+        {
+          label: "Исключить (кик)",
+          icon: "leave",
+          action: () => void runMemberAdminAction("kick", userId, label),
+        },
+        {
+          label: "Забанить",
+          icon: "shield",
+          danger: true,
+          action: () => {
+            adminConfirm = { kind: "ban", userId, label };
+          },
+        },
+        {
+          label: "Удалить все сообщения участника",
+          icon: "clear",
+          danger: true,
+          action: () => {
+            adminConfirm = { kind: "purge", userId, label };
+          },
+        },
+      ],
+      null,
+      menuOwner,
+    );
+  }
+
+  async function openMentionUsernameAdminMenu(event: MouseEvent, username: string, label: string) {
+    const clean = username.replace(/^@+/, "");
+    if (!clean || dialog.kind !== "group") return;
+    if (selfUsername && clean.toLowerCase() === selfUsername.toLowerCase()) return;
+    const reqPeer = peerId;
+    const reqSlot = accountSlot;
+    try {
+      const chat = await api.resolveUsername(clean, reqSlot);
+      if (peerId !== reqPeer || accountSlot !== reqSlot) return;
+      if (chat.kind === "user" && chat.id > 0) {
+        openMemberAdminMenu(event, chat.id, label || chat.title || `@${clean}`);
+      }
+    } catch {
+      // Ignore unresolvable handles.
+    }
+  }
 
   const compactDayFormat = new Intl.DateTimeFormat("ru", { day: "2-digit", month: "2-digit" });
   function formatCompactDayTime(unixSeconds: number): string {
@@ -515,6 +915,7 @@
   /** Only one <audio> element is mounted at a time; switching unmounts the
    * previous player and frees its buffer (the cached src string stays). */
   let activeAudioId = $state<number | null>(null);
+  let fullAudioOpen = $state(false);
   let audioEl = $state<HTMLAudioElement>();
   let playbackRate = $state<1 | 1.5 | 2>(1);
   /** The round video note currently playing (only one at a time). */
@@ -553,7 +954,12 @@
   let recording = $state(false);
   /** What was typed before editing began; restored afterwards. */
   let savedDraft = "";
-  let confirmDel = $state<{ ids: number[]; checkbox: string } | null>(null);
+  let confirmDel = $state<{
+    ids: number[];
+    checkbox: string;
+    secondCheckbox: string;
+    secondChecked: boolean;
+  } | null>(null);
   /** Expand confirmation for collapsed sticker runs or large spam bursts (>= 8). */
   let confirmSpamExpand = $state<{
     key: number;
@@ -564,6 +970,7 @@
   } | null>(null);
   /** Wave 6 plugins state: AdBlock reveal, Neural Typing live IDs, Round detector modal, Channel status, UndoSend. */
   let revealedAdIds = $state(new Set<number>());
+  let revealedPluginIds = $state(new Set<number>());
   let liveStreamIds = $state(new Set<number>());
   let roundReportModal = $state<{ title: string; body: string } | null>(null);
   let channelStatus = $state<ChannelStatus | null>(null);
@@ -647,6 +1054,17 @@
   );
 
   let expandedSpamKeys = $state.raw<Set<number>>(new Set());
+  let prevAntiSpamPref = prefs.antiSpamCollapse;
+  let prevSmartFloodPref = prefs.smartFloodCollapse;
+  $effect(() => {
+    const anti = prefs.antiSpamCollapse;
+    const flood = prefs.smartFloodCollapse;
+    if (anti !== prevAntiSpamPref || flood !== prevSmartFloodPref) {
+      prevAntiSpamPref = anti;
+      prevSmartFloodPref = flood;
+      expandedSpamKeys = new Set();
+    }
+  });
   function toggleSpamExpand(key: number) {
     const next = new Set(expandedSpamKeys);
     if (next.has(key)) next.delete(key);
@@ -792,7 +1210,17 @@
 
   const grouped = $derived.by(() => {
     const result: Item[] = [];
+    const hideFrom = appSettings?.hideBlockedMessages ? blockedPeersFor(accountSlot) : null;
+    const hideReplies = appSettings?.hideBlockedReplies ?? false;
     for (const message of messages) {
+      if (hideFrom && hiddenByBlockList(
+        message,
+        hideFrom,
+        hideReplies,
+        hideReplies && message.replyToId !== null
+          ? quoteForBlockList(message.replyToId, byId.get(message.replyToId))
+          : undefined,
+      )) continue;
       const last = result[result.length - 1];
       if (last && message.groupedId && last.first.groupedId === message.groupedId) {
         last.parts.push(message);
@@ -822,7 +1250,89 @@
     return result;
   });
 
-  const items = $derived(collapseSpamItems(grouped, prefs.antiSpamCollapse, expandedSpamKeys));
+  const items = $derived(
+    collapseSpamItems(
+      grouped,
+      prefs.antiSpamCollapse && !isChatFilterExcluded(dialog.kind, prefs),
+      expandedSpamKeys,
+      {
+        smartFlood: prefs.smartFloodCollapse,
+        isGroup: dialog.kind === "group" || dialog.kind === "channel",
+      },
+    ),
+  );
+
+  const radarCompiled = $derived(
+    prefs.keywordRadarEnabled
+      ? getCompiledKeywordRadar(
+          prefs.keywordRadarWords,
+          prefs.keywordRadarAutoSelf ? selfName : "",
+          prefs.keywordRadarAutoSelf ? selfUsername : "",
+        )
+      : null,
+  );
+
+  function matchItemRadar(item: SpamCollapsedItem<Item>): string | null {
+    if (item.out || !radarCompiled) return null;
+    for (const part of item.parts) {
+      if (!part.text) continue;
+      const hit = matchKeywordRadar(part.text, radarCompiled);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  const inlineMathHint = $derived(
+    prefs.inlineMathEnabled ? extractTrailingInlineMath(draft) : null,
+  );
+
+  function applyInlineMath(suffix = "") {
+    const match = inlineMathHint;
+    if (!match) return;
+    draft = `${draft.slice(0, match.start)}${match.value}${suffix}${draft.slice(match.end)}`;
+  }
+
+  // Wave 3C: live onComposerChange plugin hook (strictly idle when no active plugin declares it).
+  let lastPluginComposerDraft: string | null = null;
+  $effect(() => {
+    if (!pluginEngine.hasComposerHooks) {
+      lastPluginComposerDraft = null;
+      return;
+    }
+    const currentDraft = draft;
+    const currentPeerId = peerId;
+    const currentKind = dialog.kind === "channel" ? "channel" : dialog.kind === "group" ? "group" : "user";
+    const currentSlot = accountSlot;
+    const suppressedDraft = lastPluginComposerDraft;
+    lastPluginComposerDraft = null;
+    if (suppressedDraft !== null && currentDraft === suppressedDraft) {
+      return;
+    }
+    if (!currentDraft) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled || destroyed) return;
+      void pluginEngine
+        .runComposerChange({
+          peerId: currentPeerId,
+          chatKind: currentKind,
+          draft: currentDraft,
+          slot: currentSlot,
+        })
+        .then((res) => {
+          if (cancelled || destroyed || peerId !== currentPeerId || accountSlot !== currentSlot) return;
+          if (res.toast) showToast(res.toast);
+          if (typeof res.setDraft === "string" && res.setDraft !== draft) {
+            lastPluginComposerDraft = res.setDraft;
+            draft = res.setDraft;
+          }
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  });
 
   // --- Render windowing (T10): bound DOM/component count regardless of history
   // depth. Only items intersecting the viewport (+overscan) are mounted; the
@@ -918,13 +1428,11 @@
 
   let dateJumpOpen = $state(false);
   let dateJumpCustom = $state("");
-
-  function localIsoDate(date: Date): string {
-    const y = date.getFullYear();
-    const m = String(date.getMonth() + 1).padStart(2, "0");
-    const d = String(date.getDate()).padStart(2, "0");
-    return `${y}-${m}-${d}`;
-  }
+  let scheduleOpen = $state(false);
+  let richEditorOpen = $state(false);
+  let p2pMenuOpen = $state(false);
+  let p2pBusy = $state(false);
+  let scheduleInput = $state("");
 
   const loadedDayChips = $derived.by(() => {
     const seen = new Set<string>();
@@ -1011,8 +1519,9 @@
   // anti-delete need them) but drop the placeholder; MessageImage loads the
   // real picture on re-entry, so the placeholder is only an instant nicety.
   // Deep history only, and one O(n) pass per ~100 scrolled rows.
-  const LIGHTEN_MIN_ROWS = 600;
-  const LIGHTEN_MARGIN = 200;
+  const LIGHTEN_MIN_ROWS = 120;
+  const LIGHTEN_MARGIN = 60;
+  const MAX_LIVE_MESSAGES = 800;
   let lightenStart = -1;
   let lightenEnd = -1;
   $effect(() => {
@@ -1284,8 +1793,29 @@
   /** Splits text into plain runs and links. */
   /** t.me links open the chat here; anything else goes through Link Guard + backend opener. */
   async function openLink(request: string | LinkOpenRequest) {
-    const req: LinkOpenRequest = typeof request === "string" ? { href: request } : request;
+    let req: LinkOpenRequest = typeof request === "string" ? { href: request } : request;
+    const settingsTab = parseSettingsDeeplink(req.href);
+    if (settingsTab) {
+      onopensettings?.(settingsTab);
+      return;
+    }
     if (allowedLinkHref(req.href) === null) return;
+    if (pluginEngine.hasLinkHooks) {
+      const targetPeer = peerId;
+      const targetSlot = accountSlot;
+      const hookRes = await pluginEngine.runLinkClick({
+        href: req.href,
+        label: req.label,
+        peerId: targetPeer,
+      });
+      if (destroyed || peerId !== targetPeer || accountSlot !== targetSlot) return;
+      if (hookRes.toast) showToast(hookRes.toast);
+      if (hookRes.action === "block") return;
+      if (hookRes.action === "rewrite" && hookRes.href) {
+        req = { ...req, href: hookRes.href };
+        if (allowedLinkHref(req.href) === null) return;
+      }
+    }
     const linkOpts = {
       mode: prefs.linkGuardMode,
       allowlist: prefs.linkGuardAllowlist,
@@ -1635,7 +2165,9 @@
     releaseViewerFlight();
   });
 
-  async function view(message: Message, thumbnail: string) {
+  async function view(message: Message, thumbnail: string, resumeAt?: number) {
+    const preserved = message.deleted && !!message.mediaPath;
+    if (!preserved && !allowMessageCacheLoad(accountSlot, message.peerId, message.id)) return;
     // One sound at a time: opening the fullscreen viewer silences the inline
     // voice player and round video note.
     stopAudio();
@@ -1643,7 +2175,6 @@
     const video = message.kind === "video" || message.kind === "gif" || message.kind === "round";
     // A preserved copy opens even without thumbnail dims and when the WebView
     // flagged the format unplayable (N-10): the file is local, not on Telegram.
-    const preserved = message.deleted && !!message.mediaPath;
     // A photo opens on its thumbnail instantly; the full original is fetched
     // only on Save. Downloading it here left the viewer on a spinner (and hogged
     // a download slot), which read as "the message does not open".
@@ -1657,6 +2188,7 @@
       error: unplayableVideo ? "Этот формат видео пока не воспроизводится." : "",
       size: message.fileSize,
       message,
+      resumeAt,
     };
     viewer = opened;
     viewerBytes = 0;
@@ -1704,7 +2236,15 @@
     }
   }
 
+  let audioFlight: { promise: Promise<string>; release: () => void } | null = null;
+  function releaseAudioFlight() {
+    audioFlight?.release();
+    audioFlight = null;
+  }
+
   async function play(message: Message, startAt?: number) {
+    const preserved = message.deleted && !!message.mediaPath;
+    if (!preserved && !allowMessageCacheLoad(accountSlot, message.peerId, message.id)) return;
     const current = audio[message.id];
     if (current?.loading) return;
     roundActive = null;
@@ -1734,14 +2274,20 @@
       duration: message.duration,
       playing: false,
     };
+    const pending = audio[message.id];
     activeAudioId = message.id;
     const job = startAccountJob(accountSlot);
+    releaseAudioFlight();
     try {
-      const src =
-        message.deleted && message.mediaPath
-          ? await deletedMediaUrl(message.peerId, message.id, accountSlot)
-          : await messageFileUrl(message.peerId, message.id, undefined, accountSlot);
-      if (!jobLive(job) || destroyed) return;
+      let src: string;
+      if (preserved) {
+        src = await deletedMediaUrl(message.peerId, message.id, accountSlot);
+      } else {
+        const flight = acquireMessageFileUrl(message.peerId, message.id, undefined, accountSlot);
+        audioFlight = flight;
+        src = await flight.promise;
+      }
+      if (!jobLive(job) || audio[message.id] !== pending) return;
       audio[message.id] = {
         src,
         loading: false,
@@ -1752,7 +2298,7 @@
         playing: activeAudioId === message.id,
       };
     } catch (err) {
-      if (!jobLive(job) || destroyed) return;
+      if (!jobLive(job) || audio[message.id] !== pending) return;
       audio[message.id] = {
         src: "",
         loading: false,
@@ -1811,13 +2357,16 @@
 
   /** Silence the voice player when a round video starts (one sound at a time). */
   function stopAudio() {
+    releaseAudioFlight();
     if (activeAudioId !== null && audio[activeAudioId]) audio[activeAudioId].playing = false;
     audioEl?.pause();
     activeAudioId = null;
+    fullAudioOpen = false;
     roundPlayback.stopForExternalAudio();
   }
 
   async function save(message: Message) {
+    if (message.exportProtected) return;
     const current = saves[message.id];
     if (current?.busy) return;
     if (current?.path) return reveal(current.path);
@@ -1827,9 +2376,48 @@
       const path = await api.saveFile(message.peerId, message.id, accountSlot);
       if (!jobLive(job) || destroyed) return;
       saves[message.id] = { path, busy: false, error: "" };
+      showToast(`Файл сохранён: ${path}`, "ok");
     } catch (err) {
       if (!jobLive(job) || destroyed) return;
       saves[message.id] = { path: "", busy: false, error: describeError(err) };
+    }
+  }
+
+  const richDocumentSaves = new Map<string, string>();
+
+  async function loadRichContent(message: Message) {
+    const slot = accountSlot;
+    const job = startAccountJob(slot);
+    try {
+      const rich = await api.loadRichMessage(message.peerId, message.id, slot);
+      return !destroyed && jobLive(job) ? rich : null;
+    } catch (err) {
+      if (!destroyed && jobLive(job)) showToast(describeError(err));
+      return null;
+    }
+  }
+
+  async function saveRichDocument(message: Message, document: RichDocument) {
+    if (message.exportProtected) return;
+    const key = `${accountSlot}:${message.peerId}:${message.id}:${document.id}`;
+    if (richDocumentSaves.has(key)) {
+      const path = richDocumentSaves.get(key);
+      if (path) reveal(path);
+      return;
+    }
+    const slot = accountSlot;
+    const job = startAccountJob(slot);
+    richDocumentSaves.set(key, "");
+    try {
+      const path = await api.saveRichDocument(message.peerId, message.id, document.id, slot);
+      if (!jobLive(job)) return;
+      richDocumentSaves.set(key, path);
+      showToast(`Документ сохранён: ${path}`, "ok");
+    } catch (err) {
+      richDocumentSaves.delete(key);
+      if (jobLive(job)) showToast(describeError(err));
+    } finally {
+      if (!jobLive(job)) richDocumentSaves.delete(key);
     }
   }
 
@@ -1865,9 +2453,9 @@
     if (src && !opened.video) {
       items.push({ label: "Копировать картинку", icon: "copy", action: () => copyImage(src) });
     }
-    if (message && SAVABLE.has(message.kind)) {
+    if (message && SAVABLE.has(message.kind) && !message.exportProtected) {
       items.push({
-        label: saves[message.id]?.path ? "Показать в папке" : "Сохранить в «Загрузки»",
+        label: saves[message.id]?.path ? "Показать в папке" : "Сохранить файл",
         icon: "save",
         action: () => save(message),
       });
@@ -1907,13 +2495,18 @@
     if (activeAudioId === null) return -1;
     return items.findIndex((it) => it.key === activeAudioId || it.parts.some((p) => p.id === activeAudioId));
   });
-  const activeAudioInWindow = $derived(
-    activeAudioItemIndex >= winStart && activeAudioItemIndex < winEnd,
-  );
-  const activeAudioVisible = $derived.by(() => {
+  const activeAudioInWindow = $derived.by(() => {
     if (activeAudioId === null) return false;
     const idx = activeAudioItemIndex;
     if (idx < winStart || idx >= winEnd) return false;
+    const it = items[idx];
+    if (!it) return false;
+    const renderedParts = it.spamCount > 1 ? [it.first] : it.parts;
+    return renderedParts.some((p) => p.id === activeAudioId);
+  });
+  const activeAudioVisible = $derived.by(() => {
+    if (activeAudioId === null || !activeAudioInWindow) return false;
+    const idx = activeAudioItemIndex;
     const rowTop = layout.cum[idx];
     const rowBottom = layout.cum[idx + 1] ?? rowTop + rowH(items[idx].key);
     const topInsetPx = topInset > 0 ? topInset : (topChromeEl?.offsetHeight ?? 0);
@@ -1953,12 +2546,20 @@
   const QUOTE_MISS_TTL_MS = 15_000;
 
   let quoteRows = $state.raw(new Map<number, QuotePreview>());
+  type QuoteAuthor = Pick<QuotePreview, "senderId" | "outgoing">;
+  // Keep author metadata for loaded replies after the corresponding full
+  // preview leaves the window cache. Releasing preview text must not unhide a reply.
+  let quoteAuthors = $state.raw(new Map<number, QuoteAuthor>());
   let quoteRefreshTick = $state(0);
   const quoteInFlight = new Map<number, number>();
   const quoteQueued = new Set<number>();
   const quoteMisses = new Map<number, number>();
   let quoteBatchQueued = false;
   let quoteRequestSeq = 0;
+
+  function quoteForBlockList(id: number, canonical?: Message): QuoteAuthor | undefined {
+    return canonical ?? quoteRows.get(id) ?? quoteAuthors.get(id);
+  }
 
   function activeWindowQuoteIds(): Set<number> {
     const ids = new Set<number>();
@@ -2023,6 +2624,8 @@
 
         const missTime = Date.now();
         let nextRows: Map<number, QuotePreview> | null = null;
+        let nextAuthors: Map<number, QuoteAuthor> | null = null;
+        const trackAuthors = Boolean(appSettings?.hideBlockedMessages && appSettings.hideBlockedReplies);
         for (const id of batchIds) {
           if (quoteInFlight.get(id) !== reqToken) continue;
           quoteInFlight.delete(id);
@@ -2032,12 +2635,23 @@
             if (!nextRows) nextRows = new Map(quoteRows);
             nextRows.delete(id);
             nextRows.set(id, row);
+            if (trackAuthors) {
+              nextAuthors ??= new Map(quoteAuthors);
+              nextAuthors.set(id, { senderId: row.senderId, outgoing: row.outgoing });
+            }
           } else {
             quoteMisses.set(id, missTime);
           }
         }
         if (nextRows) {
           quoteRows = pruneQuoteRows(nextRows);
+        }
+        if (nextAuthors) {
+          const referenced = new Set(messages.map((message) => message.replyToId));
+          for (const id of nextAuthors.keys()) {
+            if (!referenced.has(id)) nextAuthors.delete(id);
+          }
+          quoteAuthors = nextAuthors;
         }
       }),
       () => {
@@ -2099,16 +2713,17 @@
   }
 
   function senderOf(message: Pick<QuotePreview, "outgoing" | "senderName">): string {
-    return message.outgoing ? "Вы" : message.senderName || dialogTitle(dialog);
+    return message.outgoing ? "Вы" : sanitizeDisplayLabel(message.senderName) || dialogTitle(dialog);
   }
 
   /** One line describing a message, for quotes and the reply bar. */
   function snippet(message: Pick<QuotePreview, "text" | "kind">): string {
-    const line = (message.text || kindLabel(message.kind) || "Сообщение").split("\n")[0];
+    const line = sanitizeDisplayLabel((message.text || kindLabel(message.kind) || "Сообщение").split("\n")[0]);
     return line;
   }
 
   function startReply(message: Message) {
+    if (forumTopic?.closed) return;
     if (editing) cancelCompose();
     replyTo = message;
     input?.focus();
@@ -2128,6 +2743,7 @@
   });
 
   function startEdit(message: Message) {
+    if (forumTopic?.closed) return;
     // The typing markup cannot carry every entity (see markupLoss): warn
     // first, so the loss is the user's choice rather than a silent drop.
     if (markupLoss(message.entities, message.text).length > 0) {
@@ -2151,8 +2767,9 @@
     replyTo = null;
   }
 
-  type RevealState = { id: number; loading: boolean; error: string };
+  type RevealState = { id: number; fromPin: boolean; loading: boolean; error: string };
   let revealState = $state.raw<RevealState | null>(null);
+  let pinReturn = $state.raw<{ anchor: ViewportAnchor; job: AccountJob } | null>(null);
   let revealShowTimer: ReturnType<typeof setTimeout> | null = null;
   let revealSeq = 0;
 
@@ -2191,22 +2808,35 @@
     return true;
   }
 
+  function capturePinReturn(): ViewportAnchor | null {
+    const scroll = scroller;
+    if (!scroll || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < BOTTOM_MARGIN) return null;
+    const row = firstVisibleRow();
+    if (!row) return null;
+    const viewport = scroll.getBoundingClientRect();
+    const top = row.getBoundingClientRect().top;
+    if (top >= viewport.top + scroll.clientHeight - bottomInset) return null;
+    const item = windowed.list.find((item) => item.key === Number(row.dataset.rowKey));
+    if (!item || item.first.id <= 0) return null;
+    return { id: item.first.id, offset: top - viewport.top - topInset };
+  }
+
   /** Reveals a loaded message or jumps/pages back to it, with an honest Retry state. */
-  async function revealMessage(id: number) {
+  async function revealMessage(id: number, fromPin = false) {
     const job = startAccountJob(accountSlot);
     if (!jobLive(job)) return;
+    if (!fromPin || (pinReturn && !jobLive(pinReturn.job))) pinReturn = null;
+    const origin = fromPin ? pinReturn?.anchor ?? capturePinReturn() : null;
     const seq = ++revealSeq;
     clearRevealShowTimer();
-    const state: RevealState = { id, loading: true, error: "" };
+    const state: RevealState = { id, fromPin, loading: true, error: "" };
     let bannerShown = false;
     const isCurrent = () => jobLive(job) && seq === revealSeq && (!bannerShown || revealState === state);
 
     const scrollToTarget = () => {
       // The target can be the 2nd+ photo of an album: the row key is the first
       // part's id, so match any part, not only the key (T3.2).
-      const targetIndex = items.findIndex(
-        (it) => it.key === id || it.parts.some((part) => part.id === id),
-      );
+      const targetIndex = rowIndexOf(id);
       if (targetIndex < 0) {
         revealState = { ...state, loading: false, error: "Сообщение не найдено в доступной истории." };
         return;
@@ -2227,6 +2857,10 @@
       onscroll();
       if (found) {
         revealState = null;
+        if (fromPin) {
+          bottomPinToken += 1;
+          pinReturn = origin ? { anchor: origin, job } : null;
+        }
       } else {
         revealState = { ...state, loading: false, error: "Сообщение не найдено в доступной истории." };
       }
@@ -2249,11 +2883,23 @@
     try {
       let aroundLoaded = false;
       try {
-        const aroundRaw = await revocablePromise(api.messagesAround(peerId, id, PAGE, accountSlot));
+        const aroundRaw = await revocablePromise(topicId === null
+          ? api.messagesAround(peerId, id, PAGE, accountSlot)
+          : forumApi.history(accountSlot, peerId, topicId, PAGE, null, id).then((page) => page.messages));
         if (!isCurrent()) return;
         if (Array.isArray(aroundRaw) && aroundRaw.length > 0) {
           aroundLoaded = true;
           const around = [...aroundRaw].reverse();
+          const prevOldestId = messages.length > 0 ? messages[0].id : null;
+          const aroundMaxId = around[around.length - 1]?.id ?? null;
+          if (
+            prevOldestId !== null &&
+            aroundMaxId !== null &&
+            aroundMaxId < prevOldestId &&
+            !around.some((m) => m.id >= prevOldestId)
+          ) {
+            gapBeforeIds.add(prevOldestId);
+          }
           const mergedMap = new Map<number, Message>();
           for (const m of messages) mergedMap.set(m.id, m);
           for (const m of around) {
@@ -2384,6 +3030,75 @@
     }
   }
 
+  let inlineBusyKey = $state<string | null>(null);
+  let pollModalOpen = $state(false);
+  let pollBusy = $state(false);
+
+  async function pressInlineButton(message: Message, btn: InlineButton, key: string) {
+    if (btn.kind === "url" || btn.kind === "webApp") {
+      if (btn.data) void openLink({ href: btn.data, label: btn.text });
+      return;
+    }
+    if (btn.kind === "copy") {
+      if (btn.data) void copyToClipboard(btn.data, "Скопировано");
+      return;
+    }
+    if (btn.kind === "switchInline") {
+      draft = btn.data ?? "";
+      await tick();
+      input?.focus();
+      return;
+    }
+    if (btn.kind !== "callback" || !btn.data) return;
+    const reqKey = `${message.id}:${key}`;
+    if (inlineBusyKey === reqKey) return;
+    const job = startAccountJob(accountSlot);
+    if (!jobLive(job)) return;
+    inlineBusyKey = reqKey;
+    try {
+      const res = await api.botCallbackAnswer(message.peerId, message.id, btn.data, accountSlot);
+      if (!jobLive(job)) return;
+      if (res.message) showToast(res.message, res.alert ? "info" : "ok", res.alert ? 4000 : 2400);
+      if (res.url) void openLink({ href: res.url, label: btn.text });
+    } catch (err) {
+      if (jobLive(job)) showToast(describeError(err));
+    } finally {
+      if (inlineBusyKey === reqKey) inlineBusyKey = null;
+    }
+  }
+
+  async function submitPoll(payload: {
+    question: string;
+    options: string[];
+    anonymous: boolean;
+    multipleChoice: boolean;
+    quiz: boolean;
+    correctOption: number | null;
+  }) {
+    if (pollBusy || destroyed) return;
+    const job = startAccountJob(accountSlot);
+    if (!jobLive(job)) return;
+    pollBusy = true;
+    try {
+      const reply = replyTo;
+      const sent = await api.sendPoll(
+        peerId,
+        { ...payload, replyTo: reply?.deleted ? null : (reply?.id ?? null), topicId: topicId ?? undefined },
+        accountSlot,
+      );
+      if (!jobLive(job)) return;
+      pollModalOpen = false;
+      if (replyTo === reply) replyTo = null;
+      append(sent);
+      onsent(sent);
+      await scrollToBottom(job);
+    } catch (err) {
+      if (jobLive(job)) showToast(describeError(err));
+    } finally {
+      if (jobLive(job)) pollBusy = false;
+    }
+  }
+
   let emojiOpen = $state(false);
 
   /** Puts an emoji where the cursor is in the input. */
@@ -2412,27 +3127,41 @@
   // Searching inside the chat: the magnifier in the header.
   let searchOpen = $state(false);
   let searchQuery = $state("");
-  let searchResults = $state.raw<Message[]>([]);
+  type ChatSearchHit = { message: Message; topicId: number | null };
+  let searchResults = $state.raw<ChatSearchHit[]>([]);
   let searchHitIndex = $state(0);
   let searchBusy = $state(false);
+  let searchEveryTopic = $state(false);
+  const searchLabel = $derived(topicId !== null && !searchEveryTopic ? "Поиск в теме" :
+    topicId !== null || onforumresult ? "Поиск по форуму" : "Поиск в чате");
   let searchInput = $state<HTMLInputElement>();
 
   $effect(() => {
     const needle = searchQuery.trim();
+    const forumSearch = topicId !== null || onforumresult !== undefined;
+    const inTopic = searchEveryTopic ? null : topicId;
     searchResults = [];
     searchHitIndex = 0;
     if (!searchOpen || needle.length < 1) return;
     searchBusy = true;
+    const job = startAccountJob(accountSlot);
     let live = true;
+    const current = () => live && jobLive(job) && dialog.id === peerId && (forumTopic?.id ?? null) === topicId;
     const timer = setTimeout(() => {
-      api.searchChat(peerId, needle, accountSlot).then(
+      if (!current()) return;
+      const request: Promise<ChatSearchHit[]> = forumSearch
+        ? api.searchForum(accountSlot, peerId, inTopic, needle)
+        : api.searchChat(peerId, needle, accountSlot).then((list) => list.map((message) => ({ message, topicId: null })));
+      void request.then(
         (list) => {
-          if (!live) return;
-          searchResults = list;
+          if (!current()) return;
+          searchResults = forumSearch && appSettings?.hideBlockedMessages
+            ? list.filter(({ message }) => !hiddenByBlockList(message, blockedPeersFor(accountSlot), false))
+            : list;
           searchHitIndex = 0;
         },
-        (err) => live && (error = describeError(err)),
-      ).finally(() => live && (searchBusy = false));
+        (err) => { if (current()) error = describeError(err); },
+      ).finally(() => { if (current()) searchBusy = false; });
     }, 350);
     return () => {
       live = false;
@@ -2446,7 +3175,15 @@
     if (len === 0) return;
     const next = (searchHitIndex + delta + len) % len;
     searchHitIndex = next;
-    void revealMessage(searchResults[next].id);
+    revealSearchHit(searchResults[next]);
+  }
+
+  function revealSearchHit(hit: ChatSearchHit) {
+    if (hit.topicId !== null && onforumresult) {
+      onforumresult(hit.topicId, hit.message.id);
+    } else {
+      void revealMessage(hit.message.id);
+    }
   }
 
   async function openSearch() {
@@ -2458,6 +3195,7 @@
   function closeSearch(restoreFocus = false) {
     searchOpen = false;
     searchQuery = "";
+    searchEveryTopic = false;
     searchHitIndex = 0;
     if (restoreFocus) {
       void tick().then(() => {
@@ -2654,8 +3392,17 @@
   async function copyToClipboard(text: string, toastMsg = "Текст скопирован", anchor?: ToastAnchor | null) {
     const resolvedAnchor = anchor ?? getRecentToastAnchor();
     const duration = resolvedAnchor ? 1450 : 2400;
+    let finalText = text;
+    if (pluginEngine.hasCopyHooks) {
+      const hookRes = await pluginEngine.runCopyText({ text: finalText, peerId });
+      if (hookRes.toast) showToast(hookRes.toast, "info", duration, resolvedAnchor);
+      if (hookRes.action === "block") return;
+      if (hookRes.action === "modify" && typeof hookRes.text === "string") {
+        finalText = hookRes.text;
+      }
+    }
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(finalText);
       showToast(toastMsg, "ok", duration, resolvedAnchor);
     } catch {
       showToast("Не удалось скопировать", "error", duration, resolvedAnchor);
@@ -2685,6 +3432,24 @@
     onforward(selectedIds());
   }
 
+  function selectBetween() {
+    if (selected.size < 2) return;
+    let minIdx = Infinity;
+    let maxIdx = -1;
+    for (let i = 0; i < items.length; i++) {
+      if (selected.has(items[i].key)) {
+        if (i < minIdx) minIdx = i;
+        if (i > maxIdx) maxIdx = i;
+      }
+    }
+    if (minIdx > maxIdx) return;
+    const next = new Set(selected);
+    for (let i = minIdx; i <= maxIdx; i++) {
+      if (items[i].first.kind !== "service") next.add(items[i].key);
+    }
+    selected = next;
+  }
+
   function deleteSelected() {
     const own = selectedItems.every((item) => item.parts.every((part) => part.outgoing));
     const checkbox =
@@ -2693,7 +3458,12 @@
           ? "Удалить также у собеседника"
           : "Удалить также у всех"
         : "";
-    confirmDel = { ids: selectedIds(), checkbox };
+    confirmDel = {
+      ids: selectedIds(),
+      checkbox,
+      secondCheckbox: "Оставить у себя локально",
+      secondChecked: saveDeleted || prefs.keepLocallyPeers.includes(peerId),
+    };
     clearSelection();
   }
 
@@ -2705,22 +3475,36 @@
           ? "Удалить также у собеседника"
           : "Удалить также у всех"
         : "";
-    confirmDel = { ids: item.parts.map((part) => part.id), checkbox };
+    confirmDel = {
+      ids: item.parts.map((part) => part.id),
+      checkbox,
+      secondCheckbox: "Оставить у себя локально",
+      secondChecked: saveDeleted || prefs.keepLocallyPeers.includes(peerId),
+    };
   }
 
-  async function doDelete(checked: boolean) {
+  async function doDelete(checked: boolean, keepLocallyChecked = false) {
     const job = startAccountJob(accountSlot);
     const confirmation = confirmDel;
     confirmDel = null;
     if (!confirmation || !jobLive(job)) return;
     const forEveryone = hasOwnMessageIds(peerId) || (confirmation.checkbox !== "" && checked);
+    const keepLocally = confirmation.secondCheckbox ? keepLocallyChecked : saveDeleted;
+    const keepLocallyParam = keepLocally !== saveDeleted ? keepLocally : undefined;
     try {
       // The captured slot binds the RPC to this chat's account even if the
       // window switches while the delete is in flight (N-02/N-11).
-      await api.deleteMessages(peerId, confirmation.ids, forEveryone, accountSlot);
+      await api.deleteMessages(peerId, confirmation.ids, forEveryone, accountSlot, keepLocallyParam);
       if (!jobLive(job)) return;
-      applyDeletion(confirmation.ids);
-      if (!saveDeleted) {
+      if (keepLocally && !prefs.keepLocallyPeers.includes(peerId)) {
+        prefs.keepLocallyPeers = [peerId, ...prefs.keepLocallyPeers].slice(0, 500);
+        saveSettings();
+      } else if (!keepLocally && prefs.keepLocallyPeers.includes(peerId)) {
+        prefs.keepLocallyPeers = prefs.keepLocallyPeers.filter((id) => id !== peerId);
+        saveSettings();
+      }
+      applyDeletion(confirmation.ids, keepLocally);
+      if (!keepLocally) {
         const gone = new Set(confirmation.ids);
         if (replyTo && gone.has(replyTo.id)) replyTo = null;
         if (editing && gone.has(editing.id)) cancelCompose();
@@ -2840,14 +3624,18 @@
     }
   }
 
+  const pinCacheKey = forumDraftKey(accountSlot, peerId, topicId);
   /** The newest pinned message, shown as a bar under the header. */
   // svelte-ignore state_referenced_locally
-  let pinned = $state<Message | null>(getPinnedCache(`${accountSlot}:${peerId}`) ?? null);
+  let pinned = $state<Message | null>(getPinnedCache(pinCacheKey) ?? null);
   let pinnedHidden = $state(false);
   let localPins = $state.raw<LocalMessagePin[]>([]);
   let serverPins = $state.raw<Message[]>([]);
   let serverPinnedTotal = $state(0);
   let serverPinnedComplete = $state(false);
+  let topicPinNextBeforeId: number | null = null;
+  let pinSummaryGeneration = 0;
+  let pinDrawerGeneration = 0;
   let pinsDrawerOpen = $state(false);
   let pinsDrawerLoading = $state(false);
   let pinsDrawerLoadingMore = $state(false);
@@ -2896,6 +3684,10 @@
   }
 
   async function fetchServerPinnedSummary(): Promise<PinnedSummary> {
+    if (topicId !== null) {
+      const { total, rows } = await api.forumTopicPins(accountSlot, peerId, topicId, null, 1);
+      return { total, latest: rows[0] ?? null };
+    }
     try {
       const summary = await api.pinnedSummary(peerId, accountSlot);
       if (summary && typeof summary === "object" && typeof summary.total === "number") {
@@ -2909,13 +3701,14 @@
   }
 
   function loadPinned(job = startAccountJob(accountSlot)) {
-    if (!jobLive(job)) return;
+    if (!pinScopeLive(job)) return;
+    const generation = ++pinSummaryGeneration;
     Promise.allSettled([
       fetchServerPinnedSummary(),
-      api.listLocalMessagePins(peerId, accountSlot),
+      topicId === null ? api.listLocalMessagePins(peerId, accountSlot) : Promise.resolve([]),
     ]).then(
       revocable(([serverRes, localRes]) => {
-        if (!jobLive(job)) return;
+        if (!pinScopeLive(job) || generation !== pinSummaryGeneration) return;
         if (serverRes.status === "fulfilled") {
           const total = Math.max(0, serverRes.value.total ?? 0);
           const latest = serverRes.value.latest ?? null;
@@ -2938,31 +3731,41 @@
               : (serverPins[0] ?? null);
           const nextPinned = pickNewestPinned(serverCandidate, localPins);
           pinned = nextPinned;
-          setPinnedCache(`${accountSlot}:${peerId}`, nextPinned);
+          setPinnedCache(pinCacheKey, nextPinned);
           pinnedHidden = false;
         }
       }),
     );
   }
 
+  function pinScopeLive(job: AccountJob) {
+    return jobLive(job) && dialog.id === peerId && (forumTopic?.id ?? null) === topicId;
+  }
+
   async function loadPinsDrawer(reset: boolean) {
     const job = startAccountJob(accountSlot);
-    if (!jobLive(job)) return;
+    if (!pinScopeLive(job)) return;
     if (reset) {
+      if (topicId !== null) pinSummaryGeneration++;
       pinsDrawerLoading = true;
     } else {
       if (pinsDrawerLoadingMore || serverPinnedComplete) return;
       pinsDrawerLoadingMore = true;
     }
+    const generation = ++pinDrawerGeneration;
+    const current = () => pinScopeLive(job) && pinDrawerGeneration === generation;
     try {
-      const beforeId = reset ? null : (serverPins.at(-1)?.id ?? null);
-      const [serverPage, localList] = await revocablePromise(
+      const beforeId = reset ? null : topicId === null ? serverPins.at(-1)?.id ?? null : topicPinNextBeforeId;
+      const [page, localList] = await revocablePromise(
         Promise.all([
-          api.sharedMedia(peerId, "pinned", beforeId, 20, accountSlot),
-          reset ? api.listLocalMessagePins(peerId, accountSlot) : Promise.resolve(localPins),
+          topicId === null
+            ? api.sharedMedia(peerId, "pinned", beforeId, 20, accountSlot).then((rows) => ({ rows, total: null, nextBeforeId: null }))
+            : api.forumTopicPins(accountSlot, peerId, topicId, beforeId, 20),
+          reset && topicId === null ? api.listLocalMessagePins(peerId, accountSlot) : Promise.resolve(localPins),
         ]),
       );
-      if (!jobLive(job)) return;
+      if (!current()) return;
+      const serverPage = page.rows;
       if (reset) {
         localPins = localList;
         serverPins = serverPage;
@@ -2970,17 +3773,18 @@
         const existing = new Set(serverPins.map((m) => m.id));
         serverPins = [...serverPins, ...serverPage.filter((m) => !existing.has(m.id))];
       }
-      serverPinnedComplete = serverPage.length < 20;
-      serverPinnedTotal = serverPinnedComplete
+      topicPinNextBeforeId = page.nextBeforeId;
+      serverPinnedComplete = topicId === null ? serverPage.length < 20 : page.nextBeforeId === null;
+      serverPinnedTotal = page.total ?? (serverPinnedComplete
         ? serverPins.length
-        : Math.max(serverPinnedTotal, serverPins.length);
+        : Math.max(serverPinnedTotal, serverPins.length));
       const nextPinned = pickNewestPinned(serverPins[0] ?? null, localPins);
       pinned = nextPinned;
-      setPinnedCache(`${accountSlot}:${peerId}`, nextPinned);
+      setPinnedCache(pinCacheKey, nextPinned);
     } catch {
       // Keep existing state on transient error.
     } finally {
-      if (jobLive(job)) {
+      if (current()) {
         pinsDrawerLoading = false;
         pinsDrawerLoadingMore = false;
       }
@@ -3064,7 +3868,7 @@
     if (dialog.kind === "user") return text;
     let who = "";
     for (let i = messages.length - 1; i >= 0 && !who; i--) {
-      if (messages[i].senderId === typing.userId) who = messages[i].senderName;
+      if (messages[i].senderId === typing.userId) who = sanitizeDisplayLabel(messages[i].senderName);
     }
     return who ? `${who.split(" ")[0]} ${text}` : text;
   });
@@ -3072,38 +3876,78 @@
   /** When the typing status was last sent, to repeat it at most every 5 s. */
   let typingSentAt = 0;
   function announceTyping() {
-    if (dialog.kind === "channel" || dialog.kind === "saved" || editing) return;
+    if (forumTopic?.closed || dialog.kind === "channel" || dialog.kind === "saved" || editing) return;
     const now = Date.now();
     if (now - typingSentAt < 5000) return;
     typingSentAt = now;
-    api.setTyping(peerId, accountSlot).catch(() => {});
+    api.setTyping(peerId, accountSlot, topicId ?? undefined).catch(() => {});
   }
 
   async function pinMessage(message: Message, pin = pinned?.id !== message.id) {
+    if (topicId !== null && (message.peerId !== peerId || message.id <= 0)) return;
     const job = startAccountJob(accountSlot);
-    if (!jobLive(job)) return;
+    if (!pinScopeLive(job)) return;
     try {
       await api.pinMessage(peerId, message.id, pin, accountSlot);
-      if (!jobLive(job)) return;
+      if (!pinScopeLive(job)) return;
+      pinSummaryGeneration++;
       if (pin) {
         const alreadyKnown = serverPinById.has(message.id);
         serverPins = [message, ...serverPins.filter((m) => m.id !== message.id)];
         if (!alreadyKnown) serverPinnedTotal += 1;
         pinned = message;
-        setPinnedCache(`${accountSlot}:${peerId}`, message);
+        setPinnedCache(pinCacheKey, message);
       } else {
         const wasKnown = serverPinById.has(message.id);
         serverPins = serverPins.filter((m) => m.id !== message.id);
         if (wasKnown) serverPinnedTotal = Math.max(0, serverPinnedTotal - 1);
         const nextPinned = pickNewestPinned(serverPins[0] ?? null, localPins);
         pinned = nextPinned;
-        setPinnedCache(`${accountSlot}:${peerId}`, nextPinned);
+        setPinnedCache(pinCacheKey, nextPinned);
       }
       pinnedHidden = false;
       showToast(pin ? "Сообщение закреплено" : "Сообщение откреплено");
-      if (!pin) loadPinned(job);
+      if (pinsDrawerOpen && topicId !== null) void loadPinsDrawer(true);
+      else if (!pin) loadPinned(job);
     } catch (err) {
-      if (jobLive(job)) error = describeError(err);
+      if (pinScopeLive(job)) error = describeError(err);
+    }
+  }
+
+  async function evictMessageCache(message: Message, album: boolean) {
+    const slot = accountSlot;
+    const job = startAccountJob(slot);
+    if (!jobLive(job)) return;
+    const expectedIds = album && message.groupedId
+      ? messages.filter((row) => row.groupedId === message.groupedId).map((row) => row.id)
+      : [message.id];
+    const finish = beginMessageCacheEviction(slot, peerId, expectedIds);
+    if (!finish) return;
+    let affectedIds: number[] = [];
+    try {
+      const result = await api.evictMessageMediaCache(peerId, message.id, album, slot);
+      affectedIds = result.messageIds;
+      for (const id of affectedIds) invalidateEvictedMessageMedia(peerId, id, slot);
+      if (!jobLive(job)) return;
+      const affected = new Set(affectedIds);
+      if (viewer?.message && affected.has(viewer.message.id) && !viewer.message.mediaPath) {
+        releaseViewerFlight();
+        viewer = null;
+      }
+      for (const id of affectedIds) {
+        if (byId.get(id)?.mediaPath) continue;
+        if (activeAudioId === id) stopAudio();
+        delete audio[id];
+      }
+      if (result.failedPaths > 0) {
+        showToast(`Удалено файлов: ${result.removedFiles}. Не удалось удалить: ${result.failedPaths}.`, "error");
+      } else {
+        showToast(result.removedFiles > 0 ? "Кэш медиа очищен" : "Кэш медиа пуст", "ok");
+      }
+    } catch (err) {
+      if (jobLive(job)) showToast(describeError(err), "error");
+    } finally {
+      finish(affectedIds);
     }
   }
 
@@ -3124,7 +3968,13 @@
     coreGroup.push({
       label: "Переслать",
       icon: "forward",
-      action: () => onforward(item.parts.map((part) => part.id)),
+      action: () => onforward(item.parts.map((part) => part.id), false),
+      holdVariant: {
+        label: "Переслать без автора",
+        icon: "forward",
+        action: () => onforward(item.parts.map((part) => part.id), true),
+        delayMs: 450,
+      },
     });
     const selection = window.getSelection()?.toString() ?? "";
     if (selection) {
@@ -3135,17 +3985,38 @@
       });
     }
     if (item.text) {
+      const textMsg = item.parts.find((p) => Boolean(p.text?.trim())) ?? first;
       coreGroup.push({
         label: "Копировать текст",
         icon: "copy",
         action: () => void copyToClipboard(item.text, "Текст скопирован"),
       });
+      coreGroup.push({
+        label: translations[textMsg.id] ? "Скрыть перевод" : "Перевести",
+        icon: "sparkle",
+        action: () => {
+          if (translations[textMsg.id]) {
+            const next = { ...translations };
+            delete next[textMsg.id];
+            translations = next;
+          } else {
+            void translateSingleMessage(textMsg);
+          }
+        },
+      });
     }
-    if (first.outgoing && !first.deleted && first.kind === "text" && item.parts.length === 1) {
+    if (first.kind === "photo" && !first.deleted) {
+      coreGroup.push({
+        label: "Копировать фото",
+        icon: "image",
+        action: () => void copyPhotoToClipboard(first),
+      });
+    }
+    if (first.outgoing && !first.deleted && item.parts.length === 1 && (first.kind === "text" || Boolean(first.text))) {
       coreGroup.push({ label: "Изменить", icon: "edit", action: () => startEdit(first) });
     }
     const firstPinned = pinned?.id === first.id || serverPinById.has(first.id);
-    const canLocalPin = !first.deleted && !first.ephemeral;
+    const canLocalPin = topicId === null && !first.deleted && !first.ephemeral;
     const isLocallyPinned = localPinnedIds.has(first.id);
     coreGroup.push({
       label: firstPinned ? "Открепить" : "Закрепить",
@@ -3164,7 +4035,8 @@
 
     // Group 2: Media, links, and voice tools
     const toolsGroup: MenuItem[] = [];
-    const savableParts = item.parts.filter((m) => SAVABLE.has(m.kind));
+    const mediaParts = item.parts.filter((m) => SAVABLE.has(m.kind));
+    const savableParts = mediaParts.filter((m) => !m.exportProtected);
     if (savableParts.length > 0) {
       const unsaved = savableParts.filter((m) => !saves[m.id]?.path);
       if (unsaved.length === 0) {
@@ -3173,9 +4045,27 @@
       } else {
         toolsGroup.push({
           icon: "save",
-          label: savableParts.length > 1 ? "Сохранить все в «Загрузки»" : "Сохранить в «Загрузки»",
+          label: savableParts.length > 1 ? "Сохранить доступные файлы" : "Сохранить файл",
           action: () => unsaved.forEach(save),
         });
+      }
+    }
+    if (mediaParts.length > 0) {
+      const cellId = Number((event.target as Element).closest<HTMLElement>("[data-cache-message-id]")?.dataset.cacheMessageId);
+      const cacheTarget = mediaParts.find((part) => part.id === cellId) ?? mediaParts[0];
+      if (!cacheTarget.deleted && cacheTarget.id > 0) {
+        toolsGroup.push({
+          label: "Очистить кэш файла",
+          icon: "delete",
+          action: () => void evictMessageCache(cacheTarget, false),
+        });
+        if (cacheTarget.groupedId) {
+          toolsGroup.push({
+            label: "Очистить кэш альбома",
+            icon: "delete",
+            action: () => void evictMessageCache(cacheTarget, true),
+          });
+        }
       }
     }
     const anchor = (event.target as HTMLElement).closest("a, button[data-copy-url]");
@@ -3272,8 +4162,50 @@
       inspectGroup.push({ label: "История правок", icon: "edit", action: () => openRevisions(editedPart) });
     }
     inspectGroup.push({ label: "Информация", icon: "info", action: () => void openMessageInfo(first) });
+    const detailRows: MenuItem[] = [
+      {
+        label: `ID: ${first.id}`,
+        action: () => void copyToClipboard(String(first.id), "ID сообщения скопирован"),
+      },
+      {
+        label: `Чат ID: ${peerId}`,
+        action: () => void copyToClipboard(String(peerId), "ID чата скопирован"),
+      },
+      {
+        label: `Дата: ${formatDay(first.date)} ${formatTime(first.date)} (${first.date})`,
+        action: () =>
+          void copyToClipboard(
+            `${formatDay(first.date)} ${formatTime(first.date)} (${first.date})`,
+            "Дата скопирована",
+          ),
+      },
+    ];
+    if (first.senderId) {
+      detailRows.push({
+        label: `Автор ID: ${first.senderId}`,
+        action: () => void copyToClipboard(String(first.senderId), "ID автора скопирован"),
+      });
+    }
+    if (first.fileName) {
+      detailRows.push({
+        label: `Файл: ${first.fileName}`,
+        action: () => void copyToClipboard(first.fileName, "Имя файла скопировано"),
+      });
+    }
+    if (first.fileSize > 0) {
+      detailRows.push({
+        label: `Размер: ${formatFileSize(first.fileSize)}`,
+        action: () => void copyToClipboard(formatFileSize(first.fileSize), "Размер скопирован"),
+      });
+    }
+    inspectGroup.push({
+      label: "Детали сообщения",
+      icon: "info",
+      submenu: detailRows,
+      action: () => {},
+    });
     const roundPart = item.parts.find((p) => p.kind === "round");
-    if (roundPart) {
+    if (roundPart && prefs.roundClientDetails) {
       inspectGroup.push({
         label: "Откуда записан кружок",
         icon: "info",
@@ -3285,6 +4217,37 @@
                 title: "Источник кружка",
                 body: formatRoundReport(report),
               };
+            }
+          } catch (err) {
+            showToast(describeError(err));
+          }
+        },
+      });
+    }
+    const videoPart = item.parts.find((p) => p.kind === "video" && !p.deleted);
+    if (videoPart && !forumTopic?.closed) {
+      const targetPeer = peerId;
+      const targetSlot = accountSlot;
+      const sourceMsgId = videoPart.id;
+      inspectGroup.push({
+        label: "Отправить как кружок (ffmpeg)",
+        icon: "video",
+        action: async () => {
+          showToast("Конвертация видео в кружок…");
+          try {
+            const sent = await api.sendVideoAsRound(
+              targetPeer,
+              targetPeer,
+              sourceMsgId,
+              null,
+              false,
+              targetSlot,
+              topicId ?? undefined,
+            );
+            if (!destroyed && dialog.id === targetPeer) {
+              append(sent);
+              onsent(sent);
+              showToast("Кружок отправлен", "ok");
             }
           } catch (err) {
             showToast(describeError(err));
@@ -3311,8 +4274,99 @@
     }
     pushGroup(dangerGroup);
 
+    const pluginMenuItems = pluginEngine.getMenuItems("message");
+    if (pluginMenuItems.length > 0) {
+      const pluginGroup: MenuItem[] = pluginMenuItems.map((pm) => ({
+        label: pm.label,
+        icon: (pm.icon as MenuItem["icon"]) || "sparkle",
+        danger: pm.danger,
+        action: () => {
+          const targetPeer = peerId;
+          const targetSlot = accountSlot;
+          void pluginEngine
+            .invokeMenuItem(pm.pluginId, pm.id, {
+              peerId: targetPeer,
+              messageId: first.id,
+              chatKind: dialog.kind === "saved" ? "user" : dialog.kind,
+              text: item.text,
+              senderName: first.senderName,
+              slot: targetSlot,
+            })
+            .then(async (res) => {
+              if (!res || destroyed || peerId !== targetPeer || accountSlot !== targetSlot) return;
+              if (res.copyText) await copyToClipboard(res.copyText, "Скопировано");
+              if (typeof res.insertDraft === "string") {
+                lastPluginComposerDraft = res.insertDraft;
+                draft = res.insertDraft;
+                await tick();
+                input?.focus();
+              }
+              if (res.toast) showToast(res.toast);
+            });
+        },
+      }));
+      pushGroup(pluginGroup);
+    }
+
     const target = item.parts.find((part) => part.reactions.length > 0) ?? first;
     const quick = quickReactions();
+    const canEditMsg =
+      first.outgoing && !first.deleted && item.parts.length === 1 && (first.kind === "text" || Boolean(first.text));
+    const quickActions: MenuQuickAction[] = [];
+    for (const actionId of prefs.contextQuickActions) {
+      if (quickActions.length >= 5) break;
+      if (actionId === "reply") {
+        quickActions.push({ id: "reply", label: "Ответить", icon: "reply", action: () => startReply(first) });
+      } else if (actionId === "copy" && item.text) {
+        quickActions.push({
+          id: "copy",
+          label: "Копировать",
+          icon: "copy",
+          action: () => void copyToClipboard(item.text, "Текст скопирован"),
+        });
+      } else if (actionId === "forward") {
+        quickActions.push({
+          id: "forward",
+          label: "Переслать",
+          icon: "forward",
+          action: () => onforward(item.parts.map((part) => part.id), false),
+        });
+      } else if (actionId === "pin") {
+        quickActions.push({
+          id: "pin",
+          label: firstPinned ? "Открепить" : "Закрепить",
+          icon: firstPinned ? "unpin" : "pin",
+          action: () => pinMessage(first, !firstPinned),
+        });
+      } else if (actionId === "delete") {
+        quickActions.push({
+          id: "delete",
+          label: "Удалить",
+          icon: "delete",
+          danger: true,
+          action: () => askDelete(item),
+        });
+      } else if (actionId === "edit" && canEditMsg) {
+        quickActions.push({ id: "edit", label: "Изменить", icon: "edit", action: () => startEdit(first) });
+      } else if (actionId === "select") {
+        quickActions.push({ id: "select", label: "Выделить", icon: "select", action: () => toggleSelect(item) });
+      }
+    }
+
+    const repeatHandler =
+      prefs.doubleRmbAction !== "none"
+        ? () => {
+            if (item.first.id === lastRmbMsgId && performance.now() - lastRmbAt <= 350) {
+              lastRmbAt = 0;
+              lastRmbMsgId = 0;
+              closeMenu();
+              executeDoubleRmbAction(item);
+              return true;
+            }
+            return false;
+          }
+        : null;
+
     openMenu(
       event,
       items,
@@ -3324,7 +4378,57 @@
           }
         : null,
       menuOwner,
+      quickActions,
+      repeatHandler,
     );
+  }
+
+  let lastRmbMsgId = 0;
+  let lastRmbAt = 0;
+
+  function executeDoubleRmbAction(item: Item) {
+    const rmbAction = prefs.doubleRmbAction;
+    if (rmbAction === "reply") startReply(item.first);
+    else if (rmbAction === "copy" && item.text) void copyToClipboard(item.text, "Текст скопирован");
+    else if (rmbAction === "forward") onforward(item.parts.map((p) => p.id), false);
+    else if (rmbAction === "pin") {
+      const isPinned = pinned?.id === item.first.id || serverPinById.has(item.first.id);
+      pinMessage(item.first, !isPinned);
+    } else if (rmbAction === "delete") askDelete(item);
+    else if (rmbAction === "select") toggleSelect(item);
+  }
+
+  function handleMessageContextMenu(event: MouseEvent, item: Item) {
+    const mentionEl = (event.target as Element | null)?.closest<HTMLElement>("[data-mention-id], [data-mention-username]");
+    if (dialog.kind === "group" && mentionEl) {
+      const uid = Number(mentionEl.dataset.mentionId);
+      if (Number.isSafeInteger(uid) && uid > 0 && uid !== dialog.id && (cachedSelfId === null || uid !== cachedSelfId)) {
+        event.preventDefault();
+        openMemberAdminMenu(event, uid, mentionEl.textContent?.trim() || "Участник");
+        return;
+      }
+      const uname = mentionEl.dataset.mentionUsername;
+      if (uname && (!selfUsername || uname.toLowerCase() !== selfUsername.toLowerCase())) {
+        event.preventDefault();
+        void openMentionUsernameAdminMenu(event, uname, mentionEl.textContent?.trim() || `@${uname}`);
+        return;
+      }
+    }
+    const rmbAction = prefs.doubleRmbAction;
+    if (rmbAction !== "none" && item.first.kind !== "service") {
+      const nowMs = performance.now();
+      if (item.first.id === lastRmbMsgId && nowMs - lastRmbAt <= 350) {
+        event.preventDefault();
+        lastRmbAt = 0;
+        lastRmbMsgId = 0;
+        closeMenu();
+        executeDoubleRmbAction(item);
+        return;
+      }
+      lastRmbMsgId = item.first.id;
+      lastRmbAt = nowMs;
+    }
+    messageMenu(event, item);
   }
 
   function albumColumns(count: number): number {
@@ -3422,7 +4526,7 @@
     return null;
   }
 
-  function restoreHeadViewport(
+  function restoreViewport(
     scroll: HTMLElement,
     anchor: ViewportAnchor | null,
     previousTop: number,
@@ -3432,9 +4536,9 @@
     const index = anchor ? rowIndexOf(anchor.id) : -1;
     if (anchor && index >= 0) winTop = Math.max(0, layout.cum[index] - anchor.offset);
     flushSync();
-    if (!jobLive(job) || scroll !== scroller) return;
+    if (!jobLive(job) || scroll !== scroller) return false;
 
-    let top = previousTop;
+    let top: number | null = null;
     if (anchor && index >= 0) {
       const key = String(items[index].key);
       const viewportTop = scroll.getBoundingClientRect().top + topInset;
@@ -3450,7 +4554,7 @@
       if (changed) {
         rowHeightsRevision += 1;
         flushSync();
-        if (!jobLive(job) || scroll !== scroller) return;
+        if (!jobLive(job) || scroll !== scroller) return false;
         for (const row of content?.querySelectorAll<HTMLElement>("[data-row-key]") ?? []) {
           if (row.dataset.rowKey === key) {
             top = scroll.scrollTop + row.getBoundingClientRect().top - viewportTop - anchor.offset;
@@ -3459,8 +4563,28 @@
         }
       }
     }
-    setScrollTop(scroll, Math.max(0, top));
+    setScrollTop(scroll, Math.max(0, top ?? previousTop));
     syncScrollWindow(scroll);
+    return top !== null;
+  }
+
+  function navigateDown() {
+    const origin = pinReturn;
+    pinReturn = null;
+    const job = origin?.job ?? startAccountJob(accountSlot);
+    if (!jobLive(job)) return;
+    revealSeq += 1;
+    clearRevealShowTimer();
+    revealState = null;
+    if (origin) {
+      bottomPinToken += 1;
+      if (scroller && restoreViewport(scroller, origin.anchor, scroller.scrollTop, job)) return;
+      if (jobLive(job)) void scrollToBottom(job);
+      return;
+    }
+    const hadUnseen = unseen > 0;
+    void scrollToBottom(job);
+    if (hadUnseen && !ghostRead) void markRead();
   }
 
   /** The id of the first unread incoming row of `rows` (oldest first): the
@@ -3510,6 +4634,19 @@
     draftTimer = null;
     clearRevealShowTimer();
     clearFloodRetryTimer();
+    if (appliedRecordMute) {
+      appliedRecordMute = false;
+      void setRecordingAudioMute(false).catch(() => {});
+    }
+    if (timelineHideTimer !== null) {
+      clearTimeout(timelineHideTimer);
+      timelineHideTimer = null;
+    }
+    if (scrollPauseTimer !== null) {
+      clearTimeout(scrollPauseTimer);
+      scrollPauseTimer = null;
+    }
+    scroller?.removeAttribute("data-scrolling");
     if (reactionBurstTimer !== null) {
       clearTimeout(reactionBurstTimer);
       reactionBurstTimer = null;
@@ -3547,9 +4684,18 @@
     expandedSpamKeys = new Set();
     liveStreamIds = new Set();
     revealedAdIds = new Set();
+    revealedPluginIds = new Set();
+    scheduleOpen = false;
+    pollModalOpen = false;
+    p2pMenuOpen = false;
+    inlineBusyKey = null;
     releaseViewerFlight();
+    releaseAudioFlight();
+    gapBeforeIds.clear();
+    gapFillInFlight.clear();
     messages = [];
     quoteRows = new Map();
+    quoteAuthors = new Map();
     quoteInFlight.clear();
     quoteQueued.clear();
     quoteMisses.clear();
@@ -3558,12 +4704,15 @@
     rowHeightsRevision += 1;
     audio = {};
     activeAudioId = null;
+    fullAudioOpen = false;
     serverPins = [];
     serverPinnedTotal = 0;
     localPins = [];
     searchResults = [];
     saves = {};
     failedOutgoing = [];
+    outgoingQueue = [];
+    outboxLoad += 1;
     uploads = [];
     reactionVersions.clear();
     editVersions.clear();
@@ -3592,7 +4741,7 @@
 
   function publishDraft(text: string, revision: number) {
     if (destroyed || !accountJobIsCurrent(draftJob)) return;
-    const update: DraftUpdate = { slot: accountSlot, peerId, text, revision };
+    const update = { slot: accountSlot, peerId, text, revision, ...(topicId === null ? {} : { topicId }) };
     // Main saves under update.slot/update.peerId: on a fast chat switch the
     // unmount flush lands after open() already moved its mutable fallbacks.
     ondraft(text, update);
@@ -3632,6 +4781,18 @@
     // Check immediately before the RPC: an await earlier in open() must not
     // send a receipt after the window was hidden or the account switched.
     if (!jobLive(job) || document.visibilityState !== "visible" || !document.hasFocus()) return;
+    if (topicId !== null) {
+      const maxId = messages.reduce((maxId, message) => Math.max(maxId, message.id), 0);
+      if (maxId <= Math.max(topicReadSent, forumTopic?.readInboxMaxId ?? 0)) return;
+      topicReadSent = maxId;
+      try {
+        await forumApi.markRead(accountSlot, peerId, topicId, maxId);
+        if (jobLive(job)) onforumread?.(topicId, maxId);
+      } catch {
+        if (topicReadSent === maxId) topicReadSent = 0;
+      }
+      return;
+    }
     try {
       await api.markRead(peerId, accountSlot);
       if (!jobLive(job)) return;
@@ -3641,10 +4802,21 @@
     }
   }
 
+  async function loadHistoryPage(beforeId: number | null) {
+    if (topicId === null) {
+      const rows = await api.history(peerId, beforeId, PAGE, accountSlot);
+      return { messages: rows, nextBeforeId: rows.length < PAGE ? null : rows.at(-1)?.id ?? null };
+    }
+    return forumApi.history(accountSlot, peerId, topicId, PAGE, beforeId);
+  }
+
   function applyOpenSettings(prefs: AppSettings) {
-    saveDeleted = prefs.saveDeleted;
-    saveTtl = prefs.saveTtl;
-    ghostRead = prefs.ghostRead;
+    const eff = effectivePrivacy(prefs, accountSlot);
+    if (eff) {
+      saveDeleted = eff.saveDeleted;
+      saveTtl = eff.saveTtl;
+      ghostRead = eff.ghostRead;
+    }
     stripOnPaste = prefs.stripTrackingOnPaste;
     dateOfForwardedMsg = prefs.dateOfForwardedMsg;
     showResultsBeforeVoting = prefs.showResultsBeforeVoting;
@@ -3711,7 +4883,7 @@
         () => {},
       );
     }
-    if ((dialog.kind === "user" || dialog.kind === "group") && jobLive(job)) {
+    if (topicId === null && (dialog.kind === "user" || dialog.kind === "group") && jobLive(job)) {
       api.chatReceipts(peerId, 500, accountSlot).then(
         revocable((list) => {
           if (!jobLive(job) || !Array.isArray(list) || list.length === 0) return;
@@ -3737,11 +4909,11 @@
       liveEditedIds = new Set();
       headRefreshPending = true;
       if (scroller && messages.length > 0) headScroll = { top: scroller.scrollTop, moved: false };
-      api.history(peerId, null, PAGE, accountSlot).then(
-        revocable((rawFresh) => {
+      loadHistoryPage(null).then(
+        revocable((page) => {
           if (!jobLive(job)) return;
           try {
-            const fresh = rawFresh.reverse();
+            const fresh = page.messages.reverse();
             noteHeadScroll();
             const scroll = headScroll?.moved ? scroller : undefined;
             headScroll = null;
@@ -3757,16 +4929,17 @@
             const anchor = scroll ? captureHeadAnchor(scroll, merged) : null;
             messages = merged;
             headRefreshPending = false;
-            reachedStart = fresh.length < PAGE;
-            unreadFrom = unreadAnchorId(messages, dialog.unread);
+            topicNextBeforeId = page.nextBeforeId;
+            reachedStart = page.nextBeforeId === null;
+            unreadFrom = unreadAnchorId(messages, scopeUnread);
             const finishFresh = () => {
               if (!jobLive(job)) return;
-              if (dialog.unread > 0) markRead();
+              if (scopeUnread > 0) markRead();
               headScroll = null;
               loading = false;
             };
             if (scroll) {
-              restoreHeadViewport(scroll, anchor, previousTop, job);
+              restoreViewport(scroll, anchor, previousTop, job);
               finishFresh();
             } else {
               const scrolled = unreadFrom !== null ? scrollToUnread(job) : scrollToBottom(job);
@@ -3803,6 +4976,10 @@
 
     const loadCached = () => {
       if (!jobLive(job)) return;
+      if (topicId !== null) {
+        loadFresh();
+        return;
+      }
       api.cachedHistory(peerId, null, PAGE, accountSlot).then(
         revocable((cached) => {
           if (!jobLive(job)) return;
@@ -3862,21 +5039,56 @@
   });
 
   let olderRequest: Promise<void> | null = null;
+  const gapBeforeIds = new Set<number>();
+  const gapFillInFlight = new Set<number>();
+
+  async function fillHistoryGap(gapId: number) {
+    if (gapFillInFlight.has(gapId) || !gapBeforeIds.has(gapId)) return;
+    const job = startAccountJob(accountSlot);
+    if (destroyed || !jobLive(job)) return;
+    gapFillInFlight.add(gapId);
+    try {
+      const result = await revocablePromise(loadHistoryPage(gapId));
+      const page = result.messages.reverse();
+      if (destroyed || !jobLive(job)) return;
+      gapBeforeIds.delete(gapId);
+      if (page.length === 0) return;
+      const present = new Set(messages.map((m) => m.id));
+      const minLoaded = page[0].id;
+      const overlapped = page.some((m) => present.has(m.id)) || result.nextBeforeId === null;
+      if (!overlapped) {
+        gapBeforeIds.add(minLoaded);
+      }
+      const mergedMap = new Map<number, Message>();
+      for (const m of messages) mergedMap.set(m.id, m);
+      for (const m of page) {
+        const prev = mergedMap.get(m.id);
+        mergedMap.set(m.id, prev ? mergeEditedMessage(prev, m) : m);
+      }
+      messages = [...mergedMap.values()].sort((a, b) => a.id - b.id);
+    } catch {
+      // Leave gapId tracked so a later scroll can retry.
+    } finally {
+      gapFillInFlight.delete(gapId);
+    }
+  }
 
   function loadOlder(): Promise<void> {
     if (olderRequest) return olderRequest;
     const job = startAccountJob(accountSlot);
-    if (loading || loadingOlder || reachedStart || messages.length === 0 || !scroller || !jobLive(job)) {
+    if (loading || loadingOlder || reachedStart || (messages.length === 0 && topicNextBeforeId === null) || !scroller || !jobLive(job)) {
       return Promise.resolve();
     }
     loadingOlder = true;
     error = "";
     olderRequest = (async () => {
       try {
-        const beforeId = messages[0].id;
-        const older = (await revocablePromise(api.history(peerId, beforeId, PAGE, accountSlot))).reverse();
+        const beforeId = topicId === null ? (messages[0]?.id ?? null) : topicNextBeforeId;
+        const page = await revocablePromise(loadHistoryPage(beforeId));
+        const older = page.messages.reverse();
         if (!jobLive(job)) return;
-        reachedStart = older.length < PAGE;
+        topicNextBeforeId = page.nextBeforeId;
+        reachedStart = page.nextBeforeId === null;
         if (older.length > 0) {
           // Keep the message under the user's eyes where it was and de-dupe
           // any live row that arrived while this page was in flight.
@@ -3888,7 +5100,7 @@
           cancelPendingRowFlush();
           messages = merged;
           if (anchor) {
-            restoreHeadViewport(scroll, anchor, scroll.scrollTop, job);
+            restoreViewport(scroll, anchor, scroll.scrollTop, job);
           } else {
             flushSync();
             if (!jobLive(job) || scroll !== scroller) return;
@@ -3905,21 +5117,79 @@
   }
 
   let headerScrolled = $state(false);
+  let headerCollapsed = $state(false);
+  let timelineVisible = $state(false);
+  let timelineRatio = $state(1);
+  let timelineHideTimer: ReturnType<typeof setTimeout> | null = null;
+
   $effect(() => {
     void dialog.id;
     headerScrolled = false;
+    headerCollapsed = false;
+    timelineVisible = false;
+    timelineRatio = 1;
+    if (timelineHideTimer !== null) {
+      clearTimeout(timelineHideTimer);
+      timelineHideTimer = null;
+    }
   });
 
+  $effect(() => {
+    if (!prefs.collapseHeaderOnScroll || selecting || searchOpen) {
+      headerCollapsed = false;
+    }
+  });
+
+  function scrubToItemIndex(idx: number) {
+    if (!scroller || items.length === 0) return;
+    const clamped = Math.max(0, Math.min(items.length - 1, idx));
+    const top = layout.cum[clamped] ?? 0;
+    setScrollTop(scroller, top);
+    syncScrollWindow(scroller);
+    timelineRatio = items.length <= 1 ? 1 : clamped / (items.length - 1);
+    if (prefs.chatTimelineScrubber && items.length >= 25) {
+      timelineVisible = true;
+      if (timelineHideTimer !== null) clearTimeout(timelineHideTimer);
+      timelineHideTimer = setTimeout(() => {
+        timelineHideTimer = null;
+        timelineVisible = false;
+      }, 1400);
+    }
+  }
+
+  let lastGapScrollTop = 0;
   function onscroll() {
     if (!scroller) return;
     if (scrollIdleTimer !== null) clearTimeout(scrollIdleTimer);
     scrollIdleTimer = setTimeout(() => {
       scrollIdleTimer = null;
     }, 140);
+    const curScrollTop = scroller.scrollTop;
+    const scrolledDown = curScrollTop > lastGapScrollTop && curScrollTop > 0;
+    lastGapScrollTop = curScrollTop;
     const distFromBottom = Math.max(0, scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop);
     headerScrolled =
       scroller.scrollHeight > scroller.clientHeight + 24 &&
       (distFromBottom > 36 || scroller.scrollTop > 24);
+    if (prefs.collapseHeaderOnScroll && !selecting && !searchOpen) {
+      if (!scrolledDown && distFromBottom > 260 && curScrollTop > 120) {
+        headerCollapsed = true;
+      } else if (scrolledDown || distFromBottom < 120) {
+        headerCollapsed = false;
+      }
+    }
+    const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    timelineRatio = maxScrollTop > 0 ? Math.min(1, Math.max(0, curScrollTop / maxScrollTop)) : 1;
+    if (prefs.chatTimelineScrubber && items.length >= 25) {
+      timelineVisible = true;
+      if (timelineHideTimer !== null) clearTimeout(timelineHideTimer);
+      timelineHideTimer = setTimeout(() => {
+        timelineHideTimer = null;
+        timelineVisible = false;
+      }, 1400);
+    } else {
+      timelineVisible = false;
+    }
     syncScrollWindow(scroller);
     showFloatingDay();
     if (scroller.scrollTop < LOAD_MARGIN) {
@@ -3927,11 +5197,37 @@
         if (!destroyed) error = describeError(err);
       });
     }
+    if (scrolledDown && gapBeforeIds.size > 0 && windowed.list.length > 0) {
+      const firstId = windowed.list[0].first.id;
+      const lastItem = windowed.list[windowed.list.length - 1];
+      const lastId = lastItem.parts[lastItem.parts.length - 1]?.id ?? lastItem.first.id;
+      for (const gapId of gapBeforeIds) {
+        if (gapId >= firstId && gapId <= lastId) {
+          void fillHistoryGap(gapId);
+          break;
+        }
+      }
+    }
   }
 
   let scrollRaf = 0;
+  let scrollPauseTimer: ReturnType<typeof setTimeout> | null = null;
   function scheduleScroll() {
     noteHeadScroll();
+    if (prefs.pauseAnimationsOnScroll && scroller) {
+      if (!scroller.hasAttribute("data-scrolling")) {
+        scroller.setAttribute("data-scrolling", "1");
+      }
+      if (scrollPauseTimer !== null) clearTimeout(scrollPauseTimer);
+      scrollPauseTimer = setTimeout(() => {
+        scrollPauseTimer = null;
+        scroller?.removeAttribute("data-scrolling");
+      }, 160);
+    } else if (scrollPauseTimer !== null) {
+      clearTimeout(scrollPauseTimer);
+      scrollPauseTimer = null;
+      scroller?.removeAttribute("data-scrolling");
+    }
     if (scrollRaf) return;
     scrollRaf = requestAnimationFrame(() => {
       scrollRaf = 0;
@@ -3950,9 +5246,10 @@
   }
 
   /** The deletion event carries no anti-delete flag, so mirror the current setting. */
-  function applyDeletion(ids: number[]) {
+  function applyDeletion(ids: number[], keepLocallyOverride?: boolean) {
     const gone = new Set(ids);
-    if (saveDeleted) {
+    const forceSave = keepLocallyOverride ?? saveDeleted;
+    if (forceSave) {
       const deletedAt = Math.floor(Date.now() / 1000);
       messages = messages.map((message) =>
         gone.has(message.id)
@@ -3965,21 +5262,27 @@
       // vanishing together with the file.
       const deletedAt = Math.floor(Date.now() / 1000);
       messages = messages
-        .map((message) =>
-          gone.has(message.id) &&
-          (message.mediaPath || burning.has(message.id) || message.deleted)
+        .map((message) => {
+          const keepExisting = keepLocallyOverride === undefined && message.deleted;
+          return gone.has(message.id) &&
+            (message.mediaPath || burning.has(message.id) || keepExisting)
             ? { ...message, deleted: true, deletedAt: message.deletedAt ?? deletedAt }
-            : message,
-        )
+            : message;
+        })
         .filter(
-          (message) =>
-            !(
+          (message) => {
+            const keepExisting = keepLocallyOverride === undefined && message.deleted;
+            return !(
               gone.has(message.id) &&
               !message.mediaPath &&
               !burning.has(message.id) &&
-              !message.deleted
-            ),
+              !keepExisting
+            );
+          },
         );
+    }
+    if (replyTo && gone.has(replyTo.id)) {
+      replyTo = messages.find((m) => m.id === replyTo!.id) ?? null;
     }
     const alive = new Set(messages.map((message) => message.id));
     forgetQuoteRows(ids.filter((id) => !alive.has(id)));
@@ -3990,9 +5293,10 @@
   /** Live events from Telegram, routed here by Main while this chat is open. */
   // Sending files: chosen with the clip button, pasted, or dropped.
   let picked = $state<File[] | null>(null);
+  let pickedCaption = $state("");
   let photoPickerOpen = $state(false);
-  /** Formats Telegram accepts as a compressed photo. */
-  const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/bmp"]);
+  /** Formats Telegram accepts as a compressed photo (WebP stickers stay raw). */
+  const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/bmp"]);
   /** Telegram's limit of items in one album. */
   const ALBUM_MAX = 10;
   let dragging = $state(false);
@@ -4010,13 +5314,52 @@
         caption: string;
         asPhoto: boolean;
         reply: Message | null;
-        /** Null until metadata probing; after a failure, the failed + remaining groups. */
+        /** Null until metadata probing. A local staging failure keeps all groups. */
         groups: FileEntry[][] | null;
       };
   type FailedOutgoing = { id: number; error: string; payload: OutgoingPayload };
   let failedOutgoing = $state.raw<FailedOutgoing[]>([]);
+  let outgoingQueue = $state.raw<QueueEntry[]>([]);
+  let outboxLoad = 0;
+  let queueAction = $state<number | null>(null);
   let retrying = $state<Record<number, boolean>>({});
   let nextOutgoingId = 0;
+
+  function outgoingScope() {
+    return { slot: accountSlot, peerId, topicId };
+  }
+
+  async function refreshOutgoingQueue() {
+    const scope = outgoingScope();
+    const job = startAccountJob(scope.slot);
+    const serial = ++outboxLoad;
+    if (!jobLive(job)) return;
+    try {
+      const rows = await outboxApi.list(scope);
+      if (jobLive(job) && serial === outboxLoad && peerId === scope.peerId && topicId === scope.topicId) {
+        outgoingQueue = rows ?? [];
+      }
+    } catch {
+      // The queue remains on disk and becomes visible on the next refresh.
+    }
+  }
+
+  async function changeOutgoingQueue(entry: QueueEntry, cancel: boolean) {
+    const slot = accountSlot;
+    const job = startAccountJob(slot);
+    if (!jobLive(job) || queueAction !== null) return;
+    queueAction = entry.id;
+    try {
+      await outboxApi.change(slot, entry.id, cancel);
+    } catch (err) {
+      if (jobLive(job)) showToast(describeError(err), "error");
+    } finally {
+      if (jobLive(job)) {
+        queueAction = null;
+        void refreshOutgoingQueue();
+      }
+    }
+  }
 
   function failOutgoing(payload: OutgoingPayload, err: unknown, id?: number) {
     const failure = { id: id ?? ++nextOutgoingId, error: describeError(err), payload };
@@ -4033,6 +5376,7 @@
 
   function pick(files: FileList | File[] | null | undefined) {
     const list = [...(files ?? [])].filter((file) => file.size > 0);
+    if (forumTopic?.closed) return;
     // More files while the send box is open join the ones already there.
     if (list.length > 0) picked = picked ? [...picked, ...list] : list;
   }
@@ -4066,9 +5410,26 @@
     return raw;
   }
 
-  async function sendFiles(files: File[], caption: string, asPhoto: boolean) {
+  async function sendFiles(files: File[], caption: string, asPhoto: boolean, bypassConfirm = false) {
+    if (!bypassConfirm && files.length > 0) {
+      const isSticker = files.some((f) => f.type === "image/webp" || /\.webp$|\.tgs$/i.test(f.name));
+      const isGif = files.some((f) => f.type === "image/gif" || /\.gif$/i.test(f.name));
+      if (appSettings?.askBeforeSendingSticker && isSticker) {
+        picked = null;
+        pickedCaption = caption;
+        pendingMediaConfirm = { files, caption, asPhoto, kind: "sticker" };
+        return;
+      }
+      if (appSettings?.askBeforeSendingGif && isGif) {
+        picked = null;
+        pickedCaption = caption;
+        pendingMediaConfirm = { files, caption, asPhoto, kind: "gif" };
+        return;
+      }
+    }
     const reply = replyTo;
     picked = null;
+    pickedCaption = "";
     const expandedCaption = cleanOutgoingText(expandMentionsForSend(caption));
     await sendFilePayload({ kind: "files", files, caption: expandedCaption, asPhoto, reply, groups: null });
   }
@@ -4114,68 +5475,32 @@
       })),
     ];
 
-    for (const [index, group] of groups.entries()) {
-      if (!jobLive(job)) return;
-      // After a failure the failed group is index zero: its caption/reply are
-      // the correct remaining payload, and later groups stay queued.
-      const text = index === 0 ? payload.caption : "";
-      const reply = index === 0 ? payload.reply : null;
-      try {
-        let sent: Message[];
-        if (group.length === 1) {
-          const [{ file, token, asPhoto: photo, video }] = group;
-          sent = [
-            await api.sendFile(
-              peerId,
-              file,
-              { caption: text, asPhoto: photo, video, replyTo: reply?.id ?? null, token },
-              accountSlot,
-            ),
-          ];
-        } else {
-          for (const { file, token } of group) {
-            if (!jobLive(job)) return;
-            await api.uploadFile(file, token, accountSlot);
-            if (!jobLive(job)) return;
-          }
-          sent = await api.sendAlbum(
-            peerId,
-            group.map(({ token, asPhoto: photo, video }) => ({ token, asPhoto: photo, video })),
-            text,
-            reply?.id ?? null,
-            accountSlot,
-          );
-        }
-        if (!jobLive(job)) return;
-        for (const message of sent) {
-          append(message);
-          onsent(message);
-        }
-        if (index === 0 && replyTo === reply) replyTo = null;
-        await scrollToBottom(job);
-      } catch (err) {
-        if (jobLive(job)) {
-          const remaining = groups!.slice(index);
-          const remainingTokens = new Set(remaining.flat().map((entry) => entry.token));
-          uploads = uploads.filter((upload) => !remainingTokens.has(upload.token));
-          failOutgoing({
-            ...payload,
-            files: remaining.flat().map((entry) => entry.file),
-            caption: text,
-            reply,
-            groups: remaining,
-          }, err, failedId);
-        }
-        return;
-      } finally {
-        if (jobLive(job)) {
-          const done = new Set(group.map((entry) => entry.token));
-          uploads = uploads.filter((upload) => !done.has(upload.token));
-        }
-      }
+    let text = payload.caption;
+    const reply = payload.reply;
+    let effectiveReplyToId = reply?.id ?? null;
+    if (reply?.deleted) {
+      const quoted = applyDeletedReplyQuote(text, reply, dialog.kind === "group" || dialog.kind === "channel");
+      text = quoted.text;
+      effectiveReplyToId = quoted.replyToId;
     }
-    if (jobLive(job) && failedId !== undefined) {
-      failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
+    try {
+      const receipt = await outboxApi.files(outgoingScope(), effectiveReplyToId, groups, text);
+      if (!jobLive(job)) return;
+      if (receipt.queued) void refreshOutgoingQueue();
+      for (const message of receipt.messages) {
+        append(message);
+        onsent(message);
+      }
+      if (replyTo === reply) replyTo = null;
+      if (failedId !== undefined) failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
+      await scrollToBottom(job);
+    } catch (err) {
+      if (jobLive(job)) failOutgoing({ ...payload, groups }, err, failedId);
+    } finally {
+      if (jobLive(job)) {
+        const done = new Set(groups.flat().map((entry) => entry.token));
+        uploads = uploads.filter((upload) => !done.has(upload.token));
+      }
     }
   }
 
@@ -4208,7 +5533,7 @@
   function ondragover(event: DragEvent) {
     if (!event.dataTransfer?.types.includes("Files")) return;
     event.preventDefault();
-    dragging = true;
+    if (!forumTopic?.closed) dragging = true;
   }
 
   function ondrop(event: DragEvent) {
@@ -4233,7 +5558,18 @@
     let scroll = false;
     let read = false;
     for (const event of events) {
-      if (event.type === "readOutbox" && event.peerId === peerId) {
+      if (event.type === "outgoingQueue" && event.peerId === peerId &&
+        (topicId === null || (event.topicId ?? GENERAL_TOPIC_ID) === topicId)) {
+        void refreshOutgoingQueue();
+        for (const message of event.messages) {
+          if (message.id <= 0 || (next ?? messages).some((row) => row.id === message.id)) continue;
+          ensureNext().push(message);
+          changed = true;
+          markFreshMessage(message.id);
+          onsent(message);
+          if (atBottom) scroll = true;
+        }
+      } else if (topicId === null && event.type === "readOutbox" && event.peerId === peerId) {
         const previous = Math.max(dialog.readOutbox, readBox);
         readBox = Math.max(readBox, event.maxId);
         // The GetPeerDialogs snapshot gives us the watermark alone. A live
@@ -4261,7 +5597,7 @@
           copy[at] = { ...copy[at], forwards: event.forwards };
           changed = true;
         }
-      } else if (event.type === "readInbox" && event.peerId === peerId) {
+      } else if (topicId === null && event.type === "readInbox" && event.peerId === peerId) {
         unseen = event.stillUnread;
       } else if (event.type === "upload") {
         uploads = uploads.map((upload) =>
@@ -4279,8 +5615,12 @@
           invalidateMessageMedia(peerId, event.id, accountSlot);
         }
       } else if (event.type === "pinned") {
-        if (event.peerId === peerId) loadPinned();
-      } else if (event.type === "message" && event.message.peerId === peerId) {
+        if (event.peerId === peerId) {
+          if (pinsDrawerOpen && topicId !== null) void loadPinsDrawer(true);
+          else loadPinned();
+        }
+      } else if (event.type === "message" && event.message.peerId === peerId &&
+        (topicId === null || (event.topicId ?? GENERAL_TOPIC_ID) === topicId)) {
         const source = next ?? messages;
         if (!source.some((m) => m.id === event.message.id)) {
           ensureNext().push(event.message);
@@ -4292,6 +5632,17 @@
               approxActivity = { at: actAt, source: "dm", chatTitle: null };
             }
           }
+          if (appSettings?.hideBlockedMessages && (event.hiddenByBlockList || hiddenByBlockList(
+            event.message,
+            blockedPeersFor(accountSlot),
+            appSettings.hideBlockedReplies,
+            event.message.replyToId !== null
+              ? quoteForBlockList(event.message.replyToId, source.find((message) => message.id === event.message.replyToId))
+              : undefined,
+          ))) {
+            if (!event.message.outgoing && atBottom && document.hasFocus()) read = true;
+            continue;
+          }
           if (atBottom) scroll = true;
           else unseen += 1;
           if (!event.message.outgoing && atBottom && document.hasFocus()) read = true;
@@ -4300,6 +5651,21 @@
           if (Math.abs(nowSec - msg.date) <= 15) {
             enqueueTypingAnimation(msg);
             markFreshMessage(msg.id);
+          }
+          if (pluginEngine.hasIncomingHooks) {
+            void pluginEngine
+              .runIncomingMessage({
+                peerId,
+                messageId: msg.id,
+                chatKind: dialog.kind === "saved" ? "user" : dialog.kind,
+                text: msg.text,
+                outgoing: msg.outgoing,
+                senderName: msg.senderName,
+                slot: accountSlot,
+              })
+              .then((res) => {
+                if (!destroyed && res.toast) showToast(res.toast);
+              });
           }
         }
       } else if (event.type === "edited" && event.message.peerId === peerId) {
@@ -4358,12 +5724,28 @@
         forgetQuoteRows(event.ids.filter((id) => !aliveAfter.has(id)));
         changed = true;
         if (editing && gone.has(editing.id)) cancelCompose();
-        if (replyTo && !aliveAfter.has(replyTo.id)) replyTo = null;
+        if (replyTo && gone.has(replyTo.id)) {
+          replyTo = copy.find((m) => m.id === replyTo!.id) ?? null;
+        } else if (replyTo && !aliveAfter.has(replyTo.id)) {
+          replyTo = null;
+        }
         const remainingSelected = [...selected].filter((id) => !gone.has(id));
         if (remainingSelected.length !== selected.size) selected = new Set(remainingSelected);
       }
     }
-    if (changed && next) messages = next;
+    if (changed && next) {
+      const updated = next as Message[];
+      if (scroll && updated.length > MAX_LIVE_MESSAGES) {
+        const dropCount = updated.length - MAX_LIVE_MESSAGES;
+        for (let i = 0; i < dropCount; i++) {
+          rowHeights.delete(updated[i].id);
+        }
+        messages = updated.slice(dropCount);
+        reachedStart = false;
+      } else {
+        messages = updated;
+      }
+    }
     if (scroll) scrollToBottom();
     if (read) markRead();
   }
@@ -4472,32 +5854,102 @@
     reply: Message | null,
     clearDraft: { source: string; revision: number } | null,
     failedId?: number,
+    sendOpts?: { silent?: boolean; scheduleDate?: number | null; raw?: boolean },
   ): Promise<Message | null> {
     const job = startAccountJob(accountSlot);
-    if (!jobLive(job)) return null;
+    if (!jobLive(job) || forumTopic?.closed) return null;
     if (failedId === undefined) sending = true;
     error = "";
-    const outgoingText = cleanOutgoingText(text);
+    let outgoingText = sendOpts?.raw ? text : cleanOutgoingText(text);
+    let effectiveReplyToId: number | null = reply?.id ?? null;
+    if (reply?.deleted) {
+      const quoted = applyDeletedReplyQuote(
+        outgoingText,
+        reply,
+        dialog.kind === "group" || dialog.kind === "channel",
+      );
+      outgoingText = quoted.text;
+      effectiveReplyToId = quoted.replyToId;
+    }
+    const isScheduled = sendOpts?.scheduleDate != null;
     try {
-      const sent = await api.sendMessage(peerId, outgoingText, reply?.id ?? null, accountSlot);
+      const receipt = isScheduled ? null : await outboxApi.submit(outgoingScope(), effectiveReplyToId, {
+        kind: "text", body: outgoingText, silent: sendOpts?.silent ?? false,
+      });
+      const sent = receipt ? receipt.messages[0] ?? null : topicId === null
+        ? await api.sendMessage(peerId, outgoingText, effectiveReplyToId, accountSlot, sendOpts)
+        : await forumApi.send(accountSlot, peerId, topicId, outgoingText, effectiveReplyToId, sendOpts);
       if (!jobLive(job)) return null;
       const ownsDraft = clearDraft && draft === clearDraft.source && draftRevision === clearDraft.revision;
       if (ownsDraft) draft = "";
       if ((ownsDraft || failedId !== undefined) && replyTo === reply) replyTo = null;
-      append(sent);
-      if (failedId === undefined) enqueueTypingAnimation(sent);
-      onsent(sent);
-      if (failedId !== undefined) failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
-      await scrollToBottom(job);
+      if (isScheduled) {
+        showToast("Сообщение запланировано", "ok");
+      } else {
+        if (receipt?.queued) void refreshOutgoingQueue();
+        if (sent) {
+          append(sent);
+          if (failedId === undefined) enqueueTypingAnimation(sent);
+          onsent(sent);
+        }
+        if (failedId !== undefined) failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
+        await scrollToBottom(job);
+        if (sendOpts?.silent && sent) showToast("Отправлено без звука");
+      }
       return sent;
     } catch (err) {
-      if (jobLive(job)) failOutgoing({ kind: "text", text: outgoingText, reply }, err, failedId);
+      if (jobLive(job) && !isScheduled) {
+        failOutgoing(
+          { kind: "text", text: outgoingText, reply: effectiveReplyToId === null ? null : reply },
+          err,
+          failedId,
+        );
+      } else if (jobLive(job) && isScheduled) {
+        showToast(describeError(err), "error");
+      }
       return null;
     } finally {
       if (jobLive(job)) {
         if (failedId === undefined) sending = false;
         input?.focus();
       }
+    }
+  }
+
+  async function sendRichDraft(markdown: string) {
+    const job = startAccountJob(accountSlot);
+    if (!jobLive(job) || sending || forumTopic?.closed) return;
+    const reply = replyTo;
+    const original = draft;
+    const revision = draftRevision;
+    sending = true;
+    try {
+      let payload = cleanOutgoingText(markdown);
+      if (pluginEngine.hasSendHooks) {
+        const pluginRes = await pluginEngine.runSendMessage({
+          peerId,
+          chatKind: dialog.kind === "saved" ? "user" : dialog.kind,
+          text: payload,
+          slot: accountSlot,
+        });
+        if (!jobLive(job)) return;
+        if (pluginRes.toast) showToast(pluginRes.toast);
+        if (pluginRes.action === "cancel") return;
+        if (pluginRes.action === "modify" && typeof pluginRes.text === "string") payload = pluginRes.text;
+      }
+      const receipt = await outboxApi.submit(outgoingScope(), reply?.deleted ? null : (reply?.id ?? null), {
+        kind: "rich", markdown: payload,
+      });
+      if (!jobLive(job)) return;
+      if (draft === original && draftRevision === revision) draft = "";
+      if (replyTo === reply) replyTo = null;
+      richEditorOpen = false;
+      if (receipt.queued) void refreshOutgoingQueue();
+      for (const sent of receipt.messages) { append(sent); onsent(sent); }
+      await scrollToBottom(job);
+      input?.focus();
+    } finally {
+      if (jobLive(job)) sending = false;
     }
   }
 
@@ -4551,12 +6003,68 @@
     return firstSent;
   }
 
-  async function send() {
+  async function sendP2pKeyOffer() {
+    if (p2pBusy || sending || dialog.kind !== "user") return;
+    p2pBusy = true;
+    try {
+      const offer = await createKeyOffer(accountSlot, peerId);
+      await sendTextPayload(offer, null, null, undefined, { raw: true });
+      p2pMenuOpen = false;
+      showToast("P2P-ключ отправлен собеседнику");
+    } catch (err) {
+      error = describeError(err);
+    } finally {
+      p2pBusy = false;
+    }
+  }
+
+  async function sendP2pSealed(kind: "ink" | "capsule", delaySec = 0) {
+    const raw = draft.trim();
+    if (!raw || p2pBusy || sending || dialog.kind !== "user") return;
+    p2pBusy = true;
+    try {
+      const payload =
+        kind === "ink"
+          ? await encryptInvisibleInk(accountSlot, peerId, raw)
+          : await encryptTimeCapsule(accountSlot, peerId, raw, Math.floor(Date.now() / 1000) + delaySec);
+      const source = draft;
+      await sendTextPayload(payload, replyTo, { source, revision: draftRevision }, undefined, { raw: true });
+      p2pMenuOpen = false;
+    } catch (err) {
+      error = describeError(err);
+    } finally {
+      p2pBusy = false;
+    }
+  }
+
+  async function send(sendOpts?: { silent?: boolean; scheduleDate?: number | null }) {
     const source = draft;
     const text = source.trim();
-    if (!text || sending || destroyed) return;
+    if (!text || sending || p2pBusy || destroyed || forumTopic?.closed) return;
     if (!editing) {
-      const expandedText = cleanOutgoingText(expandMentionsForSend(text));
+      let expandedText = cleanOutgoingText(expandMentionsForSend(text));
+      if (pluginEngine.hasSendHooks) {
+        const pluginJob = startAccountJob(accountSlot);
+        const pluginRes = await pluginEngine.runSendMessage({
+          peerId,
+          chatKind: dialog.kind === "saved" ? "user" : dialog.kind,
+          text: expandedText,
+          slot: accountSlot,
+        });
+        if (!jobLive(pluginJob)) return;
+        if (pluginRes.toast) showToast(pluginRes.toast);
+        if (pluginRes.action === "cancel") {
+          if (draft === source) draft = "";
+          return;
+        }
+        if (pluginRes.action === "modify" && typeof pluginRes.text === "string") {
+          expandedText = pluginRes.text;
+        }
+      }
+      if (sendOpts?.silent || sendOpts?.scheduleDate != null) {
+        await sendTextPayload(expandedText, replyTo, { source, revision: draftRevision }, undefined, sendOpts);
+        return;
+      }
       if (dialog.kind === "group" && ALL_MENTION_TOKEN_RE.test(expandedText)) {
         await sendWithAllMention(expandedText, replyTo, { source, revision: draftRevision });
         return;
@@ -4955,6 +6463,9 @@
     } else if (showAllMentionSuggest && event.key === "Tab" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       void completeAllMention();
+    } else if (inlineMathHint && (event.key === " " || event.key === "Tab") && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      applyInlineMath(event.key === " " ? " " : "");
     } else if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       send();
@@ -4972,6 +6483,32 @@
     }
   }
 
+  async function copyPhotoToClipboard(msg: Message) {
+    try {
+      const url = msg.deleted && msg.mediaPath
+        ? await deletedMediaUrl(msg.peerId, msg.id, accountSlot)
+        : await messageFileUrl(msg.peerId, msg.id, undefined, accountSlot);
+      if (!url) {
+        showToast("Фото ещё не загружено");
+        return;
+      }
+      await copyImage(url);
+    } catch {
+      showToast("Не удалось скопировать фото", "error");
+    }
+  }
+
+  async function resolveSelfPeerId(): Promise<number | null> {
+    const parsed = Number(accountSlot);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+    try {
+      const state = await api.getState();
+      return state.stage === "ready" ? state.me.id : null;
+    } catch {
+      return null;
+    }
+  }
+
   function rowDblClick(event: MouseEvent, item: Item) {
     if (selecting || item.first.kind === "service") return;
     const target = event.target as HTMLElement | null;
@@ -4984,7 +6521,61 @@
     }
     const sel = document.getSelection();
     if (sel && !sel.isCollapsed) return;
-    startReply(item.first);
+    const first = item.first;
+    const action = first.outgoing ? prefs.doubleTapOutgoing : prefs.doubleTapIncoming;
+    if (action === "none") return;
+    if (action === "reply") {
+      startReply(first);
+    } else if (action === "edit") {
+      if (first.outgoing && !first.deleted && item.parts.length === 1 && (first.kind === "text" || Boolean(first.text))) {
+        startEdit(first);
+      }
+    } else if (action === "copy") {
+      if (item.text) void copyToClipboard(item.text, "Текст скопирован");
+    } else if (action === "react") {
+      const emoji = quickReactions()[0];
+      if (emoji) void react(first, emoji);
+    } else if (action === "save") {
+      void (async () => {
+        const selfId = await resolveSelfPeerId();
+        if (!selfId) return;
+        try {
+          await api.forwardMessages(peerId, item.parts.map((p) => p.id), selfId, false, accountSlot);
+          showToast("Сохранено в «Избранное»");
+        } catch (err) {
+          showToast(describeError(err));
+        }
+      })();
+    } else if (action === "repeat") {
+      if (item.text) {
+        const targetPeer = peerId;
+        const targetSlot = accountSlot;
+        const job = startAccountJob(targetSlot);
+        void (async () => {
+          let nextText = item.text;
+          if (pluginEngine.hasSendHooks) {
+            const pluginRes = await pluginEngine.runSendMessage({
+              peerId: targetPeer,
+              chatKind: dialog.kind === "saved" ? "user" : dialog.kind,
+              text: nextText,
+              slot: targetSlot,
+            });
+            if (destroyed || peerId !== targetPeer || accountSlot !== targetSlot || !accountJobIsCurrent(job)) {
+              return;
+            }
+            if (pluginRes.toast) showToast(pluginRes.toast);
+            if (pluginRes.action === "cancel") return;
+            if (pluginRes.action === "modify" && typeof pluginRes.text === "string") {
+              nextText = pluginRes.text;
+            }
+          }
+          if (destroyed || peerId !== targetPeer || accountSlot !== targetSlot || !accountJobIsCurrent(job)) {
+            return;
+          }
+          await sendTextPayload(nextText, null, null);
+        })();
+      }
+    }
   }
 
   /** Sends the finished recording as a voice note. */
@@ -4999,11 +6590,11 @@
     if (!jobLive(job)) return;
     error = "";
     try {
-      const sent = await api.sendVoice(peerId, blob, reply?.id ?? null, accountSlot);
+      const receipt = await outboxApi.voice(outgoingScope(), reply?.deleted ? null : (reply?.id ?? null), blob);
       if (!jobLive(job)) return;
       if (replyTo === reply) replyTo = null;
-      append(sent);
-      onsent(sent);
+      if (receipt.queued) void refreshOutgoingQueue();
+      for (const sent of receipt.messages) { append(sent); onsent(sent); }
       if (failedId !== undefined) failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
       await scrollToBottom(job);
     } catch (err) {
@@ -5027,6 +6618,7 @@
     }
   }
 
+  void refreshOutgoingQueue();
   open();
 </script>
 
@@ -5087,18 +6679,36 @@
         // The row toggles selection on the capture phase: keep the click here.
         event.stopPropagation();
         openRevisions(message);
-      }}>изменено</button
+      }}>{#if prefs.replaceEditedWithIcon}<Icon name="edit" size={11} />{:else}изменено{/if}</button
     > · {/if}
 {/snippet}
 
 {#snippet fwdHeader(message: Message)}
   {#if message.fwdName || message.fwdDate}
     {@const fwdToday = !!message.fwdDate && dayKey(message.fwdDate) === dayKey(now)}
+    {@const fwdAuthor = message.fwdName ? sanitizeDisplayLabel(message.fwdName) : ""}
     <span class="fwd"
-      >{message.fwdName ? `Переслано от ${message.fwdName}` : "Переслано"}{#if dateOfForwardedMsg && message.fwdDate} · {fwdToday
+      >{fwdAuthor ? `Переслано от ${fwdAuthor}` : "Переслано"}{#if dateOfForwardedMsg && message.fwdDate} · {fwdToday
           ? formatTime(message.fwdDate)
           : `${formatDay(message.fwdDate)} ${formatTime(message.fwdDate)}`}{/if}</span
     >
+  {/if}
+{/snippet}
+
+{#snippet renderRichContent(part: Message)}
+  {#if part.richContent}
+    {#key part.richContent}
+    <RichMessageBlocks
+      rich={part.richContent}
+      busyKey={inlineBusyKey?.startsWith(`${part.id}:`) ? inlineBusyKey.slice(String(part.id).length + 1) : null}
+      onbutton={(button, key) => void pressInlineButton(part, button, key)}
+      ondocument={part.exportProtected ? undefined : (document) => void saveRichDocument(part, document)}
+      onload={() => loadRichContent(part)}
+      onlink={openLink}
+      onmention={(username) => onopenchat({ username })}
+      onmentionid={(id) => onopenchat({ id })}
+    />
+    {/key}
   {/if}
 {/snippet}
 
@@ -5108,7 +6718,7 @@
       class="sender"
       style:--sender-dark={nameColor(message.senderId)}
       style:--sender-light={nameColorLight(message.senderId)}
-    >{message.senderName}</span>
+    >{sanitizeDisplayLabel(message.senderName)}</span>
     <ClientBadges peerId={message.senderId} />
   </div>
 {/snippet}
@@ -5181,9 +6791,9 @@
         }
       }}
       ondblclick={(e) => e.stopPropagation()}
-      aria-label="Развернуть {item.spamCount} одинаковых сообщений"
-    >×{item.spamCount}</button>
-  {:else if prefs.antiSpamCollapse && expandedSpamKeys.has(item.key)}
+      aria-label="Развернуть {item.spamCount} сообщений"
+    >{item.floodCollapsed ? `+${item.spamCount}` : `×${item.spamCount}`}</button>
+  {:else if (prefs.antiSpamCollapse || prefs.smartFloodCollapse) && expandedSpamKeys.has(item.key)}
     <button
       type="button"
       class="spam-collapse"
@@ -5263,13 +6873,43 @@
         </button>
       {:else}
         {@const prof = peerProfile(message.senderId ?? dialog.id)}
-        <Avatar
-          peerId={message.senderId ?? dialog.id}
-          photoId={prof.photoId}
-          title={message.senderName || prof.title}
-          slot={accountSlot}
-          size={32}
-        />
+        {@const senderLabel = sanitizeDisplayLabel(message.senderName) || prof.title || "Участник"}
+        {#if dialog.kind === "group" && message.senderId && message.senderId > 0 && message.senderId !== dialog.id && (cachedSelfId === null || message.senderId !== cachedSelfId) && !message.outgoing}
+          <button
+            type="button"
+            class="msg-avatar-btn"
+            aria-label={senderLabel}
+            onclick={(e) => e.stopPropagation()}
+            onpointerdown={(e) => startAvatarHold(e, message.senderId!, senderLabel)}
+            onpointerup={cancelAvatarHold}
+            onpointercancel={cancelAvatarHold}
+            onpointerleave={cancelAvatarHold}
+            oncontextmenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              cancelAvatarHold();
+              openMemberAdminMenu(e, message.senderId!, senderLabel);
+            }}
+          >
+            <Avatar
+              peerId={message.senderId ?? dialog.id}
+              photoId={prof.photoId}
+              title={senderLabel}
+              slot={accountSlot}
+              size={32}
+            />
+          </button>
+        {:else}
+          <div class="msg-avatar-static" aria-hidden="true">
+            <Avatar
+              peerId={message.senderId ?? dialog.id}
+              photoId={prof.photoId}
+              title={senderLabel}
+              slot={accountSlot}
+              size={32}
+            />
+          </div>
+        {/if}
       {/if}
     {/if}
   </div>
@@ -5329,6 +6969,11 @@
       event.stopImmediatePropagation();
       linkModal = null;
       input?.focus();
+    } else if (scheduleOpen) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      scheduleOpen = false;
+      input?.focus();
     } else if (confirmSpamExpand) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -5369,6 +7014,9 @@
   aria-label="Чат"
   class:rowselect={selecting}
   class:dragselect={dragMoved}
+  class:wide-channel={dialog.kind === "channel" && prefs.wideChannelPosts}
+  class:peer-tinted={prefs.peerTintedGlass}
+  style:--peer-tint={prefs.peerTintedGlass ? peerTint : undefined}
   style:--chat-top-inset={topInset > 0 ? `${topInset}px` : undefined}
   style:--chat-bottom-inset={bottomInset > 0 ? `${bottomInset}px` : undefined}
   {ondragover}
@@ -5387,6 +7035,9 @@
         <div class="select-bar glass-surface" use:liquidGlass={{ radius: 22, tier: "bar", chromatic: true }}>
           <button class="sb-x" use:squish={{ dragPull: true, scale: 0.92 }} onclick={clearSelection} aria-label="Отменить выделение"><Icon name="close" size={14} /></button>
           <span class="sb-count">Выбрано: {selectedItems.length}</span>
+          {#if selected.size >= 2}
+            <button class="ghost sb-action" use:squish={{ dragPull: true, scale: 0.93 }} onclick={selectBetween}><Icon name="selectAll" size={14} />Между</button>
+          {/if}
           <button class="ghost sb-action" use:squish={{ dragPull: true, scale: 0.93 }} onclick={copySelected}><Icon name="copy" size={14} />Копировать</button>
           <button class="ghost sb-action" use:squish={{ dragPull: true, scale: 0.93 }} onclick={forwardSelected}><Icon name="forward" size={14} />Переслать</button>
           <button class="ghost sb-action danger-text" use:squish={{ dragPull: true, scale: 0.93 }} onclick={deleteSelected}><Icon name="delete" size={14} />Удалить</button>
@@ -5396,6 +7047,7 @@
         class:glass-surface={prefs.chatHeaderStyle !== "capsule"}
         class:ios-capsule={prefs.chatHeaderStyle === "capsule"}
         class:header-scrolled={headerScrolled}
+        class:header-collapsed={headerCollapsed}
         class:chat-enter={prefs.chatEnterAnim}
         class:hidden={selecting}
         use:liquidGlass={{ radius: 22, tier: "bar", disabled: prefs.chatHeaderStyle === "capsule" }}
@@ -5447,7 +7099,11 @@
               {/if}
               <span class="names">
                 <span class="title">{dialogTitle(dialog)}</span>
-                {#if typing}
+                {#if forumTopic}
+                  <span class="status" class:online={typing !== null}>
+                    {forumTopic.title || (topicId === GENERAL_TOPIC_ID ? "Общая" : `Тема ${topicId}`)}{typing ? ` · ${typingLine}` : ""}
+                  </span>
+                {:else if typing}
                   <span class="status online">{typingLine}</span>
                 {:else if dialog.kind === "user" && dialog.presence}
                   {@const approxKind =
@@ -5486,13 +7142,29 @@
               </button>
             {/if}
           {/if}
+          {#if headerCollapsed}
+            <button
+              type="button"
+              class="header-expand-btn"
+              onclick={() => (headerCollapsed = false)}
+              aria-label="Развернуть шапку"
+              title="Развернуть шапку"
+            >
+              <Icon name="chevron-down" size={14} />
+            </button>
+          {/if}
         </div>
         <div
           class="header-actions-slot"
           class:glass-surface={prefs.chatHeaderStyle === "capsule"}
           use:liquidGlass={{ radius: 22, tier: "capsule", disabled: prefs.chatHeaderStyle !== "capsule" }}
         >
-          {#if onclean}
+          {#if onforum}
+            <button type="button" class="header-icon-btn" onclick={onforum} aria-label="Темы форума" title="Темы форума">
+              <Icon name="chat" size={18} />
+            </button>
+          {/if}
+          {#if onclean && topicId === null}
             <button
               type="button"
               class="header-icon-btn cleaner-icon-btn"
@@ -5504,7 +7176,29 @@
               <Icon name="trash-chat" size={18} />
             </button>
           {/if}
-          <button class="header-icon-btn search-btn" bind:this={searchBtnEl} use:squish={{ dragPull: true, scale: 0.93 }} onclick={openSearch} aria-label="Поиск в чате">
+          <button
+            type="button"
+            class="header-icon-btn"
+            class:active={autoTranslateEnabled}
+            aria-pressed={autoTranslateEnabled}
+            use:squish={{ dragPull: true, scale: 0.9 }}
+            onclick={() => void toggleChatAutoTranslate()}
+            aria-label="Автоперевод чата"
+            title={autoTranslateEnabled ? "Выключить автоперевод чата" : "Включить автоперевод чата"}
+          >
+            <Icon name="sparkle" size={18} />
+          </button>
+          <button
+            type="button"
+            class="header-icon-btn"
+            use:squish={{ dragPull: true, scale: 0.9 }}
+            onclick={() => void revealMessage(topicId ?? 1)}
+            aria-label={topicId === null ? "В начало чата" : "В начало темы"}
+            title={topicId === null ? "В начало чата" : "В начало темы"}
+          >
+            <Icon name="chevron-up" size={18} />
+          </button>
+          <button class="header-icon-btn search-btn" bind:this={searchBtnEl} use:squish={{ dragPull: true, scale: 0.93 }} onclick={openSearch} aria-label={searchLabel}>
             <Icon name="search" size={20} strokeWidth={2} />
           </button>
         </div>
@@ -5519,8 +7213,8 @@
             bind:this={searchInput}
             bind:value={searchQuery}
             type="search"
-            placeholder="Поиск в чате"
-            aria-label="Поиск в чате"
+            placeholder={searchLabel}
+            aria-label={searchLabel}
             spellcheck="false"
             onkeydown={(e) => {
               if (e.key === "Escape") {
@@ -5558,21 +7252,26 @@
           </button>
           <button class="cs-x" onclick={() => closeSearch(true)} aria-label="Закрыть поиск"><Icon name="close" size={14} /></button>
         </div>
+        {#if topicId !== null && onforumresult}
+          <button type="button" class="cs-scope glass-surface" aria-pressed={searchEveryTopic} onclick={() => (searchEveryTopic = !searchEveryTopic)}>
+            По всему форуму
+          </button>
+        {/if}
         {#if searchResults.length > 0}
           <div class="cs-results glass-panel" use:liquidGlass={{ radius: 18, tier: "panel" }}>
-            {#each searchResults as hit, idx (hit.id)}
+            {#each searchResults as hit, idx (hit.message.id)}
               <button
                 class="cs-hit"
                 class:active={idx === searchHitIndex}
                 onclick={() => {
                   searchHitIndex = idx;
                   searchResults = [];
-                  void revealMessage(hit.id);
+                  revealSearchHit(hit);
                 }}
               >
-                <span class="cs-who">{hit.outgoing ? "Вы" : hit.senderName || dialogTitle(dialog)}</span>
-                <span class="cs-text">{snippet(hit)}</span>
-                <span class="cs-date">{formatDay(hit.date)}</span>
+                <span class="cs-who">{hit.message.outgoing ? "Вы" : sanitizeDisplayLabel(hit.message.senderName) || dialogTitle(dialog)}</span>
+                <span class="cs-text">{snippet(hit.message)}</span>
+                <span class="cs-date">{formatDay(hit.message.date)}</span>
               </button>
             {/each}
           </div>
@@ -5586,7 +7285,7 @@
         <button
           class="pin-body"
           use:squish={{ dragPull: true, scale: 0.93 }}
-          onclick={() => (pinned ? revealMessage(pinned.id) : void togglePinsDrawer())}
+          onclick={() => (pinned ? void revealMessage(pinned.id, true) : void togglePinsDrawer())}
         >
           <span class="pin-title">{pinned ? "Закреплённое сообщение" : "Закреплённые у себя"}</span>
           <span class="pin-text">{pinned ? snippet(pinned) : `Сообщений: ${localPins.length}`}</span>
@@ -5642,7 +7341,7 @@
                     class="pins-drawer-jump"
                     onclick={() => {
                       pinsDrawerOpen = false;
-                      void revealMessage(entry.messageId);
+                      void revealMessage(entry.messageId, true);
                     }}
                   >
                     <span class="pins-drawer-badges">
@@ -5695,7 +7394,7 @@
       <div class="reveal-state glass-surface" role={revealState.error ? "alert" : "status"}>
         <span>{revealState.loading ? "Переход к сообщению…" : revealState.error}</span>
         {#if !revealState.loading}
-          <button class="link" onclick={() => revealState && revealMessage(revealState.id)}>Повторить</button>
+          <button class="link" onclick={() => revealState && revealMessage(revealState.id, revealState.fromPin)}>Повторить</button>
         {/if}
         <button class="pin-x" use:squish={{ dragPull: true, scale: 0.93 }} onclick={() => (revealState = null)} aria-label="Закрыть"><Icon name="close" size={14} /></button>
       </div>
@@ -5707,7 +7406,17 @@
       {@const total = player.duration || msg.duration}
       {@const pct = total > 0 ? Math.min(100, Math.max(0, (player.position / total) * 100)) : 0}
       {@const trackTitle = msg.fileName || senderOf(msg) || (msg.kind === "voice" ? "Голосовое сообщение" : "Аудио")}
-      <div class="audio-mini-player glass-surface" role="region" aria-label="Аудиоплеер" use:liquidGlass={{ radius: 18, tier: "bar" }}>
+      <div class="audio-mini-player glass-surface" role="region" aria-label="Аудиоплеер" use:liquidGlass={{ radius: 22, tier: "capsule" }}>
+        <div
+          class="amp-wave-bg"
+          class:playing={player.playing}
+          style:width="{pct}%"
+          aria-hidden="true"
+        >
+          <svg class="amp-wave-edge" viewBox="0 0 12 40" preserveAspectRatio="none">
+            <path d="M0 0 H6 C10 10 2 20 6 30 C9 36 4 40 0 40 Z" fill="currentColor" />
+          </svg>
+        </div>
         {#if player.src && !activeAudioInWindow}
           <!-- svelte-ignore a11y_media_has_caption -->
           <audio
@@ -5715,22 +7424,29 @@
             src={player.src}
             autoplay={player.playing}
             use:trackAudioMount={msg.id}
-            ontimeupdate={() => {
-              if (audioEl && activeAudioId === msg.id) audio[msg.id].position = audioEl.currentTime;
-            }}
-            onloadedmetadata={() => {
-              if (audioEl && activeAudioId === msg.id) {
-                audio[msg.id].duration = audioEl.duration || msg.duration;
-                audioEl.playbackRate = playbackRate;
-                if (audioEl.currentTime === 0) audioEl.currentTime = player.position;
+            ontimeupdate={(e) => {
+              const el = e.currentTarget;
+              if (audioEl === el && activeAudioId === msg.id && audio[msg.id]) {
+                audio[msg.id].position = el.currentTime;
               }
             }}
-            onplay={() => {
-              if (audioEl) audioEl.playbackRate = playbackRate;
+            onloadedmetadata={(e) => {
+              const el = e.currentTarget;
+              if (audioEl === el && activeAudioId === msg.id && audio[msg.id]) {
+                audio[msg.id].duration = el.duration || msg.duration;
+                el.playbackRate = playbackRate;
+                if (el.currentTime === 0) el.currentTime = player.position;
+              }
+            }}
+            onplay={(e) => {
+              e.currentTarget.playbackRate = playbackRate;
               if (audio[msg.id]) audio[msg.id].playing = true;
             }}
-            onpause={() => {
-              if (audio[msg.id]) audio[msg.id].playing = false;
+            onpause={(e) => {
+              const el = e.currentTarget;
+              if (el.isConnected && audioEl === el && activeAudioId === msg.id && audio[msg.id]) {
+                audio[msg.id].playing = false;
+              }
             }}
             onended={() => {
               if (audio[msg.id]) {
@@ -5784,12 +7500,40 @@
         >{playbackRate}×</button>
         <button
           type="button"
+          class="amp-speed"
+          aria-label="Полный аудиоплеер"
+          title="Открыть полный аудиоплеер"
+          use:squish={{ dragPull: true, scale: 0.93 }}
+          onclick={() => (fullAudioOpen = true)}
+        ><Icon name="expand" size={13} /></button>
+        <button
+          type="button"
           class="amp-close"
           aria-label="Закрыть плеер"
           use:squish={{ dragPull: true, scale: 0.93 }}
-          onclick={() => stopAudio()}
+          onclick={() => {
+            fullAudioOpen = false;
+            stopAudio();
+          }}
         ><Icon name="close" size={14} /></button>
       </div>
+    {/if}
+    {#if fullAudioOpen && activeAudioMessage && activeAudioPlayer && FullAudioPlayerModalLazy.current}
+      {@const fMsg = activeAudioMessage}
+      {@const fPlayer = activeAudioPlayer}
+      {@const FullAudioPlayerModal = FullAudioPlayerModalLazy.current}
+      <FullAudioPlayerModal
+        title={fMsg.fileName || senderOf(fMsg) || (fMsg.kind === "voice" ? "Голосовое сообщение" : "Аудио")}
+        artist=""
+        playing={fPlayer.playing}
+        position={fPlayer.position}
+        duration={fPlayer.duration || fMsg.duration}
+        {playbackRate}
+        ontoggle={() => toggleSound(fMsg)}
+        onseek={(s) => seekSound(fMsg, s)}
+        onrate={cyclePlaybackRate}
+        onclose={() => (fullAudioOpen = false)}
+      />
     {/if}
   </div>
 
@@ -5912,6 +7656,11 @@
         {:else}
           {@const adCheck = isAdMessage(message, dialog, prefs)}
           {@const adHidden = adCheck.isAd && !revealedAdIds.has(message.id)}
+          {@const pluginDec =
+            pluginEngine.hasRenderHooks && !isChatFilterExcluded(dialog.kind, prefs)
+              ? pluginEngine.getRenderDecoration(message, dialog.kind === "saved" ? "user" : dialog.kind)
+              : null}
+          {@const pluginHidden = Boolean(pluginDec?.hidden) && !revealedPluginIds.has(message.id)}
           {#if adHidden}
             <button
               type="button"
@@ -5926,6 +7675,19 @@
             >
               <Icon name="shield" size={13} /> Реклама скрыта
             </button>
+          {:else if pluginHidden}
+            <button
+              type="button"
+              class="ad-hidden-pill glass-surface"
+              onclick={(e) => {
+                e.stopPropagation();
+                const nextSet = new Set(revealedPluginIds);
+                nextSet.add(message.id);
+                revealedPluginIds = nextSet;
+              }}
+            >
+              <Icon name="command" size={13} /> {pluginDec?.hideReason || "Скрыто плагином"}
+            </button>
           {:else}
           {#snippet bubbleBody()}
             {#if message.kind === "sticker" && hasImage(message)}
@@ -5939,7 +7701,7 @@
                 class:deleted={itemDeleted}
                 onclickcapture={(event) => selectClick(event, item)}
                 tabindex="0"
-                oncontextmenu={(event) => messageMenu(event, item)}
+                oncontextmenu={(event) => handleMessageContextMenu(event, item)}
                 class:out={item.out}
               >
                 <MessageImage {message} slot={accountSlot} />
@@ -5975,6 +7737,7 @@
                the `voted` branch (it would hide the user's own choice for nothing). -->
           {@const showResults = voted || poll.closed || pollPreviewVisible(poll, showResultsBeforeVoting)}
           {@const selection = pollSelection[message.id] ?? []}
+          {@const trPoll = pollTranslations[message.id]}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <div
             class="message poll"
@@ -5983,7 +7746,7 @@
             class:deleted={itemDeleted}
             onclickcapture={(event) => selectClick(event, item)}
             tabindex="0"
-            oncontextmenu={(event) => messageMenu(event, item)}
+            oncontextmenu={(event) => handleMessageContextMenu(event, item)}
             class:out={item.out}
             class:head={item.head}
             class:joined={item.joined}
@@ -5993,14 +7756,15 @@
               {@render groupSender(message)}
             {/if}
             {@render fwdHeader(message)}
-            <span class="poll-question">{poll.question}</span>
+            <span class="poll-question">{trPoll ? trPoll.question : poll.question}</span>
             <span class="poll-kind"
               >{poll.quiz ? "Викторина" : "Опрос"}{poll.multipleChoice ? " · несколько вариантов" : ""}{!poll.publicVoters ? " · анонимный" : ""}{poll.closed ? " · завершён" : ""}</span
             >
             <div class="poll-answers">
-              {#each poll.answers as answer (answer.option)}
+              {#each poll.answers as answer, ansIdx (answer.option)}
                 {@const percent = answerPercent(poll, answer)}
                 {@const picked = poll.multipleChoice ? selection.includes(answer.option) : false}
+                {@const ansLabel = trPoll?.answers[ansIdx] ?? answer.text}
                 <div class="poll-row">
                   {#if !voted && !poll.closed}
                     <button
@@ -6013,11 +7777,11 @@
                           : vote(message, [answer.option])}
                     >
                       {#if poll.multipleChoice}<span class="poll-check" class:on={picked}></span>{/if}
-                      <span>{answer.text}</span>
+                      <span>{ansLabel}</span>
                     </button>
                   {:else}
                     <span class="poll-answer static" class:picked={answer.chosen} class:correct={poll.quiz && showResults && answer.correct}
-                      >{answer.text}{#if answer.chosen} · ваш ответ{/if}{#if poll.quiz && showResults && answer.correct} · верно{/if}</span
+                      >{ansLabel}{#if answer.chosen} · ваш ответ{/if}{#if poll.quiz && showResults && answer.correct} · верно{/if}</span
                     >
                   {/if}
                   {#if showResults}
@@ -6040,8 +7804,16 @@
               <span class="poll-hint">Результаты скрыты до закрытия</span>
             {/if}
             {#if poll.quiz && showResults && poll.solution}
-              <span class="poll-solution">{poll.solution}</span>
+              <span class="poll-solution">{trPoll?.solution || poll.solution}</span>
             {/if}
+            <button
+              type="button"
+              class="poll-tr-btn"
+              disabled={Boolean(translatingPollIds[message.id])}
+              onclick={() => void translateSinglePoll(message)}
+            >
+              {translatingPollIds[message.id] ? "Переводим..." : trPoll ? "Показать оригинал" : "Перевести опрос"}
+            </button>
             {#if showResults}
               <span class="poll-total">Проголосовало: {formatCount(poll.totalVoters)}</span>
             {/if}
@@ -6058,20 +7830,23 @@
           </div>
         {:else}
           {@const renderParts = item.spamCount > 1 ? [item.first] : item.parts}
+          {@const richBody = renderParts.some((part) => part.richContent?.partial || part.richContent?.blocks.length)}
           {@const pictures = renderParts.filter(inlineMedia)}
           {@const files = renderParts.filter((part) => !inlineMedia(part) && part.kind !== "text")}
           {@const agg = aggregateReactions(item.parts)}
           {@const reacts = shownReactions(agg.list)}
           {@const invertText = !!message.invertMedia && (pictures.length > 0 || renderParts.some((p) => p.web))}
+          {@const radarMatch = matchItemRadar(item)}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <div
             class="message"
             role="article"
             data-key={item.key}
             class:deleted={itemDeleted}
+            class:radar-hit={Boolean(radarMatch)}
             onclickcapture={(event) => selectClick(event, item)}
             tabindex="0"
-            oncontextmenu={(event) => messageMenu(event, item)}
+            oncontextmenu={(event) => handleMessageContextMenu(event, item)}
             class:out={item.out}
             class:media={pictures.length > 0}
             class:media-only={pictures.length > 0 && !item.text && files.length === 0}
@@ -6095,10 +7870,12 @@
 
             {@render fwdHeader(message)}
 
-            {#if invertText && renderParts.some((p) => p.text)}
+            {#if invertText && (item.text || richBody)}
               <div class="body inverted-text">
-                {#each renderParts.filter((part) => part.text) as textPart, captionIndex (textPart.id)}
-                  <span class="text">{#if captionIndex > 0}{"\n"}{/if}{#if liveStreamIds.has(textPart.id) && textPart.entities.length === 0}<NeuralText
+                {#each renderParts.filter((part) => part.text || part.richContent?.partial || part.richContent?.blocks.length) as textPart, captionIndex (textPart.id)}
+                  {#if textPart.richContent?.partial || textPart.richContent?.blocks.length}
+                    {@render renderRichContent(textPart)}
+                  {:else}<span class="text">{#if captionIndex > 0}{"\n"}{/if}{#if liveStreamIds.has(textPart.id) && textPart.entities.length === 0}<NeuralText
                         text={textPart.text}
                         config={prefs.neuralTyping}
                         onComplete={() => {
@@ -6114,7 +7891,21 @@
                         onmention={(username) => onopenchat({ username })}
                         onmentionid={(id) => onopenchat({ id })}
                       />{/if}</span
-                  >{/each}
+                  >{/if}{/each}
+                {#if itemTranslation(renderParts, item.first.id)}
+                  {@const tr = itemTranslation(renderParts, item.first.id)!}
+                  <div class="translation-box">
+                    <span class="tr-meta">Перевод ({tr.provider} → {tr.targetLang})</span>
+                    <RichText
+                      text={tr.text}
+                      entities={tr.entities}
+                      onlink={openLink}
+                      oncopyurl={copyLink}
+                      onmention={(username) => onopenchat({ username })}
+                      onmentionid={(id) => onopenchat({ id })}
+                    />
+                  </div>
+                {/if}
               </div>
             {/if}
 
@@ -6134,7 +7925,7 @@
               </div>
             {:else if pictures.length === 1}
               <div class="single">
-                <MessageImage message={pictures[0]} slot={accountSlot} onopen={(src) => view(pictures[0], src)} />
+                <MessageImage message={pictures[0]} slot={accountSlot} onopen={(src, time) => view(pictures[0], src, time)} />
                 {@render transcriptBtn(pictures[0], true)}
               </div>
             {:else if pictures.length > 1}
@@ -6145,8 +7936,8 @@
                 class:rem-2={pictures.length > 10 && pictures.length % 3 === 2}
               >
                 {#each pictures as picture (picture.id)}
-                  <div class="cell">
-                    <MessageImage message={picture} slot={accountSlot} cover onopen={(src) => view(picture, src)} />
+                  <div class="cell" data-cache-message-id={picture.id}>
+                    <MessageImage message={picture} slot={accountSlot} cover onopen={(src, time) => view(picture, src, time)} />
                   </div>
                 {/each}
               </div>
@@ -6167,7 +7958,7 @@
               {@const opensPreserved = preserved && !sound && file.kind !== "document"}
               {@const player = audio[file.id]}
               {@const saving = saves[file.id]}
-              {@const savable = SAVABLE.has(file.kind)}
+              {@const savable = SAVABLE.has(file.kind) && !file.exportProtected}
               {#if SPECIAL_MEDIA.has(file.kind)}
                 <div class="special-media">
                   <span class="special-badge">{kindLabel(file.kind)}</span>
@@ -6176,7 +7967,7 @@
                   {/if}
                 </div>
               {:else}
-              <div class="file">
+              <div class="file" data-cache-message-id={file.id}>
                 {#if sound}
                   {@const total = player?.duration || file.duration}
                   {@const progress = total > 0 ? Math.min(1, (player?.position ?? 0) / total) : 0}
@@ -6187,23 +7978,32 @@
                       src={player.src}
                       autoplay={player.playing}
                       use:trackAudioMount={file.id}
-                      ontimeupdate={() => {
-                        if (audioEl && activeAudioId === file.id) audio[file.id].position = audioEl.currentTime;
-                      }}
-                      onloadedmetadata={() => {
-                        if (audioEl && activeAudioId === file.id) {
-                          audio[file.id].duration = audioEl.duration || file.duration;
-                          audioEl.playbackRate = playbackRate;
-                          // Restore the position lost when this player was
-                          // unmounted by another message taking over.
-                          if (audioEl.currentTime === 0) audioEl.currentTime = player.position;
+                      ontimeupdate={(e) => {
+                        const el = e.currentTarget;
+                        if (audioEl === el && activeAudioId === file.id && audio[file.id]) {
+                          audio[file.id].position = el.currentTime;
                         }
                       }}
-                      onplay={() => {
-                        if (audioEl) audioEl.playbackRate = playbackRate;
+                      onloadedmetadata={(e) => {
+                        const el = e.currentTarget;
+                        if (audioEl === el && activeAudioId === file.id && audio[file.id]) {
+                          audio[file.id].duration = el.duration || file.duration;
+                          el.playbackRate = playbackRate;
+                          // Restore the position lost when this player was
+                          // unmounted by another message taking over.
+                          if (el.currentTime === 0) el.currentTime = player.position;
+                        }
+                      }}
+                      onplay={(e) => {
+                        e.currentTarget.playbackRate = playbackRate;
                         if (audio[file.id]) audio[file.id].playing = true;
                       }}
-                      onpause={() => { if (audio[file.id]) audio[file.id].playing = false; }}
+                      onpause={(e) => {
+                        const el = e.currentTarget;
+                        if (el.isConnected && audioEl === el && activeAudioId === file.id && audio[file.id]) {
+                          audio[file.id].playing = false;
+                        }
+                      }}
                       onended={() => {
                         if (audio[file.id]) { audio[file.id].playing = false; audio[file.id].position = 0; }
                         if (audioEl) audioEl.currentTime = 0;
@@ -6303,16 +8103,35 @@
                 {/if}
                 {@render transcriptBtn(file)}
               </div>
+              {#if prefs.inlineTextPreview && !file.deleted && isTextPreviewableFile(file.fileName, file.fileSize)}
+                <TextFilePreview
+                  peerId={peerId}
+                  messageId={file.id}
+                  slot={accountSlot}
+                  fileName={file.fileName}
+                />
+              {/if}
               {/if}
             {/each}
 
             {@render transcriptCards(renderParts)}
 
-            {#if (item.text && !invertText) || files.length > 0 || pictures.length === 0 || reacts.length > 0 || renderParts.some((p) => p.web)}
+            {#if ((item.text || richBody) && !invertText) || files.length > 0 || pictures.length === 0 || reacts.length > 0 || renderParts.some((p) => p.web)}
               <div class="body">
                 {#if !invertText}
-                  {#each renderParts.filter((part) => part.text) as textPart, captionIndex (textPart.id)}
-                    <span class="text">{#if captionIndex > 0}{"\n"}{/if}{#if liveStreamIds.has(textPart.id) && textPart.entities.length === 0}<NeuralText
+                  {#each renderParts.filter((part) => part.text || part.richContent?.partial || part.richContent?.blocks.length) as textPart, captionIndex (textPart.id)}
+                    {#if textPart.richContent?.partial || textPart.richContent?.blocks.length}
+                      {@render renderRichContent(textPart)}
+                    {:else if !textPart.deleted && textPart.entities.length === 0 && textPart.text.startsWith("kyus-") && parseP2pEnvelope(textPart.text)}
+                      {@const p2pEnv = parseP2pEnvelope(textPart.text)!}
+                      <P2pSealedMessage
+                        slot={accountSlot}
+                        {peerId}
+                        envelope={p2pEnv}
+                        outgoing={textPart.outgoing}
+                        onreplykey={(offer) => sendTextPayload(offer, null, null, undefined, { raw: true }).then(() => undefined)}
+                      />
+                    {:else}<span class="text">{#if captionIndex > 0}{"\n"}{/if}{#if liveStreamIds.has(textPart.id) && textPart.entities.length === 0}<NeuralText
                           text={textPart.text}
                           config={prefs.neuralTyping}
                           onComplete={() => {
@@ -6328,8 +8147,22 @@
                           onmention={(username) => onopenchat({ username })}
                           onmentionid={(id) => onopenchat({ id })}
                         />{/if}</span
-                    >{/each}
-                {/if}{#if !item.text && files.length === 0 && pictures.length === 0 && !renderParts.some((p) => p.web)}<span
+                    >{/if}{/each}
+                  {#if itemTranslation(renderParts, item.first.id)}
+                    {@const tr = itemTranslation(renderParts, item.first.id)!}
+                    <div class="translation-box">
+                      <span class="tr-meta">Перевод ({tr.provider} → {tr.targetLang})</span>
+                      <RichText
+                        text={tr.text}
+                        entities={tr.entities}
+                        onlink={openLink}
+                        oncopyurl={copyLink}
+                        onmention={(username) => onopenchat({ username })}
+                        onmentionid={(id) => onopenchat({ id })}
+                      />
+                    </div>
+                  {/if}
+                {/if}{#if !item.text && !richBody && files.length === 0 && pictures.length === 0 && !renderParts.some((p) => p.web)}<span
                     class="text muted-kind">{kindLabel(message.kind) ?? "Сообщение без текста"}</span
                   >{/if}{#if renderParts.find((part) => part.web)?.web}{@const web = renderParts.find((part) => part.web)!.web!}<button
                     class="web"
@@ -6367,7 +8200,30 @@
                 <Icon name="chevron-right" size={14} class="comments-chevron" />
               </button>
             {/if}
+            {#if radarMatch}
+              <div class="radar-badges">
+                <span class="radar-badge" title="Совпадение по пинг-слову">Пинг: {radarMatch}</span>
+              </div>
+            {/if}
+            {#if pluginDec?.badges?.length}
+              <div class="plugin-badges">
+                {#each pluginDec.badges as pBadge, pbIdx (pbIdx)}
+                  <span class="plugin-badge" data-tone={pBadge.tone ?? "muted"}>{pBadge.label}</span>
+                {/each}
+              </div>
+            {/if}
             {@render spamControls(item)}
+          </div>
+        {/if}
+        {#if item.first.inlineKeyboard?.length}
+          <div class="inline-kb-wrap" class:out={item.out}>
+            <InlineKeyboard
+              rows={item.first.inlineKeyboard}
+              busyKey={inlineBusyKey?.startsWith(`${item.first.id}:`)
+                ? inlineBusyKey.slice(`${item.first.id}:`.length)
+                : null}
+              onpress={(btn, key) => void pressInlineButton(item.first, btn, key)}
+            />
           </div>
         {/if}
           {/snippet}
@@ -6395,7 +8251,7 @@
       <button
         type="button"
         class="to-reactions glass-surface"
-        class:with-bottom={!atBottom}
+        class:with-bottom={!atBottom || pinReturn !== null}
         use:liquidGlass={{ tier: "orb", radius: 22 }}
         use:squish={{ scale: 0.9 }}
         onclick={scrollToUnreadReaction}
@@ -6408,15 +8264,12 @@
       </button>
     {/if}
 
-    {#if !atBottom}
+    {#if !atBottom || pinReturn}
       <button
         class="to-bottom"
-        onclick={() => {
-          const hadUnseen = unseen > 0;
-          void scrollToBottom();
-          if (hadUnseen && !ghostRead) void markRead();
-        }}
-        aria-label="К последним сообщениям"
+        onclick={navigateDown}
+        aria-label={pinReturn ? "Вернуться к месту чтения" : "К последним сообщениям"}
+        title={pinReturn ? "Вернуться к месту чтения" : undefined}
       >
         <span
           class="orb-surface glass-surface"
@@ -6436,7 +8289,20 @@
     {/if}
   </div>
 
+  {#if prefs.chatTimelineScrubber && items.length >= 25}
+    <ChatTimelineScrubber
+      {items}
+      scrollRatio={timelineRatio}
+      visible={timelineVisible}
+      pinnedId={pinned?.id ?? null}
+      localPinIds={localPinnedIds}
+      onscrub={scrubToItemIndex}
+      onbottom={() => void scrollToBottom()}
+    />
+  {/if}
+
   <div class="chat-bottom-chrome" bind:this={bottomChromeEl}>
+    <EphemeralChatOverlay slot={accountSlot} {peerId} {topicId} hideBlocked={appSettings?.hideBlockedMessages ?? false} />
     {#if error}
       <p class="error" role="alert">{error}</p>
     {/if}
@@ -6451,6 +8317,28 @@
         </div>
         <button class="cb-x" onclick={cancelCompose} aria-label="Отменить"><Icon name="close" size={14} /></button>
       </div>
+    {/if}
+
+    {#if outgoingQueue.length > 0}
+      <section class="outgoing-queue" aria-label="Очередь отправки">
+        {#each outgoingQueue as entry (entry.id)}
+          {@const status = entry.sending ? "Отправляется" : entry.error
+            ? describeError({ code: entry.error, message: entry.error }) : "Ожидает отправки"}
+          <div class="failed-job glass-surface" class:queue-error={entry.error !== null}>
+            <span class="failed-name" title={entry.label}>{entry.label}</span>
+            <span class="failed-error" role="status" title={status}>{status}</span>
+            <span class="outgoing-actions">
+              {#if entry.error}
+                <button class="ghost" disabled={queueAction !== null || entry.sending}
+                  onclick={() => void changeOutgoingQueue(entry, false)}>Повторить</button>
+              {/if}
+              <button class="ghost" aria-label="Отменить отправку" title="Отменить отправку"
+                disabled={queueAction !== null || entry.sending}
+                onclick={() => void changeOutgoingQueue(entry, true)}><Icon name="close" size={14} /></button>
+            </span>
+          </div>
+        {/each}
+      </section>
     {/if}
 
     {#each failedOutgoing as failure (failure.id)}
@@ -6529,7 +8417,7 @@
       </div>
     {/if}
 
-    {#if showAllMentionSuggest}
+    {#if showAllMentionSuggest && !forumTopic?.closed}
       <button
         type="button"
         class="mention-suggest glass-surface"
@@ -6540,8 +8428,19 @@
       </button>
     {/if}
 
-    {#if recording}
-      <VoiceRecorder onsend={sendVoice} oncancel={() => (recording = false)} />
+    {#if forumTopic?.closed}
+      <p class="error">Тема закрыта</p>
+    {:else if recording}
+      {#if VoiceRecorderLazy.current}
+        {@const VoiceRecorder = VoiceRecorderLazy.current}
+        <VoiceRecorder
+          noiseSuppression={appSettings?.voiceNoiseSuppression ?? true}
+          echoCancellation={appSettings?.voiceEchoCancellation ?? true}
+          autoGainControl={appSettings?.voiceAutoGain ?? true}
+          onsend={sendVoice}
+          oncancel={() => (recording = false)}
+        />
+      {/if}
     {:else}
     {#if composerHasSelection}
       <div
@@ -6625,7 +8524,55 @@
         ><Icon name="link" size={14} /></button>
       </div>
     {/if}
+    {#if inlineMathHint}
+      <button
+        type="button"
+        class="mention-suggest glass-surface inline-math-pill"
+        onmousedown={(e) => e.preventDefault()}
+        onclick={() => applyInlineMath("")}
+      >
+        <span class="ms-tag">= {inlineMathHint.value}</span>
+        <span class="ms-desc">{inlineMathHint.expr} (Tab или пробел)</span>
+      </button>
+    {/if}
     <footer class:has-bar={editing || replyTo}>
+      {#if p2pMenuOpen && dialog.kind === "user" && !editing}
+        {@const paired = hasPeerKey(accountSlot, peerId)}
+        <div class="p2p-popover glass-surface" role="region" aria-label="P2P шифрование">
+          <div class="p2p-pop-row">
+            <span class="p2p-pop-status">{paired ? "P2P-ключ активен" : "Ключ не обменян"}</span>
+            <button type="button" class="p2p-pop-btn" disabled={p2pBusy} onclick={() => void sendP2pKeyOffer()}>
+              Отправить ключ
+            </button>
+          </div>
+          <div class="p2p-pop-actions">
+            <button
+              type="button"
+              class="p2p-pop-btn"
+              disabled={p2pBusy || !paired || !draft.trim()}
+              onclick={() => void sendP2pSealed("ink")}
+            >Невидимые чернила</button>
+            <button
+              type="button"
+              class="p2p-pop-btn"
+              disabled={p2pBusy || !paired || !draft.trim()}
+              onclick={() => void sendP2pSealed("capsule", 60)}
+            >Капсула 1м</button>
+            <button
+              type="button"
+              class="p2p-pop-btn"
+              disabled={p2pBusy || !paired || !draft.trim()}
+              onclick={() => void sendP2pSealed("capsule", 3600)}
+            >1ч</button>
+            <button
+              type="button"
+              class="p2p-pop-btn"
+              disabled={p2pBusy || !paired || !draft.trim()}
+              onclick={() => void sendP2pSealed("capsule", 86400)}
+            >24ч</button>
+          </div>
+        </div>
+      {/if}
       <div class="composer-pill glass-surface" use:liquidGlass={{ radius: 24, tier: "bar" }}>
         <button
           class="attach"
@@ -6638,8 +8585,19 @@
             }
           }}
           oncontextmenu={(e) => {
-            e.preventDefault();
-            if (!editing) fileInput?.click();
+            if (editing) {
+              e.preventDefault();
+              return;
+            }
+            openMenu(
+              e,
+              [
+                { label: "Прикрепить файл", action: () => fileInput?.click() },
+                { label: "Создать опрос", action: () => (pollModalOpen = true) },
+              ],
+              null,
+              menuOwner,
+            );
           }}
           aria-label="Прикрепить файл"
           disabled={!!editing}
@@ -6660,6 +8618,19 @@
         <button class="attach" use:squish={{ dragPull: true, scale: 0.93 }} onclick={() => (emojiOpen = !emojiOpen)} aria-label="Эмодзи">
           <Icon name="smile" size={22} strokeWidth={1.8} />
         </button>
+        {#if dialog.kind === "user" && !editing}
+          <button
+            type="button"
+            class="attach"
+            use:squish={{ dragPull: true, scale: 0.93 }}
+            onclick={() => (p2pMenuOpen = !p2pMenuOpen)}
+            aria-label="P2P чернила и капсула времени"
+            aria-expanded={p2pMenuOpen}
+            title="P2P чернила и капсула времени"
+          >
+            <Icon name="shield" size={20} strokeWidth={1.8} />
+          </button>
+        {/if}
         <textarea
           oninput={() => {
             announceTyping();
@@ -6679,16 +8650,45 @@
           placeholder="Сообщение"
           maxlength="4096"
         ></textarea>
+        {#if draft.length > 0}
+          <span
+            class="composer-counter"
+            class:near={draft.length >= 3500}
+            class:danger={draft.length >= 3950}
+            aria-hidden="true"
+          >{draft.length}/4096</span>
+        {/if}
       </div>
       <button
         class="send glass-surface"
         class:send-active={sendMode}
         use:liquidGlass={{ radius: 24, tier: "orb", chromatic: true }}
         use:squish={{ dragPull: true }}
-        disabled={sendMode && (sending || draft.trim().length === 0)}
+        disabled={sendMode && (sending || p2pBusy || draft.trim().length === 0)}
         onclick={() => {
           if (sendMode) void send();
           else recording = true;
+        }}
+        oncontextmenu={(event) => {
+          if (!sendMode || editing || p2pBusy || draft.trim().length === 0) return;
+          const sendItems: MenuItem[] = [
+            { label: "Форматированное сообщение…", icon: "edit", action: () => { richEditorOpen = true; } },
+            { label: "Отправить без звука", action: () => void send({ silent: true }) },
+            {
+              label: "Отложить отправку…",
+              action: () => {
+                scheduleInput = toLocalDateTimeInput(Date.now() + 15 * 60_000);
+                scheduleOpen = true;
+              },
+            },
+          ];
+          if (dialog.kind === "channel") {
+            sendItems.push({
+              label: "Отложить на макс. срок (1 год)",
+              action: () => void send({ scheduleDate: Math.floor(Date.now() / 1000) + 364 * 86400 }),
+            });
+          }
+          openMenu(event, sendItems, null, menuOwner);
         }}
         aria-label={sendMode ? "Отправить" : "Записать голосовое"}
       >
@@ -6703,12 +8703,14 @@
     {/if}
   </div>
 
-  {#if emojiOpen}
+  {#if emojiOpen && EmojiPickerLazy.current}
+    {@const EmojiPicker = EmojiPickerLazy.current}
     <EmojiPicker onpick={insertEmoji} onclose={() => (emojiOpen = false)} />
   {/if}
 </div>
 
-{#if photoPickerOpen}
+{#if photoPickerOpen && PhotoPickerModalLazy.current}
+  {@const PhotoPickerModal = PhotoPickerModalLazy.current}
   <PhotoPickerModal
     onpick={(selected) => {
       photoPickerOpen = false;
@@ -6722,17 +8724,23 @@
   />
 {/if}
 
-{#if picked}
+{#if picked && SendFilesLazy.current}
+  {@const SendFiles = SendFilesLazy.current}
   <SendFiles
     files={picked}
+    initialCaption={pickedCaption}
     onsend={sendFiles}
     onadd={() => fileInput?.click()}
     onpick={pick}
     onremove={(index) => {
       const rest = (picked ?? []).filter((_, at) => at !== index);
       picked = rest.length > 0 ? rest : null;
+      if (!picked) pickedCaption = "";
     }}
-    onclose={() => (picked = null)}
+    onclose={() => {
+      picked = null;
+      pickedCaption = "";
+    }}
   />
 {/if}
 
@@ -6740,6 +8748,8 @@
   <Confirm
     title={confirmDel.ids.length > 1 ? `Удалить ${confirmDel.ids.length} сообщ.?` : "Удалить сообщение?"}
     checkbox={confirmDel.checkbox}
+    secondCheckbox={confirmDel.secondCheckbox}
+    secondChecked={confirmDel.secondChecked}
     confirmLabel="Удалить"
     onconfirm={doDelete}
     oncancel={() => (confirmDel = null)}
@@ -6817,6 +8827,45 @@
       if (target) beginEdit(target);
     }}
     oncancel={() => (confirmEdit = null)}
+  />
+{/if}
+
+{#if pendingMediaConfirm}
+  <Confirm
+    title={pendingMediaConfirm.kind === "sticker" ? "Отправить стикер?" : "Отправить GIF?"}
+    text="Подтвердите отправку выбранного медиафайла в чат."
+    confirmLabel="Отправить"
+    tone="primary"
+    onconfirm={() => {
+      const job = pendingMediaConfirm;
+      pendingMediaConfirm = null;
+      if (job) void sendFiles(job.files, job.caption, job.asPhoto, true);
+    }}
+    oncancel={() => {
+      const job = pendingMediaConfirm;
+      pendingMediaConfirm = null;
+      if (job) {
+        picked = job.files;
+        pickedCaption = job.caption;
+      }
+    }}
+  />
+{/if}
+
+{#if adminConfirm}
+  <Confirm
+    title={adminConfirm.kind === "ban" ? `Забанить ${adminConfirm.label}?` : `Удалить все сообщения ${adminConfirm.label}?`}
+    text={adminConfirm.kind === "ban"
+      ? "Участник будет навсегда исключён и заблокирован в группе."
+      : "Все сообщения этого участника в супергруппе будут удалены без возможности отмены."}
+    confirmLabel={adminConfirm.kind === "ban" ? "Забанить" : "Удалить"}
+    tone="danger"
+    onconfirm={() => {
+      const job = adminConfirm;
+      adminConfirm = null;
+      if (job) void runMemberAdminAction(job.kind, job.userId, job.label);
+    }}
+    oncancel={() => (adminConfirm = null)}
   />
 {/if}
 
@@ -6921,7 +8970,7 @@
             class="msg-info-copy"
             title="Нажмите, чтобы скопировать"
             onclick={(e) => void copyToClipboard(infoMsg.senderName || (infoMsg.outgoing ? "Вы" : "—"), "Отправитель скопирован", { x: e.clientX, y: e.clientY })}
-          ><b>{infoMsg.senderName || (infoMsg.outgoing ? "Вы" : "—")}</b></button>
+          ><b>{sanitizeDisplayLabel(infoMsg.senderName) || (infoMsg.outgoing ? "Вы" : "—")}</b></button>
         </div>
         <div class="msg-info-row"><span>Отправлено</span><b>{formatDay(infoMsg.date)} · {formatTime(infoMsg.date)}</b></div>
         <div class="msg-info-row"><span>Изменено</span><b>{infoMsg.edited ? "да" : "нет"}</b></div>
@@ -6936,7 +8985,7 @@
         </div>
         <div class="msg-info-row"><span>Тип</span><b>{kindLabel(infoMsg.kind) ?? "Текст"}</b></div>
         {#if infoMsg.fwdName}
-          <div class="msg-info-row"><span>Переслано от</span><b>{infoMsg.fwdName}</b></div>
+          <div class="msg-info-row"><span>Переслано от</span><b>{sanitizeDisplayLabel(infoMsg.fwdName)}</b></div>
         {/if}
         {#if infoMsg.fwdDate && infoMsg.fwdDate > 0}
           <div class="msg-info-row"><span>Дата оригинала</span><b>{formatDay(infoMsg.fwdDate)} · {formatTime(infoMsg.fwdDate)}</b></div>
@@ -7171,12 +9220,53 @@
   </div>
 {/if}
 
-{#if viewer}
+{#if richEditorOpen && RichEditorModalLazy.current}
+  {@const RichEditorModal = RichEditorModalLazy.current}
+  <RichEditorModal
+    initial={draft}
+    onsend={sendRichDraft}
+    onclose={(markdown) => {
+      draft = markdown;
+      richEditorOpen = false;
+      input?.focus();
+    }}
+  />
+{/if}
+
+{#if scheduleOpen && ScheduleSendModalLazy.current}
+  {@const ScheduleSendModal = ScheduleSendModalLazy.current}
+  <ScheduleSendModal
+    initialValue={scheduleInput}
+    onschedule={(ts) => {
+      scheduleOpen = false;
+      void send({ scheduleDate: ts });
+    }}
+    oninvalid={(msg) => showToast(msg, "error")}
+    onclose={() => {
+      scheduleOpen = false;
+      input?.focus();
+    }}
+  />
+{/if}
+
+{#if pollModalOpen && CreatePollModalLazy.current}
+  {@const CreatePollModal = CreatePollModalLazy.current}
+  <CreatePollModal
+    busy={pollBusy}
+    onsubmit={submitPoll}
+    onclose={() => (pollModalOpen = false)}
+  />
+{/if}
+
+{#if viewer && MediaViewerLazy.current}
+  {@const MediaViewer = MediaViewerLazy.current}
   <MediaViewer
     {viewer}
     bytes={viewerBytes}
+    index={viewerIndex >= 0 ? viewerIndex : undefined}
+    total={viewerMedia.length > 0 ? viewerMedia.length : undefined}
     saveState={viewer.message ? saves[viewer.message.id] : undefined}
-    canSave={!!viewer.message && SAVABLE.has(viewer.message.kind)}
+    canSave={!!viewer.message && SAVABLE.has(viewer.message.kind) && !viewer.message.exportProtected}
     hasPrev={viewerIndex > 0}
     hasNext={viewerIndex >= 0 && viewerIndex < viewerMedia.length - 1}
     onclose={() => (viewer = null)}
@@ -7187,8 +9277,9 @@
   />
 {/if}
 
-{#if commentsPost}
+{#if commentsPost && CommentsPanelLazy.current}
   {@const post = commentsPost}
+  {@const CommentsPanel = CommentsPanelLazy.current}
   <CommentsPanel
     {post}
     loadThread={async () => {
@@ -7428,6 +9519,15 @@
     background: var(--chat-bg);
   }
 
+  .inline-kb-wrap {
+    display: flex;
+    justify-content: flex-start;
+  }
+
+  .inline-kb-wrap.out {
+    justify-content: flex-end;
+  }
+
   .chat :global(.emoji-panel) {
     bottom: calc(var(--chat-bottom-inset, 68px) + 8px);
     left: max(12px, calc((100% - 820px) / 2 + 16px));
@@ -7486,13 +9586,63 @@
   }
 
   .audio-mini-player {
+    position: relative;
+    overflow: hidden;
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 6px 10px;
-    border-radius: 16px;
+    padding: 6px 12px;
+    border-radius: 999px;
     background: var(--glass-bg-elevated);
     color: var(--text);
+  }
+
+  .audio-mini-player > :not(.amp-wave-bg) {
+    position: relative;
+    z-index: 1;
+  }
+
+  .amp-wave-bg {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    pointer-events: none;
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    color: color-mix(in srgb, var(--accent) 22%, transparent);
+    transition: width 120ms linear;
+  }
+
+  .amp-wave-edge {
+    position: absolute;
+    right: -11px;
+    top: 0;
+    width: 12px;
+    height: 100%;
+    display: block;
+  }
+
+  .amp-wave-bg.playing .amp-wave-edge {
+    animation: amp-wave-flow 1.4s ease-in-out infinite alternate;
+  }
+
+  @keyframes amp-wave-flow {
+    from {
+      transform: translateX(-1px) scaleY(1);
+    }
+    to {
+      transform: translateX(1px) scaleY(1.06);
+    }
+  }
+
+  :global(:root[data-eco="true"]) .amp-wave-bg.playing .amp-wave-edge {
+    animation: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .amp-wave-bg.playing .amp-wave-edge {
+      animation: none;
+    }
   }
 
   .amp-play,
@@ -7754,6 +9904,48 @@
 
   header.chat-enter {
     animation: chat-header-enter 190ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  header.header-collapsed {
+    width: fit-content;
+    max-width: 72%;
+  }
+
+  header.header-collapsed .header-actions-slot,
+  header.header-collapsed .header-unread-pill,
+  header.header-collapsed .header-unread-inline {
+    display: none;
+  }
+
+  .header-expand-btn {
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: rgb(255 255 255 / 10%);
+    color: var(--text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex: none;
+  }
+
+  .header-expand-btn:hover {
+    background: var(--bg-hover);
+  }
+
+  .chat.peer-tinted .composer-pill.glass-surface,
+  .chat.peer-tinted .header-peer-slot.glass-surface,
+  .chat.peer-tinted header:not(.ios-capsule).glass-surface,
+  .chat.peer-tinted .pinned.glass-surface,
+  .chat.peer-tinted .audio-mini-player.glass-surface {
+    background-color: color-mix(
+      in srgb,
+      var(--peer-tint) 11%,
+      rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.30))
+    );
   }
 
   @keyframes chat-header-enter {
@@ -8285,6 +10477,22 @@
     background: var(--bubble-in);
   }
 
+  .chat.wide-channel .message,
+  .chat.wide-channel .message.media.media-only,
+  .chat.wide-channel .message.media:not(.media-only) {
+    max-width: min(86%, 760px);
+  }
+
+  .chat.wide-channel .album,
+  .chat.wide-channel .album[data-count="2"],
+  .chat.wide-channel .album[data-count="4"] {
+    width: min(680px, 100%);
+  }
+
+  .chat.wide-channel .single :global(.image) {
+    max-width: 100%;
+  }
+
   .message:focus-visible,
   .sticker:focus-visible {
     outline: 2px solid var(--link);
@@ -8315,6 +10523,11 @@
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 18%);
   }
 
+  :global(:root[data-theme="light"]) .message.out:not(.round-bubble) {
+    background-image: linear-gradient(180deg, rgb(255 255 255 / 4%) 0%, rgb(0 0 0 / 4%) 100%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%);
+  }
+
   .message.out.head {
     border-bottom-left-radius: var(--bubble-radius, 18px);
     border-bottom-right-radius: var(--bubble-inner-radius, 6px);
@@ -8330,6 +10543,15 @@
   .message.out.tail {
     border-bottom-left-radius: var(--bubble-radius, 18px);
     border-bottom-right-radius: var(--bubble-inner-radius, 6px);
+  }
+
+  :global(:root[data-hide-bubble-tails="true"]) .message.head,
+  :global(:root[data-hide-bubble-tails="true"]) .message.joined,
+  :global(:root[data-hide-bubble-tails="true"]) .message.tail,
+  :global(:root[data-hide-bubble-tails="true"]) .message.out.head,
+  :global(:root[data-hide-bubble-tails="true"]) .message.out.joined,
+  :global(:root[data-hide-bubble-tails="true"]) .message.out.tail {
+    border-radius: var(--bubble-radius, 18px);
   }
 
   .message.media {
@@ -8367,7 +10589,7 @@
   .message.round-bubble .foot {
     justify-content: center;
     flex-wrap: wrap;
-    max-width: 240px;
+    max-width: min(var(--round-size, 240px), 74vw);
     gap: 4px;
   }
 
@@ -8403,12 +10625,16 @@
     margin-top: 2px;
   }
 
-  .msg-avatar-btn {
+  .msg-avatar-btn,
+  .msg-avatar-static {
     padding: 0;
     border: none;
     border-radius: 50%;
     background: transparent;
     display: inline-flex;
+  }
+
+  .msg-avatar-btn {
     cursor: pointer;
   }
 
@@ -8824,7 +11050,7 @@
     flex-direction: column;
     gap: 2px;
     margin-top: 8px;
-    max-width: 220px;
+    max-width: calc(var(--sticker-size, 168px) + 52px);
   }
 
   .sticker.out {
@@ -8832,8 +11058,8 @@
   }
 
   .sticker :global(.image) {
-    width: 168px !important;
-    max-height: 168px;
+    width: var(--sticker-size, 168px) !important;
+    max-height: var(--sticker-size, 168px);
     align-self: flex-start;
     background: transparent;
     cursor: default;
@@ -9105,6 +11331,30 @@
 
   :global(:root[data-theme="light"]) .message.out .q-text {
     color: #092540;
+  }
+
+  :global(:root[data-theme="light"]) .message.out .poll-count,
+  :global(:root[data-theme="light"]) .message.out .poll-hint,
+  :global(:root[data-theme="light"]) .message.out .poll-total {
+    color: #092540;
+  }
+
+  :global(:root[data-theme="light"]) .message.out .poll-bar {
+    background: rgb(7 28 48 / 18%);
+  }
+
+  :global(:root[data-theme="light"]) .message.out .poll-fill {
+    background: #071c30;
+  }
+
+  :global(:root[data-theme="light"]) .message.out .poll-check {
+    border-color: #092540;
+  }
+
+  :global(:root[data-theme="light"]) .message.out .transcript-btn:not(.corner) {
+    color: #071c30;
+    background: rgb(7 28 48 / 10%);
+    border-color: rgb(7 28 48 / 26%);
   }
 
   .foot {
@@ -9771,6 +12021,7 @@
   .chat-bottom-chrome > .error,
   .chat-bottom-chrome > .compose-bar,
   .chat-bottom-chrome > .failed-job,
+  .chat-bottom-chrome > .outgoing-queue,
   .chat-bottom-chrome > .upload,
   .chat-bottom-chrome > .mention-suggest,
   .chat-bottom-chrome > .local-channel-bar,
@@ -10067,6 +12318,18 @@
     align-items: center;
     color: var(--text-dim);
     margin-left: 2px;
+  }
+
+  .cs-scope {
+    align-self: flex-start;
+    padding: 5px 10px;
+    border-radius: var(--radius-control, 12px);
+    color: var(--text-dim);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .cs-scope[aria-pressed="true"] {
+    color: var(--accent);
   }
 
   .cs-count {
@@ -10607,6 +12870,49 @@
   .failed-job .ghost {
     flex: none;
     color: var(--text);
+  }
+
+  .outgoing-queue {
+    container-type: inline-size;
+    display: grid;
+    gap: 4px;
+    max-height: min(172px, 30vh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .outgoing-queue .failed-job {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto;
+    gap: 8px;
+    color: var(--muted);
+  }
+
+  .outgoing-queue .failed-error {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .outgoing-queue .queue-error .failed-error {
+    color: var(--danger);
+  }
+
+  .outgoing-actions {
+    display: flex;
+    gap: 4px;
+  }
+
+  @container (max-width: 390px) {
+    .outgoing-queue .failed-job {
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-areas: "label actions" "status actions";
+      gap: 2px 8px;
+    }
+
+    .outgoing-queue .failed-name { grid-area: label; }
+    .outgoing-queue .failed-error { grid-area: status; }
+    .outgoing-actions { grid-area: actions; align-self: center; }
   }
 
   .upload {
@@ -11282,6 +13588,35 @@
     transform: translateY(-1px);
   }
 
+  .plugin-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 4px;
+  }
+
+  .plugin-badge {
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    color: var(--text-dim);
+  }
+
+  .plugin-badge[data-tone="accent"] {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--accent);
+  }
+
+  .plugin-badge[data-tone="warn"] {
+    background: color-mix(in srgb, #f59e0b 20%, transparent);
+    color: #fbbf24;
+  }
+
+  :global(:root[data-theme="light"]) .plugin-badge[data-tone="warn"] {
+    color: #b45309;
+  }
+
   .local-channel-bar {
     display: flex;
     align-items: center;
@@ -11374,6 +13709,50 @@
     color: var(--text-dim);
   }
 
+  .message.radar-hit {
+    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 70%, transparent);
+  }
+
+  .radar-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 4px;
+  }
+
+  .radar-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--accent);
+  }
+
+  .composer-counter {
+    flex: none;
+    align-self: center;
+    padding: 0 4px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-variant-numeric: tabular-nums;
+    color: var(--text-dim);
+  }
+
+  .composer-counter.near {
+    color: #f59e0b;
+  }
+
+  :global(:root[data-theme="light"]) .composer-counter.near {
+    color: #b45309;
+  }
+
+  .composer-counter.danger {
+    color: var(--danger);
+    font-weight: 600;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .spin {
       animation: none;
@@ -11419,5 +13798,126 @@
     .up-bar span {
       transition: none;
     }
+  }
+
+  .translation-box {
+    margin-top: 6px;
+    padding: 6px 9px;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .tr-meta {
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .poll-tr-btn {
+    align-self: flex-start;
+    margin-top: 4px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+    background: transparent;
+    color: var(--accent);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+
+  .poll-tr-btn:hover {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-color: var(--accent);
+  }
+
+  .message.out .translation-box {
+    border-color: rgb(255 255 255 / 22%);
+    background: rgb(255 255 255 / 10%);
+  }
+
+  .message.out .tr-meta {
+    color: color-mix(in srgb, var(--bubble-out-text, #fff) 86%, transparent);
+  }
+
+  .message.out .poll-tr-btn {
+    color: var(--bubble-out-text, #fff);
+    border-color: rgb(255 255 255 / 26%);
+  }
+
+  .message.out .poll-tr-btn:hover {
+    background: rgb(255 255 255 / 14%);
+  }
+
+  :global(:root[data-theme="light"]) .message.out .translation-box {
+    border-color: rgb(7 28 48 / 22%);
+    background: rgb(255 255 255 / 24%);
+  }
+
+  :global(:root[data-theme="light"]) .message.out .tr-meta,
+  :global(:root[data-theme="light"]) .message.out .poll-tr-btn {
+    color: #071c30;
+    border-color: rgb(7 28 48 / 28%);
+  }
+
+  :global(:root[data-theme="light"]) .message.out .poll-tr-btn:hover {
+    background: rgb(7 28 48 / 12%);
+  }
+
+  .header-icon-btn.active {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+
+  .p2p-popover {
+    position: absolute;
+    left: 12px;
+    bottom: 62px;
+    z-index: var(--z-popover, 20);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 16px;
+    border: 1px solid var(--contour-edge, rgb(255 255 255 / 14%));
+    max-width: min(360px, calc(100% - 24px));
+  }
+
+  .p2p-pop-row,
+  .p2p-pop-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .p2p-pop-status {
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+  }
+
+  .p2p-pop-btn {
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--text) 16%, transparent);
+    background: rgb(255 255 255 / 6%);
+    color: var(--text);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    cursor: pointer;
+  }
+
+  .p2p-pop-btn:hover:not(:disabled) {
+    background: rgb(255 255 255 / 14%);
+  }
+
+  .p2p-pop-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 </style>

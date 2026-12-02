@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { safeInitial, sanitizeDisplayLabel } from "../textSanitize";
+import {
+  safeInitial,
+  sanitizeDisplayLabel,
+  sanitizeTextWithEntities,
+  setUnicodeShieldEnabled,
+  stripZalgo,
+} from "../textSanitize";
 
 describe("sanitizeDisplayLabel", () => {
   it("strips bidi control, override, and isolate characters", () => {
@@ -53,5 +59,77 @@ describe("safeInitial", () => {
     expect(safeInitial("")).toBe("?");
     expect(safeInitial("   \t\n  ")).toBe("?");
     expect(safeInitial("\u202E\u0000\u0301\u0302\u200D\uFE0F")).toBe("?");
+  });
+});
+
+describe("Zalgo 2.0 stripZalgo & sanitizeTextWithEntities", () => {
+  it("strips heavy Zalgo stacks, invisible zero-width fillers, and bidi controls without mangling valid text", () => {
+    const heavy = `A${"\u0301".repeat(500)}B\u200B\u3164\u034F\u202EC`;
+    expect(stripZalgo(heavy)).toBe("A\u0301\u0301BC");
+
+    const clean = "Привет ёжик Йод и\u0306 е\u0308 👨‍👩‍👧‍👦 café e\u0301 ❤️";
+    expect(stripZalgo(clean)).toBe(clean);
+  });
+
+  it("remaps UTF-16 entity offsets cleanly when Zalgo marks are stripped before/inside spans", () => {
+    const prefix = `X${"\u0301".repeat(10)} `;
+    const boldWord = `b${"\u0302".repeat(8)}old`;
+    const raw = `${prefix}${boldWord}!`;
+    const entities = [{ kind: "bold", offset: prefix.length, length: boldWord.length }];
+
+    const res = sanitizeTextWithEntities(raw, entities);
+    expect(res.text).toBe("X\u0301\u0301 b\u0302\u0302old!");
+    expect(res.entities).toEqual([
+      { kind: "bold", offset: "X\u0301\u0301 ".length, length: "b\u0302\u0302old".length },
+    ]);
+    expect(res.text.slice(res.entities[0].offset, res.entities[0].offset + res.entities[0].length)).toBe(
+      "b\u0302\u0302old",
+    );
+  });
+
+  it("blocks interleaved ZWJ/VS/combining-mark bypass and non-Latin BMP combining floods", () => {
+    const interleaved = `A${"\u0301\u0302\u200D\uFE0F".repeat(80)}B`;
+    expect(stripZalgo(interleaved)).toBe("A\u0301\u0302\u200D\uFE0FB");
+
+    const arabicFlood = `X${"\u064e\u064f\u0650".repeat(40)}Y`;
+    expect(stripZalgo(arabicFlood)).toBe("X\u064e\u064fY");
+  });
+
+  it("neutralizes cuneiform, hieroglyphs, oversized ligatures, wide dashes, tag chars, C1 controls, and Braille blank floods", () => {
+    expect(sanitizeDisplayLabel("𒐫𒐫")).toBe("□□");
+    expect(sanitizeDisplayLabel("𒐫".repeat(20))).toBe("□□□");
+    expect(stripZalgo("﷽ﷺﷻ𒈙꧅௵௸𓀀")).toBe("□□□");
+    expect(stripZalgo("⸻⸺⸻⸺")).toBe("———");
+    expect(safeInitial("𒐫𒐫")).toBe("?");
+    expect(safeInitial("𒐫 Иван")).toBe("И");
+
+    const tibetanFlood = `K${"\u0F71\u0F72\u0F74\u0F80".repeat(12)}M`;
+    expect(stripZalgo(tibetanFlood)).toBe("K\u0F71\u0F72M");
+
+    const teluguFlood = `T${"\u0C3E\u0C3F\u0C40".repeat(12)}Z`;
+    expect(stripZalgo(teluguFlood)).toBe("T\u0C3E\u0C3FZ");
+
+    const tagsAndC1 = "ok\u0085\u009B\u{E0001}\u{E0041}\u{E007F}\u206F!";
+    expect(stripZalgo(tagsAndC1)).toBe("ok!");
+
+    expect(sanitizeDisplayLabel("\u2800\u2800\u2800Name")).toBe(" Name");
+    expect(stripZalgo(`A${"\u2800".repeat(10)}B`)).toBe("A\u2800\u2800B");
+
+    const raw = "𒐫𒐫 bold!";
+    const entities = [{ kind: "bold", offset: "𒐫𒐫 ".length, length: 4 }];
+    const res = sanitizeTextWithEntities(raw, entities);
+    expect(res.text).toBe("□□ bold!");
+    expect(res.entities).toEqual([{ kind: "bold", offset: "□□ ".length, length: 4 }]);
+  });
+
+  it("can be toggled off globally via setUnicodeShieldEnabled(false)", () => {
+    setUnicodeShieldEnabled(false);
+    try {
+      expect(sanitizeDisplayLabel("𒐫𒐫\nA")).toBe("𒐫𒐫 A");
+      expect(stripZalgo("Z\u0301\u0302\u0303\u0304")).toBe("Z\u0301\u0302\u0303\u0304");
+    } finally {
+      setUnicodeShieldEnabled(true);
+    }
+    expect(sanitizeDisplayLabel("𒐫𒐫")).toBe("□□");
   });
 });

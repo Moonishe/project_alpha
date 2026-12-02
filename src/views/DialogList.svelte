@@ -25,9 +25,10 @@
 
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
-  import { formatCount, formatListDate, isOnline, previewText, typingText, type TypingState, api, kindLabel, type FoundMessage, type FoundChat, describeError } from "../lib/ipc";
+  import { formatCount, formatListDate, isOnline, previewText, typingText, type TypingState, api, kindLabel, type AppSettings, type FoundMessage, type FoundChat, type SecurityStatus, describeError } from "../lib/ipc";
   import { applyChatOrder, clearChatOrder, loadChatOrder, moveChatInOrder, saveChatOrder } from "../lib/chatOrder";
   import { applyFolderOrder, loadFolderOrder, moveFolderInOrder, saveFolderOrder } from "../lib/folderOrder";
+  import { sanitizeDisplayLabel } from "../lib/textSanitize";
   import { openMenu } from "../lib/menu.svelte";
   import { layerAboveCompactSearchOpen, modalOpen } from "../lib/overlay";
   import {
@@ -77,6 +78,11 @@
     onopenlocalchannels,
     onmanagefolders,
     onreorderfolders,
+    privacy = null,
+    securityStatus = null,
+    onquickToggleGhost,
+    ontoggleSpoilerChat,
+    onheaderHoldUnlock,
   }: {
     onpin: (dialog: Dialog) => void;
     onunread: (dialog: Dialog) => void;
@@ -114,6 +120,11 @@
     onopenlocalchannels?: () => void;
     onmanagefolders?: () => void;
     onreorderfolders?: (order: number[]) => void;
+    privacy?: AppSettings | null;
+    securityStatus?: SecurityStatus | null;
+    onquickToggleGhost?: () => void;
+    ontoggleSpoilerChat?: (peerId: number, enabled: boolean) => void;
+    onheaderHoldUnlock?: () => void;
     dialogs: Dialog[];
     activeId: number | null;
     /** Unix seconds, for expiring online dots. */
@@ -141,6 +152,60 @@
   );
 
   /** The Archive folder is a separate list, as in official clients. */
+  const effectiveSlotPrivacy = $derived(
+    (slot && privacy?.accountPrivacy?.[slot]) || privacy,
+  );
+  const ghostModeActive = $derived(
+    Boolean(
+      effectiveSlotPrivacy?.ghostRead ||
+      effectiveSlotPrivacy?.ghostTyping ||
+      effectiveSlotPrivacy?.ghostOnline,
+    ),
+  );
+  const spoilerChatIds = $derived(
+    new Set(
+      slot
+        ? [
+            ...(privacy?.spoilerChatsBySlot?.[slot] ?? []),
+            ...(privacy?.accountPrivacy?.[slot]?.spoilerChatIds ?? []),
+          ]
+        : [],
+    ),
+  );
+
+  let headerHoldTimer: ReturnType<typeof setTimeout> | null = null;
+  let holdFired = false;
+  let headerHolding = $state(false);
+
+  function cancelHeaderHold() {
+    if (headerHoldTimer !== null) {
+      clearTimeout(headerHoldTimer);
+      headerHoldTimer = null;
+    }
+    headerHolding = false;
+  }
+
+  function startHeaderHold(event: PointerEvent) {
+    if (event.button !== 0 || !onheaderHoldUnlock) return;
+    cancelHeaderHold();
+    holdFired = false;
+    headerHolding = true;
+    headerHoldTimer = setTimeout(() => {
+      headerHoldTimer = null;
+      headerHolding = false;
+      holdFired = true;
+      onheaderHoldUnlock?.();
+    }, 3000);
+  }
+
+  function onGhostBadgeClick() {
+    if (holdFired) {
+      holdFired = false;
+      return;
+    }
+    onquickToggleGhost?.();
+  }
+
   // Local view state for ghost-mode read exceptions; the source of truth is
   // the backend table. We track only which chats the user has toggled this
   // session so the menu label flips correctly.
@@ -266,7 +331,7 @@
     const trackUnread = folders.length > 0;
     for (const d of dialogs) {
       if (d.archived) archivedCount += 1;
-      if (trackUnread && d.unread > 0 && !d.muted) unreadDialogs.push(d);
+      if (trackUnread && d.unread > 0 && (settings.countMutedInFolders || !d.muted)) unreadDialogs.push(d);
     }
     return { archivedCount, unreadDialogs };
   });
@@ -340,6 +405,26 @@
   }
   $effect(() => {
     folderId = loadFolder(slot);
+  });
+  let foldersLoaded = false;
+  let initialFolders: Folder[] | null = null;
+  $effect(() => {
+    void slot;
+    foldersLoaded = false;
+    initialFolders = null;
+  });
+  $effect(() => {
+    const list = folders;
+    if (initialFolders === null) {
+      initialFolders = list;
+      if (list.length > 0) foldersLoaded = true;
+    } else if (list !== initialFolders || list.length > 0) {
+      foldersLoaded = true;
+    }
+    if (!foldersLoaded || showArchive) return;
+    if (activeFolderId !== 0 && !list.some((f) => f.id === activeFolderId)) {
+      folderId = 0;
+    }
   });
   // The persisted or newly chosen folder may live off the strip's edge: bring
   // its tab into view after the DOM updates (including "Все чаты" when 0).
@@ -1305,6 +1390,7 @@
   });
 
   onDestroy(() => {
+    cancelHeaderHold();
     cancelChatDrag();
     cancelFolderReorder();
     if (suppressResetTimer !== null) {
@@ -1326,7 +1412,9 @@
       },
       ...orderedFolders.map((f) => ({
         label:
-          folderUnread[f.id] > 0 ? `${f.title} (${formatCount(folderUnread[f.id])})` : f.title,
+          folderUnread[f.id] > 0
+            ? `${sanitizeDisplayLabel(f.title)} (${formatCount(folderUnread[f.id])})`
+            : sanitizeDisplayLabel(f.title),
         icon: "folder",
         action: () => chooseFolder(f.id),
       })),
@@ -1431,6 +1519,13 @@
             ghostTypingExcepted = reverted;
           });
         },
+      },
+      {
+        label: spoilerChatIds.has(dialog.id)
+          ? "Показать превью чата"
+          : "Скрыть превью спойлером",
+        icon: "spoiler",
+        action: () => ontoggleSpoilerChat?.(dialog.id, !spoilerChatIds.has(dialog.id)),
       },
       { label: "Информация", icon: "info", action: () => oninfo(dialog) },
       ...(manualOrder.length > 0 && !showArchive && !query.trim()
@@ -1541,7 +1636,7 @@
         <span class="date">{formatListDate(dialog.lastDate)}</span>
       </span>
       <span class="bottom">
-        <span class="preview">
+        <span class="preview" class:spoiler-blur={spoilerChatIds.has(dialog.id)}>
           {#if typing[dialog.id]}<span class="typing">{typingText(typing[dialog.id].action)}</span
             >{:else if drafts[dialog.id] && dialog.id !== activeId}<span class="draft">Черновик: </span
             >{drafts[dialog.id].replace(/\s+/g, " ")}{:else}
@@ -1581,7 +1676,14 @@
   }}
 />
 
-<div class="pane" class:compact class:morphing class:searching={compact && compactSearchOpen} bind:this={paneEl}>
+<div
+  class="pane"
+  class:compact
+  class:morphing
+  class:searching={compact && compactSearchOpen}
+  style:--effective-row-height="{rowHeight}px"
+  bind:this={paneEl}
+>
   <header>
     {#if compact && compactSearchOpen}
       <div class="compact-search glass-panel-static">
@@ -1650,6 +1752,26 @@
             {/if}
           </button>
         {/if}
+      {/if}
+      {#if onquickToggleGhost || onheaderHoldUnlock}
+        <button
+          type="button"
+          class="icon ghost-header-btn"
+          class:active={ghostModeActive}
+          class:holding={headerHolding}
+          class:revealed={Boolean(securityStatus?.revealed)}
+          use:squish={{ dragPull: true, scale: 0.94 }}
+          onpointerdown={startHeaderHold}
+          onpointerup={cancelHeaderHold}
+          onpointerleave={cancelHeaderHold}
+          onpointercancel={cancelHeaderHold}
+          onclick={onGhostBadgeClick}
+          aria-pressed={ghostModeActive}
+          aria-label="Ghost Мод (удерживайте 3 сек для скрытых аккаунтов)"
+          title="Клик: Ghost Мод · Удержание 3с: скрытые аккаунты"
+        >
+          <Icon name="ghost" size={18} strokeWidth={1.9} />
+        </button>
       {/if}
       {#if settings.localChannelsBarButton && onopenlocalchannels}
         <button
@@ -1740,7 +1862,7 @@
               class:folder-dragging={folderReorderActive && folderDragId === f.id}
               class:folder-drop-before={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx < folderDragFromIdx}
               class:folder-drop-after={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx > folderDragFromIdx}
-              title={f.title}
+              title={sanitizeDisplayLabel(f.title)}
               use:squish={{ scale: 0.96 }}
               onpointerdown={(event) => handleFolderTabPointerDown(event, f.id)}
               onclick={() => {
@@ -1758,7 +1880,7 @@
                   <Icon name="folder" size={18} strokeWidth={1.8} />
                 {/if}
               </span>
-              <span class="tab-label">{f.title}</span>{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatCount(folderUnread[f.id])}</span>{/if}
+              <span class="tab-label">{sanitizeDisplayLabel(f.title)}</span>{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatCount(folderUnread[f.id])}</span>{/if}
             </button>
           {/each}
         </div>
@@ -1831,7 +1953,7 @@
                   class:folder-dragging={folderReorderActive && folderDragId === f.id}
                   class:folder-drop-before={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx < folderDragFromIdx}
                   class:folder-drop-after={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx > folderDragFromIdx}
-                  title={f.title}
+                  title={sanitizeDisplayLabel(f.title)}
                   use:squish={{ scale: 0.96 }}
                   onpointerdown={(event) => handleFolderTabPointerDown(event, f.id)}
                   onclick={() => {
@@ -1845,7 +1967,7 @@
                   {#if f.emoticon}
                     <span class="tab-ico-inline" aria-hidden="true">{f.emoticon}</span>
                   {/if}
-                  <span class="tab-label">{f.title}</span>{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatCount(folderUnread[f.id])}</span>{/if}
+                  <span class="tab-label">{sanitizeDisplayLabel(f.title)}</span>{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatCount(folderUnread[f.id])}</span>{/if}
                 </button>
               {/each}
             </div>
@@ -1906,7 +2028,7 @@
                 >
                   <Avatar peerId={p.id} photoId={p.photoId} title={p.title} size={avatarSize} {slot} />
                   <span class="body">
-                    <span class="top"><span class="title">{p.title || "Без названия"}</span></span>
+                    <span class="top"><span class="title">{sanitizeDisplayLabel(p.title) || "Без названия"}</span></span>
                     <span class="bottom"><span class="preview">{kindLabel(p.kind)}</span></span>
                   </span>
                 </button>
@@ -1927,18 +2049,18 @@
                 <Avatar
                   peerId={hit.message.peerId}
                   photoId={hit.peer.photoId}
-                  title={hit.peer.title}
+                  title={sanitizeDisplayLabel(hit.peer.title)}
                   saved={hit.peer.kind === "saved"}
                   size={avatarSize}
                   {slot}
                 />
                 <span class="body">
                   <span class="top">
-                    <span class="title">{hit.peer.kind === "saved" ? "Избранное" : hit.peer.title || "Без названия"}</span>
+                    <span class="title">{hit.peer.kind === "saved" ? "Избранное" : sanitizeDisplayLabel(hit.peer.title) || "Без названия"}</span>
                     <span class="date">{formatListDate(hit.message.date)}</span>
                   </span>
                   <span class="bottom">
-                    <span class="preview">{previewText(hit.message.text || kindLabel(hit.message.kind) || "")}</span>
+                    <span class="preview" class:spoiler-blur={spoilerChatIds.has(hit.message.peerId)}>{previewText(hit.message.text || kindLabel(hit.message.kind) || "")}</span>
                   </span>
                 </span>
               </button>
@@ -2000,7 +2122,7 @@
                       <span class="date">{formatListDate(dragDialog.lastDate)}</span>
                     </span>
                     <span class="bottom">
-                      <span class="preview">
+                      <span class="preview" class:spoiler-blur={spoilerChatIds.has(dragDialog.id)}>
                         {#if typing[dragDialog.id]}
                           <span class="typing">{typingText(typing[dragDialog.id].action)}</span>
                         {:else if drafts[dragDialog.id] && dragDialog.id !== activeId}
@@ -2422,7 +2544,7 @@
 
   .archive {
     flex: none;
-    height: var(--list-row-height, 66px);
+    height: var(--effective-row-height, var(--list-row-height, 66px));
   }
 
   .archive-icon {
@@ -2812,6 +2934,14 @@
     color: var(--text);
   }
 
+  :global(:root[data-eco="true"]) .fold-nav,
+  :global(:root[data-eco="true"]) .fold-nav-exit,
+  :global(:root[data-hq="false"]) .fold-nav,
+  :global(:root[data-hq="false"]) .fold-nav-exit {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .fold-nav-slot {
       transition: none;
@@ -3133,11 +3263,11 @@
   }
 
   .result-row {
-    height: var(--list-row-height, 66px);
+    height: var(--effective-row-height, var(--list-row-height, 66px));
   }
 
   .hit {
-    height: var(--list-row-height, 66px);
+    height: var(--effective-row-height, var(--list-row-height, 66px));
   }
 
   .section {
@@ -3238,7 +3368,7 @@
   :global(:root[data-density="compact"]) .archive,
   :global(:root[data-density="compact"]) .result-row,
   :global(:root[data-density="compact"]) .hit {
-    height: var(--list-row-height, 54px);
+    height: var(--effective-row-height, var(--list-row-height, 54px));
   }
 
   :global(:root[data-density="compact"]) .ava,
@@ -3341,7 +3471,7 @@
   }
 
   .compact:not(.searching) header {
-    justify-content: flex-start;
+    justify-content: center;
     flex-wrap: wrap;
     gap: 4px;
     padding: 8px 4px;
@@ -3526,5 +3656,24 @@
 
   .dialog.active .badge {
     box-shadow: 0 0 0 2px var(--bg-active);
+  }
+
+  .preview.spoiler-blur {
+    filter: blur(5.5px);
+    user-select: none;
+    transition: filter 150ms ease;
+  }
+
+  .ghost-header-btn.active {
+    color: var(--accent);
+  }
+
+  .ghost-header-btn.revealed {
+    box-shadow: inset 0 0 0 1.5px var(--accent);
+  }
+
+  .ghost-header-btn.holding {
+    box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 70%, transparent);
+    opacity: 0.78;
   }
 </style>

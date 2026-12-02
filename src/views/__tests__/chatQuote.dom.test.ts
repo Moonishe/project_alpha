@@ -12,8 +12,9 @@ import {
   type QuotePreview,
 } from "../../lib/ipc";
 import { EST_ROW_H } from "../../lib/windowing";
+import { acceptBlockedPeers } from "../../lib/moderation.svelte";
 import { mountChat, query, settle } from "../../lib/test-setup/chat";
-import { makeMessage, makePeer } from "../../lib/test-setup/fixtures";
+import { makeMessage, makePeer, makeSettings } from "../../lib/test-setup/fixtures";
 import { callsOf, deferredInvoke, stubCommand } from "../../lib/test-setup/tauri";
 
 function preview(id: number, overrides: Partial<QuotePreview> = {}): QuotePreview {
@@ -298,6 +299,43 @@ describe("quote to a deleted or off-window message", () => {
 
     const refetched = requestedBatches.slice(callsBeforeBack).flat();
     expect(refetched).toContain(10_001);
+  });
+
+  it("keeps a blocked reply hidden after its full quote preview is evicted", async () => {
+    const slot = "907";
+    const peerId = -1000000000911;
+    const requested: number[] = [];
+    acceptBlockedPeers(slot, { peers: [42], revision: 1, ready: true });
+    stubCommand("quote_previews", ([args]: unknown[]) => {
+      const { ids } = args as { ids: number[] };
+      requested.push(...ids);
+      return ids.map((id) => preview(id, { senderId: id === 10_001 ? 42 : 43 }));
+    });
+    const cached = Array.from({ length: 220 }, (_, i) => makeMessage(i + 1, {
+      peerId, senderId: 43, date: 1_699_999_000 + i, text: `row-${i + 1}`, replyToId: 10_001 + i, outgoing: false,
+    }));
+    stubCommand("history", () => [...cached].reverse());
+    mountChat({ slot, cached, dialog: { id: peerId, kind: "group" }, appSettings: makeSettings({
+      hideBlockedMessages: true, hideBlockedReplies: true,
+    }) });
+    await settle();
+    const scroller = query(".messages") as HTMLElement;
+    async function scrollAt(row: number) {
+      scroller.scrollTop = row * EST_ROW_H;
+      scroller.dispatchEvent(new Event("scroll"));
+      await settle();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await settle();
+    }
+    await scrollAt(0);
+    expect(requested).toContain(10_001);
+    expect(query('.message[data-key="1"]')).toBeNull();
+    for (let row = 20; row <= 220; row += 20) await scrollAt(row);
+    expect(new Set(requested).size).toBeGreaterThan(160);
+    const before = requested.length;
+    await scrollAt(0);
+    expect(requested.slice(before)).not.toContain(10_001);
+    expect(query('.message[data-key="1"]')).toBeNull();
   });
 
   it("jumps to the original message when clicking a batched quote preview", async () => {

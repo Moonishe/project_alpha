@@ -1,10 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { IconPack } from "./iconPacks";
+import gearIcon from "../../src-tauri/icons/system/32x32.png";
+import nothingIcon from "../../src-tauri/icons/system/nothing.png";
+import upixelIcon from "../../src-tauri/icons/system/upixel.png";
 
 type NativeIconStyle = Exclude<IconPack, "default"> | "gear";
+const desktopIconImages = { gear: gearIcon, nothing: nothingIcon, upixel: upixelIcon };
 
 export function resolveDesktopIcon(pack: IconPack): NativeIconStyle {
   return pack === "default" ? "gear" : pack;
+}
+
+export function desktopIconAsset(pack: IconPack): string {
+  return desktopIconImages[resolveDesktopIcon(pack)];
 }
 
 export function isWindowsDesktop(): boolean {

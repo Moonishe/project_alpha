@@ -1,10 +1,15 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import { api, describeError, errorCode, type UiState } from "../lib/ipc";
+  import { api, describeError, errorCode, type NetStatus, type SecurityStatus, type UiState } from "../lib/ipc";
+  import { lazyComponent } from "../lib/lazy.svelte";
+  import { clearRecentChats } from "../lib/recentChats";
+  import { clearLookerSlot } from "../lib/theLooker.svelte";
   import Card from "./Card.svelte";
   import Confirm from "../lib/Confirm.svelte";
   import Icon from "../lib/Icon.svelte";
   import { createPillSpring, squish } from "../lib/liquidGlass";
+
+  const NetworkSetupModalLazy = lazyComponent(() => import("../lib/NetworkSetupModal.svelte"));
 
   type LoginState = Extract<UiState, { stage: "needPhone" | "needQr" | "needCode" | "needPassword" }>;
 
@@ -27,6 +32,100 @@
   let keysRejected = $state(false);
   /** Changing API keys erases every local account — confirm before doing it. */
   let confirmKeys = $state(false);
+  let securityStatus = $state<SecurityStatus | null>(null);
+  let netStatus = $state<NetStatus | null>(null);
+  let netModalOpen = $state(false);
+  let netChanged = false;
+  let hiddenUnlockOpen = $state(false);
+  let hiddenPinDraft = $state("");
+  let hiddenPinError = $state("");
+  let hiddenPinBusy = $state(false);
+
+  const DRAFTS_KEY = "kyus.drafts";
+
+  function clearWipedSlotsFromStorage(wipedSlots: string[]) {
+    if (!wipedSlots.length) return;
+    try {
+      const raw = JSON.parse(localStorage.getItem(DRAFTS_KEY) ?? "{}") as Record<string, string>;
+      if (raw && typeof raw === "object") {
+        const next = Object.fromEntries(
+          Object.entries(raw).filter(([key]) => !wipedSlots.some((slot) => key.startsWith(`${slot}:`))),
+        );
+        localStorage.setItem(DRAFTS_KEY, JSON.stringify(next));
+      }
+    } catch {
+      // Ignore WebView storage errors.
+    }
+    for (const slot of wipedSlots) {
+      clearLookerSlot(slot);
+      clearRecentChats(slot);
+    }
+  }
+
+  $effect(() => {
+    void api
+      .securityStatus()
+      .then((status) => {
+        if (alive && status) securityStatus = status;
+      })
+      .catch(() => {});
+    void api
+      .netStatus()
+      .then((st) => {
+        if (alive && st) netStatus = st;
+      })
+      .catch(() => {});
+  });
+
+  function openNetworkSetup() {
+    netChanged = false;
+    void NetworkSetupModalLazy.load();
+    netModalOpen = true;
+  }
+
+  function closeNetworkSetup() {
+    netModalOpen = false;
+    void api
+      .netStatus()
+      .then((st) => {
+        if (alive && st) netStatus = st;
+      })
+      .catch(() => {});
+    if (netChanged) {
+      netChanged = false;
+      if (login.stage === "needQr") {
+        void refreshQr();
+      }
+    }
+  }
+
+  async function submitHiddenPin(event?: Event) {
+    event?.preventDefault();
+    if (hiddenPinBusy || !hiddenPinDraft.trim()) return;
+    hiddenPinBusy = true;
+    hiddenPinError = "";
+    try {
+      const res = await api.securityVerifyPin(hiddenPinDraft.trim());
+      if (!alive) return;
+      securityStatus = res.status;
+      if (res.outcome === "invalid") {
+        hiddenPinError = "Неверный PIN-код";
+        hiddenPinDraft = "";
+        return;
+      }
+      hiddenUnlockOpen = false;
+      hiddenPinDraft = "";
+      if (res.outcome === "panic") {
+        clearWipedSlotsFromStorage(res.wipedSlots ?? []);
+      }
+      const next = await api.getState();
+      if (alive) applyState(next);
+    } catch (err) {
+      if (alive) hiddenPinError = describeError(err);
+    } finally {
+      hiddenPinBusy = false;
+    }
+  }
 
   let qrRefreshing = $state(false);
   let qrPulse = $state(false);
@@ -514,18 +613,89 @@
   {/if}
 
   {#snippet footer()}
-    <button
-      class="footer-link"
-      class:attention={keysRejected}
-      type="button"
-      disabled={busy}
-      onclick={() => (confirmKeys = true)}
-      use:squish={{ scale: 0.97 }}
-    >
-      Сменить ключи API
-    </button>
+    <div class="login-footer-links">
+      {#if securityStatus?.hasPin && !securityStatus.revealed}
+        <button
+          class="footer-link"
+          type="button"
+          disabled={busy || hiddenPinBusy}
+          onclick={() => {
+            hiddenPinDraft = "";
+            hiddenPinError = "";
+            hiddenUnlockOpen = true;
+          }}
+          use:squish={{ scale: 0.97 }}
+        >
+          Разблокировать скрытые
+        </button>
+      {/if}
+      <button
+        class="footer-link"
+        type="button"
+        disabled={busy}
+        onclick={openNetworkSetup}
+        use:squish={{ scale: 0.97 }}
+      >
+        Прокси и WS-обход{#if netStatus?.tgWsProxyEnabled} · WS{:else if netStatus && netStatus.effectiveRoute !== "direct"} · {netStatus.effectiveRoute}{/if}
+      </button>
+      <button
+        class="footer-link"
+        class:attention={keysRejected}
+        type="button"
+        disabled={busy}
+        onclick={() => (confirmKeys = true)}
+        use:squish={{ scale: 0.97 }}
+      >
+        Сменить ключи API
+      </button>
+    </div>
   {/snippet}
 </Card>
+
+{#if hiddenUnlockOpen}
+  <div class="hidden-pin-backdrop" onclick={() => (hiddenUnlockOpen = false)} role="presentation">
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+    <div
+      class="hidden-pin-card glass-panel-static"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="login-hidden-pin-title"
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+    >
+      <form style="display:contents" onsubmit={submitHiddenPin}>
+        <h3 id="login-hidden-pin-title">Скрытые аккаунты</h3>
+        <p class="dim">Введите Rust PIN для раскрытия скрытых слотов (или Panic PIN).</p>
+        <input
+          class="os-input"
+          type="password"
+          aria-label="Rust PIN-код"
+          bind:value={hiddenPinDraft}
+          placeholder="PIN-код"
+        />
+        {#if hiddenPinError}
+          <p class="hidden-pin-err" role="alert">{hiddenPinError}</p>
+        {/if}
+        <div class="hidden-pin-actions">
+          <button type="button" class="ghost" onclick={() => (hiddenUnlockOpen = false)}>Отмена</button>
+          <button type="submit" disabled={hiddenPinBusy || !hiddenPinDraft.trim()}>
+            {hiddenPinBusy ? "…" : "Подтвердить"}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
+
+{#if netModalOpen && NetworkSetupModalLazy.current}
+  {@const NetworkSetupModal = NetworkSetupModalLazy.current}
+  <NetworkSetupModal
+    onclose={closeNetworkSetup}
+    onupdated={() => {
+      netChanged = true;
+    }}
+  />
+{/if}
 
 {#if confirmKeys}
   <Confirm
@@ -1099,5 +1269,53 @@
     .stage-body input {
       transition: none;
     }
+  }
+
+  .login-footer-links {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+  }
+
+  .hidden-pin-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-confirm, 55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--scrim);
+    backdrop-filter: blur(8px);
+  }
+
+  .hidden-pin-card {
+    width: min(340px, 90vw);
+    padding: 18px;
+    border: 1px solid var(--contour-edge, rgb(255 255 255 / 14%));
+    border-radius: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .hidden-pin-card h3 {
+    margin: 0;
+    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .hidden-pin-card p {
+    margin: 0;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .hidden-pin-err {
+    color: var(--danger);
+  }
+
+  .hidden-pin-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
   }
 </style>

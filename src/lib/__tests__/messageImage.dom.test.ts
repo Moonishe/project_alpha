@@ -61,6 +61,23 @@ beforeEach(() => {
 });
 
 describe("MessageImage loop memory", () => {
+  it("reports the position of the currently mounted GIF when its bubble opens", async () => {
+    const onopen = vi.fn();
+    render(MessageImage, { props: { message: makeMessage(201, { kind: "gif", playable: true }), onopen } });
+    fire("100px", true);
+    await vi.waitFor(() => expect(document.querySelector("video")).not.toBeNull());
+    const video = document.querySelector("video")!;
+    video.currentTime = 3.25;
+
+    document.querySelector<HTMLButtonElement>("button.image")!.click();
+    expect(onopen).toHaveBeenCalledWith("", 3.25);
+
+    fire("300px", false);
+    flushSync();
+    document.querySelector<HTMLButtonElement>("button.image")!.click();
+    expect(onopen).toHaveBeenLastCalledWith("");
+  });
+
   it("releases the loop buffer far off-screen and reloads on return", async () => {
     render(MessageImage, { props: { message: makeMessage(1, { kind: "gif", playable: true }) } });
     flushSync();

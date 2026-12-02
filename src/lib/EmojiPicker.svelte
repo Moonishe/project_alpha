@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { createPillSpring, liquidGlass } from "./liquidGlass";
+  import { saveSettings, settings } from "./settings.svelte";
 
   /**
    * A small emoji panel. The glyphs come from the system emoji font, so
@@ -166,6 +167,10 @@
     "🔄": "обновить повтор sync refresh",
   };
 
+  const FAVORITES_KEY = "kyus.favoriteEmojis";
+  const FAVORITES_MAX = 36;
+  const FAVORITE_ICON = "M12 3l2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 16.9 6.6 19.8l1-6.1-4.4-4.3 6.1-.9z";
+
   function loadRecent(): string[] {
     try {
       const parsed: unknown = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
@@ -176,10 +181,39 @@
     }
   }
 
+  function loadFavorites(): string[] {
+    try {
+      const parsed: unknown = JSON.parse(localStorage.getItem(FAVORITES_KEY) ?? "[]");
+      if (!Array.isArray(parsed)) return [];
+      return [...new Set(parsed.filter((emoji): emoji is string => typeof emoji === "string" && emoji.length > 0))].slice(0, FAVORITES_MAX);
+    } catch {
+      return [];
+    }
+  }
+
   const initialRecent = loadRecent();
+  const initialFavorites = loadFavorites();
   let recent = $state<string[]>(initialRecent);
+  let favorites = $state<string[]>(initialFavorites);
   let query = $state("");
-  let activeCat = $state<string>(initialRecent.length > 0 ? "recent" : GROUPS[0].id);
+  let activeCat = $state<string>(
+    initialFavorites.length > 0 ? "favorites" : initialRecent.length > 0 ? "recent" : GROUPS[0].id,
+  );
+
+  function toggleFavorite(emoji: string, event?: MouseEvent) {
+    event?.preventDefault();
+    event?.stopPropagation();
+    if (favorites.includes(emoji)) {
+      favorites = favorites.filter((e) => e !== emoji);
+    } else {
+      favorites = [emoji, ...favorites].slice(0, FAVORITES_MAX);
+    }
+    try {
+      localStorage.setItem(FAVORITES_KEY, JSON.stringify(favorites));
+    } catch {
+      // Ignore storage quota errors.
+    }
+  }
 
   let panel = $state<HTMLDivElement>();
   let searchInput = $state<HTMLInputElement>();
@@ -201,10 +235,14 @@
 
   const categories = $derived.by(() => {
     const base = GROUPS.map((g) => ({ id: g.id, title: g.title, icon: g.icon }));
-    if (recent.length > 0) {
-      return [{ id: "recent", title: "Недавние", icon: RECENT_ICON }, ...base];
+    const head: { id: string; title: string; icon: string }[] = [];
+    if (favorites.length > 0) {
+      head.push({ id: "favorites", title: "Избранные ★", icon: FAVORITE_ICON });
     }
-    return base;
+    if (recent.length > 0) {
+      head.push({ id: "recent", title: "Недавние", icon: RECENT_ICON });
+    }
+    return [...head, ...base];
   });
 
   const filteredGroups = $derived.by(() => {
@@ -222,6 +260,7 @@
   });
 
   const defaultFocusEmoji = $derived.by(() => {
+    if (!trimmedQuery && favorites.length > 0) return favorites[0];
     if (!trimmedQuery && recent.length > 0) return recent[0];
     return filteredGroups[0]?.emojis[0] ?? null;
   });
@@ -250,6 +289,29 @@
     target.tabIndex = 0;
     activeEmojiEl = target;
   }
+
+  // Keep roving tabIndex invariant (exactly one tabbable emoji button) after
+  // favorites/recent/search mutations add or remove buttons.
+  $effect(() => {
+    void favorites.length;
+    void recent.length;
+    void trimmedQuery;
+    void tick().then(() => {
+      const buttons = emojiButtons();
+      if (buttons.length === 0) {
+        activeEmojiEl = null;
+        return;
+      }
+      const keep =
+        activeEmojiEl && activeEmojiEl.isConnected && buttons.includes(activeEmojiEl)
+          ? activeEmojiEl
+          : buttons[0];
+      for (const btn of buttons) {
+        btn.tabIndex = btn === keep ? 0 : -1;
+      }
+      activeEmojiEl = keep;
+    });
+  });
 
   // Sliding pill spring along the horizontal category bar.
   $effect(() => {
@@ -479,8 +541,8 @@
     }
     onpick(emoji);
     // The panel is modal: after a pick both the composer focus and Tab must
-    // return to the chat, not stay trapped in the grid.
-    onclose();
+    // return to the chat, not stay trapped in the grid unless pinned open.
+    if (!settings.emojiKeepOpen) onclose();
   }
 </script>
 
@@ -498,14 +560,29 @@
   onkeydown={navigate}
 >
   <div class="emoji-head">
-    <input
-      class="emoji-search"
-      type="search"
-      placeholder="Поиск эмодзи"
-      aria-label="Поиск эмодзи"
-      bind:value={query}
-      bind:this={searchInput}
-    />
+    <div class="emoji-search-row">
+      <input
+        class="emoji-search"
+        type="search"
+        placeholder="Поиск эмодзи"
+        aria-label="Поиск эмодзи"
+        bind:value={query}
+        bind:this={searchInput}
+      />
+      <button
+        type="button"
+        class="emoji-pin-btn"
+        class:on={settings.emojiKeepOpen}
+        aria-pressed={settings.emojiKeepOpen}
+        title="Не закрывать панель после выбора эмодзи"
+        onclick={() => {
+          settings.emojiKeepOpen = !settings.emojiKeepOpen;
+          saveSettings();
+        }}
+      >
+        📌
+      </button>
+    </div>
     <div
       class="emoji-cats"
       role="tablist"
@@ -540,6 +617,25 @@
   </div>
 
   <div class="emoji-scroll" bind:this={scrollEl} onscroll={onScrollGroups}>
+    {#if !trimmedQuery && favorites.length > 0}
+      <div class="emoji-group-block">
+        <p class="group" data-group="favorites">Избранные ★</p>
+        <div class="grid">
+          {#each favorites as emoji (emoji)}
+            <button
+              data-emoji={emoji}
+              class="fav-emoji"
+              aria-label={`Эмодзи ${emoji}`}
+              title={`Вставить ${emoji} (ПКМ — убрать из избранного)`}
+              tabindex={emoji === defaultFocusEmoji ? 0 : -1}
+              onfocus={(event) => makeCurrent(event.currentTarget)}
+              oncontextmenu={(event) => toggleFavorite(emoji, event)}
+              onclick={() => pick(emoji)}
+            >{emoji}</button>
+          {/each}
+        </div>
+      </div>
+    {/if}
     {#if !trimmedQuery && recent.length > 0}
       <div class="emoji-group-block">
         <p class="group" data-group="recent">Недавние</p>
@@ -547,10 +643,12 @@
           {#each recent as emoji (emoji)}
             <button
               data-emoji={emoji}
+              class:fav-emoji={favorites.includes(emoji)}
               aria-label={`Эмодзи ${emoji}`}
-              title={`Вставить ${emoji}`}
-              tabindex={emoji === defaultFocusEmoji ? 0 : -1}
+              title={`Вставить ${emoji} (ПКМ — ★ избранное)`}
+              tabindex={favorites.length === 0 && emoji === defaultFocusEmoji ? 0 : -1}
               onfocus={(event) => makeCurrent(event.currentTarget)}
+              oncontextmenu={(event) => toggleFavorite(emoji, event)}
               onclick={() => pick(emoji)}
             >{emoji}</button>
           {/each}
@@ -564,10 +662,12 @@
           {#each group.emojis as emoji, index (index)}
             <button
               data-emoji={emoji}
+              class:fav-emoji={favorites.includes(emoji)}
               aria-label={`Эмодзи ${emoji}`}
-              title={`Вставить ${emoji}`}
-              tabindex={trimmedQuery || recent.length === 0 ? (groupIdx === 0 && index === 0 ? 0 : -1) : -1}
+              title={`Вставить ${emoji} (ПКМ — ★ избранное)`}
+              tabindex={trimmedQuery || (favorites.length === 0 && recent.length === 0) ? (groupIdx === 0 && index === 0 ? 0 : -1) : -1}
               onfocus={(event) => makeCurrent(event.currentTarget)}
+              oncontextmenu={(event) => toggleFavorite(emoji, event)}
               onclick={() => pick(emoji)}
             >{emoji}</button>
           {/each}
@@ -621,7 +721,15 @@
     border-bottom: 1px solid var(--contour-edge);
   }
 
+  .emoji-search-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
   .emoji-search {
+    flex: 1;
+    min-width: 0;
     height: 32px;
     padding: 4px 12px;
     border-radius: var(--radius-pill, 9999px);
@@ -631,6 +739,23 @@
       color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .emoji-pin-btn {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    border: 0;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--text) 8%, transparent);
+    font-size: 13px;
+    cursor: pointer;
+    opacity: 0.65;
+  }
+
+  .emoji-pin-btn.on {
+    opacity: 1;
+    background: color-mix(in srgb, var(--accent) 26%, transparent);
   }
 
   .emoji-search:focus {

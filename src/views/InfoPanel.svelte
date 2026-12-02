@@ -5,6 +5,7 @@
     accountJobIsCurrent,
     acquireMessageFileUrl,
     api,
+    deletedMediaUrl,
     describeError,
     formatDay,
     formatCount,
@@ -12,6 +13,8 @@
     messageImageUrl,
     presenceText,
     startAccountJob,
+    type AccountJob,
+    type GroupMemberRow,
     type LastSeen,
     type Message,
     type PeerInfo,
@@ -28,7 +31,11 @@
     type LinkOpenRequest,
   } from "../lib/linkGuard";
   import { settings } from "../lib/settings.svelte";
+  import { formatMaskedPhone } from "../lib/phoneMask";
+  import { sanitizeDisplayLabel, stripZalgo } from "../lib/textSanitize";
+  import { fallbackPeerTint } from "../lib/peerTint";
   import { getLookerHistory, formatLookerStatus } from "../lib/theLooker.svelte";
+  import { estimateAccountRegistration, extractPeerIdPair } from "../lib/accountAge";
   import Avatar from "../lib/Avatar.svelte";
   import ClientBadges from "../lib/ClientBadges.svelte";
   import Icon from "../lib/Icon.svelte";
@@ -36,6 +43,12 @@
   import MessageImage from "../lib/MessageImage.svelte";
   import { createPillSpring, squish } from "../lib/liquidGlass";
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "../lib/overlay";
+  import { pluginEngine } from "../lib/plugins/engine.svelte";
+  import type { ProfileRenderRow } from "../lib/plugins/types";
+  import RestrictionsPanel from "../lib/RestrictionsPanel.svelte";
+  import WelcomeTemplatesPanel from "../lib/WelcomeTemplatesPanel.svelte";
+  import SignedGiftModal from "../lib/SignedGiftModal.svelte";
+  import { blockedPeersFor, blockedPeersReady, refreshBlockedPeers, setPeerBlocked } from "../lib/moderation.svelte";
 
   const AVATAR_TINTS = ["#e17076", "#7bc862", "#e5ca77", "#65aadd", "#a695e7", "#ee7aae", "#6ec9cb"];
 
@@ -61,7 +74,7 @@
     onclose: () => void;
     /** Notifications for the chat were switched on or off here. */
     onmuted?: (muted: boolean) => void;
-    onopenchat?: (target: { id: number }) => void;
+    onopenchat?: (target: { id: number; kind?: "group"; title?: string; photoId?: string | null }) => void;
   } = $props();
 
   // Props can outlive an async continuation by one microtask; this immutable
@@ -94,6 +107,56 @@
   let panelEl = $state<HTMLElement>();
   let overlayOpened = false;
   let overlayReturn: HTMLElement | null = null;
+  let phoneRevealed = $state(false);
+  let membersOpen = $state(false);
+  let members = $state.raw<GroupMemberRow[]>([]);
+  let membersLoading = $state(false);
+  let membersError = $state("");
+  let technicalOpen = $state(false);
+  let signedGiftOpen = $state(false);
+  let profileJob: AccountJob;
+  let pluginProfileRows = $state.raw<ProfileRenderRow[]>([]);
+  let blockBusy = $state(false);
+  let blockError = $state("");
+  const canBlock = $derived(!profile && info?.kind === "user");
+  const blockReady = $derived(blockedPeersReady(accountSlot));
+  const blocked = $derived(Boolean(info && blockedPeersFor(accountSlot).has(info.id)));
+
+  async function checkBlockedStatus() {
+    const job = startAccountJob(accountSlot);
+    const id = peerId;
+    const gen = generation;
+    const ready = await refreshBlockedPeers(accountSlot);
+    if (gen === generation && peerId === id && accountJobIsCurrent(job)) {
+      blockError = ready ? "" : "Не удалось загрузить список блокировок.";
+    }
+  }
+
+  $effect(() => {
+    if (canBlock && !blockReady) void checkBlockedStatus();
+  });
+
+  async function toggleBlocked() {
+    if (!canBlock || blockBusy) return;
+    if (!blockReady) {
+      await checkBlockedStatus();
+      return;
+    }
+    const job = startAccountJob(accountSlot);
+    const id = peerId;
+    const gen = generation;
+    const current = () => gen === generation && peerId === id && accountJobIsCurrent(job);
+    if (!current()) return;
+    blockError = "";
+    blockBusy = true;
+    try {
+      await setPeerBlocked(accountSlot, id, !blocked);
+    } catch (error) {
+      if (current()) blockError = describeError(error);
+    } finally {
+      if (current()) blockBusy = false;
+    }
+  }
 
   function videoLifecycle(node: HTMLVideoElement) {
     return {
@@ -198,11 +261,36 @@
     currentConfirm.resolve(allow);
   }
 
+  async function toggleGroupMembers() {
+    if (membersOpen) {
+      membersOpen = false;
+      return;
+    }
+    membersOpen = true;
+    if (members.length > 0 || membersLoading) return;
+    const gen = generation;
+    const job = startAccountJob(accountSlot);
+    membersLoading = true;
+    membersError = "";
+    try {
+      const result = await api.groupMembers(peerId, 200, accountSlot);
+      if (gen !== generation || !accountJobIsCurrent(job)) return;
+      members = result;
+    } catch (err) {
+      if (gen === generation && accountJobIsCurrent(job)) {
+        membersError = describeError(err);
+      }
+    } finally {
+      if (gen === generation) membersLoading = false;
+    }
+  }
+
   $effect(() => {
     const id = peerId;
     void slot;
     void infoRetry;
     const gen = ++generation;
+    profileJob = startAccountJob(accountSlot);
     let current = true;
     info = null;
     seen = null;
@@ -215,6 +303,16 @@
     viewer = null;
     muteError = "";
     muteBusy = false;
+    blockBusy = false;
+    blockError = "";
+    phoneRevealed = false;
+    membersOpen = false;
+    members = [];
+    membersLoading = false;
+    membersError = "";
+    technicalOpen = false;
+    signedGiftOpen = false;
+    copiedField = null;
     linkOpenSeq += 1;
     linkConfirmReturn = null;
     resolvePendingLinkConfirm(false);
@@ -314,8 +412,35 @@
       ? ""
       : info.kind === "saved" && !profile
         ? "Избранное"
-        : info.title || "Без названия",
+        : sanitizeDisplayLabel(info.title) || "Без названия",
   );
+  const profileTint = $derived(info ? fallbackPeerTint(info.id) : undefined);
+
+  $effect(() => {
+    const cur = info;
+    pluginProfileRows = [];
+    if (!cur || !pluginEngine.hasProfileHooks) {
+      return;
+    }
+    let alive = true;
+    const gen = generation;
+    void pluginEngine
+      .runProfileRender({
+        peerId: cur.id,
+        kind: cur.kind,
+        title: cur.title || "",
+        username: cur.username ?? null,
+      })
+      .then((rows) => {
+        if (alive && gen === generation) {
+          pluginProfileRows = rows;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  });
 
   function plural(n: number, one: string, few: string, many: string): string {
     const tens = n % 100;
@@ -395,9 +520,10 @@
       const batch = await api.sharedMedia(id, kind, last, 60, accountSlot);
       if (gen !== generation || id !== peerId) return;
       const old = pages[kind] ?? EMPTY;
+      const cleaned = kind === "media" ? batch : batch.map((m) => (m.stripped ? { ...m, stripped: null } : m));
       pages = {
         ...pages,
-        [kind]: { items: [...old.items, ...batch], done: batch.length === 0, loading: false, error: "" },
+        [kind]: { items: [...old.items, ...cleaned], done: batch.length === 0, loading: false, error: "" },
       };
     } catch (err) {
       if (gen !== generation || id !== peerId) return;
@@ -456,9 +582,13 @@
     }
   }
 
+  let copiedField = $state<string | null>(null);
+  let copiedFieldTimer: ReturnType<typeof setTimeout> | null = null;
+
   // A cleared timer must not fire after the panel closes (or the peer changes).
   $effect(() => () => {
     if (copiedTimer) clearTimeout(copiedTimer);
+    if (copiedFieldTimer) clearTimeout(copiedFieldTimer);
   });
 
   async function copyLink() {
@@ -476,15 +606,58 @@
     }
   }
 
+  async function copyInfoValue(value: string, label: string) {
+    const gen = generation;
+    const id = peerId;
+    try {
+      await navigator.clipboard.writeText(value);
+      if (gen !== generation || id !== peerId) return;
+      copiedField = label;
+      if (copiedFieldTimer) clearTimeout(copiedFieldTimer);
+      copiedFieldTimer = setTimeout(() => {
+        copiedField = null;
+        copiedFieldTimer = null;
+      }, 1400);
+    } catch {
+      /* clipboard unavailable */
+    }
+  }
+
+  function openDiscussion() {
+    if (slot !== accountSlot || !accountJobIsCurrent(profileJob) || info?.id !== peerId || info.kind !== "channel") return;
+    const discussion = info.linkedDiscussion;
+    if (discussion) onopenchat?.({ ...discussion, kind: "group" });
+  }
+
+  function technicalJson(profile: PeerInfo, technical: NonNullable<PeerInfo["technical"]>): string {
+    const flags = [...technical.flags];
+    if (profile.muted) flags.push("muted");
+    if (profile.telegramWarnings?.scam) flags.push("scam");
+    if (profile.telegramWarnings?.fake) flags.push("fake");
+    const discussion = profile.linkedDiscussion;
+    // List each field explicitly because profile responses also contain private data.
+    return JSON.stringify({
+      id: { raw: technical.rawId, botApi: String(profile.id), type: technical.peerType },
+      kind: profile.kind,
+      title: profile.title,
+      username: profile.username,
+      members: profile.members,
+      online: profile.online,
+      commonChats: profile.commonChats,
+      flags,
+      linkedDiscussion: discussion ? { id: String(discussion.id), title: discussion.title } : null,
+    }, null, 2);
+  }
+
   async function save(message: Message) {
-    if (saved[message.id] === "Сохранение…") return;
+    if (message.exportProtected || saved[message.id] === "Сохранение…") return;
     const gen = generation;
     const id = peerId;
     saved = { ...saved, [message.id]: "Сохранение…" };
     try {
-      await api.saveFile(message.peerId, message.id, accountSlot);
+      const path = await api.saveFile(message.peerId, message.id, accountSlot);
       if (gen !== generation || id !== peerId) return;
-      saved = { ...saved, [message.id]: "Сохранено" };
+      saved = { ...saved, [message.id]: `Сохранено: ${path}` };
     } catch (err) {
       if (gen !== generation || id !== peerId) return;
       saved = { ...saved, [message.id]: describeError(err) };
@@ -643,9 +816,26 @@
     viewerBytes = 0;
     if (!message) return;
     let live = true;
+    if (message.mediaPath) {
+      deletedMediaUrl(message.peerId, message.id, accountSlot).then(
+        (url) => {
+          if (live) full = url;
+        },
+        (err) => {
+          if (live) viewerError = describeError(err);
+        },
+      );
+      return () => {
+        live = false;
+      };
+    }
     messageImageUrl(message.peerId, message.id, accountSlot).then(
-      (url) => live && (thumb = url),
-      () => {},
+      (url) => {
+        if (live) thumb = url;
+      },
+      (err) => {
+        if (live && !message.playable) viewerError = describeError(err);
+      },
     );
     if (message.playable) {
       const flight = acquireMessageFileUrl(
@@ -667,7 +857,9 @@
         flight.release();
       };
     }
-    return () => (live = false);
+    return () => {
+      live = false;
+    };
   });
 
   function onkeydown(event: KeyboardEvent) {
@@ -784,6 +976,8 @@
 <aside
   class="panel"
   class:docked
+  class:accent-bg={settings.profileAccentBackground && Boolean(profileTint)}
+  style:--profile-tint={settings.profileAccentBackground ? profileTint : undefined}
   class:glass-panel={!docked}
   role={docked ? undefined : "dialog"}
   aria-modal={docked ? undefined : "true"}
@@ -854,7 +1048,9 @@
       </div>
     {/if}
 
-    {#if canMute || (isGroupLike && shareLink)}
+    {@const canDiscuss = info.kind === "channel" && info.linkedDiscussion && onopenchat}
+    {@const canSendGift = Boolean(accountSlot) && !profile && info.kind === "user" && !info.technical?.flags.includes("bot")}
+    {#if canMute || (isGroupLike && shareLink) || canDiscuss || canSendGift}
       <div class="actions">
         {#if canMute}
           <button class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={toggleMute} disabled={muteBusy} aria-busy={muteBusy}>
@@ -872,16 +1068,54 @@
             <span>{copied ? "Скопировано" : "Ссылка"}</span>
           </button>
         {/if}
+        {#if canDiscuss}
+          <button type="button" class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={openDiscussion}>
+            <Icon name="chat" size={20} />
+            <span>Обсуждение</span>
+          </button>
+        {/if}
+        {#if canSendGift}
+          <button type="button" class="tile" onclick={() => (signedGiftOpen = true)}>
+            <Icon name="gift" size={20} />
+            <span>Подписанный подарок</span>
+          </button>
+        {/if}
+        {#if canBlock && (blockReady || blockError)}
+          <button type="button" class="tile" onclick={() => void toggleBlocked()} disabled={blockBusy} aria-busy={blockBusy}>
+            <Icon name="shield" size={20} />
+            <span>{!blockReady ? "Проверить блокировку" : blocked ? "Разблокировать" : "Заблокировать"}</span>
+          </button>
+        {/if}
       </div>
       {#if muteError}<p class="error small" role="alert">{muteError}</p>{/if}
+      {#if blockError}<p class="error small" role="alert">{blockError}</p>{/if}
     {/if}
 
-    {#if info.phone || info.username || info.birthday || info.about || info.commonChats || info.inviteLink || seen}
+    {#if info.id || info.phone || info.username || info.birthday || info.about || info.commonChats || info.inviteLink || seen}
+      {@const regEstimate = !isGroupLike ? estimateAccountRegistration(info.id) : null}
+      {@const idPair = extractPeerIdPair(info.id, info.kind)}
+      {@const rawId = info.technical?.rawId ?? idPair.rawId}
       <dl class="card">
         {#if info.phone}
           <div class="row">
             <span class="ico"><Icon name="phone" size={18} /></span>
-            <div><dd>+{info.phone}</dd><dt>Телефон</dt></div>
+            <div>
+              <dd>
+                {#if settings.hidePhoneMode === "off"}
+                  +{info.phone}
+                {:else}
+                  <button
+                    type="button"
+                    class="phone-toggle-btn"
+                    class:blurred={settings.hidePhoneMode === "spoiler" && !phoneRevealed}
+                    title={phoneRevealed ? "Скрыть номер" : "Показать номер"}
+                    aria-label={phoneRevealed ? "Скрыть номер телефона" : "Показать номер телефона"}
+                    onclick={() => (phoneRevealed = !phoneRevealed)}
+                  >{formatMaskedPhone(info.phone, settings.hidePhoneMode, phoneRevealed)}</button>
+                {/if}
+              </dd>
+              <dt>Телефон</dt>
+            </div>
           </div>
         {/if}
         {#if info.username}
@@ -914,7 +1148,7 @@
         {#if info.about}
           <div class="row">
             <span class="ico"><Icon name="info-circle" size={18} /></span>
-            <div><dd class="about">{info.about}</dd><dt>{isGroupLike ? "Описание" : "О себе"}</dt></div>
+            <div><dd class="about">{stripZalgo(info.about)}</dd><dt>{isGroupLike ? "Описание" : "О себе"}</dt></div>
           </div>
         {/if}
         {#if seen && !isGroupLike}
@@ -980,7 +1214,136 @@
             </div>
           </div>
         {/if}
+        <div class="row">
+          <span class="ico"><Icon name="info" size={18} /></span>
+          <div>
+            <dd class="id-chips">
+              <button
+                type="button"
+                class="link"
+                onclick={() => void copyInfoValue(rawId, "id")}
+              >{rawId}{copiedField === "id" ? " ✓" : ""}</button>
+              {#if idPair.botApiId}
+                <button
+                  type="button"
+                  class="link"
+                  title="Bot API ID"
+                  onclick={() => void copyInfoValue(idPair.botApiId!, "botId")}
+                >{idPair.botApiId}{copiedField === "botId" ? " ✓" : ""}</button>
+              {/if}
+            </dd>
+            <dt>{idPair.botApiId ? "Telegram ID / Bot API ID" : "Telegram ID"}</dt>
+          </div>
+        </div>
+        {#if regEstimate}
+          <div class="row">
+            <span class="ico"><Icon name="calendar" size={18} /></span>
+            <div><dd>{regEstimate}</dd><dt>Регистрация (прибл.)</dt></div>
+          </div>
+        {/if}
+        {#each pluginProfileRows as row, idx (`${row.label}:${idx}`)}
+          <div class="row">
+            <span class="ico"><Icon name="command" size={18} /></span>
+            <div>
+              <dd>
+                {#if row.copyValue}
+                  <button
+                    type="button"
+                    class="link"
+                    onclick={async () => {
+                      const ok = await pluginEngine.verifyPluginCopy(row.pluginId, row.copyValue!);
+                      if (!ok) return;
+                      await copyInfoValue(row.copyValue!, `plugin-${idx}`);
+                    }}
+                  >{row.value}{copiedField === `plugin-${idx}` ? " ✓" : ""}</button>
+                {:else}
+                  {row.value}
+                {/if}
+              </dd>
+              <dt>{row.label}</dt>
+            </div>
+          </div>
+        {/each}
       </dl>
+    {/if}
+
+    {#if info.technical}
+      <div class="card members-card">
+        <button type="button" class="members-toggle" aria-expanded={technicalOpen} onclick={() => (technicalOpen = !technicalOpen)}>
+          <span class="ico"><Icon name="code" size={18} /></span>
+          <span class="members-title">Технические данные</span>
+          <span class="members-chev">{technicalOpen ? "Скрыть" : "Показать"}</span>
+        </button>
+        {#if technicalOpen}
+          {@const json = technicalJson(info, info.technical)}
+          <div class="members-body">
+            <pre class="technical-json">{json}</pre>
+            <button type="button" class="link" onclick={() => void copyInfoValue(json, "technical")}>
+              {copiedField === "technical" ? "Скопировано" : "Копировать JSON"}
+            </button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    {#if info.technical?.peerType === "channel" && info.technical.flags.some((flag) => flag === "creator" || flag === "restrictMembers")}
+      {#key `${accountSlot}:${info.id}`}
+        <RestrictionsPanel slot={accountSlot} peerId={info.id} />
+      {/key}
+    {/if}
+
+    {#if isGroupLike && info.technical?.flags.includes("manageWelcomeMessages")}
+      {#key `${accountSlot}:${info.id}`}
+        <WelcomeTemplatesPanel slot={accountSlot} peerId={info.id} />
+      {/key}
+    {/if}
+
+    {#if info.kind === "group"}
+      <div class="card members-card">
+        <button
+          type="button"
+          class="members-toggle"
+          aria-expanded={membersOpen}
+          onclick={() => void toggleGroupMembers()}
+        >
+          <span class="ico"><Icon name="users" size={18} /></span>
+          <span class="members-title">
+            Участники{info.members != null ? ` (${formatCount(info.members)})` : ""}
+          </span>
+          <span class="members-chev">{membersOpen ? "Скрыть" : "Показать"}</span>
+        </button>
+        {#if membersOpen}
+          <div class="members-body">
+            {#if membersLoading}
+              <p class="dim small">Загрузка…</p>
+            {:else if membersError}
+              <p class="error small" role="alert">{membersError}</p>
+            {:else if members.length === 0}
+              <p class="dim small">Список участников скрыт или пуст</p>
+            {:else}
+              <ul class="members-list">
+                {#each members as member (member.id)}
+                  {@const rawName = `${member.firstName} ${member.lastName}`.trim() || (member.username ? `@${member.username}` : `ID ${member.id}`)}
+                  {@const displayName = sanitizeDisplayLabel(rawName)}
+                  {@const cleanHandle = member.username ? sanitizeDisplayLabel(member.username) : ""}
+                  <li>
+                    <button
+                      type="button"
+                      class="member-row-btn"
+                      onclick={() => onopenchat?.({ id: member.id })}
+                    >
+                      <span class="member-name">{displayName}</span>
+                      {#if cleanHandle}
+                        <span class="member-handle">@{cleanHandle}</span>
+                      {/if}
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+        {/if}
+      </div>
     {/if}
 
     {#if tabs.length}
@@ -1012,7 +1375,7 @@
           <div class="grid">
             {#each current.items as message (message.id)}
               <div class="cell">
-                <MessageImage {message} cover targetWidth={128} onopen={() => (viewer = message)} />
+                <MessageImage {message} slot={accountSlot} cover targetWidth={128} onopen={() => (viewer = message)} />
               </div>
             {/each}
           </div>
@@ -1050,7 +1413,7 @@
                 <button
                   class="item file"
                   onclick={() => save(message)}
-                  disabled={saved[message.id] === "Сохранение…"}
+                  disabled={message.exportProtected || saved[message.id] === "Сохранение…"}
                   aria-busy={saved[message.id] === "Сохранение…"}
                 >
                   <span class="ico small">
@@ -1063,7 +1426,7 @@
                   <span class="grow">
                     <span class="name">{fileTitle(message)}</span>
                     <span class="dim meta">
-                      {saved[message.id] ?? `${formatFileSize(message.fileSize)} · ${formatDay(message.date)}`}
+                      {message.exportProtected ? "Файл защищён от сохранения" : saved[message.id] ?? `${formatFileSize(message.fileSize)} · ${formatDay(message.date)}`}
                     </span>
                   </span>
                 </button>
@@ -1092,12 +1455,18 @@
   {/if}
 </aside>
 
+{#if signedGiftOpen && accountSlot && info?.id === peerId && info.kind === "user"}
+  {#key `${accountSlot}:${peerId}`}
+    <SignedGiftModal slot={accountSlot} recipientId={peerId} recipientName={info.title} onclose={() => (signedGiftOpen = false)} />
+  {/key}
+{/if}
+
 {#if viewer}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div class="viewer" bind:this={viewerEl} onkeydown={trapViewerTab} onclick={() => (viewer = null)} role="dialog" aria-modal="true" aria-label="Просмотр" tabindex="-1">
     <div class="viewer-bar">
       <button type="button" class="viewer-close" onclick={(event) => { event.stopPropagation(); viewer = null; }} aria-label="Закрыть"><Icon name="close" size={18} tone="solid" /></button>
-      {#if viewer.playable}
+      {#if viewer.playable && !viewer.exportProtected}
         {@const message = viewer}
         <button
           class="save"
@@ -1120,7 +1489,7 @@
         <Progress done={viewerBytes} total={viewer.fileSize} size={84} />
       {:else if thumb}
         <img src={thumb} alt="" decoding="async" />
-      {:else}
+      {:else if !viewerError}
         <Progress size={84} />
       {/if}
       {#if viewerError}<p class="error small" role="alert">{viewerError}</p>{/if}
@@ -1411,6 +1780,17 @@
     background: var(--bg-input);
   }
 
+  .panel.accent-bg {
+    background:
+      radial-gradient(280px 180px at 50% 0%, color-mix(in srgb, var(--profile-tint, var(--accent)) 22%, transparent), transparent 72%),
+      linear-gradient(180deg, color-mix(in srgb, var(--profile-tint, var(--accent)) 8%, var(--glass-bg-panel)) 0%, var(--glass-panel-solid) 68%);
+  }
+
+  .panel.accent-bg .card,
+  .panel.accent-bg .tile {
+    background: color-mix(in srgb, var(--profile-tint, var(--accent)) 7%, var(--bg-input));
+  }
+
   .row {
     display: flex;
     align-items: flex-start;
@@ -1421,6 +1801,16 @@
 
   .row > div {
     min-width: 0;
+  }
+
+  .technical-json {
+    margin: 0 0 8px;
+    padding: 8px;
+    border: 1px solid var(--contour-edge);
+    border-radius: var(--radius-control, 12px);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   .ico {
@@ -1457,6 +1847,12 @@
     -webkit-user-select: text;
   }
 
+  .id-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
   .about {
     white-space: pre-wrap;
   }
@@ -1474,6 +1870,98 @@
     font: inherit;
     text-align: left;
     overflow-wrap: anywhere;
+  }
+
+  .phone-toggle-btn {
+    padding: 0;
+    background: none;
+    border: none;
+    color: inherit;
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    text-align: left;
+    transition: filter 180ms ease;
+  }
+
+  .phone-toggle-btn.blurred {
+    filter: blur(4px);
+  }
+
+  .members-card {
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+
+  .members-toggle {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    width: 100%;
+    padding: 10px 0;
+    background: none;
+    border: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .members-title {
+    flex: 1;
+    font-weight: 500;
+  }
+
+  .members-chev {
+    color: var(--accent);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .members-body {
+    padding: 4px 0 8px 32px;
+  }
+
+  .members-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 260px;
+    overflow-y: auto;
+  }
+
+  .member-row-btn {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 5px 8px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .member-row-btn:hover {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+
+  .member-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .member-handle {
+    flex: none;
+    color: var(--text-dim);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
   .looker-dd {

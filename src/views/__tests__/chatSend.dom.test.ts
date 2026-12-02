@@ -5,7 +5,6 @@ vi.mock("@tauri-apps/api/core", async () => {
   return mock.tauriCoreMock();
 });
 
-import type { Message } from "../../lib/ipc";
 import {
   click,
   clickSend,
@@ -19,12 +18,12 @@ import {
   typeInto,
 } from "../../lib/test-setup/chat";
 import { makeMessage } from "../../lib/test-setup/fixtures";
-import { callsOf, deferredInvoke, lastCallOf } from "../../lib/test-setup/tauri";
+import { callsOf, deferredOutgoing, lastCallOf } from "../../lib/test-setup/tauri";
 
 describe("Chat outgoing payload preservation", () => {
   it("keeps a failed text payload and retries it unchanged", async () => {
-    const first = deferredInvoke<Message>("send_message");
-    const second = deferredInvoke<Message>("send_message");
+    const first = deferredOutgoing();
+    const second = deferredOutgoing();
     const view = mountChat({ slot: "111" });
     await settle();
 
@@ -32,11 +31,12 @@ describe("Chat outgoing payload preservation", () => {
     clickSend();
     await settle();
 
-    expect(callsOf("send_message")).toHaveLength(1);
-    expect(lastCallOf("send_message")?.args[0]).toEqual({
+    expect(callsOf("submit_outgoing")).toHaveLength(1);
+    expect(lastCallOf("submit_outgoing")?.args[0]).toEqual({
       slot: "111",
       peerId: 7,
-      text: "hello retry",
+      submission: { kind: "text", body: "hello retry", silent: false },
+      topicId: null,
       replyTo: null,
     });
 
@@ -49,11 +49,12 @@ describe("Chat outgoing payload preservation", () => {
     click(".failed-job button.ghost");
     await settle();
 
-    expect(callsOf("send_message")).toHaveLength(2);
-    expect(lastCallOf("send_message")?.args[0]).toEqual({
+    expect(callsOf("submit_outgoing")).toHaveLength(2);
+    expect(lastCallOf("submit_outgoing")?.args[0]).toEqual({
       slot: "111",
       peerId: 7,
-      text: "hello retry",
+      submission: { kind: "text", body: "hello retry", silent: false },
+      topicId: null,
       replyTo: null,
     });
 
@@ -71,8 +72,8 @@ describe("Chat outgoing payload preservation", () => {
   });
 
   it("keeps the reply in the failed payload and clears it after a successful retry", async () => {
-    const first = deferredInvoke<Message>("send_message");
-    const second = deferredInvoke<Message>("send_message");
+    const first = deferredOutgoing();
+    const second = deferredOutgoing();
     mountChat({ slot: "111", cached: [makeMessage(1, { text: "target" })] });
     await settle();
 
@@ -82,10 +83,11 @@ describe("Chat outgoing payload preservation", () => {
     typeDraft("with reply");
     clickSend();
     await settle();
-    expect(lastCallOf("send_message")?.args[0]).toEqual({
+    expect(lastCallOf("submit_outgoing")?.args[0]).toEqual({
       slot: "111",
       peerId: 7,
-      text: "with reply",
+      submission: { kind: "text", body: "with reply", silent: false },
+      topicId: null,
       replyTo: 1,
     });
 
@@ -97,10 +99,11 @@ describe("Chat outgoing payload preservation", () => {
 
     click(".failed-job button.ghost");
     await settle();
-    expect(lastCallOf("send_message")?.args[0]).toEqual({
+    expect(lastCallOf("submit_outgoing")?.args[0]).toEqual({
       slot: "111",
       peerId: 7,
-      text: "with reply",
+      submission: { kind: "text", body: "with reply", silent: false },
+      topicId: null,
       replyTo: 1,
     });
 
@@ -115,7 +118,7 @@ describe("Chat outgoing payload preservation", () => {
   });
 
   it("does not clear a reply the user changed while the send was in flight", async () => {
-    const send = deferredInvoke<Message>("send_message");
+    const send = deferredOutgoing();
     mountChat({
       slot: "111",
       cached: [makeMessage(1, { text: "first target" }), makeMessage(2, { text: "second target" })],
@@ -126,7 +129,7 @@ describe("Chat outgoing payload preservation", () => {
     typeDraft("reply race");
     clickSend();
     await settle();
-    expect(lastCallOf("send_message")?.args[0]).toMatchObject({ replyTo: 1 });
+    expect(lastCallOf("submit_outgoing")?.args[0]).toMatchObject({ replyTo: 1 });
 
     // While the RPC is pending the user replies to another message instead.
     messageMenuAction(2, "Ответить");
@@ -141,9 +144,9 @@ describe("Chat outgoing payload preservation", () => {
     expect(query(".compose-bar .cb-text")?.textContent).toContain("second target");
   });
 
-  it("preserves File, caption and reply through a failed send_file and its retry", async () => {
-    const first = deferredInvoke<Message>("send_file");
-    const second = deferredInvoke<Message>("send_file");
+  it("preserves File, caption and reply when persisting the outgoing file fails", async () => {
+    const first = deferredOutgoing();
+    const second = deferredOutgoing();
     const view = mountChat({
       slot: "111",
       cached: [makeMessage(1, { text: "reply target" })],
@@ -166,14 +169,12 @@ describe("Chat outgoing payload preservation", () => {
     click(".sendbox .primary");
     await settle();
 
-    expect(callsOf("send_file")).toHaveLength(1);
-    const headers = (
-      lastCallOf("send_file")?.args[1] as { headers: Record<string, string> }
-    ).headers;
-    expect(headers["x-caption"]).toBe("caption%20text");
-    expect(headers["x-reply-to"]).toBe("1");
-    expect(headers["x-name"]).toBe("note.txt");
-    expect(headers["x-slot"]).toBe("111");
+    expect(callsOf("submit_outgoing")).toHaveLength(1);
+    const payload = lastCallOf("submit_outgoing")?.args[0];
+    expect(payload).toMatchObject({
+      slot: "111", replyTo: 1,
+      submission: { kind: "files", caption: "caption text", files: [{ name: "note.txt", size: file.size }] },
+    });
 
     first.reject({ code: "TEST_FAIL", message: "upload failed" });
     await settle();
@@ -184,14 +185,9 @@ describe("Chat outgoing payload preservation", () => {
     click(".failed-job button.ghost");
     await settle();
 
-    expect(callsOf("send_file")).toHaveLength(2);
-    const retryHeaders = (
-      lastCallOf("send_file")?.args[1] as { headers: Record<string, string> }
-    ).headers;
-    expect(retryHeaders["x-caption"]).toBe("caption%20text");
-    expect(retryHeaders["x-reply-to"]).toBe("1");
-    expect(retryHeaders["x-name"]).toBe("note.txt");
-    expect(retryHeaders["x-slot"]).toBe("111");
+    expect(callsOf("submit_outgoing")).toHaveLength(2);
+    expect(lastCallOf("submit_outgoing")?.args[0]).toEqual(payload);
+    expect(callsOf("stage_file")).toHaveLength(2);
 
     second.resolve(
       makeMessage(103, {

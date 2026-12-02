@@ -126,6 +126,56 @@ afterEach(() => {
 });
 
 describe("SettingsModal", () => {
+  it("offers hiding direct replies only while hiding blocked authors is enabled", async () => {
+    const disabled = mountSettingsModal("settings", { privacy: { ...makeSettings(), hideBlockedMessages: false } });
+    await settle();
+    expect(findSwitchByTitle("Скрывать ответы заблокированным").disabled).toBe(true);
+    disabled.unmount();
+
+    const toggle = vi.fn();
+    mountSettingsModal("settings", {
+      privacy: { ...makeSettings(), hideBlockedMessages: true },
+      ontoggleSetting: toggle,
+    });
+    await settle();
+    const replies = findSwitchByTitle("Скрывать ответы заблокированным");
+    expect(replies.disabled).toBe(false);
+    await fireEvent.click(replies);
+    expect(toggle).toHaveBeenCalledWith("hideBlockedReplies", true, expect.any(Event));
+  });
+
+  it("previews the chosen double-click action on a sample incoming message", async () => {
+    const previous = settings.doubleTapIncoming;
+    const view = mountSettingsModal();
+    await fireEvent.click(findTab("Интерфейс и папки"));
+    await settle();
+
+    try {
+      const select = view.getByLabelText("Двойной клик: входящее сообщение");
+      await fireEvent.change(select, { target: { value: "copy" } });
+      await fireEvent.dblClick(view.getByRole("button", { name: "Входящее сообщение в предпросмотре" }));
+      expect(view.getByRole("status", { name: "Действие в предпросмотре" }).textContent).toContain("Копировать текст");
+    } finally {
+      settings.doubleTapIncoming = previous;
+    }
+  });
+
+  it("shows the current avatar shape next to its radius slider as it changes", async () => {
+    settings.avatarRadiusPct = 50;
+    const view = mountSettingsModal();
+    await fireEvent.click(findTab("Оформление"));
+    await settle();
+
+    const slider = view.getByLabelText("Скругление аватаров");
+    const preview = view.getByRole("img", { name: "Предпросмотр скругления аватара" });
+    expect(preview.textContent?.trim()).toBe("T");
+    expect(preview.style.getPropertyValue("--avatar-radius")).toBe("50%");
+
+    await fireEvent.input(slider, { target: { value: "23" } });
+    expect(preview.style.getPropertyValue("--avatar-radius")).toBe("23%");
+    settings.avatarRadiusPct = 50;
+  });
+
   it("Fix #9: switches tabs from Memory mode without snapping back to memory", async () => {
     mountSettingsModal("saver");
     await settle();

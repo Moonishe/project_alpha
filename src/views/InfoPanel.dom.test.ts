@@ -39,7 +39,7 @@ function makePeerInfo(
   };
 }
 
-function mountPanel(peerId = 7, options: { docked?: boolean; onmuted?: (muted: boolean) => void } = {}) {
+function mountPanel(peerId = 7, options: { docked?: boolean; onmuted?: (muted: boolean) => void; onopenchat?: (target: { id: number }) => void } = {}) {
   const target = document.createElement("div");
   document.body.append(target);
   const view = render(InfoPanel, {
@@ -50,6 +50,7 @@ function mountPanel(peerId = 7, options: { docked?: boolean; onmuted?: (muted: b
       docked: options.docked ?? false,
       onclose: vi.fn(),
       onmuted: options.onmuted ?? vi.fn(),
+      onopenchat: options.onopenchat,
     },
   });
   flushSync();
@@ -89,6 +90,84 @@ beforeEach(() => {
   stubCommand("scam_registry_lookup", null);
   Object.defineProperty(window, "requestIdleCallback", { configurable: true, value: undefined });
   Object.defineProperty(window, "cancelIdleCallback", { configurable: true, value: undefined });
+});
+
+describe("InfoPanel discussion and technical details", () => {
+  const channelId = -1000000000123;
+  const linkedDiscussion = { id: -1000000000456, title: "Discussion group", photoId: "987" };
+
+  it("opens the linked group with its group identity and preserves the notification action", async () => {
+    stubCommand("peer_info", makePeerInfo(channelId, [], { kind: "channel", linkedDiscussion }));
+    const onopenchat = vi.fn();
+    const view = mountPanel(channelId, { onopenchat });
+    await settle();
+
+    buttonContaining(view.container, "Обсуждение").click();
+
+    expect(onopenchat).toHaveBeenCalledWith({ ...linkedDiscussion, kind: "group" });
+    expect(buttonContaining(view.container, "Уведомления").disabled).toBe(false);
+    expect(callsOf("set_muted")).toHaveLength(0);
+    expect(callsOf("get_discussion_message")).toHaveLength(0);
+  });
+
+  it("ignores the linked-group button after its account is invalidated", async () => {
+    stubCommand("peer_info", makePeerInfo(channelId, [], { kind: "channel", linkedDiscussion }));
+    const onopenchat = vi.fn();
+    const view = mountPanel(channelId, { onopenchat });
+    await settle();
+
+    activateAccount("");
+    buttonContaining(view.container, "Обсуждение").click();
+
+    expect(onopenchat).not.toHaveBeenCalled();
+  });
+
+  it("hides the discussion action when the channel has no reachable linked group", async () => {
+    stubCommand("peer_info", makePeerInfo(channelId, [], { kind: "channel" }));
+    const view = mountPanel(channelId, { onopenchat: vi.fn() });
+    await settle();
+
+    expect(view.queryByRole("button", { name: "Обсуждение" })).toBeNull();
+  });
+
+  it("shows technical profile JSON and only copies the allowed profile fields", async () => {
+    stubCommand("peer_info", makePeerInfo(channelId, [], {
+      kind: "channel",
+      phone: "1234567890",
+      inviteLink: "https://t.me/+private-token",
+      username: "example",
+      members: 89,
+      linkedDiscussion,
+      technical: { rawId: "123", peerType: "channel", flags: ["verified", "broadcast"] },
+    }));
+    const copy = vi.fn(async (_value: string) => {});
+    const clipboard = vi.spyOn(navigator, "clipboard", "get").mockReturnValue({ writeText: copy } as unknown as Clipboard);
+    try {
+      const view = mountPanel(channelId);
+      await settle();
+      const disclosure = view.getByText("Технические данные");
+      disclosure.click();
+      await settle();
+      const preview = view.container.querySelector("pre")?.textContent;
+      expect(preview).toBeTruthy();
+      buttonContaining(view.container, "Копировать JSON").click();
+      await settle();
+
+      expect(copy).toHaveBeenCalledWith(preview);
+      expect(JSON.parse(preview!)).toMatchObject({
+        id: { raw: "123", botApi: "-1000000000123", type: "channel" },
+        kind: "channel",
+        username: "example",
+        members: 89,
+        flags: expect.arrayContaining(["verified", "broadcast"]),
+        linkedDiscussion: { id: "-1000000000456", title: "Discussion group" },
+      });
+      expect(preview).not.toContain("1234567890");
+      expect(preview).not.toContain("private-token");
+    } finally {
+      clipboard.mockRestore();
+    }
+  });
 });
 
 describe("InfoPanel deferred loading", () => {

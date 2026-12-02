@@ -14,7 +14,7 @@
     onclose,
   }: {
     open: boolean;
-    accountSlot: number;
+    accountSlot: string | number;
     onopenchannel: (peerId: number) => void;
     onchanged?: (unreadTotal: number) => void;
     onclose: () => void;

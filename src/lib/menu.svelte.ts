@@ -19,6 +19,16 @@ export type MenuItem = {
   disabled?: boolean;
   /** Optional secondary action revealed smoothly after hovering/holding the item. */
   holdVariant?: MenuHoldVariant;
+  /** Optional nested items rendered inline on toggle (e.g. message details). */
+  submenu?: MenuItem[];
+};
+
+export type MenuQuickAction = {
+  id: string;
+  label: string;
+  icon: string;
+  danger?: boolean;
+  action: () => void;
 };
 
 /** A row of quick reactions shown at the top of the menu. */
@@ -33,11 +43,15 @@ export type MenuStrip = {
 export const contextMenu = $state<{
   items: MenuItem[];
   strip: MenuStrip | null;
+  quickActions: MenuQuickAction[];
+  onRepeatRmb: ((event: MouseEvent) => boolean) | null;
   x: number;
   y: number;
 }>({
   items: [],
   strip: null,
+  quickActions: [],
+  onRepeatRmb: null,
   x: 0,
   y: 0,
 });
@@ -50,11 +64,15 @@ export function openMenu(
   items: MenuItem[],
   strip: MenuStrip | null = null,
   owner?: symbol,
+  quickActions: MenuQuickAction[] = [],
+  onRepeatRmb: ((event: MouseEvent) => boolean) | null = null,
 ) {
   event.preventDefault();
-  if (items.length === 0 && !strip) return;
+  if (items.length === 0 && !strip && quickActions.length === 0) return;
   currentOwner = owner ?? null;
   contextMenu.strip = strip;
+  contextMenu.quickActions = quickActions.slice(0, 5);
+  contextMenu.onRepeatRmb = onRepeatRmb;
   contextMenu.items = items;
   contextMenu.x = event.clientX;
   contextMenu.y = event.clientY;
@@ -70,9 +88,16 @@ export function nextMenuIndex(current: number, delta: number, count: number): nu
 
 export function closeMenu() {
   currentOwner = null;
-  if (contextMenu.items.length > 0 || contextMenu.strip) {
+  if (
+    contextMenu.items.length > 0 ||
+    contextMenu.strip ||
+    contextMenu.quickActions.length > 0 ||
+    contextMenu.onRepeatRmb
+  ) {
     contextMenu.items = [];
     contextMenu.strip = null;
+    contextMenu.quickActions = [];
+    contextMenu.onRepeatRmb = null;
   }
 }
 

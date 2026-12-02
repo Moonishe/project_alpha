@@ -12,6 +12,8 @@ import {
   type TypingAction,
 } from "../ipc";
 import { closeMenu, contextMenu, type MenuItem } from "../menu.svelte";
+import type { ForumTopic } from "../forum";
+import { flushLazyComponents } from "../lazy.svelte";
 import { onTestCleanup } from "./cleanup";
 import { makeDialog } from "./fixtures";
 import { deferredInvoke } from "./tauri";
@@ -52,11 +54,13 @@ export type MountChatOptions = {
   jumpTo?: number | null;
   typing?: { userId: number; action: TypingAction } | null;
   now?: number;
+  forumTopic?: ForumTopic;
 };
 
-/** Lets pending microtasks, Svelte reactions and effects run. */
+/** Lets pending microtasks, lazy modal chunks, Svelte reactions and effects run. */
 export async function settle(rounds = 8): Promise<void> {
   for (let i = 0; i < rounds; i += 1) {
+    if (i > 0) await flushLazyComponents();
     await Promise.resolve();
     await tick();
     flushSync();
@@ -92,6 +96,7 @@ export function mountChat(options: MountChatOptions = {}): MountedChat {
       appSettings: options.appSettings ?? null,
       jumpTo: options.jumpTo ?? null,
       typing: options.typing ?? null,
+      forumTopic: options.forumTopic,
       ...handlers,
     },
   }) as unknown as ChatExports;

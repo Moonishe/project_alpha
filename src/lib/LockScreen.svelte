@@ -1,0 +1,249 @@
+<script lang="ts">
+  import { onDestroy, onMount } from "svelte";
+  import Icon from "./Icon.svelte";
+  import { verifyPasscode } from "./passcode";
+  import { liquidGlass } from "./liquidGlass";
+  import { trapFocusInContainer } from "./overlay";
+
+  let {
+    onunlock,
+    onpanic,
+  }: {
+    onunlock: () => void;
+    onpanic: () => void | Promise<void>;
+  } = $props();
+
+  let overlayEl = $state<HTMLDivElement | null>(null);
+  let inputEl = $state<HTMLInputElement | null>(null);
+  let pin = $state("");
+  let error = $state("");
+  let checking = $state(false);
+  let failures = $state(0);
+  let lockedUntil = $state(0);
+  let cooldownLeft = $state(0);
+  let ticker: ReturnType<typeof setInterval> | null = null;
+
+  function clearTicker() {
+    if (ticker !== null) {
+      clearInterval(ticker);
+      ticker = null;
+    }
+  }
+
+  function startCooldown(seconds: number) {
+    clearTicker();
+    lockedUntil = Date.now() + seconds * 1000;
+    cooldownLeft = seconds;
+    ticker = setInterval(() => {
+      const rem = Math.max(0, Math.ceil((lockedUntil - Date.now()) / 1000));
+      cooldownLeft = rem;
+      if (rem === 0) {
+        clearTicker();
+        error = "";
+      }
+    }, 250);
+  }
+
+  onMount(() => {
+    inputEl?.focus();
+  });
+
+  onDestroy(() => {
+    clearTicker();
+  });
+
+  function blockUnderlyingKeys(event: KeyboardEvent) {
+    if (event.key === "Tab") {
+      trapFocusInContainer(event, overlayEl ?? undefined);
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      return;
+    }
+    const targetEl = event.target instanceof Element ? event.target : null;
+    const inOverlay = Boolean(overlayEl && targetEl && overlayEl.contains(targetEl));
+    const keyLower = event.key.toLowerCase();
+    const allowedEditChord =
+      inOverlay &&
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (keyLower === "a" || keyLower === "c" || keyLower === "v" || keyLower === "x" || keyLower === "z");
+    if (
+      !inOverlay ||
+      event.key === "Escape" ||
+      ((event.ctrlKey || event.metaKey || event.altKey) && !allowedEditChord)
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+    }
+  }
+
+  async function submit(event?: Event) {
+    event?.preventDefault();
+    if (checking || cooldownLeft > 0) return;
+    if (!pin.trim()) {
+      error = "Введите код-пароль";
+      return;
+    }
+    checking = true;
+    error = "";
+    try {
+      const result = await verifyPasscode(pin);
+      if (result === "ok") {
+        pin = "";
+        failures = 0;
+        clearTicker();
+        onunlock();
+        return;
+      }
+      if (result === "panic") {
+        pin = "";
+        failures = 0;
+        clearTicker();
+        await onpanic();
+        return;
+      }
+      pin = "";
+      failures += 1;
+      if (failures >= 5) {
+        const steps = [3, 6, 15, 30];
+        const sec = steps[Math.min(failures - 5, steps.length - 1)];
+        startCooldown(sec);
+        error = `Слишком много попыток (${sec} с)`;
+      } else {
+        error = "Неверный код-пароль";
+      }
+      inputEl?.focus();
+    } finally {
+      checking = false;
+    }
+  }
+</script>
+
+<svelte:window onkeydowncapture={blockUnderlyingKeys} />
+
+<div
+  class="lock-overlay"
+  role="dialog"
+  aria-modal="true"
+  aria-label="Блокировка приложения"
+  tabindex="-1"
+  bind:this={overlayEl}
+>
+  <form
+    class="lock-card glass-panel-static"
+    onsubmit={submit}
+    use:liquidGlass={{ radius: 24, tier: "panel" }}
+  >
+    <div class="lock-icon" aria-hidden="true">
+      <Icon name="shield" size={28} strokeWidth={1.8} />
+    </div>
+    <h1>Kyus заблокирован</h1>
+    <p class="dim">Введите код-пароль для доступа к чатам</p>
+    <input
+      bind:this={inputEl}
+      bind:value={pin}
+      class="os-input lock-input"
+      type="password"
+      autocomplete="off"
+      placeholder="Код-пароль"
+      disabled={checking || cooldownLeft > 0}
+    />
+    {#if error}
+      <p class="lock-error" role="alert">{error}{cooldownLeft > 0 ? "" : ""}</p>
+    {/if}
+    <button
+      type="submit"
+      class="lock-submit"
+      disabled={checking || cooldownLeft > 0}
+    >
+      {#if checking}
+        Проверка…
+      {:else if cooldownLeft > 0}
+        Подождите {cooldownLeft} с
+      {:else}
+        Разблокировать
+      {/if}
+    </button>
+  </form>
+</div>
+
+<style>
+  .lock-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    display: grid;
+    place-items: center;
+    padding: 20px;
+    background: color-mix(in srgb, var(--bg, #0d1016) 94%, transparent);
+    backdrop-filter: blur(22px) saturate(135%);
+  }
+
+  .lock-card {
+    width: min(340px, 100%);
+    padding: 26px 24px 22px;
+    border-radius: 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    text-align: center;
+    box-shadow: 0 22px 60px rgb(0 0 0 / 45%);
+  }
+
+  .lock-icon {
+    width: 54px;
+    height: 54px;
+    border-radius: 16px;
+    display: grid;
+    place-items: center;
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent);
+    margin-bottom: 2px;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 650;
+  }
+
+  .dim {
+    margin: 0 0 6px;
+    font-size: 12.5px;
+    color: var(--text-dim);
+  }
+
+  .lock-input {
+    width: 100%;
+    text-align: center;
+    letter-spacing: 0.16em;
+    font-size: 16px;
+  }
+
+  .lock-error {
+    margin: 0;
+    font-size: 12px;
+    color: var(--danger, #f87171);
+  }
+
+  .lock-submit {
+    width: 100%;
+    margin-top: 4px;
+    padding: 9px 14px;
+    border: 0;
+    border-radius: 12px;
+    background: var(--accent);
+    color: var(--accent-text);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .lock-submit:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+</style>

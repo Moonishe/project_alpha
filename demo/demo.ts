@@ -458,9 +458,17 @@ mockIPC((cmd, args) => {
     case "get_replies":
       if (a.beforeId) return [];
       return [...channelComments].reverse();
+    case "outgoing_queue":
+      return [];
+    case "outgoing_staging_generation":
+      return "0";
+    case "stage_file":
+      return undefined;
+    case "submit_outgoing":
     case "send_message": {
       const peerId = Number(a.peerId ?? ANNA);
-      const sent = message(peerId, true, String(a.text ?? ""), Math.floor(Date.now() / 1000), {
+      const submission = a.submission as { body?: string; markdown?: string; caption?: string } | undefined;
+      const sent = message(peerId, true, String(a.text ?? submission?.body ?? submission?.markdown ?? submission?.caption ?? ""), Math.floor(Date.now() / 1000), {
         replyToId: typeof a.replyTo === "number" ? a.replyTo : null,
       });
       if (peerId === -1009999) {
@@ -471,7 +479,7 @@ mockIPC((cmd, args) => {
       } else if (peerId === 1002) {
         groupChat.push(sent);
       }
-      return sent;
+      return cmd === "submit_outgoing" ? { queued: false, messages: [sent] } : sent;
     }
     case "cleaner_count_own":
       return 42;

@@ -1169,6 +1169,8 @@
     border-radius: var(--radius-control, 12px);
     border: 1px solid transparent;
     transition: background 120ms ease, border-color 120ms ease;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 44px;
   }
 
   .picker-row:hover {

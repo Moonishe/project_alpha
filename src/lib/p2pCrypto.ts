@@ -1,0 +1,413 @@
+const STORAGE_KEY = "kyus:p2p:v1";
+
+export type P2pEnvelope =
+  | { kind: "key"; pubKey: string }
+  | { kind: "ink"; iv: string; ct: string }
+  | { kind: "capsule"; unlockAt: number; iv: string; ct: string };
+
+type StoredPeerKeys = {
+  ownPrivJwk: JsonWebKey;
+  ownPubSpki: string;
+  peerPubSpki?: string;
+  ownHistory?: JsonWebKey[];
+  peerHistory?: string[];
+};
+
+const MAX_KEY_HISTORY = 16;
+
+function pushUniqueKey<T>(
+  list: T[] | undefined,
+  value: T,
+  keyOf: (item: T) => string,
+  excludeKey?: string,
+): T[] {
+  const valKey = keyOf(value);
+  const out: T[] = [];
+  const seen = new Set<string>();
+  if (excludeKey) seen.add(excludeKey);
+  if (!seen.has(valKey)) {
+    out.push(value);
+    seen.add(valKey);
+  }
+  for (const item of list ?? []) {
+    const k = keyOf(item);
+    if (!seen.has(k)) {
+      out.push(item);
+      seen.add(k);
+    }
+    if (out.length >= MAX_KEY_HISTORY) break;
+  }
+  return out;
+}
+
+type KeyStore = Record<string, StoredPeerKeys>;
+
+const memoryFallback = new Map<string, string>();
+const KEY_PREFIX = "kyus-p2p:key:v1:";
+const INK_PREFIX = "kyus-ink:v1:";
+const CAPSULE_PREFIX = "kyus-capsule:v1:";
+
+function peerStorageKey(slot: string, peerId: number): string {
+  return `${slot}:${peerId}`;
+}
+
+function readStore(): KeyStore {
+  try {
+    const raw =
+      typeof localStorage !== "undefined"
+        ? localStorage.getItem(STORAGE_KEY)
+        : memoryFallback.get(STORAGE_KEY) ?? null;
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as KeyStore) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStore(store: KeyStore): void {
+  const raw = JSON.stringify(store);
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(STORAGE_KEY, raw);
+    } else {
+      memoryFallback.set(STORAGE_KEY, raw);
+    }
+  } catch {
+    memoryFallback.set(STORAGE_KEY, raw);
+  }
+}
+
+function clearMemoryFallbackSlot(slot: string): void {
+  const raw = memoryFallback.get(STORAGE_KEY);
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw) as KeyStore;
+    const prefix = `${slot}:`;
+    let changed = false;
+    for (const k of Object.keys(parsed)) {
+      if (k.startsWith(prefix)) {
+        delete parsed[k];
+        changed = true;
+      }
+    }
+    if (changed) memoryFallback.set(STORAGE_KEY, JSON.stringify(parsed));
+  } catch {
+    memoryFallback.delete(STORAGE_KEY);
+  }
+}
+
+export function clearP2pKeysForSlot(slot: string): void {
+  if (!slot) return;
+  const store = readStore();
+  const prefix = `${slot}:`;
+  let changed = false;
+  for (const k of Object.keys(store)) {
+    if (k.startsWith(prefix)) {
+      delete store[k];
+      changed = true;
+    }
+  }
+  if (changed) writeStore(store);
+  clearMemoryFallbackSlot(slot);
+}
+
+function toB64Url(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function fromB64Url(b64u: string): Uint8Array<ArrayBuffer> {
+  const padLen = (4 - (b64u.length % 4)) % 4;
+  const b64 = b64u.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen);
+  const bin = atob(b64);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function toOwnedBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+  out.set(bytes);
+  return out;
+}
+
+function requireSubtle(): SubtleCrypto {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    throw new Error("WebCrypto недоступен в текущей среде");
+  }
+  return subtle;
+}
+
+export function parseP2pEnvelope(text: string): P2pEnvelope | null {
+  const trimmed = text.trim();
+  if (trimmed.startsWith(KEY_PREFIX)) {
+    const pubKey = trimmed.slice(KEY_PREFIX.length).trim();
+    if (/^[A-Za-z0-9_-]{40,256}$/.test(pubKey)) {
+      return { kind: "key", pubKey };
+    }
+    return null;
+  }
+  if (trimmed.startsWith(INK_PREFIX)) {
+    const rest = trimmed.slice(INK_PREFIX.length).trim();
+    const dot = rest.indexOf(".");
+    if (dot <= 0) return null;
+    const iv = rest.slice(0, dot);
+    const ct = rest.slice(dot + 1);
+    if (/^[A-Za-z0-9_-]{12,64}$/.test(iv) && /^[A-Za-z0-9_-]{20,}$/.test(ct)) {
+      return { kind: "ink", iv, ct };
+    }
+    return null;
+  }
+  if (trimmed.startsWith(CAPSULE_PREFIX)) {
+    const rest = trimmed.slice(CAPSULE_PREFIX.length).trim();
+    const colon = rest.indexOf(":");
+    if (colon <= 0) return null;
+    const unlockStr = rest.slice(0, colon);
+    const payload = rest.slice(colon + 1);
+    const unlockAt = Number(unlockStr);
+    if (!Number.isSafeInteger(unlockAt) || unlockAt <= 0) return null;
+    const dot = payload.indexOf(".");
+    if (dot <= 0) return null;
+    const iv = payload.slice(0, dot);
+    const ct = payload.slice(dot + 1);
+    if (/^[A-Za-z0-9_-]{12,64}$/.test(iv) && /^[A-Za-z0-9_-]{20,}$/.test(ct)) {
+      return { kind: "capsule", unlockAt, iv, ct };
+    }
+    return null;
+  }
+  return null;
+}
+
+export function hasPeerKey(slot: string, peerId: number): boolean {
+  const entry = readStore()[peerStorageKey(slot, peerId)];
+  return Boolean(entry?.ownPrivJwk && entry?.peerPubSpki);
+}
+
+export function isOwnKeyOffer(slot: string, peerId: number, pubKey: string): boolean {
+  const entry = readStore()[peerStorageKey(slot, peerId)];
+  return Boolean(entry?.ownPubSpki && entry.ownPubSpki === pubKey);
+}
+
+async function ensureOwnPair(slot: string, peerId: number, rotate = false): Promise<StoredPeerKeys> {
+  const store = readStore();
+  const key = peerStorageKey(slot, peerId);
+  const existing = store[key];
+  if (!rotate && existing?.ownPrivJwk && existing?.ownPubSpki) {
+    return existing;
+  }
+  const subtle = requireSubtle();
+  const pair = await subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    true,
+    ["deriveKey"],
+  );
+  const ownPrivJwk = await subtle.exportKey("jwk", pair.privateKey);
+  const spki = await subtle.exportKey("spki", pair.publicKey);
+  const ownHistory = existing?.ownPrivJwk
+    ? pushUniqueKey(
+        existing.ownHistory,
+        existing.ownPrivJwk,
+        (j) => String(j.d ?? JSON.stringify(j)),
+        String(ownPrivJwk.d ?? JSON.stringify(ownPrivJwk)),
+      )
+    : existing?.ownHistory;
+  const next: StoredPeerKeys = {
+    ...(existing ?? {}),
+    ownPrivJwk,
+    ownPubSpki: toB64Url(new Uint8Array(spki)),
+    ...(ownHistory?.length ? { ownHistory } : {}),
+  };
+  store[key] = next;
+  writeStore(store);
+  return next;
+}
+
+async function deriveAesKeyFromPair(
+  ownPrivJwk: JsonWebKey,
+  peerPubSpki: string,
+): Promise<CryptoKey> {
+  const subtle = requireSubtle();
+  const ownPriv = await subtle.importKey(
+    "jwk",
+    ownPrivJwk,
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    ["deriveKey"],
+  );
+  const peerPub = await subtle.importKey(
+    "spki",
+    fromB64Url(peerPubSpki),
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    [],
+  );
+  return subtle.deriveKey(
+    { name: "ECDH", public: peerPub },
+    ownPriv,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+async function deriveAesKey(slot: string, peerId: number): Promise<CryptoKey> {
+  const entry = readStore()[peerStorageKey(slot, peerId)];
+  if (!entry?.ownPrivJwk || !entry?.peerPubSpki) {
+    throw new Error("Сначала обменяйтесь P2P-ключом с собеседником");
+  }
+  return deriveAesKeyFromPair(entry.ownPrivJwk, entry.peerPubSpki);
+}
+
+async function decryptWithKeyHistory(
+  slot: string,
+  peerId: number,
+  iv: string,
+  ct: string,
+  aad: BufferSource,
+): Promise<string> {
+  const entry = readStore()[peerStorageKey(slot, peerId)];
+  const ownKeys: JsonWebKey[] = [];
+  if (entry?.ownPrivJwk) ownKeys.push(entry.ownPrivJwk);
+  if (entry?.ownHistory?.length) ownKeys.push(...entry.ownHistory);
+
+  const peerKeys: string[] = [];
+  if (entry?.peerPubSpki) peerKeys.push(entry.peerPubSpki);
+  if (entry?.peerHistory?.length) peerKeys.push(...entry.peerHistory);
+
+  if (ownKeys.length === 0 || peerKeys.length === 0) {
+    throw new Error("Сначала обменяйтесь P2P-ключом с собеседником");
+  }
+
+  const subtle = requireSubtle();
+  const ivBytes = fromB64Url(iv);
+  const ctBytes = fromB64Url(ct);
+  let lastErr: unknown = null;
+
+  for (const ownPriv of ownKeys) {
+    for (const peerPub of peerKeys) {
+      try {
+        const aesKey = await deriveAesKeyFromPair(ownPriv, peerPub);
+        const ptBuf = await subtle.decrypt(
+          { name: "AES-GCM", iv: ivBytes, additionalData: aad },
+          aesKey,
+          ctBytes,
+        );
+        return new TextDecoder().decode(ptBuf);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+  }
+  throw lastErr ?? new Error("Не удалось расшифровать P2P-сообщение");
+}
+
+export async function createKeyOffer(slot: string, peerId: number, rotate = false): Promise<string> {
+  const entry = await ensureOwnPair(slot, peerId, rotate);
+  return `${KEY_PREFIX}${entry.ownPubSpki}`;
+}
+
+export async function acceptKeyOffer(
+  slot: string,
+  peerId: number,
+  peerPubKey: string,
+): Promise<{ replyOffer: string | null }> {
+  const subtle = requireSubtle();
+  // Validate peer SPKI before persisting.
+  await subtle.importKey(
+    "spki",
+    fromB64Url(peerPubKey),
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    [],
+  );
+  const store = readStore();
+  const key = peerStorageKey(slot, peerId);
+  const hadOwn = Boolean(store[key]?.ownPrivJwk && store[key]?.ownPubSpki);
+  const own = await ensureOwnPair(slot, peerId);
+  const freshStore = readStore();
+  const current = freshStore[key] ?? own;
+  const prevPeer = current.peerPubSpki;
+  const peerHistory =
+    prevPeer && prevPeer !== peerPubKey
+      ? pushUniqueKey(current.peerHistory, prevPeer, (k) => k, peerPubKey)
+      : current.peerHistory?.filter((k) => k !== peerPubKey);
+  freshStore[key] = {
+    ...current,
+    peerPubSpki: peerPubKey,
+    ...(peerHistory?.length ? { peerHistory } : {}),
+  };
+  writeStore(freshStore);
+  return {
+    replyOffer: hadOwn ? null : `${KEY_PREFIX}${own.ownPubSpki}`,
+  };
+}
+
+export async function encryptInvisibleInk(
+  slot: string,
+  peerId: number,
+  plaintext: string,
+): Promise<string> {
+  const aesKey = await deriveAesKey(slot, peerId);
+  const iv = toOwnedBytes(globalThis.crypto.getRandomValues(new Uint8Array(12)));
+  const pt = toOwnedBytes(new TextEncoder().encode(plaintext));
+  const aad = toOwnedBytes(new TextEncoder().encode(INK_PREFIX));
+  const ctBuf = await requireSubtle().encrypt(
+    { name: "AES-GCM", iv, additionalData: aad },
+    aesKey,
+    pt,
+  );
+  return `${INK_PREFIX}${toB64Url(iv)}.${toB64Url(new Uint8Array(ctBuf))}`;
+}
+
+export async function decryptInvisibleInk(
+  slot: string,
+  peerId: number,
+  envelope: { iv: string; ct: string },
+): Promise<string> {
+  const aad = toOwnedBytes(new TextEncoder().encode(INK_PREFIX));
+  return decryptWithKeyHistory(slot, peerId, envelope.iv, envelope.ct, aad);
+}
+
+export async function encryptTimeCapsule(
+  slot: string,
+  peerId: number,
+  plaintext: string,
+  unlockAtSec: number,
+): Promise<string> {
+  const unlock = Math.trunc(unlockAtSec);
+  if (!Number.isSafeInteger(unlock) || unlock <= 0) {
+    throw new Error("Некорректное время открытия капсулы");
+  }
+  const aesKey = await deriveAesKey(slot, peerId);
+  const iv = toOwnedBytes(globalThis.crypto.getRandomValues(new Uint8Array(12)));
+  const pt = toOwnedBytes(new TextEncoder().encode(plaintext));
+  const aad = toOwnedBytes(new TextEncoder().encode(`${CAPSULE_PREFIX}${unlock}`));
+  const ctBuf = await requireSubtle().encrypt(
+    { name: "AES-GCM", iv, additionalData: aad },
+    aesKey,
+    pt,
+  );
+  return `${CAPSULE_PREFIX}${unlock}:${toB64Url(iv)}.${toB64Url(new Uint8Array(ctBuf))}`;
+}
+
+export async function decryptTimeCapsule(
+  slot: string,
+  peerId: number,
+  envelope: { unlockAt: number; iv: string; ct: string },
+  nowMs = Date.now(),
+): Promise<{ locked: true; remainingSec: number } | { locked: false; text: string }> {
+  const nowSec = Math.floor(nowMs / 1000);
+  if (nowSec < envelope.unlockAt) {
+    return { locked: true, remainingSec: envelope.unlockAt - nowSec };
+  }
+  const aad = toOwnedBytes(new TextEncoder().encode(`${CAPSULE_PREFIX}${envelope.unlockAt}`));
+  const text = await decryptWithKeyHistory(slot, peerId, envelope.iv, envelope.ct, aad);
+  return { locked: false, text };
+}

@@ -4,6 +4,7 @@
   import Icon from "./Icon.svelte";
   import RichText from "./RichText.svelte";
   import { formatTime, kindLabel, type Message } from "./ipc";
+  import { sanitizeDisplayLabel } from "./textSanitize";
   import type { LinkOpenRequest } from "./linkGuard";
 
   const NAME_COLORS = ["#ff7a7a", "#ffa94d", "#b794f6", "#6fd388", "#4fd1d9", "#6ab3f3", "#ff85b8"];
@@ -100,7 +101,9 @@
   function mergeChronological(existing: Message[], incoming: Message[]): Message[] {
     const byId = new Map<number, Message>();
     for (const item of existing) byId.set(item.id, item);
-    for (const item of incoming) byId.set(item.id, item);
+    for (const item of incoming) {
+      byId.set(item.id, item.stripped ? { ...item, stripped: null } : item);
+    }
     return [...byId.values()].sort((a, b) => a.id - b.id);
   }
 
@@ -302,7 +305,7 @@
         <span class="post-summary-accent" aria-hidden="true"></span>
         <div class="post-summary-body">
           {#if post.senderName}
-            <span class="post-summary-author">{post.senderName}</span>
+            <span class="post-summary-author">{sanitizeDisplayLabel(post.senderName)}</span>
           {/if}
           <span class="post-summary-text">{postSnippet}</span>
         </div>
@@ -348,7 +351,7 @@
                 <Avatar
                   peerId={reply.senderId ?? 0}
                   photoId={null}
-                  title={reply.senderName || "?"}
+                  title={sanitizeDisplayLabel(reply.senderName) || "?"}
                   size={32}
                 />
               {/if}
@@ -362,7 +365,7 @@
                     style:--sender-color={senderColor(reply.senderId)}
                     style:--sender-color-light={senderColorLight(reply.senderId)}
                   >
-                    {reply.senderName || "Пользователь"}
+                    {sanitizeDisplayLabel(reply.senderName) || "Пользователь"}
                   </span>
                 </div>
               {/if}
@@ -370,8 +373,8 @@
               {#if reply.replyToId && reply.replyToId !== topMsgId}
                 <div class="comment-reply-quote">
                   {#if parent}
-                    <span class="reply-quote-author">{parent.senderName}</span>
-                    <span class="reply-quote-text">{parent.text || kindLabel(parent.kind) || ""}</span>
+                    <span class="reply-quote-author">{sanitizeDisplayLabel(parent.senderName)}</span>
+                    <span class="reply-quote-text">{sanitizeDisplayLabel(parent.text) || kindLabel(parent.kind) || ""}</span>
                   {:else}
                     <span class="reply-quote-text">Ответ #{reply.replyToId}</span>
                   {/if}
@@ -419,9 +422,9 @@
         <div class="reply-chip">
           <span class="reply-chip-bar" aria-hidden="true"></span>
           <div class="reply-chip-info">
-            <span class="reply-chip-label">Ответ: {replyTarget.senderName}</span>
+            <span class="reply-chip-label">Ответ: {sanitizeDisplayLabel(replyTarget.senderName)}</span>
             {#if replyTarget.text}
-              <span class="reply-chip-preview">{replyTarget.text}</span>
+              <span class="reply-chip-preview">{sanitizeDisplayLabel(replyTarget.text)}</span>
             {/if}
           </div>
           <button
@@ -639,6 +642,8 @@
     gap: 8px;
     margin-top: 8px;
     max-width: 100%;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 72px;
   }
 
   .comment-row.group-start {
@@ -681,6 +686,11 @@
 
   .comment-bubble.bubble-tail {
     border-bottom-left-radius: var(--bubble-inner-radius, 6px);
+  }
+
+  :global(:root[data-hide-bubble-tails="true"]) .comment-row.grouped .comment-bubble,
+  :global(:root[data-hide-bubble-tails="true"]) .comment-bubble.bubble-tail {
+    border-radius: var(--bubble-radius, 18px);
   }
 
   .comment-meta {

@@ -8,6 +8,8 @@
     title,
     text = "",
     checkbox = "",
+    secondCheckbox = "",
+    secondChecked = false,
     confirmLabel,
     tone = "danger",
     onconfirm,
@@ -17,13 +19,21 @@
     text?: string;
     /** Label of an optional checkbox (checked by default). */
     checkbox?: string;
+    /** Label of an optional secondary checkbox. */
+    secondCheckbox?: string;
+    /** Initial state for the secondary checkbox. */
+    secondChecked?: boolean;
     confirmLabel: string;
     tone?: "danger" | "primary";
-    onconfirm: (checked: boolean) => void | Promise<void>;
+    onconfirm: (checked: boolean, secondChecked: boolean) => void | Promise<void>;
     oncancel: () => void;
   } = $props();
 
   let checked = $state(true);
+  let secondState = $state(false);
+  $effect(() => {
+    secondState = secondChecked;
+  });
   let busy = $state(false);
   let box = $state<HTMLDivElement>();
   let cancelButton = $state<HTMLButtonElement>();
@@ -45,7 +55,7 @@
     if (busy) return;
     busy = true;
     try {
-      const result = onconfirm(checked);
+      const result = onconfirm(checked, secondState);
       if (result && typeof result.then === "function") {
         // Rejections belong to the caller's operation handling; the dialog
         // must still become actionable again instead of staying latched busy.
@@ -128,6 +138,9 @@
     {#if text}<p>{text}</p>{/if}
     {#if checkbox}
       <label class="check"><input type="checkbox" bind:checked disabled={busy} /> {checkbox}</label>
+    {/if}
+    {#if secondCheckbox}
+      <label class="check"><input type="checkbox" bind:checked={secondState} disabled={busy} /> {secondCheckbox}</label>
     {/if}
     <div class="actions">
       <button

@@ -1,0 +1,350 @@
+import type { PluginPermission, PluginSettingItem } from "./types";
+
+export type BuiltinPluginDef = {
+  id: string;
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  permissions: PluginPermission[];
+  source: string;
+};
+
+const INLINE_CALC_SOURCE = `
+// @id inline-calc
+// @name Калькулятор и конвертер
+// @version 1.0.0
+// @author kyus
+// @description Вычисляет выражения (= 2+2*5 или .calc (100+25)/5) и переводит единицы (km->mi, c->f, gb->mb, kg->lb).
+// @permissions ui, messages.send, storage
+
+function tokenize(expr) {
+  const out = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (/\\s/.test(ch)) { i++; continue; }
+    if (/[0-9.]/.test(ch)) {
+      let num = "";
+      while (i < expr.length && /[0-9.]/.test(expr[i])) num += expr[i++];
+      const val = Number(num);
+      if (!Number.isFinite(val)) throw new Error("bad number");
+      out.push({ t: "num", v: val });
+      continue;
+    }
+    if ("+-*/^%()".includes(ch)) { out.push({ t: "op", v: ch }); i++; continue; }
+    throw new Error("unexpected token: " + ch);
+  }
+  return out;
+}
+
+function evalExpr(expr) {
+  const tokens = tokenize(expr);
+  let pos = 0;
+  function peek() { return tokens[pos]; }
+  function consume() { return tokens[pos++]; }
+  function parsePrimary() {
+    const tok = peek();
+    if (!tok) throw new Error("unexpected end");
+    if (tok.t === "op" && tok.v === "(") {
+      consume();
+      const val = parseAddSub();
+      if (!peek() || peek().v !== ")") throw new Error("missing )");
+      consume();
+      return val;
+    }
+    if (tok.t === "num") { consume(); return tok.v; }
+    throw new Error("bad primary");
+  }
+  function parsePow() {
+    let left = parsePrimary();
+    if (peek() && peek().t === "op" && peek().v === "^") {
+      consume();
+      left = Math.pow(left, parseUnary());
+    }
+    return left;
+  }
+  function parseUnary() {
+    const tok = peek();
+    if (tok && tok.t === "op" && (tok.v === "-" || tok.v === "+")) {
+      consume();
+      return tok.v === "-" ? -parseUnary() : parseUnary();
+    }
+    return parsePow();
+  }
+  function parseMulDiv() {
+    let left = parseUnary();
+    while (peek() && peek().t === "op" && (peek().v === "*" || peek().v === "/" || peek().v === "%")) {
+      const op = consume().v;
+      const right = parseUnary();
+      if ((op === "/" || op === "%") && right === 0) throw new Error("div by zero");
+      left = op === "*" ? left * right : op === "/" ? left / right : left % right;
+    }
+    return left;
+  }
+  function parseAddSub() {
+    let left = parseMulDiv();
+    while (peek() && peek().t === "op" && (peek().v === "+" || peek().v === "-")) {
+      const op = consume().v;
+      const right = parseMulDiv();
+      left = op === "+" ? left + right : left - right;
+    }
+    return left;
+  }
+  const result = parseAddSub();
+  if (pos !== tokens.length) throw new Error("trailing tokens");
+  return Number(result.toFixed(6));
+}
+
+function convertUnit(raw) {
+  const m = /^\\s*(-?\\d+(?:\\.\\d+)?)\\s*(km|mi|c|f|kg|lb|gb|mb)\\s*(?:->|to|в)\\s*(km|mi|c|f|kg|lb|gb|mb)\\s*$/i.exec(raw);
+  if (!m) return null;
+  const v = Number(m[1]);
+  const from = m[2].toLowerCase();
+  const to = m[3].toLowerCase();
+  if (from === "km" && to === "mi") return (v * 0.621371).toFixed(2) + " mi";
+  if (from === "mi" && to === "km") return (v / 0.621371).toFixed(2) + " km";
+  if (from === "c" && to === "f") return ((v * 9) / 5 + 32).toFixed(1) + " °F";
+  if (from === "f" && to === "c") return (((v - 32) * 5) / 9).toFixed(1) + " °C";
+  if (from === "kg" && to === "lb") return (v * 2.20462).toFixed(2) + " lb";
+  if (from === "lb" && to === "kg") return (v / 2.20462).toFixed(2) + " kg";
+  if (from === "gb" && to === "mb") return (v * 1024).toFixed(0) + " MB";
+  if (from === "mb" && to === "gb") return (v / 1024).toFixed(3) + " GB";
+  return null;
+}
+
+return {
+  createSettings() {
+    return [
+      { type: "header", text: "Использование" },
+      { type: "text", text: "Начните сообщение с '= 2+2*2' или '.calc 100 km -> mi'" },
+      { type: "switch", key: "keepExpression", text: "Оставлять исходное выражение", subtext: "Отправлять как '2+2 = 4'", default: false },
+    ];
+  },
+  onSendMessage(ctx) {
+    if (!sdk.hasPermission("messages.send")) return { action: "default" };
+    const text = String(ctx.text || "").trim();
+    let body = null;
+    if (text.startsWith(".calc ")) body = text.slice(6).trim();
+    else if (text.startsWith("= ")) body = text.slice(2).trim();
+    if (!body) return { action: "default" };
+    const converted = convertUnit(body);
+    if (converted !== null) {
+      const keep = Boolean(sdk.getSetting("keepExpression", false));
+      return { action: "modify", text: keep ? body + " = " + converted : converted };
+    }
+    try {
+      const value = evalExpr(body);
+      const keep = Boolean(sdk.getSetting("keepExpression", false));
+      return { action: "modify", text: keep ? body + " = " + value : String(value) };
+    } catch {
+      return { action: "default" };
+    }
+  },
+};
+`.trim();
+
+const TEXT_TOOLS_SOURCE = `
+// @id text-tools
+// @name Текстовые команды и каомодзи
+// @version 1.0.0
+// @author kyus
+// @description Команды .shrug, .lenny, .flip, .mock, .wide, .spoiler и копирование текста без разметки.
+// @permissions ui, messages.send, menus
+
+sdk.registerMenu({
+  id: "copy-plain",
+  location: "message",
+  label: "Копировать без пробелов",
+  icon: "copy",
+});
+
+return {
+  createSettings() {
+    return [
+      { type: "header", text: "Команды композера" },
+      { type: "text", text: ".shrug · .lenny · .flip <текст> · .mock <текст> · .wide <текст> · .spoiler <текст>" },
+    ];
+  },
+  onSendMessage(ctx) {
+    if (!sdk.hasPermission("messages.send")) return { action: "default" };
+    const raw = String(ctx.text || "");
+    const t = raw.trim();
+    if (t === ".shrug") return { action: "modify", text: "¯\\\\_(ツ)_/¯" };
+    if (t === ".lenny") return { action: "modify", text: "( ͡° ͜ʖ ͡°)" };
+    if (t.startsWith(".flip ")) {
+      const arg = t.slice(6);
+      return { action: "modify", text: [...arg].reverse().join("") };
+    }
+    if (t.startsWith(".mock ")) {
+      const arg = t.slice(6);
+      const out = [...arg].map((c, i) => (i % 2 === 0 ? c.toLowerCase() : c.toUpperCase())).join("");
+      return { action: "modify", text: out };
+    }
+    if (t.startsWith(".wide ")) {
+      const arg = t.slice(6);
+      return { action: "modify", text: [...arg].join(" ") };
+    }
+    if (t.startsWith(".spoiler ")) {
+      return { action: "modify", text: "||" + t.slice(9) + "||" };
+    }
+    return { action: "default" };
+  },
+  onMenuAction(menuId, ctx) {
+    if (menuId !== "copy-plain") return null;
+    const cleaned = String(ctx.text || "").replace(/\\s+/g, " ").trim();
+    if (!cleaned) return { toast: "Нет текста для копирования" };
+    return { copyText: cleaned, toast: "Очищенный текст скопирован" };
+  },
+};
+`.trim();
+
+const LEGACY_REGEX_FILTER_SOURCE = `
+// @id regex-filter
+// @name Regex-фильтр сообщений (AyuFilter)
+// @version 1.0.0
+// @author kyus
+// @description Скрывает сообщения по регулярным выражениям (по одному на строку) с возможностью раскрытия.
+// @permissions ui, messages.read, filters, render, storage
+
+function compileRules() {
+  const raw = String(sdk.getSetting("rules", "") || "");
+  const ci = Boolean(sdk.getSetting("caseInsensitive", true));
+  const flags = ci ? "i" : "";
+  const list = [];
+  for (const line of raw.split(/\\r?\\n/)) {
+    const pattern = line.trim();
+    if (!pattern || pattern.startsWith("#")) continue;
+    try {
+      list.push({ pattern, re: new RegExp(pattern, flags) });
+    } catch {}
+  }
+  return list;
+}
+
+return {
+  createSettings() {
+    return [
+      { type: "header", text: "Правила фильтрации" },
+      { type: "textarea", key: "rules", text: "RegEx-правила (по одному на строку)", placeholder: "реклама|ставки\\\\n^купить\\\\b", rows: 5, default: "" },
+      { type: "switch", key: "caseInsensitive", text: "Игнорировать регистр", default: true },
+      { type: "switch", key: "includePrivate", text: "Применять в личных чатах", default: false },
+    ];
+  },
+  onRenderMessage(ctx) {
+    if (!sdk.hasPermission("filters") || !sdk.hasPermission("render")) return null;
+    if (ctx.outgoing) return null;
+    const includePrivate = Boolean(sdk.getSetting("includePrivate", false));
+    if (ctx.chatKind === "user" && !includePrivate) return null;
+    const text = String(ctx.text || "");
+    if (!text) return null;
+    const rules = compileRules();
+    for (const rule of rules) {
+      if (rule.re.test(text)) {
+        return {
+          hidden: true,
+          hideReason: "Скрыто фильтром: " + rule.pattern,
+        };
+      }
+    }
+    return null;
+  },
+};
+`.trim();
+
+export const AYU_FILTER_SETTINGS: PluginSettingItem[] = [
+  { type: "header", text: "Правила фильтрации" },
+  { type: "textarea", key: "rules", text: "RegEx-правила (по одному на строку)", placeholder: "реклама|ставки\n^купить\\b", rows: 5, default: "" },
+  { type: "switch", key: "caseInsensitive", text: "Игнорировать регистр", default: true },
+  { type: "switch", key: "includePrivate", text: "Применять в личных чатах", default: false },
+];
+
+const REGEX_FILTER_SOURCE = `
+// @id regex-filter
+// @name Regex-фильтр сообщений (AyuFilter)
+// @version 1.1.0
+// @author kyus
+// @description Скрывает сообщения по регулярным выражениям (по одному на строку) с возможностью раскрытия.
+// @permissions ui, messages.read, filters, render, storage
+// Сопоставление выполняется встроенным воркером AyuFilter.
+return { createSettings() { return ${JSON.stringify(AYU_FILTER_SETTINGS)}; } };
+`.trim();
+
+export function isBuiltinAyuFilter(plugin: { id: string; source: string }): boolean {
+  return plugin.id === "regex-filter" && (plugin.source === REGEX_FILTER_SOURCE || plugin.source === LEGACY_REGEX_FILTER_SOURCE);
+}
+
+const MSG_STATS_SOURCE = `
+// @id msg-stats
+// @name Статистика сообщения
+// @version 1.0.0
+// @author kyus
+// @description Показывает количество символов, слов, строк, UTF-16 единиц и ссылок через контекстное меню.
+// @permissions ui, messages.read, menus
+
+sdk.registerMenu({
+  id: "inspect-stats",
+  location: "message",
+  label: "Статистика текста",
+  icon: "info",
+});
+
+return {
+  createSettings() {
+    return [
+      { type: "text", text: "Откройте контекстное меню любого текстового сообщения и выберите «Статистика текста»." },
+    ];
+  },
+  onMenuAction(menuId, ctx) {
+    if (menuId !== "inspect-stats") return null;
+    const text = String(ctx.text || "");
+    const chars = [...text].length;
+    const utf16 = text.length;
+    const words = text.trim() ? text.trim().split(/\\s+/).length : 0;
+    const lines = text ? text.split(/\\r?\\n/).length : 0;
+    const urls = (text.match(/https?:\\/\\/\\S+/gi) || []).length;
+    return {
+      toast: "Символов: " + chars + " (UTF-16: " + utf16 + ") · Слов: " + words + " · Строк: " + lines + " · Ссылок: " + urls,
+    };
+  },
+};
+`.trim();
+
+export const BUILTIN_PLUGINS: readonly BuiltinPluginDef[] = [
+  {
+    id: "inline-calc",
+    name: "Калькулятор и конвертер",
+    version: "1.0.0",
+    author: "kyus",
+    description: "Вычисляет выражения (= 2+2*5 или .calc) и переводит единицы (km->mi, c->f, gb->mb, kg->lb).",
+    permissions: ["ui", "messages.send", "storage"],
+    source: INLINE_CALC_SOURCE,
+  },
+  {
+    id: "text-tools",
+    name: "Текстовые команды и каомодзи",
+    version: "1.0.0",
+    author: "kyus",
+    description: "Команды .shrug, .lenny, .flip, .mock, .wide, .spoiler и пункт меню очистки текста.",
+    permissions: ["ui", "messages.send", "menus"],
+    source: TEXT_TOOLS_SOURCE,
+  },
+  {
+    id: "regex-filter",
+    name: "Regex-фильтр сообщений (AyuFilter)",
+    version: "1.1.0",
+    author: "kyus",
+    description: "Локально скрывает сообщения по RegEx-правилам с кнопкой раскрытия.",
+    permissions: ["ui", "messages.read", "filters", "render", "storage"],
+    source: REGEX_FILTER_SOURCE,
+  },
+  {
+    id: "msg-stats",
+    name: "Статистика сообщения",
+    version: "1.0.0",
+    author: "kyus",
+    description: "Подсчёт символов, UTF-16 единиц, слов, строк и ссылок через меню сообщения.",
+    permissions: ["ui", "messages.read", "menus"],
+    source: MSG_STATS_SOURCE,
+  },
+];

@@ -26,7 +26,7 @@ function mountMain() {
 async function openSaver() {
   await fireEvent.click(screen.getByRole("button", { name: "Меню" }));
   await fireEvent.click(screen.getByRole("button", { name: "Экономия памяти" }));
-  const dialog = screen.getByRole("dialog", { name: "Экономия памяти" });
+  const dialog = await screen.findByRole("dialog", { name: "Экономия памяти" }, { timeout: 4000 });
   return within(dialog).getByRole("checkbox", {
     name: /Неактивные аккаунты/,
   }) as HTMLInputElement;
@@ -59,7 +59,7 @@ describe("lazy account setting", () => {
     mountMain();
     await fireEvent.click(screen.getByRole("button", { name: "Меню" }));
     await fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
-    const dialog = screen.getByRole("dialog", { name: "Настройки" });
+    const dialog = await screen.findByRole("dialog", { name: "Настройки" }, { timeout: 4000 });
     const checkbox = within(dialog).getByRole("checkbox", {
       name: "Не отправлять прочтения",
     }) as HTMLInputElement;

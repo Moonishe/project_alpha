@@ -100,4 +100,31 @@ describe("antiSpam", () => {
     expect(result).toHaveLength(6);
     expect(result.every((it) => it.spamCount === 1)).toBe(true);
   });
+
+  it("smartFlood collapses >=4 consecutive short/sticker/round messages within 5 min in groups", () => {
+    const t0 = 1_700_000_000;
+    const items = [
+      makeItem(makeMsg(1, { senderId: 10, date: t0, text: "да" })),
+      makeItem(makeMsg(2, { senderId: 10, date: t0 + 10, text: "ща гляну" })),
+      makeItem(makeMsg(3, { senderId: 10, date: t0 + 20, kind: "sticker" })),
+      makeItem(makeMsg(4, { senderId: 10, date: t0 + 30, text: "сек" })),
+      makeItem(makeMsg(5, { senderId: 10, date: t0 + 40, text: "вот длинное сообщение больше двадцати символов" })),
+      makeItem(makeMsg(6, { senderId: 10, date: t0 + 50, text: "реплай", replyToId: 1 })),
+    ];
+
+    // Disabled without group or flag
+    expect(collapseSpamItems(items, false, new Set(), { smartFlood: true, isGroup: false })).toHaveLength(6);
+
+    const flood = collapseSpamItems(items, false, new Set(), { smartFlood: true, isGroup: true });
+    expect(flood).toHaveLength(3);
+    expect(flood[0].spamCount).toBe(4);
+    expect(flood[0].floodCollapsed).toBe(true);
+    expect(flood[0].parts.map((m) => m.id)).toEqual([1, 2, 3, 4]);
+    expect(flood[1].key).toBe(5);
+    expect(flood[2].key).toBe(6);
+
+    // Expanding uncollapses cleanly
+    const expanded = collapseSpamItems(items, false, new Set([1]), { smartFlood: true, isGroup: true });
+    expect(expanded).toHaveLength(6);
+  });
 });

@@ -1,15 +1,20 @@
 <script lang="ts">
   import { api, describeError, type UiState } from "./lib/ipc";
-  import Keys from "./views/Keys.svelte";
-  import Login from "./views/Login.svelte";
-  import Main from "./views/Main.svelte";
+  import { lazyComponent } from "./lib/lazy.svelte";
   import Confirm from "./lib/Confirm.svelte";
   import ContextMenu from "./lib/ContextMenu.svelte";
   import Logo from "./lib/Logo.svelte";
+  import { desktopIconAsset } from "./lib/desktopAppearance";
+  import { settings } from "./lib/settings.svelte";
   import { closeMenu } from "./lib/menu.svelte";
   import { squish } from "./lib/liquidGlass";
   import { initPerfEco } from "./lib/liquidGlass/perfEco.svelte";
-  import FloatingRoundWindow from "./lib/FloatingRoundWindow.svelte";
+
+  const FloatingRoundWindowLazy = lazyComponent(() => import("./lib/FloatingRoundWindow.svelte"));
+  const KeysLazy = lazyComponent(() => import("./views/Keys.svelte"));
+  const LoginLazy = lazyComponent(() => import("./views/Login.svelte"));
+  const MainLazy = lazyComponent(() => import("./views/Main.svelte"));
+  const NetworkSetupModalLazy = lazyComponent(() => import("./lib/NetworkSetupModal.svelte"));
 
   const isRoundPipWindow =
     typeof window !== "undefined" &&
@@ -24,7 +29,22 @@
   /** Changing API keys erases every local account — confirm before doing it,
    * exactly as the same button in Login does (N-08). */
   let confirmKeys = $state(false);
+  let netModalOpen = $state(false);
+  let netChanged = false;
   let startupGen = 0;
+
+  function openNetworkSetup() {
+    void NetworkSetupModalLazy.load();
+    netModalOpen = true;
+  }
+
+  function closeNetworkSetup() {
+    netModalOpen = false;
+    if (netChanged) {
+      netChanged = false;
+      void load();
+    }
+  }
 
   async function load() {
     const gen = ++startupGen;
@@ -163,6 +183,17 @@
   }
 
   $effect(() => {
+    if (isRoundPipWindow) {
+      void FloatingRoundWindowLazy.load();
+      return;
+    }
+    if (ui === null) return;
+    if (ui.stage === "needKeys") void KeysLazy.load();
+    else if (ui.stage === "ready") void MainLazy.load();
+    else void LoginLazy.load();
+  });
+
+  $effect(() => {
     if (isRoundPipWindow) return;
     return initPerfEco();
   });
@@ -175,7 +206,10 @@
 <svelte:document {oncontextmenu} onkeydown={onmenukey} />
 
 {#if isRoundPipWindow}
-  <FloatingRoundWindow />
+  {#if FloatingRoundWindowLazy.current}
+    {@const FloatingRoundWindow = FloatingRoundWindowLazy.current}
+    <FloatingRoundWindow />
+  {/if}
 {:else}
   <svg
     id="kyus-lg-defs"
@@ -186,7 +220,7 @@
   ><defs></defs></svg>
 
   <main>
-    {#if ui === null}
+    {#if ui === null || (ui.stage === "needKeys" && !KeysLazy.current) || (ui.stage === "ready" && !MainLazy.current) || (ui.stage !== "needKeys" && ui.stage !== "ready" && !LoginLazy.current)}
       <section class="center">
         {#if startupError}
           <div class="startup-card glass-panel-static">
@@ -209,6 +243,9 @@
             </div>
             <div class="startup-actions">
               <button type="button" class="retry-btn" onclick={load}>Повторить</button>
+              <button type="button" class="link" onclick={openNetworkSetup}>
+                Прокси и WS-обход
+              </button>
               <button type="button" class="link" onclick={() => (confirmKeys = true)}>
                 Сменить ключи API
               </button>
@@ -216,17 +253,30 @@
           </div>
         {:else}
           <div class="connecting">
-            <Logo size={84} animated={true} />
+            {#if settings.iconPack === "default"}
+              <Logo size={84} animated={true} />
+            {:else}
+              <img src={desktopIconAsset(settings.iconPack)} width="84" height="84" alt="" />
+            {/if}
             <p class="dim">Подключение…</p>
+            <button type="button" class="connect-net-btn" onclick={openNetworkSetup} use:squish={{ scale: 0.97 }}>
+              Прокси и WS-обход
+            </button>
           </div>
         {/if}
       </section>
     {:else if ui.stage === "needKeys"}
-      <Keys onstate={(next) => (ui = next)} />
+      {#if KeysLazy.current}
+        {@const Keys = KeysLazy.current}
+        <Keys onstate={(next) => (ui = next)} />
+      {/if}
     {:else if ui.stage === "ready"}
-      {#key ui.me.id}
-        <Main me={ui.me} onstate={(next) => (ui = next)} />
-      {/key}
+      {#if MainLazy.current}
+        {@const Main = MainLazy.current}
+        {#key ui.me.id}
+          <Main me={ui.me} onstate={(next) => (ui = next)} />
+        {/key}
+      {/if}
     {:else}
       <div class="login-shell" style:--login-top-offset={hasAccounts ? "64px" : "0px"}>
         {#if hasAccounts}
@@ -249,7 +299,10 @@
           </section>
         {/if}
         <div class="login-body">
-          <Login state={ui} onstate={(next) => (ui = next)} />
+          {#if LoginLazy.current}
+            {@const Login = LoginLazy.current}
+            <Login state={ui} onstate={(next) => (ui = next)} />
+          {/if}
         </div>
       </div>
     {/if}
@@ -265,6 +318,16 @@
         confirmKeys = false;
       }}
       oncancel={() => (confirmKeys = false)}
+    />
+  {/if}
+
+  {#if netModalOpen && NetworkSetupModalLazy.current}
+    {@const NetworkSetupModal = NetworkSetupModalLazy.current}
+    <NetworkSetupModal
+      onclose={closeNetworkSetup}
+      onupdated={() => {
+        netChanged = true;
+      }}
     />
   {/if}
 
@@ -434,5 +497,21 @@
     width: 100%;
     border-radius: 12px;
     padding: 10px 16px;
+  }
+
+  .connect-net-btn {
+    padding: 7px 14px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
+    background: rgb(255 255 255 / 5%);
+    color: var(--text-dim);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .connect-net-btn:hover {
+    color: var(--text);
+    background: rgb(255 255 255 / 10%);
   }
 </style>

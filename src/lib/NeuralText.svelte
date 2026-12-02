@@ -78,7 +78,7 @@
       const dt = Math.min(80, Math.max(0, now - lastTime));
       lastTime = now;
       accMs += dt;
-      frameTick += 1;
+      if (config.scramble) frameTick += 1;
 
       while (accMs >= nextDelay && revealedCount < total) {
         accMs -= nextDelay;
@@ -151,10 +151,11 @@
   <span
     class="nt-root"
     class:nt-done={completed}
+    class:nt-no-blur={config.blurLevel <= 0}
     class:grow={config.growBubble}
     style:--nt-dur="{enterDurationMs}ms"
     style:--nt-ease={enterEasing}
-    style:--nt-blur="{config.blurLevel}px"
+    style:--nt-blur={config.blurLevel > 0 ? `${config.blurLevel}px` : "0px"}
     style:--nt-scale={config.scaleFrom}
     style:--nt-rot="{config.rotateDeg}deg"
     style:--nt-glow-a={palette.primary}
@@ -233,7 +234,15 @@
     animation: nt-ink-bloom var(--nt-dur, 200ms) var(--nt-ease, cubic-bezier(0.22, 1.4, 0.36, 1)) both;
   }
 
-  .nt-root:not(.nt-done) .nt-tok {
+  .nt-root.nt-no-blur .nt-tok {
+    animation-name: nt-ink-bloom-flat;
+  }
+
+  .nt-root:not(.nt-done) .nt-tok.fresh {
+    will-change: transform, opacity;
+  }
+
+  .nt-root:not(.nt-done):not(.nt-no-blur) .nt-tok.fresh {
     will-change: transform, opacity, filter;
   }
 
@@ -281,6 +290,19 @@
     to {
       opacity: 1;
       filter: blur(0);
+      transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
+    }
+  }
+
+  @keyframes nt-ink-bloom-flat {
+    from {
+      opacity: 0;
+      transform: translate3d(var(--nt-dx, 0px), var(--nt-dy, 8px), 0)
+        scale(var(--nt-scale, 0.92))
+        rotate(var(--nt-rot, 0deg));
+    }
+    to {
+      opacity: 1;
       transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
     }
   }
