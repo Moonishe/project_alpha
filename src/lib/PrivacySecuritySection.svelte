@@ -656,7 +656,7 @@
     padding: 10px 12px;
   }
   .sec-embedded {
-    padding: 4px 0 0;
+    padding: 0;
   }
   .sec-inline .os-select {
     max-width: 240px;

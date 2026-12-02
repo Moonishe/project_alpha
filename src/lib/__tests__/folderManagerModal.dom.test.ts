@@ -283,6 +283,33 @@ describe("FolderManagerModal", () => {
     expect(onupdated).toHaveBeenCalledWith(reordered);
   });
 
+  it("cancels folder drag cleanly on window blur without saving order", async () => {
+    const { onupdated } = mountModal();
+    await settle();
+
+    const firstCard = document.querySelector<HTMLElement>('.folder-card[data-folder-id="2"]')!;
+    expect(firstCard).not.toBeNull();
+
+    await fireEvent.pointerDown(firstCard, { button: 0, clientY: 100 });
+    await fireEvent.pointerMove(window, { clientY: 162 });
+    await settle();
+    expect(firstCard.classList.contains("dragging")).toBe(true);
+    expect(document.body.style.userSelect).toBe("none");
+
+    window.dispatchEvent(new Event("blur"));
+    await settle();
+
+    expect(firstCard.classList.contains("dragging")).toBe(false);
+    expect(document.body.style.userSelect).toBe("");
+    expect(lastCallOf("reorder_folders")).toBeUndefined();
+    expect(onupdated).not.toHaveBeenCalled();
+    expect(
+      Array.from(document.querySelectorAll(".folder-card")).map((el) =>
+        el.getAttribute("data-folder-id"),
+      ),
+    ).toEqual(["2", "3"]);
+  });
+
   it("closes on Escape and backdrop click", async () => {
     const { onclose } = mountModal();
     await settle();

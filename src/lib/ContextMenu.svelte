@@ -391,7 +391,11 @@
       </div>
     {/if}
     {#if contextMenu.strip}
-      <div class="strip glass-surface" use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}>
+      <div
+        class="strip glass-surface"
+        class:scrollable={contextMenu.strip.emojis.length > 7}
+        use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}
+      >
         {#each contextMenu.strip.emojis as emoji (emoji)}
           <button
             class="emoji"
@@ -600,7 +604,7 @@
   }
 
   .emoji {
-    flex: 1 1 0;
+    width: 100%;
     min-width: 34px;
     height: 34px;
     display: inline-flex;
@@ -632,24 +636,36 @@
     width: 100%;
     max-width: 100%;
     box-sizing: border-box;
-    display: flex;
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(36px, 1fr);
     align-items: center;
-    justify-content: space-between;
     gap: 2px;
-    padding: 4px 6px;
+    padding: 5px 8px;
     margin-bottom: 0;
     border: none;
     border-radius: 22px;
     background: var(--glass-bg-elevated);
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: none;
+    overflow: visible;
     transform-origin: var(--menu-origin, top left);
     animation: menu-pop 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
-  .strip.glass-surface::-webkit-scrollbar {
+  .strip.glass-surface.scrollable {
+    display: flex;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .strip.glass-surface.scrollable::-webkit-scrollbar {
     display: none;
+  }
+
+  .strip.glass-surface.scrollable > .emoji {
+    flex: 0 0 36px;
+    width: 36px;
   }
 
   .strip.glass-surface > .emoji {

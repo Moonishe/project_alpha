@@ -168,6 +168,7 @@
   }
 
   async function startCreate() {
+    stopDrag(false);
     editingFolderId = null;
     confirmDeleteId = null;
     resetDraft();
@@ -177,6 +178,7 @@
   }
 
   async function startEdit(folder: Folder) {
+    stopDrag(false);
     editingFolderId = folder.id;
     confirmDeleteId = null;
     draftTitle = sanitizeDisplayLabel(folder.title);
@@ -323,8 +325,8 @@
       folderListEl.scrollTop += delta;
       if (folderListEl.scrollTop !== prevTop) {
         updateDragPosition(dragLastClientY);
+        dragScrollRaf = requestAnimationFrame(tickAutoScroll);
       }
-      dragScrollRaf = requestAnimationFrame(tickAutoScroll);
     }
   }
 
@@ -355,6 +357,7 @@
       window.removeEventListener("pointermove", onDragPointerMove);
       window.removeEventListener("pointerup", onDragPointerUp);
       window.removeEventListener("pointercancel", onDragPointerCancel);
+      window.removeEventListener("blur", onDragPointerCancel);
       dragListenersActive = false;
     }
     if (typeof document !== "undefined") {
@@ -420,6 +423,7 @@
       window.addEventListener("pointermove", onDragPointerMove);
       window.addEventListener("pointerup", onDragPointerUp);
       window.addEventListener("pointercancel", onDragPointerCancel);
+      window.addEventListener("blur", onDragPointerCancel);
       dragListenersActive = true;
     }
   }
@@ -681,7 +685,10 @@
                     class="ghost small-btn danger-text"
                     disabled={busy}
                     aria-label={`Удалить папку «${title}»`}
-                    onclick={() => (confirmDeleteId = folder.id)}
+                    onclick={() => {
+                      stopDrag(false);
+                      confirmDeleteId = folder.id;
+                    }}
                     use:squish={{ scale: 0.96 }}
                   >
                     Удалить
@@ -1121,6 +1128,7 @@
 
   .folder-card.draggable {
     cursor: grab;
+    user-select: none;
   }
 
   .folder-card.drag-shifting {

@@ -490,7 +490,8 @@
         privacy?.saveTtl ||
         privacy?.cacheRemovedChats ||
         privacy?.shredBeforeDelete ||
-        prefs.theLookerEnabled,
+        prefs.theLookerEnabled ||
+        Object.keys(privacy?.accountPrivacy ?? {}).length > 0,
     ),
   );
 
@@ -1309,30 +1310,32 @@
 
                 <div class="smooth-collapse" class:open={ghostOpen || isSearching}>
                   <div class="smooth-collapse-inner">
-                    <div class="scope-bar" role="tablist" aria-label="Область Ghost Мода">
-                      <button
-                        type="button"
-                        role="tab"
-                        class="scope-tab"
-                        class:on={ghostScope === "global"}
-                        aria-selected={ghostScope === "global"}
-                        onclick={() => (ghostScope = "global")}
-                      >
-                        Общие настройки
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        class="scope-tab"
-                        class:on={ghostScope === "account"}
-                        aria-selected={ghostScope === "account"}
-                        onclick={() => (ghostScope = "account")}
-                      >
-                        <span>По аккаунтам</span>
-                        {#if ghostOverrideCount > 0}
-                          <span class="scope-badge">{ghostOverrideCount}</span>
-                        {/if}
-                      </button>
+                    <div class="scope-bar-row">
+                      <div class="scope-bar" role="tablist" aria-label="Область Ghost Мода">
+                        <button
+                          type="button"
+                          role="tab"
+                          class="scope-tab"
+                          class:on={ghostScope === "global"}
+                          aria-selected={ghostScope === "global"}
+                          onclick={() => (ghostScope = "global")}
+                        >
+                          Общие настройки
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          class="scope-tab"
+                          class:on={ghostScope === "account"}
+                          aria-selected={ghostScope === "account"}
+                          onclick={() => (ghostScope = "account")}
+                        >
+                          <span>По аккаунтам</span>
+                          {#if ghostOverrideCount > 0}
+                            <span class="scope-badge">{ghostOverrideCount}</span>
+                          {/if}
+                        </button>
+                      </div>
                     </div>
                     {#if ghostScope === "global" || isSearching}
                       <div class="ghost-subhead">Режим невидимки</div>
@@ -1555,33 +1558,35 @@
             <div class="stage-section">
               <h3 class="group-title">Доступ и приватность экрана</h3>
               <div class="card-group">
-                <div class="scope-bar" role="tablist" aria-label="Режим защиты доступа">
-                  <button
-                    type="button"
-                    role="tab"
-                    class="scope-tab"
-                    class:on={securitySubTab === "passcode"}
-                    aria-selected={securitySubTab === "passcode"}
-                    onclick={() => (securitySubTab = "passcode")}
-                  >
-                    <span>Код-пароль входа</span>
-                    {#if passcodeState.enabled}
-                      <span class="scope-dot" aria-hidden="true"></span>
-                    {/if}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    class="scope-tab"
-                    class:on={securitySubTab === "hidden"}
-                    aria-selected={securitySubTab === "hidden"}
-                    onclick={() => (securitySubTab = "hidden")}
-                  >
-                    <span>Скрытые аккаунты (PIN)</span>
-                    {#if securityStatus?.hasPin}
-                      <span class="scope-dot" aria-hidden="true"></span>
-                    {/if}
-                  </button>
+                <div class="scope-bar-row">
+                  <div class="scope-bar" role="tablist" aria-label="Режим защиты доступа">
+                    <button
+                      type="button"
+                      role="tab"
+                      class="scope-tab"
+                      class:on={securitySubTab === "passcode"}
+                      aria-selected={securitySubTab === "passcode"}
+                      onclick={() => (securitySubTab = "passcode")}
+                    >
+                      <span>Код-пароль входа</span>
+                      {#if passcodeState.enabled}
+                        <span class="scope-dot" aria-hidden="true"></span>
+                      {/if}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      class="scope-tab"
+                      class:on={securitySubTab === "hidden"}
+                      aria-selected={securitySubTab === "hidden"}
+                      onclick={() => (securitySubTab = "hidden")}
+                    >
+                      <span>Скрытые аккаунты (PIN)</span>
+                      {#if securityStatus?.hasPin}
+                        <span class="scope-dot" aria-hidden="true"></span>
+                      {/if}
+                    </button>
+                  </div>
                 </div>
 
                 {#if securitySubTab === "passcode" || isSearching}
@@ -7296,9 +7301,13 @@
   }
 
   .sec-divider-head {
-    border-top: 1px solid rgb(255 255 255 / 9%);
-    margin-top: 2px;
     padding-top: 8px;
+  }
+
+  .scope-bar-row {
+    display: flex;
+    align-items: center;
+    padding: 6px 10px;
   }
 
   .scope-bar {
@@ -7306,11 +7315,9 @@
     align-items: center;
     gap: 4px;
     padding: 4px;
-    margin: 6px 10px 4px;
     border-radius: 12px;
     border: 1px solid rgb(255 255 255 / 10%);
     background: rgb(0 0 0 / 18%);
-    align-self: flex-start;
   }
 
   .scope-tab {
@@ -7360,16 +7367,27 @@
     flex: none;
   }
 
-  .scope-body,
-  .sec-embedded-form {
-    padding: 0 10px 8px;
+  .scope-body {
+    padding: 8px 10px 10px;
     display: flex;
     flex-direction: column;
     gap: 4px;
   }
 
-  :global(:root[data-theme="light"]) .sec-divider-head {
-    border-top-color: rgb(15 23 42 / 9%);
+  .sec-embedded-form {
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+  }
+
+  .sec-embedded-form > * + * {
+    border-top: 1px solid rgb(255 255 255 / 8%);
+  }
+
+  :global(:root[data-theme="light"]) .smooth-collapse-inner > * + *,
+  :global(:root[data-theme="light"]) .sec-embedded-form > * + * {
+    border-top-color: rgb(15 23 42 / 8%);
   }
 
   :global(:root[data-theme="light"]) .scope-bar {
