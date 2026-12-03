@@ -33,17 +33,24 @@
   let pickerTab = $state<PickerTab>("emoji");
   const hasMediaTabs = $derived(Boolean(onpicksticker || onpickgif));
 
+  const STICKER_PAGE = 32;
+  const GIF_PAGE = 24;
+
   let stickerSets = $state<StickerSetSummary[]>([]);
   let activeSetId = $state<string | null>(null);
   let stickerItems = $state<StickerItem[]>([]);
+  let stickerLimit = $state(STICKER_PAGE);
   let stickerLoading = $state(false);
   let stickerError = $state("");
   const setItemsCache = new Map<string, StickerItem[]>();
+  const visibleStickerItems = $derived(stickerItems.slice(0, stickerLimit));
 
   let savedGifs = $state<SavedGifItem[]>([]);
+  let gifLimit = $state(GIF_PAGE);
   let gifsLoaded = false;
   let gifsLoading = $state(false);
   let gifsError = $state("");
+  const visibleSavedGifs = $derived(savedGifs.slice(0, gifLimit));
 
   let thumbMap = $state<Record<string, string>>({});
   let thumbGen = 0;
@@ -52,22 +59,60 @@
   async function queuePickerThumbs(docIds: string[]) {
     const gen = ++thumbGen;
     const pending = docIds.filter((id) => !thumbMap[id]);
+    if (pending.length === 0) return;
     const CONCURRENCY = 4;
     let cursor = 0;
     const worker = async () => {
       while (cursor < pending.length && !pickerDestroyed && gen === thumbGen) {
         const docId = pending[cursor++];
         const url = await pickerMediaThumbUrl(docId, slot);
-        if (pickerDestroyed || gen !== thumbGen || !url) continue;
+        // Save resolved preview even if the user switched tabs mid-flight:
+        // docId -> url is tab-independent and the IPC already completed.
+        if (pickerDestroyed || !url) continue;
         thumbMap = { ...thumbMap, [docId]: url };
       }
     };
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, pending.length) }, worker));
   }
 
+  function loadMoreStickers() {
+    if (stickerLimit >= stickerItems.length) return;
+    stickerLimit = Math.min(stickerItems.length, stickerLimit + STICKER_PAGE);
+    if (pickerTab === "stickers") {
+      void queuePickerThumbs(stickerItems.slice(0, stickerLimit).map((s) => s.docId));
+    }
+  }
+
+  function loadMoreGifs() {
+    if (gifLimit >= savedGifs.length) return;
+    gifLimit = Math.min(savedGifs.length, gifLimit + GIF_PAGE);
+    if (pickerTab === "gifs") {
+      void queuePickerThumbs(savedGifs.slice(0, gifLimit).map((g) => g.docId));
+    }
+  }
+
+  function handleMediaScroll(kind: "stickers" | "gifs", event: Event) {
+    const el = event.currentTarget as HTMLElement | null;
+    if (!el) return;
+    if (el.scrollTop + el.clientHeight < el.scrollHeight - 160) return;
+    if (kind === "stickers") loadMoreStickers();
+    else loadMoreGifs();
+  }
+
   async function openStickersTab() {
     pickerTab = "stickers";
-    if (stickerSets.length > 0 || stickerLoading) return;
+    if (stickerSets.length > 0) {
+      if (stickerItems.length > 0) {
+        void queuePickerThumbs(stickerItems.slice(0, stickerLimit).map((s) => s.docId));
+        return;
+      }
+      if (!stickerLoading) {
+        const target = stickerSets.find((s) => s.id === activeSetId) ?? stickerSets[0];
+        if (target) await selectStickerSet(target);
+      }
+      return;
+    }
+    if (stickerLoading) return;
     stickerLoading = true;
     stickerError = "";
     try {
@@ -87,10 +132,13 @@
   async function selectStickerSet(set: StickerSetSummary) {
     activeSetId = set.id;
     stickerError = "";
+    stickerLimit = STICKER_PAGE;
     const cached = setItemsCache.get(set.id);
     if (cached) {
       stickerItems = cached;
-      void queuePickerThumbs(cached.slice(0, 32).map((s) => s.docId));
+      if (pickerTab === "stickers") {
+        void queuePickerThumbs(cached.slice(0, stickerLimit).map((s) => s.docId));
+      }
       return;
     }
     stickerLoading = true;
@@ -100,7 +148,9 @@
       setItemsCache.set(set.id, items);
       if (activeSetId === set.id) {
         stickerItems = items;
-        void queuePickerThumbs(items.slice(0, 32).map((s) => s.docId));
+        if (pickerTab === "stickers") {
+          void queuePickerThumbs(items.slice(0, stickerLimit).map((s) => s.docId));
+        }
       }
     } catch (err) {
       if (!pickerDestroyed) stickerError = describeError(err);
@@ -111,7 +161,11 @@
 
   async function openGifsTab() {
     pickerTab = "gifs";
-    if (gifsLoaded || gifsLoading) return;
+    if (gifsLoaded) {
+      void queuePickerThumbs(savedGifs.slice(0, gifLimit).map((g) => g.docId));
+      return;
+    }
+    if (gifsLoading) return;
     gifsLoading = true;
     gifsError = "";
     try {
@@ -119,7 +173,10 @@
       if (pickerDestroyed) return;
       savedGifs = items;
       gifsLoaded = true;
-      void queuePickerThumbs(items.slice(0, 24).map((g) => g.docId));
+      gifLimit = GIF_PAGE;
+      if (pickerTab === "gifs") {
+        void queuePickerThumbs(items.slice(0, gifLimit).map((g) => g.docId));
+      }
     } catch (err) {
       if (!pickerDestroyed) gifsError = describeError(err);
     } finally {
@@ -837,7 +894,7 @@
         </button>
       {/each}
     </div>
-    <div class="emoji-scroll">
+    <div class="emoji-scroll" onscroll={(event) => handleMediaScroll("stickers", event)}>
       {#if stickerLoading && stickerItems.length === 0}
         <p class="empty">Загрузка стикеров…</p>
       {:else if stickerError}
@@ -846,7 +903,7 @@
         <p class="empty">Нет сохранённых стикерпаков</p>
       {:else}
         <div class="sticker-grid">
-          {#each stickerItems as st (st.docId)}
+          {#each visibleStickerItems as st (st.docId)}
             <button
               type="button"
               class="sticker-cell"
@@ -861,10 +918,15 @@
             </button>
           {/each}
         </div>
+        {#if stickerLimit < stickerItems.length}
+          <button type="button" class="picker-more-btn" onclick={loadMoreStickers}>
+            Показать ещё ({stickerItems.length - stickerLimit})
+          </button>
+        {/if}
       {/if}
     </div>
   {:else if pickerTab === "gifs"}
-    <div class="emoji-scroll">
+    <div class="emoji-scroll" onscroll={(event) => handleMediaScroll("gifs", event)}>
       {#if gifsLoading && savedGifs.length === 0}
         <p class="empty">Загрузка GIF…</p>
       {:else if gifsError}
@@ -873,7 +935,7 @@
         <p class="empty">Нет сохранённых GIF</p>
       {:else}
         <div class="gif-grid">
-          {#each savedGifs as gif (gif.docId)}
+          {#each visibleSavedGifs as gif (gif.docId)}
             <button
               type="button"
               class="gif-cell"
@@ -888,6 +950,11 @@
             </button>
           {/each}
         </div>
+        {#if gifLimit < savedGifs.length}
+          <button type="button" class="picker-more-btn" onclick={loadMoreGifs}>
+            Показать ещё ({savedGifs.length - gifLimit})
+          </button>
+        {/if}
       {/if}
     </div>
   {:else}
@@ -1288,6 +1355,23 @@
     font-size: 11px;
     font-weight: 700;
     color: var(--text-dim);
+  }
+
+  .picker-more-btn {
+    width: 100%;
+    margin: 4px 0 8px;
+    padding: 7px 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--bg-input) 72%, transparent);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .picker-more-btn:hover {
+    background: color-mix(in srgb, var(--text) 10%, transparent);
   }
 
   @media (prefers-reduced-motion: reduce) {

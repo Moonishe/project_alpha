@@ -1,5 +1,6 @@
 import { SvelteSet } from "svelte/reactivity";
 
+const MAX_EVICTED_MEDIA = 2048;
 const pending = new SvelteSet<string>();
 const evicted = new SvelteSet<string>();
 
@@ -26,7 +27,17 @@ export function beginMessageCacheEviction(slot: string, peerId: number, expected
   for (const id of keys) pending.add(id);
 
   return (affectedIds: readonly number[] = []) => {
-    for (const id of affectedIds) evicted.add(key(slot, peerId, id));
+    for (const id of affectedIds) {
+      const evictedKey = key(slot, peerId, id);
+      if (!evicted.has(evictedKey)) {
+        while (evicted.size >= MAX_EVICTED_MEDIA) {
+          const oldest = evicted.values().next().value;
+          if (oldest === undefined) break;
+          evicted.delete(oldest);
+        }
+        evicted.add(evictedKey);
+      }
+    }
     for (const id of keys) pending.delete(id);
   };
 }

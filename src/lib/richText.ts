@@ -1,3 +1,4 @@
+import type { CurrencyMatch } from "./currencyLens";
 import type { Entity } from "./ipc";
 
 export type Piece = {
@@ -7,7 +8,27 @@ export type Piece = {
   link?: { kind: "url" | "mention" | "mentionId" | "email" | "phone"; value: string; label?: string };
   copyUrl?: string;
   spoiler: number;
+  currency?: CurrencyMatch;
 };
+
+export type CurrencyRun = {
+  currency?: CurrencyMatch;
+  pieces: Piece[];
+};
+
+/** Groups consecutive pieces sharing the exact same currency match into one clickable run. */
+export function groupCurrencyRuns(pieces: Piece[]): CurrencyRun[] {
+  const runs: CurrencyRun[] = [];
+  for (const piece of pieces) {
+    const last = runs.at(-1);
+    if (piece.currency && last?.currency === piece.currency) {
+      last.pieces.push(piece);
+    } else {
+      runs.push({ currency: piece.currency, pieces: [piece] });
+    }
+  }
+  return runs;
+}
 
 export type PieceGroup = {
   /** A real blockquote container, not a class repeated on every inline slice. */
@@ -32,7 +53,12 @@ export function groupPieces(pieces: Piece[]): PieceGroup[] {
         groups.push({ quote: true, pieces: [clean] });
       }
     } else {
-      groups.push({ quote: false, pieces: [piece] });
+      const last = groups.at(-1);
+      if (last && !last.quote) {
+        last.pieces.push(piece);
+      } else {
+        groups.push({ quote: false, pieces: [piece] });
+      }
     }
   }
   return groups;

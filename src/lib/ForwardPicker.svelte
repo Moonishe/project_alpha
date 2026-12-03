@@ -106,7 +106,7 @@
     loadingForeign = true;
     foreignDialogs = [];
     try {
-      let list = await api.cachedDialogs(slot);
+      let list = await api.cachedDialogs(slot, 0, 2000);
       if (seq !== foreignLoadSeq) return;
       if (list.length === 0) {
         const page = await api.loadDialogs(true, slot);

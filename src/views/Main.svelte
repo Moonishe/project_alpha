@@ -57,6 +57,7 @@
   import { saveSettings, settings as prefs } from "../lib/settings.svelte";
   import { patchIn, liftIn } from "../lib/dialogBatch";
   import { forgetMediaUrls } from "../lib/ipc";
+  import { clearEvictedMediaCache } from "../lib/messageMediaCache.svelte";
   import { clearTextPreviewCache } from "../lib/TextFilePreview.svelte";
   import { clearP2pKeysForSlot } from "../lib/p2pCrypto";
   import { createPillSpring, squish } from "../lib/liquidGlass";
@@ -417,6 +418,7 @@
     clearLookerSlot(slot);
     clearRecentChats(slot);
     forgetMediaUrls(slot);
+    clearEvictedMediaCache(slot);
     clearTextPreviewCache(slot);
     clearP2pKeysForSlot(slot);
   }
@@ -1636,6 +1638,34 @@
     // (and every rebuild's sort/filter cost) without bound. A full reset still
     // re-syncs; the cap only stops endless auto-paging.
     if (!reset && dialogs.length >= 2000) return;
+    if (!reset && resyncId === 0 && !cachedExhausted) {
+      loading = true;
+      error = "";
+      const gen = ++pageGen;
+      const slot = activeSlot;
+      try {
+        const more = await api.cachedDialogs(slot, cachedOffset, CACHED_DIALOGS_PAGE);
+        if (gen !== pageGen || slot !== activeSlot) return;
+        const byId = new Map(dialogs.map((dialog) => [dialog.id, dialog]));
+        let added = 0;
+        for (const dialog of more) {
+          if (!byId.has(dialog.id)) added += 1;
+          byId.set(dialog.id, dialog);
+        }
+        dialogs = pinOrder([...byId.values()]);
+        cachedOffset += more.length;
+        cachedExhausted = added === 0 || more.length < CACHED_DIALOGS_PAGE;
+      } catch {
+        if (gen === pageGen) cachedExhausted = true;
+      } finally {
+        if (gen === pageGen) loading = false;
+        if (resetRequested) {
+          resetRequested = false;
+          queueMicrotask(() => loadPage(true));
+        }
+      }
+      return;
+    }
     loading = true;
     error = "";
     // Account-switch guard: a page fetched for the previous account must not
@@ -1666,6 +1696,7 @@
         // UPSERT new-gen rows into the old list (resync_id was ignored).
         const previous = dialogs;
         resyncId = page.resync_id;
+        cachedExhausted = true;
         dialogs = pinOrder(pageDialogs);
         // The open chat may sit beyond page 1, or be a local stub the server
         // list does not contain. Keep its old row until the pages catch up;
@@ -1714,6 +1745,9 @@
   let resyncId = 0;
   /** Depth to restore after a generation switch replaced the list. */
   let pendingDepth = 0;
+  const CACHED_DIALOGS_PAGE = 250;
+  let cachedOffset = 0;
+  let cachedExhausted = false;
 
   async function start() {
     getVersion().then(
@@ -1754,11 +1788,16 @@
     }
     if (destroyed) return;
     const startSlot = activeSlot;
+    cachedOffset = 0;
+    cachedExhausted = false;
     try {
-      const cached = await api.cachedDialogs(startSlot);
+      const cached = await api.cachedDialogs(startSlot, 0, CACHED_DIALOGS_PAGE);
       if (destroyed || activeSlot !== startSlot) return;
       dialogs = pinOrder(cached);
+      cachedOffset = cached.length;
+      cachedExhausted = cached.length < CACHED_DIALOGS_PAGE;
     } catch {
+      cachedExhausted = true;
       // The cache is only a head start; the network load below reports errors.
     }
     if (destroyed || activeSlot !== startSlot) return;
@@ -1873,6 +1912,8 @@
     pageGen++;
     resyncId = 0;
     pendingDepth = 0;
+    cachedOffset = 0;
+    cachedExhausted = false;
     loading = false;
     done = false;
     void cleanerCancel();

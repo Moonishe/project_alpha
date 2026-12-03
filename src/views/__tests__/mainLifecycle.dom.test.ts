@@ -377,4 +377,69 @@ describe("Main drawer & cleaner", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("paginates cached_dialogs beyond 250 when offline on startup", async () => {
+    const first250 = Array.from({ length: 250 }, (_, i) =>
+      makeDialog({ id: 1000 + i, title: `Chat ${i + 1}` }),
+    );
+    const next50 = Array.from({ length: 50 }, (_, i) =>
+      makeDialog({ id: 2000 + i, title: `Chat ${251 + i}` }),
+    );
+    stubCommand("cached_dialogs", (args: unknown) => {
+      const payload = (args as [{ offset?: number }] | undefined)?.[0];
+      return payload?.offset === 250 ? next50 : first250;
+    });
+    stubCommand("load_dialogs", () => {
+      throw new Error("NETWORK: offline");
+    });
+    stubCommand("folders", () => []);
+    stubCommand("accounts_list", () => []);
+    stubCommand("set_active_chat", () => undefined);
+    stubCommand("set_unread", () => undefined);
+
+    const roCallbacks: ResizeObserverCallback[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        cb: ResizeObserverCallback;
+        constructor(cb: ResizeObserverCallback) {
+          this.cb = cb;
+          roCallbacks.push(cb);
+        }
+        observe(target: Element) {
+          if (target.classList.contains("viewport")) {
+            Object.defineProperty(target, "clientHeight", { value: 600, configurable: true });
+          }
+          this.cb([{ target } as ResizeObserverEntry], this as unknown as ResizeObserver);
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+
+    const view = render(Main, { props: { me, onstate: vi.fn() } });
+    try {
+      await settle();
+
+      const viewport = document.querySelector<HTMLElement>(".list .viewport") ?? document.querySelector<HTMLElement>(".viewport");
+      expect(viewport).not.toBeNull();
+      Object.defineProperty(viewport!, "clientHeight", { value: 600, configurable: true });
+      Object.defineProperty(viewport!, "scrollTop", { value: 15000, configurable: true });
+      for (const cb of roCallbacks) {
+        cb([{ target: viewport! } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+      }
+      viewport!.dispatchEvent(new Event("scroll"));
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+
+      const cachedCalls = callsOf("cached_dialogs").map(
+        (c) => (c.args[0] as { offset?: number; limit?: number }) ?? {},
+      );
+      expect(cachedCalls[0]).toMatchObject({ offset: 0, limit: 250 });
+      expect(cachedCalls.some((c) => c.offset === 250 && c.limit === 250)).toBe(true);
+    } finally {
+      view.unmount();
+      vi.unstubAllGlobals();
+    }
+  });
 });

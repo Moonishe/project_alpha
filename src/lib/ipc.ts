@@ -27,7 +27,6 @@ import type {
   TranslatedPoll,
 } from "./generated-types";
 import { secondsShown, setShowSecondsFlag } from "./showSeconds.svelte";
-import { clearEvictedMediaCache } from "./messageMediaCache.svelte";
 import { sanitizeDisplayLabel } from "./textSanitize";
 import type { EphemeralEvent } from "./welcomeMessages";
 import type { RichMessage } from "./richMessage";
@@ -1222,7 +1221,7 @@ export function pickerMediaThumbUrl(docId: string, slot = currentAccountSlot): P
   const req = invoke<string | null>("picker_media_thumb", { slot, docId })
     .then((path) => (path ? convertFileSrc(path) : null))
     .catch(() => {
-      pickerThumbUrls.delete(key);
+      if (pickerThumbUrls.get(key) === req) pickerThumbUrls.delete(key);
       return null;
     });
   pickerThumbUrls.set(key, req);
@@ -1243,7 +1242,12 @@ export const api = {
   qrRefresh: () => invoke<UiState>("qr_refresh"),
   checkQr: () => invoke<UiState>("check_qr"),
   signOut: () => invoke<UiState>("sign_out"),
-  cachedDialogs: (slot = currentAccountSlot) => invoke<Dialog[]>("cached_dialogs", { slot }),
+  cachedDialogs: (slot = currentAccountSlot, offset?: number, limit?: number) =>
+    invoke<Dialog[]>("cached_dialogs", {
+      slot,
+      ...(offset !== undefined ? { offset } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    }),
   loadDialogs: (reset: boolean, slot = currentAccountSlot) => invoke<DialogPage>("load_dialogs", { slot, reset }),
   /** Both history calls return messages newest first. */
   cachedHistory: (peerId: number, beforeId: number | null, limit: number, slot = currentAccountSlot) =>
@@ -2148,7 +2152,6 @@ export function forgetMediaUrls(slot?: string) {
     avatarCache.clear();
     imageUrls.clear();
     pickerThumbUrls.clear();
-    clearEvictedMediaCache();
     inFlightFiles.clear();
     // Old Channel closures compare the entry identity/version before notifying;
     // a new download of the same key can never reuse the old listener set.
@@ -2182,7 +2185,6 @@ export function forgetMediaUrls(slot?: string) {
   for (const key of fileProgress.keys()) {
     if (key.startsWith(prefix)) fileProgress.delete(key);
   }
-  clearEvictedMediaCache(slot);
   for (const cb of [...mediaInvalidationListeners]) {
     try {
       cb(slot);

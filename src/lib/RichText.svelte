@@ -4,7 +4,7 @@
   import { tokenizeCodeBlock } from "./codeHighlight";
   import { extractCurrencyMatches } from "./currencyLens";
   import { openCurrencyPopover } from "./currencyPopoverState.svelte";
-  import { autoLinkEntities, allowedLinkHref, groupPieces, type Piece } from "./richText";
+  import { autoLinkEntities, allowedLinkHref, groupCurrencyRuns, groupPieces, type Piece } from "./richText";
   import { settings } from "./settings.svelte";
   import { sanitizeTextWithEntities } from "./textSanitize";
 
@@ -34,20 +34,42 @@
 
   let revealed = $state<Set<number>>(new Set());
 
+  const INLINE_CURRENCY_STYLES = new Set(["bold", "italic", "underline", "strike", "quote"]);
+
   const blocks = $derived.by(() => {
     const clean = settings.zalgoFilter
       ? sanitizeTextWithEntities(text, entities)
       : { text, entities };
     const cleanText = clean.text;
     const spans: Entity[] = clean.entities.length > 0 ? clean.entities : autoLinkEntities(cleanText);
-    if (spans.length === 0) return groupPieces([{ text: cleanText, styles: new Set(), spoiler: -1 }]);
+    const rawMatches = settings.currencyLensEnabled ? extractCurrencyMatches(cleanText) : [];
+    const currencyMatches = rawMatches.filter((m) => {
+      for (const span of spans) {
+        const spanStart = clampTo(span.offset, cleanText.length);
+        const spanEnd = clampTo(span.offset + span.length, cleanText.length);
+        if (spanEnd <= m.start || spanStart >= m.end) continue;
+        if (span.kind === "quote") {
+          if (spanStart <= m.start && spanEnd >= m.end) continue;
+          return false;
+        }
+        if (!INLINE_CURRENCY_STYLES.has(span.kind)) return false;
+      }
+      return true;
+    });
+    if (spans.length === 0 && currencyMatches.length === 0) {
+      return groupPieces([{ text: cleanText, styles: new Set(), spoiler: -1 }]);
+    }
 
-    // Cut the text at every entity edge, then give each slice the entities
-    // that cover it.
+    // Cut the text at every entity and currency edge, then give each slice
+    // the entities and currency match that cover it.
     const cuts = new Set<number>([0, cleanText.length]);
     for (const span of spans) {
       cuts.add(clampTo(span.offset, cleanText.length));
       cuts.add(clampTo(span.offset + span.length, cleanText.length));
+    }
+    for (const m of currencyMatches) {
+      cuts.add(clampTo(m.start, cleanText.length));
+      cuts.add(clampTo(m.end, cleanText.length));
     }
     const edges = [...cuts].sort((a, b) => a - b);
     const out: Piece[] = [];
@@ -56,7 +78,8 @@
       const end = edges[i + 1];
       if (start === end) continue;
       const slice = cleanText.slice(start, end);
-      const piece: Piece = { text: slice, styles: new Set(), spoiler: -1 };
+      const currency = currencyMatches.find((m) => m.start <= start && m.end >= end);
+      const piece: Piece = { text: slice, styles: new Set(), spoiler: -1, ...(currency ? { currency } : {}) };
       spans.forEach((span, index) => {
         if (span.offset > start || span.offset + span.length < end) return;
         const whole = cleanText.slice(span.offset, span.offset + span.length);
@@ -198,41 +221,35 @@
       }}>{outText}</span
     >
   {:else}
-    {@const prices = settings.currencyLensEnabled ? extractCurrencyMatches(outText) : []}
-    {#if prices.length === 0}
-      {outText}
-    {:else}
-      {@const parts = (() => {
-        const list: { text: string; match?: (typeof prices)[number] }[] = [];
-        let cursor = 0;
-        for (const m of prices) {
-          if (m.start > cursor) list.push({ text: outText.slice(cursor, m.start) });
-          list.push({ text: m.raw, match: m });
-          cursor = m.end;
-        }
-        if (cursor < outText.length) list.push({ text: outText.slice(cursor) });
-        return list;
-      })()}
-      {#each parts as part, idx (idx)}{#if part.match}<button
-            type="button"
-            class="currency-chip"
-            onclick={(event) => {
-              event.stopPropagation();
-              openCurrencyPopover([part.match!], event.currentTarget.getBoundingClientRect(), 0);
-            }}
-          >{part.text}</button>{:else}{part.text}{/if}{/each}
-    {/if}
+    {outText}
   {/if}
+{/snippet}
+
+{#snippet renderPieces(pieces: Piece[])}
+  {#each groupCurrencyRuns(pieces) as run}
+    {#if run.currency}
+      <button
+        type="button"
+        class="currency-chip"
+        onclick={(event) => {
+          event.stopPropagation();
+          openCurrencyPopover([run.currency!], event.currentTarget.getBoundingClientRect(), 0);
+        }}
+      >{#each run.pieces as piece}{@render pieceView(piece)}{/each}</button>
+    {:else}
+      {#each run.pieces as piece}{@render pieceView(piece)}{/each}
+    {/if}
+  {/each}
 {/snippet}
 
 <span class="rich">
   {#each blocks as block}
     {#if block.quote}
       <span class="quote">
-        {#each block.pieces as piece}{@render pieceView(piece)}{/each}
+        {@render renderPieces(block.pieces)}
       </span>
     {:else}
-      {#each block.pieces as piece}{@render pieceView(piece)}{/each}
+      {@render renderPieces(block.pieces)}
     {/if}
   {/each}
 </span>

@@ -182,9 +182,11 @@ pub async fn cached_dialogs(
     window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
 ) -> Result<Vec<DialogRow>, UiError> {
     ensure_main_window(&window)?;
-    chats::cached_dialogs(&tg, slot.as_deref()).await
+    chats::cached_dialogs(&tg, slot.as_deref(), offset, limit).await
 }
 
 #[tauri::command]
