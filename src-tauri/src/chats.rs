@@ -54,14 +54,21 @@ pub struct PeerSummary {
 }
 
 const CACHED_DIALOGS_LIMIT: usize = 250;
+const CACHED_DIALOGS_MAX_LIMIT: usize = 2000;
 
 /// The dialog list as it was last seen, for an instant first paint.
 pub async fn cached_dialogs(
     tg: &Telegram,
     slot: Option<&str>,
+    offset: Option<usize>,
+    limit: Option<usize>,
 ) -> Result<Vec<DialogRow>, UiError> {
     let Handles { db, .. } = crate::actions::handles_for_action(tg, slot).await?;
-    with_db(&db, |conn| cache::load_dialogs_bounded(conn, CACHED_DIALOGS_LIMIT))
+    let page_offset = offset.unwrap_or(0);
+    let page_limit = limit
+        .unwrap_or(CACHED_DIALOGS_LIMIT)
+        .clamp(1, CACHED_DIALOGS_MAX_LIMIT);
+    with_db(&db, |conn| cache::load_dialogs_page(conn, page_offset, page_limit))
 }
 
 /// Whether the map still holds exactly this cursor. A reset/reconnect replaces

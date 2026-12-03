@@ -1426,11 +1426,20 @@ pub fn load_dialogs(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
     stmt.query_map([], map_dialog_row)?.collect()
 }
 
-pub fn load_dialogs_bounded(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<DialogRow>> {
+pub fn load_dialogs_page(
+    conn: &Connection,
+    offset: usize,
+    limit: usize,
+) -> rusqlite::Result<Vec<DialogRow>> {
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {DIALOG_COLUMNS} FROM dialogs ORDER BY position LIMIT ?1"
+        "SELECT {DIALOG_COLUMNS} FROM dialogs ORDER BY position LIMIT ?1 OFFSET ?2"
     ))?;
-    stmt.query_map([limit as i64], map_dialog_row)?.collect()
+    stmt.query_map(params![limit as i64, offset as i64], map_dialog_row)?
+        .collect()
+}
+
+pub fn load_dialogs_bounded(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<DialogRow>> {
+    load_dialogs_page(conn, 0, limit)
 }
 
 /// The locally kept removed chats, in their settled (tail) order. The last
@@ -3096,6 +3105,10 @@ mod tests {
         assert_eq!(bounded.len(), 2);
         assert_eq!(bounded[0].id, 1);
         assert_eq!(bounded[1].id, 2);
+
+        let page2 = load_dialogs_page(&conn, 2, 2).unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].id, 3);
     }
 
     #[test]

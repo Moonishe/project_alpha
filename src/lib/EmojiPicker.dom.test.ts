@@ -246,4 +246,92 @@ describe("EmojiPicker keyboard, search, and focus management", () => {
     itemsSpy.mockRestore();
     gifsSpy.mockRestore();
   });
+
+  it("re-queues missing GIF and sticker previews on tab switch and paginates beyond the first page", async () => {
+    const gifItems = Array.from({ length: 26 }, (_, i) => ({
+      docId: String(900 + i),
+      mimeType: "video/mp4",
+      width: 320,
+      height: 240,
+    }));
+    const stickerItems = Array.from({ length: 35 }, (_, i) => ({
+      docId: String(500 + i),
+      alt: "😺",
+      mimeType: "image/webp",
+      width: 512,
+      height: 512,
+      animated: false,
+      video: false,
+    }));
+    const ipc = await import("./ipc");
+    const setsSpy = vi.spyOn(ipc.api, "stickerSetsList").mockResolvedValue([
+      { id: "10", accessHash: "20", title: "Cats", shortName: "cats", count: 35 },
+    ]);
+    const itemsSpy = vi.spyOn(ipc.api, "stickerSetItems").mockResolvedValue(stickerItems);
+    const gifsSpy = vi.spyOn(ipc.api, "savedGifsList").mockResolvedValue(gifItems);
+
+    let resolveSecondGif!: (url: string) => void;
+    const secondGifPending = new Promise<string>((res) => {
+      resolveSecondGif = res;
+    });
+    const thumbSpy = vi.spyOn(ipc, "pickerMediaThumbUrl").mockImplementation(async (docId) => {
+      if (docId === "901") return secondGifPending;
+      return `asset://thumb/${docId}.webp`;
+    });
+
+    const target = document.createElement("div");
+    document.body.append(target);
+    const comp = mount(EmojiPicker, {
+      target,
+      props: {
+        slot: "1",
+        onpick: vi.fn(),
+        onpicksticker: vi.fn(),
+        onpickgif: vi.fn(),
+        onclose: vi.fn(),
+      },
+    });
+    flushSync();
+    await settle();
+
+    const tabs = [...target.querySelectorAll<HTMLButtonElement>('.picker-mode-bar button[role="tab"]')];
+    // Open GIF tab: loads first 24 items, with 901 still pending.
+    tabs[2].click();
+    await settle();
+    expect(target.querySelectorAll(".gif-cell")).toHaveLength(24);
+    expect(target.querySelector(".picker-more-btn")?.textContent).toContain("Показать ещё (2)");
+
+    // Switch to Stickers tab while 901 is still pending, then resolve 901.
+    tabs[1].click();
+    await settle();
+    expect(target.querySelectorAll(".sticker-cell")).toHaveLength(32);
+    expect(target.querySelector(".picker-more-btn")?.textContent).toContain("Показать ещё (3)");
+
+    resolveSecondGif("asset://thumb/901.webp");
+    await settle();
+
+    // Switch back to GIF tab: 901 must now have its preview (not stuck on GIF badge),
+    // and clicking "Показать ещё" loads the remaining 2 GIFs.
+    tabs[2].click();
+    await settle();
+    const gifImgs = [...target.querySelectorAll<HTMLImageElement>(".gif-cell img")];
+    expect(gifImgs.some((img) => img.getAttribute("src") === "asset://thumb/901.webp")).toBe(true);
+
+    target.querySelector<HTMLButtonElement>(".picker-more-btn")!.click();
+    await settle();
+    expect(target.querySelectorAll(".gif-cell")).toHaveLength(26);
+
+    // Switch back to Stickers and load remaining 3 stickers.
+    tabs[1].click();
+    await settle();
+    target.querySelector<HTMLButtonElement>(".picker-more-btn")!.click();
+    await settle();
+    expect(target.querySelectorAll(".sticker-cell")).toHaveLength(35);
+
+    unmount(comp);
+    setsSpy.mockRestore();
+    itemsSpy.mockRestore();
+    gifsSpy.mockRestore();
+    thumbSpy.mockRestore();
+  });
 });

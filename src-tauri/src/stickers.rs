@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use grammers_client::tl;
@@ -10,10 +11,17 @@ use crate::error::UiError;
 use crate::media;
 use crate::tg::Telegram;
 
-const MAX_PICKER_DOCS: usize = 600;
-const MAX_STICKER_SETS: usize = 60;
-const MAX_STICKERS_PER_SET: usize = 120;
-const MAX_SAVED_GIFS: usize = 80;
+const MAX_PICKER_DOCS: usize = 1200;
+const MAX_PICKER_DOC_SOURCES: usize = 2000;
+const MAX_STICKER_SETS: usize = 500;
+const MAX_STICKERS_PER_SET: usize = 250;
+const MAX_SAVED_GIFS: usize = 500;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PickerDocSource {
+    StickerSet { id: i64, access_hash: i64 },
+    SavedGifs,
+}
 
 #[derive(Clone)]
 struct CachedPickerDoc {
@@ -21,12 +29,24 @@ struct CachedPickerDoc {
     access_hash: i64,
     file_reference: Vec<u8>,
     thumb: Option<media::ImageSource>,
+    source: PickerDocSource,
+    last_used: u64,
 }
 
 static PICKER_DOC_CACHE: OnceLock<Mutex<HashMap<(String, i64), CachedPickerDoc>>> = OnceLock::new();
+static PICKER_DOC_SOURCES: OnceLock<Mutex<HashMap<(String, i64), PickerDocSource>>> = OnceLock::new();
+static PICKER_LRU_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn doc_cache() -> &'static Mutex<HashMap<(String, i64), CachedPickerDoc>> {
     PICKER_DOC_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn doc_sources() -> &'static Mutex<HashMap<(String, i64), PickerDocSource>> {
+    PICKER_DOC_SOURCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_lru_seq() -> u64 {
+    PICKER_LRU_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 pub fn clear_picker_cache() {
@@ -39,21 +59,64 @@ pub fn clear_picker_cache() {
     }
 }
 
-fn cache_picker_doc(slot: &str, doc: &tl::types::Document) {
+fn cache_picker_doc(slot: &str, doc: &tl::types::Document, source: PickerDocSource) {
+    let key = (slot.to_owned(), doc.id);
+    if let Ok(mut sources) = doc_sources().lock() {
+        if sources.len() >= MAX_PICKER_DOC_SOURCES && !sources.contains_key(&key) {
+            let drop_keys: Vec<(String, i64)> =
+                sources.keys().take(MAX_PICKER_DOC_SOURCES / 4).cloned().collect();
+            for k in drop_keys {
+                sources.remove(&k);
+            }
+        }
+        sources.insert(key.clone(), source.clone());
+    }
     let entry = CachedPickerDoc {
         id: doc.id,
         access_hash: doc.access_hash,
         file_reference: doc.file_reference.clone(),
         thumb: media::document_thumb(doc),
+        source,
+        last_used: next_lru_seq(),
     };
     if let Ok(mut guard) = doc_cache().lock() {
-        if guard.len() >= MAX_PICKER_DOCS {
-            let keys: Vec<(String, i64)> = guard.keys().take(MAX_PICKER_DOCS / 2).cloned().collect();
-            for k in keys {
+        if guard.len() >= MAX_PICKER_DOCS && !guard.contains_key(&key) {
+            let mut by_age: Vec<((String, i64), u64)> =
+                guard.iter().map(|(k, v)| (k.clone(), v.last_used)).collect();
+            by_age.sort_unstable_by_key(|(_, ts)| *ts);
+            for (k, _) in by_age.into_iter().take(MAX_PICKER_DOCS / 2) {
                 guard.remove(&k);
             }
         }
-        guard.insert((slot.to_owned(), doc.id), entry);
+        guard.insert(key, entry);
+    }
+}
+
+fn is_file_reference_error(err: &UiError) -> bool {
+    matches!(
+        err.code.as_str(),
+        "FILE_REFERENCE_EXPIRED" | "FILE_REFERENCE_INVALID" | "FILE_REFERENCE_EMPTY"
+    ) || (err.code.starts_with("FILE_REFERENCE_") && err.code.ends_with("_EXPIRED"))
+}
+
+async fn with_picker_ref_retry<S, T, Op, Ref, OpFut, RefFut>(
+    initial: S,
+    op: Op,
+    refresh: Ref,
+) -> Result<T, UiError>
+where
+    Op: Fn(S) -> OpFut,
+    Ref: FnOnce() -> RefFut,
+    OpFut: std::future::Future<Output = Result<T, UiError>>,
+    RefFut: std::future::Future<Output = Result<Option<S>, UiError>>,
+{
+    match op(initial).await {
+        Ok(value) => Ok(value),
+        Err(first) if is_file_reference_error(&first) => match refresh().await? {
+            Some(fresh) => op(fresh).await,
+            None => Err(first),
+        },
+        Err(err) => Err(err),
     }
 }
 
@@ -207,12 +270,16 @@ pub async fn sticker_set_items(
     let tl::enums::messages::StickerSet::Set(set) = res else {
         return Ok(Vec::new());
     };
+    let source = PickerDocSource::StickerSet {
+        id,
+        access_hash: hash,
+    };
     let mut out = Vec::new();
     for doc_enum in set.documents.into_iter().take(MAX_STICKERS_PER_SET) {
         let tl::enums::Document::Document(doc) = doc_enum else {
             continue;
         };
-        cache_picker_doc(&handles.slot, &doc);
+        cache_picker_doc(&handles.slot, &doc, source.clone());
         out.push(map_sticker_doc(&doc));
     }
     Ok(out)
@@ -238,10 +305,93 @@ pub async fn saved_gifs_list(
         let tl::enums::Document::Document(doc) = doc_enum else {
             continue;
         };
-        cache_picker_doc(&handles.slot, &doc);
+        cache_picker_doc(&handles.slot, &doc, PickerDocSource::SavedGifs);
         out.push(map_gif_doc(&doc));
     }
     Ok(out)
+}
+
+async fn refresh_picker_doc(
+    handles: &crate::tg::Handles,
+    source: &PickerDocSource,
+    target_id: i64,
+) -> Result<Option<CachedPickerDoc>, UiError> {
+    let mut found = None;
+    match source {
+        PickerDocSource::StickerSet { id, access_hash } => {
+            let res = handles
+                .client
+                .invoke(&tl::functions::messages::GetStickerSet {
+                    stickerset: tl::types::InputStickerSetId {
+                        id: *id,
+                        access_hash: *access_hash,
+                    }
+                    .into(),
+                    hash: 0,
+                })
+                .await?;
+            if let tl::enums::messages::StickerSet::Set(set) = res {
+                for doc_enum in set.documents {
+                    let tl::enums::Document::Document(doc) = doc_enum else {
+                        continue;
+                    };
+                    let doc_id = doc.id;
+                    cache_picker_doc(&handles.slot, &doc, source.clone());
+                    if doc_id == target_id {
+                        found = doc_cache()
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.get(&(handles.slot.clone(), doc_id)).cloned());
+                    }
+                }
+            }
+        }
+        PickerDocSource::SavedGifs => {
+            let res = handles
+                .client
+                .invoke(&tl::functions::messages::GetSavedGifs { hash: 0 })
+                .await?;
+            if let tl::enums::messages::SavedGifs::Gifs(gifs) = res {
+                for doc_enum in gifs.gifs {
+                    let tl::enums::Document::Document(doc) = doc_enum else {
+                        continue;
+                    };
+                    let doc_id = doc.id;
+                    cache_picker_doc(&handles.slot, &doc, PickerDocSource::SavedGifs);
+                    if doc_id == target_id {
+                        found = doc_cache()
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.get(&(handles.slot.clone(), doc_id)).cloned());
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+async fn resolve_picker_doc(
+    handles: &crate::tg::Handles,
+    doc_id: i64,
+) -> Result<CachedPickerDoc, UiError> {
+    let key = (handles.slot.clone(), doc_id);
+    if let Ok(mut guard) = doc_cache().lock() {
+        if let Some(entry) = guard.get_mut(&key) {
+            entry.last_used = next_lru_seq();
+            return Ok(entry.clone());
+        }
+    }
+    let known_source = doc_sources()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&key).cloned());
+    if let Some(source) = known_source {
+        if let Some(refreshed) = refresh_picker_doc(handles, &source, doc_id).await? {
+            return Ok(refreshed);
+        }
+    }
+    Err(UiError::new("NOT_FOUND", "sticker/gif metadata expired"))
 }
 
 #[tauri::command]
@@ -257,19 +407,31 @@ pub async fn picker_media_thumb(
         .parse()
         .map_err(|_| UiError::new("INVALID_DOC", "invalid document id"))?;
     let handles = tg.handles_for(&slot).await?;
-    let cached = doc_cache()
-        .lock()
-        .ok()
-        .and_then(|g| g.get(&(handles.slot.clone(), id)).cloned())
-        .ok_or_else(|| UiError::new("NOT_FOUND", "sticker/gif metadata expired"))?;
-    let Some(thumb) = cached.thumb else {
+    let cached = resolve_picker_doc(&handles, id).await?;
+    let Some(initial_thumb) = cached.thumb.as_ref() else {
         return Ok(None);
     };
     let dir = tg.cache_dir_for(&handles.slot).join("picker");
-    let path = dir.join(format!("{id}.{}", thumb.ext));
+    let path = dir.join(format!("{id}.{}", initial_thumb.ext));
     if !path.exists() {
         let _ = std::fs::create_dir_all(&dir);
-        media::fetch(&handles.client, &thumb, &path).await?;
+        let source = cached.source.clone();
+        let client = handles.client.clone();
+        let path_ref = &path;
+        with_picker_ref_retry(
+            cached,
+            |doc| {
+                let client = client.clone();
+                async move {
+                    let Some(thumb) = doc.thumb else {
+                        return Ok(());
+                    };
+                    media::fetch(&client, &thumb, path_ref).await
+                }
+            },
+            || refresh_picker_doc(&handles, &source, id),
+        )
+        .await?;
     }
     Ok(Some(path.to_string_lossy().into_owned()))
 }
@@ -290,48 +452,58 @@ pub async fn send_saved_document(
         .parse()
         .map_err(|_| UiError::new("INVALID_DOC", "invalid document id"))?;
     let handles = tg.handles_for(&slot).await?;
-    let cached = doc_cache()
-        .lock()
-        .ok()
-        .and_then(|g| g.get(&(handles.slot.clone(), id)).cloned())
-        .ok_or_else(|| UiError::new("NOT_FOUND", "sticker/gif metadata expired"))?;
+    let cached = resolve_picker_doc(&handles, id).await?;
     let peer = crate::chats::resolve_peer(&handles, peer_id).await?;
-    let request = tl::functions::messages::SendMedia {
-        silent: false,
-        background: false,
-        clear_draft: false,
-        peer: (&peer).into(),
-        reply_to: crate::forum::topic_reply_to(topic_id, reply_to),
-        media: tl::enums::InputMedia::Document(tl::types::InputMediaDocument {
-            spoiler: false,
-            id: tl::types::InputDocument {
-                id: cached.id,
-                access_hash: cached.access_hash,
-                file_reference: cached.file_reference,
+    let source = cached.source.clone();
+    let client = handles.client.clone();
+    with_picker_ref_retry(
+        cached,
+        |doc| {
+            let client = client.clone();
+            let peer_ref = &peer;
+            async move {
+                let request = tl::functions::messages::SendMedia {
+                    silent: false,
+                    background: false,
+                    clear_draft: false,
+                    peer: peer_ref.into(),
+                    reply_to: crate::forum::topic_reply_to(topic_id, reply_to),
+                    media: tl::enums::InputMedia::Document(tl::types::InputMediaDocument {
+                        spoiler: false,
+                        id: tl::types::InputDocument {
+                            id: doc.id,
+                            access_hash: doc.access_hash,
+                            file_reference: doc.file_reference,
+                        }
+                        .into(),
+                        video_cover: None,
+                        video_timestamp: None,
+                        ttl_seconds: None,
+                        query: None,
+                    }),
+                    message: String::new(),
+                    random_id: generate_random_ids(1)[0],
+                    reply_markup: None,
+                    entities: None,
+                    schedule_date: None,
+                    schedule_repeat_period: None,
+                    send_as: None,
+                    noforwards: false,
+                    update_stickersets_order: false,
+                    invert_media: false,
+                    quick_reply_shortcut: None,
+                    effect: None,
+                    allow_paid_floodskip: false,
+                    allow_paid_stars: None,
+                    suggested_post: None,
+                };
+                client.invoke(&request).await?;
+                Ok(())
             }
-            .into(),
-            video_cover: None,
-            video_timestamp: None,
-            ttl_seconds: None,
-            query: None,
-        }),
-        message: String::new(),
-        random_id: generate_random_ids(1)[0],
-        reply_markup: None,
-        entities: None,
-        schedule_date: None,
-        schedule_repeat_period: None,
-        send_as: None,
-        noforwards: false,
-        update_stickersets_order: false,
-        invert_media: false,
-        quick_reply_shortcut: None,
-        effect: None,
-        allow_paid_floodskip: false,
-        allow_paid_stars: None,
-        suggested_post: None,
-    };
-    handles.client.invoke(&request).await?;
+        },
+        || refresh_picker_doc(&handles, &source, id),
+    )
+    .await?;
     Ok(())
 }
 
@@ -376,9 +548,90 @@ mod tests {
         assert_eq!(gif.doc_id, "20");
         assert_eq!(gif.width, 512);
 
-        cache_picker_doc("slot-test", &sample_doc(30, "image/webp"));
+        cache_picker_doc("slot-test", &sample_doc(30, "image/webp"), PickerDocSource::SavedGifs);
         assert!(doc_cache().lock().unwrap().contains_key(&("slot-test".to_owned(), 30)));
         clear_picker_cache();
         assert!(doc_cache().lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recognizes_file_reference_errors() {
+        assert!(is_file_reference_error(&UiError::new("FILE_REFERENCE_EXPIRED", "expired")));
+        assert!(is_file_reference_error(&UiError::new("FILE_REFERENCE_INVALID", "invalid")));
+        assert!(is_file_reference_error(&UiError::new("FILE_REFERENCE_EMPTY", "empty")));
+        assert!(is_file_reference_error(&UiError::new("FILE_REFERENCE_0_EXPIRED", "indexed")));
+        assert!(!is_file_reference_error(&UiError::new("NETWORK", "offline")));
+    }
+
+    #[tokio::test]
+    async fn with_picker_ref_retry_refreshes_once_on_expired_reference() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let out = with_picker_ref_retry(
+            vec![1u8],
+            |ref_bytes| {
+                let attempts = Arc::clone(&attempts);
+                async move {
+                    attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                    if ref_bytes == vec![1u8] {
+                        Err(UiError::new("FILE_REFERENCE_EXPIRED", "expired"))
+                    } else {
+                        Ok(ref_bytes)
+                    }
+                }
+            },
+            || {
+                let refreshes = Arc::clone(&refreshes);
+                async move {
+                    refreshes.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(Some(vec![2u8]))
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out, vec![2u8]);
+        assert_eq!(attempts.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(refreshes.load(AtomicOrdering::SeqCst), 1);
+
+        // Second expiry after refresh must fail without infinite retry.
+        let second_attempts = Arc::new(AtomicUsize::new(0));
+        let err = with_picker_ref_retry(
+            vec![1u8],
+            |_| {
+                let second_attempts = Arc::clone(&second_attempts);
+                async move {
+                    second_attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                    Err::<(), _>(UiError::new("FILE_REFERENCE_EXPIRED", "still expired"))
+                }
+            },
+            || async { Ok(Some(vec![2u8])) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "FILE_REFERENCE_EXPIRED");
+        assert_eq!(second_attempts.load(AtomicOrdering::SeqCst), 2);
+
+        // Unrelated errors must not trigger a refresh.
+        let other_refreshes = Arc::new(AtomicUsize::new(0));
+        let other_err = with_picker_ref_retry(
+            vec![1u8],
+            |_| async { Err::<(), _>(UiError::new("NETWORK", "down")) },
+            || {
+                let other_refreshes = Arc::clone(&other_refreshes);
+                async move {
+                    other_refreshes.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(Some(vec![2u8]))
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(other_err.code, "NETWORK");
+        assert_eq!(other_refreshes.load(AtomicOrdering::SeqCst), 0);
     }
 }

@@ -16,7 +16,12 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
 }));
 
-import { avatarUrl, forgetMediaUrls, messageFileUrl } from "./ipc";
+import { avatarUrl, forgetMediaUrls, messageFileUrl, pickerMediaThumbUrl } from "./ipc";
+import {
+  beginMessageCacheEviction,
+  clearEvictedMediaCache,
+  messageCacheState,
+} from "./messageMediaCache.svelte";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -76,5 +81,40 @@ describe("media cache generations", () => {
     await expect(oldUrl).resolves.toBe("old.mp4");
     await expect(freshUrl).resolves.toBe("fresh.mp4");
     expect(oldBytes).toEqual([]);
+  });
+
+  it("an old pickerMediaThumbUrl failure cannot evict a newer replacement promise", async () => {
+    const old = deferred<string | null>();
+    tauri.invoke
+      .mockImplementationOnce(() => old.promise)
+      .mockResolvedValueOnce("new-thumb.webp");
+
+    const oldThumb = pickerMediaThumbUrl("42", "111");
+    forgetMediaUrls("111");
+    const newThumb = pickerMediaThumbUrl("42", "111");
+
+    old.reject(new Error("old thumb failed"));
+    await expect(oldThumb).resolves.toBeNull();
+    await expect(newThumb).resolves.toBe("new-thumb.webp");
+    await expect(pickerMediaThumbUrl("42", "111")).resolves.toBe("new-thumb.webp");
+    expect(tauri.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("forgetMediaUrls preserves manual per-message cache evictions across account switches", () => {
+    clearEvictedMediaCache();
+    const finishA = beginMessageCacheEviction("slot-a", 10, [100]);
+    const finishB = beginMessageCacheEviction("slot-b", 20, [200]);
+    finishA?.([100]);
+    finishB?.([200]);
+
+    forgetMediaUrls();
+    forgetMediaUrls("slot-a");
+    expect(messageCacheState("slot-a", 10, 100)).toBe("evicted");
+    expect(messageCacheState("slot-b", 20, 200)).toBe("evicted");
+
+    clearEvictedMediaCache("slot-a");
+    expect(messageCacheState("slot-a", 10, 100)).toBeNull();
+    expect(messageCacheState("slot-b", 20, 200)).toBe("evicted");
+    clearEvictedMediaCache();
   });
 });
