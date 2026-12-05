@@ -1252,20 +1252,136 @@ mod tests {
         let settings = Settings::new(dir("defaults"));
         let fresh = settings.get();
         assert!(settings.network_allowed(), "a missing file is a normal first run");
-        assert!(!fresh.ghost_read);
-        assert!(!fresh.ghost_typing);
-        assert!(!fresh.ghost_online);
-        assert!(!fresh.save_deleted);
-        assert!(!fresh.save_ttl);
-        assert!(!fresh.cache_removed_chats);
-        assert!(!fresh.unlimited_pins);
-        assert!(!fresh.lazy_accounts, "lazy accounts are opt-in: off keeps every account live");
-        assert!(fresh.strip_tracking_on_open);
-        assert!(fresh.strip_tracking_on_paste);
-        assert!(fresh.date_of_forwarded_msg);
-        assert!(fresh.show_results_before_voting);
-        assert!(fresh.show_seconds);
-        assert_eq!(fresh.proxy_url, "");
+        // Exhaustive destructure (no `..`): adding any new AppSettings field
+        // forces an explicit default posture decision here at compile time.
+        let AppSettings {
+            ghost_read,
+            ghost_typing,
+            ghost_online,
+            mark_read_after_send,
+            account_privacy,
+            save_deleted,
+            save_ttl,
+            cache_removed_chats,
+            strip_tracking_on_open,
+            strip_tracking_on_paste,
+            date_of_forwarded_msg,
+            show_results_before_voting,
+            unlimited_pins,
+            shred_before_delete,
+            lazy_accounts,
+            show_seconds,
+            hide_blocked_messages,
+            hide_blocked_replies,
+            proxy_url,
+            device_model,
+            system_version,
+            app_version,
+            download_boost,
+            capture_protection,
+            block_dangerous_auto_download,
+            block_archive_auto_download,
+            tg_ws_proxy_enabled,
+            tg_ws_proxy_dc_map,
+            proxies,
+            active_proxy_id,
+            proxy_enabled,
+            proxy_rotation_enabled,
+            proxy_rotation_timeout_sec,
+            bypass_proxy_on_vpn,
+            ip_strategy,
+            doh_provider,
+            custom_doh_url,
+            proxy_subscriptions,
+            media_route_mode,
+            media_proxy_id,
+            translation_provider,
+            translation_target_lang,
+            translation_keep_markdown,
+            translation_deepl_key,
+            llm_provider,
+            llm_base_url,
+            llm_model,
+            llm_api_keys,
+            llm_system_prompt,
+            llm_temperature_tenths,
+            auto_translate_chats,
+            auto_translate_chats_by_slot,
+            spoiler_chats_by_slot,
+            disable_link_previews,
+            ask_before_sending_sticker,
+            ask_before_sending_gif,
+            voice_noise_suppression,
+            voice_echo_cancellation,
+            voice_auto_gain,
+            voice_bitrate_kbps,
+        } = fresh;
+
+        // Privacy / opt-in / network-override flags default OFF.
+        assert!(!ghost_read);
+        assert!(!ghost_typing);
+        assert!(!ghost_online);
+        assert!(!mark_read_after_send);
+        assert!(account_privacy.is_empty());
+        assert!(!save_deleted);
+        assert!(!save_ttl);
+        assert!(!cache_removed_chats);
+        assert!(!unlimited_pins);
+        assert!(!shred_before_delete);
+        assert!(!lazy_accounts, "lazy accounts are opt-in: off keeps every account live");
+        assert!(!hide_blocked_messages);
+        assert!(!hide_blocked_replies);
+        assert!(!block_archive_auto_download);
+        assert!(!tg_ws_proxy_enabled);
+        assert!(!proxy_enabled);
+        assert!(!proxy_rotation_enabled);
+        assert!(!bypass_proxy_on_vpn);
+        assert!(!disable_link_previews);
+        assert!(!ask_before_sending_sticker);
+        assert!(!ask_before_sending_gif);
+        assert_eq!(capture_protection, 0);
+
+        // Display, safety, and voice-DSP conveniences default ON.
+        assert!(strip_tracking_on_open);
+        assert!(strip_tracking_on_paste);
+        assert!(date_of_forwarded_msg);
+        assert!(show_results_before_voting);
+        assert!(show_seconds);
+        assert!(block_dangerous_auto_download);
+        assert!(translation_keep_markdown);
+        assert!(voice_noise_suppression);
+        assert!(voice_echo_cancellation);
+        assert!(voice_auto_gain);
+
+        // Clean initial strings/collections/bounds.
+        assert_eq!(proxy_url, "");
+        assert_eq!(device_model, "");
+        assert_eq!(system_version, "");
+        assert_eq!(app_version, "");
+        assert_eq!(download_boost, 0);
+        assert_eq!(tg_ws_proxy_dc_map, "");
+        assert!(proxies.is_empty());
+        assert!(active_proxy_id.is_none());
+        assert!(proxy_rotation_timeout_sec >= 5);
+        assert_eq!(ip_strategy, 0);
+        assert_eq!(doh_provider, 0);
+        assert_eq!(custom_doh_url, "");
+        assert!(proxy_subscriptions.is_empty());
+        assert_eq!(media_route_mode, "same");
+        assert!(media_proxy_id.is_none());
+        assert_eq!(translation_provider, "google");
+        assert!(!translation_target_lang.is_empty());
+        assert_eq!(translation_deepl_key, "");
+        assert!(!llm_provider.is_empty());
+        assert_eq!(llm_base_url, "");
+        assert_eq!(llm_model, "");
+        assert_eq!(llm_api_keys, "");
+        assert_eq!(llm_system_prompt, "");
+        assert!(llm_temperature_tenths <= 20);
+        assert!(auto_translate_chats.is_empty());
+        assert!(auto_translate_chats_by_slot.is_empty());
+        assert!(spoiler_chats_by_slot.is_empty());
+        assert_eq!(voice_bitrate_kbps, 32);
     }
 
     #[test]
