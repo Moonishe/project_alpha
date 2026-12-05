@@ -1,8 +1,5 @@
 use std::path::Path;
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Mutex;
 use windows::{
     Win32::{
         Foundation::{HWND, PROPERTYKEY},
@@ -94,7 +91,8 @@ pub fn set_capture_protection(hwnd: HWND, mode: u8) -> Result<()> {
     let affinity = match mode {
         1 => WDA_MONITOR,
         2 => WDA_EXCLUDEFROMCAPTURE,
-        _ => WDA_NONE,
+        0 => WDA_NONE,
+        _ => return Err(windows::Win32::Foundation::E_INVALIDARG.into()),
     };
     let res = unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
     if res.is_err() && mode == 2 {
@@ -103,9 +101,12 @@ pub fn set_capture_protection(hwnd: HWND, mode: u8) -> Result<()> {
     res
 }
 
-static RECORDING_MUTE_LOCK: Mutex<()> = Mutex::new(());
-static RECORDING_MUTE_APPLIED: AtomicBool = AtomicBool::new(false);
-static SYSTEM_WAS_MUTED: AtomicBool = AtomicBool::new(false);
+struct RecordingMute {
+    endpoint: Vec<u16>, // NUL-terminated, as required by GetDevice.
+    was_muted: bool,
+}
+
+static RECORDING_MUTE_LOCK: Mutex<Option<RecordingMute>> = Mutex::new(None);
 
 pub(crate) fn compute_mute_transition(
     already_applied: bool,
@@ -134,12 +135,15 @@ pub(crate) fn compute_mute_transition(
 }
 
 pub fn set_recording_system_mute(muted: bool) {
-    let Ok(_guard) = RECORDING_MUTE_LOCK.lock() else {
+    let Ok(mut recording) = RECORDING_MUTE_LOCK.lock() else {
         return;
     };
-    let already_applied = RECORDING_MUTE_APPLIED.load(Ordering::SeqCst);
-    let system_was_muted = SYSTEM_WAS_MUTED.load(Ordering::SeqCst);
-    if !muted && !already_applied {
+    if muted == recording.is_some() {
+        return;
+    }
+    if !muted && recording.as_ref().is_some_and(|r| r.was_muted) {
+        // We never changed this endpoint; there is nothing to restore.
+        *recording = None;
         return;
     }
 
@@ -154,27 +158,65 @@ pub fn set_recording_system_mute(muted: bool) {
     }
     let _com = ComGuard(com_hr.is_ok());
 
+    let keep_record_on_error = !muted && recording.as_ref().is_some_and(|r| !r.was_muted);
     let Ok(enumerator) = (unsafe {
         CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
     }) else {
+        if !muted && !keep_record_on_error {
+            *recording = None;
+        }
         return;
     };
-    let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }) else {
+    let device = match recording.as_ref() {
+        Some(r) => unsafe {
+            enumerator.GetDevice(windows::core::PCWSTR(r.endpoint.as_ptr()))
+        },
+        None => unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) },
+    };
+    let Ok(device) = device else {
+        if !muted && !keep_record_on_error {
+            *recording = None;
+        }
         return;
     };
     let Ok(volume) = (unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }) else {
+        if !muted && !keep_record_on_error {
+            *recording = None;
+        }
         return;
     };
-    let current_hw_muted = unsafe { volume.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
-    let (next_applied, next_was_muted, action) =
-        compute_mute_transition(already_applied, system_was_muted, current_hw_muted, muted);
-    if let Some(target_mute) = action {
-        if unsafe { volume.SetMute(target_mute, std::ptr::null()) }.is_err() {
+    let Ok(current) = (unsafe { volume.GetMute() }) else {
+        if !muted && !keep_record_on_error {
+            *recording = None;
+        }
+        return;
+    };
+    let current = current.as_bool();
+    let (_, was_muted, action) = compute_mute_transition(
+        recording.is_some(), recording.as_ref().is_some_and(|r| r.was_muted),
+        current, muted,
+    );
+    let next = if muted {
+        let Ok(id) = (unsafe { device.GetId() }) else { return };
+        if id.is_null() {
+            return;
+        }
+        // Copy before freeing; retain the opaque UTF-16 units without transcoding.
+        let mut endpoint = unsafe { id.as_wide() }.to_vec();
+        unsafe {
+            windows::Win32::System::Com::CoTaskMemFree(Some(id.0.cast()));
+        }
+        endpoint.push(0);
+        Some(RecordingMute { endpoint, was_muted })
+    } else {
+        None
+    };
+    if let Some(target) = action.filter(|&target| target != current) {
+        if unsafe { volume.SetMute(target, std::ptr::null()) }.is_err() {
             return;
         }
     }
-    RECORDING_MUTE_APPLIED.store(next_applied, Ordering::SeqCst);
-    SYSTEM_WAS_MUTED.store(next_was_muted, Ordering::SeqCst);
+    *recording = next;
 }
 
 #[cfg(test)]

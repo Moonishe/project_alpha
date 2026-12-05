@@ -68,11 +68,21 @@ pub fn text(message: &Message) -> Option<String> {
                 (false, true) => "Исходящий звонок",
                 (false, false) => "Входящий звонок",
             };
+            use grammers_client::tl::enums::PhoneCallDiscardReason as Reason;
+            let outcome = match a.reason.as_ref() {
+                Some(Reason::Missed) if you => Some("нет ответа"),
+                Some(Reason::Missed) => Some("пропущен"),
+                Some(Reason::Busy) => Some("занято"),
+                Some(Reason::Disconnect) => Some("соединение прервано"),
+                Some(Reason::Hangup) if a.duration.unwrap_or(0) == 0 => Some("завершён"),
+                _ => None,
+            };
+            let label = outcome.map_or_else(|| kind.to_owned(), |s| format!("{kind} · {s}"));
             match a.duration {
                 Some(seconds) if seconds > 0 => {
-                    format!("{kind} · {}:{:02}", seconds / 60, seconds % 60)
+                    format!("{label} · {}:{:02}", seconds / 60, seconds % 60)
                 }
-                _ => kind.to_owned(),
+                _ => label,
             }
         }
         Action::ContactSignUp => who("теперь в Telegram", "теперь в Telegram"),

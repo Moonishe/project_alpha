@@ -24,17 +24,33 @@
   });
   const hashValid = $derived(/^[0-9a-fA-F]{32}$/.test(apiHash.trim()));
 
+  let alive = true;
+  $effect(() => () => {
+    alive = false;
+  });
+
+  $effect(() => {
+    void apiId;
+    void apiHash;
+    error = "";
+  });
+
   async function submit(event: SubmitEvent) {
     event.preventDefault();
     if (busy || !idValid || !hashValid) return;
     busy = true;
     error = "";
     try {
-      onstate(await api.saveKeys(Number(apiId.trim()), apiHash.trim()));
+      const next = await api.saveKeys(Number(apiId.trim()), apiHash.trim());
+      if (!alive) return;
+      apiId = "";
+      apiHash = "";
+      showHash = false;
+      onstate(next);
     } catch (err) {
-      error = describeError(err);
+      if (alive) error = describeError(err);
     } finally {
-      busy = false;
+      if (alive) busy = false;
     }
   }
 </script>

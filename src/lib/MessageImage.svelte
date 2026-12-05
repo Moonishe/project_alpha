@@ -148,7 +148,7 @@
   });
 
   $effect(() => {
-    const activeSlot = slot;
+    const activeSlot = cacheSlot;
     return subscribeMediaInvalidation((invSlot) => {
       if (invSlot === null || invSlot === activeSlot) {
         releaseSrc();

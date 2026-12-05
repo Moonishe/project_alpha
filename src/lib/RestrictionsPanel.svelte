@@ -53,7 +53,7 @@
     } catch (reason) {
       if (current()) error = describeError(reason);
     } finally {
-      if (current()) loading = false;
+      loading = false;
     }
   }
 
@@ -107,14 +107,14 @@
     border: 0; border-radius: inherit; background: transparent; color: var(--text);
     text-align: left; cursor: pointer; font: inherit;
   }
-  .toggle:hover { background: var(--bg-hover); }
+  .toggle:hover { background: color-mix(in srgb, var(--text) 7%, transparent); }
   small { margin-inline-start: auto; }
-  .content { padding: 2px 12px 12px; color: var(--text-dim); font-size: 13px; }
+  .content { padding: 2px 12px 12px; color: var(--text-dim); font-size: calc(13px * var(--text-scale, var(--scale, 1))); }
   p, ul { margin: 0; }
   ul { list-style: none; padding: 0; }
   li { padding: 8px 0; overflow-wrap: anywhere; }
   li + li { border-top: 1px solid color-mix(in srgb, currentColor 16%, transparent); }
   strong { display: block; color: var(--text); }
-  .more { margin-top: 6px; border: 0; padding: 4px 0; background: none; color: var(--accent); cursor: pointer; }
+  .more { margin-top: 6px; border: 0; padding: 6px 10px; border-radius: 8px; background: none; color: var(--accent); cursor: pointer; }
   .error { color: var(--danger); }
 </style>

@@ -38,7 +38,7 @@ pub(crate) fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Op
     let mut found = None;
     for ext in FILE_EXTS {
         let path = cache_dir.join("files").join(format!("{stem}.{ext}"));
-        if path.is_file() {
+        if preserved_file(&path) {
             found = Some((path, ext));
             break;
         }
@@ -46,7 +46,7 @@ pub(crate) fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Op
     if found.is_none() {
         for ext in THUMB_EXTS {
             let path = cache_dir.join("messages").join(format!("{stem}.{ext}"));
-            if path.is_file() {
+            if preserved_file(&path) {
                 found = Some((path, ext));
                 break;
             }
@@ -54,7 +54,7 @@ pub(crate) fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Op
     }
     let (source, ext) = found?;
     let target = target_path(cache_dir, peer_id, id, ext);
-    if target.is_file() {
+    if preserved_file(&target) {
         // Preserved on an earlier pass: no second copy of the same bytes.
         return Some(target);
     }
@@ -64,19 +64,121 @@ pub(crate) fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Op
     // a hard link is O(1), costs no extra disk space, and is atomic per call.
     // On NTFS removing the cache original later leaves this link's data alive
     // in deleted_media/, which is exactly the anti-delete guarantee.
-    if std::fs::hard_link(&source, &target).is_ok() {
-        return Some(target);
+    match std::fs::hard_link(&source, &target) {
+        Ok(()) => {
+            if preserved_file(&target) {
+                return Some(target);
+            }
+            let _ = std::fs::remove_file(&target);
+            return None;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return preserved_file(&target).then_some(target);
+        }
+        Err(_) => {}
     }
     // Fallback when linking fails (cross-device, an unsupported filesystem, or
-    // the target appeared in a concurrent race): the original copy+rename. A
-    // partial copy must never be served as a preserved attachment. Unique per
-    // attempt so two concurrent preserves of the same id cannot collide.
+    // the target appeared in a concurrent race): copy into an exclusively
+    // created partial file and publish without clobbering a concurrent winner.
     let partial = media::unique_partial(&target);
-    if std::fs::copy(&source, &partial).is_err() || std::fs::rename(&partial, &target).is_err() {
+    let mut src_file = std::fs::File::open(&source).ok()?;
+    let mut dst_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)
+        .ok()?;
+    if std::io::copy(&mut src_file, &mut dst_file).is_err() {
+        drop(dst_file);
+        let _ = std::fs::remove_file(&partial);
+        return None;
+    }
+    drop(dst_file);
+    if publish_noclobber(&partial, &target).is_err() {
         let _ = std::fs::remove_file(&partial);
         return None;
     }
     Some(target)
+}
+
+fn preserved_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && !crate::tg::is_link(&meta))
+}
+
+fn publish_noclobber(partial: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(partial, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(partial);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && preserved_file(target) => {
+            let _ = std::fs::remove_file(partial);
+            Ok(())
+        }
+        Err(_) if !preserved_file(target) => std::fs::rename(partial, target),
+        Err(err) => Err(err),
+    }
+}
+
+fn preserve_non_ephemeral(
+    db: &Db,
+    peer_id: i64,
+    id: i32,
+    publish: impl FnOnce() -> Result<Option<PathBuf>, UiError>,
+) -> Result<Option<PathBuf>, UiError> {
+    use rusqlite::OptionalExtension as _;
+
+    // Phase 1: fast eligibility check without holding a write transaction across file I/O.
+    let eligible: bool = {
+        let conn = db.lock().map_err(UiError::internal)?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages
+             WHERE peer_id = ?1 AND id = ?2 AND ephemeral = 0 AND media_path IS NULL)",
+            params![peer_id, id],
+            |row| row.get(0),
+        )?
+    };
+    if !eligible {
+        return Ok(None);
+    }
+
+    // Phase 2: publish/copy media with no SQLite lock held.
+    let Some(path) = publish()? else {
+        return Ok(None);
+    };
+
+    // Phase 3: guarded UPDATE re-checks eligibility atomically.
+    let path_str = path.to_string_lossy().into_owned();
+    let conn = db.lock().map_err(UiError::internal)?;
+    let changed = conn.execute(
+        "UPDATE messages SET media_path = ?1
+         WHERE peer_id = ?2 AND id = ?3 AND ephemeral = 0 AND media_path IS NULL",
+        params![path_str, peer_id, id],
+    )?;
+    if changed == 1 {
+        return Ok(Some(path));
+    }
+    let current: Option<Option<String>> = conn
+        .query_row(
+            "SELECT media_path FROM messages WHERE peer_id = ?1 AND id = ?2",
+            params![peer_id, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match current {
+        Some(Some(recorded)) if recorded == path_str => Ok(None),
+        Some(_) => {
+            let _ = std::fs::remove_file(&path);
+            Ok(None)
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+            Err(UiError::new(
+                "MEDIA_ROW_MISSING",
+                "the message row is gone; cannot record preserved media",
+            ))
+        }
+    }
 }
 
 /// Records the preserved file's path on the cached message row. The UI
@@ -181,12 +283,11 @@ fn preserve_cached_candidates(
 
     let mut result = LocalPreservation { preserved: Vec::new(), misses: Vec::new() };
     for id in candidates {
-        let Some(path) = preserve_from_cache(cache_dir, peer_id, id) else {
-            result.misses.push(id);
-            continue;
-        };
-        match mark_preserved(db, &path, peer_id, id) {
-            Ok(()) => result.preserved.push(PreservedMedia { peer_id, id, path }),
+        match preserve_non_ephemeral(db, peer_id, id, || {
+            Ok(preserve_from_cache(cache_dir, peer_id, id))
+        }) {
+            Ok(Some(path)) => result.preserved.push(PreservedMedia { peer_id, id, path }),
+            Ok(None) => result.misses.push(id),
             Err(err) => tracing::warn!(
                 "deleted media DB mark failed for {peer_id}/{id}: {} ({})",
                 err.message, err.code
@@ -351,6 +452,29 @@ fn preservation_ext(media: &grammers_client::media::Media) -> Option<String> {
     }
 }
 
+fn eligible_ext(
+    message: &grammers_client::message::Message,
+    block_dangerous: bool,
+    block_archives: bool,
+) -> Option<String> {
+    let info = media::describe(message);
+    if !matches!(
+        info.kind,
+        "photo" | "video" | "voice" | "audio" | "sticker" | "gif" | "round"
+    ) || crate::download::is_auto_download_blocked(
+        &info.file_name,
+        block_dangerous,
+        block_archives,
+    ) {
+        return None;
+    }
+    let media = message.media()?;
+    if media::is_ephemeral(&media) {
+        return None;
+    }
+    preservation_ext(&media)
+}
+
 async fn preserve_message(
     client: &Client,
     cache_dir: &Path,
@@ -362,108 +486,112 @@ async fn preserve_message(
     block_dangerous_auto_download: bool,
     block_archive_auto_download: bool,
 ) -> Result<Option<PreservedMedia>, UiError> {
-    // The local pass already tried the cache; re-check cheaply in case a file
-    // appeared, then fall back to the (already fetched) message's media.
-    if let Some(path) = preserve_from_cache(cache_dir, peer_id, id) {
-        mark_preserved(db, &path, peer_id, id)?;
-        return Ok(Some(PreservedMedia { peer_id, id, path }));
-    }
-    let info = media::describe(&message);
-    if !matches!(
-        info.kind,
-        "photo" | "video" | "voice" | "audio" | "sticker" | "gif" | "round"
-    ) {
-        return Ok(None);
-    }
-    if crate::download::is_auto_download_blocked(
-        &info.file_name,
+    let Some(ext) = eligible_ext(
+        &message,
         block_dangerous_auto_download,
         block_archive_auto_download,
-    ) {
+    ) else {
         return Ok(None);
-    }
+    };
     let Some(media) = message.media() else {
         return Ok(None);
     };
-    // Anti-delete is separate from the TTL switch: ephemeral media stays unpreserved.
-    if media::is_ephemeral(&media) {
-        return Ok(None);
-    }
-    let Some(ext) = preservation_ext(&media) else {
-        return Ok(None);
-    };
     let path = target_path(cache_dir, peer_id, id, &ext);
-    if !path.is_file() {
-        let dir = path
-            .parent()
-            .ok_or_else(|| UiError::internal("deleted media path has no parent"))?;
-        std::fs::create_dir_all(dir)?;
-        // A partial download must never be served as a preserved attachment.
-        // Unique per attempt so a concurrent preserve/retry cannot collide.
-        struct PartialGuard<'a> {
-            path: &'a std::path::Path,
-            armed: bool,
-        }
-        impl Drop for PartialGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    let _ = std::fs::remove_file(self.path);
-                }
+    let cached_db = Arc::clone(db);
+    let cached_dir = cache_dir.to_owned();
+    let existing = path.clone();
+    let cached = tauri::async_runtime::spawn_blocking(move || {
+        preserve_non_ephemeral(&cached_db, peer_id, id, || {
+            Ok(preserve_from_cache(&cached_dir, peer_id, id)
+                .or_else(|| preserved_file(&existing).then_some(existing)))
+        })
+    })
+    .await
+    .map_err(UiError::internal)??;
+    if let Some(path) = cached {
+        return Ok(Some(PreservedMedia { peer_id, id, path }));
+    }
+
+    let dir = path
+        .parent()
+        .ok_or_else(|| UiError::internal("deleted media path has no parent"))?
+        .to_owned();
+    tauri::async_runtime::spawn_blocking(move || std::fs::create_dir_all(&dir))
+        .await
+        .map_err(UiError::internal)??;
+
+    // A partial download must never be served as a preserved attachment.
+    // Unique per attempt so a concurrent preserve/retry cannot collide.
+    struct PartialGuard(Option<PathBuf>);
+    impl Drop for PartialGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(p);
+                });
             }
         }
-
-        let partial = media::unique_partial(&path);
-        let mut partial_guard = PartialGuard {
-            path: &partial,
-            armed: true,
-        };
-        let download_client = client.clone();
-        let refresh_client = client.clone();
-        let download_partial = partial.clone();
-        let expected_ext = ext.clone();
-        let result = media::with_fresh_reference(
-            media,
-            move |media| {
-                let client = download_client.clone();
-                let partial = download_partial.clone();
-                async move { chats::download_to(&client, &media, &partial, |_| {}, None).await }
-            },
-            move |_| {
-                let client = refresh_client.clone();
-                let expected_ext = expected_ext.clone();
-                async move {
-                    let message = crate::download::timed(
-                        "deleted media metadata",
-                        crate::download::METADATA_TIMEOUT,
-                        async { Ok(client.get_messages_by_id(peer, &[id]).await?) },
-                    )
-                    .await?
-                    .into_iter()
-                    .next()
-                    .flatten();
-                    let Some(media) = message.and_then(|message| message.media()) else {
-                        return Ok(None);
-                    };
-                    // The retry obeys the same policy as the first pass:
-                    // ephemeral media is never preserved by anti-delete, and a
-                    // changed format must not be renamed into the old path.
-                    if media::is_ephemeral(&media)
-                        || preservation_ext(&media).as_deref() != Some(expected_ext.as_str())
-                    {
-                        return Ok(None);
-                    }
-                    Ok(Some(media))
-                }
-            },
-        )
-        .await;
-        result?;
-        std::fs::rename(&partial, &path)?;
-        partial_guard.armed = false;
     }
 
-    mark_preserved(db, &path, peer_id, id)?;
-    Ok(Some(PreservedMedia { peer_id, id, path }))
+    let partial = media::unique_partial(&path);
+    let mut partial_guard = PartialGuard(Some(partial.clone()));
+    let download_client = client.clone();
+    let refresh_client = client.clone();
+    let download_partial = partial.clone();
+    let expected_ext = ext.clone();
+    let result = media::with_fresh_reference(
+        media,
+        move |media| {
+            let client = download_client.clone();
+            let partial = download_partial.clone();
+            async move { chats::download_to(&client, &media, &partial, |_| {}, None).await }
+        },
+        move |_| {
+            let client = refresh_client.clone();
+            let expected_ext = expected_ext.clone();
+            async move {
+                let message = crate::download::timed(
+                    "deleted media metadata",
+                    crate::download::METADATA_TIMEOUT,
+                    async { Ok(client.get_messages_by_id(peer, &[id]).await?) },
+                )
+                .await?
+                .into_iter()
+                .next()
+                .flatten();
+                let Some(message) = message else {
+                    return Ok(None);
+                };
+                if eligible_ext(
+                    &message,
+                    block_dangerous_auto_download,
+                    block_archive_auto_download,
+                )
+                .as_deref()
+                    != Some(expected_ext.as_str())
+                {
+                    return Ok(None);
+                }
+                Ok(message.media())
+            }
+        },
+    )
+    .await;
+    result?;
+
+    let db = Arc::clone(db);
+    let published = tauri::async_runtime::spawn_blocking(move || {
+        let res = preserve_non_ephemeral(&db, peer_id, id, || {
+            publish_noclobber(&partial, &path)?;
+            Ok(Some(path))
+        });
+        let _ = std::fs::remove_file(&partial);
+        res
+    })
+    .await
+    .map_err(UiError::internal)??;
+    partial_guard.0 = None;
+    Ok(published.map(|path| PreservedMedia { peer_id, id, path }))
 }
 
 #[cfg(test)]

@@ -160,7 +160,15 @@ function isBoundarySafe(text: string, start: number, end: number): boolean {
   return true;
 }
 
-export function extractCurrencyMatches(text: string): CurrencyMatch[] {
+function unarySignAllowed(text: string, signAt: number): boolean {
+  return signAt === 0 || /[\s([{:=,;]/u.test(text[signAt - 1]);
+}
+
+function isMoneyMinus(char: string | undefined): boolean {
+  return char === "-" || char === "−";
+}
+
+function extractUnsignedCurrencyMatches(text: string): CurrencyMatch[] {
   if (!hasCurrencyHint(text)) return [];
   const candidates: CurrencyMatch[] = [];
 
@@ -202,6 +210,50 @@ export function extractCurrencyMatches(text: string): CurrencyMatch[] {
   return out;
 }
 
+export function extractCurrencyMatches(text: string): CurrencyMatch[] {
+  if (!hasCurrencyHint(text)) return [];
+  if (!/[-−]/.test(text)) return extractUnsignedCurrencyMatches(text);
+
+  // Strip candidate inner minus in prefix form (`$-50`, `€-19.99`) only when
+  // the currency symbol sits at a valid unary boundary (never touching `100€-20`).
+  const innerSign = /(?<=^|[\s([{:=,;])([$€₽₴₸£¥₺])[-−](?=\d)/gu;
+  const sourceAt: number[] = [];
+  let input = "";
+  let from = 0;
+  for (const sign of text.matchAll(innerSign)) {
+    const at = sign.index! + sign[1].length;
+    input += text.slice(from, at);
+    for (let i = from; i < at; i++) sourceAt.push(i);
+    from = at + 1;
+  }
+  input += text.slice(from);
+  for (let i = from; i < text.length; i++) sourceAt.push(i);
+
+  const out: CurrencyMatch[] = [];
+  for (const item of extractUnsignedCurrencyMatches(input)) {
+    const start = sourceAt[item.start];
+    const end = sourceAt[item.end - 1] + 1;
+    const innerCount = end - start - (item.end - item.start);
+    const outer = start > 0 && isMoneyMinus(text[start - 1]);
+    if (innerCount > 1 || (outer && innerCount !== 0)) continue;
+
+    const signedStart = outer ? start - 1 : start;
+    const negative = outer || innerCount === 1;
+    if (negative && !unarySignAllowed(text, signedStart)) continue;
+    if (!isBoundarySafe(text, signedStart, end)) continue;
+
+    const amount = negative && item.amount !== 0 ? -item.amount : item.amount;
+    out.push({
+      start: signedStart,
+      end,
+      raw: text.slice(signedStart, end),
+      amount,
+      code: item.code,
+    });
+  }
+  return out;
+}
+
 export function convertAmount(
   amount: number,
   from: string,
@@ -222,7 +274,8 @@ export function formatMoney(amount: number, code: string): string {
   const isCrypto = code === "BTC" || code === "ETH" || code === "TON";
   let digits = 2;
   if (isCrypto) {
-    digits = amount < 0.01 ? 6 : amount < 10 ? 4 : 2;
+    const abs = Math.abs(amount);
+    digits = abs < 0.01 ? 6 : abs < 10 ? 4 : 2;
   } else if (Math.abs(amount) >= 100 && Math.abs(amount - Math.round(amount)) < 0.005) {
     digits = 0;
   }

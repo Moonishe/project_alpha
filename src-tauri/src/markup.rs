@@ -109,6 +109,21 @@ fn parse_with_link_escapes(
                     } else {
                         raw_body
                     };
+                    if quoting {
+                        if let Some((first_line, _)) = raw_body.split_once('\n') {
+                            if let Some((_, end)) = &mut quote {
+                                *end = units + if body.len() == raw_body.len() {
+                                    utf16_len(first_line)
+                                } else {
+                                    0
+                                };
+                            }
+                            if let Some(group) = quote.take() {
+                                quotes.push(group);
+                            }
+                            quoting = false;
+                        }
+                    }
                     out.push_str(body);
                     units += utf16_len(body);
                     let has_content = !body.is_empty();
@@ -190,9 +205,18 @@ fn parse_with_link_escapes(
 
         if let Some(&(marker, kind)) = MARKERS.iter().find(|(m, _)| rest.starts_with(m)) {
             if let Some(index) = open.iter().rposition(|span| span.kind == kind) {
-                if let Some(link) = &mut link {
-                    if link.outer_depth.is_some_and(|depth| index < depth) {
-                        link.outer_depth = None;
+                if link.as_ref().is_some_and(|p| p.outer_depth.is_some_and(|d| index < d)) {
+                    let pending = link.take().expect("checked above");
+                    literal_escapes.extend(pending.escapes);
+                    restore_literal(
+                        &mut out, &mut units, &mut open, &mut entities,
+                        &mut quotes, &mut quote, &mut link, pending.start,
+                        "[", pending.in_quote, pending.source_pos,
+                    );
+                    for span in &mut open {
+                        if span.source_pos < pending.source_pos {
+                            span.has_content = true;
+                        }
                     }
                 }
                 // Closing. A span with NO real content is empty even if it
@@ -302,6 +326,16 @@ fn parse_with_link_escapes(
                     source_pos,
                 );
             }
+            let run = rest.bytes().take_while(|&b| b == b'[').count();
+            if run > 1 {
+                let literal = &rest[..run - 1];
+                out.push_str(literal);
+                units += literal.len() as i32;
+                for span in &mut open {
+                    span.has_content = true;
+                }
+                rest = &rest[run - 1..];
+            }
             link = Some(PendingLink {
                 start: units,
                 outer_depth: Some(open.len()),
@@ -323,23 +357,22 @@ fn parse_with_link_escapes(
                 escapes,
                 ..
             } = link.take().expect("checked above");
-            // Read up to the first `)`; whitespace or a line break inside
-            // makes the candidate invalid.
             let tail = &rest[2..];
+            let mut depth = 0usize;
             let mut end = None;
-            let mut broken = false;
             for (index, ch) in tail.char_indices() {
-                if ch == ')' {
-                    end = Some(index);
-                    break;
-                }
-                if ch.is_whitespace() {
-                    broken = true;
-                    break;
+                match ch {
+                    '(' => depth += 1,
+                    ')' if depth == 0 => {
+                        end = Some(index);
+                        break;
+                    }
+                    ')' => depth -= 1,
+                    ch if ch.is_whitespace() => break,
+                    _ => {}
                 }
             }
             let url = end
-                .filter(|_| !broken)
                 .map(|index| &tail[..index])
                 .filter(|url| valid_url(url));
             if units > start {
@@ -448,7 +481,11 @@ fn parse_with_link_escapes(
 
 fn strip_language(body: &str) -> &str {
     match body.split_once('\n') {
-        Some((first, rest)) if !first.is_empty() && !first.contains(' ') => rest,
+        Some((first, rest)) if {
+            let tag = first.strip_suffix('\r').unwrap_or(first);
+            tag.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-#".contains(&b))
+        } => rest,
         _ => body,
     }
 }
@@ -464,10 +501,16 @@ fn valid_url(url: &str) -> bool {
     match scheme {
         Some(colon) => {
             url.encode_utf16().count() <= 2048
-                && matches!(
-                    url[..colon].to_ascii_lowercase().as_str(),
-                    "http" | "https" | "tg" | "mailto" | "tel"
-                )
+                && match url[..colon].to_ascii_lowercase().as_str() {
+                    "http" | "https" => {
+                        let authority = url[colon + 1..].strip_prefix("//")
+                            .and_then(|s| s.split(['/', '?', '#', '\\']).next());
+                        authority.is_some_and(|s| !s.is_empty())
+                            && tauri::Url::parse(url).is_ok_and(|u| u.has_host())
+                    }
+                    "tg" | "mailto" | "tel" => true,
+                    _ => false,
+                }
         }
         None => false,
     }
@@ -846,12 +889,12 @@ mod tests {
             links("[a [b](https://x) c]"),
             ("[a b c]".into(), vec![("textUrl", 3, 1, Some("https://x".into()))])
         );
-        // The first `)` closes the url; the rest stays literal.
+        // Balanced parentheses inside the URL stay part of the destination.
         assert_eq!(
             links("[a](https://en.wikipedia.org/wiki/Foo_(bar))"),
             (
-                "a)".into(),
-                vec![("textUrl", 0, 1, Some("https://en.wikipedia.org/wiki/Foo_(bar".into()))]
+                "a".into(),
+                vec![("textUrl", 0, 1, Some("https://en.wikipedia.org/wiki/Foo_(bar)".into()))]
             )
         );
         // Over the 2048 UTF-16 unit limit.

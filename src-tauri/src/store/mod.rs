@@ -14,7 +14,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 38;
+const SCHEMA_VERSION: i64 = 39;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -146,12 +146,23 @@ trait RecoveryFs {
     fn remove_file(&self, path: &Path) -> std::io::Result<()>;
 }
 
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 struct NativeFs;
 
 impl RecoveryFs for NativeFs {
     fn copy_durable(&self, source: &Path, destination: &Path) -> std::io::Result<()> {
         let mut input = std::fs::File::open(source)?;
-        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(destination)?;
+        let mut output = create_private_file(destination)?;
         std::io::copy(&mut input, &mut output)?;
         output.sync_all()
     }
@@ -248,6 +259,11 @@ fn durable_backup(path: &Path, fs: &dyn RecoveryFs) -> rusqlite::Result<DurableB
 #[cfg(not(windows))]
 fn sync_parent(path: &Path) -> rusqlite::Result<()> {
     if let Some(parent) = path.parent() {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
         std::fs::File::open(parent)
             .and_then(|directory| directory.sync_all())
             .map_err(|error| io_error("could not sync the database directory", error))?;
@@ -263,7 +279,7 @@ fn sync_parent(_path: &Path) -> rusqlite::Result<()> {
 /// Session/auth state plus every durable local-only capability. Live messages
 /// are refetchable, but deleted/preserved rows are not; dialogs are retained
 /// because older schemas carry removed/ghost/local-pin state only in that row.
-const SALVAGE_QUERIES: [(&str, &str); 17] = [
+const SALVAGE_QUERIES: [(&str, &str); 19] = [
     ("dc_home", "SELECT * FROM dc_home"),
     ("dc_option", "SELECT * FROM dc_option"),
     ("peer_info", "SELECT * FROM peer_info"),
@@ -273,6 +289,10 @@ const SALVAGE_QUERIES: [(&str, &str); 17] = [
     (
         "messages",
         "SELECT * FROM messages WHERE deleted = 1 OR media_path IS NOT NULL",
+    ),
+    (
+        "messages",
+        "SELECT * FROM messages WHERE peer_id IN (SELECT d.peer_id FROM dialogs AS d WHERE d.removed = 1) AND deleted = 0 AND media_path IS NULL",
     ),
     ("edited_message", "SELECT * FROM edited_message"),
     ("read_receipts", "SELECT * FROM read_receipts"),
@@ -284,7 +304,27 @@ const SALVAGE_QUERIES: [(&str, &str); 17] = [
     ("local_message_pins", "SELECT * FROM local_message_pins"),
     ("local_channels", "SELECT * FROM local_channels"),
     ("outgoing_queue", "SELECT * FROM outgoing_queue"),
+    ("peer_export_policy", "SELECT * FROM peer_export_policy"),
 ];
+
+fn corrupt_source(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
+}
+
+fn missing_schema_item(error: &rusqlite::Error, prefix: &str) -> bool {
+    match error {
+        rusqlite::Error::SqliteFailure(code, Some(message)) => {
+            code.extended_code == rusqlite::ffi::SQLITE_ERROR && message.starts_with(prefix)
+        }
+        rusqlite::Error::SqlInputError { error, msg, .. } => {
+            error.extended_code == rusqlite::ffi::SQLITE_ERROR && msg.starts_with(prefix)
+        }
+        _ => false,
+    }
+}
 
 fn quoted_columns(columns: &[String]) -> String {
     columns
@@ -303,8 +343,16 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
     let tx = target.transaction()?;
     let mut row_buf: Vec<rusqlite::types::Value> = Vec::new();
     for (table, query) in SALVAGE_QUERIES {
-        let Ok(mut read_stmt) = source.prepare(query) else {
-            continue;
+        let mut read_stmt = match source.prepare(query) {
+            Ok(stmt) => stmt,
+            Err(error)
+                if corrupt_source(&error)
+                    || missing_schema_item(&error, "no such table: ")
+                    || missing_schema_item(&error, "no such column: ") =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         let column_count = read_stmt.column_count();
         if column_count == 0 {
@@ -315,8 +363,10 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let Ok(mut rows) = read_stmt.query([]) else {
-            continue;
+        let mut rows = match read_stmt.query([]) {
+            Ok(rows) => rows,
+            Err(error) if corrupt_source(&error) => continue,
+            Err(error) => return Err(error),
         };
         let quoted = quoted_columns(&columns);
         let marks = vec!["?"; column_count].join(", ");
@@ -333,14 +383,28 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
                     row_buf.clear();
                     let mut row_ok = true;
                     for index in 0..column_count {
-                        match row.get::<_, rusqlite::types::Value>(index) {
-                            Ok(val) => row_buf.push(val),
-                            Err(err) => {
-                                tracing::warn!(
-                                    "salvage of {table} stopped after {count} readable rows: {err}"
-                                );
-                                row_ok = false;
-                                break;
+                        match row.get_ref(index)? {
+                            rusqlite::types::ValueRef::Null => {
+                                row_buf.push(rusqlite::types::Value::Null);
+                            }
+                            rusqlite::types::ValueRef::Integer(v) => {
+                                row_buf.push(rusqlite::types::Value::Integer(v));
+                            }
+                            rusqlite::types::ValueRef::Real(v) => {
+                                row_buf.push(rusqlite::types::Value::Real(v));
+                            }
+                            rusqlite::types::ValueRef::Blob(bytes) => {
+                                row_buf.push(rusqlite::types::Value::Blob(bytes.to_vec()));
+                            }
+                            rusqlite::types::ValueRef::Text(bytes) => {
+                                let Ok(text) = std::str::from_utf8(bytes) else {
+                                    tracing::warn!(
+                                        "salvage of {table} stopped after {count} readable rows: invalid UTF-8"
+                                    );
+                                    row_ok = false;
+                                    break;
+                                };
+                                row_buf.push(rusqlite::types::Value::Text(text.to_owned()));
                             }
                         }
                     }
@@ -355,6 +419,7 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
                     count += 1;
                 }
                 Ok(None) => break,
+                Err(err) if !corrupt_source(&err) => return Err(err),
                 Err(err) => {
                     tracing::warn!(
                         "salvage of {table} stopped after {count} readable rows: {err}"
@@ -439,6 +504,9 @@ fn recover_with_fs(
     }
 
     let staged_path = unique_sidecar(path, "recovery-staged");
+    #[cfg(unix)]
+    create_private_file(&staged_path)
+        .map_err(|error| io_error("could not create the recovery database", error))?;
     let mut cleanup = StagedCleanupGuard {
         staged_path: &staged_path,
         fs,
@@ -450,9 +518,13 @@ fn recover_with_fs(
         // A configuration failure (for example, the WAL pragma) says nothing
         // about whether individual tables are readable. The raw connection
         // changes no journal mode and drops here, before staged replacement;
-        // only its open failure falls back to an empty salvage set.
+        // only confirmed corruption falls back to an empty salvage set.
         let ro = if broken.is_none() {
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+            match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+                Ok(source) => Some(source),
+                Err(error) if corrupt_source(&error) => None,
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -854,6 +926,28 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS messages_peer_topic_id ON messages(peer_id, topic_id, id);",
         )?;
+    }
+    if version < 39 {
+        let has_head: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_channels') WHERE name = 'catchup_head_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_head {
+            tx.execute_batch(
+                "ALTER TABLE local_channels ADD COLUMN catchup_head_id INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        let has_floor: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_channels') WHERE name = 'catchup_floor_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_floor {
+            tx.execute_batch(
+                "ALTER TABLE local_channels ADD COLUMN catchup_floor_id INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
     }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
@@ -2020,5 +2114,39 @@ mod tests {
         drop(conn);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salvage_preserves_export_policy_and_removed_dialog_messages() -> rusqlite::Result<()> {
+        let source = Connection::open_in_memory()?;
+        let mut target = Connection::open_in_memory()?;
+        for db in [&source, &target] {
+            db.execute_batch(
+                "CREATE TABLE dialogs(peer_id INTEGER PRIMARY KEY, removed INTEGER);
+                 CREATE TABLE messages(peer_id INTEGER, deleted INTEGER, media_path TEXT);
+                 CREATE TABLE peer_export_policy(peer_id INTEGER PRIMARY KEY, policy INTEGER);",
+            )?;
+        }
+        source.execute_batch(
+            "INSERT INTO dialogs VALUES (1, 1), (2, 0);
+             INSERT INTO messages VALUES (1, 0, NULL), (2, 0, NULL);
+             INSERT INTO peer_export_policy VALUES (2, 7);",
+        )?;
+        salvage_into(&source, &mut target)?;
+        assert_eq!(
+            target.query_row("SELECT count(*), min(peer_id) FROM messages", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?,
+            (1, 1)
+        );
+        assert_eq!(
+            target.query_row(
+                "SELECT policy FROM peer_export_policy WHERE peer_id = 2",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            7
+        );
+        Ok(())
     }
 }

@@ -143,7 +143,7 @@ export class AyuFilter {
       let line: number | undefined;
       // Give a ready worker a scheduling margin to acknowledge the first line.
       const expire = () => finish({ type: "stopped", line });
-      let timer = setTimeout(expire, WORKER_START_MS);
+      let timer = setTimeout(expire, Math.max(timeout, WORKER_START_MS));
       const finish = (outcome: RequestOutcome) => {
         clearTimeout(timer);
         this.cancelRequest = undefined;

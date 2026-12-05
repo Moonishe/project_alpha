@@ -652,6 +652,11 @@ function createPluginEngine() {
         delete next[id];
         activityByPlugin = next;
       }
+      if (stats[id]) {
+        const nextStats = { ...stats };
+        delete nextStats[id];
+        stats = nextStats;
+      }
       pushLog("info", id, "Плагин удалён");
       await syncSandbox();
     }
@@ -714,7 +719,17 @@ function createPluginEngine() {
               pushLog("warn", id || "backup", `Импортирован отключённым: ${violation}`);
             }
           }
-          sanitized.push({ ...raw, builtin: canonical, enabled });
+          const manifest = parsePluginManifest(source);
+          const allowedPerms = new Set<string>([...manifest.permissions, "ui"]);
+          const grantedPermissions = Array.isArray(raw.grantedPermissions)
+            ? [...new Set(raw.grantedPermissions.filter((p): p is string => typeof p === "string" && allowedPerms.has(p)))]
+            : undefined;
+          sanitized.push({
+            ...raw,
+            ...(grantedPermissions ? { grantedPermissions } : {}),
+            builtin: canonical,
+            enabled,
+          });
         }
         payload = JSON.stringify({ ...parsed, plugins: sanitized });
       }
@@ -772,7 +787,7 @@ function createPluginEngine() {
         });
         recordStat(p.id, performance.now() - t0, null);
         if (!res) continue;
-        if (res.toast) lastToast = res.toast;
+        if (res.toast) lastToast = String(res.toast).slice(0, 240);
         if (res.action === "cancel") {
           pushActivity(p.id, "hook", "Отправка отменена плагином", "onSendMessage");
           return { action: "cancel", toast: lastToast };
@@ -815,7 +830,7 @@ function createPluginEngine() {
         });
         recordStat(p.id, performance.now() - t0, null);
         if (!res) continue;
-        if (res.toast) toast = res.toast;
+        if (res.toast) toast = String(res.toast).slice(0, 240);
         if (typeof res.setDraft === "string" && res.setDraft !== currentDraft) {
           const allowed = await guardPluginDlp(p, "insertDraft", res.setDraft);
           if (!allowed) continue;
@@ -950,7 +965,7 @@ function createPluginEngine() {
         });
         recordStat(p.id, performance.now() - t0, null);
         if (!res) continue;
-        if (res.toast) lastToast = res.toast;
+        if (res.toast) lastToast = String(res.toast).slice(0, 240);
         if (res.action === "block") {
           pushActivity(p.id, "hook", "Переход по ссылке заблокирован", "onLinkClick");
           return { action: "block", toast: lastToast };
@@ -962,10 +977,15 @@ function createPluginEngine() {
             continue;
           }
           let decodedHref = nextHref;
-          try {
-            decodedHref = decodeURIComponent(nextHref);
-          } catch {
-            // Malformed percent-encoding: scan raw URL.
+          for (let pass = 0; pass < 3; pass += 1) {
+            try {
+              const once = decodeURIComponent(decodedHref);
+              if (once === decodedHref) break;
+              decodedHref = once;
+            } catch {
+              // Malformed percent-encoding: scan best-effort decoded URL.
+              break;
+            }
           }
           const dlpSample = decodedHref === nextHref ? nextHref : `${nextHref}\n${decodedHref}`;
           const allowed = await guardPluginDlp(p, "sendMessage", dlpSample);
@@ -1139,7 +1159,9 @@ function createPluginEngine() {
           }
           if (res.hidden && p.grantedPermissions.includes("filters")) {
             hidden = true;
-            hideReason = res.hideReason ?? hideReason;
+            if (typeof res.hideReason === "string" && res.hideReason.trim()) {
+              hideReason = res.hideReason.trim().slice(0, 160);
+            }
           }
         } catch (err) {
           if (isSandboxDisposedError(err) || gen !== renderGeneration) return;

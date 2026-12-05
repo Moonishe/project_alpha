@@ -374,4 +374,14 @@ describe("network history three-way merge", () => {
     const empty = mergeHistoryPage([preserved, message(8)], []);
     expect(empty.map((row) => row.id)).toEqual([4, 8]);
   });
+
+  it("drops rows deleted during an in-flight history refresh", () => {
+    const merged = mergeHistoryPage(
+      [message(10)],
+      [message(10), message(11)],
+      undefined,
+      new Set([11]),
+    );
+    expect(merged.map((row) => row.id)).toEqual([10]);
+  });
 });

@@ -146,7 +146,7 @@ const __kyusPlugin = (() => {
 
   let activeEntry = null;
   let currentDraft = "";
-  let pendingDraftPatch = null;
+  let activeDraftBox = null;
   let callChain = Promise.resolve();
   function makeSdk(perms, settings) {
     const has = (p) => perms.includes(p);
@@ -166,10 +166,11 @@ const __kyusPlugin = (() => {
         },
         setDraft(next) {
           if (!has("messages.send")) return;
-          if (typeof next === "string") pendingDraftPatch = next;
+          if (typeof next === "string" && activeDraftBox) activeDraftBox.patch = next;
         },
         registerMenu(item) {
           if (!has("menus") || !item || typeof item.id !== "string" || typeof item.label !== "string") return;
+          if (menus.length >= 32) return;
           const loc = item.location === "chat_header" || item.location === "drawer" ? item.location : "message";
           menus.push({
             pluginId,
@@ -195,6 +196,7 @@ const __kyusPlugin = (() => {
     const msg = ev.data || {};
     try {
       if (msg.type === "sync" || msg.type === "updateSettings") {
+        activeEntry = null;
         const p = msg.plugin || {};
         const settings = p.settings && typeof p.settings === "object" ? p.settings : {};
         const perms = Array.isArray(p.grantedPermissions) ? p.grantedPermissions : [];
@@ -215,13 +217,20 @@ const __kyusPlugin = (() => {
         const entry = activeEntry;
         const args = msg.args || [];
         const run = async () => {
+          post({ reqId: msg.reqId, started: true });
           if (msg.method === "onComposerChange" && args[0] && typeof args[0].draft === "string") {
             currentDraft = args[0].draft;
           }
-          pendingDraftPatch = null;
-          let res = await entry.hooks[msg.method](...args);
-          if (pendingDraftPatch !== null && msg.method === "onComposerChange") {
-            res = Object.assign({}, res && typeof res === "object" ? res : {}, { setDraft: pendingDraftPatch });
+          const draftBox = { patch: null };
+          activeDraftBox = msg.method === "onComposerChange" ? draftBox : null;
+          let res;
+          try {
+            res = await entry.hooks[msg.method](...args);
+          } finally {
+            if (activeDraftBox === draftBox) activeDraftBox = null;
+          }
+          if (draftBox.patch !== null && msg.method === "onComposerChange") {
+            res = Object.assign({}, res && typeof res === "object" ? res : {}, { setDraft: draftBox.patch });
           }
           post({ reqId: msg.reqId, ok: true, result: res ?? null });
         };
@@ -249,6 +258,7 @@ type PendingReq = {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  armExecutionTimer: () => void;
 };
 
 type WorkerSlot = {
@@ -263,6 +273,8 @@ type WorkerSlot = {
 export class PluginSandboxHost {
   private workers = new Map<string, WorkerSlot>();
   private reqSeq = 0;
+  private disposed = false;
+  private syncEpoch = 0;
   private activePlugins: ActiveSandboxPlugin[] = [];
   private inMemory = new Map<
     string,
@@ -314,6 +326,8 @@ export class PluginSandboxHost {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.syncEpoch += 1;
     for (const id of Array.from(this.workers.keys())) {
       this.disposePlugin(id);
     }
@@ -348,11 +362,17 @@ export class PluginSandboxHost {
       pending,
     };
 
-    worker.onmessage = (ev: MessageEvent<{ reqId: number; ok: boolean; result?: unknown; error?: string }>) => {
+    worker.onmessage = (
+      ev: MessageEvent<{ reqId: number; started?: boolean; ok?: boolean; result?: unknown; error?: string }>,
+    ) => {
       const data = ev.data;
       if (!data || typeof data.reqId !== "number") return;
       const req = slot.pending.get(data.reqId);
       if (!req) return;
+      if (data.started) {
+        req.armExecutionTimer();
+        return;
+      }
       slot.pending.delete(data.reqId);
       clearTimeout(req.timer);
       if (data.ok) req.resolve(data.result);
@@ -374,7 +394,7 @@ export class PluginSandboxHost {
   private postToSlot(slot: WorkerSlot, payload: Record<string, unknown>): Promise<unknown> {
     const reqId = ++this.reqSeq;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const onTimeout = () => {
         slot.pending.delete(reqId);
         // Kill hung plugin worker immediately to reclaim CPU/RAM without affecting siblings.
         const reason = `Превышен лимит времени (${HOOK_TIMEOUT_MS} мс)`;
@@ -384,14 +404,26 @@ export class PluginSandboxHost {
           this.onTimeoutStrike?.(slot.pluginId, reason);
         }
         reject(new SandboxDisposedError(`Plugin ${slot.pluginId} timed out after ${HOOK_TIMEOUT_MS}ms`));
-      }, HOOK_TIMEOUT_MS);
+      };
+      // When concurrent calls queue behind callChain, grant queue headroom until worker posts `started`.
+      const queuedDepth = payload.type === "call" ? Math.min(slot.pending.size + 1, 6) : 1;
+      const initialTimeoutMs = HOOK_TIMEOUT_MS * queuedDepth;
+      const pendingReq: PendingReq = {
+        resolve,
+        reject,
+        timer: setTimeout(onTimeout, initialTimeoutMs),
+        armExecutionTimer() {
+          clearTimeout(pendingReq.timer);
+          pendingReq.timer = setTimeout(onTimeout, HOOK_TIMEOUT_MS);
+        },
+      };
 
-      slot.pending.set(reqId, { resolve, reject, timer });
+      slot.pending.set(reqId, pendingReq);
       try {
         slot.worker.postMessage({ ...payload, reqId });
       } catch (err) {
         slot.pending.delete(reqId);
-        clearTimeout(timer);
+        clearTimeout(pendingReq.timer);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -400,7 +432,9 @@ export class PluginSandboxHost {
   syncPlugins(
     plugins: ActiveSandboxPlugin[],
   ): Promise<{ menus: PluginMenuRegistration[]; errors: { id: string; error: string }[] }> {
-    const task = this.syncChain.then(() => this.runSyncPlugins(plugins));
+    this.disposed = false;
+    const epoch = ++this.syncEpoch;
+    const task = this.syncChain.then(() => this.runSyncPlugins(plugins, epoch));
     this.syncChain = task.then(
       () => {},
       () => {},
@@ -410,7 +444,11 @@ export class PluginSandboxHost {
 
   private async runSyncPlugins(
     plugins: ActiveSandboxPlugin[],
+    epoch: number,
   ): Promise<{ menus: PluginMenuRegistration[]; errors: { id: string; error: string }[] }> {
+    if (this.disposed || this.syncEpoch !== epoch) {
+      return { menus: [], errors: [] };
+    }
     this.activePlugins = plugins.map((p) => ({
       id: p.id,
       source: p.source,
@@ -459,7 +497,10 @@ export class PluginSandboxHost {
               type: reuse ? "updateSettings" : "sync",
               plugin: slim,
             })) as { menus?: PluginMenuRegistration[]; error?: string | null } | undefined;
-            if (this.workers.get(p.id) !== slot) return;
+            if (this.disposed || this.syncEpoch !== epoch || this.workers.get(p.id) !== slot) {
+              this.disposePlugin(p.id, "sandbox disposed during sync", slot);
+              return;
+            }
             slot.loaded = true;
             if (Array.isArray(res?.menus)) {
               for (const m of res.menus) menus.push(m);
@@ -478,10 +519,28 @@ export class PluginSandboxHost {
           }
         }),
       );
+      if (this.disposed || this.syncEpoch !== epoch) {
+        return { menus: [], errors: [] };
+      }
       return { menus, errors };
     }
 
-    // Deterministic fallback when Worker is unavailable (e.g. happy-dom tests).
+    const isTestEnv = Boolean(
+      (import.meta as { env?: { MODE?: string } }).env?.MODE === "test" ||
+        (typeof process !== "undefined" && process.env?.VITEST),
+    );
+    if (!isTestEnv) {
+      this.inMemory.clear();
+      return {
+        menus: [],
+        errors: this.activePlugins.map((p) => ({
+          id: p.id,
+          error: "Песочница Web Worker недоступна",
+        })),
+      };
+    }
+
+    // Deterministic fallback when Worker is unavailable (Vitest / JSDOM tests only).
     this.inMemory.clear();
     const menus: PluginMenuRegistration[] = [];
     const errors: { id: string; error: string }[] = [];
@@ -508,6 +567,7 @@ export class PluginSandboxHost {
           },
           registerMenu(item: Omit<PluginMenuRegistration, "pluginId">) {
             if (!has("menus") || !item?.id || !item?.label) return;
+            if (menus.length >= 32) return;
             const loc = item.location === "chat_header" || item.location === "drawer" ? item.location : "message";
             menus.push({
               pluginId: p.id,

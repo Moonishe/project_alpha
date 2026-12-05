@@ -33,10 +33,14 @@
   let box = $state<HTMLDivElement>();
   let invoker: HTMLElement | null = null;
   let adaptiveAccent = $state<string>("");
+  let adaptivePlayIcon = $state<string>("#fff");
   let lyrics = $state<string>("");
   let lyricsState = $state<"idle" | "loading" | "loaded" | "empty" | "error">("idle");
   let lyricsError = $state<string>("");
   let lyricsAbort: AbortController | null = null;
+  let seeking = $state(false);
+  let seekValue = $state(0);
+  const displayPosition = $derived(seeking ? seekValue : position);
 
   function fmt(sec: number): string {
     const s = Math.max(0, Math.floor(sec));
@@ -45,15 +49,35 @@
     return `${m}:${r < 10 ? "0" : ""}${r}`;
   }
 
+  function srgbLuminance(r: number, g: number, b: number): number {
+    const lin = (c: number) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  }
+
+  function contrastPlayIconColor(avgR: number, avgG: number, avgB: number): string {
+    // .fap-play mixes 78% --fap-accent with 22% #000; pick whichever ink yields higher WCAG contrast.
+    const bgLum = srgbLuminance(avgR * 0.78, avgG * 0.78, avgB * 0.78);
+    const darkInkLum = srgbLuminance(6, 18, 31); // #06121f
+    const contrastWhite = (1.0 + 0.05) / (bgLum + 0.05);
+    const contrastDark = (Math.max(bgLum, darkInkLum) + 0.05) / (Math.min(bgLum, darkInkLum) + 0.05);
+    return contrastDark > contrastWhite ? "#06121f" : "#fff";
+  }
+
   $effect(() => {
     const url = coverUrl;
     if (!url || typeof document === "undefined") {
       adaptiveAccent = "";
+      adaptivePlayIcon = "#fff";
       return;
     }
     let cancelled = false;
     const img = new Image();
-    img.crossOrigin = "anonymous";
+    if (!/^(?:asset:|blob:|data:|tauri:)/i.test(url)) {
+      img.crossOrigin = "anonymous";
+    }
     img.onload = () => {
       if (cancelled) return;
       let canvas: HTMLCanvasElement | null = null;
@@ -62,7 +86,11 @@
         canvas.width = 16;
         canvas.height = 16;
         const ctx = canvas.getContext("2d");
-        if (!ctx) return;
+        if (!ctx) {
+          adaptiveAccent = "";
+          adaptivePlayIcon = "#fff";
+          return;
+        }
         ctx.drawImage(img, 0, 0, 16, 16);
         const data = ctx.getImageData(0, 0, 16, 16).data;
         let r = 0;
@@ -78,10 +106,18 @@
           count += 1;
         }
         if (!cancelled && count > 0) {
-          adaptiveAccent = `rgb(${Math.round(r / count)} ${Math.round(g / count)} ${Math.round(b / count)})`;
+          const avgR = Math.round(r / count);
+          const avgG = Math.round(g / count);
+          const avgB = Math.round(b / count);
+          adaptiveAccent = `rgb(${avgR} ${avgG} ${avgB})`;
+          adaptivePlayIcon = contrastPlayIconColor(avgR, avgG, avgB);
         }
       } catch {
         // Tainted canvas or unsupported environment: fall back to theme accent.
+        if (!cancelled) {
+          adaptiveAccent = "";
+          adaptivePlayIcon = "#fff";
+        }
       } finally {
         if (canvas) {
           canvas.width = 0;
@@ -90,7 +126,10 @@
       }
     };
     img.onerror = () => {
-      if (!cancelled) adaptiveAccent = "";
+      if (!cancelled) {
+        adaptiveAccent = "";
+        adaptivePlayIcon = "#fff";
+      }
     };
     img.src = url;
     return () => {
@@ -101,10 +140,12 @@
     };
   });
 
-  // Reset lyrics state whenever track identity changes so Track A's lyrics never linger on Track B.
+  // Reset lyrics & seek drag state whenever track identity changes so Track A never lingers on Track B.
   $effect(() => {
     void title;
     void artist;
+    seeking = false;
+    seekValue = 0;
     lyricsAbort?.abort();
     lyricsAbort = null;
     lyrics = "";
@@ -207,6 +248,7 @@
     tabindex="-1"
     bind:this={box}
     style:--fap-accent={adaptiveAccent || "var(--accent)"}
+    style:--fap-play-fg={adaptivePlayIcon}
     use:liquidGlass={{ radius: 24, tier: "panel" }}
   >
     <header class="fap-head">
@@ -241,12 +283,43 @@
         min="0"
         max={Math.max(1, duration)}
         step="0.25"
-        value={Math.min(position, Math.max(1, duration))}
+        value={Math.min(displayPosition, Math.max(1, duration))}
         aria-label="Позиция воспроизведения"
-        oninput={(e) => onseek(Number(e.currentTarget.value))}
+        onpointerdown={() => {
+          seeking = true;
+          seekValue = position;
+        }}
+        oninput={(e) => {
+          const next = Number(e.currentTarget.value);
+          if (seeking) {
+            seekValue = next;
+          } else {
+            onseek(next);
+          }
+        }}
+        onchange={(e) => {
+          const next = Number(e.currentTarget.value);
+          seeking = false;
+          onseek(next);
+        }}
+        onpointerup={() => {
+          if (seeking) {
+            seeking = false;
+            onseek(seekValue);
+          }
+        }}
+        onpointercancel={() => {
+          seeking = false;
+        }}
+        onlostpointercapture={() => {
+          seeking = false;
+        }}
+        onblur={() => {
+          seeking = false;
+        }}
       />
       <div class="fap-times">
-        <span>{fmt(position)}</span>
+        <span>{fmt(displayPosition)}</span>
         <span>{fmt(duration)}</span>
       </div>
     </div>
@@ -291,7 +364,7 @@
   .fap-wrap {
     position: fixed;
     inset: 0;
-    z-index: var(--z-modal, 60);
+    z-index: var(--z-modal, 50);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -300,8 +373,14 @@
   .fap-backdrop {
     position: absolute;
     inset: 0;
-    background: rgb(5 10 18 / 56%);
+    background: var(--scrim, rgb(5 10 18 / 56%));
     backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+  }
+  :global(:root[data-eco="true"]) .fap-backdrop,
+  :global(:root[data-hq="false"]) .fap-backdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
   .fap-modal {
     position: relative;
@@ -316,7 +395,7 @@
     outline: none;
     background:
       radial-gradient(280px 180px at 50% 0%, color-mix(in srgb, var(--fap-accent) 32%, transparent), transparent 72%),
-      var(--glass-bg-elevated);
+      var(--glass-panel-solid, var(--glass-bg-elevated, var(--bg-raised, #151c26)));
   }
   .fap-head {
     display: flex;
@@ -327,7 +406,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text-dim);
   }
@@ -345,7 +424,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background: color-mix(in srgb, var(--fap-accent) 22%, var(--bg-panel));
+    background: color-mix(in srgb, var(--fap-accent) 22%, var(--bg-panel, var(--bg-raised)));
     color: var(--text);
   }
   .fap-cover img {
@@ -359,7 +438,7 @@
   }
   .fap-title {
     margin: 0;
-    font-size: 16px;
+    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
     font-weight: 650;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -367,7 +446,7 @@
   }
   .fap-artist {
     margin: 4px 0 0;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -380,7 +459,7 @@
   .fap-times {
     display: flex;
     justify-content: space-between;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
   }
@@ -395,8 +474,8 @@
     height: 50px;
     border-radius: 50%;
     border: none;
-    background: var(--fap-accent);
-    color: #fff;
+    background: color-mix(in srgb, var(--fap-accent) 78%, #000);
+    color: var(--fap-play-fg, #fff);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -408,7 +487,7 @@
     color: var(--text);
     border-radius: 999px;
     padding: 6px 12px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
   }
   .fap-pill:disabled {
@@ -420,6 +499,7 @@
     min-height: 80px;
     max-height: 220px;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 10px 12px;
     border-radius: 12px;
     background: color-mix(in srgb, var(--bg, #0d1117) 42%, transparent);
@@ -428,12 +508,12 @@
     margin: 0;
     white-space: pre-wrap;
     font-family: inherit;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.5;
   }
   .fap-note {
     margin: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     text-align: center;
   }

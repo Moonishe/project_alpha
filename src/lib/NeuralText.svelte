@@ -317,6 +317,11 @@
     }
   }
 
+  :global(:root[data-eco="true"]) .nt-tok,
+  :global(:root[data-eco="true"]) .nt-cursor.blink {
+    animation: none;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .nt-tok,
     .nt-cursor.blink {

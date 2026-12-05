@@ -54,7 +54,7 @@
 <svelte:window onkeydowncapture={keydown} />
 <div class="modal rich-editor" role="dialog" aria-modal="true" aria-label="Редактор сообщения" bind:this={panel}>
   <button type="button" class="editor-backdrop" tabindex="-1" aria-label="Закрыть редактор" onclick={() => !busy && onclose(markdown)}></button>
-  <form class="glass-panel" onsubmit={submit}>
+  <form class="glass-panel-static" onsubmit={submit}>
     <header>
       <h2>Форматированное сообщение</h2>
       <button type="button" class="close" aria-label="Закрыть" disabled={busy} onclick={() => onclose(markdown)}><Icon name="close" size={17} /></button>
@@ -76,24 +76,24 @@
 </div>
 
 <style>
-  .rich-editor { position: fixed; inset: 0; z-index: 51; display: grid; place-items: center; padding: 14px; }
-  .editor-backdrop { position: absolute; inset: 0; border: 0; border-radius: 0; background: rgb(0 0 0 / 45%); }
+  .rich-editor { position: fixed; inset: 0; z-index: calc(var(--z-modal, 50) + 1); display: grid; place-items: center; padding: 14px; }
+  .editor-backdrop { position: absolute; inset: 0; border: 0; border-radius: 0; background: var(--scrim, rgb(0 0 0 / 45%)); }
   form {
     position: relative; z-index: 1; display: grid; gap: 12px; width: min(100%, 560px);
-    max-height: 100%; overflow: auto; padding: 16px; border-radius: 14px;
-    background: var(--surface, #222b33);
+    max-height: 100%; overflow: auto; overscroll-behavior: contain; padding: 16px; border-radius: 14px;
+    color: var(--text);
   }
   header, footer { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
-  h2 { margin: 0; font-size: 16px; }
+  h2 { margin: 0; font-size: calc(16px * var(--text-scale, var(--scale, 1))); }
   .tools { display: flex; flex-wrap: wrap; gap: 5px; }
   button { padding: 5px 9px; color: inherit; background: transparent; border: 1px solid var(--contour-edge); border-radius: 7px; }
   button.close { line-height: 0; border: 0; }
   textarea {
     box-sizing: border-box; min-width: 0; width: 100%; min-height: 90px; max-height: 40dvh; resize: vertical;
     padding: 9px; color: inherit; background: var(--bubble-in); border: 1px solid var(--contour-edge);
-    border-radius: 8px; font: 13px/1.5 "Cascadia Mono", Consolas, monospace;
+    border-radius: 8px; font-family: "Cascadia Mono", Consolas, monospace; font-size: calc(13px * var(--text-scale, var(--scale, 1))); line-height: 1.5;
   }
-  footer span { color: var(--muted); font-size: 12px; }
-  footer button:not(:disabled) { background: var(--accent); color: var(--accent-contrast, #111); }
+  footer span { color: var(--text-dim); font-size: calc(12px * var(--text-scale, var(--scale, 1))); }
+  footer button:not(:disabled) { background: var(--accent); color: var(--accent-text, #111); }
   .editor-error { color: var(--danger, #f49898); }
 </style>

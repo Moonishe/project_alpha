@@ -34,6 +34,12 @@
 
   let revealed = $state<Set<number>>(new Set());
 
+  $effect(() => {
+    void text;
+    void entities;
+    revealed = new Set();
+  });
+
   const INLINE_CURRENCY_STYLES = new Set(["bold", "italic", "underline", "strike", "quote"]);
 
   const blocks = $derived.by(() => {
@@ -133,7 +139,7 @@
       if (Number.isSafeInteger(id) && id > 0) onmentionid(id);
     }
     else if (link.kind === "email") onlink({ href: `mailto:${link.value}`, label: link.label });
-    else if (link.kind === "phone") navigator.clipboard.writeText(link.value);
+    else if (link.kind === "phone") void navigator.clipboard?.writeText?.(link.value).catch(() => {});
     else {
       // Never hand an arbitrary scheme (javascript:, data:, file:, …) to the
       // OS opener. Unknown schemes are ignored, not opened.
@@ -197,7 +203,7 @@
         title="Копировать код"
         onclick={(event) => {
           event.stopPropagation();
-          void navigator.clipboard?.writeText?.(piece.text);
+          void navigator.clipboard?.writeText?.(piece.text).catch(() => {});
         }}
       >
         <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -366,8 +372,16 @@
     cursor: copy;
   }
 
+  .copy-url:not(.code):not(.pre) {
+    font: inherit;
+    line-height: inherit;
+    background: transparent;
+    padding: 0;
+  }
+
   .quote {
     display: block;
+    clear: right;
     margin: 4px 0;
     padding: 6px 10px;
     border-radius: 10px;
@@ -384,6 +398,11 @@
     user-select: none;
     box-decoration-break: clone;
     -webkit-box-decoration-break: clone;
+  }
+
+  .spoiler:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .spoiler:not(.shown) {

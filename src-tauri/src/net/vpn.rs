@@ -13,7 +13,12 @@ pub fn is_vpn_active() -> bool {
         return guard.1;
     }
     let detected = detect_vpn_active();
+    let changed = guard.0.is_some() && guard.1 != detected;
     *guard = (Some(Instant::now()), detected);
+    drop(guard);
+    if changed {
+        crate::net::doh::clear_cache();
+    }
     detected
 }
 
@@ -69,8 +74,8 @@ fn detect_vpn_active() -> bool {
             let friendly = unsafe { wide_to_string(adapter.FriendlyName) }.to_ascii_lowercase();
             let desc = unsafe { wide_to_string(adapter.Description) }.to_ascii_lowercase();
             let matches_name = is_vpn_name(&friendly) || is_vpn_name(&desc);
-            let is_tunnel = matches!(adapter.IfType, IF_TYPE_PPP | IF_TYPE_TUNNEL)
-                || (adapter.IfType == IF_TYPE_PROP_VIRTUAL && matches_name);
+            let is_tunnel = adapter.IfType == IF_TYPE_TUNNEL
+                || (matches!(adapter.IfType, IF_TYPE_PPP | IF_TYPE_PROP_VIRTUAL) && matches_name);
             if (is_tunnel || matches_name)
                 && !desc.contains("microsoft")
                 && !desc.contains("teredo")
@@ -115,9 +120,15 @@ fn detect_vpn_active() -> bool {
     false
 }
 
+fn has_word_token(haystack: &str, token: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
 pub(crate) fn is_vpn_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    [
+    let exact_brand = [
         "wireguard",
         "wintun",
         "amnezia",
@@ -134,11 +145,10 @@ pub(crate) fn is_vpn_name(name: &str) -> bool {
         "xray",
         "outline",
         "cloudflare warp",
-        "warp",
-        "vpn",
     ]
     .iter()
-    .any(|needle| lower.contains(needle))
+    .any(|needle| lower.contains(needle));
+    exact_brand || has_word_token(&lower, "vpn") || has_word_token(&lower, "warp")
 }
 
 #[cfg(test)]
@@ -150,7 +160,11 @@ mod tests {
         assert!(is_vpn_name("AmneziaWG Tunnel"));
         assert!(is_vpn_name("Wintun Userspace Tunnel"));
         assert!(is_vpn_name("WireGuard Tunnel"));
+        assert!(is_vpn_name("Corporate VPN"));
+        assert!(is_vpn_name("Cloudflare WARP"));
         assert!(!is_vpn_name("Realtek PCIe GbE Family Controller"));
+        assert!(!is_vpn_name("MyVPNAdapter"));
+        assert!(!is_vpn_name("WarpDrive Virtual NIC"));
         // Smoke check on host without panicking.
         let _ = is_vpn_active();
     }

@@ -645,7 +645,7 @@ function extractLabelHost(label?: string): string | null {
     }
   }
 
-  const hostPart = authority.replace(/:\d{1,5}$/, "");
+  const hostPart = authority.replace(/:\d{1,5}$/, "").replace(/\.+$/, "");
   if (parseIpv4Octets(hostPart) !== null) {
     return hostPart;
   }
@@ -735,7 +735,7 @@ export function assessWebLink(
   }
 
   const host = normalizeHost(url.hostname);
-  if (!host) return { kind: "reject" };
+  if (!host || isPrivateOrLocalHost(host)) return { kind: "reject" };
 
   const mode = opts?.mode ?? "warn";
   const labelHost = extractLabelHost(request.label);

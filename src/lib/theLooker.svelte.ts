@@ -38,40 +38,82 @@ const ACTIVE_ACTION_LABELS: Record<Exclude<LookerAction, "message" | "read">, st
 
 const slotUsers = new Map<string, Map<number, LookerEntry[]>>();
 let lookerVersion = $state(0);
+let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+let expiryTargetMs = 0;
+
+function normalizeSlot(slot: string | undefined): string {
+  return typeof slot === "string" ? slot.trim() : "";
+}
+
+function scheduleNextExpiry(): void {
+  const now = Date.now();
+  let soonest = Infinity;
+  for (const users of slotUsers.values()) {
+    for (const entries of users.values()) {
+      for (const entry of entries) {
+        if (entry.action === "message" || entry.action === "read") continue;
+        const exp = entry.at + ACTIVE_WINDOW_MS;
+        if (exp > now && exp < soonest) soonest = exp;
+      }
+    }
+  }
+  if (soonest === Infinity) {
+    if (expiryTimer !== null) {
+      clearTimeout(expiryTimer);
+      expiryTimer = null;
+      expiryTargetMs = 0;
+    }
+    return;
+  }
+  if (expiryTimer !== null && Math.abs(expiryTargetMs - soonest) <= 50) return;
+  if (expiryTimer !== null) clearTimeout(expiryTimer);
+  expiryTargetMs = soonest;
+  const delay = Math.max(50, Math.min(ACTIVE_WINDOW_MS + 100, soonest - now + 25));
+  expiryTimer = setTimeout(() => {
+    expiryTimer = null;
+    expiryTargetMs = 0;
+    lookerVersion += 1;
+    scheduleNextExpiry();
+  }, delay);
+}
 
 /**
  * Record a user activity event in a shared chat for the given account slot.
- * Ignores invalid IDs, self-DMs (`entry.peerId === userId`), and empty titles/slots.
+ * Ignores invalid IDs, self-DMs (`entry.peerId === userId`), invalid timestamps, and empty titles/slots.
  */
 export function recordLookerEvent(
   slot: string | undefined,
   userId: number,
   entry: LookerEntry,
 ): void {
-  if (!slot || !slot.trim()) return;
+  const slotKey = normalizeSlot(slot);
+  if (!slotKey) return;
   if (!Number.isFinite(userId) || userId <= 0) return;
-  if (!entry || !Number.isFinite(entry.peerId) || entry.peerId <= 0) return;
+  if (!entry || !Number.isFinite(entry.peerId) || entry.peerId === 0) return;
+  if (!Number.isFinite(entry.at) || entry.at <= 0) return;
   if (entry.peerId === userId) return;
   const chatTitle = entry.chatTitle?.trim();
   if (!chatTitle) return;
 
-  let users = slotUsers.get(slot);
+  let users = slotUsers.get(slotKey);
   if (!users) {
     users = new Map<number, LookerEntry[]>();
-    slotUsers.set(slot, users);
+    slotUsers.set(slotKey, users);
   }
 
   const existing = users.get(userId) ?? [];
+  const stale = existing.some((item) => item.peerId === entry.peerId && item.at > entry.at);
+  if (stale) return;
+
   const nextEntry: LookerEntry = {
     peerId: entry.peerId,
     chatTitle,
     action: entry.action,
     at: entry.at,
   };
-  const updated = [
-    nextEntry,
-    ...existing.filter((item) => item.peerId !== entry.peerId),
-  ].slice(0, MAX_CHATS_PER_USER);
+  const updated = [nextEntry, ...existing.filter((item) => item.peerId !== entry.peerId)]
+    .sort((a, b) => b.at - a.at)
+    .slice(0, MAX_CHATS_PER_USER);
 
   // Re-insert so the user moves to the tail (most recently used) for LRU trimming.
   if (users.has(userId)) {
@@ -85,6 +127,39 @@ export function recordLookerEvent(
   }
   users.set(userId, updated);
   lookerVersion += 1;
+  if (nextEntry.action !== "message" && nextEntry.action !== "read") {
+    scheduleNextExpiry();
+  }
+}
+
+/**
+ * Retracts an active typing/upload entry for `(userId, peerId)` (e.g. on Telegram `"cancel"`),
+ * leaving past message/read activity untouched.
+ */
+export function retractLookerEvent(
+  slot: string | undefined,
+  userId: number,
+  peerId: number,
+): void {
+  const slotKey = normalizeSlot(slot);
+  if (!slotKey || !Number.isFinite(userId) || userId <= 0 || !Number.isFinite(peerId) || peerId === 0) {
+    return;
+  }
+  const users = slotUsers.get(slotKey);
+  const existing = users?.get(userId);
+  if (!users || !existing || existing.length === 0) return;
+  const idx = existing.findIndex(
+    (item) => item.peerId === peerId && item.action !== "message" && item.action !== "read",
+  );
+  if (idx < 0) return;
+  const next = existing.filter((_, i) => i !== idx);
+  if (next.length === 0) {
+    users.delete(userId);
+  } else {
+    users.set(userId, next);
+  }
+  lookerVersion += 1;
+  scheduleNextExpiry();
 }
 
 /**
@@ -92,8 +167,9 @@ export function recordLookerEvent(
  */
 export function getLookerEntry(slot: string | undefined, userId: number): LookerEntry | null {
   void lookerVersion;
-  if (!slot || !slot.trim() || !Number.isFinite(userId) || userId <= 0) return null;
-  const list = slotUsers.get(slot)?.get(userId);
+  const slotKey = normalizeSlot(slot);
+  if (!slotKey || !Number.isFinite(userId) || userId <= 0) return null;
+  const list = slotUsers.get(slotKey)?.get(userId);
   if (!list || list.length === 0) return null;
   return list[0];
 }
@@ -103,8 +179,9 @@ export function getLookerEntry(slot: string | undefined, userId: number): Looker
  */
 export function getLookerHistory(slot: string | undefined, userId: number): LookerEntry[] {
   void lookerVersion;
-  if (!slot || !slot.trim() || !Number.isFinite(userId) || userId <= 0) return [];
-  const list = slotUsers.get(slot)?.get(userId);
+  const slotKey = normalizeSlot(slot);
+  if (!slotKey || !Number.isFinite(userId) || userId <= 0) return [];
+  const list = slotUsers.get(slotKey)?.get(userId);
   return list ? list.slice() : [];
 }
 
@@ -112,15 +189,21 @@ export function getLookerHistory(slot: string | undefined, userId: number): Look
  * Format a `LookerEntry` into a localized status line (live action within 8s, otherwise past activity).
  */
 export function formatLookerStatus(entry: LookerEntry, nowMs = Date.now()): string {
-  const delta = nowMs - entry.at;
-  if (delta < ACTIVE_WINDOW_MS && entry.action !== "message" && entry.action !== "read") {
+  const rawDelta = Number.isFinite(entry.at) ? nowMs - entry.at : 0;
+  const delta = Math.max(0, rawDelta);
+  if (
+    rawDelta > -2_000 &&
+    delta < ACTIVE_WINDOW_MS &&
+    entry.action !== "message" &&
+    entry.action !== "read"
+  ) {
     const label = ACTIVE_ACTION_LABELS[entry.action];
     if (label) {
       return `${label} в «${entry.chatTitle}»`;
     }
   }
 
-  const age = Math.max(0, delta);
+  const age = delta;
   if (age < 60_000) {
     return `был(а) активен в «${entry.chatTitle}» · только что`;
   }
@@ -141,10 +224,13 @@ export function clearLookerSlot(slot?: string): void {
     if (slotUsers.size > 0) {
       slotUsers.clear();
       lookerVersion += 1;
+      scheduleNextExpiry();
     }
     return;
   }
-  if (slotUsers.delete(slot)) {
+  const slotKey = normalizeSlot(slot);
+  if (slotKey && slotUsers.delete(slotKey)) {
     lookerVersion += 1;
+    scheduleNextExpiry();
   }
 }

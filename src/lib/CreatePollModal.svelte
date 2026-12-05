@@ -58,8 +58,10 @@
   function removeOption(idx: number) {
     if (options.length <= 2) return;
     options = options.filter((_, i) => i !== idx);
-    if (correctOption >= options.length) {
-      correctOption = Math.max(0, options.length - 1);
+    if (correctOption === idx) {
+      correctOption = Math.min(idx, Math.max(0, options.length - 1));
+    } else if (correctOption > idx) {
+      correctOption -= 1;
     }
   }
 
@@ -226,6 +228,7 @@
     width: min(440px, calc(100vw - 24px));
     max-height: min(86vh, 660px);
     overflow: auto;
+    overscroll-behavior: contain;
     padding: 16px 18px;
     border-radius: 22px;
     display: flex;
@@ -241,7 +244,7 @@
 
   .poll-head h2 {
     margin: 0;
-    font-size: 16px;
+    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
     font-weight: 650;
   }
 
@@ -260,7 +263,7 @@
 
   .poll-field span,
   .poll-label {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
 
@@ -280,7 +283,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .poll-toggles {
@@ -294,13 +297,13 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
   }
 
   .poll-error {
     margin: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--danger, #f87171);
   }
 

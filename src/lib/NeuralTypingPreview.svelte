@@ -125,11 +125,15 @@
   .nt-preview-actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
     gap: 6px;
   }
 
   .nt-side-toggle {
     display: inline-flex;
+    flex-wrap: wrap;
     padding: 2px;
     border-radius: 999px;
     border: 1px solid var(--contour-edge);
@@ -186,7 +190,7 @@
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     line-height: 1.35;
     box-shadow: inset 0 0 0 1px var(--contour-edge);
-    transition: border-radius 180ms var(--ease-out-expo);
+    transition: border-radius 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
   }
 
   .nt-bubble.out {

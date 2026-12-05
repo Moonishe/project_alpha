@@ -167,7 +167,7 @@
   .confirm {
     position: fixed;
     inset: 0;
-    z-index: var(--z-confirm, 55);
+    z-index: var(--z-confirm, 79);
     display: flex;
     align-items: center;
     justify-content: center;

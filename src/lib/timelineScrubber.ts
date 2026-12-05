@@ -66,5 +66,8 @@ const scrubberDateFmt = new Intl.DateTimeFormat("ru", {
 
 export function formatScrubberDate(unixSec: number): string {
   if (!Number.isFinite(unixSec) || unixSec <= 0) return "";
-  return scrubberDateFmt.format(new Date(unixSec * 1000));
+  const ms = unixSec * 1000;
+  const d = new Date(ms);
+  if (!Number.isFinite(ms) || Number.isNaN(d.getTime())) return "";
+  return scrubberDateFmt.format(d);
 }

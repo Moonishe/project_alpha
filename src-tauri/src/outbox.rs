@@ -353,6 +353,99 @@ fn remove(db: &Db, id: i64) -> Result<(), UiError> {
     })
 }
 
+pub(crate) const PEER_PURGE_PRE_RPC: &str = "PEER_PURGE_PRE_RPC";
+pub(crate) const PEER_PURGE_CONFIRMED: &str = "PEER_PURGE_CONFIRMED";
+pub(crate) const PEER_PURGE_PENDING: &str = "PEER_PURGE_PENDING";
+pub(crate) const PEER_PURGE_INTERRUPTED: &str = "PEER_PURGE_INTERRUPTED";
+
+pub(crate) fn mark_peer_purge_pending(db: &Db, peer_id: i64) -> Result<(), UiError> {
+    crate::chats::with_db(db, |conn| {
+        conn.execute(
+            "UPDATE outgoing_queue SET error = ?2 WHERE peer_id = ?1 AND (error IS NULL OR error = ?3)",
+            params![peer_id, PEER_PURGE_PRE_RPC, PEER_PURGE_INTERRUPTED],
+        )
+        .map(|_| ())
+    })
+}
+
+pub(crate) fn confirm_peer_purge(db: &Db, peer_id: i64) -> Result<(), UiError> {
+    crate::chats::with_db(db, |conn| {
+        conn.execute(
+            "UPDATE outgoing_queue SET error = ?2 WHERE peer_id = ?1 AND error = ?3",
+            params![peer_id, PEER_PURGE_CONFIRMED, PEER_PURGE_PRE_RPC],
+        )
+        .map(|_| ())
+    })
+}
+
+pub(crate) fn clear_peer_purge_pending(db: &Db, peer_id: i64) -> Result<(), UiError> {
+    crate::chats::with_db(db, |conn| {
+        conn.execute(
+            "UPDATE outgoing_queue SET error = NULL WHERE peer_id = ?1 AND error IN (?2, ?3, ?4, ?5)",
+            params![
+                peer_id,
+                PEER_PURGE_PRE_RPC,
+                PEER_PURGE_CONFIRMED,
+                PEER_PURGE_PENDING,
+                PEER_PURGE_INTERRUPTED
+            ],
+        )
+        .map(|_| ())
+    })
+}
+
+pub(crate) fn reconcile_peer_purge_pending(
+    db: &Db,
+    queue: &Queue,
+    slot: &str,
+) -> Result<(), UiError> {
+    // A live purge inserts into `suppressed` before writing PRE_RPC. Holding
+    // `suppressed` across the reset guarantees no new PRE_RPC can appear
+    // mid-reconcile, while sticky is read first (matching Drop lock order).
+    let mut live: HashSet<i64> = queue
+        .sticky_suppressed
+        .lock()
+        .map(|set| {
+            set.iter()
+                .filter(|(s, _, _)| s == slot)
+                .map(|(_, _, p)| *p)
+                .collect()
+        })
+        .unwrap_or_default();
+    let suppressed = queue.suppressed.lock().map_err(UiError::internal)?;
+    live.extend(
+        suppressed
+            .keys()
+            .filter(|(s, _, _)| s == slot)
+            .map(|(_, _, p)| *p),
+    );
+    crate::chats::with_db(db, |conn| {
+        let peers: Vec<i64> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT peer_id FROM outgoing_queue WHERE error = ?1",
+            )?;
+            let rows = stmt.query_map([PEER_PURGE_PRE_RPC], |r| r.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for peer_id in peers {
+            if !live.contains(&peer_id) {
+                // Fail closed: the app may have crashed after Telegram processed
+                // delete_dialog but before confirm_peer_purge hit SQLite. Never
+                // auto-send queued messages into a potentially deleted chat.
+                conn.execute(
+                    "UPDATE outgoing_queue SET error = ?3 WHERE peer_id = ?1 AND error = ?2",
+                    params![peer_id, PEER_PURGE_PRE_RPC, PEER_PURGE_INTERRUPTED],
+                )?;
+            }
+        }
+        conn.execute(
+            "UPDATE outgoing_queue SET error = ?2 WHERE error = ?1",
+            params![PEER_PURGE_PENDING, PEER_PURGE_CONFIRMED],
+        )?;
+        Ok(())
+    })
+}
+
 fn remove_for_peer(db: &Db, peer_id: i64) -> Result<(), UiError> {
     crate::chats::with_db(db, |conn| {
         conn.execute("DELETE FROM outgoing_queue WHERE peer_id = ?1", [peer_id])
@@ -662,9 +755,9 @@ impl Drop for PeerSuppressGuard<'_> {
                 }
             }
         }
-        if !stick {
-            self.queue.wake.notify_one();
-        }
+        // Wake the worker even when this peer stays sticky-suppressed so other
+        // peers' queued jobs do not stall waiting on a wake signal.
+        self.queue.wake.notify_one();
     }
 }
 
@@ -865,13 +958,8 @@ fn settle_delivery(
             // Telegram may acknowledge without providing a message ID. The
             // live stream will show the real row, so avoid a second local copy.
             rows.retain(|row| row.id > 0);
-            match remove(db, job.id) {
-                Ok(()) => discard_files(folder, job.staged_ids()),
-                Err(error) => tracing::warn!(
-                    "could not settle accepted outgoing queue item: {}",
-                    error.code
-                ),
-            }
+            remove(db, job.id)?;
+            discard_files(folder, job.staged_ids());
             Some(rows)
         }
         Err(error) => {
@@ -910,13 +998,16 @@ pub(crate) struct Receipt {
     messages: Vec<MessageRow>,
 }
 
-fn parse_staging_token(raw: Option<&str>) -> Option<(u64, Option<u64>)> {
+fn staging_epoch(raw: Option<&str>, generation: u64, peer_id: i64) -> Option<u64> {
     let trimmed = raw?.trim();
-    if let Some((gen_str, epoch_str)) = trimmed.split_once(':') {
-        Some((gen_str.parse::<u64>().ok()?, Some(epoch_str.parse::<u64>().ok()?)))
-    } else {
-        Some((trimmed.parse::<u64>().ok()?, None))
+    let mut parts = trimmed.split(':');
+    let token_gen = parts.next()?.parse::<u64>().ok()?;
+    let token_peer = parts.next()?.parse::<i64>().ok()?;
+    let token_epoch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() || token_gen != generation || token_peer != peer_id {
+        return None;
     }
+    Some(token_epoch)
 }
 
 #[tauri::command]
@@ -929,12 +1020,14 @@ pub(crate) async fn outgoing_staging_generation(
 ) -> Result<String, UiError> {
     ensure_main_window(&window)?;
     let handles = tg.handles_for(&slot).await?;
-    if let Some(pid) = peer_id {
-        let epoch = queue.peer_epoch_for(&handles.slot, handles.generation, pid);
-        Ok(format!("{}:{epoch}", handles.generation))
-    } else {
-        Ok(handles.generation.to_string())
-    }
+    let Some(pid) = peer_id else {
+        return Err(UiError::new(
+            "PEER_REQUIRED",
+            "peer_id is required to issue a staging token",
+        ));
+    };
+    let epoch = queue.peer_epoch_for(&handles.slot, handles.generation, pid);
+    Ok(format!("{}:{pid}:{epoch}", handles.generation))
 }
 
 #[tauri::command]
@@ -952,21 +1045,19 @@ pub(crate) async fn submit_outgoing(
     ensure_main_window(&window)?;
     crate::forum::validate_optional_topic(peer_id, topic_id)?;
     let handles = tg.handles_for(&slot).await?;
-    let parsed_staging = parse_staging_token(staging_generation.as_deref());
-    let staging_gen = parsed_staging.map(|(generation, _)| generation);
-    let initial_epoch = parsed_staging
-        .and_then(|(_, epoch)| epoch)
-        .unwrap_or_else(|| queue.peer_epoch_for(&handles.slot, handles.generation, peer_id));
-    if matches!(
+    let is_media = matches!(
         &submission,
         Submission::Files { .. } | Submission::FileGroups { .. } | Submission::Voice { .. }
-    ) && staging_gen != Some(handles.generation)
-    {
+    );
+    let staged_epoch = staging_epoch(staging_generation.as_deref(), handles.generation, peer_id);
+    if is_media && staged_epoch.is_none() {
         return Err(UiError::new(
             "ACCOUNT_GONE",
-            "the account changed while staging attachments",
+            "the account or chat changed while staging attachments",
         ));
     }
+    let initial_epoch = staged_epoch
+        .unwrap_or_else(|| queue.peer_epoch_for(&handles.slot, handles.generation, peer_id));
     let parts: Vec<_> = match submission {
         Submission::FileGroups { groups } if !groups.is_empty() => groups
             .into_iter()
@@ -1137,16 +1228,34 @@ pub(crate) async fn change_outgoing(
 pub(crate) async fn work(app: tauri::AppHandle) {
     let tg = app.state::<Telegram>();
     let queue = app.state::<Queue>();
+    let mut cursor: usize = 0;
+    let mut reconciled: HashSet<(String, u64)> = HashSet::new();
     loop {
         tokio::select! {
             _ = queue.wake.notified() => (),
             _ = tokio::time::sleep(Duration::from_secs(3)) => (),
         }
-        for slot in tg.ready_outbox_slots().await {
+        let mut slots: std::collections::VecDeque<String> =
+            tg.ready_outbox_slots().await.into_iter().collect();
+        if slots.is_empty() {
+            continue;
+        }
+        let shift = cursor % slots.len();
+        slots.rotate_left(shift);
+        cursor = cursor.wrapping_add(1);
+        while let Some(slot) = slots.pop_front() {
             let Ok(handles) = tg.handles_for(&slot).await else {
                 continue;
             };
-            while matches!(process(&tg, &queue, &handles, None).await, Ok(Some(_))) {}
+            let key = (handles.slot.clone(), handles.generation);
+            if reconciled.insert(key) {
+                if let Err(err) = reconcile_peer_purge_pending(&handles.db, &queue, &handles.slot) {
+                    tracing::warn!(slot = %handles.slot, "outbox purge reconcile failed: {}", err.message);
+                }
+            }
+            if matches!(process(&tg, &queue, &handles, None).await, Ok(Some(_))) {
+                slots.push_back(slot);
+            }
         }
     }
 }
@@ -1492,7 +1601,7 @@ mod tests {
 
         let queue = Arc::new(Queue::default());
         let pre_stage_epoch = queue.peer_epoch_for("1", 7, peer_id);
-        assert_eq!(parse_staging_token(Some("7:0")), Some((7, Some(0))));
+        assert_eq!(staging_epoch(Some(&format!("7:{peer_id}:0")), 7, peer_id), Some(0));
 
         // Ordering 1: in-flight delivery holds peer_lock while delete starts.
         let lock = queue.peer_lock("1", 7, peer_id);
@@ -1570,5 +1679,105 @@ mod tests {
         }
         assert!(!queue.is_suppressed("1", 2, 99));
         assert!(!queue.blocked_peers("1", 2).contains(&99));
+    }
+
+    #[test]
+    fn staging_epoch_requires_matching_generation_and_peer() {
+        assert_eq!(staging_epoch(Some("7:42:3"), 7, 42), Some(3));
+        assert_eq!(staging_epoch(Some("7:42"), 7, 42), None);
+        assert_eq!(staging_epoch(Some("7"), 7, 42), None);
+        assert_eq!(staging_epoch(Some("8:42:3"), 7, 42), None);
+        assert_eq!(staging_epoch(Some("7:99:3"), 7, 42), None);
+        assert_eq!(staging_epoch(Some("7:42:3:extra"), 7, 42), None);
+        assert_eq!(staging_epoch(None, 7, 42), None);
+    }
+
+    #[test]
+    fn peer_purge_pending_hides_rows_across_restart_and_clear_restores_them() {
+        let path = std::env::temp_dir().join(format!(
+            "kyus-outbox-purge-pending-{}-{}.db",
+            std::process::id(),
+            actions::generate_random_ids(1)[0].unsigned_abs()
+        ));
+        let db = crate::store::open(&path).unwrap();
+        let target_pending = enqueue(&db, 10, None, None, &[501], &text("pending"), 100).unwrap();
+        let target_failed = enqueue(&db, 10, None, None, &[502], &text("failed"), 100).unwrap();
+        let other_peer = enqueue(&db, 20, None, None, &[503], &text("other"), 101).unwrap();
+        fail(&db, target_failed, "CHAT_WRITE_FORBIDDEN").unwrap();
+
+        mark_peer_purge_pending(&db, 10).unwrap();
+        confirm_peer_purge(&db, 10).unwrap();
+        drop(db);
+
+        // Across restart + reconcile, confirmed purge stays hidden while other_peer is ready.
+        let db = crate::store::open(&path).unwrap();
+        let q = Queue::default();
+        reconcile_peer_purge_pending(&db, &q, "s").unwrap();
+        let ready = next_ready(&db, 105).unwrap().unwrap();
+        assert_eq!(ready.id, other_peer);
+        remove(&db, other_peer).unwrap();
+        assert!(next_ready(&db, 105).unwrap().is_none());
+        assert_eq!(
+            get(&db, target_pending).unwrap().unwrap().error.as_deref(),
+            Some(PEER_PURGE_CONFIRMED)
+        );
+        assert_eq!(
+            get(&db, target_failed).unwrap().unwrap().error.as_deref(),
+            Some("CHAT_WRITE_FORBIDDEN")
+        );
+
+        // On RPC rollback, clear_peer_purge_pending restores purge-marked rows only.
+        clear_peer_purge_pending(&db, 10).unwrap();
+        let restored = next_ready(&db, 105).unwrap().unwrap();
+        assert_eq!(restored.id, target_pending);
+        assert_eq!(
+            get(&db, target_failed).unwrap().unwrap().error.as_deref(),
+            Some("CHAT_WRITE_FORBIDDEN")
+        );
+
+        // Live suppressed peer must survive reconcile; stale pre-RPC fails closed
+        // into PEER_PURGE_INTERRUPTED once no live guard holds it so a crash
+        // between remote delete_dialog and local confirmation can never auto-send.
+        let guard = q.suppress_peer("s", 1, 10);
+        mark_peer_purge_pending(&db, 10).unwrap();
+        reconcile_peer_purge_pending(&db, &q, "s").unwrap();
+        assert_eq!(
+            get(&db, target_pending).unwrap().unwrap().error.as_deref(),
+            Some(PEER_PURGE_PRE_RPC)
+        );
+        drop(guard);
+        reconcile_peer_purge_pending(&db, &q, "s").unwrap();
+        assert!(next_ready(&db, 105).unwrap().is_none());
+        assert_eq!(
+            get(&db, target_pending).unwrap().unwrap().error.as_deref(),
+            Some(PEER_PURGE_INTERRUPTED)
+        );
+        // Retrying deletion picks up PEER_PURGE_INTERRUPTED rows and moves them through purge.
+        mark_peer_purge_pending(&db, 10).unwrap();
+        assert_eq!(
+            get(&db, target_pending).unwrap().unwrap().error.as_deref(),
+            Some(PEER_PURGE_PRE_RPC)
+        );
+        confirm_peer_purge(&db, 10).unwrap();
+        assert_eq!(
+            get(&db, target_pending).unwrap().unwrap().error.as_deref(),
+            Some(PEER_PURGE_CONFIRMED)
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn sticky_drop_still_wakes_worker() {
+        let q = Queue::default();
+        {
+            let mut g = q.suppress_peer("s", 1, 7);
+            g.mark_remote_confirmed();
+        }
+        assert!(q.is_suppressed("s", 1, 7));
+        tokio::time::timeout(Duration::from_millis(200), q.wake.notified())
+            .await
+            .expect("worker must be woken even on sticky suppression");
     }
 }

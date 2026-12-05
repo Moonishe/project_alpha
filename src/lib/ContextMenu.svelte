@@ -131,6 +131,7 @@
 
   // Focus enters on open and returns to the invoking row on close. The effect
   // depends on the menu state only, not on `active` (which arrows change).
+  let focusInvoker: HTMLElement | null = null;
   $effect(() => {
     const hasMenu =
       contextMenu.items.length > 0 ||
@@ -139,7 +140,10 @@
     clearHoldMorph();
     expandedSubmenuIndex = null;
     if (!hasMenu) return;
-    const previous = document.activeElement as HTMLElement | null;
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (activeEl && !box?.contains(activeEl)) {
+      focusInvoker = activeEl;
+    }
     active = 0;
     tick().then(() => {
       const list = buttons();
@@ -155,9 +159,11 @@
         contextMenu.items.length === 0 &&
         !contextMenu.strip &&
         contextMenu.quickActions.length === 0 &&
-        previous
+        focusInvoker
       ) {
-        previous.focus({ preventScroll: true });
+        const target = focusInvoker;
+        focusInvoker = null;
+        if (target.isConnected) target.focus({ preventScroll: true });
       }
     };
   });
@@ -263,9 +269,12 @@
     qa.action();
   }
 
-  function runSubmenuItem(sub: MenuItem, event?: MouseEvent) {
+  async function runSubmenuItem(sub: MenuItem, event?: MouseEvent) {
     if (sub.disabled) return;
     rememberToastAnchor(event?.clientX || contextMenu.x, event?.clientY || contextMenu.y);
+    clearHoldMorph();
+    closeMenu();
+    await tick();
     sub.action();
   }
 
@@ -341,6 +350,12 @@
       closeMenu();
     }
   }}
+  onpointerup={() => {
+    if (pressedIndex !== null) clearHoldMorph();
+  }}
+  onpointercancel={() => {
+    if (pressedIndex !== null) clearHoldMorph();
+  }}
   onblur={closeMenu}
   onresize={closeMenu}
 />
@@ -376,6 +391,7 @@
         {#each contextMenu.quickActions as qa (qa.id)}
           <button
             type="button"
+            role="menuitem"
             class="quick-btn"
             class:danger={qa.danger}
             title={qa.label}
@@ -398,6 +414,8 @@
       >
         {#each contextMenu.strip.emojis as emoji (emoji)}
           <button
+            type="button"
+            role="menuitem"
             class="emoji"
             class:on={emoji === contextMenu.strip.active}
             tabindex="-1"
@@ -434,7 +452,10 @@
               aria-label={isMorphed && item.holdVariant ? item.holdVariant.label : item.label}
               onpointerenter={(event) => hoverItem(item, index, event.currentTarget)}
               onpointerdown={(event) => pointerDownItem(event, item, index)}
-              onpointerup={() => (pressedIndex = null)}
+              onpointerup={() => {
+                pressedIndex = null;
+                if (chargingIndex === index) clearHoldMorph();
+              }}
               onpointerleave={() => pointerLeaveItem(index)}
               onclick={(event) => run(item, index, event)}
             >
@@ -657,6 +678,7 @@
     padding: 8px 8px 5px;
     overflow-x: auto;
     overflow-y: hidden;
+    overscroll-behavior: contain;
     scrollbar-width: none;
   }
 
@@ -736,6 +758,7 @@
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
+    overscroll-behavior: contain;
     border-radius: inherit;
     display: flex;
     flex-direction: column;

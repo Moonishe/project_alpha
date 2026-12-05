@@ -367,6 +367,10 @@ impl SafeDownloadIter {
                 request.offset = request
                     .offset
                     .saturating_add((request.limit as i64).saturating_mul(n as i64));
+            } else if let SafeVariant::PreDownloaded(data) = &mut self.variant {
+                let skip = (n as usize).saturating_mul(MAX_CHUNK_SIZE as usize);
+                data.drain(..skip.min(data.len()));
+                self.done = data.is_empty();
             }
         }
         self
@@ -374,16 +378,17 @@ impl SafeDownloadIter {
 
     fn classify_response(
         size: Option<usize>,
+        wire_limit: usize,
+        raw_len: usize,
         request: &mut tl::functions::upload::GetFile,
         response: tl::enums::upload::File,
     ) -> Result<ChunkStep, UiError> {
         match response {
             tl::enums::upload::File::File(f) => {
-                let reached_known_size = size.is_some_and(|known| {
-                    (request.offset.max(0) as usize).saturating_add(f.bytes.len()) >= known
-                });
-                let finished = reached_known_size || f.bytes.len() < request.limit as usize;
-                request.offset += request.limit as i64;
+                request.offset = request.offset.saturating_add(f.bytes.len() as i64);
+                let finished = f.bytes.is_empty()
+                    || size.is_some_and(|known| request.offset as u64 >= known as u64)
+                    || (size.is_none() && raw_len < wire_limit);
                 if finished {
                     Ok(ChunkStep::Done((!f.bytes.is_empty()).then_some(f.bytes)))
                 } else {
@@ -420,46 +425,63 @@ impl SafeDownloadIter {
             };
         }
 
-        let variant = std::mem::replace(&mut self.variant, SafeVariant::Empty);
-        let mut request = match variant {
+        let request = match &mut self.variant {
             SafeVariant::Request(r) => r,
             SafeVariant::PreDownloaded(data) => {
                 self.done = true;
-                return Ok(Some(data));
+                return Ok(Some(std::mem::take(data)));
             }
             SafeVariant::PreFailed(msg) => {
                 self.done = true;
-                return Err(UiError::new("MEDIA_EMPTY", msg));
+                return Err(UiError::new("MEDIA_EMPTY", std::mem::take(msg)));
             }
             SafeVariant::Empty => return Ok(None),
         };
 
         for _attempt in 0..MAX_DOWNLOAD_RETRIES {
             let dc = self.shared_dc.current_dc();
+            let mut wire = (*request).clone();
+            let prefix = (wire.offset % 4096) as usize;
+            wire.offset -= prefix as i64;
+            let room = (1_048_576 - wire.offset % 1_048_576) as i32;
+            if wire.limit > room {
+                wire.precise = true;
+                wire.limit = room;
+            }
             let reply = if let Some(dc) = dc {
-                self.client.invoke_in_dc(dc, &request).await
+                self.client.invoke_in_dc(dc, &wire).await
             } else {
-                self.client.invoke(&request).await
+                self.client.invoke(&wire).await
             };
             match reply {
-                Ok(file) => match Self::classify_response(self.size, &mut request, file)? {
-                    ChunkStep::Done(maybe_bytes) => {
-                        self.done = true;
-                        self.variant = SafeVariant::Request(request);
-                        return Ok(maybe_bytes);
+                Ok(mut file) => {
+                    let raw_len = match &file {
+                        tl::enums::upload::File::File(part) => part.bytes.len(),
+                        tl::enums::upload::File::CdnRedirect(_) => wire.limit.max(0) as usize,
+                    };
+                    if let tl::enums::upload::File::File(part) = &mut file {
+                        let overlap = prefix.min(part.bytes.len());
+                        part.bytes.drain(..overlap);
                     }
-                    ChunkStep::Next(bytes) => {
-                        self.variant = SafeVariant::Request(request);
-                        return Ok(Some(bytes));
+                    match Self::classify_response(self.size, wire.limit.max(0) as usize, raw_len, request, file) {
+                        Ok(ChunkStep::Done(bytes)) => {
+                            self.done = true;
+                            return Ok(bytes);
+                        }
+                        Ok(ChunkStep::Next(bytes)) => return Ok(Some(bytes)),
+                        Ok(ChunkStep::RetryPrecise) => continue,
+                        Err(err) => {
+                            self.done = true;
+                            return Err(err);
+                        }
                     }
-                    ChunkStep::RetryPrecise => continue,
-                },
+                }
                 Err(InvocationError::Rpc(err)) if err.name == "AUTH_KEY_UNREGISTERED" => {
                     let Some(dc) = dc else {
                         self.done = true;
                         return Err(InvocationError::Rpc(err).into());
                     };
-                    if !self.retried_auth_dcs.insert(dc) {
+                    if self.retried_auth_dcs.contains(&dc) {
                         self.done = true;
                         return Err(UiError::new(
                             "AUTH_KEY_UNREGISTERED",
@@ -470,6 +492,7 @@ impl SafeDownloadIter {
                         self.done = true;
                         return Err(copy_err);
                     }
+                    self.retried_auth_dcs.insert(dc);
                     continue;
                 }
                 Err(InvocationError::Rpc(err)) if err.code == FILE_MIGRATE_ERROR => {
@@ -618,11 +641,11 @@ mod tests {
             file_hashes: vec![],
         });
 
-        let first = SafeDownloadIter::classify_response(None, &mut req, cdn.clone());
+        let first = SafeDownloadIter::classify_response(None, 4096, 4096, &mut req, cdn.clone());
         assert!(matches!(first, Ok(ChunkStep::RetryPrecise)));
         assert!(req.precise);
 
-        let err = match SafeDownloadIter::classify_response(None, &mut req, cdn) {
+        let err = match SafeDownloadIter::classify_response(None, 4096, 4096, &mut req, cdn) {
             Ok(_) => panic!("second CdnRedirect must return typed error"),
             Err(e) => e,
         };

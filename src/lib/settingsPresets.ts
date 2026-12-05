@@ -1,9 +1,24 @@
+import { getCurrentAccountSlot } from "./ipc";
 import { exportSettingsJson, getSettingsDefaultsSnapshot, importSettingsJson } from "./settings.svelte";
 import type { Theme } from "./theme";
 
 const PRESETS_KEY = "kyus.settings.presets";
 const MAX_PRESETS = 20;
+const SECRET_SETTING_KEYS = new Set(["groqApiKey", "llmApiKeys", "translationDeeplKey"]);
 export const SAVED_PRESET_TAG = "#kyus_preset";
+
+function presetsStorageKey(slot = getCurrentAccountSlot()): string {
+  return slot ? `${PRESETS_KEY}:${slot}` : PRESETS_KEY;
+}
+
+export function clearSettingsPresetsSlot(slot: string): void {
+  if (!slot) return;
+  try {
+    localStorage.removeItem(presetsStorageKey(slot));
+  } catch {
+    // Ignore storage errors.
+  }
+}
 
 export type SettingsPreset = {
   id: string;
@@ -16,53 +31,80 @@ function sanitizePresetName(name: string): string {
   return name.trim().replace(/\s+/g, " ").slice(0, 48);
 }
 
-export function listSettingsPresets(): SettingsPreset[] {
-  try {
-    const raw = JSON.parse(localStorage.getItem(PRESETS_KEY) ?? "[]");
-    if (!Array.isArray(raw)) return [];
-    const out: SettingsPreset[] = [];
-    for (const item of raw) {
-      if (
-        item &&
-        typeof item === "object" &&
-        typeof (item as SettingsPreset).id === "string" &&
-        typeof (item as SettingsPreset).name === "string" &&
-        typeof (item as SettingsPreset).json === "string"
-      ) {
-        out.push({
-          id: (item as SettingsPreset).id,
-          name: sanitizePresetName((item as SettingsPreset).name) || "Пресет",
-          createdAt:
-            typeof (item as SettingsPreset).createdAt === "number"
-              ? (item as SettingsPreset).createdAt
-              : 0,
-          json: (item as SettingsPreset).json,
-        });
-        if (out.length >= MAX_PRESETS) break;
-      }
+function parsePresetsList(rawJson: string | null): SettingsPreset[] {
+  if (!rawJson) return [];
+  const raw = JSON.parse(rawJson);
+  if (!Array.isArray(raw)) return [];
+  const out: SettingsPreset[] = [];
+  for (const item of raw) {
+    if (
+      item &&
+      typeof item === "object" &&
+      typeof (item as SettingsPreset).id === "string" &&
+      typeof (item as SettingsPreset).name === "string" &&
+      typeof (item as SettingsPreset).json === "string"
+    ) {
+      out.push({
+        id: (item as SettingsPreset).id,
+        name: sanitizePresetName((item as SettingsPreset).name) || "Пресет",
+        createdAt:
+          typeof (item as SettingsPreset).createdAt === "number"
+            ? (item as SettingsPreset).createdAt
+            : 0,
+        json: (item as SettingsPreset).json,
+      });
+      if (out.length >= MAX_PRESETS) break;
     }
-    return out;
+  }
+  return out;
+}
+
+export function listSettingsPresets(slot = getCurrentAccountSlot()): SettingsPreset[] {
+  try {
+    const key = presetsStorageKey(slot);
+    const stored = localStorage.getItem(key);
+    if (slot && stored === null) {
+      const legacy = parsePresetsList(localStorage.getItem(PRESETS_KEY));
+      if (legacy.length > 0) {
+        try {
+          localStorage.setItem(key, JSON.stringify(legacy));
+          localStorage.removeItem(PRESETS_KEY);
+        } catch {
+          // Storage full or disabled; still return parsed legacy presets cleanly.
+        }
+        return legacy;
+      }
+      return [];
+    }
+    return parsePresetsList(stored);
   } catch {
     return [];
   }
 }
 
-function writePresets(list: SettingsPreset[]): void {
+function writePresets(list: SettingsPreset[], slot = getCurrentAccountSlot()): void {
   try {
-    localStorage.setItem(PRESETS_KEY, JSON.stringify(list.slice(0, MAX_PRESETS)));
+    localStorage.setItem(presetsStorageKey(slot), JSON.stringify(list.slice(0, MAX_PRESETS)));
   } catch {
     // Storage full or disabled.
   }
 }
 
-/** Saves current settings (always secret-redacted via `exportSettingsJson`) as a named preset. */
-export function saveSettingsPreset(name: string, theme?: Theme): SettingsPreset {
+/** Saves current settings (always secret-redacted) as a named preset. */
+export function saveSettingsPreset(name: string, theme?: Theme, slot = getCurrentAccountSlot()): SettingsPreset {
   const cleanName = sanitizePresetName(name);
   if (!cleanName) {
     throw new Error("Введите название пресета");
   }
-  const json = exportSettingsJson(true, theme);
-  const list = listSettingsPresets();
+  const parsed = JSON.parse(exportSettingsJson(true, theme)) as {
+    schemaVersion: number;
+    themeIncluded: boolean;
+    theme?: Theme;
+    settings: Record<string, unknown>;
+  };
+  for (const key of SECRET_SETTING_KEYS) delete parsed.settings[key];
+  const json = JSON.stringify(parsed, null, 2);
+  const list = listSettingsPresets(slot);
   const existingIdx = list.findIndex(
     (p) => p.name.toLocaleLowerCase() === cleanName.toLocaleLowerCase(),
   );
@@ -75,12 +117,12 @@ export function saveSettingsPreset(name: string, theme?: Theme): SettingsPreset 
   const next = existingIdx >= 0
     ? [preset, ...list.filter((_, i) => i !== existingIdx)]
     : [preset, ...list];
-  writePresets(next.slice(0, MAX_PRESETS));
+  writePresets(next.slice(0, MAX_PRESETS), slot);
   return preset;
 }
 
-export function applySettingsPreset(id: string, applyTheme?: (theme: Theme | undefined) => void): SettingsPreset {
-  const found = listSettingsPresets().find((p) => p.id === id);
+export function applySettingsPreset(id: string, applyTheme?: (theme: Theme | undefined) => void, slot = getCurrentAccountSlot()): SettingsPreset {
+  const found = listSettingsPresets(slot).find((p) => p.id === id);
   if (!found) {
     throw new Error("Пресет не найден");
   }
@@ -89,9 +131,9 @@ export function applySettingsPreset(id: string, applyTheme?: (theme: Theme | und
   return found;
 }
 
-export function deleteSettingsPreset(id: string): SettingsPreset[] {
-  const next = listSettingsPresets().filter((p) => p.id !== id);
-  writePresets(next);
+export function deleteSettingsPreset(id: string, slot = getCurrentAccountSlot()): SettingsPreset[] {
+  const next = listSettingsPresets(slot).filter((p) => p.id !== id);
+  writePresets(next, slot);
   return next;
 }
 
@@ -111,7 +153,7 @@ export function buildSavedMessagesBackupPayload(presetName = "Kyus", includeThem
   const defaults = getSettingsDefaultsSnapshot();
   const delta: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(parsed.settings)) {
-    if (k === "groqApiKey") continue;
+    if (SECRET_SETTING_KEYS.has(k)) continue;
     if (JSON.stringify(v) !== JSON.stringify(defaults[k])) {
       delta[k] = v;
     }

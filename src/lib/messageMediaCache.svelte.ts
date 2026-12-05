@@ -26,19 +26,34 @@ export function beginMessageCacheEviction(slot: string, peerId: number, expected
   if (keys.some((id) => pending.has(id))) return null;
   for (const id of keys) pending.add(id);
 
+  let pendingCleared = false;
+  let evictionApplied = false;
+  const cleanupPending = () => {
+    if (pendingCleared) return;
+    pendingCleared = true;
+    for (const id of keys) pending.delete(id);
+  };
+  const guardTimer = setTimeout(() => {
+    cleanupPending();
+  }, 60_000);
+
   return (affectedIds: readonly number[] = []) => {
-    for (const id of affectedIds) {
-      const evictedKey = key(slot, peerId, id);
-      if (!evicted.has(evictedKey)) {
-        while (evicted.size >= MAX_EVICTED_MEDIA) {
-          const oldest = evicted.values().next().value;
-          if (oldest === undefined) break;
-          evicted.delete(oldest);
+    clearTimeout(guardTimer);
+    if (!evictionApplied) {
+      evictionApplied = true;
+      for (const id of affectedIds) {
+        const evictedKey = key(slot, peerId, id);
+        if (!evicted.has(evictedKey)) {
+          while (evicted.size >= MAX_EVICTED_MEDIA) {
+            const oldest = evicted.values().next().value;
+            if (oldest === undefined) break;
+            evicted.delete(oldest);
+          }
+          evicted.add(evictedKey);
         }
-        evicted.add(evictedKey);
       }
     }
-    for (const id of keys) pending.delete(id);
+    cleanupPending();
   };
 }
 

@@ -186,9 +186,12 @@ impl Decoder<'_> {
                     .buttons
                     .iter()
                     .take(16)
-                    .map(|raw| {
+                    .filter_map(|raw| {
+                        if !self.admit(next) {
+                            return None;
+                        }
                         let tl::enums::PageButton::Button(raw) = raw;
-                        Self::button(&raw.text, &raw.r#type)
+                        self.button(&raw.text, &raw.r#type, next + 1)
                     })
                     .collect(),
             },
@@ -204,9 +207,14 @@ impl Decoder<'_> {
                     .items
                     .iter()
                     .take(128)
-                    .map(|item| match item {
-                        PageListItem::Text(t) => vec![self.text_block(&t.text, Paragraph, next)],
-                        PageListItem::Blocks(b) => self.blocks(&b.blocks, next),
+                    .map_while(|item| {
+                        if !self.admit(next) {
+                            return None;
+                        }
+                        Some(match item {
+                            PageListItem::Text(t) => vec![self.text_block(&t.text, Paragraph, next + 1)],
+                            PageListItem::Blocks(b) => self.blocks(&b.blocks, next + 1),
+                        })
                     })
                     .collect(),
             },
@@ -217,11 +225,16 @@ impl Decoder<'_> {
                     .items
                     .iter()
                     .take(128)
-                    .map(|item| match item {
-                        PageListOrderedItem::Text(t) => {
-                            vec![self.text_block(&t.text, Paragraph, next)]
+                    .map_while(|item| {
+                        if !self.admit(next) {
+                            return None;
                         }
-                        PageListOrderedItem::Blocks(b) => self.blocks(&b.blocks, next),
+                        Some(match item {
+                            PageListOrderedItem::Text(t) => {
+                                vec![self.text_block(&t.text, Paragraph, next + 1)]
+                            }
+                            PageListOrderedItem::Blocks(b) => self.blocks(&b.blocks, next + 1),
+                        })
                     })
                     .collect(),
             },
@@ -308,11 +321,17 @@ impl Decoder<'_> {
         }
         let entities = formats
             .iter()
-            .map(|(kind, target)| Entity {
-                kind: (*kind).to_owned(),
-                offset: 0,
-                length,
-                target: target.clone(),
+            .filter_map(|(kind, target)| {
+                if let Some(target) = target {
+                    let units = target.encode_utf16().count();
+                    self.text_units = self.text_units.checked_sub(units)?;
+                }
+                Some(Entity {
+                    kind: (*kind).to_owned(),
+                    offset: 0,
+                    length,
+                    target: target.clone(),
+                })
             })
             .collect();
         Some(RichInline::Text { text, entities })
@@ -348,6 +367,9 @@ impl Decoder<'_> {
                 return;
             }
             R::TextConcat(t) => {
+                if depth == MAX_DEPTH {
+                    return;
+                }
                 for part in &t.texts {
                     if self.nodes == 0 {
                         break;
@@ -360,10 +382,8 @@ impl Decoder<'_> {
                 // A concealed button must not be pressable before its spoiler is revealed.
                 if !self.interactive || styles.iter().any(|(style, _)| *style == "spoiler") {
                     self.inline(&t.text, styles, out, depth + 1);
-                } else {
-                    out.push(RichInline::Button {
-                        button: Self::button(&t.text, &t.r#type),
-                    });
+                } else if let Some(button) = self.button(&t.text, &t.r#type, depth + 1) {
+                    out.push(RichInline::Button { button });
                 }
                 return;
             }
@@ -375,7 +395,7 @@ impl Decoder<'_> {
             R::TextSpoiler(t) => (&t.text, Some(("spoiler", None))),
             R::TextUrl(t) => (
                 &t.text,
-                Some(("textUrl", Some(t.url.chars().take(2048).collect()))),
+                Self::fits_payload(&t.url).then(|| ("textUrl", Some(t.url.clone()))),
             ),
             R::TextAutoUrl(t) => (&t.text, Some(("url", None))),
             R::TextEmail(t) => (
@@ -408,35 +428,63 @@ impl Decoder<'_> {
         styles.truncate(restore);
     }
 
-    fn button(label: &tl::enums::RichText, raw: &tl::enums::InlineButtonType) -> InlineButton {
+    fn fits_payload(value: &str) -> bool {
+        value.len() <= 2048 * 4 && value.chars().count() <= 2048
+    }
+
+    fn button(
+        &mut self,
+        label: &tl::enums::RichText,
+        raw: &tl::enums::InlineButtonType,
+        depth: usize,
+    ) -> Option<InlineButton> {
         use tl::enums::InlineButtonType as B;
+        if depth > MAX_DEPTH || self.nodes == 0 || self.text_units == 0 {
+            return None;
+        }
+        let nodes = self.nodes.min(64);
+        let text_units = self.text_units.min(160);
         let mut decoder = Self {
-            nodes: 64,
-            text_units: 160,
+            nodes,
+            text_units,
             documents: &[],
             interactive: false,
         };
-        let text: String = decoder
-            .inlines(label, MAX_DEPTH / 2)
-            .into_iter()
-            .filter_map(|part| match part {
-                RichInline::Text { text, .. } => Some(text),
-                RichInline::Button { .. } => None,
-            })
-            .collect();
+        let parts = decoder.inlines(label, depth);
+        self.nodes -= nodes - decoder.nodes;
+        self.text_units -= text_units - decoder.text_units;
+        let mut text = String::new();
+        for part in parts {
+            if let RichInline::Text { text: fragment, entities } = part {
+                // InlineButton has no entity field. Never flatten concealed text.
+                if entities.iter().any(|entity| entity.kind == "spoiler") {
+                    return Some(InlineButton {
+                        kind: "other".to_owned(),
+                        data: None,
+                        text: String::new(),
+                    });
+                }
+                text.push_str(&fragment);
+            }
+        }
+        if text.is_empty() {
+            return None;
+        }
         let (kind, data) = match raw {
             B::Callback(callback) if !callback.requires_password && callback.data.len() <= 256 => {
                 ("callback", Some(STANDARD.encode(&callback.data)))
             }
-            B::Url(url) => ("url", Some(url.url.chars().take(2048).collect())),
-            B::Copy(copy) => ("copy", Some(copy.copy_text.chars().take(2048).collect())),
+            B::Url(url) if Self::fits_payload(&url.url) => ("url", Some(url.url.clone())),
+            B::Copy(copy) if Self::fits_payload(&copy.copy_text) => {
+                ("copy", Some(copy.copy_text.clone()))
+            }
             _ => ("other", None),
         };
-        InlineButton {
+        Some(InlineButton {
             kind: kind.to_owned(),
             data,
             text,
-        }
+        })
     }
 }
 

@@ -234,15 +234,18 @@
       resetZoom();
       return;
     }
+    const ratio = nextScale / scale;
     if (clientX !== undefined && clientY !== undefined && viewportEl) {
       const rect = viewportEl.getBoundingClientRect();
       const cx = rect.left + rect.width / 2;
       const cy = rect.top + rect.height / 2;
       const dx = clientX - cx;
       const dy = clientY - cy;
-      const ratio = nextScale / scale;
       tx = dx - (dx - tx) * ratio;
       ty = dy - (dy - ty) * ratio;
+    } else {
+      tx *= ratio;
+      ty *= ratio;
     }
     scale = nextScale;
     oneToOneActive = false;
@@ -413,7 +416,14 @@
       trapTab(event);
       return;
     }
-    if (event.ctrlKey || event.altKey || event.metaKey || isEditableTarget(event.target)) return;
+    if (isEditableTarget(event.target)) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      onclose();
+      return;
+    }
+    if (event.ctrlKey || event.altKey || event.metaKey) return;
     if (event.key === "ArrowLeft") {
       if (hasPrev) {
         event.preventDefault();
@@ -463,9 +473,10 @@
     `translate3d(${tx}px, ${ty}px, 0) scale(${scale}) rotate(${rotate}deg)`,
   );
   const isRound = $derived(viewer.message.kind === "round");
+  let toolbarHeight = $state(48);
 </script>
 
-<svelte:window onkeydown={handleKeydown} onpointermove={handlePointerMove} onpointerup={finishDrag} onpointercancel={finishDrag} />
+<svelte:window onkeydowncapture={handleKeydown} onpointermove={handlePointerMove} onpointerup={finishDrag} onpointercancel={finishDrag} />
 
 <div
   class="viewer"
@@ -474,9 +485,14 @@
   aria-label="Просмотр"
   tabindex="-1"
   bind:this={viewerEl}
+  style:--viewer-toolbar-h={`${toolbarHeight}px`}
   {oncontextmenu}
 >
-  <div class="viewer-toolbar glass-surface" use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}>
+  <div
+    class="viewer-toolbar glass-surface"
+    bind:offsetHeight={toolbarHeight}
+    use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}
+  >
     {#if index !== undefined && index >= 0 && total !== undefined && total > 0}
       <span class="viewer-counter">{index + 1} / {total}</span>
     {/if}
@@ -614,7 +630,14 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 28px;
+    padding: calc(var(--viewer-toolbar-h, 48px) + 20px) 28px 28px;
+    box-sizing: border-box;
+  }
+
+  @media (max-width: 520px) {
+    .viewer {
+      padding: calc(var(--viewer-toolbar-h, 48px) + 18px) 12px 16px;
+    }
   }
 
   .viewer-backdrop {
@@ -629,8 +652,8 @@
 
   .viewer-toolbar.glass-surface,
   .viewer-nav.glass-surface {
-    --glass-rgb: 18 24 36;
-    --glass-surface-alpha: 0.36;
+    --glass-rgb: 14 19 29;
+    --glass-surface-alpha: 0.72;
     --glass-panel-solid: #151c26;
     --contour-top: rgb(255 255 255 / 72%);
     --contour-edge: rgb(255 255 255 / 22%);
@@ -641,15 +664,15 @@
 
   :global(:root[data-theme="light"]) .viewer-toolbar.glass-surface,
   :global(:root[data-theme="light"]) .viewer-nav.glass-surface {
-    --glass-rgb: 18 24 36;
-    --glass-surface-alpha: 0.36;
+    --glass-rgb: 14 19 29;
+    --glass-surface-alpha: 0.72;
     --glass-panel-solid: #151c26;
     --contour-top: rgb(255 255 255 / 72%);
     --contour-edge: rgb(255 255 255 / 22%);
     --contour-bottom: rgb(0 0 0 / 48%);
     --irid-cyan: rgb(110 225 255 / 38%);
     --irid-violet: rgb(192 146 255 / 32%);
-    --glass-outer-stroke: rgb(0 0 0 / 48%);
+    --glass-outer-stroke: rgb(0 0 0 / 56%);
   }
 
   .viewer-toolbar {
@@ -659,18 +682,22 @@
     z-index: 3;
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
+    row-gap: 4px;
     gap: 6px;
     padding: 4px 6px;
     border-radius: 22px;
+    max-width: calc(100vw - 24px);
   }
 
   .viewer-tool,
   .viewer-save,
   .viewer-close {
     border: none;
-    background: rgb(255 255 255 / 10%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 16%);
+    background: rgb(0 0 0 / 32%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 18%);
     color: #fff;
+    text-shadow: 0 1px 2px rgb(0 0 0 / 55%);
     cursor: pointer;
     transition: background-color 140ms ease, opacity 140ms ease;
   }
@@ -694,13 +721,16 @@
 
   .viewer-save {
     height: 34px;
+    max-width: 200px;
     padding: 0 14px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+    display: block;
+    line-height: 34px;
     border-radius: var(--radius-pill, 9999px);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .viewer-close {
@@ -722,7 +752,7 @@
 
   .viewer-tool.active {
     background: var(--accent, #5ea5e8);
-    color: #fff;
+    color: var(--accent-text, #fff);
   }
 
   .viewer-tool:disabled,
@@ -874,6 +904,7 @@
     max-width: min(640px, calc(100vw - 48px));
     max-height: 110px;
     overflow: auto;
+    overscroll-behavior: contain;
     padding: 8px 14px;
     border-radius: 14px;
     background: rgb(16 22 32 / 72%);

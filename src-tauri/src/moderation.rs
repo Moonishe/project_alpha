@@ -112,19 +112,14 @@ impl BlockList {
     ) -> Result<BlockedPeersSnapshot, UiError> {
         let _guard = self.refresh_lock.lock().await;
         {
-            let mut state = self.state();
+            let state = self.state();
             if state.ready && !force {
                 return Ok(state.snapshot());
             }
-            state.during_refresh = Some(HashMap::new());
         }
-        match fetch_blocked(client).await {
-            Ok(peers) => Ok(self.state().finish(peers)),
-            Err(error) => {
-                self.state().during_refresh = None;
-                Err(error)
-            }
-        }
+        let _reset = DuringRefreshReset::begin(self);
+        let peers = fetch_blocked(client, self).await?;
+        Ok(self.state().finish(peers))
     }
 
     pub(crate) fn hides(
@@ -166,37 +161,54 @@ impl From<BlockedPeersSnapshot> for UiEvent {
     }
 }
 
-async fn fetch_blocked(client: &Client) -> Result<HashSet<i64>, UiError> {
+const MAX_BLOCK_SCAN_RETRIES: usize = 3;
+
+async fn fetch_blocked(client: &Client, block_list: &BlockList) -> Result<HashSet<i64>, UiError> {
     use tl::enums::contacts::Blocked;
-    let mut peers = HashSet::new();
-    let mut offset = 0i32;
-    loop {
-        let page = client
-            .invoke(&tl::functions::contacts::GetBlocked {
-                my_stories_from: false,
-                offset,
-                limit: BLOCK_PAGE_SIZE,
-            })
-            .await?;
-        let (rows, count) = match page {
-            Blocked::Blocked(page) => (page.blocked, None),
-            Blocked::Slice(page) => (page.blocked, Some(page.count)),
-        };
-        let len = rows.len() as i32;
-        peers.extend(
-            rows.into_iter()
-                .map(|tl::enums::PeerBlocked::Blocked(row)| dialog_id(row.peer_id.into())),
-        );
-        offset = offset
-            .checked_add(len)
-            .ok_or_else(|| UiError::internal("invalid block-list page offset"))?;
-        if count.is_none_or(|count| offset >= count) {
-            return Ok(peers);
+    for attempt in 0..=MAX_BLOCK_SCAN_RETRIES {
+        if attempt > 0 {
+            block_list.reset_refresh_deltas();
         }
-        if len == 0 {
-            return Err(UiError::internal("incomplete block-list page"));
+        let mut peers = HashSet::new();
+        let mut offset = 0i32;
+        let mut pages = 0usize;
+        loop {
+            let page = client
+                .invoke(&tl::functions::contacts::GetBlocked {
+                    my_stories_from: false,
+                    offset,
+                    limit: BLOCK_PAGE_SIZE,
+                })
+                .await?;
+            pages += 1;
+            let (rows, count) = match page {
+                Blocked::Blocked(page) => (page.blocked, None),
+                Blocked::Slice(page) => (page.blocked, Some(page.count)),
+            };
+            let len = rows.len() as i32;
+            peers.extend(
+                rows.into_iter()
+                    .map(|tl::enums::PeerBlocked::Blocked(row)| dialog_id(row.peer_id.into())),
+            );
+            offset = offset
+                .checked_add(len)
+                .ok_or_else(|| UiError::internal("invalid block-list page offset"))?;
+            let done = count.is_none_or(|count| offset >= count);
+            if block_list.has_refresh_deltas() && (!done || pages > 1) {
+                break;
+            }
+            if done {
+                return Ok(peers);
+            }
+            if len == 0 {
+                return Err(UiError::internal("incomplete block-list page"));
+            }
         }
     }
+    Err(UiError::new(
+        "BLOCK_LIST_UNSTABLE",
+        "block list changed during scan; retry",
+    ))
 }
 
 pub(crate) fn main_block_delta(update: &tl::types::UpdatePeerBlocked) -> (i64, bool) {
@@ -223,6 +235,38 @@ fn check_account(tg: &Telegram, handles: &Handles) -> Result<(), UiError> {
     }
 }
 
+impl BlockList {
+    fn has_refresh_deltas(&self) -> bool {
+        self.state()
+            .during_refresh
+            .as_ref()
+            .is_some_and(|deltas| !deltas.is_empty())
+    }
+
+    fn reset_refresh_deltas(&self) {
+        self.state().during_refresh = Some(HashMap::new());
+    }
+}
+
+struct DuringRefreshReset<'a>(&'a BlockList);
+
+impl<'a> DuringRefreshReset<'a> {
+    fn begin(list: &'a BlockList) -> Self {
+        list.state().during_refresh = Some(HashMap::new());
+        Self(list)
+    }
+}
+
+impl Drop for DuringRefreshReset<'_> {
+    fn drop(&mut self) {
+        self.0.state().during_refresh = None;
+    }
+}
+
+fn apply_details_deltas(details: &mut Vec<BlockedPeerDetail>, deltas: &HashMap<i64, bool>) {
+    details.retain(|item| deltas.get(&item.id) != Some(&false));
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlockedPeerDetail {
@@ -231,6 +275,7 @@ pub struct BlockedPeerDetail {
     pub username: Option<String>,
     pub is_bot: bool,
     pub blocked_date: i32,
+    pub can_unblock: bool,
 }
 
 fn map_blocked_page(
@@ -296,49 +341,93 @@ fn map_blocked_page(
                 username,
                 is_bot,
                 blocked_date: row.date,
+                can_unblock: true,
             }
         })
         .collect()
 }
 
 async fn fetch_blocked_details(
-    client: &Client,
+    handles: &Handles,
 ) -> Result<(HashSet<i64>, Vec<BlockedPeerDetail>), UiError> {
+    use grammers_session::types::PeerInfo;
     use tl::enums::contacts::Blocked;
-    let mut peers = HashSet::new();
-    let mut details: Vec<BlockedPeerDetail> = Vec::new();
-    let mut seen = HashSet::new();
-    let mut offset = 0i32;
-    loop {
-        let page = client
-            .invoke(&tl::functions::contacts::GetBlocked {
-                my_stories_from: false,
-                offset,
-                limit: BLOCK_PAGE_SIZE,
-            })
-            .await?;
-        let (rows, users, chats, count) = match page {
-            Blocked::Blocked(page) => (page.blocked, page.users, page.chats, None),
-            Blocked::Slice(page) => (page.blocked, page.users, page.chats, Some(page.count)),
-        };
-        let len = rows.len() as i32;
-        for item in map_blocked_page(rows, users, chats) {
-            peers.insert(item.id);
-            if seen.insert(item.id) {
-                details.push(item);
+    for attempt in 0..=MAX_BLOCK_SCAN_RETRIES {
+        if attempt > 0 {
+            handles.ui.block_list.reset_refresh_deltas();
+        }
+        let mut peers = HashSet::new();
+        let mut details: Vec<BlockedPeerDetail> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut offset = 0i32;
+        loop {
+            let page = handles
+                .client
+                .invoke(&tl::functions::contacts::GetBlocked {
+                    my_stories_from: false,
+                    offset,
+                    limit: BLOCK_PAGE_SIZE,
+                })
+                .await?;
+            let (rows, users, chats, count) = match page {
+                Blocked::Blocked(page) => (page.blocked, page.users, page.chats, None),
+                Blocked::Slice(page) => (page.blocked, page.users, page.chats, Some(page.count)),
+            };
+            let len = rows.len() as i32;
+            let peer_infos: Vec<PeerInfo> = users
+                .iter()
+                .cloned()
+                .map(PeerInfo::from)
+                .chain(chats.iter().cloned().map(PeerInfo::from))
+                .collect();
+            if !peer_infos.is_empty() {
+                let _ = handles.session.cache_peers(peer_infos).await;
+            }
+            for mut item in map_blocked_page(rows, users, chats) {
+                peers.insert(item.id);
+                if seen.insert(item.id) {
+                    let resolvable = PeerId::from_bot_api_dialog_id(item.id).is_some_and(|pid| {
+                        matches!(pid.kind(), PeerKind::User | PeerKind::Channel)
+                            && item.id != handles.self_id
+                    });
+                    item.can_unblock = if resolvable {
+                        if let Some(pid) = PeerId::from_bot_api_dialog_id(item.id) {
+                            handles
+                                .session
+                                .peer_ref(pid)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    details.push(item);
+                }
+            }
+            offset = offset
+                .checked_add(len)
+                .ok_or_else(|| UiError::internal("invalid block-list page offset"))?;
+            let done = count.is_none_or(|count| offset >= count);
+            if handles.ui.block_list.has_refresh_deltas() {
+                break;
+            }
+            if done {
+                details.sort_by(|a, b| b.blocked_date.cmp(&a.blocked_date).then_with(|| a.id.cmp(&b.id)));
+                return Ok((peers, details));
+            }
+            if len == 0 {
+                return Err(UiError::internal("incomplete block-list page"));
             }
         }
-        offset = offset
-            .checked_add(len)
-            .ok_or_else(|| UiError::internal("invalid block-list page offset"))?;
-        if count.is_none_or(|count| offset >= count) {
-            details.sort_by(|a, b| b.blocked_date.cmp(&a.blocked_date).then_with(|| a.id.cmp(&b.id)));
-            return Ok((peers, details));
-        }
-        if len == 0 {
-            return Err(UiError::internal("incomplete block-list page"));
-        }
     }
+    Err(UiError::new(
+        "BLOCK_LIST_UNSTABLE",
+        "block list changed during scan; retry",
+    ))
 }
 
 #[tauri::command]
@@ -349,11 +438,16 @@ pub async fn moderation_blocked_details(
 ) -> Result<Vec<BlockedPeerDetail>, UiError> {
     check_window(&window)?;
     let handles = tg.handles_for(&slot).await?;
-    let (peers, details) = fetch_blocked_details(&handles.client).await?;
+    let _guard = handles.ui.block_list.refresh_lock.lock().await;
+    let _reset = DuringRefreshReset::begin(&handles.ui.block_list);
+    let (peers, mut details) = fetch_blocked_details(&handles).await?;
     check_account(&tg, &handles)?;
     let snapshot = {
-        let _guard = handles.ui.block_list.refresh_lock.lock().await;
-        handles.ui.block_list.state().finish(peers)
+        let mut state = handles.ui.block_list.state();
+        if let Some(deltas) = state.during_refresh.as_ref() {
+            apply_details_deltas(&mut details, deltas);
+        }
+        state.finish(peers)
     };
     handles.ui.send(vec![snapshot.into()]);
     Ok(details)
@@ -387,10 +481,19 @@ pub async fn moderation_set_peer_blocked(
     check_window(&window)?;
     let handles = tg.handles_for(&slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
-    if peer.id.kind() != PeerKind::User || peer_id == handles.self_id {
+    let allowed_kind = match peer.id.kind() {
+        PeerKind::User => true,
+        PeerKind::Channel => !blocked,
+        _ => false,
+    };
+    if peer_id == handles.self_id || !allowed_kind {
         return Err(UiError::new(
             "PEER_INVALID",
-            "only another user's account can be blocked here",
+            if blocked {
+                "only another user's account can be blocked here"
+            } else {
+                "only another user's account or a channel can be unblocked here"
+            },
         ));
     }
     check_account(&tg, &handles)?;
@@ -599,6 +702,60 @@ fn denied() -> RestrictionsPage {
     }
 }
 
+const KICKED_OFFSET_BASE: i32 = 1_000_000_000;
+
+fn dedup_restriction_rows(rows: Vec<RestrictionRow>) -> Vec<RestrictionRow> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if seen.insert(row.target.id) {
+            out.push(row);
+        }
+    }
+    out
+}
+
+async fn fetch_restriction_filter(
+    tg: &Telegram,
+    handles: &Handles,
+    peer: &grammers_session::types::PeerRef,
+    filter: tl::enums::ChannelParticipantsFilter,
+    offset: i32,
+) -> Result<Option<(Vec<RestrictionRow>, Option<i32>)>, UiError> {
+    let page = handles
+        .client
+        .invoke(&tl::functions::channels::GetParticipants {
+            channel: peer.into(),
+            filter,
+            offset,
+            limit: RESTRICTION_PAGE_SIZE,
+            hash: 0,
+        })
+        .await;
+    check_account(tg, handles)?;
+    let page = match page {
+        Ok(result) => result,
+        Err(error) if permission_denied(&error) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let tl::enums::channels::ChannelParticipants::Participants(page) = page else {
+        return Ok(Some((Vec::new(), None)));
+    };
+    let count = page.participants.len() as i32;
+    let next_offset = offset
+        .checked_add(count)
+        .filter(|next| count > 0 && *next < page.count);
+    let mut known = identity_index(page.users, page.chats);
+    load_known_actors(handles, &page.participants, &mut known).await;
+    check_account(tg, handles)?;
+    let rows = page
+        .participants
+        .into_iter()
+        .filter_map(|p| restriction(p, &known))
+        .collect();
+    Ok(Some((dedup_restriction_rows(rows), next_offset)))
+}
+
 #[tauri::command]
 pub async fn moderation_restrictions(
     window: tauri::Window,
@@ -643,51 +800,106 @@ pub async fn moderation_restrictions(
         return Ok(denied());
     }
     check_account(&tg, &handles)?;
-    let page = handles
-        .client
-        .invoke(&tl::functions::channels::GetParticipants {
-            channel: (&peer).into(),
-            filter: tl::types::ChannelParticipantsBanned { q: String::new() }.into(),
-            offset,
-            limit: RESTRICTION_PAGE_SIZE,
-            hash: 0,
-        })
-        .await;
-    check_account(&tg, &handles)?;
-    let page = match page {
-        Ok(result) => result,
-        Err(error) if permission_denied(&error) => return Ok(denied()),
-        Err(error) => return Err(error.into()),
-    };
-    let tl::enums::channels::ChannelParticipants::Participants(page) = page else {
+    if offset >= KICKED_OFFSET_BASE {
+        let kicked_offset = offset - KICKED_OFFSET_BASE;
+        let Some((rows, next_kicked)) = fetch_restriction_filter(
+            &tg,
+            &handles,
+            &peer,
+            tl::types::ChannelParticipantsKicked { q: String::new() }.into(),
+            kicked_offset,
+        )
+        .await?
+        else {
+            return Ok(denied());
+        };
         return Ok(RestrictionsPage {
             permitted: true,
-            rows: Vec::new(),
-            next_offset: None,
+            rows,
+            next_offset: next_kicked.and_then(|n| KICKED_OFFSET_BASE.checked_add(n)),
         });
+    }
+    let Some((mut rows, next_banned)) = fetch_restriction_filter(
+        &tg,
+        &handles,
+        &peer,
+        tl::types::ChannelParticipantsBanned { q: String::new() }.into(),
+        offset,
+    )
+    .await?
+    else {
+        return Ok(denied());
     };
-    let count = page.participants.len() as i32;
-    let next_offset = offset
-        .checked_add(count)
-        .filter(|next| count > 0 && *next < page.count);
-    let mut known = identity_index(page.users, page.chats);
-    load_known_actors(&handles, &page.participants, &mut known).await;
-    check_account(&tg, &handles)?;
-    let rows = page
-        .participants
-        .into_iter()
-        .filter_map(|p| restriction(p, &known))
-        .collect();
+    if let Some(next) = next_banned {
+        return Ok(RestrictionsPage {
+            permitted: true,
+            rows,
+            next_offset: Some(next),
+        });
+    }
+    if rows.is_empty() {
+        let Some((kicked_rows, next_kicked)) = fetch_restriction_filter(
+            &tg,
+            &handles,
+            &peer,
+            tl::types::ChannelParticipantsKicked { q: String::new() }.into(),
+            0,
+        )
+        .await?
+        else {
+            return Ok(denied());
+        };
+        return Ok(RestrictionsPage {
+            permitted: true,
+            rows: kicked_rows,
+            next_offset: next_kicked.and_then(|n| KICKED_OFFSET_BASE.checked_add(n)),
+        });
+    }
+    rows = dedup_restriction_rows(rows);
     Ok(RestrictionsPage {
         permitted: true,
         rows,
-        next_offset,
+        next_offset: Some(KICKED_OFFSET_BASE),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_details_preserves_unblock_that_arrived_during_fetch() {
+        let list = BlockList::default();
+        let _reset = DuringRefreshReset::begin(&list);
+        list.set(10, false);
+        let mut details = vec![
+            BlockedPeerDetail {
+                id: 10,
+                name: "Unblocked".to_owned(),
+                username: None,
+                is_bot: false,
+                blocked_date: 2,
+                can_unblock: true,
+            },
+            BlockedPeerDetail {
+                id: 12,
+                name: "Kept".to_owned(),
+                username: None,
+                is_bot: false,
+                blocked_date: 1,
+                can_unblock: true,
+            },
+        ];
+        let snap = {
+            let mut state = list.state();
+            if let Some(deltas) = state.during_refresh.as_ref() {
+                apply_details_deltas(&mut details, deltas);
+            }
+            state.finish(HashSet::from([10, 12]))
+        };
+        assert_eq!(snap.peers, vec![12]);
+        assert_eq!(details.iter().map(|d| d.id).collect::<Vec<_>>(), vec![12]);
+    }
 
     #[test]
     fn block_list_preserves_updates_that_arrive_while_collecting_pages() {
@@ -794,5 +1006,19 @@ mod tests {
         assert_eq!(out[1].id, 99);
         assert_eq!(out[1].name, "ID 99");
         assert!(!out[1].is_bot);
+    }
+
+    #[test]
+    fn during_refresh_reset_clears_deltas_on_drop_and_tracks_mid_scan_changes() {
+        let list = BlockList::default();
+        {
+            let _reset = DuringRefreshReset::begin(&list);
+            assert!(!list.has_refresh_deltas());
+            list.set(77, true);
+            assert!(list.has_refresh_deltas());
+            list.reset_refresh_deltas();
+            assert!(!list.has_refresh_deltas());
+        }
+        assert!(list.state().during_refresh.is_none());
     }
 }

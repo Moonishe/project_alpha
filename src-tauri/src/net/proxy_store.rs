@@ -146,6 +146,13 @@ impl ProxyEntry {
         {
             return None;
         }
+        if self.path.chars().any(|c| c.is_control() || c.is_whitespace())
+            || self.ws_host.chars().any(|c| c.is_control() || c.is_whitespace())
+            || self.sni.chars().any(|c| c.is_control() || c.is_whitespace())
+            || self.alpn.chars().any(char::is_control)
+        {
+            return None;
+        }
         if !matches!(self.kind, ProxyKind::WebProxy) && self.host.contains('/') {
             return None;
         }
@@ -231,19 +238,29 @@ impl ProxyEntry {
 }
 
 pub fn make_proxy_id(entry: &ProxyEntry) -> String {
+    build_proxy_id(entry)
+}
+
+fn build_proxy_id(entry: &ProxyEntry) -> String {
     use sha2::{Digest, Sha256};
+
     let mut h = Sha256::new();
-    h.update(format!(
-        "{:?}|{}|{}|{}|{}|{}|{}|{}",
-        entry.kind,
-        entry.host,
-        entry.port,
-        entry.username,
-        entry.secret,
-        entry.sni,
-        entry.transport,
-        entry.path
-    ));
+    let mut buf = Vec::new();
+    macro_rules! hash_fields {
+        ($($field:ident),+ $(,)?) => {
+            $(
+                buf.clear();
+                serde_json::to_writer(&mut buf, &entry.$field)
+                    .expect("proxy connection field must serialize");
+                h.update((buf.len() as u64).to_be_bytes());
+                h.update(&buf);
+            )+
+        };
+    }
+    hash_fields!(
+        kind, host, port, username, password, secret, sni, insecure, alpn,
+        flow, security, transport, path, ws_host,
+    );
     let digest = h.finalize();
     hex::encode(&digest[..8])
 }
@@ -615,9 +632,10 @@ pub fn parse_proxy_links(raw: &str) -> Vec<ProxyEntry> {
 
 fn collect_tokens(raw: &str) -> Vec<ProxyEntry> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::<String>::new();
     for token in raw.split_whitespace() {
         if let Some(entry) = parse_single_proxy_link(token) {
-            if !out.iter().any(|existing: &ProxyEntry| existing.id == entry.id) {
+            if seen.insert(entry.id.clone()) {
                 out.push(entry);
             }
         }
@@ -690,5 +708,20 @@ mod tests {
         assert_eq!(e2.secret, "user:pass123");
         assert!(e2.insecure);
         assert_eq!(e2.label, "FI Hy2");
+    }
+
+    #[test]
+    fn keeps_distinct_credentials_in_first_seen_order() {
+        let base = "tg://socks?server=127.0.0.1&port=1080";
+        let a = format!("{base}&user=a%7Cb&pass=c");
+        let b = format!("{base}&user=a&pass=b%7Cc");
+        let c = format!("{base}&user=a&pass=c");
+
+        let entries = parse_proxy_links(&format!("{a} {b} {a} {c} {b}"));
+        let credentials: Vec<_> = entries
+            .iter()
+            .map(|e| (e.username.as_str(), e.password.as_str()))
+            .collect();
+        assert_eq!(credentials, [("a|b", "c"), ("a", "b|c"), ("a", "c")]);
     }
 }

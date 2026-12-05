@@ -269,9 +269,10 @@ pub(crate) fn describe_raw_media(media: &tl::enums::MessageMedia) -> MediaInfo {
             file_name: "Неподдерживаемое вложение".to_owned(),
             ..MediaInfo::plain("unsupported")
         },
-        tl::enums::MessageMedia::Empty | tl::enums::MessageMedia::WebPage(_) | _ => {
+        tl::enums::MessageMedia::Empty | tl::enums::MessageMedia::WebPage(_) => {
             MediaInfo::plain("text")
         }
+        _ => MediaInfo::plain("media"),
     }
 }
 
@@ -471,15 +472,11 @@ pub fn document_thumb(document: &tl::types::Document) -> Option<ImageSource> {
         expected_size,
         width,
         height,
-        ext: if document.mime_type == "video/mp4" {
-            "jpg"
-        } else {
-            "webp"
-        },
+        ext: "jpg",
     })
 }
 
-/// Runs a download and, only for Telegram's FILE_REFERENCE_EXPIRED RPC error,
+/// Runs a download and, only for an expired or invalid file reference,
 /// refreshes its source and makes exactly one more attempt. Transport failures,
 /// storage failures and every other RPC error are returned immediately.
 pub(crate) async fn with_fresh_reference<S, T, D, R, DFut, RFut>(
@@ -496,7 +493,7 @@ where
 {
     match download(source.clone()).await {
         Ok(value) => Ok(value),
-        Err(first) if first.code == "FILE_REFERENCE_EXPIRED" => match refresh(source).await? {
+        Err(first) if first.code == "FILE_REFERENCE_EXPIRED" || first.code == "FILE_REFERENCE_INVALID" => match refresh(source).await? {
             Some(fresh) => download(fresh).await,
             None => Err(first),
         },
@@ -544,9 +541,13 @@ async fn refresh_image_source(
 }
 
 async fn download_image(client: &Client, source: &ImageSource) -> Result<Vec<u8>, UiError> {
+    const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
     let mut bytes = Vec::new();
     let mut download = crate::download::SafeDownloadIter::new(client.clone(), source);
     while let Some(chunk) = download.next().await? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+            return Err(UiError::new("MEDIA_TOO_BIG", "image exceeds 32 MiB size limit"));
+        }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
@@ -569,16 +570,20 @@ where
     DFut: std::future::Future<Output = Result<Vec<u8>, UiError>>,
     RFut: std::future::Future<Output = Result<Option<S>, UiError>>,
 {
-    let (bytes, used_source) = with_fresh_reference(
-        source,
-        move |source| {
-            let download = download(source.clone());
-            async move {
-                let bytes = download.await?;
-                Ok((bytes, source))
-            }
-        },
-        refresh,
+    let (bytes, used_source) = crate::download::timed(
+        "thumbnail",
+        crate::download::THUMB_TIMEOUT,
+        with_fresh_reference(
+            source,
+            move |source| {
+                let download = download(source.clone());
+                async move {
+                    let bytes = download.await?;
+                    Ok((bytes, source))
+                }
+            },
+            refresh,
+        ),
     )
     .await?;
     // The commit (mkdir + write + rename) is sync disk I/O: run it on the
@@ -594,9 +599,9 @@ where
 }
 
 /// Downloads `source` to `path`. The file appears under its final name only
-/// once complete, so a half-written picture is never served. The whole fetch
-/// (download plus its one reference-refresh retry) is bounded: a dead
-/// connection must return the caller's thumbnail permit, not hold it forever.
+/// once complete, so a half-written picture is never served. The download
+/// and its reference-refresh retry share one deadline. Once a disk commit
+/// starts, its result is awaited rather than reported as a network timeout.
 pub async fn fetch(client: &Client, source: &ImageSource, path: &Path) -> Result<(), UiError> {
     fetch_guarded(client, source, path, None).await
 }
@@ -607,12 +612,7 @@ pub(crate) async fn fetch_guarded(
     path: &Path,
     lease: Option<crate::media_cache::Lease>,
 ) -> Result<(), UiError> {
-    crate::download::timed(
-        "thumbnail",
-        crate::download::THUMB_TIMEOUT,
-        fetch_inner(client, source, path, lease),
-    )
-    .await
+    fetch_inner(client, source, path, lease).await
 }
 
 async fn fetch_inner(client: &Client, source: &ImageSource, path: &Path, lease: Option<crate::media_cache::Lease>) -> Result<(), UiError> {
@@ -668,63 +668,38 @@ pub(crate) fn unique_partial(path: &Path) -> std::path::PathBuf {
 /// touched. Links are skipped, never followed or deleted.
 pub(crate) fn sweep_stale_partials(cache_media_root: &Path) {
     const STALE_PART_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-    const TREES: [&str; 3] = ["messages", "avatars", "emoji"];
+    const TREES: [&str; 4] = ["messages", "avatars", "emoji", "picker"];
     let now = std::time::SystemTime::now();
-    // The root itself may be a junction planted in place of the cache tree.
-    let Ok(root_meta) = std::fs::symlink_metadata(cache_media_root) else {
+    use crate::media_cache::{open_directory, remove_checked};
+
+    let Ok(Some(root)) = open_directory(cache_media_root, None) else {
         return;
     };
-    if !root_meta.is_dir() || crate::tg::is_link(&root_meta) {
-        return;
-    }
-    let Ok(accounts) = std::fs::read_dir(cache_media_root) else {
+    let Ok(accounts) = std::fs::read_dir(&root.path) else {
         return;
     };
-    for account in accounts.filter_map(Result::ok) {
-        let account_path = account.path();
-        // A junction/symlink may point outside the tree we are allowed to
-        // touch; skip it instead of descending (A-M13).
-        let Ok(meta) = std::fs::symlink_metadata(&account_path) else {
+    for entry in accounts.filter_map(Result::ok) {
+        let Ok(Some(account)) = open_directory(&entry.path(), Some(&root)) else {
             continue;
         };
-        if !meta.is_dir() || crate::tg::is_link(&meta) {
-            continue;
-        }
         for tree in TREES {
-            let tree_path = account_path.join(tree);
-            let Ok(tree_meta) = std::fs::symlink_metadata(&tree_path) else {
+            let Ok(Some(dir)) = open_directory(&account.path.join(tree), Some(&account)) else {
                 continue;
             };
-            if !tree_meta.is_dir() || crate::tg::is_link(&tree_meta) {
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(&tree_path) else {
+            let Ok(entries) = std::fs::read_dir(&dir.path) else {
                 continue;
             };
             for entry in entries.filter_map(Result::ok) {
-                let path = entry.path();
-                if !path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext == "part")
-                {
+                let name = entry.file_name();
+                if Path::new(&name).extension() != Some(std::ffi::OsStr::new("part")) {
                     continue;
                 }
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                // symlink_metadata: a link is not a file, so it is left alone.
-                if !meta.is_file() {
-                    continue;
-                }
-                let stale = meta
-                    .modified()
-                    .ok()
-                    .and_then(|modified| now.duration_since(modified).ok())
-                    .is_some_and(|age| age >= STALE_PART_AGE);
-                if stale {
-                    let _ = std::fs::remove_file(&path);
-                }
+                let _ = remove_checked(&root, &account, &dir, &name, |meta| {
+                    meta.modified()
+                        .ok()
+                        .and_then(|modified| now.duration_since(modified).ok())
+                        .is_some_and(|age| age >= STALE_PART_AGE)
+                });
             }
         }
     }
@@ -733,23 +708,47 @@ pub(crate) fn sweep_stale_partials(cache_media_root: &Path) {
 /// Validates and atomically installs a downloaded image. Every failure removes
 /// the partial file; an older complete cache entry, if any, is left untouched.
 fn commit_image(path: &Path, bytes: &[u8], expected_size: Option<usize>) -> Result<(), UiError> {
-    let partial = unique_partial(path);
-    let result = (|| {
-        if bytes.is_empty() {
-            return Err(UiError::new("MEDIA_EMPTY", "the picture is not available"));
+    use std::io::Write;
+
+    if bytes.is_empty() {
+        return Err(UiError::new("MEDIA_EMPTY", "the picture is not available"));
+    }
+    if let Some(expected) = expected_size {
+        if bytes.len() != expected {
+            return Err(UiError::new(
+                "MEDIA_INCOMPLETE",
+                format!("picture size mismatch: expected {expected} bytes, got {}", bytes.len()),
+            ));
         }
-        if let Some(expected) = expected_size {
-            if bytes.len() != expected {
-                return Err(UiError::new(
-                    "MEDIA_INCOMPLETE",
-                    format!("picture size mismatch: expected {expected} bytes, got {}", bytes.len()),
-                ));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut partial = unique_partial(path);
+    let mut file = {
+        let mut opened = None;
+        for _ in 0..8 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&partial)
+            {
+                Ok(f) => {
+                    opened = Some(f);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    partial = unique_partial(path);
+                }
+                Err(e) => return Err(e.into()),
             }
         }
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&partial, bytes)?;
+        opened.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "partial collision"))?
+    };
+    let written = file.write_all(bytes);
+    drop(file);
+    let result = (|| {
+        written?;
         std::fs::rename(&partial, path)?;
         Ok(())
     })();
@@ -900,7 +899,7 @@ pub(crate) fn document_info_with(
         ("video" | "gif", "video/webm") => Some("webm"),
         // Video stickers loop like GIFs; animated (Lottie) ones stay a frame.
         ("sticker", "video/webm") => Some("webm"),
-        ("voice" | "audio", "audio/ogg") => Some("ogg"),
+        ("voice" | "audio", "audio/ogg" | "application/ogg") => Some("ogg"),
         ("audio", "audio/mpeg") => Some("mp3"),
         ("audio", "audio/mp4" | "audio/x-m4a") => Some("m4a"),
         _ => None,

@@ -423,7 +423,7 @@ export function toMarkup(text: string, entities: Entity[]): string {
   for (const [order, entity] of entities.entries()) {
     const end = entity.offset + entity.length;
     const representable =
-      MARKS[entity.kind] ||
+      (Object.hasOwn(MARKS, entity.kind) ? MARKS[entity.kind] : undefined) ||
       (entity.kind === "textUrl" && !!entity.target && textUrlTargetOk(entity.target));
     if (!representable || entity.length <= 0 || entity.offset < 0 || end > text.length) continue;
     keep.push({ ...entity, end, order });
@@ -654,9 +654,10 @@ export interface SaveFolderInput {
 export function folderMatcher(folder: Folder): (dialog: Dialog) => boolean {
   const exclude = new Set(folder.exclude);
   const include = new Set(folder.include);
+  const pinned = new Set(folder.pinnedPeers ?? []);
   return (dialog: Dialog): boolean => {
     if (exclude.has(dialog.id)) return false;
-    if (include.has(dialog.id)) return true;
+    if (include.has(dialog.id) || pinned.has(dialog.id)) return true;
     if (folder.excludeArchived && dialog.archived) return false;
     if (folder.excludeMuted && dialog.muted) return false;
     if (folder.excludeRead && dialog.unread === 0) return false;
@@ -941,7 +942,7 @@ export function mergeEditedMessage(old: Message, fresh: Message): Message {
     stripped: old.stripped ?? fresh.stripped,
     // Edit events carry no forward header: keep the stored one (the DB
     // upsert preserves it the same way).
-    fwdName: old.fwdName ?? fresh.fwdName,
+    fwdName: old.fwdName || fresh.fwdName,
     fwdDate: old.fwdDate || fresh.fwdDate,
     // A poll-update refresh carries the fresh payload; a plain edit must
     // not drop the stored one.
@@ -959,6 +960,7 @@ export function mergeHistoryPage(
   current: Message[],
   fresh: Message[],
   liveEditedIds?: Set<number>,
+  deletedSinceStartIds?: Set<number>,
 ): Message[] {
   const upperBound = fresh.reduce((max, row) => Math.max(max, row.id), 0);
   const currentById = new Map(current.map((row) => [row.id, row]));
@@ -972,6 +974,7 @@ export function mergeHistoryPage(
     // Fall back to the full current map so a live edit to a row INSIDE the
     // fresh window (dropped above to reflect server state) still merges.
     const old = rows.get(row.id) ?? currentById.get(row.id);
+    if (!old && deletedSinceStartIds?.has(row.id)) continue;
     if (old && liveEditedIds?.has(row.id)) {
       // A live edit landed DURING this request: the current row is newer than
       // the stale snapshot regardless of edited flags (a second edit keeps
@@ -982,6 +985,8 @@ export function mergeHistoryPage(
         ...merged,
         text: old.text,
         entities: old.entities,
+        richContent: old.richContent ?? merged.richContent,
+        web: old.web ?? merged.web,
         edited: old.edited || merged.edited,
         poll: old.poll ?? merged.poll,
       });
@@ -1091,6 +1096,8 @@ export function typingText(action: TypingAction): string {
       return "отправляет файл…";
     case "sticker":
       return "выбирает стикер…";
+    case "cancel":
+      return "";
     default:
       return "печатает…";
   }
@@ -1113,7 +1120,9 @@ const UPLOAD_CHUNK_BYTES = 1024 * 1024;
 const UPLOAD_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
 export async function stageFile(file: Blob, token: string, slot: string): Promise<void> {
-  if (file.size > UPLOAD_MAX_BYTES) throw new Error("the file is too big");
+  if (file.size > UPLOAD_MAX_BYTES) {
+    throw { code: "FILE_TOO_BIG", message: "the file is too big", waitSeconds: null } satisfies UiError;
+  }
   let offset = 0;
   // do/while so an empty file still stages one (empty) chunk: the backend then
   // rejects it as FILE_EMPTY, exactly as the old whole-body path did.
@@ -1183,7 +1192,7 @@ export function effectivePrivacy(
     saveDeleted: settings.saveDeleted,
     saveTtl: settings.saveTtl,
     cacheRemovedChats: settings.cacheRemovedChats,
-    spoilerChatIds: [],
+    spoilerChatIds: slot ? (settings.spoilerChatsBySlot?.[slot] ?? []) : [],
   };
 }
 
@@ -1219,7 +1228,13 @@ export function pickerMediaThumbUrl(docId: string, slot = currentAccountSlot): P
   const cached = pickerThumbUrls.get(key);
   if (cached) return cached;
   const req = invoke<string | null>("picker_media_thumb", { slot, docId })
-    .then((path) => (path ? convertFileSrc(path) : null))
+    .then((path) => {
+      if (!path) {
+        if (pickerThumbUrls.get(key) === req) pickerThumbUrls.delete(key);
+        return null;
+      }
+      return convertFileSrc(path);
+    })
     .catch(() => {
       if (pickerThumbUrls.get(key) === req) pickerThumbUrls.delete(key);
       return null;
@@ -1248,10 +1263,17 @@ export const api = {
       ...(offset !== undefined ? { offset } : {}),
       ...(limit !== undefined ? { limit } : {}),
     }),
+  searchCachedDialogs: (query: string, slot = currentAccountSlot, limit = 150) =>
+    invoke<Dialog[]>("search_cached_dialogs", { slot, query, limit }),
   loadDialogs: (reset: boolean, slot = currentAccountSlot) => invoke<DialogPage>("load_dialogs", { slot, reset }),
   /** Both history calls return messages newest first. */
-  cachedHistory: (peerId: number, beforeId: number | null, limit: number, slot = currentAccountSlot) =>
-    invoke<Message[]>("cached_history", { slot, peerId, beforeId, limit }),
+  cachedHistory: (
+    peerId: number,
+    beforeId: number | null,
+    limit: number,
+    slot = currentAccountSlot,
+    topicId: number | null = null,
+  ) => invoke<Message[]>("cached_history", { slot, peerId, beforeId, limit, topicId }),
   history: (peerId: number, beforeId: number | null, limit: number, slot = currentAccountSlot) =>
     invoke<Message[]>("history", { slot, peerId, beforeId, limit }),
   prefetchHistory: (peerId: number, limit = 50, slot = currentAccountSlot) =>
@@ -1277,7 +1299,7 @@ export const api = {
   archiveDialog: (peerId: number, archived: boolean, slot: string) =>
     invoke<void>("archive_dialog", { slot, peerId, archived }),
   clearHistory: (peerId: number, slot: string) => invoke<void>("clear_history", { slot, peerId }),
-  deleteChat: (peerId: number, slot = currentAccountSlot) => invoke<void>("delete_chat", { slot, peerId }),
+  deleteChat: (peerId: number, slot: string) => invoke<void>("delete_chat", { slot, peerId }),
   /** `emoji: ""` removes the own reaction. */
   /** `null`: any emoji is allowed; a list: only these (empty: none). */
   allowedReactions: (peerId: number, slot = currentAccountSlot) => invoke<string[] | null>("allowed_reactions", { slot, peerId }),
@@ -1453,8 +1475,14 @@ export const api = {
       peerId: opts?.peerId ?? null,
       includeArchived: opts?.includeArchived ?? false,
     }),
-  setActiveChat: (peerId: number | null) => invoke<void>("set_active_chat", { peerId }),
-  setUnread: (unread: number) => invoke<void>("set_unread", { unread }),
+  setActiveChat: (peerId: number | null, expectedSlot?: string) => {
+    if (expectedSlot !== undefined && expectedSlot !== currentAccountSlot) return Promise.resolve();
+    return invoke<void>("set_active_chat", { peerId });
+  },
+  setUnread: (unread: number, expectedSlot?: string) => {
+    if (expectedSlot !== undefined && expectedSlot !== currentAccountSlot) return Promise.resolve();
+    return invoke<void>("set_unread", { unread });
+  },
   /** The accounts on disk, with per-account unread, never opening a session. */
   accountsList: () => invoke<AccountInfo[]>("accounts_list"),
   /** The chosen account becomes the one every existing command talks to. */
@@ -1766,12 +1794,18 @@ export const api = {
     invoke<void>("round_window_close"),
   roundWindowCommand: (command: RoundWindowCommand) =>
     invoke<void>("round_window_command", { command }),
+  roundWindowSession: () =>
+    invoke<RoundWindowSession | null>("round_window_session"),
   listLocalMediaFolders: (customFolders: string[]) =>
     invoke<LocalMediaFolder[]>("list_local_media_folders", { customFolders }),
   listLocalMedia: (folderPaths: string[], filter: "all" | "images" | "videos", limit?: number) =>
     invoke<LocalMediaItem[]>("list_local_media", { folderPaths, filter, limit }),
   readLocalMediaBytes: (path: string) =>
     invoke<ArrayBuffer>("read_local_media_bytes", { path }),
+  localMediaThumb: async (path: string): Promise<string | null> => {
+    const thumbPath = await invoke<string | null>("local_media_thumb", { path });
+    return thumbPath ? convertFileSrc(thumbPath) : null;
+  },
   pluginsList: () => invoke<PluginRegistrySnapshot>("plugins_list"),
   pluginsInstall: (input: PluginInstallInput) =>
     invoke<PluginRecord>("plugins_install", { input }),
@@ -1854,6 +1888,30 @@ const MESSAGES: Record<string, string> = {
   NOT_AUTHORIZED: "Вход в аккаунт не выполнен.",
   AUTH_KEY_UNREGISTERED: "Сессия завершена на сервере. Войдите заново.",
   PEER_UNKNOWN: "Этот чат пока недоступен. Обновите список диалогов.",
+  PEER_ID_INVALID: "Чат недоступен или удалён.",
+  PEER_PURGE_INTERRUPTED: "Удаление чата прервалось перед перезапуском — автоотправка остановлена.",
+  USER_NOT_PARTICIPANT: "Вы не состоите в этом канале или группе.",
+  USER_ALREADY_PARTICIPANT: "Вы уже состоите в этом чате.",
+  CHANNEL_PRIVATE: "Этот канал или группа приватные — нет доступа.",
+  CHAT_ADMIN_REQUIRED: "Недостаточно прав администратора для этого действия.",
+  USER_ADMIN_INVALID: "Нельзя изменить права этого администратора.",
+  CHAT_FORBIDDEN: "Нет доступа к этому чату.",
+  MESSAGE_DELETE_FORBIDDEN: "Нет прав на удаление этого сообщения.",
+  MESSAGE_ID_INVALID: "Сообщение не найдено или уже удалено.",
+  MESSAGE_NOT_MODIFIED: "Текст сообщения не изменился.",
+  MESSAGE_EDIT_TIME_EXPIRED: "Время редактирования сообщения истекло.",
+  POLL_OPTION_INVALID: "Некорректный вариант ответа в опросе.",
+  MESSAGE_POLL_CLOSED: "Опрос уже закрыт.",
+  TOPIC_CLOSED: "Эта тема закрыта для новых сообщений.",
+  USER_PRIVACY_RESTRICTED: "Настройки приватности пользователя запрещают это действие.",
+  CHANNELS_TOO_MUCH: "Достигнут лимит Telegram по числу каналов и групп.",
+  INVITE_HASH_EXPIRED: "Пригласительная ссылка устарела.",
+  INVITE_HASH_INVALID: "Некорректная пригласительная ссылка.",
+  DATA_INVALID: "Кнопка бота устарела или недоступна.",
+  BOT_METHOD_INVALID: "Бот не поддерживает это действие.",
+  PROXY_UNSUPPORTED: "Выбранный прокси не подходит для этого запроса. Выберите SOCKS5 или отключите прокси.",
+  SUB_INVALID: "Некорректный адрес или параметры подписки.",
+  TRANSLATE_KEY_INVALID: "Некорректный API-ключ переводчика.",
   MEDIA_EMPTY: "Файл недоступен.",
   MEDIA_PROTECTED: "Файл защищён от сохранения.",
   MEDIA_PROTECTION_UNKNOWN: "Не удалось проверить защиту файла. Подключитесь к Telegram и повторите.",
@@ -1862,7 +1920,7 @@ const MESSAGES: Record<string, string> = {
   MEDIA_CDN_REDIRECT: "Telegram перенаправил этот файл на CDN-сервер (пока не поддерживается).",
   USERNAME_NOT_OCCUPIED: "Такого имени пользователя нет.",
   USERNAME_INVALID: "Неверное имя пользователя.",
-  FILE_TOO_BIG: "Файл больше 512 МБ — такой пока не отправить.",
+  FILE_TOO_BIG: "Файл больше 2 ГБ — такой пока не отправить.",
   RAW_BODY_TOO_BIG: "Файл больше 8 МБ нужно отправлять по частям.",
   FILE_EMPTY: "Файл пустой.",
   FORWARD_UNSUPPORTED: "Из этого канала нельзя скопировать такие сообщения.",
@@ -1881,6 +1939,8 @@ const MESSAGES: Record<string, string> = {
   MIC_DENIED: "Доступ к микрофону запрещён.",
   VOICE_CONVERT_FAILED: "Не удалось обработать запись.",
   VOICE_EMPTY: "Запись пустая.",
+  CLEANER_LOCAL_DELETE_UNSUPPORTED: "В каналах и супергруппах сообщения нельзя удалить только у себя — включите «Удалить также у собеседника».",
+  CLEANER_BUSY: "Очистка сообщений уже выполняется.",
 };
 
 function isUiError(value: unknown): value is UiError {
@@ -1942,7 +2002,9 @@ export function kindLabel(kind: string): string | null {
 
 /** Dialog previews arrive as "[kind]" when the message has no text. */
 export function previewText(text: string): string {
-  const match = /^\[(\w+)\]$/.exec(text);
+  const trimmed = text.trim();
+  if (trimmed === "[text]") return "Сообщение";
+  const match = /^\[(\w+)\]$/.exec(trimmed);
   return sanitizeDisplayLabel(match ? (kindLabel(match[1]) ?? text) : text);
 }
 
@@ -1976,12 +2038,14 @@ export function formatCount(n: number): string {
 }
 
 export function formatTime(unixSeconds: number): string {
+  if (!Number.isFinite(unixSeconds)) return "";
   return (secondsShown() ? timeFormatWithSeconds : timeFormatWithoutSeconds).format(
     unixSeconds * 1000,
   );
 }
 
 export function formatDay(unixSeconds: number): string {
+  if (!Number.isFinite(unixSeconds)) return "";
   return dayFormat.format(unixSeconds * 1000);
 }
 
@@ -2026,7 +2090,7 @@ function currentDayString(): string {
 
 /** Time for today, a short date otherwise: the dialog list convention. */
 export function formatListDate(unixSeconds: number): string {
-  if (!unixSeconds) return "";
+  if (!Number.isFinite(unixSeconds) || !unixSeconds) return "";
   return dayKey(unixSeconds) === currentDayString()
     ? formatTime(unixSeconds)
     : shortDayFormat.format(unixSeconds * 1000);
@@ -2056,7 +2120,7 @@ type InFlightFileEntry = {
  * never drops a running transfer or loses its shared consumer set. */
 const inFlightFiles = new Map<string, InFlightFileEntry>();
 
-type ProgressEntry = { version: number; listeners: Set<(bytes: number) => void> };
+type ProgressEntry = { version: number; listeners: Map<symbol, (bytes: number) => void> };
 /** Who wants to hear about a running full-file download, by cache key. */
 const fileProgress = new Map<string, ProgressEntry>();
 let fileProgressVersion = 0;
@@ -2084,14 +2148,18 @@ const decodeWaiters: (() => void)[] = [];
 async function withDecodeSlot<T>(task: () => Promise<T>): Promise<T> {
   if (activeDecodes >= MAX_CONCURRENT_DECODES) {
     await new Promise<void>((resolve) => decodeWaiters.push(resolve));
+  } else {
+    activeDecodes += 1;
   }
-  activeDecodes += 1;
   try {
     return await task();
   } finally {
-    activeDecodes -= 1;
     const next = decodeWaiters.shift();
-    if (next) next();
+    if (next) {
+      next();
+    } else {
+      activeDecodes = Math.max(0, activeDecodes - 1);
+    }
   }
 }
 
@@ -2469,7 +2537,10 @@ export function stickerFileUrl(
 ): Promise<string> {
   return cachedUrl(`${key}:file`, () => {
     const onProgress = new Channel<number>();
-    return invoke<string>("message_file", { slot: String(slot), peerId, messageId, onProgress });
+    onProgress.onmessage = () => {};
+    return invoke<string>("message_file", { slot: String(slot), peerId, messageId, onProgress }).finally(() => {
+      onProgress.onmessage = () => {};
+    });
   }, `${slot}:${peerId}:${messageId}`);
 }
 
@@ -2549,7 +2620,7 @@ export function acquireMessageFileUrl(
   let entry = inFlightFiles.get(flightKey);
   let progressEntry = fileProgress.get(flightKey);
   if (!entry) {
-    progressEntry = { version: ++fileProgressVersion, listeners: new Set() };
+    progressEntry = { version: ++fileProgressVersion, listeners: new Map() };
     fileProgress.set(flightKey, progressEntry);
     const token = Symbol("flight");
     const onProgress = new Channel<number>();
@@ -2588,6 +2659,7 @@ export function acquireMessageFileUrl(
         throw err;
       })
       .finally(() => {
+        onProgress.onmessage = () => {};
         if (
           fileProgress.get(flightKey) === capturedProgressEntry &&
           capturedProgressEntry.listeners.size === 0
@@ -2595,16 +2667,18 @@ export function acquireMessageFileUrl(
           fileProgress.delete(flightKey);
         }
       });
+    // Prevent unhandled rejection if the last consumer releases early.
+    created.promise.catch(() => {});
     entry = created;
     inFlightFiles.set(flightKey, entry);
   } else if (!progressEntry) {
-    progressEntry = { version: ++fileProgressVersion, listeners: new Set() };
+    progressEntry = { version: ++fileProgressVersion, listeners: new Map() };
     fileProgress.set(flightKey, progressEntry);
   }
 
   const consumerToken = Symbol("consumer");
   entry.consumers.add(consumerToken);
-  if (onprogress) progressEntry.listeners.add(onprogress);
+  if (onprogress) progressEntry.listeners.set(consumerToken, onprogress);
 
   let released = false;
   const capturedEntry = entry;
@@ -2612,7 +2686,7 @@ export function acquireMessageFileUrl(
   const release = () => {
     if (released) return;
     released = true;
-    if (onprogress) capturedProgress.listeners.delete(onprogress);
+    if (onprogress) capturedProgress.listeners.delete(consumerToken);
     if (
       capturedEntry.settled &&
       capturedProgress.listeners.size === 0 &&
@@ -2666,6 +2740,7 @@ export function formatDuration(seconds: number): string {
 }
 
 export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 Б";
   if (bytes < 1024) return `${bytes} Б`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} КБ`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
@@ -2742,8 +2817,8 @@ export function cleanerPurgeOwn(
   return invoke<void>("cleaner_purge_own", { slot, peerId, revoke, onProgress });
 }
 
-export function cleanerCancel(): Promise<void> {
-  return invoke<void>("cleaner_cancel");
+export function cleanerCancel(expectedSlot?: string): Promise<void> {
+  return invoke<void>("cleaner_cancel", expectedSlot !== undefined ? { slot: expectedSlot } : {});
 }
 
 export function setRecordingAudioMute(muted: boolean): Promise<void> {

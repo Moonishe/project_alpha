@@ -6,6 +6,8 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
+use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::num::NonZeroU32;
 use std::ops::{ControlFlow, Deref};
@@ -31,9 +33,8 @@ use crate::configuration::{ConnectionParams, RetryContext, SaltStore};
 use crate::errors::{InvocationError, ReadError};
 use crate::{Sender, ServerAddr, connect, connect_with_auth_and_salt};
 
-/// How long to wait after warning the user that the updates was dropped.
-const UPDATES_DROPPED_LOG_COOLDOWN: Duration = Duration::from_secs(300);
 const IDLE_NON_HOME_DC_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_PENDING_UPDATES: usize = 2048;
 
 type InvokeResponse = Vec<u8>;
 
@@ -107,17 +108,32 @@ pub struct SenderPool {
     pub updates: mpsc::Receiver<UpdatesLike>,
 }
 
+struct OpenedConnection {
+    dc_option: DcOption,
+    sender: Sender<Box<dyn transport::Transport + Send>, mtp::Encrypted>,
+    remote_config: tl::types::Config,
+}
+
+struct PendingConnect {
+    rpcs: VecDeque<Rpc>,
+    generation: u64,
+    abort_handle: AbortHandle,
+}
+
 /// Manages and runs a pool of zero or more [`Sender`]s.
 ///
 /// Use [`SenderPool::new`] to create an instance of this type and associated channels.
 pub struct SenderPoolRunner {
     session: Arc<ErasedSession>,
     api_id: i32,
-    connection_params: ConnectionParams,
+    connection_params: Arc<ConnectionParams>,
     request_rx: mpsc::UnboundedReceiver<Request>,
     updates_tx: mpsc::Sender<UpdatesLike>,
     connections: Vec<ConnectionInfo>,
     connection_pool: JoinSet<Result<(), ReadError>>,
+    pending_connects: HashMap<i32, PendingConnect>,
+    connect_tasks: JoinSet<(i32, u64, Result<OpenedConnection, InvocationError>)>,
+    next_connect_gen: u64,
 }
 
 impl Deref for SenderPoolFatHandle {
@@ -275,11 +291,14 @@ impl SenderPool {
             runner: SenderPoolRunner {
                 session: Arc::clone(&session),
                 api_id,
-                connection_params,
+                connection_params: Arc::new(connection_params),
                 request_rx,
                 updates_tx,
                 connections: Vec::new(),
                 connection_pool: JoinSet::new(),
+                pending_connects: HashMap::new(),
+                connect_tasks: JoinSet::new(),
+                next_connect_gen: 0,
             },
             handle: SenderPoolFatHandle {
                 thin: SenderPoolHandle(request_tx),
@@ -308,9 +327,42 @@ impl SenderPoolRunner {
                     self.connections
                         .retain(|connection| !connection.abort_handle.is_finished());
                 }
+                connect_done = self.connect_tasks.join_next_with_id(), if !self.connect_tasks.is_empty() => {
+                    match connect_done.unwrap() {
+                        Ok((task_id, (dc_id, generation, result))) => {
+                            let is_current = self
+                                .pending_connects
+                                .get(&dc_id)
+                                .is_some_and(|p| p.generation == generation && p.abort_handle.id() == task_id);
+                            if !is_current {
+                                continue;
+                            }
+                            let pending = self.pending_connects.remove(&dc_id).unwrap();
+                            match result {
+                                Ok(opened) => self.install_connection(dc_id, opened, pending.rpcs).await,
+                                Err(err) => fail_pending_connect(pending.rpcs, err),
+                            }
+                        }
+                        Err(join_err) => {
+                            let task_id = join_err.id();
+                            if let Some(dc_id) = self
+                                .pending_connects
+                                .iter()
+                                .find_map(|(&dc_id, p)| (p.abort_handle.id() == task_id).then_some(dc_id))
+                            {
+                                let pending = self.pending_connects.remove(&dc_id).unwrap();
+                                if let Ok(reason) = join_err.try_into_panic() {
+                                    fail_pending_connect(pending.rpcs, InvocationError::Dropped("connect task panicked"));
+                                    panic::resume_unwind(reason);
+                                }
+                                fail_pending_connect(pending.rpcs, InvocationError::Dropped("connect task cancelled"));
+                            }
+                        }
+                    }
+                }
                 request = self.request_rx.recv() => {
                     let flow = if let Some(request) = request {
-                        self.process_request(request).await
+                        self.process_request(request)
                     } else {
                         ControlFlow::Break(())
                     };
@@ -322,30 +374,62 @@ impl SenderPoolRunner {
             }
         }
 
+        self.request_rx.close();
+        self.connect_tasks.abort_all();
+        for (_, pending) in self.pending_connects.drain() {
+            fail_pending_connect(pending.rpcs, InvocationError::Dropped("sender pool stopped"));
+        }
         self.connections.clear(); // drop all channels to cause the `run_sender` loops to stop
-        self.connection_pool.join_all().await;
+        while self.connect_tasks.join_next().await.is_some() {}
+        while let Some(res) = self.connection_pool.join_next().await {
+            if let Err(err) = res {
+                if !err.is_cancelled() {
+                    debug!("sender task failed during shutdown: {err}");
+                }
+            }
+        }
     }
 
-    async fn process_request(&mut self, request: Request) -> ControlFlow<()> {
+    fn process_request(&mut self, request: Request) -> ControlFlow<()> {
         match request {
             Request::Invoke { dc_id, body, tx } => {
                 self.connections
                     .retain(|c| !c.rpc_tx.is_closed() && !c.abort_handle.is_finished());
-                let connection = match self
-                    .connections
-                    .iter()
-                    .find(|connection| connection.dc_id == dc_id)
-                {
-                    Some(connection) => connection,
-                    None => match self.create_connection(dc_id).await {
-                        Ok(x) => x,
-                        Err(e) => {
-                            let _ = tx.send(Err(e));
-                            return ControlFlow::Continue(());
+                let mut rpc = Rpc { body, tx };
+                if let Some(idx) = self.connections.iter().position(|c| c.dc_id == dc_id) {
+                    match self.connections[idx].rpc_tx.send(rpc) {
+                        Ok(()) => return ControlFlow::Continue(()),
+                        Err(mpsc::error::SendError(unsent)) => {
+                            rpc = unsent;
+                            self.connections.swap_remove(idx).abort_handle.abort();
                         }
+                    }
+                }
+                if let Some(pending) = self.pending_connects.get_mut(&dc_id) {
+                    pending.rpcs.push_back(rpc);
+                    return ControlFlow::Continue(());
+                }
+                let generation = self.next_connect_gen;
+                self.next_connect_gen = generation.wrapping_add(1);
+                let session = Arc::clone(&self.session);
+                let params = Arc::clone(&self.connection_params);
+                let api_id = self.api_id;
+                let abort_handle = self.connect_tasks.spawn(async move {
+                    let result = match session.dc_option(dc_id) {
+                        Ok(Some(dc_option)) => open_connection(dc_option, api_id, params).await,
+                        Ok(None) => Err(InvocationError::InvalidDc),
+                        Err(e) => Err(InvocationError::Session(e)),
+                    };
+                    (dc_id, generation, result)
+                });
+                self.pending_connects.insert(
+                    dc_id,
+                    PendingConnect {
+                        rpcs: VecDeque::from([rpc]),
+                        generation,
+                        abort_handle,
                     },
-                };
-                let _ = connection.rpc_tx.send(Rpc { body, tx });
+                );
                 ControlFlow::Continue(())
             }
             Request::CheckRetry {
@@ -371,6 +455,13 @@ impl SenderPoolRunner {
                 ControlFlow::Continue(())
             }
             Request::Disconnect { dc_id } => {
+                if let Some(pending) = self.pending_connects.remove(&dc_id) {
+                    pending.abort_handle.abort();
+                    fail_pending_connect(
+                        pending.rpcs,
+                        InvocationError::Dropped("disconnected while connecting"),
+                    );
+                }
                 self.connections.retain(|connection| {
                     if connection.dc_id == dc_id {
                         connection.abort_handle.abort();
@@ -385,17 +476,44 @@ impl SenderPoolRunner {
         }
     }
 
-    async fn create_connection(&mut self, dc_id: i32) -> Result<&ConnectionInfo, InvocationError> {
-        let mut dc_option = match self.session.dc_option(dc_id)? {
-            Some(x) => x,
-            None => return Err(InvocationError::InvalidDc),
+    async fn install_connection(
+        &mut self,
+        dc_id: i32,
+        opened: OpenedConnection,
+        mut pending: VecDeque<Rpc>,
+    ) {
+        let OpenedConnection {
+            mut dc_option,
+            sender,
+            remote_config,
+        } = opened;
+
+        if let Err(err) = self.update_config(remote_config).await {
+            fail_pending_connect(pending, InvocationError::Session(err));
+            return;
+        }
+
+        dc_option = match self.session.dc_option(dc_id) {
+            Ok(latest) => latest.unwrap_or(dc_option),
+            Err(err) => {
+                fail_pending_connect(pending, InvocationError::Session(err));
+                return;
+            }
         };
-
-        let sender = self.connect_sender(&dc_option).await?;
-
         let auth_key = sender.auth_key();
         dc_option.auth_key = Some(auth_key);
-        self.session.set_dc_option(&dc_option).await?;
+        if let Err(err) = self.session.set_dc_option(&dc_option).await {
+            fail_pending_connect(pending, InvocationError::Session(err));
+            return;
+        }
+
+        let home_sender = match self.session.home_dc_id() {
+            Ok(home_dc) => dc_option.id == home_dc,
+            Err(err) => {
+                fail_pending_connect(pending, InvocationError::Session(err));
+                return;
+            }
+        };
 
         // The initConnection exchange above succeeded, so the current salt is
         // server-proven: persist it (keyed by the auth key, which overwrites any
@@ -414,7 +532,7 @@ impl SenderPoolRunner {
             sender,
             rpc_rx,
             self.updates_tx.clone(),
-            dc_option.id == self.session.home_dc_id()?,
+            home_sender,
             salt_store,
             dc_id,
             auth_key,
@@ -422,80 +540,23 @@ impl SenderPoolRunner {
         ));
         self.connections.push(ConnectionInfo {
             dc_id,
-            rpc_tx,
+            rpc_tx: rpc_tx.clone(),
             abort_handle,
         });
-        Ok(self.connections.last().unwrap())
-    }
 
-    async fn connect_sender(
-        &mut self,
-        dc_option: &DcOption,
-    ) -> Result<Sender<Box<dyn transport::Transport + Send>, mtp::Encrypted>, InvocationError> {
-        let transport = &self.connection_params.transport;
-
-        let address = if self.connection_params.use_ipv6 {
-            dc_option.ipv6.into()
-        } else {
-            dc_option.ipv4.into()
-        };
-
-        #[cfg(feature = "proxy")]
-        let addr = || {
-            if let Some(proxy) = self.connection_params.proxy_url.clone() {
-                ServerAddr::Proxied { address, proxy }
-            } else {
-                ServerAddr::Tcp { address }
+        while let Some(rpc) = pending.pop_front() {
+            if let Err(mpsc::error::SendError(unsent)) = rpc_tx.send(rpc) {
+                pending.push_front(unsent);
+                if let Some(conn) = self.connections.pop() {
+                    conn.abort_handle.abort();
+                }
+                fail_pending_connect(
+                    pending,
+                    InvocationError::Dropped("sender stopped during installation"),
+                );
+                break;
             }
-        };
-        #[cfg(not(feature = "proxy"))]
-        let addr = || ServerAddr::Tcp { address };
-
-        let init_connection = tl::functions::InvokeWithLayer {
-            layer: tl::LAYER,
-            query: tl::functions::InitConnection {
-                api_id: self.api_id,
-                device_model: self.connection_params.device_model.clone(),
-                system_version: self.connection_params.system_version.clone(),
-                app_version: self.connection_params.app_version.clone(),
-                system_lang_code: self.connection_params.system_lang_code.clone(),
-                lang_pack: "".into(),
-                lang_code: self.connection_params.lang_code.clone(),
-                proxy: None,
-                params: None,
-                query: tl::functions::help::GetConfig {},
-            },
-        };
-
-        let mut sender = if let Some(auth_key) = dc_option.auth_key {
-            // Reuse the salt/offset proven by a previous connection with this
-            // key, so the first packet skips the bad-salt round trip. A stale
-            // value self-heals through bad_server_salt in a single cycle.
-            let (first_salt, time_offset) = self
-                .connection_params
-                .salt_store
-                .as_ref()
-                .and_then(|store| store.load(dc_option.id, &auth_key))
-                .unwrap_or((0, 0));
-            connect_with_auth_and_salt(transport(), addr(), auth_key, first_salt, time_offset)
-                .await
-                .map_err(InvocationError::Io)?
-        } else {
-            connect(transport(), addr()).await?
-        };
-
-        let enums::Config::Config(remote_config) = match sender.invoke(&init_connection).await {
-            Ok(config) => config,
-            Err(InvocationError::Transport(transport::Error::BadStatus { status: 404 })) => {
-                sender = connect(transport(), addr()).await?;
-                sender.invoke(&init_connection).await?
-            }
-            Err(e) => return Err(e),
-        };
-
-        self.update_config(remote_config).await?;
-
-        Ok(sender)
+        }
     }
 
     async fn update_config(
@@ -550,6 +611,121 @@ impl SenderPoolRunner {
     }
 }
 
+async fn open_connection(
+    dc_option: DcOption,
+    api_id: i32,
+    params: Arc<ConnectionParams>,
+) -> Result<OpenedConnection, InvocationError> {
+    let transport = &params.transport;
+
+    let address = if params.use_ipv6 {
+        dc_option.ipv6.into()
+    } else {
+        dc_option.ipv4.into()
+    };
+
+    #[cfg(feature = "proxy")]
+    let addr = || {
+        if let Some(proxy) = params.proxy_url.clone() {
+            ServerAddr::Proxied { address, proxy }
+        } else {
+            ServerAddr::Tcp { address }
+        }
+    };
+    #[cfg(not(feature = "proxy"))]
+    let addr = || ServerAddr::Tcp { address };
+
+    let init_connection = tl::functions::InvokeWithLayer {
+        layer: tl::LAYER,
+        query: tl::functions::InitConnection {
+            api_id,
+            device_model: params.device_model.clone(),
+            system_version: params.system_version.clone(),
+            app_version: params.app_version.clone(),
+            system_lang_code: params.system_lang_code.clone(),
+            lang_pack: "".into(),
+            lang_code: params.lang_code.clone(),
+            proxy: None,
+            params: None,
+            query: tl::functions::help::GetConfig {},
+        },
+    };
+
+    let mut sender = if let Some(auth_key) = dc_option.auth_key {
+        let (first_salt, time_offset) = params
+            .salt_store
+            .as_ref()
+            .and_then(|store| store.load(dc_option.id, &auth_key))
+            .unwrap_or((0, 0));
+        connect_with_auth_and_salt(transport(), addr(), auth_key, first_salt, time_offset)
+            .await
+            .map_err(InvocationError::Io)?
+    } else {
+        connect(transport(), addr()).await?
+    };
+
+    let enums::Config::Config(remote_config) = match sender.invoke(&init_connection).await {
+        Ok(config) => config,
+        Err(InvocationError::Transport(transport::Error::BadStatus { status: 404 })) => {
+            sender = connect(transport(), addr()).await?;
+            sender.invoke(&init_connection).await?
+        }
+        Err(e) => return Err(e),
+    };
+
+    Ok(OpenedConnection {
+        dc_option,
+        sender,
+        remote_config,
+    })
+}
+
+fn duplicate_invocation_error(err: &InvocationError) -> InvocationError {
+    match err {
+        InvocationError::Rpc(rpc) => InvocationError::Rpc(rpc.clone()),
+        InvocationError::Io(e) => InvocationError::Io(match e.raw_os_error() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => io::Error::new(e.kind(), e.to_string()),
+        }),
+        InvocationError::Dropped(reason) => InvocationError::Dropped(reason),
+        InvocationError::InvalidDc => InvocationError::InvalidDc,
+        other => InvocationError::Io(io::Error::other(other.to_string())),
+    }
+}
+
+fn fail_pending_connect(mut pending: VecDeque<Rpc>, err: InvocationError) {
+    let mut original = Some(err);
+    while let Some(rpc) = pending.pop_front() {
+        if rpc.tx.is_closed() {
+            continue;
+        }
+        let Some(err) = original.take() else {
+            unreachable!("original error already delivered");
+        };
+        let dup = (!pending.is_empty()).then(|| duplicate_invocation_error(&err));
+        match rpc.tx.send(Err(err)) {
+            Err(Err(undelivered)) => original = Some(undelivered),
+            Ok(()) => {
+                if let Some(dup) = dup {
+                    let mut dup = Some(dup);
+                    while let Some(rpc) = pending.pop_front() {
+                        if !rpc.tx.is_closed() {
+                            let next = if pending.is_empty() {
+                                dup.take().unwrap()
+                            } else {
+                                duplicate_invocation_error(dup.as_ref().unwrap())
+                            };
+                            let _ = rpc.tx.send(Err(next));
+                        }
+                    }
+                }
+                return;
+            }
+            Err(Ok(_)) => unreachable!(),
+        }
+    }
+}
+
 async fn run_sender(
     mut sender: Sender<Box<dyn transport::Transport + Send>, grammers_mtproto::mtp::Encrypted>,
     mut rpc_rx: mpsc::UnboundedReceiver<Rpc>,
@@ -560,16 +736,19 @@ async fn run_sender(
     auth_key: [u8; 256],
     mut salt_state: (i64, i32),
 ) -> Result<(), ReadError> {
-    let mut dropped: usize = 0;
-    let mut last_update_limit_warn = Instant::now();
+    let mut pending_updates: VecDeque<UpdatesLike> = VecDeque::new();
     let mut updates_closed = false;
     let mut last_activity = Instant::now();
 
     loop {
+        let had_pending = sender.has_pending_requests();
+
         tokio::select! {
             step = sender.step() => match step {
                 Ok(all_new_updates) => {
-                    last_activity = Instant::now();
+                    if !all_new_updates.is_empty() || (had_pending && !sender.has_pending_requests()) {
+                        last_activity = Instant::now();
+                    }
                     // Persist server-driven salt/offset changes (bad-salt heal,
                     // future-salt refresh, time correction). Comparing against
                     // the last persisted state means a reconnect that reuses a
@@ -586,36 +765,56 @@ async fn run_sender(
                         continue;
                     }
                     for new_updates in all_new_updates {
-                        if let Err(e) = updates.try_send(new_updates) {
-                            match e {
-                                mpsc::error::TrySendError::Full(_) => {
-                                    dropped += 1;
-                                    if last_update_limit_warn.elapsed() >= UPDATES_DROPPED_LOG_COOLDOWN {
-                                        warn!(
-                                            capacity = updates.max_capacity(),
-                                            dropped_count = dropped,
-                                            last_time = ?last_update_limit_warn.elapsed(),
-                                            "updates channel full",
-                                        );
-                                        dropped = 0;
-                                        last_update_limit_warn = Instant::now();
-                                    }
-                                }
-                                mpsc::error::TrySendError::Closed(_) => {
+                        let update = if pending_updates.is_empty() {
+                            match updates.try_send(new_updates) {
+                                Ok(()) => continue,
+                                Err(mpsc::error::TrySendError::Full(u)) => u,
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
                                     debug!("updates channel closed, stopping update forwarding");
                                     updates_closed = true;
+                                    pending_updates.clear();
                                     break;
                                 }
                             }
+                        } else {
+                            new_updates
+                        };
+                        if pending_updates.len() >= MAX_PENDING_UPDATES {
+                            warn!(
+                                dc_id,
+                                capacity = updates.max_capacity(),
+                                buffered = pending_updates.len(),
+                                "pending updates buffer full; requesting resync",
+                            );
+                            pending_updates.clear();
+                            if home_sender {
+                                pending_updates.push_back(UpdatesLike::ConnectionClosed);
+                            }
+                            break;
                         }
+                        pending_updates.push_back(update);
                     }
                 },
                 Err(err) => {
-                    if home_sender {
+                    if home_sender && !updates_closed {
                         let _ = updates.try_send(UpdatesLike::ConnectionClosed);
                     }
                     break Err(err)
                 },
+            },
+            permit = updates.reserve(), if !updates_closed && !pending_updates.is_empty() => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(update) = pending_updates.pop_front() {
+                            permit.send(update);
+                        }
+                    }
+                    Err(_) => {
+                        debug!("updates channel closed, stopping update forwarding");
+                        updates_closed = true;
+                        pending_updates.clear();
+                    }
+                }
             },
             rpc = rpc_rx.recv() => match rpc {
                 Some(rpc) => {
@@ -640,8 +839,9 @@ impl fmt::Debug for Request {
                 .field("dc_id", dc_id)
                 .field(
                     "request",
-                    &body[..4]
-                        .try_into()
+                    &body
+                        .get(..4)
+                        .and_then(|bytes| bytes.try_into().ok())
                         .map(|constructor_id| tl::name_for_id(u32::from_le_bytes(constructor_id)))
                         .unwrap_or("?"),
                 )

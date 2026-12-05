@@ -33,9 +33,8 @@ const RATE: u32 = 48_000;
 const FRAME: usize = (RATE / 50) as usize; // 960 samples
 /// How many bars the waveform draws, whatever the note's length.
 const WINDOWS: usize = 100;
-/// One decoded opus packet is at most 120 ms, and the fallback decoders (pcm
-/// and friends) emit at most 1152 frames: 5760 covers every case with room
-/// to spare while staying a fixed, stack-friendly size.
+/// Capacity for one 120 ms Opus packet and the resampler's scratch buffer.
+/// Other decoders can grow their reusable mono buffer to fit a larger block.
 const MAX_DECODED: usize = 5760;
 
 /// The result of a successful conversion, ready for upload.
@@ -50,7 +49,7 @@ pub struct ConvertedVoice {
 /// One decode step: takes a compressed packet, writes mono f32 samples at
 /// the source rate into `out`, returns how many. Behind this signature the
 /// opus and symphonia decode paths are interchangeable.
-type DecodeFn = Box<dyn FnMut(&[u8], &mut [f32]) -> Result<usize, String>>;
+type DecodeFn = Box<dyn FnMut(&[u8], &mut Vec<f32>) -> Result<usize, String>>;
 
 /// Distributes per-packet energies into exactly `WINDOWS` bars by OUTPUT SAMPLE
 /// (time), not packet index: each entry is `(energy, samples_reached_encoder)`
@@ -132,9 +131,7 @@ struct VoiceEncoder {
     /// The 960-sample frame being filled.
     frame: [f32; FRAME],
     filled: usize,
-    /// Granule position of the next page: PCM samples written to the stream,
-    /// plus pre-skip to compensate the encoder delay, exactly as the OGG/Opus
-    /// mapping prescribes.
+    /// PCM frames encoded so far, including any padding added by finish().
     granule: u64,
     finished: bool,
     /// The last encoded frame, held back one packet so finish() can mark it
@@ -176,7 +173,7 @@ impl VoiceEncoder {
             .map_err(|e| e.to_string())?;
         self.granule += self.filled as u64;
         self.filled = 0;
-        let granule = self.granule + self.pre_skip as u64;
+        let granule = self.granule;
         // One-packet lookahead: write the PREVIOUS frame now and hold this one,
         // so finish() can mark the last frame EndStream without appending an
         // extra silent frame.
@@ -189,45 +186,27 @@ impl VoiceEncoder {
         Ok(())
     }
 
-    /// Pads the tail to a full frame and marks the LAST real (or padded) frame
-    /// EndStream, so the stream ends on a frame boundary with a proper
-    /// end-of-stream flag and no extra silent frame inflating the duration.
-    /// Only an empty stream needs a silent frame for its end-of-stream page.
-    /// Idempotent.
+    /// Drain encoder delay, then trim frame-alignment padding at EOS.
     fn finish(&mut self, writer: &mut ogg::PacketWriter<&mut Vec<u8>>) -> Result<(), String> {
         if self.finished {
             return Ok(());
         }
-        self.finished = true;
-        if self.filled > 0 {
+        let audible = self.granule + self.filled as u64;
+        if audible == 0 {
+            return Err("audio contains no samples".into());
+        }
+        let eos = audible + u64::from(self.pre_skip);
+        while self.granule < eos {
             self.frame[self.filled..].fill(0.0);
             self.filled = FRAME;
             self.flush(writer)?;
         }
-        if let Some((last, granule)) = self.pending.take() {
-            // The last real/padded frame ends the stream; its granule already
-            // reflects the audio, so duration matches the OGG granule.
-            writer
-                .write_packet(last, SERIAL, PacketWriteEndInfo::EndStream, granule)
-                .map_err(|e| e.to_string())
-        } else {
-            // An empty stream still needs one data page for the end-of-stream
-            // flag; libopus encodes a silent frame for it.
-            let mut packet = [0u8; MAX_PACKET_BYTES];
-            let size = self
-                .encoder
-                .encode_float(&[0.0; FRAME], &mut packet)
-                .map_err(|e| e.to_string())?;
-            let granule = FRAME as u64 + self.pre_skip as u64;
-            writer
-                .write_packet(
-                    packet[..size].to_vec(),
-                    SERIAL,
-                    PacketWriteEndInfo::EndStream,
-                    granule,
-                )
-                .map_err(|e| e.to_string())
-        }
+        let (last, _) = self.pending.take().ok_or("missing final Opus packet")?;
+        writer
+            .write_packet(last, SERIAL, PacketWriteEndInfo::EndStream, eos)
+            .map_err(|e| e.to_string())?;
+        self.finished = true;
+        Ok(())
     }
 }
 
@@ -307,6 +286,12 @@ pub fn convert_with_bitrate(input: Vec<u8>, bitrate_kbps: u16) -> Result<Convert
 fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String> {
     // Symphonia's stream type owns a 'static source. Taking the input by value
     // moves the caller's buffer straight into the cursor — no second copy.
+    let ogg_input = input.starts_with(b"OggS");
+    let matroska_input = input.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let options = FormatOptions {
+        enable_gapless: ogg_input,
+        ..FormatOptions::default()
+    };
     let mss = MediaSourceStream::new(Box::new(Cursor::new(input)), Default::default());
     let mut hint = Hint::new();
     // Recordings arrive as audio/webm; the mkv demuxer only probes in when
@@ -314,7 +299,7 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
     hint.mime_type("audio/webm");
 
     let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(&hint, mss, &options, &MetadataOptions::default())
         .map_err(|e| format!("unrecognized audio format: {e}"))?;
     let mut format = probed.format;
 
@@ -338,7 +323,28 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
 
     // The two decode paths share everything downstream: decode to mono f32
     // at the source rate, then resample (or pass) to 48 kHz.
-    let mut decoded = [0.0f32; MAX_DECODED];
+    let params = &track.codec_params;
+    let is_opus = params.codec == CODEC_TYPE_OPUS;
+    // Matroska's n_frames is segment duration, not a decoded track-frame count.
+    let declared_frames = params.n_frames.filter(|_| {
+        !matroska_input && params.time_base.is_none_or(|tb| {
+            u64::from(tb.numer) * u64::from(src_rate) == u64::from(tb.denom)
+        })
+    });
+    // Prefer OpusHead: an Ogg reader can infer a different start delay when
+    // the first audio page is also the trimmed final page.
+    let mut input_skip = if is_opus {
+        params.extra_data.as_deref()
+            .and_then(|head| head.strip_prefix(b"OpusHead"))
+            .and_then(|head| head.get(2..4))
+            .map(|v| u32::from(u16::from_le_bytes([v[0], v[1]])))
+            .or(params.delay)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut decoded_frames = 0u64;
+    let mut decoded = vec![0.0f32; MAX_DECODED];
     let mut resampled = [0.0f32; MAX_DECODED];
     let mut encoder = VoiceEncoder::with_bitrate(bit_rate)?;
     let mut resampler = Resampler::new(src_rate);
@@ -355,7 +361,7 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
         // itself — libopus folds mid/side to the mid channel.
         let mut decoder =
             opus::Decoder::new(RATE, opus::Channels::Mono).map_err(|e| e.to_string())?;
-        Box::new(move |packet: &[u8], out: &mut [f32]| -> Result<usize, String> {
+        Box::new(move |packet: &[u8], out: &mut Vec<f32>| -> Result<usize, String> {
             let len = decoder.decode_float(packet, out, false).map_err(|e| e.to_string())?;
             Ok(len)
         }) as DecodeFn
@@ -366,13 +372,14 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
         let mut sym_decoder = symphonia::default::get_codecs()
             .make(&params, &DecoderOptions::default())
             .map_err(|e| format!("unsupported codec: {e}"))?;
-        Box::new(move |packet: &[u8], out: &mut [f32]| -> Result<usize, String> {
+        Box::new(move |packet: &[u8], out: &mut Vec<f32>| -> Result<usize, String> {
             let buffer = sym_decoder
                 .decode(&Packet::new_from_slice(0, 0, 0, packet))
                 .map_err(|e| format!("decoding failed: {e}"))?;
             let frames = buffer.frames();
             if frames > out.len() {
-                return Err("audio packet too large".into());
+                out.try_reserve(frames - out.len()).map_err(|e| e.to_string())?;
+                out.resize(frames, 0.0);
             }
             // `make_equivalent` sizes the destination from the source spec,
             // so the conversion below cannot write past `frames`.
@@ -411,6 +418,11 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
                 Err(SymphoniaError::IoError(e))
                     if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
+                    if ogg_input && declared_frames.is_some_and(|n| decoded_frames < n) {
+                        return Err(format!(
+                            "truncated audio after {decoded_frames} decoded frames: {e}"
+                        ));
+                    }
                     break;
                 }
                 Err(e) => return Err(format!("reading the audio failed: {e}")),
@@ -424,7 +436,23 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
             }
 
             let len = decode(&packet.data, &mut decoded)?;
-            let mono = &decoded[..len];
+            let before = decoded_frames;
+            decoded_frames += len as u64;
+            let mono = if is_opus {
+                let start = len.min(input_skip as usize);
+                input_skip -= start as u32;
+                let end = if ogg_input {
+                    declared_frames.map_or_else(
+                        || len.saturating_sub(packet.trim_end() as usize),
+                        |n| n.saturating_sub(before).min(len as u64) as usize,
+                    )
+                } else {
+                    len.saturating_sub(packet.trim_end() as usize)
+                };
+                &decoded[start.min(end)..end]
+            } else {
+                &decoded[..len]
+            };
 
             if src_rate == RATE {
                 let mut energy = 0.0f64;
@@ -456,7 +484,7 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
     let waveform = peaks(&windows_from_samples(&packet_energies));
     // Duration counts the samples that reached the encoder (at RATE), not the
     // decoded input samples — a 44.1 kHz source resamples to a different count.
-    let duration = (output_samples.max(1) / RATE as u64) as u32;
+    let duration = (output_samples / u64::from(RATE)).max(1) as u32;
 
     Ok(ConvertedVoice { ogg, duration, waveform })
 }
@@ -486,13 +514,18 @@ mod tests {
 
         let mut frame = [0.0f32; FRAME];
         let mut packet = [0u8; MAX_PACKET_BYTES];
-        for n in 0..FRAMES {
+        let total_frames = FRAMES + usize::from(pre_skip > 0);
+        for n in 0..total_frames {
             for (i, slot) in frame.iter_mut().enumerate() {
-                *slot = sample(n, i);
+                *slot = if n < FRAMES { sample(n, i) } else { 0.0 };
             }
             let size = encoder.encode_float(&frame, &mut packet).expect("frame encodes");
-            let granule = ((n + 1) * FRAME) as u64 + pre_skip as u64;
-            let info = if n + 1 == FRAMES {
+            let granule = if n + 1 == total_frames {
+                (FRAMES * FRAME) as u64 + pre_skip as u64
+            } else {
+                ((n + 1) * FRAME) as u64
+            };
+            let info = if n + 1 == total_frames {
                 ogg::PacketWriteEndInfo::EndStream
             } else {
                 ogg::PacketWriteEndInfo::NormalPacket

@@ -644,7 +644,7 @@ describe("SettingsModal", () => {
       const visibleSections = [...document.querySelectorAll<HTMLElement>(".stage-section")].filter(
         (sec) => sec.style.display !== "none",
       );
-      expect(visibleSections.some((sec) => sec.textContent?.includes("Щит и защита"))).toBe(true);
+      expect(visibleSections.some((sec) => sec.textContent?.includes("Защита"))).toBe(true);
 
       await fireEvent.input(searchInput, { target: { value: "" } });
       await settle();
@@ -728,8 +728,27 @@ describe("SettingsModal", () => {
     expect(settings.adBlockEnabled).toBe(false);
     expect(settings.scamRegistryEnabled).toBe(false);
 
-    // Consolidated Privacy tab has 3 unified cards + working Ghost scope and Access sub-tabs.
+    // Consolidated Privacy tab has 3 unified cards + collapsible Access & Protection + working Ghost/Access sub-tabs.
     expect(document.querySelectorAll(".stage-panel .stage-section")).toHaveLength(3);
+
+    const accessChevron = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Развернуть Доступ и приватность"]',
+    )!;
+    expect(accessChevron).not.toBeNull();
+    const accessCollapse = accessChevron.closest(".card-group")!.querySelector(".smooth-collapse")!;
+    expect(accessCollapse.classList.contains("open")).toBe(false);
+    await fireEvent.click(accessChevron);
+    await settle();
+    expect(accessCollapse.classList.contains("open")).toBe(true);
+
+    const protectionChevron = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Развернуть Защиту"]',
+    );
+    if (protectionChevron) {
+      await fireEvent.click(protectionChevron);
+      await settle();
+    }
+
     const accountScopeTab = document.querySelector<HTMLButtonElement>('[aria-label="Область Ghost Мода"] [role="tab"]:nth-child(2)')!;
     await fireEvent.click(accountScopeTab);
     await settle();
@@ -743,6 +762,25 @@ describe("SettingsModal", () => {
 
     await fireEvent.click(findTab("Оформление"));
     await settle();
+
+    // Glass Touch segmented controls render proper <button role="radio"> without broken .seg-option wrappers.
+    expect(document.querySelector(".seg-option")).toBeNull();
+    const pressGroup = document.querySelector<HTMLElement>('[aria-label="Стиль нажатия"]')!;
+    const jellyBtn = [...pressGroup.querySelectorAll<HTMLButtonElement>('button[role="radio"]')].find(
+      (b) => b.textContent?.trim() === "Желе",
+    )!;
+    await fireEvent.click(jellyBtn);
+    await settle();
+    expect(settings.pressStyle).toBe("jelly");
+
+    const speedGroup = document.querySelector<HTMLElement>('[aria-label="Скорость анимаций"]')!;
+    const smoothBtn = [...speedGroup.querySelectorAll<HTMLButtonElement>('button[role="radio"]')].find(
+      (b) => b.textContent?.trim() === "Плавно",
+    )!;
+    await fireEvent.click(smoothBtn);
+    await settle();
+    expect(settings.animSpeed).toBe("smooth");
+
     const atmGroup = document.querySelector<HTMLElement>('[aria-label="Атмосфера фона"]')!;
     for (const [label, id] of [
       ["Туман", "fog"],
@@ -760,5 +798,28 @@ describe("SettingsModal", () => {
       expect(settings.atmosphere).toBe(id);
       expect(document.documentElement.dataset.atmosphere).toBe(id);
     }
+  });
+
+  it("does not swallow Enter keydown on shield preset buttons inside the Защита accordion header", async () => {
+    mountSettingsModal("settings");
+    await settle();
+
+    const protectionHeader = [...document.querySelectorAll<HTMLElement>(".accordion-head-row")].find(
+      (el) => el.textContent?.includes("Защита"),
+    )!;
+    expect(protectionHeader).toBeDefined();
+    expect(protectionHeader.getAttribute("aria-expanded")).toBe("false");
+
+    const strictBtn = [...protectionHeader.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent?.trim() === "Строгая",
+    )!;
+    expect(strictBtn).toBeDefined();
+
+    const evt = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    strictBtn.dispatchEvent(evt);
+    await settle();
+
+    expect(evt.defaultPrevented).toBe(false);
+    expect(protectionHeader.getAttribute("aria-expanded")).toBe("false");
   });
 });

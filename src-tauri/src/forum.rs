@@ -271,11 +271,16 @@ fn topic_page(raw: tl::types::messages::ForumTopics, previous: ForumCursor) -> F
             }
         };
         let preview = messages.get(&topic.top_message);
-        if let Some((date, _)) = preview {
-            cursor.offset_date = *date;
+        let date = if raw.order_by_create_date {
+            Some(topic.date)
+        } else {
+            Some(preview.map_or(topic.date, |(date, _)| *date))
+        };
+        if let Some(date) = date {
+            cursor.offset_date = date;
             cursor.offset_id = topic.top_message;
+            cursor.offset_topic = topic.id;
         }
-        cursor.offset_topic = topic.id;
         topics.push(ForumTopic {
             id: topic.id,
             title: topic.title,
@@ -379,19 +384,64 @@ fn merge_topic_page_with_deleted(
     topic_id: i32,
     mut rows: Vec<MessageRow>,
     before_id: Option<i32>,
+    around_id: Option<i32>,
+    fetched_range: Option<(i32, i32)>,
+    limit: usize,
 ) -> rusqlite::Result<Vec<MessageRow>> {
-    if rows.is_empty() && before_id.is_none() {
-        return Ok(rows);
+    let (min_id, upper) = match (around_id, fetched_range) {
+        (Some(_), Some((lo, hi))) => (lo, hi.checked_add(1)),
+        (Some(_), None) => return Ok(rows),
+        (None, range) => (range.map_or(1, |(lo, _)| lo), before_id),
+    };
+    let deleted = cache::load_deleted_topic_messages(conn, peer_id, topic_id, min_id, upper)?;
+    let mut seen: std::collections::HashSet<i32> = rows.iter().map(|row| row.id).collect();
+    rows.extend(deleted.into_iter().filter(|row| seen.insert(row.id)));
+    rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.id));
+    if fetched_range.is_none() {
+        rows.truncate(limit);
     }
-    let min_id = rows.iter().map(|r| r.id).min().unwrap_or(1);
-    let deleted = cache::load_deleted_topic_messages(conn, peer_id, topic_id, min_id, before_id)?;
-    for del in deleted {
-        if !rows.iter().any(|r| r.id == del.id) {
-            rows.push(del);
+    Ok(rows)
+}
+
+fn load_cached_topic_page(
+    conn: &rusqlite::Connection,
+    peer_id: i64,
+    topic_id: i32,
+    before_id: Option<i32>,
+    around_id: Option<i32>,
+    limit: usize,
+) -> rusqlite::Result<Vec<MessageRow>> {
+    let limit = limit.clamp(1, 100);
+    let Some(anchor) = around_id else {
+        return cache::load_topic_messages(conn, peer_id, topic_id, before_id, limit);
+    };
+
+    let mut older =
+        cache::load_topic_messages(conn, peer_id, topic_id, anchor.checked_add(1), limit)?;
+    if older.first().map(|row| row.id) != Some(anchor) {
+        return Ok(Vec::new());
+    }
+
+    let keep_newer = limit / 2;
+    let mut newer = std::collections::VecDeque::with_capacity(keep_newer);
+    let mut before = None;
+    while keep_newer != 0 {
+        let batch = cache::load_topic_messages(conn, peer_id, topic_id, before, 100)?;
+        let Some(last) = batch.last() else { break };
+        before = Some(last.id);
+        let reached_anchor = last.id <= anchor;
+        for row in batch.into_iter().take_while(|row| row.id > anchor) {
+            if newer.len() == keep_newer {
+                newer.pop_front();
+            }
+            newer.push_back(row);
+        }
+        if reached_anchor {
+            break;
         }
     }
-    rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.id));
-    Ok(rows)
+    older.truncate(limit - newer.len());
+    Ok(newer.into_iter().chain(older).collect())
 }
 
 #[tauri::command]
@@ -412,7 +462,14 @@ pub async fn forum_topic_history(
         Ok(peer) => peer,
         Err(err) => {
             let cached = with_db(&handles.db, |conn| {
-                cache::load_topic_messages(conn, peer_id, topic_id, before_id, limit.clamp(1, 100) as usize)
+                load_cached_topic_page(
+                    conn,
+                    peer_id,
+                    topic_id,
+                    before_id,
+                    around_id,
+                    limit.clamp(1, 100) as usize,
+                )
             })?;
             if !cached.is_empty() {
                 let next_before_id = cached.last().map(|r| r.id);
@@ -439,7 +496,14 @@ pub async fn forum_topic_history(
         }
         Err(err) => {
             let cached = with_db(&handles.db, |conn| {
-                cache::load_topic_messages(conn, peer_id, topic_id, before_id, limit.clamp(1, 100) as usize)
+                load_cached_topic_page(
+                    conn,
+                    peer_id,
+                    topic_id,
+                    before_id,
+                    around_id,
+                    limit.clamp(1, 100) as usize,
+                )
             })?;
             if !cached.is_empty() {
                 let next_before_id = cached.last().map(|r| r.id);
@@ -456,10 +520,12 @@ pub async fn forum_topic_history(
     let mut rows = Vec::with_capacity(messages.len());
     let mut service_ids = Vec::new();
     let mut next_before_id = None::<i32>;
+    let mut fetched_range = None::<(i32, i32)>;
     for message in &messages {
         let id = message.id();
         if id > 0 && (around_id.is_some() || before_id.is_none_or(|before| id < before)) {
             next_before_id = Some(next_before_id.map_or(id, |next| next.min(id)));
+            fetched_range = Some(fetched_range.map_or((id, id), |(lo, hi)| (lo.min(id), hi.max(id))));
         }
         if message_topic_id(message).unwrap_or(GENERAL_TOPIC) != topic_id {
             continue;
@@ -487,19 +553,23 @@ pub async fn forum_topic_history(
     // without inferring any whole-chat deletions from the gaps between them,
     // and merge any locally preserved deleted topic messages back into the view.
     let rows = with_db(&handles.db, |conn| {
-        let mut missing = Vec::new();
-        for row in &rows {
-            if cache::get_message(conn, peer_id, row.id).is_none() {
-                missing.push(row.clone());
-            } else {
-                cache::backfill_topic_id(conn, peer_id, row.id, topic_id)?;
-            }
+        if !rows.is_empty() {
+            cache::save_messages(conn, &rows)?;
         }
-        if !missing.is_empty() {
-            cache::save_messages(conn, &missing)?;
-        }
-        merge_topic_page_with_deleted(conn, peer_id, topic_id, rows, before_id)
+        merge_topic_page_with_deleted(
+            conn,
+            peer_id,
+            topic_id,
+            rows,
+            before_id,
+            around_id,
+            fetched_range,
+            limit.clamp(1, 100) as usize,
+        )
     })?;
+    if next_before_id.is_none() {
+        next_before_id = rows.last().map(|row| row.id);
+    }
     Ok(ForumHistoryPage {
         messages: rows,
         next_before_id,
@@ -687,7 +757,28 @@ mod tests {
         let offline = cache::load_topic_messages(&conn, peer_id, 10, None, 50).unwrap();
         assert_eq!(offline.iter().map(|r| r.id).collect::<Vec<_>>(), vec![101, 100]);
 
-        let merged = merge_topic_page_with_deleted(&conn, peer_id, 10, vec![t10], None).unwrap();
+        let merged = merge_topic_page_with_deleted(
+            &conn,
+            peer_id,
+            10,
+            vec![t10],
+            None,
+            None,
+            Some((100, 100)),
+            50,
+        )
+        .unwrap();
         assert_eq!(merged.iter().map(|r| r.id).collect::<Vec<_>>(), vec![101, 100]);
+    }
+
+    #[test]
+    fn empty_around_page_does_not_import_unrelated_deletions() {
+        let db = crate::store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        let rows = merge_topic_page_with_deleted(
+            &conn, 42, 7, Vec::new(), Some(900), Some(50), None, 20,
+        )
+        .unwrap();
+        assert!(rows.is_empty());
     }
 }

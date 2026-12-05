@@ -98,19 +98,33 @@ pub async fn relay_with_stall_guard<A, B>(
     let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
     let stalled_flag = std::sync::atomic::AtomicBool::new(false);
 
+    let progress = tokio::sync::Notify::new();
+
+    async fn forward_chunk<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
+        mut chunk: &[u8],
+        progress: &tokio::sync::Notify,
+    ) -> std::io::Result<()> {
+        progress.notify_one();
+        while !chunk.is_empty() {
+            let n = writer.write(chunk).await?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            progress.notify_one();
+            chunk = &chunk[n..];
+        }
+        Ok(())
+    }
+
     let up = async {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
-            let Ok(Ok(n)) = tokio::time::timeout(IDLE_TIMEOUT, cr.read(&mut buf)).await else {
-                break;
-            };
+            let n = cr.read(&mut buf).await?;
             if n == 0 {
-                let _ = rw.shutdown().await;
-                break;
+                return rw.shutdown().await;
             }
-            if rw.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
+            forward_chunk(&mut rw, &buf[..n], &progress).await?;
             watchdog
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -121,20 +135,15 @@ pub async fn relay_with_stall_guard<A, B>(
     let down = async {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
-            let Ok(Ok(n)) = tokio::time::timeout(IDLE_TIMEOUT, rr.read(&mut buf)).await else {
-                break;
-            };
+            let n = rr.read(&mut buf).await?;
             if n == 0 {
-                let _ = cw.shutdown().await;
-                break;
+                return cw.shutdown().await;
             }
             watchdog
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .record_down(n, Instant::now());
-            if cw.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
+            forward_chunk(&mut cw, &buf[..n], &progress).await?;
         }
     };
 
@@ -160,9 +169,16 @@ pub async fn relay_with_stall_guard<A, B>(
         }
     };
 
+    let idle = async {
+        while tokio::time::timeout(IDLE_TIMEOUT, progress.notified())
+            .await
+            .is_ok()
+        {}
+    };
+
     tokio::select! {
-        _ = up => {},
-        _ = down => {},
+        _ = async { tokio::try_join!(up, down) } => {},
+        _ = idle => {},
         _ = guard => {},
     }
     let _ = stalled_flag.load(Ordering::Relaxed);

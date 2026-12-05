@@ -118,13 +118,20 @@
     position: fixed;
     inset: 0;
     border: none;
-    background: var(--scrim);
+    border-radius: 0;
+    padding: 0;
+    background: var(--scrim, rgb(5 10 18 / 55%));
   }
 
   .link-modal-box {
     position: relative;
     z-index: 1;
     width: min(400px, 100%);
+    max-height: calc(100dvh - 32px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -161,7 +168,7 @@
 
   .dj-presets {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(108px, 100%), 1fr));
     gap: 6px;
   }
 
@@ -175,9 +182,9 @@
     font-weight: 500;
     cursor: pointer;
     text-align: center;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    line-height: 1.25;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .dj-preset:hover {
@@ -202,6 +209,9 @@
   }
 
   .link-modal-field input {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
     padding: 8px 10px;
     border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-control, 12px);
@@ -226,6 +236,7 @@
 
   .link-modal-actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: 8px;
     margin-top: 4px;

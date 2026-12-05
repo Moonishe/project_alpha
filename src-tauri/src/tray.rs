@@ -37,6 +37,10 @@ const MAIN: &str = "main";
 const APPEARANCE_FILE: &str = "desktop-appearance.json";
 
 #[cfg(windows)]
+static TRAY_ICON_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
 struct DesktopStatus {
     tray: Mutex<TrayStatus>,
     appearance_write: Mutex<()>,
@@ -152,7 +156,10 @@ pub fn refresh_unread<R: Runtime>(app: &AppHandle<R>) {
         let unread = unread_total();
         #[cfg(windows)]
         {
-            if let Some(status) = change_status(&handle, |status| status.set_unread(unread)) {
+            if let Some(status) = change_status(&handle, |status| {
+                status.set_unread(unread)
+                    || TRAY_ICON_DIRTY.load(std::sync::atomic::Ordering::Relaxed)
+            }) {
                 set_tray_pixels(&handle, status);
                 if let Some(window) = handle.get_webview_window(MAIN) {
                     apply_taskbar_badge(&window, status);
@@ -187,14 +194,15 @@ fn native_image(pixels: Vec<u8>) -> Image<'static> {
 
 #[cfg(windows)]
 fn set_tray_pixels<R: Runtime>(app: &AppHandle<R>, status: TrayStatus) {
-    if let Some(tray) = app.tray_by_id(MAIN) {
+    let applied = app.tray_by_id(MAIN).is_some_and(|tray| {
         let image = native_image(tray_badge::tray_pixels(
             status.unread,
             status.frame,
             status.appearance,
         ));
-        let _ = tray.set_icon(Some(image));
-    }
+        tray.set_icon(Some(image)).is_ok()
+    });
+    TRAY_ICON_DIRTY.store(!applied, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(windows)]
@@ -222,16 +230,6 @@ pub fn set_appearance<R: Runtime>(
 
     let appearance = Appearance::parse(accent, light, icon)
         .ok_or_else(|| UiError::new("BAD_REQUEST", "invalid desktop appearance"))?;
-    let Some(state) = app.try_state::<DesktopStatus>() else {
-        return Ok(());
-    };
-    let write = state
-        .appearance_write
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if change_status(app, |status| status.appearance != appearance).is_none() {
-        return Ok(());
-    }
     let path = app
         .path()
         .app_config_dir()
@@ -243,6 +241,18 @@ pub fn set_appearance<R: Runtime>(
         icon: appearance.icon.name().to_owned(),
     };
     let bytes = serde_json::to_vec(&saved).map_err(|error| UiError::internal(error.to_string()))?;
+    let Some(state) = app.try_state::<DesktopStatus>() else {
+        crate::config::write_private_json(&path, &bytes)
+            .map_err(|error| UiError::internal(error.to_string()))?;
+        return Ok(());
+    };
+    let write = state
+        .appearance_write
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if change_status(app, |status| status.appearance != appearance).is_none() {
+        return Ok(());
+    }
     crate::config::write_private_json(&path, &bytes)
         .map_err(|error| UiError::internal(error.to_string()))?;
     change_status(app, |status| {
@@ -299,11 +309,21 @@ pub fn pulse<R: Runtime>(app: &AppHandle<R>) {
             for delay in [130, 180] {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 let frame_handle = handle.clone();
-                let _ = handle.run_on_main_thread(move || {
-                    if let Some(status) = change_status(&frame_handle, TrayStatus::advance_pulse) {
-                        set_tray_pixels(&frame_handle, status);
-                    }
-                });
+                if handle
+                    .run_on_main_thread(move || {
+                        if let Some(status) = change_status(&frame_handle, TrayStatus::advance_pulse)
+                        {
+                            set_tray_pixels(&frame_handle, status);
+                        }
+                    })
+                    .is_err()
+                {
+                    let _ = change_status(&handle, |s| {
+                        while s.advance_pulse() {}
+                        true
+                    });
+                    break;
+                }
             }
         });
     });
@@ -360,6 +380,13 @@ mod tests {
 /// the config if it was closed. `from_config` keeps `additionalBrowserArgs`,
 /// and the builder-level window-event hook applies to the new window as well.
 pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || show_main_on_ui_thread(&handle)) {
+        tracing::warn!(%error, "could not dispatch show_main to UI thread");
+    }
+}
+
+fn show_main_on_ui_thread<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window(MAIN) {
         show_window(&window);
         return;
@@ -368,8 +395,15 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
         return;
     };
     // The config window starts with `create: false` and `visible: false`, so build and show it.
-    if let Ok(builder) = tauri::WebviewWindowBuilder::from_config(app, config) {
-        if let Ok(window) = builder.build() {
+    let builder = match tauri::WebviewWindowBuilder::from_config(app, config) {
+        Ok(b) => b,
+        Err(error) => {
+            tracing::warn!(%error, "could not prepare main window builder from config");
+            return;
+        }
+    };
+    match builder.build() {
+        Ok(window) => {
             #[cfg(windows)]
             if let (Ok(hwnd), Ok(exe)) = (window.hwnd(), std::env::current_exe()) {
                 if let Err(error) = crate::windows_shell::assign(
@@ -389,6 +423,9 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
                 }
             }
             show_window(&window);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not recreate main window");
         }
     }
 }

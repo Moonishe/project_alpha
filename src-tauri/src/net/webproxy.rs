@@ -153,6 +153,33 @@ pub struct WebProxySession {
     pub http: reqwest::Client,
 }
 
+fn format_host_for_url(host: &str) -> String {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if bare.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{bare}]")
+    } else {
+        bare.to_owned()
+    }
+}
+
+fn format_base_url(host: &str, port: u16) -> String {
+    let h = format_host_for_url(host);
+    if port == 443 {
+        format!("https://{h}")
+    } else {
+        format!("https://{h}:{port}")
+    }
+}
+
+fn format_http_host(host: &str, port: u16) -> String {
+    let h = format_host_for_url(host);
+    if port == 443 {
+        h
+    } else {
+        format!("{h}:{port}")
+    }
+}
+
 pub async fn open_session(
     entry: &ProxyEntry,
     doh_provider: u8,
@@ -169,11 +196,7 @@ pub async fn open_session(
 
     let http = cached_webproxy_client(host, host_ip, port)?;
 
-    let base_url = if port == 443 {
-        format!("https://{host}")
-    } else {
-        format!("https://{host}:{port}")
-    };
+    let base_url = format_base_url(host, port);
     let cap = compute_bridge_capability(&secret, host);
     let start = Instant::now();
     const MAX_WEBPROXY_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -183,13 +206,7 @@ pub async fn open_session(
         .await
         .map_err(|e| format!("WebProxy bootstrap fetch failed: {}", e.without_url()))?;
     let status = html_resp.status().as_u16();
-    if html_resp.content_length().is_some_and(|n| n > MAX_WEBPROXY_BODY_BYTES as u64) {
-        return Err("WebProxy bootstrap page exceeded 4 MiB limit".to_owned());
-    }
-    let html_bytes = html_resp.bytes().await.map_err(|e| e.to_string())?;
-    if html_bytes.len() > MAX_WEBPROXY_BODY_BYTES {
-        return Err("WebProxy bootstrap page exceeded 4 MiB limit".to_owned());
-    }
+    let html_bytes = read_bounded_body(html_resp, MAX_WEBPROXY_BODY_BYTES).await?;
     let html = String::from_utf8_lossy(&html_bytes);
     if status >= 400 {
         return Err(format!("WebProxy bootstrap HTTP {status}"));
@@ -249,11 +266,7 @@ pub async fn open_session(
 }
 
 pub async fn close_session(sess: &WebProxySession) {
-    let base_url = if sess.port == 443 {
-        format!("https://{}", sess.host)
-    } else {
-        format!("https://{}:{}", sess.host, sess.port)
-    };
+    let base_url = format_base_url(&sess.host, sess.port);
     let _ = tokio::time::timeout(
         Duration::from_secs(5),
         sess.http
@@ -298,16 +311,8 @@ async fn bridge_websocket(client: TcpStream, sess: &WebProxySession) {
     } else {
         format!("tproxy-v1.{}", sess.session_token)
     };
-    let origin = if sess.port == 443 {
-        format!("https://{}", sess.host)
-    } else {
-        format!("https://{}:{}", sess.host, sess.port)
-    };
-    let http_host = if sess.port == 443 {
-        sess.host.clone()
-    } else {
-        format!("{}:{}", sess.host, sess.port)
-    };
+    let origin = format_base_url(&sess.host, sess.port);
+    let http_host = format_http_host(&sess.host, sess.port);
     let Ok(ws) = RawWebSocket::connect_tls(
         tcp,
         &sess.host,
@@ -384,12 +389,27 @@ async fn bridge_websocket(client: TcpStream, sess: &WebProxySession) {
     ws.close().await;
 }
 
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let too_large = || format!("WebProxy response body exceeded {max_bytes} bytes");
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(too_large());
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if chunk.len() > max_bytes - buf.len() {
+            return Err(too_large());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
-    let base_url = if sess.port == 443 {
-        format!("https://{}", sess.host)
-    } else {
-        format!("https://{}:{}", sess.host, sess.port)
-    };
+    let base_url = format_base_url(&sess.host, sess.port);
     let is_lanes = sess.carrier_mode == "https-lanes";
     let seq = AtomicU64::new(1);
 
@@ -397,23 +417,19 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
     let _ = tx.send(encode_frame(FRAME_OPEN, STREAM_ID, &[])).await;
 
     let (mut c_read, mut c_write) = tokio::io::split(client);
-    let read_task = async {
+    let read_task = async move {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
-            let Ok(n) = c_read.read(&mut buf).await else {
-                break;
-            };
+            let n = c_read.read(&mut buf).await.map_err(|_| ())?;
             if n == 0 {
-                let _ = tx.send(encode_frame(FRAME_CLOSE, STREAM_ID, &[])).await;
-                break;
+                return tx
+                    .send(encode_frame(FRAME_CLOSE, STREAM_ID, &[]))
+                    .await
+                    .map_err(|_| ());
             }
-            if tx
-                .send(encode_frame(FRAME_DATA, STREAM_ID, &buf[..n]))
+            tx.send(encode_frame(FRAME_DATA, STREAM_ID, &buf[..n]))
                 .await
-                .is_err()
-            {
-                break;
-            }
+                .map_err(|_| ())?;
         }
     };
 
@@ -431,10 +447,11 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
                 req = req.header("X-Lane-ID", "1");
             }
             match req.send().await {
-                Ok(r) if r.status().as_u16() == 204 || r.status().is_success() => {}
-                _ => break,
+                Ok(r) if r.status().is_success() => {}
+                _ => return Err(()),
             }
         }
+        Ok(())
     };
 
     let down_task = async {
@@ -452,7 +469,7 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
                 req = req.header("X-Lane-ID", "1");
             }
             let Ok(resp) = req.send().await else {
-                break;
+                return Err(());
             };
             let code = resp.status().as_u16();
             if code == 204 {
@@ -467,41 +484,37 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
             }
             empty_polls = 0;
             if code != 200 {
-                break;
+                return Err(());
             }
             if let Some(next_cur) = resp.headers().get("x-down-cursor").and_then(|v| v.to_str().ok()) {
                 cursor = next_cur.to_owned();
             }
-            if resp.content_length().is_some_and(|n| n > MAX_RX_BUF as u64) {
-                break;
-            }
-            let Ok(bytes) = resp.bytes().await else {
-                break;
+            let remaining = MAX_RX_BUF.saturating_sub(rx_buf.len());
+            let Ok(bytes) = read_bounded_body(resp, remaining).await else {
+                return Err(());
             };
-            if rx_buf.len().saturating_add(bytes.len()) > MAX_RX_BUF {
-                break;
-            }
             rx_buf.extend_from_slice(&bytes);
             let Ok(frames) = decode_frames(&mut rx_buf) else {
-                break;
+                return Err(());
             };
             for (ftype, _sid, payload) in frames {
                 match ftype {
                     FRAME_DATA => {
                         if !payload.is_empty() && c_write.write_all(&payload).await.is_err() {
-                            return;
+                            return Err(());
                         }
                     }
-                    FRAME_CLOSE => return,
+                    FRAME_CLOSE => return Ok(()),
                     _ => {}
                 }
             }
         }
     };
 
+    let up_side = async { tokio::try_join!(read_task, up_task).map(|_| ()) };
     tokio::select! {
-        _ = async { let _ = tokio::join!(read_task, up_task); } => {},
-        _ = down_task => {},
+        _ = up_side => {}
+        _ = down_task => {}
     }
 }
 
@@ -527,5 +540,51 @@ mod tests {
         assert_eq!(decoded[0], (FRAME_DATA, 1, b"mtproto-bytes".to_vec()));
         assert_eq!(decoded[1], (FRAME_CLOSE, 1, vec![]));
         assert!(raw.is_empty());
+    }
+
+    #[test]
+    fn bounded_body_rejects_excess_chunk_before_eof() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/", listener.local_addr().unwrap());
+                let http = reqwest::Client::builder().no_proxy().build().unwrap();
+                let server = async {
+                    let (mut peer, _) = listener.accept().await.unwrap();
+                    let mut request = [0; 1024];
+                    assert!(peer.read(&mut request).await.unwrap() > 0);
+                    peer.write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n1\r\nd\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    peer
+                };
+
+                let (resp, _open_peer) = tokio::join!(http.get(url).send(), server);
+                let result = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    read_bounded_body(resp.unwrap(), 3),
+                )
+                .await
+                .expect("reader waited for EOF after exceeding the limit");
+                assert_eq!(
+                    result.unwrap_err(),
+                    "WebProxy response body exceeded 3 bytes"
+                );
+            });
+    }
+
+    #[test]
+    fn ipv6_literals_are_bracketed_in_base_url_and_host_header() {
+        let bare = "2001:4860:4860::8888";
+        assert_eq!(format_base_url(bare, 443), "https://[2001:4860:4860::8888]");
+        assert_eq!(format_base_url(bare, 8443), "https://[2001:4860:4860::8888]:8443");
+        assert_eq!(format_http_host(bare, 443), "[2001:4860:4860::8888]");
+        assert_eq!(format_http_host(bare, 8443), "[2001:4860:4860::8888]:8443");
+        assert_eq!(format_base_url("[2001:4860:4860::8888]", 443), "https://[2001:4860:4860::8888]");
     }
 }

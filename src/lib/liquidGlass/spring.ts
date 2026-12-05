@@ -37,7 +37,9 @@ function prefersReducedMotion(): boolean {
 }
 
 function isEcoMode(): boolean {
-  return typeof document !== "undefined" && document.documentElement.dataset.eco === "true";
+  if (typeof document === "undefined") return false;
+  const ds = document.documentElement.dataset;
+  return ds.eco === "true" || ds.bgIdle === "true";
 }
 
 function currentPressProfile(): { disabled: boolean; stiffness: number; damping: number; scaleMul: number } {
@@ -329,6 +331,7 @@ export function squish(
     const profile = currentPressProfile();
     if (options.disabled || profile.disabled) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (pressed && pointerId !== null && e.pointerId !== pointerId) return;
     pressed = true;
     if (node.dataset) node.dataset.pressed = "true";
     pointerId = e.pointerId;
@@ -353,6 +356,7 @@ export function squish(
 
   function onPointerMove(e: PointerEvent): void {
     if (!pressed || options.disabled) return;
+    if (pointerId !== null && e.pointerId !== pointerId) return;
     if (options.tilt) updateTilt(e.clientX, e.clientY);
     if (!options.dragPull) {
       if (options.tilt) scheduleFrame();
@@ -386,6 +390,7 @@ export function squish(
 
   function onPointerUp(e: PointerEvent): void {
     if (!pressed) return;
+    if (pointerId !== null && e.pointerId !== pointerId) return;
     pressed = false;
     if (node.dataset) delete node.dataset.pressed;
     if (pointerId !== null) {
@@ -730,6 +735,18 @@ export function createPillSpring(
       dragStretch = 1;
 
       const m = measureTarget(target);
+      if (m.mainSize <= 0 || m.crossSize <= 0) {
+        dragOffset = 0;
+        dragStretch = 1;
+        targetLift = 0;
+        lift = 0;
+        velLift = 0;
+        delete pill.dataset.lifted;
+        stopLoop();
+        pill.style.opacity = "0";
+        if (trail) trail.style.opacity = "0";
+        return;
+      }
       targetPos = m.mainPos;
       targetCross = m.cross;
       targetSize = m.mainSize;
@@ -759,6 +776,7 @@ export function createPillSpring(
           ? 1
           : Math.max(1, Math.min(MAX_PILL_STRETCH, rawStretch));
       pill.style.willChange = "transform";
+      activePauseCallbacks.add(pauseSnap);
       applyPillTransform();
     },
     clearDragOffset() {

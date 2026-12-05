@@ -99,7 +99,9 @@ async fn probe_inner(
         ProxyKind::WebProxy => {
             let sess =
                 webproxy::open_session(entry, doh_provider, custom_doh_url, ip_strategy).await?;
-            webproxy::close_session(&sess).await;
+            tokio::spawn(async move {
+                webproxy::close_session(&sess).await;
+            });
             Ok(())
         }
         ProxyKind::Vless => vless::probe(entry, doh_provider, custom_doh_url, ip_strategy).await,
@@ -167,4 +169,31 @@ pub async fn check_tg_ws_proxy(
     check_proxy(&dummy, doh_provider, custom_doh_url, ip_strategy)
         .await
         .0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn check_proxy_rejects_invalid_vless_uuid_without_hanging() {
+        let entry = ProxyEntry {
+            id: "bad-vless".to_owned(),
+            label: "Bad VLESS".to_owned(),
+            kind: ProxyKind::Vless,
+            host: "127.0.0.1".to_owned(),
+            port: 1,
+            secret: "not-a-valid-uuid".to_owned(),
+            ..ProxyEntry::default()
+        };
+        let (rtt, ts) = check_proxy(&entry, 0, "", 0).await;
+        assert!(rtt.is_none());
+        assert!(ts > 0);
+    }
+
+    #[tokio::test]
+    async fn check_all_handles_empty_list() {
+        let results = check_all(Vec::new(), 0, String::new(), 0).await;
+        assert!(results.is_empty());
+    }
 }

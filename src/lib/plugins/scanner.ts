@@ -28,12 +28,58 @@ function normalizePermissions(raw: string): PluginPermission[] {
 }
 
 function extractTag(source: string, tag: string): string {
-  const jsdocRe = new RegExp(`@${tag}\\s+([^\\r\\n*]+)`, "i");
+  const jsdocRe = new RegExp(`@${tag}\\s+(.+?)(?=\\*\\/|\\r?\\n|$)`, "i");
   const m1 = jsdocRe.exec(source);
   if (m1?.[1]) return m1[1].trim();
   const constRe = new RegExp(`(?:const|let|var)\\s+__${tag}__\\s*=\\s*["'\`]([^"'\`\\r\\n]+)["'\`]`, "i");
   const m2 = constRe.exec(source);
   return m2?.[1]?.trim() ?? "";
+}
+
+/**
+ * Strips JS comments outside string literals so comment-obfuscated syntax like
+ * `import/*x* /(...)` or `eval/*x* /(...)` cannot evade static RISKY_RULES.
+ */
+function stripJsCommentsForScan(source: string): string {
+  let out = "";
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < n) {
+        const c = source[i];
+        out += c;
+        i += 1;
+        if (c === "\\" && i < n) {
+          out += source[i];
+          i += 1;
+          continue;
+        }
+        if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "/") {
+      out += " ";
+      i += 2;
+      while (i < n && source[i] !== "\n" && source[i] !== "\r") i += 1;
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "*") {
+      out += " ";
+      i += 2;
+      while (i < n && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+      if (i < n) i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
 }
 
 function extractPermissions(source: string): PluginPermission[] {
@@ -113,9 +159,10 @@ const RISKY_RULES: {
   reason: string;
 }[] = [
   { re: /\b__TAURI(?:_INTERNALS)?__\b/, severity: "high", pattern: "__TAURI__", reason: "Попытка прямого доступа к Tauri IPC" },
-  { re: /\beval\s*\(/, severity: "high", pattern: "eval()", reason: "Динамическое выполнение кода запрещено" },
-  { re: /\bnew\s+Function\b|\bFunction\s*\(/, severity: "high", pattern: "Function()", reason: "Динамический конструктор функций заблокирован" },
+  { re: /\beval\s*\(|\(\s*0\s*,\s*eval\s*\)/, severity: "high", pattern: "eval()", reason: "Динамическое выполнение кода запрещено" },
+  { re: /\bnew\s+Function\b|\bFunction\s*\(|\bReflect\s*\.\s*construct\s*\(\s*Function\b/, severity: "high", pattern: "Function()", reason: "Динамический конструктор функций заблокирован" },
   { re: /\bimportScripts\s*\(/, severity: "high", pattern: "importScripts", reason: "Загрузка внешних скриптов запрещена" },
+  { re: /\bimport\s*\(/, severity: "high", pattern: "import()", reason: "Динамический импорт модулей заблокирован" },
   { re: /\bfetch\s*\(/, severity: "high", pattern: "fetch()", reason: "Сетевые запросы из песочницы заблокированы" },
   { re: /\bXMLHttpRequest\b/, severity: "high", pattern: "XMLHttpRequest", reason: "Сетевые запросы XHR заблокированы" },
   { re: /\bWebSocket\b/, severity: "high", pattern: "WebSocket", reason: "Прямые сокеты из песочницы заблокированы" },
@@ -213,9 +260,10 @@ export function scanPluginSource(
   const manifest = parsePluginManifest(source);
   const findings: PluginScanFinding[] = [];
 
+  const scanTarget = stripJsCommentsForScan(source);
   for (const rule of RISKY_RULES) {
     if (!levelIncludes(level, rule.minLevel)) continue;
-    if (rule.re.test(source)) {
+    if (rule.re.test(scanTarget) || rule.re.test(source)) {
       findings.push({
         severity: rule.severity,
         pattern: rule.pattern,
@@ -244,8 +292,17 @@ export function scanPluginSource(
     valid = false;
     validationError = "Укажите корректный @id (2–48 символов: a-z, 0-9, '-', '_').";
   } else if (
+    options.blockedHashes &&
+    options.blockedHashes.length > 0 &&
+    (!options.sha256 || !/^[0-9a-f]{64}$/i.test(options.sha256))
+  ) {
+    valid = false;
+    validationError = "Не удалось проверить SHA-256 хэш плагина (WebCrypto недоступен).";
+  } else if (
     options.sha256 &&
-    options.blockedHashes?.includes(options.sha256.toLowerCase())
+    options.blockedHashes?.some(
+      (h) => typeof h === "string" && h.trim().toLowerCase() === options.sha256!.toLowerCase(),
+    )
   ) {
     valid = false;
     validationError = "Этот плагин заблокирован по SHA-256 хэшу.";

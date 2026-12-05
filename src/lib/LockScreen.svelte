@@ -40,6 +40,7 @@
       if (rem === 0) {
         clearTicker();
         error = "";
+        queueMicrotask(() => inputEl?.focus());
       }
     }, 250);
   }
@@ -114,6 +115,10 @@
       } else {
         error = "Неверный код-пароль";
       }
+      inputEl?.focus();
+    } catch (err) {
+      pin = "";
+      error = err instanceof Error ? err.message : "Ошибка проверки код-пароля";
       inputEl?.focus();
     } finally {
       checking = false;
@@ -206,13 +211,13 @@
 
   h1 {
     margin: 0;
-    font-size: 18px;
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 650;
   }
 
   .dim {
     margin: 0 0 6px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
 
@@ -220,12 +225,12 @@
     width: 100%;
     text-align: center;
     letter-spacing: 0.16em;
-    font-size: 16px;
+    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
   }
 
   .lock-error {
     margin: 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--danger, #f87171);
   }
 
@@ -237,7 +242,7 @@
     border-radius: 12px;
     background: var(--accent);
     color: var(--accent-text);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     cursor: pointer;
   }
@@ -245,5 +250,12 @@
   .lock-submit:disabled {
     opacity: 0.55;
     cursor: not-allowed;
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .lock-overlay {
+      background: var(--bg, #0d1016);
+      backdrop-filter: none;
+    }
   }
 </style>

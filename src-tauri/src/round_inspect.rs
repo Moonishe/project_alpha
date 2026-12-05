@@ -61,8 +61,8 @@ pub async fn inspect_round_video(
         })
         .await
         .map_err(|e| format!("inspect task failed: {e}"))?;
-        if let Some(report) = existing {
-            return report;
+        if let Some(Ok(report)) = existing {
+            return Ok(report);
         }
     }
 
@@ -81,6 +81,21 @@ pub fn inspect_cached_file_sync(path: &Path, cached_name: String) -> Result<Roun
     inspect_file(path, cached_name)
 }
 
+fn read_up_to(file: &mut std::fs::File, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(max_bytes);
+    let mut tmp = [0u8; 4096];
+    while buf.len() < max_bytes {
+        let want = (max_bytes - buf.len()).min(tmp.len());
+        match file.read(&mut tmp[..want]) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read failed: {e}")),
+        }
+    }
+    Ok(buf)
+}
+
 fn inspect_file(path: &Path, cached_name: String) -> Result<RoundVideoReport, String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
     let file_size_u64 = file
@@ -89,35 +104,24 @@ fn inspect_file(path: &Path, cached_name: String) -> Result<RoundVideoReport, St
         .len();
     let file_size = i64::try_from(file_size_u64).unwrap_or(i64::MAX);
 
-    let mut head = vec![0u8; SLICE_BYTES.min(file_size_u64 as usize)];
-    if !head.is_empty() {
-        file.read_exact(&mut head)
-            .map_err(|e| format!("read head failed: {e}"))?;
-    }
-
-    let tail = if file_size_u64 > SLICE_BYTES as u64 {
-        let tail_start = file_size_u64.saturating_sub(SLICE_BYTES as u64);
-        let tail_len = (file_size_u64 - tail_start) as usize;
-        let mut buf = vec![0u8; tail_len];
-        file.seek(SeekFrom::Start(tail_start))
-            .map_err(|e| format!("seek tail failed: {e}"))?;
-        file.read_exact(&mut buf)
-            .map_err(|e| format!("read tail failed: {e}"))?;
-        buf
+    let head_len = file_size_u64.min(SLICE_BYTES as u64) as usize;
+    let head = if head_len > 0 {
+        read_up_to(&mut file, head_len)?
     } else {
         Vec::new()
     };
 
-    let file_name = if !cached_name.is_empty() {
-        cached_name
+    let tail = if file_size_u64 > SLICE_BYTES as u64 {
+        let tail_start = file_size_u64.saturating_sub(SLICE_BYTES as u64);
+        let tail_len = (file_size_u64 - tail_start) as usize;
+        file.seek(SeekFrom::Start(tail_start))
+            .map_err(|e| format!("seek tail failed: {e}"))?;
+        read_up_to(&mut file, tail_len)?
     } else {
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_owned()
+        Vec::new()
     };
 
-    Ok(inspect_bytes(&head, &tail, file_name, file_size))
+    Ok(inspect_bytes(&head, &tail, cached_name, file_size))
 }
 
 pub fn inspect_bytes(head: &[u8], tail: &[u8], file_name: String, file_size: i64) -> RoundVideoReport {
@@ -126,7 +130,14 @@ pub fn inspect_bytes(head: &[u8], tail: &[u8], file_name: String, file_size: i64
 
     if let Some(ref enc) = encoder {
         let lower = enc.to_ascii_lowercase();
-        if lower.contains("core media") || lower.contains("apple") {
+        let leading_ftyp = head.get(4..8) == Some(&b"ftyp"[..])
+            && head.get(..4).is_some_and(|size| {
+                let size = u32::from_be_bytes([size[0], size[1], size[2], size[3]]);
+                size >= 16 && i64::from(size) <= file_size
+            });
+        if leading_ftyp && major_brand.is_some()
+            && (lower.starts_with("core media") || lower.starts_with("apple "))
+        {
             let note = format!("Matched Apple encoder signature ({enc})");
             return RoundVideoReport {
                 platform: "iOS/macOS".to_owned(),
@@ -223,8 +234,14 @@ pub fn inspect_bytes(head: &[u8], tail: &[u8], file_name: String, file_size: i64
 }
 
 fn extract_major_brand(head: &[u8]) -> Option<String> {
-    let pos = head.windows(4).position(|w| w == b"ftyp")?;
-    let brand_bytes = head.get(pos + 4..pos + 8)?;
+    if head.len() < 12 || &head[4..8] != b"ftyp" {
+        return None;
+    }
+    let box_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+    if box_size < 16 {
+        return None;
+    }
+    let brand_bytes = head.get(8..12)?;
     let s: String = brand_bytes
         .iter()
         .filter(|&&b| b.is_ascii_graphic() || b == b' ')
@@ -237,7 +254,9 @@ fn extract_major_brand(head: &[u8]) -> Option<String> {
 fn find_encoder_string(bytes: &[u8]) -> Option<String> {
     const SIGNATURES: &[&[u8]] = &[
         b"Core Media",
-        b"Apple",
+        b"Apple VideoToolbox",
+        b"Apple H.264",
+        b"Apple HEVC",
         b"libstagefright",
         b"c2.android",
         b"MediaCodec",
@@ -339,5 +358,14 @@ mod tests {
         assert_eq!(report.platform, "Desktop/FFmpeg");
         assert_eq!(report.confidence, "high");
         assert!(report.encoder.as_deref().is_some_and(|e| e.starts_with("Lavf")));
+    }
+
+    #[test]
+    fn stray_ftyp_marker_in_payload_does_not_spoof_quicktime_brand() {
+        let mut head = vec![0u8; 64];
+        head[20..28].copy_from_slice(b"ftypqt  ");
+        let report = inspect_bytes(&head, &[], "spoof.mp4".into(), head.len() as i64);
+        assert_eq!(report.major_brand, None);
+        assert_ne!(report.platform, "iOS / Apple");
     }
 }

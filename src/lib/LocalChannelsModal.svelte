@@ -31,6 +31,8 @@
 
   const slotKey = $derived(String(accountSlot));
   let alive = true;
+  let loadSeq = 0;
+  let loadedForSlot = "";
   onDestroy(() => {
     alive = false;
   });
@@ -39,21 +41,32 @@
     return list.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount), 0);
   }
 
+  $effect(() => {
+    void slotKey;
+    channels = [];
+    loadedForSlot = "";
+    errorText = "";
+    noticeText = "";
+    softWarning = false;
+  });
+
   async function loadChannels() {
     const reqSlot = slotKey;
+    const seq = ++loadSeq;
     loading = true;
     errorText = "";
     try {
       const list = await api.listLocalChannels(reqSlot);
-      if (!alive || slotKey !== reqSlot) return;
+      if (!alive || slotKey !== reqSlot || seq !== loadSeq) return;
       channels = list;
+      loadedForSlot = reqSlot;
       softWarning = list.length > 30;
       onchanged?.(totalUnread(list));
     } catch (err) {
-      if (!alive || slotKey !== reqSlot) return;
+      if (!alive || slotKey !== reqSlot || seq !== loadSeq) return;
       errorText = err instanceof Error ? err.message : String(err);
     } finally {
-      if (alive && slotKey === reqSlot) loading = false;
+      if (alive && slotKey === reqSlot && seq === loadSeq) loading = false;
     }
   }
 
@@ -128,6 +141,7 @@
 
   async function handleOpen(ch: LocalChannelRow) {
     const reqSlot = slotKey;
+    if (loadedForSlot !== reqSlot) return;
     try {
       if (ch.unreadCount > 0) {
         await api.markLocalChannelRead(ch.peerId, reqSlot);
@@ -148,6 +162,7 @@
   async function handleRemove(peerId: number, event: Event) {
     event.stopPropagation();
     const reqSlot = slotKey;
+    if (loadedForSlot !== reqSlot) return;
     errorText = "";
     try {
       await api.removeLocalChannel(peerId, reqSlot);
@@ -314,6 +329,7 @@
   }
 
   .head {
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -336,10 +352,10 @@
   .warn-badge {
     padding: 2px 8px;
     border-radius: var(--radius-pill, 9999px);
-    background: color-mix(in srgb, var(--warning-bg) 72%, transparent);
-    border: 1px solid color-mix(in srgb, var(--warning-border) 76%, rgb(255 255 255 / 14%));
+    background: color-mix(in srgb, var(--warning-bg, #f59e0b) 72%, transparent);
+    border: 1px solid color-mix(in srgb, var(--warning-border, #f59e0b) 76%, rgb(255 255 255 / 14%));
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%);
-    color: var(--warning-fg);
+    color: var(--warning-fg, #fbbf24);
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
@@ -362,6 +378,7 @@
   }
 
   .add-form {
+    flex: none;
     display: flex;
     gap: 8px;
   }
@@ -374,7 +391,7 @@
     border: 1px solid rgb(255 255 255 / 12%);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
+      color-mix(in srgb, var(--bg-input) 78%, rgb(var(--glass-rgb, 16 22 34) / 68%));
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     font: inherit;
@@ -392,6 +409,7 @@
   }
 
   .notice {
+    flex: none;
     padding: 8px 12px;
     border-radius: var(--radius-control, 12px);
     border: 1px solid color-mix(in srgb, var(--accent) 28%, rgb(255 255 255 / 10%));
@@ -402,6 +420,7 @@
   }
 
   .error {
+    flex: none;
     padding: 8px 12px;
     border-radius: var(--radius-control, 12px);
     border: 1px solid color-mix(in srgb, var(--danger, #e5484d) 30%, rgb(255 255 255 / 10%));
@@ -415,6 +434,7 @@
     flex: 1;
     min-height: 120px;
     overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 8px;

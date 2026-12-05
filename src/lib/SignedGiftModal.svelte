@@ -84,7 +84,7 @@
 <svelte:window onkeydowncapture={keydown} />
 <div class="modal gift-checkout" role="dialog" aria-modal="true" aria-label="Подписанный подарок" bind:this={panel}>
   <button class="gift-backdrop" type="button" tabindex="-1" aria-label="Закрыть" disabled={busy} onclick={onclose}></button>
-  <form class="glass-panel" onsubmit={getQuote}>
+  <form class="glass-panel-static" onsubmit={getQuote}>
     <header>
       <h2>Подписанный подарок</h2>
       <button type="button" class="close" aria-label="Закрыть" disabled={busy} onclick={onclose}><Icon name="close" size={17} /></button>
@@ -118,16 +118,16 @@
 </div>
 
 <style>
-  .gift-checkout { position: fixed; inset: 0; z-index: 98; display: grid; place-items: center; padding: 14px; }
-  .gift-backdrop { position: absolute; inset: 0; border: 0; border-radius: 0; background: rgb(0 0 0 / 46%); }
-  form { position: relative; display: grid; gap: 12px; width: min(100%, 410px); max-height: 100%; overflow: auto; padding: 16px; border-radius: 14px; background: var(--surface, #222b33); }
+  .gift-checkout { position: fixed; inset: 0; z-index: calc(var(--z-modal, 50) + 12); display: grid; place-items: center; padding: 14px; }
+  .gift-backdrop { position: absolute; inset: 0; border: 0; border-radius: 0; background: var(--scrim, rgb(0 0 0 / 46%)); }
+  form { position: relative; z-index: 1; display: grid; gap: 12px; width: min(100%, 410px); max-height: 100%; overflow: auto; overscroll-behavior: contain; padding: 16px; border-radius: 14px; color: var(--text); }
   header, footer, .price { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
-  h2 { margin: 0; font-size: 16px; }
-  .recipient { color: var(--muted); font-size: 13px; }
+  h2 { margin: 0; font-size: calc(16px * var(--text-scale, var(--scale, 1))); }
+  .recipient { color: var(--text-dim); font-size: calc(13px * var(--text-scale, var(--scale, 1))); }
   label { display: grid; gap: 5px; }
   input, textarea, button { min-width: 0; padding: 6px 9px; color: inherit; background: transparent; border: 1px solid var(--contour-edge); border-radius: 7px; }
   button.close { line-height: 0; border: 0; }
-  button.primary:not(:disabled) { background: var(--accent); color: var(--accent-contrast, #111); }
+  button.primary:not(:disabled) { background: var(--accent); color: var(--accent-text, #111); }
   .comment { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   .error { color: var(--danger, #f49898); }
 </style>

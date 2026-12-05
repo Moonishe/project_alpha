@@ -27,14 +27,16 @@ fn record_allowed_roots(folders: &[LocalMediaFolder]) {
     let Ok(mut guard) = ALLOWED_MEDIA_ROOTS.write() else {
         return;
     };
-    let mut existing: HashSet<String> = guard.iter().map(|p| dir_dedup_key(p)).collect();
+    let mut next = Vec::new();
+    let mut existing: HashSet<String> = HashSet::new();
     for folder in folders {
         if let Some(clean) = validate_real_dir(Path::new(&folder.path)) {
             if existing.insert(dir_dedup_key(&clean)) {
-                guard.push(clean);
+                next.push(clean);
             }
         }
     }
+    *guard = next;
 }
 
 fn current_allowed_roots() -> Vec<PathBuf> {
@@ -157,17 +159,48 @@ fn normalize_display_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn has_linked_ancestor(path: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(comp, std::path::Component::Normal(_)) {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_link(&meta) {
+                        return true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+                Err(_) => return true,
+            }
+        }
+    }
+    false
+}
+
 fn validate_real_dir(path: &Path) -> Option<PathBuf> {
+    path.to_str()?;
     let meta = fs::symlink_metadata(path).ok()?;
     if is_link(&meta) || !meta.is_dir() {
         return None;
     }
-    let canon = fs::canonicalize(path).ok()?;
-    Some(normalize_display_path(&canon))
+    let canon = normalize_display_path(&fs::canonicalize(path).ok()?);
+    if has_linked_ancestor(&canon) || has_linked_ancestor(path) {
+        return None;
+    }
+    Some(canon)
 }
 
 fn dir_dedup_key(clean_dir: &Path) -> String {
-    clean_dir.to_string_lossy().to_lowercase()
+    let text = clean_dir.to_string_lossy();
+    #[cfg(windows)]
+    {
+        text.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text.into_owned()
+    }
 }
 
 fn folder_display_name(clean_dir: &Path) -> String {
@@ -218,7 +251,7 @@ pub(crate) fn scan_media_folders(
             continue;
         };
         let key = dir_dedup_key(&clean_dir);
-        if !seen.insert(key) {
+        if seen.contains(&key) {
             continue;
         }
         if cand.kind == "pictures" {
@@ -232,6 +265,7 @@ pub(crate) fn scan_media_folders(
         if !always_include && count == 0 {
             continue;
         }
+        seen.insert(key);
         folders.push(LocalMediaFolder {
             id: cand.id,
             name: cand.name,
@@ -263,11 +297,11 @@ pub(crate) fn scan_media_folders(
                 continue;
             };
             let key = dir_dedup_key(&clean_sub);
-            if !seen.insert(key.clone()) {
+            if seen.contains(&key) {
                 continue;
             }
             let count = count_folder_media(&clean_sub);
-            if count == 0 {
+            if count == 0 || !seen.insert(key.clone()) {
                 continue;
             }
             folders.push(LocalMediaFolder {
@@ -286,8 +320,8 @@ pub(crate) fn scan_media_folders(
         if custom_added >= MAX_CUSTOM_FOLDERS {
             break;
         }
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        let trimmed = raw.as_str();
+        if trimmed.trim().is_empty() {
             continue;
         }
         let Some(clean_dir) = validate_real_dir(Path::new(trimmed)) else {
@@ -324,10 +358,16 @@ pub(crate) fn scan_media_items(
     let mut seen_folders: HashSet<String> = HashSet::new();
     let mut seen_items: HashSet<String> = HashSet::new();
     let mut items: Vec<LocalMediaItem> = Vec::new();
+    let order = |a: &LocalMediaItem, b: &LocalMediaItem| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(&b.path))
+    };
 
     for raw_folder in folder_paths {
-        let trimmed = raw_folder.trim();
-        if trimmed.is_empty() {
+        let trimmed = raw_folder.as_str();
+        if trimmed.trim().is_empty() {
             continue;
         }
         let Some(clean_dir) = validate_real_dir(Path::new(trimmed)) else {
@@ -361,47 +401,61 @@ pub(crate) fn scan_media_items(
             if !media_filter.matches(is_video) {
                 continue;
             }
-            let clean_item = fs::canonicalize(&entry_path)
+            let Some(clean_item) = fs::canonicalize(&entry_path)
+                .ok()
                 .map(|p| normalize_display_path(&p))
-                .unwrap_or_else(|_| normalize_display_path(&entry_path));
-            let item_key = clean_item.to_string_lossy().to_lowercase();
+            else {
+                continue;
+            };
+            let Some(item_path_str) = clean_item.to_str() else {
+                continue;
+            };
+            let item_key = dir_dedup_key(&clean_item);
             if !seen_items.insert(item_key) {
                 continue;
             }
-            let name = clean_item
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let Some(name) = clean_item.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
             let modified_ms = meta
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            items.push(LocalMediaItem {
-                path: clean_item.to_string_lossy().into_owned(),
-                name,
+            let item = LocalMediaItem {
+                path: item_path_str.to_owned(),
+                name: name.to_owned(),
                 ext: ext_raw.to_ascii_lowercase(),
                 mime: mime.to_owned(),
                 size,
                 modified_ms,
                 is_video,
                 folder_name: folder_name.clone(),
-            });
+            };
+            let Err(pos) = items.binary_search_by(|other| order(other, &item)) else {
+                continue;
+            };
+            if pos < max_items {
+                if items.len() == max_items {
+                    items.pop();
+                }
+                items.insert(pos, item);
+            }
         }
     }
 
-    items.sort_by(|a, b| {
-        b.modified_ms
-            .cmp(&a.modified_ms)
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    items.truncate(max_items);
     items
 }
 
 pub(crate) fn read_validated_media_file(path: &Path) -> Result<Vec<u8>, UiError> {
+    use std::io::Read;
+    if has_linked_ancestor(path) {
+        return Err(UiError::new(
+            "INVALID_MEDIA",
+            "symbolic links and junctions are not allowed",
+        ));
+    }
     let meta = fs::symlink_metadata(path)?;
     if is_link(&meta) {
         return Err(UiError::new(
@@ -432,7 +486,17 @@ pub(crate) fn read_validated_media_file(path: &Path) -> Result<Vec<u8>, UiError>
             format!("unsupported media file extension: {ext}"),
         ));
     }
-    let bytes = fs::read(path)?;
+    let file = fs::File::open(path)?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() || is_link(&opened_meta) {
+        return Err(UiError::new(
+            "INVALID_MEDIA",
+            "selected path is not a regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity((opened_meta.len() as usize).min(4 * 1024 * 1024));
+    file.take(MAX_PICKER_MEDIA_BYTES + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_PICKER_MEDIA_BYTES {
         return Err(UiError::new(
             "INVALID_MEDIA",
@@ -542,14 +606,23 @@ pub async fn list_local_media(
     filter: String,
     limit: Option<u32>,
 ) -> Result<Vec<LocalMediaItem>, UiError> {
-    tauri::async_runtime::spawn_blocking(move || scan_media_items(&folder_paths, &filter, limit))
-        .await
-        .map_err(UiError::internal)
+    tauri::async_runtime::spawn_blocking(move || {
+        let roots = current_allowed_roots();
+        let allowed: Vec<String> = folder_paths
+            .into_iter()
+            .filter_map(|raw| validate_real_dir(Path::new(&raw)))
+            .filter(|dir| is_path_within_roots(dir, &roots))
+            .filter_map(|dir| dir.into_os_string().into_string().ok())
+            .collect();
+        scan_media_items(&allowed, &filter, limit)
+    })
+    .await
+    .map_err(UiError::internal)
 }
 
 pub async fn read_local_media_bytes(path: String) -> Result<Vec<u8>, UiError> {
-    let trimmed = path.trim().to_owned();
-    if trimmed.is_empty() {
+    let trimmed = path;
+    if trimmed.trim().is_empty() {
         return Err(UiError::new("INVALID_MEDIA", "empty media path"));
     }
     tauri::async_runtime::spawn_blocking(move || {
@@ -558,6 +631,538 @@ pub async fn read_local_media_bytes(path: String) -> Result<Vec<u8>, UiError> {
     })
     .await
     .map_err(UiError::internal)?
+}
+
+pub use local_thumb_cache::{clear_local_thumbs_dir, local_media_thumb, local_thumbs_dir};
+
+mod local_thumb_cache {
+    use super::{
+        classify_media, current_allowed_roots, is_path_within_roots, normalize_display_path,
+        MAX_PICKER_MEDIA_BYTES,
+    };
+    use crate::error::UiError;
+    use crate::tg::is_link;
+    use image::codecs::jpeg::JpegEncoder;
+    use image::metadata::Orientation;
+    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage};
+    use sha2::{Digest, Sha256};
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Cursor, Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tauri::Manager;
+    use tokio::sync::Semaphore;
+
+    const LOCAL_THUMBS_SUBDIR: &str = "local-thumbs";
+    const THUMB_CACHE_VERSION: &str = "v1";
+    const THUMB_MAX_DIM: u32 = 280;
+    const THUMB_JPEG_QUALITY: u8 = 78;
+    const THUMB_MAX_INPUT_DIM: u32 = 16_384;
+    const THUMB_MAX_PIXELS: u64 = 36_000_000;
+    const THUMB_MAX_ALLOC_BYTES: u64 = 192 * 1024 * 1024;
+    const MAX_LOCAL_THUMB_FILES: usize = 400;
+    const MAX_LOCAL_THUMB_BYTES: u64 = 12 * 1024 * 1024;
+
+    static THUMB_SEM: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(3)));
+    static THUMB_CACHE_LOCK: Mutex<u64> = Mutex::new(0);
+    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn lock_epoch() -> MutexGuard<'static, u64> {
+        THUMB_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn plain_dir(path: &Path) -> io::Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.is_dir() && !is_link(&meta) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "thumbnail cache path is not a plain directory",
+            ))
+        }
+    }
+
+    pub fn local_thumbs_dir(media_cache_root: &Path) -> PathBuf {
+        media_cache_root.join(LOCAL_THUMBS_SUBDIR)
+    }
+
+    fn ensure_dirs(media_cache_root: &Path) -> io::Result<PathBuf> {
+        if fs::symlink_metadata(media_cache_root).is_ok() {
+            plain_dir(media_cache_root)?;
+        } else {
+            fs::create_dir_all(media_cache_root)?;
+            plain_dir(media_cache_root)?;
+        }
+        let dir = local_thumbs_dir(media_cache_root);
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        plain_dir(&dir)?;
+        Ok(dir)
+    }
+
+    pub fn clear_local_thumbs_dir(media_cache_root: &Path) {
+        let mut epoch = lock_epoch();
+        *epoch = epoch.wrapping_add(1);
+
+        let dir = media_cache_root.join(LOCAL_THUMBS_SUBDIR);
+        if plain_dir(media_cache_root).is_err() || plain_dir(&dir).is_err() {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if plain_dir(media_cache_root).is_err() || plain_dir(&dir).is_err() {
+                    return;
+                }
+                let path = entry.path();
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !is_link(&m)) {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+
+    fn hit(dest: &Path) -> io::Result<bool> {
+        match fs::symlink_metadata(dest) {
+            Ok(m) if m.is_file() && !is_link(&m) => {
+                if m.len() > 0 {
+                    Ok(true)
+                } else {
+                    let _ = fs::remove_file(dest);
+                    Ok(false)
+                }
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unexpected thumbnail cache entry",
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn prune(dir: &Path, keep: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut total_bytes: u64 = fs::symlink_metadata(keep).map(|m| m.len()).unwrap_or(0);
+        let mut candidates: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == keep || path.extension().and_then(|s| s.to_str()) != Some("jpg") {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.is_file() && !is_link(&meta) {
+                    let len = meta.len();
+                    total_bytes = total_bytes.saturating_add(len);
+                    candidates.push((
+                        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                        len,
+                        path,
+                    ));
+                }
+            }
+        }
+
+        let max_other_files = MAX_LOCAL_THUMB_FILES.saturating_sub(1);
+        if candidates.len() <= max_other_files && total_bytes <= MAX_LOCAL_THUMB_BYTES {
+            return;
+        }
+        candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        let mut remaining_others = candidates.len();
+        for (_, len, path) in candidates {
+            if remaining_others <= max_other_files && total_bytes <= MAX_LOCAL_THUMB_BYTES {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                remaining_others -= 1;
+                total_bytes = total_bytes.saturating_sub(len);
+            }
+        }
+    }
+
+    fn flatten_to_rgb8(img: &DynamicImage) -> RgbImage {
+        if !img.color().has_alpha() {
+            return img.to_rgb8();
+        }
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let (mr, mg, mb) = (26u16, 29u16, 36u16);
+        let mut out = RgbImage::new(w, h);
+        for (x, y, px) in rgba.enumerate_pixels() {
+            let a = u16::from(px[3]);
+            let inv = 255u16 - a;
+            let r = ((u16::from(px[0]) * a + mr * inv + 127) / 255) as u8;
+            let g = ((u16::from(px[1]) * a + mg * inv + 127) / 255) as u8;
+            let b = ((u16::from(px[2]) * a + mb * inv + 127) / 255) as u8;
+            out.put_pixel(x, y, Rgb([r, g, b]));
+        }
+        out
+    }
+
+    fn encode_thumb_jpeg(bytes: &[u8], fallback_format: ImageFormat) -> Result<Vec<u8>, UiError> {
+        let mut reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(UiError::internal)?;
+        if reader.format().is_none() {
+            reader.set_format(fallback_format);
+        }
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(THUMB_MAX_INPUT_DIM);
+        limits.max_image_height = Some(THUMB_MAX_INPUT_DIM);
+        limits.max_alloc = Some(THUMB_MAX_ALLOC_BYTES);
+        reader.limits(limits);
+
+        let mut decoder = reader.into_decoder().map_err(UiError::internal)?;
+        let (width, height) = decoder.dimensions();
+        if width == 0
+            || height == 0
+            || u64::from(width).saturating_mul(u64::from(height)) > THUMB_MAX_PIXELS
+        {
+            return Err(UiError::new(
+                "INVALID_MEDIA",
+                "unsupported image dimensions for thumbnail",
+            ));
+        }
+
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(Orientation::NoTransforms);
+        let mut img = DynamicImage::from_decoder(decoder).map_err(UiError::internal)?;
+        img.apply_orientation(orientation);
+        let thumb = img.thumbnail(THUMB_MAX_DIM, THUMB_MAX_DIM);
+        let rgb = flatten_to_rgb8(&thumb);
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, THUMB_JPEG_QUALITY)
+            .encode_image(&rgb)
+            .map_err(UiError::internal)?;
+        Ok(jpeg)
+    }
+
+    fn publish_thumb(
+        media_cache_root: &Path,
+        name: &str,
+        start_epoch: u64,
+        jpeg: &[u8],
+    ) -> io::Result<Option<PathBuf>> {
+        let epoch = lock_epoch();
+        if *epoch != start_epoch {
+            return Ok(None);
+        }
+        let dir = ensure_dirs(media_cache_root)?;
+        let dest = dir.join(name);
+        if !hit(&dest)? {
+            let (tmp, mut file) = loop {
+                let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+                let tmp = dir.join(format!("{name}.{}.{id}.tmp", std::process::id()));
+                match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                    Ok(f) => break (tmp, f),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            let write_res = file.write_all(jpeg).and_then(|()| file.flush());
+            drop(file);
+            if let Err(e) = write_res.and_then(|()| fs::rename(&tmp, &dest)) {
+                let _ = fs::remove_file(&tmp);
+                if hit(&dest).unwrap_or(false) {
+                    return Ok(Some(normalize_display_path(&dest)));
+                }
+                return Err(e);
+            }
+            prune(&dir, &dest);
+        }
+        Ok(Some(normalize_display_path(&dest)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generate_local_media_thumb_in_roots(
+        media_cache_root: &Path,
+        path: &Path,
+        roots: &[PathBuf],
+    ) -> Result<Option<PathBuf>, UiError> {
+        let start_epoch = *lock_epoch();
+        generate_local_media_thumb_in_roots_at_epoch(media_cache_root, path, roots, start_epoch)
+    }
+
+    pub(crate) fn generate_local_media_thumb_in_roots_at_epoch(
+        media_cache_root: &Path,
+        path: &Path,
+        roots: &[PathBuf],
+        start_epoch: u64,
+    ) -> Result<Option<PathBuf>, UiError> {
+        if super::has_linked_ancestor(path) {
+            return Err(UiError::new(
+                "INVALID_MEDIA",
+                "symbolic links and junctions are not allowed",
+            ));
+        }
+        let meta = fs::symlink_metadata(path)?;
+        if is_link(&meta) || !meta.is_file() {
+            return Err(UiError::new(
+                "INVALID_MEDIA",
+                "selected path is not a regular media file",
+            ));
+        }
+        if meta.len() == 0 || meta.len() > MAX_PICKER_MEDIA_BYTES {
+            return Err(UiError::new(
+                "INVALID_MEDIA",
+                "media file is empty or exceeds size limit",
+            ));
+        }
+        let canon = fs::canonicalize(path)?;
+        if roots.is_empty() || !is_path_within_roots(&canon, roots) {
+            return Err(UiError::new(
+                "PATH_NOT_ALLOWED",
+                "media path is outside allowed picker folders",
+            ));
+        }
+        let ext = canon
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| s.is_ascii())
+            .ok_or_else(|| UiError::new("INVALID_MEDIA", "unsupported media file extension"))?
+            .to_ascii_lowercase();
+        let Some((_, is_video)) = classify_media(&ext) else {
+            return Err(UiError::new(
+                "INVALID_MEDIA",
+                format!("unsupported media file extension: {ext}"),
+            ));
+        };
+        if is_video {
+            return Ok(None);
+        }
+        let fallback_format = match ext.as_str() {
+            "jpg" | "jpeg" => ImageFormat::Jpeg,
+            "png" => ImageFormat::Png,
+            "webp" => ImageFormat::WebP,
+            "gif" => ImageFormat::Gif,
+            "bmp" => ImageFormat::Bmp,
+            _ => return Ok(None),
+        };
+
+        let file = File::open(&canon)?;
+        let file_meta = file.metadata()?;
+        let size = file_meta.len();
+        if !file_meta.is_file() || size == 0 || size > MAX_PICKER_MEDIA_BYTES {
+            return Err(UiError::new(
+                "INVALID_MEDIA",
+                "media file is invalid or exceeds size limit",
+            ));
+        }
+        let modified_ms = file_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let clean_canon = normalize_display_path(&canon);
+        let mut hasher = Sha256::new();
+        hasher.update(THUMB_CACHE_VERSION.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(clean_canon.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(size.to_le_bytes());
+        hasher.update(modified_ms.to_le_bytes());
+        let digest = hex::encode(hasher.finalize());
+        let name = format!("{}.jpg", &digest[..32]);
+
+        {
+            let epoch = lock_epoch();
+            if *epoch != start_epoch {
+                return Ok(None);
+            }
+            let dir = ensure_dirs(media_cache_root)?;
+            let dest = dir.join(&name);
+            if hit(&dest)? {
+                return Ok(Some(normalize_display_path(&dest)));
+            }
+        }
+
+        let mut bytes = Vec::with_capacity((size as usize).min(4 * 1024 * 1024));
+        file.take(MAX_PICKER_MEDIA_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_PICKER_MEDIA_BYTES {
+            return Err(UiError::new(
+                "INVALID_MEDIA",
+                "media file is empty or exceeds size limit",
+            ));
+        }
+
+        let jpeg = encode_thumb_jpeg(&bytes, fallback_format)?;
+        publish_thumb(media_cache_root, &name, start_epoch, &jpeg).map_err(UiError::internal)
+    }
+
+    pub async fn local_media_thumb(
+        app: tauri::AppHandle,
+        path: String,
+    ) -> Result<Option<String>, UiError> {
+        let trimmed = path;
+        if trimmed.trim().is_empty() {
+            return Err(UiError::new("INVALID_MEDIA", "empty media path"));
+        }
+        let media_cache_root = app
+            .path()
+            .app_cache_dir()
+            .map_err(UiError::internal)?
+            .join("media");
+        let start_epoch = *lock_epoch();
+        let permit = THUMB_SEM
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(UiError::internal)?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            let roots = current_allowed_roots();
+            generate_local_media_thumb_in_roots_at_epoch(
+                &media_cache_root,
+                Path::new(&trimmed),
+                &roots,
+                start_epoch,
+            )
+            .map(|opt| opt.map(|p| p.to_string_lossy().into_owned()))
+        })
+        .await
+        .map_err(UiError::internal)?
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use image::{Rgba, RgbaImage};
+        use std::time::Duration;
+
+        fn make_temp_dir(label: &str) -> PathBuf {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "kyus_local_thumbs_{label}_{}_{}",
+                std::process::id(),
+                nanos
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn generates_flattens_caches_and_invalidates_on_mtime_change() {
+            let root = make_temp_dir("gen");
+            let media_dir = root.join("Pictures");
+            let cache_root = root.join("cache").join("media");
+            fs::create_dir_all(&media_dir).unwrap();
+
+            let png_path = media_dir.join("alpha.png");
+            let mut img = RgbaImage::new(600, 300);
+            for pixel in img.pixels_mut() {
+                *pixel = Rgba([255, 0, 0, 128]);
+            }
+            img.save_with_format(&png_path, ImageFormat::Png).unwrap();
+            let roots = vec![normalize_display_path(&fs::canonicalize(&media_dir).unwrap())];
+
+            let first = generate_local_media_thumb_in_roots(&cache_root, &png_path, &roots)
+                .unwrap()
+                .expect("png should produce thumb");
+            assert!(first.is_file());
+            assert_eq!(
+                first.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
+                Some(LOCAL_THUMBS_SUBDIR)
+            );
+            let decoded = ImageReader::open(&first).unwrap().decode().unwrap();
+            assert!(decoded.width() <= THUMB_MAX_DIM && decoded.height() <= THUMB_MAX_DIM);
+
+            let second = generate_local_media_thumb_in_roots(&cache_root, &png_path, &roots)
+                .unwrap()
+                .expect("cache hit");
+            assert_eq!(first, second);
+
+            // Bumping mtime must produce a different cache key.
+            let f = fs::OpenOptions::new().write(true).open(&png_path).unwrap();
+            f.set_modified(SystemTime::now() + Duration::from_secs(60))
+                .unwrap();
+            drop(f);
+            let third = generate_local_media_thumb_in_roots(&cache_root, &png_path, &roots)
+                .unwrap()
+                .expect("updated mtime");
+            assert_ne!(first, third);
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn rejects_outside_roots_and_returns_none_for_video() {
+            let root = make_temp_dir("guard");
+            let allowed = root.join("allowed");
+            let outside = root.join("outside");
+            let cache_root = root.join("cache").join("media");
+            fs::create_dir_all(&allowed).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+
+            let video = allowed.join("clip.mp4");
+            let outside_img = outside.join("secret.jpg");
+            fs::write(&video, b"mp4").unwrap();
+            fs::write(&outside_img, b"jpg").unwrap();
+
+            let roots = vec![normalize_display_path(&fs::canonicalize(&allowed).unwrap())];
+            assert!(generate_local_media_thumb_in_roots(&cache_root, &video, &roots)
+                .unwrap()
+                .is_none());
+            let err = generate_local_media_thumb_in_roots(&cache_root, &outside_img, &roots)
+                .unwrap_err();
+            assert_eq!(err.code, "PATH_NOT_ALLOWED");
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn clear_removes_thumbs_preserves_slot_and_blocks_stale_publish() {
+            let root = make_temp_dir("clear");
+            let cache_root = root.join("media");
+            let thumbs = ensure_dirs(&cache_root).unwrap();
+            fs::write(thumbs.join("old.jpg"), b"old").unwrap();
+            fs::write(thumbs.join("old.tmp"), b"tmp").unwrap();
+            fs::create_dir_all(cache_root.join("111")).unwrap();
+            fs::write(cache_root.join("111").join("keep.bin"), b"keep").unwrap();
+
+            let start_epoch = *lock_epoch();
+            clear_local_thumbs_dir(&cache_root);
+            assert!(publish_thumb(&cache_root, "late.jpg", start_epoch, b"late")
+                .unwrap()
+                .is_none());
+            assert!(!thumbs.join("late.jpg").exists());
+            assert!(!thumbs.join("old.jpg").exists());
+            assert!(!thumbs.join("old.tmp").exists());
+            assert_eq!(
+                fs::read(cache_root.join("111").join("keep.bin")).unwrap(),
+                b"keep"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn prune_enforces_file_cap_and_preserves_keep() {
+            let root = make_temp_dir("prune");
+            let keep = root.join("000.jpg");
+            fs::write(&keep, b"keep").unwrap();
+            for n in 0..MAX_LOCAL_THUMB_FILES {
+                fs::write(root.join(format!("other-{n}.jpg")), b"x").unwrap();
+            }
+            prune(&root, &keep);
+            assert!(keep.is_file());
+            assert_eq!(fs::read_dir(&root).unwrap().count(), MAX_LOCAL_THUMB_FILES);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
 }
 
 #[cfg(test)]

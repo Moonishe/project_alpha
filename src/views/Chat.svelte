@@ -127,6 +127,7 @@
     invalidateEvictedMessageMedia,
     invalidateMessageMedia,
     presenceText,
+    previewText,
     setRecordingAudioMute,
     setShowSeconds,
     startAccountJob,
@@ -162,7 +163,7 @@
   import Avatar from "../lib/Avatar.svelte";
   import ClientBadges from "../lib/ClientBadges.svelte";
   import CustomEmoji from "../lib/CustomEmoji.svelte";
-  import { settings as prefs, saveSettings } from "../lib/settings.svelte";
+  import { settings as prefs, saveSettings, visualTransition } from "../lib/settings.svelte";
   import MessageImage from "../lib/MessageImage.svelte";
   import { allowMessageCacheLoad, beginMessageCacheEviction } from "../lib/messageMediaCache.svelte";
   import type { ViewerState } from "../lib/MediaViewer.svelte";
@@ -492,11 +493,15 @@
   let peerTint = $state("#65aadd");
   let appliedRecordMute = false;
 
+  let peerTintKey = "";
   $effect(() => {
     const pid = dialog.id;
     const photoId = dialog.photoId;
     const slotCopy = accountSlot;
     const enabled = prefs.peerTintedGlass;
+    const key = `${slotCopy}:${pid}:${photoId ?? ""}:${enabled ? 1 : 0}`;
+    if (key === peerTintKey) return;
+    peerTintKey = key;
     const fb = fallbackPeerTint(pid);
     peerTint = fb;
     if (!enabled || !photoId) return;
@@ -528,11 +533,15 @@
       }
       if (!appliedRecordMute) {
         appliedRecordMute = true;
-        void setRecordingAudioMute(true).catch(() => {});
+        void setRecordingAudioMute(true).catch(() => {
+          appliedRecordMute = false;
+        });
       }
     } else if (appliedRecordMute) {
       appliedRecordMute = false;
-      void setRecordingAudioMute(false).catch(() => {});
+      void setRecordingAudioMute(false).catch(() => {
+        appliedRecordMute = true;
+      });
     }
   });
 
@@ -567,16 +576,18 @@
   }
 
   $effect(() => {
-    const targetSlot = accountSlot;
+    const job = startAccountJob(accountSlot);
     cachedSelfId = null;
     void resolveSelfPeerId().then((id) => {
-      if (accountSlot === targetSlot) cachedSelfId = id;
+      if (jobLive(job)) cachedSelfId = id;
     });
   });
 
+  let lastResetKey = "";
   $effect(() => {
-    void dialog.id;
-    void accountSlot;
+    const resetKey = `${accountSlot}:${peerId}:${topicId ?? "all"}`;
+    if (resetKey === lastResetKey) return;
+    lastResetKey = resetKey;
     cancelAvatarHold();
     translations = {};
     translatingIds = {};
@@ -584,6 +595,9 @@
     translatingPollIds = {};
     autoTranslateOverride = null;
     autoTranslateTried.clear();
+    translateReqVersions.clear();
+    pollTranslateReqVersions.clear();
+    deletedDuringLoadIds.clear();
     autoTranslateGen += 1;
     autoTranslateQueue.length = 0;
     pendingMediaConfirm = null;
@@ -592,6 +606,9 @@
   });
 
   const hasTranslations = $derived(Object.keys(translations).length > 0);
+  const translateReqVersions = new Map<number, number>();
+  const pollTranslateReqVersions = new Map<number, number>();
+  let autoTranslateToggleSeq = 0;
 
   function itemTranslation(parts: Message[], fallbackId: number): TranslatedMessage | undefined {
     if (!hasTranslations) return undefined;
@@ -606,18 +623,22 @@
     if (!msg.text?.trim() || translatingIds[msg.id]) return;
     const reqPeer = peerId;
     const reqSlot = accountSlot;
+    const ver = (translateReqVersions.get(msg.id) ?? 0) + 1;
+    translateReqVersions.set(msg.id, ver);
     translatingIds = { ...translatingIds, [msg.id]: true };
     try {
       const res = await api.translateMessage(reqPeer, msg.id, { slot: reqSlot, force });
-      if (peerId === reqPeer && accountSlot === reqSlot) {
+      if (peerId === reqPeer && accountSlot === reqSlot && translateReqVersions.get(msg.id) === ver) {
         translations = { ...translations, [msg.id]: res };
       }
     } catch (err) {
-      showToast(describeError(err));
+      if (peerId === reqPeer && accountSlot === reqSlot) showToast(describeError(err));
     } finally {
-      const next = { ...translatingIds };
-      delete next[msg.id];
-      translatingIds = next;
+      if (translateReqVersions.get(msg.id) === ver) {
+        const next = { ...translatingIds };
+        delete next[msg.id];
+        translatingIds = next;
+      }
     }
   }
 
@@ -631,31 +652,42 @@
     if (translatingPollIds[msg.id]) return;
     const reqPeer = peerId;
     const reqSlot = accountSlot;
+    const ver = (pollTranslateReqVersions.get(msg.id) ?? 0) + 1;
+    pollTranslateReqVersions.set(msg.id, ver);
     translatingPollIds = { ...translatingPollIds, [msg.id]: true };
     try {
       const res = await api.translatePoll(reqPeer, msg.id, reqSlot);
-      if (peerId === reqPeer && accountSlot === reqSlot) {
+      if (peerId === reqPeer && accountSlot === reqSlot && pollTranslateReqVersions.get(msg.id) === ver) {
         pollTranslations = { ...pollTranslations, [msg.id]: res };
       }
     } catch (err) {
-      showToast(describeError(err));
+      if (peerId === reqPeer && accountSlot === reqSlot) showToast(describeError(err));
     } finally {
-      const next = { ...translatingPollIds };
-      delete next[msg.id];
-      translatingPollIds = next;
+      if (pollTranslateReqVersions.get(msg.id) === ver) {
+        const next = { ...translatingPollIds };
+        delete next[msg.id];
+        translatingPollIds = next;
+      }
     }
   }
 
   async function toggleChatAutoTranslate() {
     const target = !autoTranslateEnabled;
+    const seq = ++autoTranslateToggleSeq;
+    const reqPeer = peerId;
+    const reqSlot = accountSlot;
     autoTranslateOverride = target;
     try {
-      const updated = await api.toggleChatAutoTranslate(peerId, target, accountSlot);
+      const updated = await api.toggleChatAutoTranslate(reqPeer, target, reqSlot);
+      if (destroyed || peerId !== reqPeer || accountSlot !== reqSlot || seq !== autoTranslateToggleSeq) return;
+      autoTranslateOverride = null;
       onsettingsUpdated?.(updated);
       showToast(target ? "Автоперевод чата включён" : "Автоперевод чата выключен");
     } catch (err) {
-      autoTranslateOverride = !target;
-      showToast(describeError(err));
+      if (!destroyed && peerId === reqPeer && accountSlot === reqSlot && seq === autoTranslateToggleSeq) {
+        autoTranslateOverride = !target;
+        showToast(describeError(err));
+      }
     }
   }
 
@@ -663,13 +695,26 @@
     while (autoTranslateActive < 3 && autoTranslateQueue.length > 0) {
       const job = autoTranslateQueue.shift()!;
       if (job.gen !== autoTranslateGen || peerId !== job.reqPeer || accountSlot !== job.reqSlot) {
+        autoTranslateTried.delete(job.msg.id);
         continue;
       }
+      if (translatingIds[job.msg.id]) {
+        continue;
+      }
+      const ver = (translateReqVersions.get(job.msg.id) ?? 0) + 1;
+      translateReqVersions.set(job.msg.id, ver);
       autoTranslateActive += 1;
       void api
         .translateMessage(job.reqPeer, job.msg.id, { slot: job.reqSlot })
         .then((res) => {
-          if (job.gen !== autoTranslateGen || peerId !== job.reqPeer || accountSlot !== job.reqSlot) return;
+          if (
+            job.gen !== autoTranslateGen ||
+            peerId !== job.reqPeer ||
+            accountSlot !== job.reqSlot ||
+            translateReqVersions.get(job.msg.id) !== ver
+          ) {
+            return;
+          }
           translations = { ...translations, [job.msg.id]: res };
         })
         .catch(() => {
@@ -688,11 +733,13 @@
     const reqSlot = accountSlot;
     if (!enabled) {
       autoTranslateGen += 1;
+      for (const item of autoTranslateQueue) autoTranslateTried.delete(item.msg.id);
       autoTranslateQueue.length = 0;
       return;
     }
     const gen = autoTranslateGen;
-    const candidates = messages
+    const visibleParts = grouped.flatMap((g) => g.parts);
+    const candidates = visibleParts
       .slice(-15)
       .filter(
         (m) =>
@@ -716,31 +763,34 @@
     userId: number,
     label: string,
   ) {
+    const job = startAccountJob(accountSlot);
+    const reqPeer = peerId;
+    const reqSlot = accountSlot;
     try {
       const nowSec = Math.floor(Date.now() / 1000);
       if (kind === "mute1h") {
-        await api.restrictMember(peerId, userId, nowSec + 3600, accountSlot);
-        showToast(`${label}: мут на 1 час`);
+        await api.restrictMember(reqPeer, userId, nowSec + 3600, reqSlot);
+        if (!destroyed && jobLive(job)) showToast(`${label}: мут на 1 час`);
       } else if (kind === "mute24h") {
-        await api.restrictMember(peerId, userId, nowSec + 86400, accountSlot);
-        showToast(`${label}: мут на 24 часа`);
+        await api.restrictMember(reqPeer, userId, nowSec + 86400, reqSlot);
+        if (!destroyed && jobLive(job)) showToast(`${label}: мут на 24 часа`);
       } else if (kind === "kick") {
-        await api.kickMember(peerId, userId, accountSlot);
-        showToast(`${label}: исключён`);
+        await api.kickMember(reqPeer, userId, reqSlot);
+        if (!destroyed && jobLive(job)) showToast(`${label}: исключён`);
       } else if (kind === "ban") {
-        await api.banMember(peerId, userId, true, accountSlot);
-        showToast(`${label}: заблокирован`);
+        await api.banMember(reqPeer, userId, true, reqSlot);
+        if (!destroyed && jobLive(job)) showToast(`${label}: заблокирован`);
       } else {
-        await api.deleteUserMessages(peerId, userId, accountSlot);
-        showToast(`${label}: сообщения удалены`);
+        await api.deleteUserMessages(reqPeer, userId, reqSlot);
+        if (!destroyed && jobLive(job)) showToast(`${label}: сообщения удалены`);
       }
     } catch (err) {
-      showToast(describeError(err));
+      if (!destroyed && jobLive(job)) showToast(describeError(err));
     }
   }
 
   function openMemberAdminMenu(event: MouseEvent, userId: number, label: string) {
-    if (dialog.kind !== "group" || !Number.isSafeInteger(userId) || userId <= 0) return;
+    if (destroyed || dialog.kind !== "group" || !Number.isSafeInteger(userId) || userId <= 0) return;
     if (userId === dialog.id || (cachedSelfId !== null && userId === cachedSelfId)) return;
     openMenu(
       event,
@@ -788,9 +838,10 @@
     if (selfUsername && clean.toLowerCase() === selfUsername.toLowerCase()) return;
     const reqPeer = peerId;
     const reqSlot = accountSlot;
+    const job = startAccountJob(reqSlot);
     try {
       const chat = await api.resolveUsername(clean, reqSlot);
-      if (peerId !== reqPeer || accountSlot !== reqSlot) return;
+      if (destroyed || !jobLive(job) || peerId !== reqPeer || accountSlot !== reqSlot) return;
       if (chat.kind === "user" && chat.id > 0) {
         openMemberAdminMenu(event, chat.id, label || chat.title || `@${clean}`);
       }
@@ -882,14 +933,6 @@
   let viewer = $state.raw<Viewer | null>(null);
   /** Bytes of the viewed file downloaded so far. */
   let viewerBytes = $state(0);
-  const viewerMedia = $derived(
-    messages.filter(
-      (m) => m.kind === "photo" || m.kind === "video" || m.kind === "gif" || m.kind === "round",
-    ),
-  );
-  const viewerIndex = $derived(
-    viewer?.message ? viewerMedia.findIndex((m) => m.id === viewer!.message.id) : -1,
-  );
   /** Files being saved or saved to Downloads, by message ID. */
   let saves = $state<Record<number, { path: string; busy: boolean; error: string }>>({});
   /** Attachment kinds that are a file one can keep. */
@@ -1055,6 +1098,57 @@
     dialog.kind === "group" || (dialog.kind === "user" && prefs.avatarInDm),
   );
 
+  let lookerNowMs = $state(Date.now());
+  const activeLookerEntry = $derived(
+    prefs.theLookerEnabled && dialog.kind === "user"
+      ? getLookerEntry(accountSlot, peerId)
+      : null,
+  );
+  $effect(() => {
+    const entry = activeLookerEntry;
+    if (
+      !entry ||
+      entry.peerId === dialog.id ||
+      entry.action === "message" ||
+      entry.action === "read" ||
+      Date.now() - entry.at >= 9000
+    ) {
+      return;
+    }
+    lookerNowMs = Date.now();
+    const timer = setInterval(() => {
+      const t = Date.now();
+      lookerNowMs = t;
+      if (t - entry.at >= 9000) clearInterval(timer);
+    }, 2000);
+    return () => clearInterval(timer);
+  });
+
+  function isApproxPresenceKind(kind: NonNullable<Dialog["presence"]>["kind"] | undefined): boolean {
+    return kind === "recently" || kind === "week" || kind === "month" || kind === "hidden";
+  }
+
+  const isApproxPresence = $derived(
+    dialog.kind === "user" && isApproxPresenceKind(dialog.presence?.kind),
+  );
+  let approxFetchKey = "";
+  $effect(() => {
+    if (!isApproxPresence) return;
+    const key = `${accountSlot}:${peerId}`;
+    if (approxFetchKey === key && approxActivity !== null) return;
+    approxFetchKey = key;
+    const job = startAccountJob(accountSlot);
+    if (!jobLive(job)) return;
+    api.userApproxActivity(peerId, accountSlot).then(
+      revocable((res) => {
+        if (jobLive(job) && res && res.at > 0 && (!approxActivity || res.at >= approxActivity.at)) {
+          approxActivity = res;
+        }
+      }),
+      () => {},
+    );
+  });
+
   let expandedSpamKeys = $state.raw<Set<number>>(new Set());
   let prevAntiSpamPref = prefs.antiSpamCollapse;
   let prevSmartFloodPref = prefs.smartFloodCollapse;
@@ -1095,6 +1189,10 @@
   }
 
   async function runTranscribe(message: Message, quoteIntoReply = false) {
+    if (message.exportProtected) {
+      showToast("Медиа защищено от копирования");
+      return;
+    }
     const apiKey = prefs.groqApiKey.trim();
     if (!apiKey) {
       showToast("Укажите Groq API ключ в Настройках");
@@ -1117,6 +1215,9 @@
     nextBusy.add(message.id);
     transcribingIds = nextBusy;
     const job = startAccountJob(accountSlot);
+    const capturedDraft = draft;
+    const capturedDraftRev = draftRevision;
+    const capturedReply = replyTo;
     try {
       const rawLang = prefs.groqLanguage.trim();
       const lang = rawLang && rawLang !== "auto" ? rawLang : null;
@@ -1126,10 +1227,14 @@
       const value = rawText || "(пустая расшифровка)";
       setTranscriptEntry(message.id, { text: value, open: true });
       if (quoteIntoReply) {
-        startReply(message);
-        draft = value;
-        await tick();
-        input?.focus();
+        if (draft === capturedDraft && draftRevision === capturedDraftRev && replyTo === capturedReply) {
+          startReply(message);
+          draft = value;
+          await tick();
+          input?.focus();
+        } else {
+          showToast("Расшифровка сохранена");
+        }
       }
     } catch (err) {
       if (jobLive(job) && !destroyed) showToast(describeError(err));
@@ -1252,6 +1357,17 @@
     return result;
   });
 
+  const viewerMedia = $derived(
+    grouped
+      .flatMap((item) => item.parts)
+      .filter(
+        (m) => m.kind === "photo" || m.kind === "video" || m.kind === "gif" || m.kind === "round",
+      ),
+  );
+  const viewerIndex = $derived(
+    viewer?.message ? viewerMedia.findIndex((m) => m.id === viewer!.message.id) : -1,
+  );
+
   const items = $derived(
     collapseSpamItems(
       grouped,
@@ -1278,7 +1394,17 @@
     if (item.out || !radarCompiled) return null;
     for (const part of item.parts) {
       if (!part.text) continue;
-      const hit = matchKeywordRadar(part.text, radarCompiled);
+      let safeText = part.text;
+      const spoilerRanges = part.entities.filter((e) => e.kind === "spoiler");
+      if (spoilerRanges.length > 0) {
+        const chars = part.text.split("");
+        for (const sp of spoilerRanges) {
+          const end = Math.min(chars.length, sp.offset + sp.length);
+          for (let idx = Math.max(0, sp.offset); idx < end; idx++) chars[idx] = " ";
+        }
+        safeText = chars.join("");
+      }
+      const hit = matchKeywordRadar(safeText, radarCompiled);
       if (hit) return hit;
     }
     return null;
@@ -1876,8 +2002,8 @@
   function segments(text: string): { text: string; link: boolean }[] {
     return text
       .split(URL_PATTERN)
-      .filter((part) => part !== "")
-      .map((part, index) => ({ text: part, link: index % 2 === 1 }));
+      .map((part, index) => ({ text: part, link: index % 2 === 1 }))
+      .filter((seg) => seg.text !== "");
   }
 
   function measureChromeHeight(entry: ResizeObserverEntry): number {
@@ -2466,7 +2592,7 @@
     if (!opened || opened.loading) return event.preventDefault();
     const { message, src } = opened;
     const items: MenuItem[] = [];
-    if (src && !opened.video) {
+    if (src && !opened.video && !message?.exportProtected) {
       items.push({ label: "Копировать картинку", icon: "copy", action: () => copyImage(src) });
     }
     if (message && SAVABLE.has(message.kind) && !message.exportProtected) {
@@ -2485,7 +2611,7 @@
           onforward([message.id]);
         },
       });
-      if (message.text) {
+      if (message.text && !message.exportProtected) {
         items.push({
           label: "Копировать подпись",
           icon: "copy",
@@ -2734,8 +2860,8 @@
 
   /** One line describing a message, for quotes and the reply bar. */
   function snippet(message: Pick<QuotePreview, "text" | "kind">): string {
-    const line = sanitizeDisplayLabel((message.text || kindLabel(message.kind) || "Сообщение").split("\n")[0]);
-    return line;
+    const rawLine = (message.text || kindLabel(message.kind) || "Сообщение").split("\n")[0];
+    return previewText(rawLine);
   }
 
   function startReply(message: Message) {
@@ -3134,14 +3260,19 @@
   }
 
   async function sendPickerDocument(docId: string, label: string) {
-    const slot = accountSlot;
-    const targetPeer = peerId;
+    const scope = outgoingScope();
+    const job = startAccountJob(scope.slot);
+    if (!jobLive(job) || sending || p2pBusy || forumTopic?.closed) return;
     const replyId = replyTo?.id ?? null;
+    sending = true;
     try {
-      await api.sendSavedDocument(targetPeer, docId, replyId, topicId, slot);
+      await api.sendSavedDocument(scope.peerId, docId, replyId, scope.topicId, scope.slot);
+      if (!jobLive(job)) return;
       if (replyTo && replyTo.id === replyId) replyTo = null;
     } catch (err) {
-      showToast(`Не удалось отправить ${label}: ${describeError(err)}`, "error");
+      if (jobLive(job)) showToast(`Не удалось отправить ${label}: ${describeError(err)}`, "error");
+    } finally {
+      if (jobLive(job)) sending = false;
     }
   }
 
@@ -3163,6 +3294,7 @@
   type ChatSearchHit = { message: Message; topicId: number | null };
   let searchResults = $state.raw<ChatSearchHit[]>([]);
   let searchHitIndex = $state(0);
+  let searchResultsHidden = $state(false);
   let searchBusy = $state(false);
   let searchEveryTopic = $state(false);
   const searchLabel = $derived(topicId !== null && !searchEveryTopic ? "Поиск в теме" :
@@ -3175,6 +3307,7 @@
     const inTopic = searchEveryTopic ? null : topicId;
     searchResults = [];
     searchHitIndex = 0;
+    searchResultsHidden = false;
     if (!searchOpen || needle.length < 1) return;
     searchBusy = true;
     const job = startAccountJob(accountSlot);
@@ -3208,6 +3341,7 @@
     if (len === 0) return;
     const next = (searchHitIndex + delta + len) % len;
     searchHitIndex = next;
+    searchResultsHidden = true;
     revealSearchHit(searchResults[next]);
   }
 
@@ -3230,6 +3364,7 @@
     searchQuery = "";
     searchEveryTopic = false;
     searchHitIndex = 0;
+    searchResultsHidden = false;
     if (restoreFocus) {
       void tick().then(() => {
         if (searchBtnEl?.isConnected) searchBtnEl.focus();
@@ -3422,23 +3557,27 @@
     return selectedItems.flatMap((item) => item.parts.map((part) => part.id)).sort((a, b) => a - b);
   }
 
+  let copySeq = 0;
+
   async function copyToClipboard(text: string, toastMsg = "Текст скопирован", anchor?: ToastAnchor | null) {
     const resolvedAnchor = anchor ?? getRecentToastAnchor();
     const duration = resolvedAnchor ? 1450 : 2400;
+    const seq = ++copySeq;
     let finalText = text;
-    if (pluginEngine.hasCopyHooks) {
-      const hookRes = await pluginEngine.runCopyText({ text: finalText, peerId });
-      if (hookRes.toast) showToast(hookRes.toast, "info", duration, resolvedAnchor);
-      if (hookRes.action === "block") return;
-      if (hookRes.action === "modify" && typeof hookRes.text === "string") {
-        finalText = hookRes.text;
-      }
-    }
     try {
+      if (pluginEngine.hasCopyHooks) {
+        const hookRes = await pluginEngine.runCopyText({ text: finalText, peerId });
+        if (destroyed || seq !== copySeq) return;
+        if (hookRes.toast) showToast(hookRes.toast, "info", duration, resolvedAnchor);
+        if (hookRes.action === "block") return;
+        if (hookRes.action === "modify" && typeof hookRes.text === "string") {
+          finalText = hookRes.text;
+        }
+      }
       await navigator.clipboard.writeText(finalText);
-      showToast(toastMsg, "ok", duration, resolvedAnchor);
+      if (!destroyed && seq === copySeq) showToast(toastMsg, "ok", duration, resolvedAnchor);
     } catch {
-      showToast("Не удалось скопировать", "error", duration, resolvedAnchor);
+      if (!destroyed && seq === copySeq) showToast("Не удалось скопировать", "error", duration, resolvedAnchor);
     }
   }
 
@@ -3446,8 +3585,18 @@
     const anchor =
       event && (event.clientX > 0 || event.clientY > 0) ? { x: event.clientX, y: event.clientY } : null;
     const text = selectedItems
-      .map((item) => item.text)
-      .filter((text) => text)
+      .flatMap((item) => item.parts)
+      .filter((part) => !part.exportProtected && Boolean(part.text))
+      .map((part) => {
+        const spoilerRanges = part.entities.filter((e) => e.kind === "spoiler");
+        if (spoilerRanges.length === 0) return part.text;
+        const chars = part.text.split("");
+        for (const sp of spoilerRanges) {
+          const end = Math.min(chars.length, sp.offset + sp.length);
+          for (let idx = Math.max(0, sp.offset); idx < end; idx++) chars[idx] = "•";
+        }
+        return chars.join("");
+      })
       .join("\n\n");
     if (text) {
       void copyToClipboard(text, "Текст скопирован", anchor);
@@ -4009,8 +4158,9 @@
         delayMs: 450,
       },
     });
+    const canExportItem = !item.parts.some((p) => p.exportProtected);
     const selection = window.getSelection()?.toString() ?? "";
-    if (selection) {
+    if (selection && canExportItem) {
       coreGroup.push({
         label: "Копировать выделенное",
         icon: "copy",
@@ -4019,11 +4169,13 @@
     }
     if (item.text) {
       const textMsg = item.parts.find((p) => Boolean(p.text?.trim())) ?? first;
-      coreGroup.push({
-        label: "Копировать текст",
-        icon: "copy",
-        action: () => void copyToClipboard(item.text, "Текст скопирован"),
-      });
+      if (canExportItem) {
+        coreGroup.push({
+          label: "Копировать текст",
+          icon: "copy",
+          action: () => void copyToClipboard(item.text, "Текст скопирован"),
+        });
+      }
       coreGroup.push({
         label: translations[textMsg.id] ? "Скрыть перевод" : "Перевести",
         icon: "sparkle",
@@ -4132,7 +4284,7 @@
         },
       });
     }
-    const transcribable = item.parts.find(isTranscribable);
+    const transcribable = item.parts.find((p) => isTranscribable(p) && !p.exportProtected);
     if (transcribable) {
       const cachedTr = transcripts.get(transcribable.id);
       toolsGroup.push({
@@ -4156,7 +4308,25 @@
     const seenMessageLinks = new Set<string>();
     const messageLinks: LinkOpenRequest[] = [];
     for (const part of item.parts) {
-      for (const req of extractUrlsFromTextAndEntities(part.text, part.entities)) {
+      const spoilerRanges = part.entities.filter((e) => e.kind === "spoiler");
+      const hasConcealedSpoiler = spoilerRanges.length > 0;
+      let safeText = part.text;
+      let safeEntities = part.entities;
+      if (hasConcealedSpoiler) {
+        const chars = part.text.split("");
+        for (const sp of spoilerRanges) {
+          const end = Math.min(chars.length, sp.offset + sp.length);
+          for (let idx = Math.max(0, sp.offset); idx < end; idx++) chars[idx] = " ";
+        }
+        safeText = chars.join("");
+        safeEntities = part.entities.filter(
+          (e) =>
+            !spoilerRanges.some(
+              (sp) => e.offset < sp.offset + sp.length && sp.offset < e.offset + e.length,
+            ),
+        );
+      }
+      for (const req of extractUrlsFromTextAndEntities(safeText, safeEntities)) {
         const key = `${req.href}\0${req.label ?? ""}`;
         if (!seenMessageLinks.has(key)) {
           seenMessageLinks.add(key);
@@ -4325,6 +4495,8 @@
         action: () => {
           const targetPeer = peerId;
           const targetSlot = accountSlot;
+          const capturedDraft = draft;
+          const capturedRev = draftRevision;
           void pluginEngine
             .invokeMenuItem(pm.pluginId, pm.id, {
               peerId: targetPeer,
@@ -4337,13 +4509,22 @@
             .then(async (res) => {
               if (!res || destroyed || peerId !== targetPeer || accountSlot !== targetSlot) return;
               if (res.copyText) await copyToClipboard(res.copyText, "Скопировано");
-              if (typeof res.insertDraft === "string") {
+              if (
+                typeof res.insertDraft === "string" &&
+                draft === capturedDraft &&
+                draftRevision === capturedRev
+              ) {
                 lastPluginComposerDraft = res.insertDraft;
                 draft = res.insertDraft;
                 await tick();
                 input?.focus();
               }
               if (res.toast) showToast(res.toast);
+            })
+            .catch((err) => {
+              if (!destroyed && peerId === targetPeer && accountSlot === targetSlot) {
+                showToast(describeError(err));
+              }
             });
         },
       }));
@@ -4359,7 +4540,7 @@
       if (quickActions.length >= 5) break;
       if (actionId === "reply") {
         quickActions.push({ id: "reply", label: "Ответить", icon: "reply", action: () => startReply(first) });
-      } else if (actionId === "copy" && item.text) {
+      } else if (actionId === "copy" && item.text && !item.parts.some((p) => p.exportProtected)) {
         quickActions.push({
           id: "copy",
           label: "Копировать",
@@ -4431,7 +4612,9 @@
   function executeDoubleRmbAction(item: Item) {
     const rmbAction = prefs.doubleRmbAction;
     if (rmbAction === "reply") startReply(item.first);
-    else if (rmbAction === "copy" && item.text) void copyToClipboard(item.text, "Текст скопирован");
+    else if (rmbAction === "copy" && item.text && !item.parts.some((p) => p.exportProtected)) {
+      void copyToClipboard(item.text, "Текст скопирован");
+    }
     else if (rmbAction === "forward") onforward(item.parts.map((p) => p.id), false);
     else if (rmbAction === "pin") {
       const isPinned = pinned?.id === item.first.id || serverPinById.has(item.first.id);
@@ -4670,6 +4853,7 @@
     // invalidates draftJob first, so an unmount cannot resurrect a purged draft.
     flushDraft();
     destroyed = true;
+    cancelAvatarHold();
     revokeAll();
     closeMenuForOwner(menuOwner);
     if (draftTimer !== null) clearTimeout(draftTimer);
@@ -4882,7 +5066,7 @@
       const rec = err as { code?: unknown; waitSeconds?: unknown; message?: unknown };
       const isFloodCode = rec.code === "FLOOD_WAIT" || rec.code === "FLOOD_PREMIUM_WAIT";
       const hasWait = typeof rec.waitSeconds === "number" && Number.isFinite(rec.waitSeconds) && rec.waitSeconds > 0;
-      if (hasWait && (isFloodCode || !("code" in err) || rec.code === undefined || rec.code === null || typeof rec.code === "string")) {
+      if (hasWait && (isFloodCode || !("code" in err) || rec.code === undefined || rec.code === null)) {
         return rec.waitSeconds as number;
       }
       if (isFloodCode && typeof rec.message === "string") {
@@ -4911,21 +5095,7 @@
     // mirror of the readOutbox events, so a stub dialog (opened from search)
     // can seed the watermark without waiting for a live event.
     approxActivity = null;
-    if (
-      dialog.kind === "user" &&
-      dialog.presence &&
-      (dialog.presence.kind === "recently" ||
-        dialog.presence.kind === "week" ||
-        dialog.presence.kind === "month") &&
-      jobLive(job)
-    ) {
-      api.userApproxActivity(peerId, accountSlot).then(
-        revocable((res) => {
-          if (jobLive(job) && res && res.at > 0) approxActivity = res;
-        }),
-        () => {},
-      );
-    }
+    approxFetchKey = "";
     if (topicId === null && (dialog.kind === "user" || dialog.kind === "group") && jobLive(job)) {
       api.chatReceipts(peerId, 500, accountSlot).then(
         revocable((list) => {
@@ -4950,6 +5120,7 @@
       if (!jobLive(job)) return;
       clearFloodRetryTimer();
       liveEditedIds = new Set();
+      deletedDuringLoadIds.clear();
       headRefreshPending = true;
       if (scroller && messages.length > 0) headScroll = { top: scroller.scrollTop, moved: false };
       loadHistoryPage(null).then(
@@ -4968,7 +5139,7 @@
               if (!jobLive(job)) return;
             }
             const previousTop = scroll?.scrollTop ?? 0;
-            const merged = mergeHistoryPage(messages, fresh, liveEditedIds);
+            const merged = mergeHistoryPage(messages, fresh, liveEditedIds, deletedDuringLoadIds);
             const anchor = scroll ? captureHeadAnchor(scroll, merged) : null;
             messages = merged;
             headRefreshPending = false;
@@ -4977,7 +5148,7 @@
             unreadFrom = unreadAnchorId(messages, scopeUnread);
             const finishFresh = () => {
               if (!jobLive(job)) return;
-              if (scopeUnread > 0) markRead();
+              if (scopeUnread > 0 && !ghostRead) markRead();
               headScroll = null;
               loading = false;
             };
@@ -5019,55 +5190,59 @@
 
     const loadCached = () => {
       if (!jobLive(job)) return;
-      if (topicId !== null) {
-        loadFresh();
-        return;
-      }
-      api.cachedHistory(peerId, null, PAGE, accountSlot).then(
+      api.cachedHistory(peerId, null, PAGE, accountSlot, topicId).then(
         revocable((cached) => {
           if (!jobLive(job)) return;
           try {
-            messages = cached.reverse();
-            // With unread messages the first painted frame must already sit on the
-            // divider: jumping to the bottom here made the view hop once the fresh
-            // page landed (and left the divider row outside the render window).
-            unreadFrom = unreadAnchorId(messages, dialog.unread);
-            const scrolled = unreadFrom !== null ? scrollToUnread(job) : scrollToBottom(job);
-            scrolled.then(
-              revocable(() => {
-                if (jobLive(job)) loadFresh();
-              }),
-              revocable(() => {
-                if (jobLive(job)) loadFresh();
-              }),
-            );
+            const cachedRows = cached.reverse();
+            if (cachedRows.length > 0) {
+              messages = messages.length > 0 ? mergeHistoryPage(messages, cachedRows, liveEditedIds, deletedDuringLoadIds) : cachedRows;
+              // With unread messages the first painted frame must already sit on the
+              // divider: jumping to the bottom here made the view hop once the fresh
+              // page landed (and left the divider row outside the render window).
+              unreadFrom = unreadAnchorId(messages, scopeUnread);
+              const positioned = unreadFrom !== null ? scrollToUnread(job) : scrollToBottom(job);
+              positioned.then(
+                revocable(() => {
+                  if (jobLive(job) && headScroll && !headScroll.moved && scroller) {
+                    headScroll.top = scroller.scrollTop;
+                  }
+                }),
+              );
+            }
           } catch {
-            if (jobLive(job)) loadFresh();
+            // The cache is best-effort; the network load reports errors.
           }
+          loadFresh();
         }),
         revocable(() => {
-          // The cache is only a head start; the network load below reports errors.
-          if (jobLive(job)) loadFresh();
+          // The cache is only a head start; the network load reports errors.
+          loadFresh();
         }),
       );
+    };
+
+    const startInitialLoad = () => {
+      if (!jobLive(job)) return;
+      loadCached();
     };
 
     // Live settings arrive as a prop; the null snapshot (tests, Main still
     // loading) pays one IPC round-trip for the same fields.
     if (appSettings) {
       applyOpenSettings(appSettings);
-      loadCached();
+      startInitialLoad();
       return;
     }
     api.getSettings().then(
       revocable((prefs) => {
         if (!jobLive(job)) return;
-        applyOpenSettings(prefs);
-        loadCached();
+        applyOpenSettings(appSettings ?? prefs);
+        startInitialLoad();
       }),
       revocable(() => {
         // Off is the safe fallback: a deleted row disappears as in plain Telegram.
-        if (jobLive(job)) loadCached();
+        startInitialLoad();
       }),
     );
   }
@@ -5076,14 +5251,19 @@
   $effect(() => {
     if (jumpTo === null || loading) return;
     const target = jumpTo;
-    revealMessage(target).finally(() => {
-      if (!destroyed && jumpTo === target) onjumped();
-    });
+    revealMessage(target)
+      .catch((err) => {
+        if (!destroyed) showToast(describeError(err));
+      })
+      .finally(() => {
+        if (!destroyed && jumpTo === target) onjumped();
+      });
   });
 
   let olderRequest: Promise<void> | null = null;
   const gapBeforeIds = new Set<number>();
   const gapFillInFlight = new Set<number>();
+  const deletedDuringLoadIds = new Set<number>();
 
   async function fillHistoryGap(gapId: number) {
     if (gapFillInFlight.has(gapId) || !gapBeforeIds.has(gapId)) return;
@@ -5092,13 +5272,21 @@
     gapFillInFlight.add(gapId);
     try {
       const result = await revocablePromise(loadHistoryPage(gapId));
-      const page = result.messages.reverse();
+      const page = result.messages.reverse().filter((m) => !deletedDuringLoadIds.has(m.id));
       if (destroyed || !jobLive(job)) return;
       gapBeforeIds.delete(gapId);
       if (page.length === 0) return;
-      const present = new Set(messages.map((m) => m.id));
       const minLoaded = page[0].id;
-      const overlapped = page.some((m) => present.has(m.id)) || result.nextBeforeId === null;
+      let olderExisting: Message | undefined;
+      for (let idx = messages.length - 1; idx >= 0; idx--) {
+        if (messages[idx].id < gapId) {
+          olderExisting = messages[idx];
+          break;
+        }
+      }
+      const overlapped =
+        result.nextBeforeId === null ||
+        (olderExisting !== undefined && minLoaded <= olderExisting.id);
       if (!overlapped) {
         gapBeforeIds.add(minLoaded);
       }
@@ -5128,7 +5316,7 @@
       try {
         const beforeId = topicId === null ? (messages[0]?.id ?? null) : topicNextBeforeId;
         const page = await revocablePromise(loadHistoryPage(beforeId));
-        const older = page.messages.reverse();
+        const older = page.messages.reverse().filter((m) => !deletedDuringLoadIds.has(m.id));
         if (!jobLive(job)) return;
         topicNextBeforeId = page.nextBeforeId;
         reachedStart = page.nextBeforeId === null;
@@ -5189,7 +5377,8 @@
     const top = layout.cum[clamped] ?? 0;
     setScrollTop(scroller, top);
     syncScrollWindow(scroller);
-    timelineRatio = items.length <= 1 ? 1 : clamped / (items.length - 1);
+    const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    timelineRatio = maxScrollTop > 0 ? Math.min(1, Math.max(0, scroller.scrollTop / maxScrollTop)) : 1;
     if (prefs.chatTimelineScrubber && items.length >= 25) {
       timelineVisible = true;
       if (timelineHideTimer !== null) clearTimeout(timelineHideTimer);
@@ -5208,7 +5397,9 @@
       scrollIdleTimer = null;
     }, 140);
     const curScrollTop = scroller.scrollTop;
-    const scrolledDown = curScrollTop > lastGapScrollTop && curScrollTop > 0;
+    const prevGapScrollTop = lastGapScrollTop;
+    const scrolledDown = curScrollTop > prevGapScrollTop && curScrollTop > 0;
+    const scrolledUp = prevGapScrollTop > 0 && curScrollTop < prevGapScrollTop;
     lastGapScrollTop = curScrollTop;
     const distFromBottom = Math.max(0, scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop);
     headerScrolled =
@@ -5240,7 +5431,7 @@
         if (!destroyed) error = describeError(err);
       });
     }
-    if (scrolledDown && gapBeforeIds.size > 0 && windowed.list.length > 0) {
+    if ((scrolledDown || scrolledUp) && gapBeforeIds.size > 0 && windowed.list.length > 0) {
       const firstId = windowed.list[0].first.id;
       const lastItem = windowed.list[windowed.list.length - 1];
       const lastId = lastItem.parts[lastItem.parts.length - 1]?.id ?? lastItem.first.id;
@@ -5292,6 +5483,9 @@
   function applyDeletion(ids: number[], keepLocallyOverride?: boolean) {
     const gone = new Set(ids);
     const forceSave = keepLocallyOverride ?? saveDeleted;
+    if (!forceSave) {
+      for (const id of gone) deletedDuringLoadIds.add(id);
+    }
     if (forceSave) {
       const deletedAt = Math.floor(Date.now() / 1000);
       messages = messages.map((message) =>
@@ -5349,7 +5543,7 @@
 
   type FileEntry = { file: File; token: string; asPhoto: boolean; video: string };
   type OutgoingPayload =
-    | { kind: "text"; text: string; reply: Message | null }
+    | { kind: "text"; text: string; reply: Message | null; sendOpts?: { silent?: boolean; scheduleDate?: number | null; raw?: boolean } }
     | { kind: "voice"; blob: Blob; reply: Message | null }
     | {
         kind: "files";
@@ -5478,7 +5672,8 @@
   }
 
   async function sendFilePayload(payload: Extract<OutgoingPayload, { kind: "files" }>, failedId?: number) {
-    const job = startAccountJob(accountSlot);
+    const scope = outgoingScope();
+    const job = startAccountJob(scope.slot);
     if (!jobLive(job)) return;
     let groups = payload.groups;
     try {
@@ -5495,7 +5690,7 @@
             };
           }),
         );
-        if (!jobLive(job)) return;
+        if (!jobLive(job) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) return;
         const visual = entries.filter((entry) => entry.asPhoto || entry.video);
         const plain = entries.filter((entry) => !entry.asPhoto && !entry.video);
         groups = [];
@@ -5526,8 +5721,10 @@
       text = quoted.text;
       effectiveReplyToId = quoted.replyToId;
     }
+    let accepted = false;
     try {
-      const receipt = await outboxApi.files(outgoingScope(), effectiveReplyToId, groups, text);
+      const receipt = await outboxApi.files(scope, effectiveReplyToId, groups, text);
+      accepted = true;
       if (!jobLive(job)) return;
       if (receipt.queued) void refreshOutgoingQueue();
       for (const message of receipt.messages) {
@@ -5536,15 +5733,15 @@
       }
       if (replyTo === reply) replyTo = null;
       if (failedId !== undefined) failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
-      await scrollToBottom(job);
     } catch (err) {
-      if (jobLive(job)) failOutgoing({ ...payload, groups }, err, failedId);
+      if (!accepted && jobLive(job)) failOutgoing({ ...payload, groups }, err, failedId);
     } finally {
       if (jobLive(job)) {
         const done = new Set(groups.flat().map((entry) => entry.token));
         uploads = uploads.filter((upload) => !done.has(upload.token));
       }
     }
+    if (accepted && jobLive(job)) await scrollToBottom(job);
   }
 
   async function onpaste(event: ClipboardEvent) {
@@ -5574,16 +5771,28 @@
   }
 
   function ondragover(event: DragEvent) {
-    if (!event.dataTransfer?.types.includes("Files")) return;
+    const hasFiles = Boolean(event.dataTransfer?.types.includes("Files"));
+    if (!hasFiles) {
+      const t = event.target as HTMLElement | null;
+      if (t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT" || t.isContentEditable)) return;
+      event.preventDefault();
+      return;
+    }
     event.preventDefault();
     if (!forumTopic?.closed) dragging = true;
   }
 
   function ondrop(event: DragEvent) {
     dragging = false;
-    if (!event.dataTransfer?.files.length) return;
+    const hasFiles = Boolean(event.dataTransfer?.files.length);
+    if (!hasFiles) {
+      const t = event.target as HTMLElement | null;
+      if (t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT" || t.isContentEditable)) return;
+      event.preventDefault();
+      return;
+    }
     event.preventDefault();
-    pick(event.dataTransfer.files);
+    pick(event.dataTransfer!.files);
   }
 
   export function receive(event: ChatUiEvent) {
@@ -5746,11 +5955,7 @@
         for (let i = 0; i < copy.length; i++) {
           const m = copy[i];
           if (!gone.has(m.id)) continue;
-          if (saveDeleted || m.mediaPath || burning.has(m.id)) {
-            copy[i] = { ...m, deleted: true, deletedAt: m.deletedAt ?? deletedAt };
-          } else {
-            copy[i] = { ...m, deleted: true, deletedAt };
-          }
+          copy[i] = { ...m, deleted: true, deletedAt: m.deletedAt ?? deletedAt };
         }
         // Remove only rows that should vanish (not preserved/anti-delete).
         const kept = copy.filter(
@@ -5898,8 +6103,10 @@
     clearDraft: { source: string; revision: number } | null,
     failedId?: number,
     sendOpts?: { silent?: boolean; scheduleDate?: number | null; raw?: boolean },
+    scopeOverride?: ReturnType<typeof outgoingScope>,
   ): Promise<Message | null> {
-    const job = startAccountJob(accountSlot);
+    const scope = scopeOverride ?? outgoingScope();
+    const job = startAccountJob(scope.slot);
     if (!jobLive(job) || forumTopic?.closed) return null;
     if (failedId === undefined) sending = true;
     error = "";
@@ -5919,13 +6126,16 @@
       }
     }
     const isScheduled = sendOpts?.scheduleDate != null;
+    let accepted = false;
+    let sent: Message | null = null;
     try {
-      const receipt = isScheduled ? null : await outboxApi.submit(outgoingScope(), effectiveReplyToId, {
+      const receipt = isScheduled ? null : await outboxApi.submit(scope, effectiveReplyToId, {
         kind: "text", body: outgoingText, silent: sendOpts?.silent ?? false,
       });
-      const sent = receipt ? receipt.messages[0] ?? null : topicId === null
-        ? await api.sendMessage(peerId, outgoingText, effectiveReplyToId, accountSlot, sendOpts)
-        : await forumApi.send(accountSlot, peerId, topicId, outgoingText, effectiveReplyToId, sendOpts);
+      sent = receipt ? receipt.messages[0] ?? null : scope.topicId == null
+        ? await api.sendMessage(scope.peerId, outgoingText, effectiveReplyToId, scope.slot, sendOpts)
+        : await forumApi.send(scope.slot, scope.peerId, scope.topicId, outgoingText, effectiveReplyToId, sendOpts);
+      accepted = true;
       if (!jobLive(job)) return null;
       const ownsDraft = clearDraft && draft === clearDraft.source && draftRevision === clearDraft.revision;
       if (ownsDraft) draft = "";
@@ -5940,14 +6150,12 @@
           onsent(sent);
         }
         if (failedId !== undefined) failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
-        await scrollToBottom(job);
         if (sendOpts?.silent && sent) showToast("Отправлено без звука");
       }
-      return sent;
     } catch (err) {
-      if (jobLive(job) && !isScheduled) {
+      if (!accepted && jobLive(job) && !isScheduled) {
         failOutgoing(
-          { kind: "text", text: outgoingText, reply: effectiveReplyToId === null ? null : reply },
+          { kind: "text", text: outgoingText, reply: effectiveReplyToId === null ? null : reply, sendOpts },
           err,
           failedId,
         );
@@ -5961,6 +6169,10 @@
         input?.focus();
       }
     }
+    if (accepted && !isScheduled && jobLive(job)) {
+      await scrollToBottom(job);
+    }
+    return sent;
   }
 
   async function sendRichDraft(markdown: string) {
@@ -6015,19 +6227,22 @@
     rawText: string,
     reply: Message | null,
     clearDraft: { source: string; revision: number } | null,
+    scopeOverride?: ReturnType<typeof outgoingScope>,
   ): Promise<Message | null> {
-    const job = startAccountJob(accountSlot);
+    const scope = scopeOverride ?? outgoingScope();
+    const job = startAccountJob(scope.slot);
     if (!jobLive(job)) return null;
     let members = [] as Awaited<ReturnType<typeof api.groupMembers>>;
     try {
-      members = await api.groupMembers(peerId, 500, accountSlot);
+      members = await api.groupMembers(scope.peerId, 500, scope.slot);
     } catch {
-      return sendTextPayload(rawText, reply, clearDraft);
+      if (!jobLive(job) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) return null;
+      return sendTextPayload(rawText, reply, clearDraft, undefined, undefined, scope);
     }
-    if (!jobLive(job)) return null;
+    if (!jobLive(job) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) return null;
     const targets = members.filter((m) => !m.isSelf && !m.isBot);
     if (targets.length === 0) {
-      return sendTextPayload(rawText, reply, clearDraft);
+      return sendTextPayload(rawText, reply, clearDraft, undefined, undefined, scope);
     }
     const mentions = targets.map((m) => {
       if (m.username) return `@${m.username}`;
@@ -6039,27 +6254,46 @@
       batches.push(mentions.slice(i, i + 35));
     }
     const firstBatch = batches[0].join(" ");
-    const firstText = rawText.replace(ALL_MENTION_TOKEN_RE, (_m, lead: string) => `${lead}${firstBatch}`);
-    const firstSent = await sendTextPayload(firstText, reply, clearDraft);
+    let replacedFirst = false;
+    const firstText = rawText.replace(
+      new RegExp(ALL_MENTION_TOKEN_RE.source, "gi"),
+      (_m, lead: string) => {
+        if (!replacedFirst) {
+          replacedFirst = true;
+          return `${lead}${firstBatch}`;
+        }
+        return lead;
+      },
+    );
+    const firstSent = await sendTextPayload(firstText, reply, clearDraft, undefined, undefined, scope);
+    if (!firstSent) return null;
+    let delivered = 1;
     for (let i = 1; i < batches.length; i++) {
       await new Promise((resolve) => setTimeout(resolve, 350));
       if (!jobLive(job)) break;
-      await sendTextPayload(batches[i].join(" "), null, null);
+      const batchSent = await sendTextPayload(batches[i].join(" "), null, null, undefined, undefined, scope);
+      if (!batchSent) break;
+      delivered++;
     }
-    if (jobLive(job)) showToast(`Упомянуто участников: ${targets.length}`);
+    if (jobLive(job) && delivered === batches.length) {
+      showToast(`Упомянуто участников: ${targets.length}`);
+    }
     return firstSent;
   }
 
   async function sendP2pKeyOffer() {
     if (p2pBusy || sending || dialog.kind !== "user") return;
+    const scope = outgoingScope();
+    const job = startAccountJob(scope.slot);
     p2pBusy = true;
     try {
-      const offer = await createKeyOffer(accountSlot, peerId);
-      await sendTextPayload(offer, null, null, undefined, { raw: true });
+      const offer = await createKeyOffer(scope.slot, scope.peerId);
+      if (!jobLive(job) || peerId !== scope.peerId || accountSlot !== scope.slot) return;
+      await sendTextPayload(offer, null, null, undefined, { raw: true }, scope);
       p2pMenuOpen = false;
       showToast("P2P-ключ отправлен собеседнику");
     } catch (err) {
-      error = describeError(err);
+      if (jobLive(job)) error = describeError(err);
     } finally {
       p2pBusy = false;
     }
@@ -6069,18 +6303,21 @@
     const source = draft;
     const raw = source.trim();
     if (!raw || p2pBusy || sending || dialog.kind !== "user") return;
+    const scope = outgoingScope();
+    const job = startAccountJob(scope.slot);
     const revision = draftRevision;
     const reply = replyTo;
     p2pBusy = true;
     try {
       const payload =
         kind === "ink"
-          ? await encryptInvisibleInk(accountSlot, peerId, raw)
-          : await encryptTimeCapsule(accountSlot, peerId, raw, Math.floor(Date.now() / 1000) + delaySec);
-      await sendTextPayload(payload, reply, { source, revision }, undefined, { raw: true });
+          ? await encryptInvisibleInk(scope.slot, scope.peerId, raw)
+          : await encryptTimeCapsule(scope.slot, scope.peerId, raw, Math.floor(Date.now() / 1000) + delaySec);
+      if (!jobLive(job) || peerId !== scope.peerId || accountSlot !== scope.slot) return;
+      await sendTextPayload(payload, reply, { source, revision }, undefined, { raw: true }, scope);
       p2pMenuOpen = false;
     } catch (err) {
-      error = describeError(err);
+      if (jobLive(job)) error = describeError(err);
     } finally {
       p2pBusy = false;
     }
@@ -6091,31 +6328,45 @@
     const text = source.trim();
     if (!text || sending || p2pBusy || destroyed || forumTopic?.closed) return;
     if (!editing) {
+      const scope = outgoingScope();
+      const capturedReply = replyTo;
+      const capturedRevision = draftRevision;
       let expandedText = cleanOutgoingText(expandMentionsForSend(text));
       if (pluginEngine.hasSendHooks) {
-        const pluginJob = startAccountJob(accountSlot);
-        const pluginRes = await pluginEngine.runSendMessage({
-          peerId,
-          chatKind: dialog.kind === "saved" ? "user" : dialog.kind,
-          text: expandedText,
-          slot: accountSlot,
-        });
-        if (!jobLive(pluginJob)) return;
-        if (pluginRes.toast) showToast(pluginRes.toast);
-        if (pluginRes.action === "cancel") {
-          if (draft === source) draft = "";
-          return;
-        }
-        if (pluginRes.action === "modify" && typeof pluginRes.text === "string") {
-          expandedText = pluginRes.text;
+        sending = true;
+        try {
+          const pluginJob = startAccountJob(scope.slot);
+          const pluginRes = await pluginEngine.runSendMessage({
+            peerId: scope.peerId,
+            chatKind: dialog.kind === "saved" ? "user" : dialog.kind,
+            text: expandedText,
+            slot: scope.slot,
+          });
+          if (!jobLive(pluginJob) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) return;
+          if (pluginRes.toast) showToast(pluginRes.toast);
+          if (pluginRes.action === "cancel") {
+            if (draft === source && draftRevision === capturedRevision) draft = "";
+            return;
+          }
+          if (pluginRes.action === "modify" && typeof pluginRes.text === "string") {
+            expandedText = pluginRes.text;
+          }
+        } finally {
+          sending = false;
         }
       }
       if (sendOpts?.silent || sendOpts?.scheduleDate != null) {
-        await sendTextPayload(expandedText, replyTo, { source, revision: draftRevision }, undefined, sendOpts);
+        await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, sendOpts, scope);
         return;
       }
       if (dialog.kind === "group" && ALL_MENTION_TOKEN_RE.test(expandedText)) {
-        await sendWithAllMention(expandedText, replyTo, { source, revision: draftRevision });
+        const allJob = startAccountJob(scope.slot);
+        sending = true;
+        try {
+          await sendWithAllMention(expandedText, capturedReply, { source, revision: capturedRevision }, scope);
+        } finally {
+          if (jobLive(allJob)) sending = false;
+        }
         return;
       }
       if (prefs.undoSendEnabled) {
@@ -6580,36 +6831,46 @@
         startEdit(first);
       }
     } else if (action === "copy") {
-      if (item.text) void copyToClipboard(item.text, "Текст скопирован");
+      if (item.text && !item.parts.some((p) => p.exportProtected)) {
+        void copyToClipboard(item.text, "Текст скопирован");
+      }
     } else if (action === "react") {
       const emoji = quickReactions()[0];
       if (emoji) void react(first, emoji);
     } else if (action === "save") {
+      const targetPeer = peerId;
+      const targetSlot = accountSlot;
+      const targetIds = item.parts.map((p) => p.id);
+      const job = startAccountJob(targetSlot);
       void (async () => {
         const selfId = await resolveSelfPeerId();
-        if (!selfId) return;
+        if (!selfId || destroyed || !jobLive(job) || peerId !== targetPeer || accountSlot !== targetSlot) return;
         try {
-          await api.forwardMessages(peerId, item.parts.map((p) => p.id), selfId, false, accountSlot);
-          showToast("Сохранено в «Избранное»");
+          await api.forwardMessages(targetPeer, targetIds, selfId, false, targetSlot);
+          if (!destroyed && jobLive(job)) showToast("Сохранено в «Избранное»");
         } catch (err) {
-          showToast(describeError(err));
+          if (!destroyed && jobLive(job)) showToast(describeError(err));
         }
       })();
     } else if (action === "repeat") {
       if (item.text) {
-        const targetPeer = peerId;
-        const targetSlot = accountSlot;
-        const job = startAccountJob(targetSlot);
+        const scope = outgoingScope();
+        const job = startAccountJob(scope.slot);
         void (async () => {
           let nextText = item.text;
           if (pluginEngine.hasSendHooks) {
             const pluginRes = await pluginEngine.runSendMessage({
-              peerId: targetPeer,
+              peerId: scope.peerId,
               chatKind: dialog.kind === "saved" ? "user" : dialog.kind,
               text: nextText,
-              slot: targetSlot,
+              slot: scope.slot,
             });
-            if (destroyed || peerId !== targetPeer || accountSlot !== targetSlot || !accountJobIsCurrent(job)) {
+            if (
+              destroyed ||
+              peerId !== scope.peerId ||
+              (topicId ?? null) !== (scope.topicId ?? null) ||
+              !jobLive(job)
+            ) {
               return;
             }
             if (pluginRes.toast) showToast(pluginRes.toast);
@@ -6618,10 +6879,15 @@
               nextText = pluginRes.text;
             }
           }
-          if (destroyed || peerId !== targetPeer || accountSlot !== targetSlot || !accountJobIsCurrent(job)) {
+          if (
+            destroyed ||
+            peerId !== scope.peerId ||
+            (topicId ?? null) !== (scope.topicId ?? null) ||
+            !jobLive(job)
+          ) {
             return;
           }
-          await sendTextPayload(nextText, null, null);
+          await sendTextPayload(nextText, null, null, undefined, undefined, scope);
         })();
       }
     }
@@ -6638,19 +6904,21 @@
     const job = startAccountJob(accountSlot);
     if (!jobLive(job)) return;
     error = "";
+    let accepted = false;
     try {
       const receipt = await outboxApi.voice(outgoingScope(), reply?.deleted ? null : (reply?.id ?? null), blob);
+      accepted = true;
       if (!jobLive(job)) return;
       if (replyTo === reply) replyTo = null;
       if (receipt.queued) void refreshOutgoingQueue();
       for (const sent of receipt.messages) { append(sent); onsent(sent); }
       if (failedId !== undefined) failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
-      await scrollToBottom(job);
     } catch (err) {
-      if (jobLive(job)) failOutgoing({ kind: "voice", blob, reply }, err, failedId);
+      if (!accepted && jobLive(job)) failOutgoing({ kind: "voice", blob, reply }, err, failedId);
     } finally {
       if (jobLive(job)) input?.focus();
     }
+    if (accepted && jobLive(job)) await scrollToBottom(job);
   }
 
   async function retryOutgoing(failure: FailedOutgoing) {
@@ -6659,7 +6927,7 @@
     retrying = { ...retrying, [id]: true };
     try {
       const payload = failure.payload;
-      if (payload.kind === "text") await sendTextPayload(payload.text, payload.reply, null, id);
+      if (payload.kind === "text") await sendTextPayload(payload.text, payload.reply, null, id, payload.sendOpts);
       else if (payload.kind === "voice") await sendVoicePayload(payload.blob, payload.reply, id);
       else await sendFilePayload(payload, id);
     } finally {
@@ -6856,7 +7124,7 @@
 {/snippet}
 
 {#snippet transcriptBtn(target: Message, corner = false)}
-  {#if isTranscribable(target)}
+  {#if isTranscribable(target) && !target.exportProtected}
     {@const tr = transcripts.get(target.id)}
     {@const busy = transcribingIds.has(target.id)}
     <button
@@ -6882,6 +7150,7 @@
     {#if tr?.open}
       <div class="transcript-card">
         <span class="transcript-text">{tr.text}</span>
+        {#if !part.exportProtected}
         <button
           type="button"
           class="transcript-copy"
@@ -6893,6 +7162,7 @@
           }}
           ondblclick={(e) => e.stopPropagation()}
         >Копировать</button>
+        {/if}
       </div>
     {/if}
   {/each}
@@ -7075,6 +7345,11 @@
   }}
   {ondrop}
 >
+  {#if visualTransition.prevChatBg}
+    {#key visualTransition.seq}
+      <div class="atm-crossfade" style:background={visualTransition.prevChatBg} aria-hidden="true"></div>
+    {/key}
+  {/if}
   {#if dragging}
     <div class="dropzone" aria-hidden="true"><span>Отпустите, чтобы отправить</span></div>
   {/if}
@@ -7155,10 +7430,7 @@
                 {:else if typing}
                   <span class="status online">{typingLine}</span>
                 {:else if dialog.kind === "user" && dialog.presence}
-                  {@const approxKind =
-                    dialog.presence.kind === "recently" ||
-                    dialog.presence.kind === "week" ||
-                    dialog.presence.kind === "month"}
+                  {@const approxKind = isApproxPresenceKind(dialog.presence.kind)}
                   {@const approx =
                     approxKind && approxActivity && approxActivity.at > 0 ? approxActivity : null}
                   <span class="status" class:online={isOnline(dialog.presence, now)}
@@ -7178,7 +7450,7 @@
             {/if}
           </div>
           {#if prefs.theLookerEnabled && dialog.kind === "user"}
-            {@const lookerEntry = getLookerEntry(accountSlot, peerId)}
+            {@const lookerEntry = activeLookerEntry}
             {#if lookerEntry && lookerEntry.peerId !== dialog.id}
               <button
                 type="button"
@@ -7187,7 +7459,7 @@
                 onclick={() => onopenchat({ id: lookerEntry.peerId })}
               >
                 <Icon name="eye" size={12} strokeWidth={2} />
-                <span class="looker-pill-text">{formatLookerStatus(lookerEntry, now * 1000)}</span>
+                <span class="looker-pill-text">{formatLookerStatus(lookerEntry, Math.max(now * 1000, lookerNowMs, lookerEntry.at))}</span>
               </button>
             {/if}
           {/if}
@@ -7265,6 +7537,9 @@
             placeholder={searchLabel}
             aria-label={searchLabel}
             spellcheck="false"
+            onfocus={() => {
+              if (searchResults.length > 0) searchResultsHidden = false;
+            }}
             onkeydown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
@@ -7306,7 +7581,7 @@
             По всему форуму
           </button>
         {/if}
-        {#if searchResults.length > 0}
+        {#if searchResults.length > 0 && !searchResultsHidden}
           <div class="cs-results glass-panel" use:liquidGlass={{ radius: 18, tier: "panel" }}>
             {#each searchResults as hit, idx (hit.message.id)}
               <button
@@ -7314,7 +7589,7 @@
                 class:active={idx === searchHitIndex}
                 onclick={() => {
                   searchHitIndex = idx;
-                  searchResults = [];
+                  searchResultsHidden = true;
                   revealSearchHit(hit);
                 }}
               >
@@ -7649,6 +7924,7 @@
     <div
       class="messages"
       class:selecting={selecting}
+      class:has-scrubber={prefs.chatTimelineScrubber}
       bind:this={scroller}
       onscroll={scheduleScroll}
       onclickcapture={altClick}
@@ -7739,6 +8015,7 @@
             </button>
           {:else}
           {#snippet bubbleBody()}
+            <div class="msg-bubble-col" class:out={item.out}>
             {#if message.kind === "sticker" && hasImage(message)}
               {@const agg = aggregateReactions(item.parts)}
               {@const reacts = shownReactions(agg.list)}
@@ -8275,6 +8552,7 @@
             />
           </div>
         {/if}
+            </div>
           {/snippet}
           {#if showAvatarColumn && !item.out}
             <div class="msg-in-wrap" class:joined={item.joined}>
@@ -8338,7 +8616,7 @@
     {/if}
   </div>
 
-  {#if prefs.chatTimelineScrubber && items.length >= 25}
+  {#if prefs.chatTimelineScrubber}
     <ChatTimelineScrubber
       {items}
       scrollRatio={timelineRatio}
@@ -8668,7 +8946,10 @@
           class="attach"
           use:squish={{ dragPull: true, scale: 0.93 }}
           onpointerenter={() => void EmojiPickerLazy.load()}
-          onclick={() => (emojiOpen = !emojiOpen)}
+          onclick={() => {
+            p2pMenuOpen = false;
+            emojiOpen = !emojiOpen;
+          }}
           aria-label="Эмодзи"
         >
           <Icon name="smile" size={22} strokeWidth={1.8} />
@@ -8678,7 +8959,10 @@
             type="button"
             class="attach"
             use:squish={{ dragPull: true, scale: 0.93 }}
-            onclick={() => (p2pMenuOpen = !p2pMenuOpen)}
+            onclick={() => {
+              emojiOpen = false;
+              p2pMenuOpen = !p2pMenuOpen;
+            }}
             aria-label="P2P чернила и капсула времени"
             aria-expanded={p2pMenuOpen}
             title="P2P чернила и капсула времени"
@@ -9340,12 +9624,17 @@
 
 {#if commentsPost && CommentsPanelLazy.current}
   {@const post = commentsPost}
+  {@const threadSlot = accountSlot}
+  {@const threadPeer = peerId}
   {@const CommentsPanel = CommentsPanelLazy.current}
   <CommentsPanel
     {post}
     loadThread={async () => {
-      const info = await api.getDiscussionMessage(peerId, post.id, accountSlot);
-      const replies = await api.getReplies(info.discussionPeerId, info.topMsgId, null, 30, accountSlot);
+      const info = await api.getDiscussionMessage(threadPeer, post.id, threadSlot);
+      if (destroyed || accountSlot !== threadSlot || peerId !== threadPeer) {
+        throw new Error("Чат переключён");
+      }
+      const replies = await api.getReplies(info.discussionPeerId, info.topMsgId, null, 30, threadSlot);
       return {
         discussionPeerId: info.discussionPeerId,
         topMsgId: info.topMsgId,
@@ -9354,11 +9643,11 @@
       };
     }}
     loadMore={(discussionPeerId, topMsgId, beforeId) =>
-      api.getReplies(discussionPeerId, topMsgId, beforeId, 30, accountSlot)}
+      api.getReplies(discussionPeerId, topMsgId, beforeId, 30, threadSlot)}
     sendComment={async (discussionPeerId, topMsgId, text, replyToId) => {
       const cleaned = cleanOutgoingText(text);
-      const sent = await api.sendMessage(discussionPeerId, cleaned, replyToId ?? topMsgId, accountSlot);
-      if (!destroyed && dialog.id === peerId) {
+      const sent = await api.sendMessage(discussionPeerId, cleaned, replyToId ?? topMsgId, threadSlot);
+      if (!destroyed && dialog.id === threadPeer && accountSlot === threadSlot) {
         messages = messages.map((m) =>
           m.id === post.id ? { ...m, repliesCount: (m.repliesCount ?? 0) + 1 } : m,
         );
@@ -9580,13 +9869,39 @@
     background: var(--chat-bg);
   }
 
+  .msg-bubble-col {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .msg-bubble-col.out {
+    align-items: flex-end;
+  }
+
   .inline-kb-wrap {
     display: flex;
     justify-content: flex-start;
+    width: 100%;
+    max-width: min(74%, 520px);
   }
 
   .inline-kb-wrap.out {
     justify-content: flex-end;
+  }
+
+  .chat.wide-channel .inline-kb-wrap {
+    max-width: min(86%, 760px);
+  }
+
+  .msg-bubble-col:has(> .message.media) .inline-kb-wrap {
+    max-width: min(440px, 78%);
+  }
+
+  .chat.wide-channel .msg-bubble-col:has(> .message.media) .inline-kb-wrap {
+    max-width: min(86%, 760px);
   }
 
   .chat :global(.emoji-panel) {
@@ -9832,6 +10147,7 @@
   }
 
   header.hidden {
+    animation: none;
     opacity: 0;
     transform: translateY(-4px) scale(0.985);
     pointer-events: none;
@@ -9997,6 +10313,14 @@
     background: var(--bg-hover);
   }
 
+  :global(:root[data-theme="light"]) .header-expand-btn {
+    background: rgb(15 23 42 / 7%);
+  }
+
+  :global(:root[data-theme="light"]) .header-expand-btn:hover {
+    background: rgb(15 23 42 / 12%);
+  }
+
   .chat.peer-tinted .composer-pill.glass-surface,
   .chat.peer-tinted .header-peer-slot.glass-surface,
   .chat.peer-tinted header:not(.ios-capsule).glass-surface,
@@ -10006,6 +10330,18 @@
       in srgb,
       var(--peer-tint) 11%,
       rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.30))
+    );
+  }
+
+  :global(:root[data-theme="light"]) .chat.peer-tinted .composer-pill.glass-surface,
+  :global(:root[data-theme="light"]) .chat.peer-tinted .header-peer-slot.glass-surface,
+  :global(:root[data-theme="light"]) .chat.peer-tinted header:not(.ios-capsule).glass-surface,
+  :global(:root[data-theme="light"]) .chat.peer-tinted .pinned.glass-surface,
+  :global(:root[data-theme="light"]) .chat.peer-tinted .audio-mini-player.glass-surface {
+    background-color: color-mix(
+      in srgb,
+      var(--peer-tint) 14%,
+      rgb(var(--glass-rgb, 255 255 255) / var(--glass-surface-alpha, 0.62))
     );
   }
 
@@ -10192,6 +10528,7 @@
   .messages {
     height: 100%;
     overflow-y: auto;
+    overflow-x: hidden;
     /* The windowing ResizeObserver compensates scrollTop itself when a row
        above the viewport is measured. Disable Chromium's native scroll
        anchoring so the two do not both shift the view (double compensation). */
@@ -10199,6 +10536,18 @@
     overscroll-behavior-y: contain;
     scroll-padding-top: calc(12px + var(--chat-top-inset, 0px));
     scroll-padding-bottom: calc(12px + var(--chat-bottom-inset, 0px));
+  }
+
+  .messages.has-scrubber {
+    scrollbar-width: none;
+  }
+
+  .messages.has-scrubber::-webkit-scrollbar {
+    display: none;
+  }
+
+  .messages.has-scrubber .content {
+    padding-right: 34px;
   }
 
   /* On a wide window the conversation stays a readable column in the
@@ -10301,6 +10650,10 @@
     transform: translateX(-50%);
     z-index: var(--z-popover, 20);
     width: min(320px, calc(100% - 24px));
+    max-height: calc(100% - var(--chat-top-inset, 0px) - 52px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
     padding: 10px;
     border-radius: 16px;
     display: flex;
@@ -10338,9 +10691,9 @@
     font-weight: 500;
     cursor: pointer;
     text-align: center;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    line-height: 1.25;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .dj-preset:hover,
@@ -10367,7 +10720,7 @@
     display: flex;
     flex-wrap: wrap;
     gap: 5px;
-    max-height: 110px;
+    max-height: min(140px, 8.5em);
     overflow-y: auto;
   }
 
@@ -10662,7 +11015,7 @@
     padding: 0;
     border-radius: 0;
     width: min-content;
-    max-width: none;
+    max-width: 100%;
   }
 
   .message.round-bubble > .body {
@@ -10672,6 +11025,14 @@
   .round-stage {
     position: relative;
     width: min-content;
+    max-width: 100%;
+  }
+
+  .round-stage .transcript-btn.corner {
+    left: auto;
+    right: 44px;
+    top: 8px;
+    bottom: auto;
   }
 
   .message.round-bubble .foot {
@@ -10698,6 +11059,10 @@
     align-items: flex-start;
     gap: 8px;
     max-width: 100%;
+  }
+
+  .msg-in-wrap > .msg-bubble-col {
+    flex: 1;
   }
 
   .msg-avatar-col {
@@ -10727,6 +11092,7 @@
   }
 
   .message:has(> .spam-badge) {
+    overflow: visible;
     margin-bottom: 10px;
   }
 
@@ -10776,7 +11142,7 @@
 
   .transcript-btn {
     flex: none;
-    height: 24px;
+    height: calc(24px * var(--text-scale, var(--scale, 1)));
     padding: 0 7px;
     border: 1px solid var(--border);
     border-radius: 999px;
@@ -11201,7 +11567,8 @@
     margin: 0;
   }
 
-  .sticker :global(img) {
+  .sticker :global(img),
+  .sticker :global(video) {
     object-fit: contain;
   }
 
@@ -11209,7 +11576,7 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    min-width: 180px;
+    min-width: min(180px, 100%);
     max-width: 100%;
     overflow: hidden;
     padding: 2px 0;
@@ -11267,7 +11634,7 @@
 
   .voice-main {
     flex: 1;
-    min-width: 96px;
+    min-width: min(96px, 100%);
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -11297,6 +11664,11 @@
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
+  }
+
+  :global(:root[data-theme="light"]) .message.out .voice-time,
+  :global(:root[data-theme="light"]) .message.out .muted-kind {
+    color: #092540;
   }
 
   .file-body {
@@ -11373,7 +11745,7 @@
   }
 
   .message.out {
-    --link: #a9d4ff;
+    --link: #deedff;
   }
 
   /* The pale link above only clears AA on the dark bubble; the light bubble
@@ -11478,9 +11850,9 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 26px;
+    height: calc(26px * var(--text-scale, var(--scale, 1)));
     padding: 0 9px;
-    border-radius: 13px;
+    border-radius: 999px;
     background: rgb(255 255 255 / 9%);
     font-size: calc(15px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
@@ -11501,6 +11873,10 @@
     align-items: center;
     justify-content: center;
     transform-origin: center;
+  }
+
+  .message:has(.reaction.burst) {
+    overflow: visible;
   }
 
   .reaction.burst {
@@ -11835,6 +12211,8 @@
     right: 8px;
     bottom: 8px;
     max-width: calc(100% - 16px);
+    overflow: hidden;
+    justify-content: flex-end;
     padding: 3px 7px;
     border-radius: 10px;
     background: rgb(10 14 22 / 72%);
@@ -11856,7 +12234,7 @@
   }
 
   .message.out .meta {
-    color: rgb(255 255 255 / 60%);
+    color: #e1ebf5;
   }
 
   .message.out.media-only > .meta {
@@ -11864,7 +12242,7 @@
   }
 
   .message.out .file-size {
-    color: rgb(255 255 255 / 65%);
+    color: #e1ebf5;
   }
 
   .to-reactions {
@@ -12045,6 +12423,10 @@
     contain: inline-size;
   }
 
+  :global(.message.flash) {
+    overflow: visible;
+  }
+
   :global(.message.flash)::after {
     content: "";
     position: absolute;
@@ -12113,6 +12495,7 @@
   .chat-bottom-chrome > .upload,
   .chat-bottom-chrome > .mention-suggest,
   .chat-bottom-chrome > .local-channel-bar,
+  .chat-bottom-chrome > :global(.private-overlays),
   .chat-bottom-chrome > :global(.undo-bar),
   .chat-bottom-chrome > footer,
   .chat-bottom-chrome > :global(.recorder) {
@@ -12131,7 +12514,12 @@
     background: var(--glass-bg-elevated);
     max-width: min(820px, calc(100% - 8px));
     overflow-x: auto;
+    scrollbar-width: none;
     animation: bar-slide-up 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  .chat-bottom-chrome > .format-bar::-webkit-scrollbar {
+    display: none;
   }
 
   .fb-btn {
@@ -12291,25 +12679,24 @@
   }
 
   .unread-divider {
-    margin: 10px -16px 6px;
-    padding: 5px 12px;
-    border-top: 1px solid rgb(255 255 255 / 14%);
-    border-bottom: 1px solid rgb(255 255 255 / 12%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 8%) 0%, rgb(255 255 255 / 2%) 100%),
-      rgb(14 20 30 / 88%);
-    color: var(--text);
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    font-weight: 500;
+    display: flex;
+    justify-content: center;
+    margin: 10px 0 6px;
     text-align: center;
   }
 
-  :global(:root[data-theme="light"]) .unread-divider {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(244 247 252 / 86%) 100%);
-    border-top-color: rgb(15 23 42 / 12%);
-    border-bottom-color: rgb(15 23 42 / 12%);
+  .unread-divider span {
+    min-width: 0;
+    max-width: 100%;
+    padding: 4px 12px;
+    border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--border));
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg-raised) 90%, var(--accent));
     color: var(--text);
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.35;
+    font-weight: 500;
+    overflow-wrap: anywhere;
   }
 
   .header-icon-btn,
@@ -12472,10 +12859,11 @@
     top: calc(100% + 6px);
     left: 0;
     right: 0;
-    z-index: 9;
+    z-index: var(--z-popover, 20);
     max-height: 40dvh;
     overflow-y: auto;
     border-radius: 16px;
+    container-type: inline-size;
     animation: cs-pop-in 145ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
@@ -12537,6 +12925,30 @@
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
+  @container (max-width: 560px) {
+    .cs-hit {
+      grid-template-columns: 1fr auto;
+      gap: 2px 8px;
+      padding: 7px 10px;
+    }
+
+    .cs-who {
+      grid-column: 1;
+      max-width: 100%;
+    }
+
+    .cs-date {
+      grid-column: 2;
+      grid-row: 1;
+      white-space: nowrap;
+    }
+
+    .cs-text {
+      grid-column: 1 / -1;
+      grid-row: 2;
+    }
+  }
+
   .reveal-state {
     flex: none;
     display: flex;
@@ -12564,6 +12976,10 @@
     border-radius: 16px;
     background: rgb(var(--glass-elevated-rgb, 18 24 36) / var(--glass-panel-alpha, 0.72));
     animation: pin-emerge 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  :global(:root[data-theme="light"]) .pinned {
+    background: rgb(var(--glass-elevated-rgb, 255 255 255) / var(--glass-panel-alpha, 0.86));
   }
 
   @keyframes pin-emerge {
@@ -13082,6 +13498,7 @@
   }
 
   footer {
+    position: relative;
     flex: none;
     display: flex;
     align-items: flex-end;
@@ -13130,6 +13547,8 @@
     color: var(--text);
     font: inherit;
     outline: none;
+    scrollbar-width: thin;
+    scrollbar-color: var(--contour-edge) transparent;
   }
 
   .send {
@@ -13684,7 +14103,7 @@
   }
 
   .plugin-badge {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
     padding: 1px 7px;
     border-radius: 999px;
     background: color-mix(in srgb, var(--text) 10%, transparent);
@@ -13715,6 +14134,35 @@
   }
 
   @media (max-width: 520px) {
+    header {
+      flex-wrap: wrap;
+      row-gap: 6px;
+    }
+
+    .header-peer-slot {
+      flex: 1 1 200px;
+      min-width: min(200px, 100%);
+    }
+
+    .header-actions-slot {
+      margin-left: auto;
+    }
+
+    .composer-pill {
+      flex-wrap: wrap;
+      row-gap: 4px;
+    }
+
+    .composer-pill textarea {
+      flex: 1 1 140px;
+      min-width: min(140px, 100%);
+    }
+
+    .composer-pill .composer-counter {
+      margin-left: auto;
+      font-size: calc(11px * min(var(--text-scale, var(--scale, 1)), 1.35));
+    }
+
     .select-bar {
       padding: 4px 8px;
       gap: 4px;
@@ -13965,7 +14413,7 @@
   .p2p-popover {
     position: absolute;
     left: 12px;
-    bottom: 62px;
+    bottom: calc(100% + 8px);
     z-index: var(--z-popover, 20);
     display: flex;
     flex-direction: column;
@@ -14004,8 +14452,47 @@
     background: rgb(255 255 255 / 14%);
   }
 
+  :global(:root[data-theme="light"]) .p2p-pop-btn {
+    background: rgb(15 23 42 / 5%);
+  }
+
+  :global(:root[data-theme="light"]) .p2p-pop-btn:hover:not(:disabled) {
+    background: rgb(15 23 42 / 10%);
+  }
+
   .p2p-pop-btn:disabled {
     opacity: 0.45;
     cursor: default;
+  }
+
+  :global(:root[data-eco="true"]) .select-bar,
+  :global(:root[data-eco="true"]) .row-check,
+  :global(:root[data-eco="true"]) .to-bottom,
+  :global(:root[data-eco="true"]) .to-reactions,
+  :global(:root[data-eco="true"]) .badge,
+  :global(:root[data-eco="true"]) .pinned,
+  :global(:root[data-eco="true"]) .pins-drawer,
+  :global(:root[data-eco="true"]) .compose-bar,
+  :global(:root[data-eco="true"]) .format-bar,
+  :global(:root[data-eco="true"]) footer,
+  :global(:root[data-eco="true"]) .send,
+  :global(:root[data-eco="true"]) .floating-day,
+  :global(:root[data-eco="true"]) .revisions-backdrop,
+  :global(:root[data-eco="true"]) .revisions-box,
+  :global(:root[data-eco="true"]) .tech-details-box,
+  :global(:root[data-eco="true"]) .chat-search-wrap,
+  :global(:root[data-eco="true"]) .reaction.burst,
+  :global(:root[data-eco="true"]) .reaction.burst .react-glyph {
+    animation: none !important;
+  }
+
+  :global(:root[data-eco="true"]) .reaction.burst::before,
+  :global(:root[data-eco="true"]) .reaction.burst::after,
+  :global(:root[data-eco="true"]) .react-float {
+    display: none;
+  }
+
+  :global(:root[data-eco="true"]) .up-bar span {
+    transition: none;
   }
 </style>

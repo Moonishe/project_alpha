@@ -51,13 +51,11 @@ function peerStorageKey(slot: string, peerId: number): string {
   return `${slot}:${peerId}`;
 }
 
-function readStore(): KeyStore {
+let writeFailed = false;
+
+function parseStoreJson(raw: string | null): KeyStore {
+  if (!raw) return {};
   try {
-    const raw =
-      typeof localStorage !== "undefined"
-        ? localStorage.getItem(STORAGE_KEY)
-        : memoryFallback.get(STORAGE_KEY) ?? null;
-    if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     return parsed && typeof parsed === "object" ? (parsed as KeyStore) : {};
   } catch {
@@ -65,17 +63,34 @@ function readStore(): KeyStore {
   }
 }
 
+function readStore(): KeyStore {
+  let base: KeyStore = {};
+  if (typeof localStorage !== "undefined") {
+    try {
+      base = parseStoreJson(localStorage.getItem(STORAGE_KEY));
+    } catch {
+      base = {};
+    }
+  }
+  const fallbackRaw = memoryFallback.get(STORAGE_KEY) ?? null;
+  if (!fallbackRaw) return base;
+  return { ...base, ...parseStoreJson(fallbackRaw) };
+}
+
 function writeStore(store: KeyStore): void {
   const raw = JSON.stringify(store);
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.setItem(STORAGE_KEY, raw);
-    } else {
-      memoryFallback.set(STORAGE_KEY, raw);
+      writeFailed = false;
+      memoryFallback.delete(STORAGE_KEY);
+      return;
     }
   } catch {
-    memoryFallback.set(STORAGE_KEY, raw);
+    // Fall through to memory fallback; subsequent writes retry localStorage.
   }
+  writeFailed = true;
+  memoryFallback.set(STORAGE_KEY, raw);
 }
 
 function clearMemoryFallbackSlot(slot: string): void {
@@ -195,38 +210,46 @@ export function isOwnKeyOffer(slot: string, peerId: number, pubKey: string): boo
   return Boolean(entry?.ownPubSpki && entry.ownPubSpki === pubKey);
 }
 
+let keyWriteChain: Promise<unknown> = Promise.resolve();
+
 async function ensureOwnPair(slot: string, peerId: number, rotate = false): Promise<StoredPeerKeys> {
-  const store = readStore();
-  const key = peerStorageKey(slot, peerId);
-  const existing = store[key];
-  if (!rotate && existing?.ownPrivJwk && existing?.ownPubSpki) {
-    return existing;
-  }
-  const subtle = requireSubtle();
-  const pair = await subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveKey"],
-  );
-  const ownPrivJwk = await subtle.exportKey("jwk", pair.privateKey);
-  const spki = await subtle.exportKey("spki", pair.publicKey);
-  const ownHistory = existing?.ownPrivJwk
-    ? pushUniqueKey(
-        existing.ownHistory,
-        existing.ownPrivJwk,
-        (j) => String(j.d ?? JSON.stringify(j)),
-        String(ownPrivJwk.d ?? JSON.stringify(ownPrivJwk)),
-      )
-    : existing?.ownHistory;
-  const next: StoredPeerKeys = {
-    ...(existing ?? {}),
-    ownPrivJwk,
-    ownPubSpki: toB64Url(new Uint8Array(spki)),
-    ...(ownHistory?.length ? { ownHistory } : {}),
-  };
-  store[key] = next;
-  writeStore(store);
-  return next;
+  const task = keyWriteChain.then(async () => {
+    const store = readStore();
+    const key = peerStorageKey(slot, peerId);
+    const existing = store[key];
+    if (!rotate && existing?.ownPrivJwk && existing?.ownPubSpki) {
+      return existing;
+    }
+    const subtle = requireSubtle();
+    const pair = await subtle.generateKey(
+      { name: "ECDH", namedCurve: "P-256" },
+      true,
+      ["deriveKey"],
+    );
+    const ownPrivJwk = await subtle.exportKey("jwk", pair.privateKey);
+    const spki = await subtle.exportKey("spki", pair.publicKey);
+    const latestStore = readStore();
+    const latestExisting = latestStore[key] ?? existing;
+    const ownHistory = latestExisting?.ownPrivJwk
+      ? pushUniqueKey(
+          latestExisting.ownHistory,
+          latestExisting.ownPrivJwk,
+          (j) => String(j.d ?? JSON.stringify(j)),
+          String(ownPrivJwk.d ?? JSON.stringify(ownPrivJwk)),
+        )
+      : latestExisting?.ownHistory;
+    const next: StoredPeerKeys = {
+      ...(latestExisting ?? {}),
+      ownPrivJwk,
+      ownPubSpki: toB64Url(new Uint8Array(spki)),
+      ...(ownHistory?.length ? { ownHistory } : {}),
+    };
+    latestStore[key] = next;
+    writeStore(latestStore);
+    return next;
+  });
+  keyWriteChain = task.then(() => {}, () => {});
+  return task;
 }
 
 async function deriveAesKeyFromPair(

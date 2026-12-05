@@ -56,19 +56,41 @@
   let thumbGen = 0;
   let pickerDestroyed = false;
 
+  $effect(() => {
+    void slot;
+    thumbGen += 1;
+    setLoadSeq += 1;
+    setItemsCache.clear();
+    thumbMap = {};
+    stickerSets = [];
+    activeSetId = null;
+    stickerItems = [];
+    stickerLimit = STICKER_PAGE;
+    stickerLoading = false;
+    stickerError = "";
+    savedGifs = [];
+    gifLimit = GIF_PAGE;
+    gifsLoaded = false;
+    gifsLoading = false;
+    gifsError = "";
+    untrack(() => {
+      if (pickerTab === "stickers") void openStickersTab();
+      else if (pickerTab === "gifs") void openGifsTab();
+    });
+  });
+
   async function queuePickerThumbs(docIds: string[]) {
     const gen = ++thumbGen;
+    const loadSlot = slot;
     const pending = docIds.filter((id) => !thumbMap[id]);
     if (pending.length === 0) return;
     const CONCURRENCY = 4;
     let cursor = 0;
     const worker = async () => {
-      while (cursor < pending.length && !pickerDestroyed && gen === thumbGen) {
+      while (cursor < pending.length && !pickerDestroyed && gen === thumbGen && slot === loadSlot) {
         const docId = pending[cursor++];
-        const url = await pickerMediaThumbUrl(docId, slot);
-        // Save resolved preview even if the user switched tabs mid-flight:
-        // docId -> url is tab-independent and the IPC already completed.
-        if (pickerDestroyed || !url) continue;
+        const url = await pickerMediaThumbUrl(docId, loadSlot);
+        if (pickerDestroyed || gen !== thumbGen || slot !== loadSlot || !url) continue;
         thumbMap = { ...thumbMap, [docId]: url };
       }
     };
@@ -113,49 +135,60 @@
       return;
     }
     if (stickerLoading) return;
+    const loadSlot = slot;
     stickerLoading = true;
     stickerError = "";
     try {
-      const sets = await api.stickerSetsList(slot);
-      if (pickerDestroyed) return;
+      const sets = await api.stickerSetsList(loadSlot);
+      if (pickerDestroyed || slot !== loadSlot) return;
       stickerSets = sets;
       if (sets.length > 0) {
         await selectStickerSet(sets[0]);
       }
     } catch (err) {
-      if (!pickerDestroyed) stickerError = describeError(err);
+      if (!pickerDestroyed && slot === loadSlot) stickerError = describeError(err);
     } finally {
-      if (!pickerDestroyed) stickerLoading = false;
+      if (!pickerDestroyed && slot === loadSlot) stickerLoading = false;
     }
   }
 
+  let setLoadSeq = 0;
+
   async function selectStickerSet(set: StickerSetSummary) {
+    const seq = ++setLoadSeq;
+    const loadSlot = slot;
     activeSetId = set.id;
     stickerError = "";
     stickerLimit = STICKER_PAGE;
     const cached = setItemsCache.get(set.id);
-    if (cached) {
+    if (cached !== undefined) {
       stickerItems = cached;
+      stickerLoading = false;
       if (pickerTab === "stickers") {
         void queuePickerThumbs(cached.slice(0, stickerLimit).map((s) => s.docId));
       }
       return;
     }
+    stickerItems = [];
     stickerLoading = true;
     try {
-      const items = await api.stickerSetItems(set.id, set.accessHash, slot);
-      if (pickerDestroyed) return;
+      const items = await api.stickerSetItems(set.id, set.accessHash, loadSlot);
+      if (pickerDestroyed || slot !== loadSlot) return;
       setItemsCache.set(set.id, items);
-      if (activeSetId === set.id) {
+      if (seq === setLoadSeq && activeSetId === set.id) {
         stickerItems = items;
         if (pickerTab === "stickers") {
           void queuePickerThumbs(items.slice(0, stickerLimit).map((s) => s.docId));
         }
       }
     } catch (err) {
-      if (!pickerDestroyed) stickerError = describeError(err);
+      if (!pickerDestroyed && slot === loadSlot && seq === setLoadSeq && activeSetId === set.id) {
+        stickerError = describeError(err);
+      }
     } finally {
-      if (!pickerDestroyed) stickerLoading = false;
+      if (!pickerDestroyed && slot === loadSlot && seq === setLoadSeq && activeSetId === set.id) {
+        stickerLoading = false;
+      }
     }
   }
 
@@ -166,11 +199,12 @@
       return;
     }
     if (gifsLoading) return;
+    const loadSlot = slot;
     gifsLoading = true;
     gifsError = "";
     try {
-      const items = await api.savedGifsList(slot);
-      if (pickerDestroyed) return;
+      const items = await api.savedGifsList(loadSlot);
+      if (pickerDestroyed || slot !== loadSlot) return;
       savedGifs = items;
       gifsLoaded = true;
       gifLimit = GIF_PAGE;
@@ -178,9 +212,9 @@
         void queuePickerThumbs(items.slice(0, gifLimit).map((g) => g.docId));
       }
     } catch (err) {
-      if (!pickerDestroyed) gifsError = describeError(err);
+      if (!pickerDestroyed && slot === loadSlot) gifsError = describeError(err);
     } finally {
-      if (!pickerDestroyed) gifsLoading = false;
+      if (!pickerDestroyed && slot === loadSlot) gifsLoading = false;
     }
   }
 
@@ -602,6 +636,7 @@
     });
     return () => {
       pickerDestroyed = true;
+      setLoadSeq += 1;
       thumbGen += 1;
       setItemsCache.clear();
       cancelAnimationFrame(mountRestRaf);
@@ -610,14 +645,36 @@
     };
   });
 
+  function isStopAvailable(el: HTMLElement | null | undefined): el is HTMLElement {
+    if (!el || (el as HTMLButtonElement).disabled || el.closest("[hidden], [inert]")) return false;
+    return el.style.display !== "none" && el.style.visibility !== "hidden";
+  }
+
+  function visiblePanelControls(selector: string): HTMLElement[] {
+    if (!panel) return [];
+    return Array.from(panel.querySelectorAll<HTMLElement>(selector)).filter(isStopAvailable);
+  }
+
   function tabStops(): HTMLElement[] {
     if (!panel) return [];
     const stops: HTMLElement[] = [];
-    if (searchInput && !searchInput.disabled) stops.push(searchInput);
-    const activeTab = catsEl?.querySelector<HTMLButtonElement>('button[role="tab"][tabindex="0"]:not(:disabled)');
-    if (activeTab) stops.push(activeTab);
-    const activeEmoji = emojiButtons().find((button) => button.tabIndex === 0 && !button.disabled);
-    if (activeEmoji) stops.push(activeEmoji);
+    stops.push(...visiblePanelControls(".picker-mode-bar button[role='tab']:not(:disabled)"));
+    if (pickerTab === "emoji") {
+      if (isStopAvailable(searchInput)) stops.push(searchInput);
+      const activeTab = catsEl?.querySelector<HTMLButtonElement>('button[role="tab"][tabindex="0"]:not(:disabled)');
+      if (isStopAvailable(activeTab)) stops.push(activeTab);
+      const activeEmoji = emojiButtons().find((button) => button.tabIndex === 0 && isStopAvailable(button));
+      if (activeEmoji) stops.push(activeEmoji);
+    } else if (pickerTab === "stickers") {
+      stops.push(...visiblePanelControls(".sticker-packs button.sticker-pack-pill"));
+      const firstSticker = visiblePanelControls(".sticker-grid button.sticker-cell")[0];
+      if (firstSticker) stops.push(firstSticker);
+      stops.push(...visiblePanelControls(".picker-more-btn"));
+    } else if (pickerTab === "gifs") {
+      const firstGif = visiblePanelControls(".gif-grid button.gif-cell")[0];
+      if (firstGif) stops.push(firstGif);
+      stops.push(...visiblePanelControls(".picker-more-btn"));
+    }
     return stops;
   }
 
@@ -708,6 +765,24 @@
       return;
     }
 
+    if (target?.closest(".picker-mode-bar")) {
+      const modeKeys = ["ArrowLeft", "ArrowRight", "Home", "End"];
+      if (!modeKeys.includes(event.key)) return;
+      const tabs = visiblePanelControls(".picker-mode-bar button[role='tab']:not(:disabled)");
+      if (tabs.length === 0) return;
+      const idx = Math.max(0, tabs.indexOf(target as HTMLButtonElement));
+      let next = idx;
+      if (event.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+      else if (event.key === "ArrowRight") next = (idx + 1) % tabs.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = tabs.length - 1;
+      event.preventDefault();
+      event.stopPropagation();
+      tabs[next].click();
+      tabs[next].focus();
+      return;
+    }
+
     if (target?.closest(".emoji-cats")) {
       const catKeys = ["ArrowLeft", "ArrowRight", "Home", "End"];
       if (!catKeys.includes(event.key)) return;
@@ -733,6 +808,10 @@
     if (buttons.length === 0) return;
     const active = document.activeElement as HTMLButtonElement;
     const at = Math.max(0, buttons.indexOf(active));
+    const gridEl = active?.closest<HTMLElement>(".grid");
+    const rawCols = gridEl ? getComputedStyle(gridEl).gridTemplateColumns.trim() : "";
+    const parsedCols = rawCols && rawCols !== "none" ? rawCols.split(/\s+/).length : 0;
+    const cols = parsedCols > 0 ? parsedCols : 8;
     let next = at;
     switch (event.key) {
       case "ArrowLeft":
@@ -742,10 +821,10 @@
         next = Math.min(buttons.length - 1, at + 1);
         break;
       case "ArrowUp":
-        next = Math.max(0, at - 8);
+        next = Math.max(0, at - cols);
         break;
       case "ArrowDown":
-        next = Math.min(buttons.length - 1, at + 8);
+        next = Math.min(buttons.length - 1, at + cols);
         break;
       case "Home":
         next = 0;
@@ -1117,6 +1196,7 @@
     gap: 2px;
     padding: 2px;
     overflow-x: auto;
+    overscroll-behavior: contain;
     scrollbar-width: none;
   }
 
@@ -1190,6 +1270,7 @@
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 2px 0 4px;
   }
 
@@ -1210,17 +1291,20 @@
   .emoji-group-block {
     content-visibility: auto;
     contain: layout style paint;
-    contain-intrinsic-size: 0 180px;
+    contain-intrinsic-size: auto 180px;
   }
 
   .grid {
     display: grid;
-    grid-template-columns: repeat(8, 1fr);
+    grid-template-columns: repeat(
+      auto-fill,
+      minmax(min(max(36px, calc(26px * var(--text-scale, var(--scale, 1)))), 100%), 1fr)
+    );
     contain: layout style;
   }
 
   .grid button {
-    height: 36px;
+    height: max(36px, calc(28px * var(--text-scale, var(--scale, 1))));
     padding: 0;
     border: none;
     border-radius: 10px;
@@ -1238,10 +1322,24 @@
     outline-offset: -2px;
   }
 
+  .grid button.fav-emoji {
+    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+
+  .picker-mode-bar button:focus-visible,
+  .sticker-pack-pill:focus-visible,
+  .sticker-cell:focus-visible,
+  .gif-cell:focus-visible,
+  .picker-more-btn:focus-visible,
+  .emoji-pin-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
   .picker-mode-bar {
     display: grid;
     grid-auto-flow: column;
-    grid-auto-columns: 1fr;
+    grid-auto-columns: minmax(0, 1fr);
     gap: 4px;
     padding: 3px;
     border-radius: 12px;
@@ -1249,12 +1347,17 @@
   }
 
   .picker-mode-bar button {
-    height: 26px;
+    height: max(26px, calc(22px * var(--text-scale, var(--scale, 1))));
+    min-width: 0;
+    padding: 0 4px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     border: none;
     border-radius: 9px;
     background: transparent;
     color: var(--text-dim);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     cursor: pointer;
   }
@@ -1285,7 +1388,7 @@
     border-radius: 999px;
     background: color-mix(in srgb, var(--bg-input) 75%, transparent);
     color: var(--text-dim);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1299,7 +1402,7 @@
 
   .sticker-grid {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(auto-fill, minmax(min(64px, 100%), 1fr));
     gap: 6px;
     padding: 4px 0;
   }
@@ -1312,7 +1415,7 @@
     background: transparent;
     display: grid;
     place-items: center;
-    font-size: 24px;
+    font-size: calc(24px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
   }
 
@@ -1328,7 +1431,7 @@
 
   .gif-grid {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(auto-fill, minmax(min(108px, 100%), 1fr));
     gap: 6px;
     padding: 6px 0;
   }
@@ -1352,7 +1455,7 @@
   }
 
   .gif-badge {
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
     color: var(--text-dim);
   }
@@ -1365,7 +1468,7 @@
     border-radius: 10px;
     background: color-mix(in srgb, var(--bg-input) 72%, transparent);
     color: var(--text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     cursor: pointer;
   }

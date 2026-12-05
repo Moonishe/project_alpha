@@ -304,6 +304,12 @@ struct SettingsFile {
     values: AppSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    proxy_unresolved: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl AppSettings {
@@ -339,7 +345,17 @@ impl AppSettings {
                 self.block_archive_auto_download = value
             }
             "tg_ws_proxy_enabled" | "tgWsProxyEnabled" => self.tg_ws_proxy_enabled = value,
-            "proxy_enabled" | "proxyEnabled" => self.proxy_enabled = value,
+            "proxy_enabled" | "proxyEnabled" => {
+                if value && !self.proxies.iter().any(|p| {
+                    self.active_proxy_id.as_deref() == Some(p.id.as_str())
+                }) {
+                    let first = self.proxies.first().ok_or_else(|| {
+                        UiError::new("PROXY_UNKNOWN", "add a proxy before enabling it")
+                    })?;
+                    self.active_proxy_id = Some(first.id.clone());
+                }
+                self.proxy_enabled = value;
+            }
             "proxy_rotation_enabled" | "proxyRotationEnabled" => {
                 self.proxy_rotation_enabled = value
             }
@@ -403,12 +419,15 @@ impl Settings {
             return current.clone();
         }
         let (file, unavailable, proxy_unresolved) = load_with_status(&self.path);
+        let proxy_unresolved = proxy_unresolved || file.proxy_unresolved;
+        let unavailable = unavailable || proxy_unresolved;
         *self
             .unavailable
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(unavailable);
         self.proxy_unresolved
             .store(proxy_unresolved, std::sync::atomic::Ordering::Relaxed);
+        *self.slot_lock() = file.active_slot;
         cached.insert(file.values).clone()
     }
 
@@ -452,16 +471,7 @@ impl Settings {
         let mut cached = self.lock();
         let mut current = self.ensure_loaded_locked(&mut cached);
         current.proxy_url = normalized;
-        self.persist(&current, cached)?;
-        // An explicit proxy choice (including clearing it) resolves whatever
-        // value a corrupt file may have held.
-        self.proxy_unresolved
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        *self
-            .unavailable
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(proxy_blocks_network(&current.proxy_url));
+        self.persist_resolved(&current, cached)?;
         Ok(current)
     }
 
@@ -520,20 +530,36 @@ impl Settings {
         if current.active_proxy_id.is_none() {
             current.active_proxy_id = Some(normalized.id);
         }
-        self.persist(&current, cached)?;
+        self.persist_resolved(&current, cached)?;
         Ok(current)
     }
 
-    pub fn delete_proxy(&self, id: &str) -> Result<AppSettings, UiError> {
-        let mut cached = self.lock();
-        let mut current = self.ensure_loaded_locked(&mut cached);
+    fn reconcile_media_proxy(current: &mut AppSettings) {
+        if let Some(ref media_id) = current.media_proxy_id {
+            if !current.proxies.iter().any(|p| &p.id == media_id) {
+                current.media_proxy_id = None;
+                if current.media_route_mode == "proxy" {
+                    current.media_route_mode = "same".to_owned();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_delete_proxy(current: &mut AppSettings, id: &str) {
         current.proxies.retain(|p| p.id != id);
+        Self::reconcile_media_proxy(current);
         if current.active_proxy_id.as_deref() == Some(id) {
             current.active_proxy_id = current.proxies.first().map(|p| p.id.clone());
             if current.active_proxy_id.is_none() {
                 current.proxy_enabled = false;
             }
         }
+    }
+
+    pub fn delete_proxy(&self, id: &str) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        Self::apply_delete_proxy(&mut current, id);
         self.persist(&current, cached)?;
         Ok(current)
     }
@@ -555,7 +581,7 @@ impl Settings {
         if current.active_proxy_id.is_none() {
             current.active_proxy_id = current.proxies.first().map(|p| p.id.clone());
         }
-        self.persist(&current, cached)?;
+        self.persist_resolved(&current, cached)?;
         Ok((current, added))
     }
 
@@ -574,7 +600,7 @@ impl Settings {
                 current.proxy_enabled = false;
             }
         }
-        self.persist(&current, cached)?;
+        self.persist_resolved(&current, cached)?;
         Ok(current)
     }
 
@@ -582,10 +608,7 @@ impl Settings {
         let mut cached = self.lock();
         let mut current = self.ensure_loaded_locked(&mut cached);
         current.proxy_enabled = enabled;
-        if enabled && current.active_proxy_id.is_none() {
-            current.active_proxy_id = current.proxies.first().map(|p| p.id.clone());
-        }
-        self.persist(&current, cached)?;
+        self.persist_resolved(&current, cached)?;
         Ok(current)
     }
 
@@ -594,8 +617,10 @@ impl Settings {
         let mut current = self.ensure_loaded_locked(&mut cached);
         for (id, ping, ts) in results {
             if let Some(entry) = current.proxies.iter_mut().find(|p| &p.id == id) {
-                entry.last_ping_ms = *ping;
-                entry.last_checked_at = Some(*ts);
+                if entry.last_checked_at.is_none_or(|previous| *ts > previous) {
+                    entry.last_ping_ms = *ping;
+                    entry.last_checked_at = Some(*ts);
+                }
             }
         }
         self.persist(&current, cached)?;
@@ -606,7 +631,15 @@ impl Settings {
         let mut cached = self.lock();
         let mut current = self.ensure_loaded_locked(&mut cached);
         current.tg_ws_proxy_enabled = enabled;
-        current.tg_ws_proxy_dc_map = sanitize_fingerprint(dc_map);
+        if dc_map.len() > 16 * 1024 {
+            return Err(UiError::new("PROXY_INVALID", "DC map exceeds 16 KiB"));
+        }
+        current.tg_ws_proxy_dc_map = dc_map
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         self.persist(&current, cached)?;
         Ok(current)
     }
@@ -620,13 +653,17 @@ impl Settings {
         proxy_rotation_enabled: bool,
         proxy_rotation_timeout_sec: u16,
     ) -> Result<AppSettings, UiError> {
+        let doh_provider = doh_provider.min(6);
         let custom_doh = custom_doh_url.trim().to_owned();
-        if doh_provider == 6 && !custom_doh.is_empty() && !custom_doh.starts_with("https://") {
-            return Err(UiError::new("DOH_INVALID", "custom DoH URL must start with https://"));
+        if doh_provider == 6
+            && !url::Url::parse(&custom_doh)
+                .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
+        {
+            return Err(UiError::new("DOH_INVALID", "custom DoH requires an HTTPS URL with a host"));
         }
         let mut cached = self.lock();
         let mut current = self.ensure_loaded_locked(&mut cached);
-        current.doh_provider = doh_provider.min(6);
+        current.doh_provider = doh_provider;
         current.custom_doh_url = custom_doh;
         current.ip_strategy = ip_strategy.min(2);
         current.bypass_proxy_on_vpn = bypass_proxy_on_vpn;
@@ -676,11 +713,7 @@ impl Settings {
                 }
             }
         }
-        if let Some(ref media_id) = current.media_proxy_id {
-            if !current.proxies.iter().any(|p| &p.id == media_id) {
-                current.media_proxy_id = None;
-            }
-        }
+        Self::reconcile_media_proxy(&mut current);
         self.persist(&current, cached)?;
         Ok(current)
     }
@@ -692,6 +725,9 @@ impl Settings {
     ) -> Result<AppSettings, UiError> {
         let mut cached = self.lock();
         let mut current = self.ensure_loaded_locked(&mut cached);
+        if !current.proxy_subscriptions.iter().any(|sub| sub.id == sub_id) {
+            return Ok(current);
+        }
         match result {
             Ok(res) => {
                 current
@@ -724,6 +760,7 @@ impl Settings {
                 } else {
                     current.active_proxy_id = current.proxies.first().map(|p| p.id.clone());
                 }
+                Self::reconcile_media_proxy(&mut current);
             }
             Err(msg) => {
                 if let Some(sub) = current
@@ -794,6 +831,9 @@ impl Settings {
     ) -> Result<AppSettings, UiError> {
         let mut cached = self.lock();
         let mut current = self.ensure_loaded_locked(&mut cached);
+        if let Some(by_slot) = current.spoiler_chats_by_slot.remove(slot) {
+            profile.spoiler_chat_ids.extend(by_slot);
+        }
         profile.spoiler_chat_ids.sort_unstable();
         profile.spoiler_chat_ids.dedup();
         current.account_privacy.insert(slot.to_owned(), profile);
@@ -873,13 +913,22 @@ impl Settings {
             _ => "openai".to_owned(),
         };
         crate::translate::validate_llm_config(&llm_provider, llm_base_url, llm_model)?;
-        let provider_changed = llm_provider != current.llm_provider;
+        let endpoint_changed = llm_provider == "custom"
+            && current.llm_base_url.trim() != llm_base_url.trim()
+            && match (
+                url::Url::parse(current.llm_base_url.trim()),
+                url::Url::parse(llm_base_url.trim()),
+            ) {
+                (Ok(old), Ok(new)) => old != new,
+                _ => true,
+            };
+        let key_destination_changed = llm_provider != current.llm_provider || endpoint_changed;
         let same_nonempty_key = !current.llm_api_keys.trim().is_empty()
             && llm_api_keys.trim() == current.llm_api_keys.trim();
         current.llm_provider = llm_provider;
         current.llm_base_url = llm_base_url.trim().to_owned();
         current.llm_model = llm_model.trim().to_owned();
-        current.llm_api_keys = if provider_changed && same_nonempty_key {
+        current.llm_api_keys = if key_destination_changed && same_nonempty_key {
             String::new()
         } else {
             llm_api_keys.trim().to_owned()
@@ -937,22 +986,24 @@ impl Settings {
         current: &AppSettings,
         mut cached: std::sync::MutexGuard<'_, Option<AppSettings>>,
     ) -> Result<(), UiError> {
-        save(&self.path, current, &*self.slot_lock())?;
+        let unresolved = self.proxy_unresolved.load(std::sync::atomic::Ordering::Relaxed);
+        save_with_unresolved(&self.path, current, &*self.slot_lock(), unresolved)?;
         *cached = Some(current.clone());
-        // A valid replacement file is an explicit recovery — but only if the
-        // proxy itself is usable. Re-saving an invalid proxy (any unrelated
-        // toggle) must NOT lift the fail-closed block, or the next connect
-        // dials direct behind the user's back (final-accept #1).
-        *self
-            .unavailable
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(proxy_blocks_network(&current.proxy_url) || {
-                // A corrupted file whose proxy was unreadable keeps the block
-                // until the user names a proxy explicitly.
-                self.proxy_unresolved
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            });
+        *self.unavailable.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(proxy_blocks_network(&current.proxy_url) || unresolved);
+        Ok(())
+    }
+
+    fn persist_resolved(
+        &self,
+        current: &AppSettings,
+        mut cached: std::sync::MutexGuard<'_, Option<AppSettings>>,
+    ) -> Result<(), UiError> {
+        save_with_unresolved(&self.path, current, &*self.slot_lock(), false)?;
+        *cached = Some(current.clone());
+        self.proxy_unresolved.store(false, std::sync::atomic::Ordering::Relaxed);
+        *self.unavailable.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(proxy_blocks_network(&current.proxy_url));
         Ok(())
     }
 
@@ -982,7 +1033,9 @@ impl Settings {
             *remembered = Some(slot.to_owned());
             return;
         }
-        if save(&self.path, &current, &Some(slot.to_owned())).is_ok() {
+        if let Err(err) = save_with_unresolved(&self.path, &current, &Some(slot.to_owned()), unresolved) {
+            tracing::warn!(?err, "failed to save active account slot");
+        } else {
             *remembered = Some(slot.to_owned());
             // Same recovery rule as persist: an invalid proxy keeps the block
             // even though the file was just rewritten (final-accept #1).
@@ -1082,8 +1135,6 @@ fn load(path: &Path) -> SettingsFile {
     load_with_status(path).0
 }
 
-/// Whether a corrupt file's raw text still names a non-empty proxy. The value
-/// itself is unknowable; the block stays until `set_proxy_url` resolves it.
 fn raw_mentions_proxy(raw: &[u8]) -> bool {
     let text = String::from_utf8_lossy(raw);
     for key in ["\"proxyUrl\"", "\"proxies\"", "\"proxyEnabled\"", "\"tgWsProxyEnabled\""] {
@@ -1124,7 +1175,7 @@ fn load_with_status(path: &Path) -> (SettingsFile, bool, bool) {
         }
         Err(err) => {
             tracing::warn!("settings.json cannot be read ({err}); failing closed");
-            return (fail_closed_file(), true, false);
+            return (fail_closed_file(), true, true);
         }
     };
     match serde_json::from_slice::<SettingsFile>(&raw) {
@@ -1161,16 +1212,23 @@ fn fail_closed_file() -> SettingsFile {
             ..AppSettings::default()
         },
         active_slot: None,
+        proxy_unresolved: false,
     }
 }
 
-fn save(path: &Path, values: &AppSettings, active_slot: &Option<String>) -> Result<(), UiError> {
+fn save_with_unresolved(
+    path: &Path,
+    values: &AppSettings,
+    active_slot: &Option<String>,
+    proxy_unresolved: bool,
+) -> Result<(), UiError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let file = SettingsFile {
         values: values.clone(),
         active_slot: active_slot.clone(),
+        proxy_unresolved,
     };
     let raw = serde_json::to_vec_pretty(&file).map_err(UiError::internal)?;
     // Atomic replace keeps a crash from truncating the last good settings;
@@ -1616,6 +1674,107 @@ mod tests {
             .unwrap();
         assert_eq!(switched.llm_provider, "groq");
         assert!(switched.llm_api_keys.is_empty());
+
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_account_privacy_merges_existing_spoiler_chats_by_slot() {
+        let dir = std::env::temp_dir().join(format!(
+            "kyus-settings-spoiler-merge-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+        settings.toggle_spoiler_chat("slot1", 1001, true).unwrap();
+        settings.toggle_spoiler_chat("slot1", 1002, true).unwrap();
+
+        let mut profile = AccountPrivacyProfile::default();
+        profile.spoiler_chat_ids = vec![1002, 1003];
+        let updated = settings.set_account_privacy("slot1", profile).unwrap();
+        let saved = updated.account_privacy.get("slot1").unwrap();
+        assert_eq!(saved.spoiler_chat_ids, vec![1001, 1002, 1003]);
+        assert!(!updated.spoiler_chats_by_slot.contains_key("slot1"));
+
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_media_proxy_after_subscription_refresh_or_delete_resets_media_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "kyus-settings-media-sub-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+        let mut sub = crate::net::subscription::ProxySubscription {
+            id: "sub-media".into(),
+            name: "Media Sub".into(),
+            url: "https://example.com/sub".into(),
+            user_agent: String::new(),
+            send_hwid: false,
+            auto_update_hours: 0,
+            last_updated_at: None,
+            last_error: String::new(),
+            upload_bytes: None,
+            download_bytes: None,
+            total_bytes: None,
+            expire_at: None,
+            node_count: 1,
+        };
+        let mut node = crate::net::proxy_store::parse_single_proxy_link("socks5://127.0.0.1:1080").unwrap();
+        node.id = "sub-node-1".into();
+        node.enabled = true;
+        node.subscription_id = Some(sub.id.clone());
+        {
+            let mut cached = settings.lock();
+            let mut cur = settings.ensure_loaded_locked(&mut cached);
+            cur.proxy_enabled = false;
+            cur.proxy_subscriptions.push(sub.clone());
+            cur.proxies.push(node.clone());
+            cur.media_route_mode = "proxy".into();
+            cur.media_proxy_id = Some(node.id.clone());
+            settings.persist(&cur, cached).unwrap();
+        }
+        // Refresh drops sub-node-1 -> media_proxy_id cleared and media_route_mode reset to "same".
+        let refreshed = settings
+            .apply_subscription_refresh(
+                &sub.id,
+                Ok(crate::net::subscription::SubscriptionFetchResult {
+                    entries: vec![],
+                    profile_title: None,
+                    upload_bytes: None,
+                    download_bytes: None,
+                    total_bytes: None,
+                    expire_at: None,
+                    fetched_at: 1_700_000_000,
+                }),
+            )
+            .unwrap();
+        assert_eq!(refreshed.media_proxy_id, None);
+        assert_eq!(refreshed.media_route_mode, "same");
+        assert!(crate::net::NetManager::new()
+            .prepare_connection_sync(&refreshed)
+            .is_ok());
+
+        // Re-add node, select for media, then delete subscription -> also resets mode cleanly.
+        {
+            let mut cached = settings.lock();
+            let mut cur = settings.ensure_loaded_locked(&mut cached);
+            sub.node_count = 1;
+            cur.proxies.push(node.clone());
+            cur.media_route_mode = "proxy".into();
+            cur.media_proxy_id = Some(node.id.clone());
+            settings.persist(&cur, cached).unwrap();
+        }
+        let deleted = settings.delete_subscription(&sub.id).unwrap();
+        assert_eq!(deleted.media_proxy_id, None);
+        assert_eq!(deleted.media_route_mode, "same");
+        assert!(crate::net::NetManager::new()
+            .prepare_connection_sync(&deleted)
+            .is_ok());
 
         drop(settings);
         let _ = std::fs::remove_dir_all(&dir);

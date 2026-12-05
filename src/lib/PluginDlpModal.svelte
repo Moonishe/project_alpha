@@ -71,7 +71,7 @@
       выполнить {ACTION_LABELS[prompt.action]} с чувствительными данными:
     </p>
     <ul class="dlp-list">
-      {#each prompt.findings as finding (finding.kind)}
+      {#each prompt.findings as finding, index (`${finding.kind}:${index}`)}
         <li>
           <span class="dlp-label">{finding.label}</span>
           <code class="dlp-preview">{finding.preview}</code>
@@ -131,6 +131,8 @@
     position: relative;
     z-index: 1;
     width: min(440px, 100%);
+    max-height: calc(100dvh - 32px);
+    overflow: hidden;
     padding: 18px 20px;
     border-radius: 18px;
     display: flex;
@@ -164,6 +166,10 @@
     margin: 0;
     padding: 8px 12px;
     list-style: none;
+    min-height: 0;
+    max-height: 40dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     border-radius: 12px;
     background: color-mix(in srgb, var(--danger) 10%, var(--bg-input));
     display: flex;
@@ -173,7 +179,7 @@
 
   .dlp-list li {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     gap: 8px;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
@@ -185,11 +191,15 @@
   }
 
   .dlp-preview {
-    font-size: 12px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    text-align: right;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
 
   .dlp-actions {
+    flex: none;
     display: flex;
     flex-wrap: wrap;
     justify-content: flex-end;

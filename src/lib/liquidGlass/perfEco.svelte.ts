@@ -11,19 +11,31 @@ import { evictAllGlass, refreshAllGlass } from "./optics";
 import { pauseAllSprings } from "./spring";
 
 let rustMinimized = false;
+let rustBgIdle = false;
 let currentEco = false;
+let currentBgIdle = false;
+let currentSuspended = false;
 
 function applyEcoState(): void {
   if (typeof document === "undefined") return;
   const nextEco = !pageVisible() || rustMinimized;
-  const wasEco = currentEco;
+  const nextBgIdle = rustBgIdle;
+  const nextSuspended = nextEco || nextBgIdle;
+  const wasSuspended = currentSuspended;
+
   currentEco = nextEco;
-  document.documentElement.dataset.eco = nextEco ? "true" : "false";
-  if (nextEco) {
+  currentBgIdle = nextBgIdle;
+  currentSuspended = nextSuspended;
+
+  const { dataset } = document.documentElement;
+  dataset.eco = nextEco ? "true" : "false";
+  dataset.bgIdle = nextBgIdle ? "true" : "false";
+
+  if (nextSuspended && !wasSuspended) {
     evictAllGlass();
     pauseAllSprings();
     evictUnreferencedAvatars();
-  } else if (wasEco) {
+  } else if (!nextSuspended && wasSuspended) {
     refreshAllGlass();
   }
 }
@@ -31,7 +43,7 @@ function applyEcoState(): void {
 /** Initializes global eco listeners. */
 export function initPerfEco(): () => void {
   let disposed = false;
-  let unlistenTauri: (() => void) | null = null;
+  const unlisteners: Array<() => void> = [];
 
   applyEcoState();
 
@@ -42,33 +54,58 @@ export function initPerfEco(): () => void {
     });
   });
 
+  async function register(
+    name: "kyus:eco" | "kyus:bg-idle",
+    update: (value: boolean) => void,
+  ): Promise<void> {
+    const { listen } = await import("@tauri-apps/api/event");
+    if (disposed) return;
+
+    const unlisten = await listen<boolean>(name, (event) => {
+      if (disposed) return;
+      update(Boolean(event.payload));
+      applyEcoState();
+    });
+
+    if (disposed) {
+      unlisten();
+    } else {
+      unlisteners.push(unlisten);
+    }
+  }
+
   if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-    import("@tauri-apps/api/event")
-      .then(({ listen }) =>
-        listen<boolean>("kyus:eco", (event) => {
-          if (disposed) return;
-          rustMinimized = Boolean(event.payload);
-          applyEcoState();
-        }),
-      )
-      .then((unlisten) => {
-        if (disposed) {
-          unlisten();
-        } else {
-          unlistenTauri = unlisten;
-        }
-      })
-      .catch(() => {
-        // Running without event capability; visibilitychange still governs eco.
-      });
+    void register("kyus:eco", (value) => {
+      rustMinimized = value;
+    }).catch(() => {
+      // Running without event capability; visibilitychange still governs eco.
+    });
+    void register("kyus:bg-idle", (value) => {
+      rustBgIdle = value;
+    }).catch(() => {
+      // Running without event capability; visibilitychange still governs eco.
+    });
   }
 
   return () => {
+    if (disposed) return;
     disposed = true;
+    const wasSuspended = currentSuspended;
     stopEffect();
     rustMinimized = false;
+    rustBgIdle = false;
     currentEco = false;
-    unlistenTauri?.();
-    unlistenTauri = null;
+    currentBgIdle = false;
+    currentSuspended = false;
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.eco = "false";
+      document.documentElement.dataset.bgIdle = "false";
+    }
+    if (wasSuspended) {
+      refreshAllGlass();
+    }
+    for (const unlisten of unlisteners.splice(0)) {
+      unlisten();
+    }
   };
 }

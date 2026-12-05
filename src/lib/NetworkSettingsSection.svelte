@@ -22,6 +22,7 @@
   let status = $state<NetStatus | null>(null);
   let busy = $state(false);
   let errorMsg = $state("");
+  let mediaProxyHint = $state("");
   let wsPingMs = $state<number | null | undefined>(undefined);
 
   let dcMapDraft = $state("");
@@ -62,8 +63,13 @@
   let logQuery = $state("");
   let logSeq = 0;
 
+  let lastPrivacyProp: AppSettings | null | undefined = undefined;
+  let statusSeq = 0;
+  let netDestroyed = false;
+
   $effect(() => {
-    if (privacy) {
+    if (privacy && privacy !== lastPrivacyProp) {
+      lastPrivacyProp = privacy;
       local = privacy;
       if (!dcMapDirty) {
         dcMapDraft = privacy.tgWsProxyDcMap ?? "";
@@ -73,6 +79,8 @@
 
   const effective = $derived(local ?? privacy);
 
+  let statusFollowupTimer: ReturnType<typeof setTimeout> | null = null;
+
   function applyUpdated(next: AppSettings) {
     local = next;
     dcMapDirty = false;
@@ -80,11 +88,18 @@
     errorMsg = "";
     onupdated?.(next);
     void refreshStatus();
+    if (statusFollowupTimer !== null) clearTimeout(statusFollowupTimer);
+    statusFollowupTimer = setTimeout(() => {
+      statusFollowupTimer = null;
+      void refreshStatus();
+    }, 1200);
   }
 
   async function refreshStatus() {
+    const seq = ++statusSeq;
     try {
-      status = await api.netStatus();
+      const next = await api.netStatus();
+      if (!netDestroyed && seq === statusSeq) status = next;
     } catch {
       // Optional in isolated DOM tests when mock isn't wired
     }
@@ -103,6 +118,13 @@
 
   onMount(() => {
     void refreshStatus();
+    return () => {
+      netDestroyed = true;
+      if (statusFollowupTimer !== null) {
+        clearTimeout(statusFollowupTimer);
+        statusFollowupTimer = null;
+      }
+    };
   });
 
   async function runAction(fn: () => Promise<void>) {
@@ -119,8 +141,16 @@
   }
 
   function toggleTgWs(enabled: boolean) {
+    if (busy) return;
+    const prevLocal = local;
+    if (effective) local = { ...effective, tgWsProxyEnabled: enabled };
     void runAction(async () => {
-      applyUpdated(await api.netSetTgWsProxy(enabled, dcMapDraft));
+      try {
+        applyUpdated(await api.netSetTgWsProxy(enabled, dcMapDraft));
+      } catch (err) {
+        local = prevLocal;
+        throw err;
+      }
     });
   }
 
@@ -138,8 +168,16 @@
   }
 
   function toggleProxyMaster(enabled: boolean) {
+    if (busy) return;
+    const prevLocal = local;
+    if (effective) local = { ...effective, proxyEnabled: enabled };
     void runAction(async () => {
-      applyUpdated(await api.netSetProxyEnabled(enabled));
+      try {
+        applyUpdated(await api.netSetProxyEnabled(enabled));
+      } catch (err) {
+        local = prevLocal;
+        throw err;
+      }
     });
   }
 
@@ -239,7 +277,9 @@
     void runAction(async () => {
       const saved = await api.netSaveSubscription(sub);
       applyUpdated(saved);
-      const added = saved.proxySubscriptions[saved.proxySubscriptions.length - 1];
+      const added =
+        saved.proxySubscriptions.find((s) => s.url === sub.url && s.name === sub.name) ??
+        saved.proxySubscriptions[saved.proxySubscriptions.length - 1];
       if (added) {
         applyUpdated(await api.netRefreshSubscription(added.id));
       }
@@ -379,6 +419,9 @@
         <span class="net-pill">{wsPingMs === null ? "WS недоступен" : `WS: ${wsPingMs} мс`}</span>
       {/if}
     </div>
+    {#if effective?.tgWsProxyEnabled && status?.wsStats?.lastError && status.wsStats.wsConnections === 0}
+      <p class="net-sub-err net-pad-row">WS: {status.wsStats.lastError}</p>
+    {/if}
 
     <div class="net-row-inline net-pad-row">
       <input
@@ -680,7 +723,25 @@
         value={effective?.mediaRouteMode ?? "same"}
         aria-label="Маршрут для файлов и медиа"
         disabled={busy || !effective}
-        onchange={(e) => setMediaRoute(e.currentTarget.value, effective?.mediaProxyId ?? null)}
+        onchange={(e) => {
+          const mode = e.currentTarget.value;
+          if (mode === "proxy") {
+            const chosen =
+              effective?.proxies.find((p) => p.id === effective.mediaProxyId && p.enabled)?.id ||
+              effective?.proxies.find((p) => p.enabled)?.id ||
+              null;
+            if (!chosen) {
+              mediaProxyHint = "Сначала добавьте прокси в пул выше.";
+              e.currentTarget.value = effective?.mediaRouteMode ?? "same";
+              return;
+            }
+            mediaProxyHint = "";
+            setMediaRoute("proxy", chosen);
+            return;
+          }
+          mediaProxyHint = "";
+          setMediaRoute(mode, effective?.mediaProxyId ?? null);
+        }}
       >
         <option value="same">Как основной трафик</option>
         <option value="direct">Напрямую</option>
@@ -688,6 +749,7 @@
         <option value="proxy">Отдельный прокси</option>
       </select>
     </div>
+    {#if mediaProxyHint}<p class="net-sub-err net-pad-row">{mediaProxyHint}</p>{/if}
 
     {#if effective?.mediaRouteMode === "proxy"}
       <div class="net-row-inline net-pad-row">
@@ -700,7 +762,9 @@
         >
           <option value="">Выберите прокси из пула…</option>
           {#each effective.proxies as p (p.id)}
-            <option value={p.id}>[{kindLabel(p.kind)}] {p.label || `${p.host}:${p.port}`}</option>
+            <option value={p.id} disabled={!p.enabled}>
+              [{kindLabel(p.kind)}] {p.label || `${p.host}:${p.port}`}{p.enabled ? "" : " (выключен)"}
+            </option>
           {/each}
         </select>
       </div>
@@ -836,6 +900,7 @@
           class="ghost"
           onclick={async () => {
             try {
+              ++logSeq;
               await api.netLogsClear();
               logs = [];
             } catch (err) {
@@ -960,6 +1025,7 @@
     padding: 6px 10px;
     max-height: 190px;
     overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .net-proxy-item {
@@ -1015,6 +1081,7 @@
     padding: 0 10px 10px;
     max-height: 210px;
     overflow-y: auto;
+    overscroll-behavior: contain;
     font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
   }
@@ -1088,6 +1155,7 @@
   }
 
   .net-sub-err {
+    margin: 0;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     color: var(--danger);
   }

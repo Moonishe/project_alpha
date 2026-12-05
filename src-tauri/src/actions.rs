@@ -469,6 +469,9 @@ pub(crate) async fn clear_history_with_outbox(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
+    if queue.is_some() {
+        crate::outbox::mark_peer_purge_pending(&handles.db, peer_id)?;
+    }
     let request = tl::functions::messages::DeleteHistory {
         just_clear: true,
         revoke: false,
@@ -479,14 +482,27 @@ pub(crate) async fn clear_history_with_outbox(
     };
     // Large chats are cleared in steps; only a terminal offset confirms that
     // the server-side wipe is complete.
-    clear_history_until_done(|| async {
+    if let Err(err) = clear_history_until_done(|| async {
         let tl::enums::messages::AffectedHistory::History(done) =
             handles.client.invoke(&request).await?;
         Ok(done.offset)
     })
-    .await?;
+    .await
+    {
+        if queue.is_some() {
+            if let Err(clear_err) = crate::outbox::clear_peer_purge_pending(&handles.db, peer_id) {
+                tracing::warn!(peer_id, "failed to clear peer purge marker: {}", clear_err.message);
+            }
+        }
+        return Err(err);
+    }
     if let Some(guard) = suppress.as_mut() {
         guard.mark_remote_confirmed();
+    }
+    if queue.is_some() {
+        if let Err(confirm_err) = crate::outbox::confirm_peer_purge(&handles.db, peer_id) {
+            tracing::warn!(peer_id, "failed to persist peer purge confirmation: {}", confirm_err.message);
+        }
     }
     let keep_cached = tg.settings.privacy_for(&handles.slot).cache_removed_chats;
     let purged = if let Some(q) = queue {
@@ -519,6 +535,17 @@ pub async fn delete_chat(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Res
     delete_chat_with_outbox(tg, None, slot, peer_id).await
 }
 
+fn is_already_left_dialog_error(kind: PeerKind, err: &grammers_client::InvocationError) -> bool {
+    let grammers_client::InvocationError::Rpc(rpc) = err else {
+        return false;
+    };
+    match kind {
+        PeerKind::Channel => matches!(rpc.name.as_str(), "USER_NOT_PARTICIPANT" | "CHANNEL_PRIVATE"),
+        PeerKind::Chat => rpc.name == "USER_NOT_PARTICIPANT",
+        PeerKind::User => false,
+    }
+}
+
 pub(crate) async fn delete_chat_with_outbox(
     tg: &Telegram,
     queue: Option<&crate::outbox::Queue>,
@@ -533,9 +560,30 @@ pub(crate) async fn delete_chat_with_outbox(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
-    handles.client.delete_dialog(peer).await?;
+    if queue.is_some() {
+        crate::outbox::mark_peer_purge_pending(&handles.db, peer_id)?;
+    }
+    match handles.client.delete_dialog(peer).await {
+        Ok(()) => {}
+        Err(err) if is_already_left_dialog_error(peer.id.kind(), &err) => {
+            tracing::info!(peer_id, "delete_dialog treated as already left: {err}");
+        }
+        Err(err) => {
+            if queue.is_some() {
+                if let Err(clear_err) = crate::outbox::clear_peer_purge_pending(&handles.db, peer_id) {
+                    tracing::warn!(peer_id, "failed to clear peer purge marker: {}", clear_err.message);
+                }
+            }
+            return Err(err.into());
+        }
+    }
     if let Some(guard) = suppress.as_mut() {
         guard.mark_remote_confirmed();
+    }
+    if queue.is_some() {
+        if let Err(confirm_err) = crate::outbox::confirm_peer_purge(&handles.db, peer_id) {
+            tracing::warn!(peer_id, "failed to persist peer purge confirmation: {}", confirm_err.message);
+        }
     }
     let keep_cached = tg.settings.privacy_for(&handles.slot).cache_removed_chats;
     let purged = if let Some(q) = queue {
@@ -887,7 +935,7 @@ async fn shred_before_delete(handles: &crate::tg::Handles, peer: &PeerRef, peer_
 
 /// Refreshes a dialog's cached preview (`last_text`/`last_date`/`last_id`)
 /// when a local deletion removed the message currently shown in the dialog list.
-fn fallback_deleted_preview_text(text: &str, kind: &str, file_name: &str) -> String {
+pub(crate) fn fallback_deleted_preview_text(text: &str, kind: &str, file_name: &str) -> String {
     if !text.trim().is_empty() {
         return text.to_owned();
     }
@@ -1248,7 +1296,7 @@ pub async fn cross_account_forward(
             "выбранные сообщения нельзя переслать на другой аккаунт",
         ));
     }
-    let skipped = capped.len().saturating_sub(rows.len()) as u32;
+    let skipped = ids.len().saturating_sub(rows.len()) as u32;
     crate::chats::maybe_mark_read_after_send(
         tg,
         &to_handles,
@@ -1260,75 +1308,79 @@ pub async fn cross_account_forward(
     Ok(ForwardResult { rows, skipped })
 }
 
-/// Parses duration in seconds from an MP4 `mvhd` box (clamped to 1.0..=60.0),
-/// falling back to 1.0 if the header cannot be read. Avoids spawning `ffprobe`.
+/// Parses duration in seconds from an MP4 `mvhd` box (clamped to 1.0..=60.0)
+/// using bounded seeking reads without loading the whole file into memory.
 fn parse_mp4_duration_secs(path: &std::path::Path) -> f64 {
-    let Ok(bytes) = std::fs::read(path) else {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = std::fs::File::open(path) else {
         return 1.0;
     };
-    let mut i = 0usize;
-    while i + 8 <= bytes.len() {
-        let size = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
-        let kind = &bytes[i + 4..i + 8];
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return 1.0;
+    };
+    let mut pos = 0u64;
+    let mut hdr = [0u8; 8];
+    while pos.saturating_add(8) <= file_len {
+        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let raw_size = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let kind = &hdr[4..8];
+        let (box_size, header_len) = if raw_size == 1 {
+            let mut ext = [0u8; 8];
+            if file.read_exact(&mut ext).is_err() {
+                break;
+            }
+            (u64::from_be_bytes(ext), 16u64)
+        } else if raw_size == 0 {
+            (file_len.saturating_sub(pos), 8u64)
+        } else {
+            (raw_size, 8u64)
+        };
+        if box_size < header_len {
+            break;
+        }
         if kind == b"moov" {
-            let end = if size >= 8 { (i + size).min(bytes.len()) } else { bytes.len() };
-            let mut j = i + 8;
-            while j + 8 <= end {
-                let sub_size =
-                    u32::from_be_bytes([bytes[j], bytes[j + 1], bytes[j + 2], bytes[j + 3]]) as usize;
-                let sub_kind = &bytes[j + 4..j + 8];
-                if sub_kind == b"mvhd" && j + 28 <= end {
-                    let version = bytes[j + 8];
-                    if version == 0 && j + 28 <= end {
-                        let timescale = u32::from_be_bytes([
-                            bytes[j + 20],
-                            bytes[j + 21],
-                            bytes[j + 22],
-                            bytes[j + 23],
-                        ]);
-                        let duration = u32::from_be_bytes([
-                            bytes[j + 24],
-                            bytes[j + 25],
-                            bytes[j + 26],
-                            bytes[j + 27],
-                        ]);
-                        if timescale > 0 {
-                            return (f64::from(duration) / f64::from(timescale)).clamp(1.0, 60.0);
-                        }
-                    } else if version == 1 && j + 40 <= end {
-                        let timescale = u32::from_be_bytes([
-                            bytes[j + 28],
-                            bytes[j + 29],
-                            bytes[j + 30],
-                            bytes[j + 31],
-                        ]);
-                        let duration = u64::from_be_bytes([
-                            bytes[j + 32],
-                            bytes[j + 33],
-                            bytes[j + 34],
-                            bytes[j + 35],
-                            bytes[j + 36],
-                            bytes[j + 37],
-                            bytes[j + 38],
-                            bytes[j + 39],
-                        ]);
-                        if timescale > 0 {
-                            return (duration as f64 / f64::from(timescale)).clamp(1.0, 60.0);
+            let moov_end = pos.saturating_add(box_size).min(file_len);
+            let mut sub_pos = pos.saturating_add(header_len);
+            while sub_pos.saturating_add(8) <= moov_end {
+                if file.seek(SeekFrom::Start(sub_pos)).is_err() || file.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let sub_size = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+                let sub_kind = &hdr[4..8];
+                if sub_size < 8 {
+                    break;
+                }
+                if sub_kind == b"mvhd" && sub_size <= 256 {
+                    let payload_len = (sub_size - 8) as usize;
+                    let mut buf = vec![0u8; payload_len];
+                    if file.read_exact(&mut buf).is_ok() && !buf.is_empty() {
+                        let version = buf[0];
+                        if version == 0 && buf.len() >= 20 {
+                            let timescale = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+                            let duration = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
+                            if timescale > 0 {
+                                return (f64::from(duration) / f64::from(timescale)).clamp(1.0, 60.0);
+                            }
+                        } else if version == 1 && buf.len() >= 32 {
+                            let timescale = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
+                            let duration = u64::from_be_bytes([
+                                buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+                            ]);
+                            if timescale > 0 {
+                                return (duration as f64 / f64::from(timescale)).clamp(1.0, 60.0);
+                            }
                         }
                     }
                     break;
                 }
-                if sub_size < 8 {
-                    break;
-                }
-                j = j.saturating_add(sub_size);
+                sub_pos = sub_pos.saturating_add(sub_size);
             }
             break;
         }
-        if size < 8 {
-            break;
-        }
-        i = i.saturating_add(size);
+        pos = pos.saturating_add(box_size);
     }
     1.0
 }
@@ -1348,8 +1400,15 @@ pub async fn send_video_as_round(
     topic_id: Option<i32>,
 ) -> Result<MessageRow, UiError> {
     crate::forum::validate_optional_topic(peer_id, topic_id)?;
-    let resolved_path =
-        crate::chats::message_file(tg, slot, source_peer_id, source_message_id, |_| {}).await?;
+    let handles = handles_for_action(tg, slot).await?;
+    let resolved_path = crate::chats::message_file(
+        tg,
+        Some(&handles.slot),
+        source_peer_id,
+        source_message_id,
+        |_| {},
+    )
+    .await?;
     let src = std::fs::canonicalize(&resolved_path).map_err(|_| {
         UiError::new("FILE_NOT_FOUND", "исходный видеофайл не найден")
     })?;
@@ -1370,19 +1429,24 @@ pub async fn send_video_as_round(
         return Err(UiError::new("FILE_TOO_BIG", "видеофайл превышает 200 МБ"));
     }
 
-    let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
-    let out_path = copy_temp_path(peer_id, "mp4");
-    let guard = TempFileGuard(out_path.clone());
 
     // Strip Windows extended verbatim prefix for ffmpeg `file:` URI compatibility.
     let clean_src = src_str.strip_prefix("\\\\?\\").unwrap_or(&src_str).to_owned();
     let ffmpeg_input = format!("file:{clean_src}");
-    let out_for_ffmpeg = out_path.clone();
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let guard = tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Read;
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
+
+        let mut header = [0u8; 12];
+        std::fs::File::open(&src)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .map_err(|err| UiError::new("FFMPEG_FAILED", err.to_string()))?;
+        let demuxer = round_video_demuxer(&header)
+            .ok_or_else(|| UiError::new("FFMPEG_FAILED", "неподдерживаемый видеоконтейнер"))?;
+        let guard = RoundVideoTemp::create()?;
 
         let mut cmd = Command::new("ffmpeg");
         cmd.stdin(Stdio::null())
@@ -1390,11 +1454,13 @@ pub async fn send_video_as_round(
             .stderr(Stdio::null())
             .args([
                 "-nostdin",
-                "-y",
+                "-n",
                 "-v",
                 "error",
                 "-protocol_whitelist",
                 "file",
+                "-f",
+                demuxer,
                 "-i",
                 &ffmpeg_input,
                 "-t",
@@ -1414,7 +1480,7 @@ pub async fn send_video_as_round(
                 "-movflags",
                 "+faststart",
             ])
-            .arg(&out_for_ffmpeg);
+            .arg(&guard.0);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1436,7 +1502,7 @@ pub async fn send_video_as_round(
             match child.try_wait() {
                 Ok(Some(status)) => {
                     if status.success() {
-                        return Ok(());
+                        return Ok(guard);
                     }
                     return Err(UiError::new(
                         "FFMPEG_FAILED",
@@ -1465,11 +1531,21 @@ pub async fn send_video_as_round(
     .await
     .map_err(UiError::internal)??;
 
-    let size = std::fs::metadata(&guard.0).map(|m| m.len()).unwrap_or(0);
+    let probe_path = guard.0.clone();
+    let (size, duration_secs) = tauri::async_runtime::spawn_blocking(move || {
+        let size = std::fs::metadata(&probe_path).map(|m| m.len()).unwrap_or(0);
+        let duration = if size > 0 {
+            parse_mp4_duration_secs(&probe_path)
+        } else {
+            1.0
+        };
+        (size, duration)
+    })
+    .await
+    .map_err(UiError::internal)?;
     if size == 0 {
         return Err(UiError::new("FFMPEG_FAILED", "сконвертированный кружок пуст"));
     }
-    let duration_secs = parse_mp4_duration_secs(&guard.0);
 
     let token = format!("round-{}", generate_random_ids(1)[0].unsigned_abs());
     let uploaded = upload_source(
@@ -1533,7 +1609,7 @@ pub async fn send_video_as_round(
     pending.duration = duration_secs.round() as i32;
     pending.image_w = 480;
     pending.image_h = 480;
-    let input = grammers_client::message::InputMessage::new();
+    let input = grammers_client::message::InputMessage::new().reply_to(reply_to.or(topic_id));
     let row = resolve_single_message(
         &handles, peer, peer_id, random_id, response, input, pending,
     )
@@ -1830,6 +1906,53 @@ async fn send_text_copy(
     Ok(CopyPlan::Row(row))
 }
 
+struct RoundVideoTemp(std::path::PathBuf);
+
+impl RoundVideoTemp {
+    fn create() -> Result<Self, UiError> {
+        #[allow(unused_mut)]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        loop {
+            let token = generate_random_ids(1)[0].unsigned_abs();
+            let dir = std::env::temp_dir().join(format!("kyus-round-{token}"));
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir.join("video_note.mp4"))),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(UiError::new("FFMPEG_FAILED", err.to_string())),
+            }
+        }
+    }
+}
+
+impl Drop for RoundVideoTemp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        if let Some(dir) = self.0.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+fn round_video_demuxer(header: &[u8; 12]) -> Option<&'static str> {
+    if header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        Some("matroska")
+    } else if &header[..4] == b"RIFF" && &header[8..] == b"AVI " {
+        Some("avi")
+    } else if matches!(
+        &header[4..8],
+        b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip"
+    ) {
+        Some("mov")
+    } else {
+        None
+    }
+}
+
 /// A unique temp path for one downloaded copy.
 fn copy_temp_path(id: i64, ext: &str) -> std::path::PathBuf {
     let token = generate_random_ids(1)[0].unsigned_abs();
@@ -1967,9 +2090,7 @@ pub async fn send_vote(
         .map(|option| base64::engine::general_purpose::STANDARD.decode(option))
         .collect::<Result<Vec<Vec<u8>>, _>>()
         .map_err(|_| UiError::new("VOTE_INVALID", "the poll option is not valid base64"))?;
-    if options.is_empty() {
-        return Err(UiError::new("VOTE_INVALID", "no poll option was chosen"));
-    }
+
     let request = tl::functions::messages::SendVote {
         peer: (&peer).into(),
         msg_id: message_id,
@@ -2736,7 +2857,16 @@ pub fn staging_path(slot: &str, token: &str) -> Result<std::path::PathBuf, UiErr
     if !safe(slot) || !safe(token) {
         return Err(UiError::new("BAD_REQUEST", "invalid upload staging key"));
     }
-    Ok(std::env::temp_dir().join(format!("kyus-upload-{slot}-{token}.part")))
+    use std::fmt::Write as _;
+    let mut name = String::from("kyus-upload-");
+    for key in [slot, token] {
+        for byte in key.bytes() {
+            write!(name, "{byte:02x}").unwrap();
+        }
+        name.push('.');
+    }
+    name.push_str("part");
+    Ok(std::env::temp_dir().join(name))
 }
 
 /// Appends one chunk to a staged upload, returning the accumulated size. The
@@ -2749,13 +2879,38 @@ pub fn stage_chunk(slot: &str, token: &str, bytes: &[u8], offset: u64) -> Result
         .checked_add(bytes.len() as u64)
         .filter(|end| *end <= MAX_SEND_BYTES)
         .ok_or_else(|| UiError::new("FILE_TOO_BIG", "the file is too big"))?;
+    let previous = match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => Some(meta),
+        Ok(_) => return Err(UiError::new("BAD_REQUEST", "not a regular staging file")),
+        Err(err) if offset == 0 && err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    let mut options = std::fs::OpenOptions::new();
     let mut file = if offset == 0 {
-        // The first chunk (re)creates the file, so a retry that reuses the token
-        // truncates any earlier partial instead of appending to it (corruption).
-        std::fs::File::create(&path)?
+        if previous.is_some() {
+            std::fs::remove_file(&path)?;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.write(true).create_new(true).open(&path)?
     } else {
-        let file = std::fs::OpenOptions::new().append(true).open(&path)?;
-        if file.metadata()?.len() != offset {
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
+        let file = options.append(true).open(&path)?;
+        let meta = file.metadata()?;
+        #[cfg(windows)]
+        if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
+            return Err(UiError::new("BAD_REQUEST", "staging file is a reparse point"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let previous = previous.unwrap();
+            if (meta.dev(), meta.ino()) != (previous.dev(), previous.ino()) {
+                return Err(UiError::new("BAD_REQUEST", "staging file changed"));
+            }
+        }
+        if meta.len() != offset {
             return Err(UiError::new("STAGING_OFFSET", "upload chunks arrived out of order"));
         }
         file
@@ -3126,13 +3281,12 @@ pub async fn send_album(
         uploaded
     };
     job.start_sending();
-
     let random_ids = generate_random_ids(items.len());
-    let rows = send_uploaded_album(
+    let sent = send_uploaded_album(
         tg, &handles, peer, peer_id, &items, uploaded, &caption, &entities, reply_to, topic_id, &random_ids,
     ).await?;
     job.mark_done();
-    Ok(rows)
+    Ok(sent)
 }
 
 pub(crate) struct StagedAlbumFile {
@@ -3157,6 +3311,12 @@ pub(crate) async fn resend_staged_album(
     let (caption, entities) = crate::markup::parse(caption.trim());
     if caption.encode_utf16().count() > 1024 {
         return Err(UiError::new("CAPTION_TOO_LONG", "the caption is too long"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    if files.len() != random_ids.len()
+        || random_ids.iter().any(|&id| id == 0 || !seen.insert(id))
+    {
+        return Err(UiError::new("BAD_REQUEST", "invalid album random IDs"));
     }
     let peer = resolve_peer(handles, peer_id).await?;
     let mut uploads = Vec::with_capacity(files.len());
@@ -3532,12 +3692,18 @@ pub async fn kick_member(
     let tl_peer: tl::enums::InputPeer = (&peer).into();
     let tl_participant: tl::enums::InputPeer = (&participant_ref).into();
     if let Some(channel) = channel_of(&peer) {
+        let until_date = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .min(i32::MAX as u64) as i32)
+            .saturating_add(60);
         handles
             .client
             .invoke(&tl::functions::channels::EditBanned {
                 channel: channel.clone(),
                 participant: tl_participant.clone(),
-                banned_rights: full_ban_rights(true, 0),
+                banned_rights: full_ban_rights(true, until_date),
             })
             .await?;
         handles
@@ -3679,7 +3845,7 @@ pub async fn search_people(tg: &Telegram, slot: Option<&str>, query: &str, limit
     peers.extend(found.chats.iter().cloned().map(PeerInfo::from));
     handles.session.cache_peers(peers).await.map_err(UiError::internal)?;
 
-    let mut out = Vec::new();
+    let mut rows = std::collections::HashMap::new();
     for user in found.users {
         if let tl::enums::User::User(u) = user {
             if u.is_self || u.deleted {
@@ -3696,7 +3862,7 @@ pub async fn search_people(tg: &Telegram, slot: Option<&str>, query: &str, limit
                 Some(tl::enums::UserProfilePhoto::Photo(p)) => Some(p.photo_id.to_string()),
                 _ => None,
             };
-            out.push(FoundChat { id: chats::dialog_id(pid), kind: "user".to_owned(), title, photo_id });
+            rows.insert(pid, FoundChat { id: chats::dialog_id(pid), kind: "user".to_owned(), title, photo_id });
         }
     }
     for chat in found.chats {
@@ -3710,10 +3876,22 @@ pub async fn search_people(tg: &Telegram, slot: Option<&str>, query: &str, limit
             tl::enums::ChatPhoto::Photo(p) => Some(p.photo_id.to_string()),
             _ => None,
         };
-        out.push(FoundChat { id: chats::dialog_id(pid), kind: kind.to_owned(), title, photo_id });
+        rows.insert(pid, FoundChat { id: chats::dialog_id(pid), kind: kind.to_owned(), title, photo_id });
     }
-    out.truncate(limit as usize);
-    Ok(out)
+    Ok(found
+        .my_results
+        .into_iter()
+        .chain(found.results)
+        .filter_map(|peer| {
+            let pid = match peer {
+                tl::enums::Peer::User(p) => PeerId::user(p.user_id),
+                tl::enums::Peer::Chat(p) => PeerId::chat(p.chat_id),
+                tl::enums::Peer::Channel(p) => PeerId::channel(p.channel_id),
+            }?;
+            rows.remove(&pid)
+        })
+        .take(limit as usize)
+        .collect())
 }
 
 /// Messages in one chat containing `query`, newest first.
@@ -3849,11 +4027,12 @@ fn next_available_folder_id(existing: &[chats::Folder]) -> Result<i32, UiError> 
 
 fn build_dialog_filters_order(order: &[i32]) -> Vec<i32> {
     let mut full_order = Vec::with_capacity(1 + order.len());
-    full_order.push(0);
     let mut seen = std::collections::HashSet::new();
-    seen.insert(0);
+    if !order.contains(&0) {
+        full_order.push(0);
+    }
     for &id in order {
-        if id >= 2 && seen.insert(id) {
+        if (id == 0 || id >= 2) && seen.insert(id) {
             full_order.push(id);
         }
     }
@@ -3864,16 +4043,17 @@ async fn resolve_folder_peers(
     handles: &crate::tg::Handles,
     self_id: i64,
     ids: &[i64],
-) -> Vec<tl::enums::InputPeer> {
+) -> Result<Vec<tl::enums::InputPeer>, UiError> {
     let mut out = Vec::with_capacity(ids.len());
     for &pid in ids {
         if pid == self_id {
             out.push(tl::enums::InputPeer::PeerSelf);
-        } else if let Ok(peer) = resolve_peer(handles, pid).await {
+        } else {
+            let peer = resolve_peer(handles, pid).await?;
             out.push((&peer).into());
         }
     }
-    out
+    Ok(out)
 }
 
 /// Creates or updates a Telegram chat folder and returns the refreshed folder list.
@@ -3883,6 +4063,8 @@ pub async fn save_folder(
     self_id: i64,
     input: SaveFolderInput,
 ) -> Result<Vec<chats::Folder>, UiError> {
+    let handles = handles_for_action(tg, slot).await?;
+    let slot = Some(handles.slot.as_str());
     let title = normalize_folder_title(&input.title)?;
     let clean_emoticon = normalize_folder_emoticon(input.emoticon.as_deref());
     let id = match input.id {
@@ -3902,10 +4084,33 @@ pub async fn save_folder(
     let (pinned_ids, include_ids) = partition_folder_peers(&input.pinned_peers, &input.include);
     let exclude_ids = dedup_i64(&input.exclude);
 
-    let handles = handles_for_action(tg, slot).await?;
-    let pinned_peers = resolve_folder_peers(&handles, self_id, &pinned_ids).await;
-    let include_peers = resolve_folder_peers(&handles, self_id, &include_ids).await;
-    let exclude_peers = resolve_folder_peers(&handles, self_id, &exclude_ids).await;
+    let pinned_peers = resolve_folder_peers(&handles, self_id, &pinned_ids).await?;
+    let include_peers = resolve_folder_peers(&handles, self_id, &include_ids).await?;
+    let exclude_peers = resolve_folder_peers(&handles, self_id, &exclude_ids).await?;
+    let mut color = None;
+    let mut title_noanimate = false;
+    let mut entities = Vec::new();
+    if input.id.is_some() {
+        let current: tl::types::messages::DialogFilters = handles
+            .client
+            .invoke(&tl::functions::messages::GetDialogFilters {})
+            .await?
+            .into();
+        let existing = current
+            .filters
+            .into_iter()
+            .find_map(|filter| match filter {
+                tl::enums::DialogFilter::Filter(f) if f.id == id => Some(f),
+                _ => None,
+            })
+            .ok_or_else(|| UiError::new("INVALID_FOLDER", "folder not found or not editable"))?;
+        color = existing.color;
+        title_noanimate = existing.title_noanimate;
+        let tl::enums::TextWithEntities::Entities(old) = existing.title;
+        if old.text == title {
+            entities = old.entities;
+        }
+    }
 
     let filter = tl::types::DialogFilter {
         contacts: input.contacts,
@@ -3916,14 +4121,14 @@ pub async fn save_folder(
         exclude_muted: input.exclude_muted,
         exclude_read: input.exclude_read,
         exclude_archived: input.exclude_archived,
-        title_noanimate: false,
+        title_noanimate,
         id,
         title: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
             text: title,
-            entities: Vec::new(),
+            entities,
         }),
         emoticon: clean_emoticon,
-        color: None,
+        color,
         pinned_peers,
         include_peers,
         exclude_peers,
@@ -5027,5 +5232,62 @@ mod tests {
         assert_eq!(dialogs[0].last_id, 1);
         assert_eq!(dialogs[0].last_text, "Фото");
         assert_eq!(dialogs[0].last_sender_id, Some(555));
+    }
+
+    #[test]
+    fn round_video_forces_container_demuxers_only() {
+        assert_eq!(
+            super::round_video_demuxer(b"\0\0\0\x18ftypisom"),
+            Some("mov")
+        );
+        assert_eq!(
+            super::round_video_demuxer(b"\x1a\x45\xdf\xa3\0\0\0\0\0\0\0\0"),
+            Some("matroska")
+        );
+        assert_eq!(
+            super::round_video_demuxer(b"RIFF\0\0\0\0AVI "),
+            Some("avi")
+        );
+        assert_eq!(super::round_video_demuxer(b"#EXTM3U\n#EXT"), None);
+        assert_eq!(super::round_video_demuxer(b"ffconcat ver"), None);
+    }
+
+    #[test]
+    fn staging_keys_keep_boundaries_and_case() {
+        let path = |slot, token| super::staging_path(slot, token).unwrap();
+        assert_ne!(path("a-b", "c"), path("a", "b-c"));
+        assert_ne!(path("A", "b"), path("a", "b"));
+    }
+
+    #[test]
+    fn already_left_dialog_error_matches_non_member_rpcs() {
+        let rpc = |name: &str| {
+            grammers_client::InvocationError::Rpc(grammers_client::sender::RpcError {
+                code: 400,
+                name: name.into(),
+                value: None,
+                caused_by: None,
+            })
+        };
+        assert!(super::is_already_left_dialog_error(
+            grammers_session::types::PeerKind::Channel,
+            &rpc("USER_NOT_PARTICIPANT")
+        ));
+        assert!(super::is_already_left_dialog_error(
+            grammers_session::types::PeerKind::Channel,
+            &rpc("CHANNEL_PRIVATE")
+        ));
+        assert!(super::is_already_left_dialog_error(
+            grammers_session::types::PeerKind::Chat,
+            &rpc("USER_NOT_PARTICIPANT")
+        ));
+        assert!(!super::is_already_left_dialog_error(
+            grammers_session::types::PeerKind::User,
+            &rpc("USER_NOT_PARTICIPANT")
+        ));
+        assert!(!super::is_already_left_dialog_error(
+            grammers_session::types::PeerKind::Channel,
+            &rpc("FLOOD_WAIT")
+        ));
     }
 }

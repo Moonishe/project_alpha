@@ -2,8 +2,7 @@
   import type { Snippet } from "svelte";
   import { api, describeError, errorCode, type NetStatus, type SecurityStatus, type UiState } from "../lib/ipc";
   import { lazyComponent } from "../lib/lazy.svelte";
-  import { clearRecentChats } from "../lib/recentChats";
-  import { clearLookerSlot } from "../lib/theLooker.svelte";
+  import { clearSlotWebData } from "../lib/slotWipe";
   import Card from "./Card.svelte";
   import Confirm from "../lib/Confirm.svelte";
   import Icon from "../lib/Icon.svelte";
@@ -41,24 +40,21 @@
   let hiddenPinError = $state("");
   let hiddenPinBusy = $state(false);
 
-  const DRAFTS_KEY = "kyus.drafts";
+  let hiddenPinSeq = 0;
+  let netStatusSeq = 0;
+
+  function closeHiddenUnlockModal() {
+    hiddenPinSeq += 1;
+    hiddenUnlockOpen = false;
+    hiddenPinDraft = "";
+    hiddenPinError = "";
+    hiddenPinBusy = false;
+  }
 
   function clearWipedSlotsFromStorage(wipedSlots: string[]) {
     if (!wipedSlots.length) return;
-    try {
-      const raw = JSON.parse(localStorage.getItem(DRAFTS_KEY) ?? "{}") as Record<string, string>;
-      if (raw && typeof raw === "object") {
-        const next = Object.fromEntries(
-          Object.entries(raw).filter(([key]) => !wipedSlots.some((slot) => key.startsWith(`${slot}:`))),
-        );
-        localStorage.setItem(DRAFTS_KEY, JSON.stringify(next));
-      }
-    } catch {
-      // Ignore WebView storage errors.
-    }
     for (const slot of wipedSlots) {
-      clearLookerSlot(slot);
-      clearRecentChats(slot);
+      clearSlotWebData(slot);
     }
   }
 
@@ -69,26 +65,33 @@
         if (alive && status) securityStatus = status;
       })
       .catch(() => {});
+    const req = ++netStatusSeq;
     void api
       .netStatus()
       .then((st) => {
-        if (alive && st) netStatus = st;
+        if (alive && req === netStatusSeq && st) netStatus = st;
       })
       .catch(() => {});
   });
 
   function openNetworkSetup() {
     netChanged = false;
-    void NetworkSetupModalLazy.load();
-    netModalOpen = true;
+    void NetworkSetupModalLazy.load()
+      .then(() => {
+        if (alive) netModalOpen = true;
+      })
+      .catch(() => {
+        if (alive) error = "Не удалось открыть настройки сети";
+      });
   }
 
   function closeNetworkSetup() {
     netModalOpen = false;
+    const req = ++netStatusSeq;
     void api
       .netStatus()
       .then((st) => {
-        if (alive && st) netStatus = st;
+        if (alive && req === netStatusSeq && st) netStatus = st;
       })
       .catch(() => {});
     if (netChanged) {
@@ -104,26 +107,35 @@
     if (hiddenPinBusy || !hiddenPinDraft.trim()) return;
     hiddenPinBusy = true;
     hiddenPinError = "";
+    const pinSeq = ++hiddenPinSeq;
+    const gen = uiGen;
     try {
       const res = await api.securityVerifyPin(hiddenPinDraft.trim());
-      if (!alive) return;
+      if (res.outcome === "panic") {
+        clearWipedSlotsFromStorage(res.wipedSlots ?? []);
+        if (!alive || gen !== uiGen) return;
+        securityStatus = res.status;
+        if (pinSeq === hiddenPinSeq && hiddenUnlockOpen) closeHiddenUnlockModal();
+        const next = await api.getState();
+        if (alive && gen === uiGen) applyState(next);
+        return;
+      }
+      if (!alive || pinSeq !== hiddenPinSeq || !hiddenUnlockOpen || gen !== uiGen) return;
       securityStatus = res.status;
       if (res.outcome === "invalid") {
         hiddenPinError = "Неверный PIN-код";
         hiddenPinDraft = "";
         return;
       }
-      hiddenUnlockOpen = false;
-      hiddenPinDraft = "";
-      if (res.outcome === "panic") {
-        clearWipedSlotsFromStorage(res.wipedSlots ?? []);
-      }
+      closeHiddenUnlockModal();
       const next = await api.getState();
-      if (alive) applyState(next);
+      if (alive && gen === uiGen) applyState(next);
     } catch (err) {
-      if (alive) hiddenPinError = describeError(err);
+      if (alive && pinSeq === hiddenPinSeq && hiddenUnlockOpen) {
+        hiddenPinError = describeError(err);
+      }
     } finally {
-      hiddenPinBusy = false;
+      if (pinSeq === hiddenPinSeq) hiddenPinBusy = false;
     }
   }
 
@@ -202,7 +214,7 @@
         api.getState().then(
           (next) => {
             // Never let the resync override a command that started later or is still in flight.
-            if (alive && gen === uiGen && rGen === reqGen && !busy) applyState(next);
+            if (alive && gen === uiGen && rGen === reqGen && !busy && !hiddenPinBusy) applyState(next);
           },
           () => {},
         );
@@ -462,8 +474,15 @@
               <div class="qr-card" class:pulse={qrPulse}>
                 {#key login.token}
                   <div class="qr-svg">
-                    <!-- The backend renders the SVG; it is our own output, not user input. -->
-                    {@html login.token}
+                    <!-- The backend renders the SVG; render as an inert data-URI image. -->
+                    {#if login.token.trimStart().startsWith("<svg")}
+                      <img
+                        class="qr-img"
+                        src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(login.token)}`}
+                        alt=""
+                        draggable="false"
+                      />
+                    {/if}
                   </div>
                 {/key}
               </div>
@@ -653,7 +672,7 @@
 </Card>
 
 {#if hiddenUnlockOpen}
-  <div class="hidden-pin-backdrop" onclick={() => (hiddenUnlockOpen = false)} role="presentation">
+  <div class="hidden-pin-backdrop" onclick={closeHiddenUnlockModal} role="presentation">
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
     <div
       class="hidden-pin-card glass-panel-static"
@@ -662,6 +681,13 @@
       aria-labelledby="login-hidden-pin-title"
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          closeHiddenUnlockModal();
+        }
+      }}
     >
       <form style="display:contents" onsubmit={submitHiddenPin}>
         <h3 id="login-hidden-pin-title">Скрытые аккаунты</h3>
@@ -672,12 +698,13 @@
           aria-label="Rust PIN-код"
           bind:value={hiddenPinDraft}
           placeholder="PIN-код"
+          use:focus
         />
         {#if hiddenPinError}
           <p class="hidden-pin-err" role="alert">{hiddenPinError}</p>
         {/if}
         <div class="hidden-pin-actions">
-          <button type="button" class="ghost" onclick={() => (hiddenUnlockOpen = false)}>Отмена</button>
+          <button type="button" class="ghost" onclick={closeHiddenUnlockModal}>Отмена</button>
           <button type="submit" disabled={hiddenPinBusy || !hiddenPinDraft.trim()}>
             {hiddenPinBusy ? "…" : "Подтвердить"}
           </button>
@@ -847,7 +874,8 @@
     }
   }
 
-  .qr :global(svg) {
+  .qr :global(svg),
+  .qr-svg img {
     display: block;
     width: 200px;
     height: 200px;
@@ -923,7 +951,7 @@
     border-radius: 12px;
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+      color-mix(in srgb, var(--bg-input) 76%, rgb(var(--glass-rgb, 16 22 34) / 68%));
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
@@ -950,7 +978,7 @@
   .action-btn:hover:not(:disabled) {
     background:
       linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(var(--glass-rgb, 16 22 34) / 72%));
     border-color: color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 20%));
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 14%),
@@ -999,7 +1027,7 @@
     padding: 10px 12px;
     background:
       linear-gradient(180deg, rgb(255 255 255 / 4%) 0%, rgb(255 255 255 / 1%) 100%),
-      color-mix(in srgb, var(--bg-input) 74%, rgb(10 14 22 / 64%));
+      color-mix(in srgb, var(--bg-input) 74%, rgb(var(--glass-rgb, 16 22 34) / 64%));
     border: 1px solid rgb(255 255 255 / 12%);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%);
     transition:
@@ -1285,8 +1313,16 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background: var(--scrim);
+    background: var(--scrim, rgb(5 10 18 / 55%));
     backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .hidden-pin-backdrop {
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
   }
 
   .hidden-pin-card {

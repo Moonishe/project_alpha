@@ -117,7 +117,9 @@ function prefersReducedMotion(): boolean {
 }
 
 function isEcoMode(): boolean {
-  return typeof document !== "undefined" && document.documentElement.dataset.eco === "true";
+  if (typeof document === "undefined") return false;
+  const ds = document.documentElement.dataset;
+  return ds.eco === "true" || ds.bgIdle === "true";
 }
 
 /** Smooth asymptotic rubber-band resistance inspired by iOS UIScrollView. */
@@ -412,14 +414,15 @@ export function overscroll(
 
   return {
     update(next: OverscrollOptions = {}) {
-      const nextScroller = next.scroller ?? node.parentElement ?? node;
+      const explicitScroller = "scroller" in next ? next.scroller : options.scroller;
+      const nextScroller = explicitScroller ?? node.parentElement ?? node;
       if (nextScroller !== scroller) {
         unbindScroller(scroller);
         scroller = nextScroller;
         snapZero();
         bindScroller(scroller);
       }
-      options = { ...next };
+      options = { ...next, scroller: explicitScroller };
       if (options.disabled || getPhysics().maxPull <= 0) snapZero();
     },
     destroy() {

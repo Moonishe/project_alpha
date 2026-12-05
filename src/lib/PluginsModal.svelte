@@ -93,8 +93,9 @@
 
   $effect(() => {
     const rep = scanReport;
-    if (rep.manifest.id && rep.manifest.id !== lastScannedId) {
-      lastScannedId = rep.manifest.id;
+    const scanKey = rep.manifest.id ? `${rep.manifest.id}:${rep.manifest.permissions.join(",")}` : "";
+    if (scanKey && scanKey !== lastScannedId) {
+      lastScannedId = scanKey;
       selectedGrants = new Set(rep.manifest.permissions);
       confirmInstallDeps = false;
     }
@@ -197,6 +198,10 @@
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
+      if (pendingDepToggle) {
+        pendingDepToggle = null;
+        return;
+      }
       if (activityPluginId) {
         activityPluginId = null;
         return;
@@ -320,8 +325,18 @@
 
   async function handleInstall() {
     installError = "";
-    if (!scanReport.valid) {
-      installError = scanReport.validationError || "Проверьте код плагина";
+    let report = scanReport;
+    if (settings.pluginBlockedHashes.length > 0 && draftSource.trim()) {
+      const sha = draftSha256 || (await computePluginSha256(draftSource));
+      draftSha256 = sha;
+      report = scanPluginSource(draftSource, {
+        level: settings.pluginProtectionLevel,
+        blockedHashes: settings.pluginBlockedHashes,
+        sha256: sha || undefined,
+      });
+    }
+    if (!report.valid) {
+      installError = report.validationError || "Проверьте код плагина";
       return;
     }
     if (scanDepStatus.missing.length > 0) {
@@ -995,16 +1010,22 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 60;
-    background: rgba(5, 10, 18, 0.5);
+    z-index: var(--z-modal, 50);
+    background: var(--scrim, rgba(5, 10, 18, 0.5));
     backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+  }
+  :global(:root[data-eco="true"]) .backdrop,
+  :global(:root[data-hq="false"]) .backdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
   .plugins-modal {
     position: fixed;
     top: 50%;
     left: 50%;
     transform: translate(-50%, -50%);
-    z-index: 61;
+    z-index: calc(var(--z-modal, 50) + 1);
     width: min(720px, calc(100vw - 32px));
     height: min(640px, calc(100vh - 40px));
     border-radius: 22px;
@@ -1090,6 +1111,7 @@
   .pm-body {
     flex: 1;
     overflow: auto;
+    overscroll-behavior: contain;
     padding: 14px 18px 18px;
     display: flex;
     flex-direction: column;
@@ -1100,7 +1122,9 @@
     gap: 8px;
   }
   .pm-search {
-    width: 100%;
+    flex: 1 1 auto;
+    min-width: 0;
+    width: auto;
   }
   .pm-banner.warn {
     padding: 8px 12px;
@@ -1183,8 +1207,9 @@
     margin-top: 2px;
   }
   .pm-chip {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
     padding: 2px 7px;
+    border: 1px solid transparent;
     border-radius: 6px;
     background: color-mix(in srgb, var(--text) 8%, transparent);
   }
@@ -1236,6 +1261,7 @@
     border-radius: 12px;
     background: color-mix(in srgb, var(--text) 6%, transparent);
     overflow: auto;
+    overscroll-behavior: contain;
     white-space: pre-wrap;
     word-break: break-word;
   }
@@ -1260,8 +1286,10 @@
   }
   .pm-sub-head h3 {
     margin: 0;
-    font-size: 14.5px;
+    font-size: calc(14.5px * var(--text-scale, var(--scale, 1)));
     flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .pm-set-row,
   .pm-perm-row {
@@ -1409,39 +1437,6 @@
     opacity: 0.45;
     cursor: default;
   }
-  .sr-only-input {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    opacity: 0;
-    pointer-events: none;
-  }
-  .os-switch {
-    display: inline-block;
-    width: 36px;
-    height: 20px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--text) 18%, transparent);
-    position: relative;
-    transition: background 140ms ease;
-  }
-  .os-switch::after {
-    content: "";
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 16px;
-    height: 16px;
-    border-radius: 50%;
-    background: #fff;
-    transition: transform 140ms ease;
-  }
-  .os-switch.on {
-    background: var(--accent);
-  }
-  .os-switch.on::after {
-    transform: translateX(16px);
-  }
   .sr-only-input:focus-visible ~ .os-switch {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -1534,13 +1529,22 @@
     border: 1px solid color-mix(in srgb, var(--text) 12%, transparent);
     background: rgb(255 255 255 / 3%);
   }
+  :global(:root[data-theme="light"]) .pm-deps-box {
+    background: rgb(15 23 42 / 4%);
+  }
   .pm-deps-label {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text-dim);
   }
   .pm-chip.warn-chip {
     border-color: color-mix(in srgb, var(--warning-border, #f59e0b) 65%, transparent);
     color: var(--warning-fg, #fbbf24);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .os-switch,
+    .os-switch::after {
+      transition: none;
+    }
   }
 </style>

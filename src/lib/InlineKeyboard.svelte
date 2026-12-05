@@ -14,7 +14,12 @@
 
 <div class="inline-kb" role="group" aria-label="Кнопки бота">
   {#each rows as row, rIdx (rIdx)}
-    <div class="inline-kb-row" style:grid-template-columns={`repeat(${Math.max(1, row.length)}, minmax(0, 1fr))`}>
+    <div
+      class="inline-kb-row"
+      style:grid-template-columns={row.length <= 1
+        ? "minmax(0, 1fr)"
+        : `repeat(auto-fit, minmax(min(112px, 100%), 1fr))`}
+    >
       {#each row as btn, bIdx (bIdx)}
         {@const key = `${rIdx}:${bIdx}`}
         <button
@@ -27,7 +32,7 @@
             onpress(btn, key);
           }}
         >
-          <span class="inline-kb-label">{btn.text}</span>
+          <span class="inline-kb-label" title={btn.text}>{btn.text}</span>
           {#if btn.kind === "url" || btn.kind === "webApp"}
             <span class="inline-kb-badge" aria-hidden="true">↗</span>
           {:else if btn.kind === "copy"}
@@ -48,7 +53,7 @@
     gap: 4px;
     margin-top: 4px;
     width: 100%;
-    max-width: 360px;
+    max-width: 100%;
   }
 
   .inline-kb-row {
@@ -85,6 +90,10 @@
 
   .inline-kb-btn:disabled {
     opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  .inline-kb-btn[aria-busy="true"] {
     cursor: wait;
   }
 
@@ -96,8 +105,17 @@
   }
 
   .inline-kb-badge {
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     opacity: 0.72;
     flex-shrink: 0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .inline-kb-btn {
+      transition: none;
+    }
+    .inline-kb-btn:active:not(:disabled) {
+      transform: none;
+    }
   }
 </style>

@@ -50,7 +50,7 @@
 </script>
 
 {#if prefs.showPillStack}
-  <div class="pill-stack" role="status" aria-label="Статус">
+  <div class="pill-stack" role="group" aria-label="Статус">
     {#if ghostOn}
       <span class="ps-pill glass-surface accent" use:liquidGlass={{ radius: 14, tier: "capsule" }}>
         <Icon name="ghost" size={12} />
@@ -100,11 +100,11 @@
     align-items: center;
     gap: 5px;
     padding: 3px 9px;
-    border-radius: 999px;
-    border: 1px solid color-mix(in srgb, var(--fg) 10%, transparent);
-    background: color-mix(in srgb, var(--fg) 6%, transparent);
+    border-radius: var(--radius-pill, 999px);
+    border: 1px solid color-mix(in srgb, var(--text) 12%, transparent);
+    background: color-mix(in srgb, var(--text) 6%, transparent);
     color: var(--text-dim);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
   }
 
@@ -113,12 +113,14 @@
   }
 
   .ps-pill.accent {
-    color: var(--accent-text, var(--accent));
-    border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 38%, transparent);
   }
 
   .ps-pill.warn {
-    color: #fbbf24;
-    border-color: color-mix(in srgb, #f59e0b 40%, transparent);
+    color: var(--warning-fg);
+    background: var(--warning-bg);
+    border-color: var(--warning-border);
   }
 </style>

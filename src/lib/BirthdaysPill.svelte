@@ -166,7 +166,7 @@
           <span class="bday-avas" aria-hidden="true">
             {#each group.items.slice(0, pillGroups.length > 1 ? 2 : 3) as person (person.peerId)}
               <span class="bday-ava">
-                <Avatar peerId={person.peerId} photoId={person.photoId} title={person.name} size={18} />
+                <Avatar peerId={person.peerId} photoId={person.photoId} title={person.name} size={18} {slot} />
               </span>
             {/each}
           </span>
@@ -189,7 +189,7 @@
                   use:squish={{ scale: 0.98 }}
                   onclick={() => openPerson(person.peerId)}
                 >
-                  <Avatar peerId={person.peerId} photoId={person.photoId} title={person.name} size={32} />
+                  <Avatar peerId={person.peerId} photoId={person.photoId} title={person.name} size={32} {slot} />
                   <span class="bday-info">
                     <span class="bday-name">{sanitizeDisplayLabel(person.name)}</span>
                     {#if subtitle}
@@ -315,7 +315,16 @@
   .bday-ava {
     display: flex;
     border-radius: 50%;
-    box-shadow: 0 0 0 1.5px var(--glass-panel-solid);
+    box-shadow: 0 0 0 1.5px rgb(var(--glass-rgb, 16 22 34) / 85%);
+  }
+
+  :global(:root[data-theme="light"]) .bday-ava {
+    box-shadow: 0 0 0 1.5px rgb(255 255 255 / 94%);
+  }
+
+  :global(:root[data-eco="true"]) .bday-ava,
+  :global(:root[data-hq="false"]) .bday-ava {
+    box-shadow: 0 0 0 1.5px var(--bg-input);
   }
 
   .bday-ava + .bday-ava {

@@ -5,12 +5,15 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import chatSource from "../views/Chat.svelte?raw";
+import dialogListSource from "../views/DialogList.svelte?raw";
 import mainSource from "../views/Main.svelte?raw";
 import confirmSource from "./Confirm.svelte?raw";
+import forumSidebarSource from "./ForumSidebar.svelte?raw";
 import menuSource from "./ContextMenu.svelte?raw";
 import settingsModalSource from "./SettingsModal.svelte?raw";
 import toastSource from "./Toast.svelte?raw";
 import voiceSource from "./VoiceRecorder.svelte?raw";
+import { deriveCustomAccentTokens } from "./settings.svelte";
 import {
   componentCss,
   contrastRatio,
@@ -28,6 +31,8 @@ const toastCss = componentCss(toastSource);
 const voiceCss = componentCss(voiceSource);
 const confirmCss = componentCss(confirmSource);
 const chatCss = componentCss(chatSource);
+const dialogListCss = componentCss(dialogListSource);
+const forumSidebarCss = componentCss(forumSidebarSource);
 const mainCss = componentCss(mainSource);
 const settingsModalCss = componentCss(settingsModalSource);
 
@@ -62,6 +67,17 @@ const SURFACES = [
 ];
 
 const ACCENTS = ["glacier", "emerald", "violet", "amber", "rose", "graphite"] as const;
+
+it("keeps the unread divider transparent outside its themed label", () => {
+  const divider = ruleBody(chatCss, ".unread-divider");
+  expect(declaration(divider, "background")).toBeNull();
+  expect(ruleBodies(chatCss, ':global(:root[data-theme="light"]) .unread-divider')).toEqual([]);
+
+  const label = ruleBody(chatCss, ".unread-divider span");
+  expect(declaration(label, "background")).toContain("var(--bg-raised)");
+  expect(declaration(label, "background")).toContain("var(--accent)");
+  expect(declaration(label, "color")).toBe("var(--text)");
+});
 
 describe.each(SURFACES)("$name surface", ({ css, background, text }) => {
   for (const accent of ACCENTS) {
@@ -143,6 +159,29 @@ describe("outgoing bubble link", () => {
   }
 });
 
+it("keeps dark outgoing links, timestamps and file sizes readable on the bubble highlight", () => {
+  const tokens = themeTokens(appCss, "dark");
+  const link = outBubbleLink("dark", "glacier");
+  const timestamp = declaration(ruleBody(chatCss, ".message.out .meta"), "color")!;
+  const fileSize = declaration(ruleBody(chatCss, ".message.out .file-size"), "color")!;
+  const gradient = declaration(ruleBody(chatCss, ".message.out:not(.round-bubble)"), "background-image")!;
+  const whiteShare = Number(gradient.match(/rgb\(255 255 255 \/ (\d+)%\)/)![1]) / 100;
+  const bubbles = [
+    ...ACCENTS.map((accent) => resolveColor("var(--bubble-out)", themeTokens(appCss, "dark", accent))),
+    ...["#00ff00", "#ffdb00", "#ff00ff", "#00ffff", "#ffffff"].map((hex) => deriveCustomAccentTokens(hex, "dark").bubbleOut),
+  ];
+
+  for (const bubble of bubbles) {
+    const top = `#${bubble.slice(1).match(/../g)!.map((byte) => {
+      const channel = Number.parseInt(byte, 16);
+      return Math.round(channel + (255 - channel) * whiteShare).toString(16).padStart(2, "0");
+    }).join("")}`;
+    for (const ink of [link, timestamp, fileSize]) {
+      expect(contrastRatio(top, resolveColor(ink, tokens)), `text ${ink} on ${bubble}`).toBeGreaterThanOrEqual(4.5);
+    }
+  }
+});
+
 /**
  * The own-reaction pill on an outgoing bubble flips to a white background;
  * its text is --bubble-out, which is too bright on white in the light theme.
@@ -207,4 +246,33 @@ describe("outgoing bubble meta, size and quote (light)", () => {
       });
     }
   }
+});
+
+describe("active dialog contrast in light palettes and custom accents", () => {
+  const lightActiveBody = ruleBody(
+    dialogListCss,
+    ':global(:root[data-theme="light"]) .dialog.active .preview',
+  );
+  const inkHex = declaration(lightActiveBody, "color")!;
+
+  for (const accent of ACCENTS) {
+    it(`keeps active dialog metadata readable in light theme (${accent})`, () => {
+      const tokens = themeTokens(appCss, "light", accent);
+      const bg = resolveColor("var(--bg-active)", tokens);
+      const ink = resolveColor(inkHex, tokens);
+      expect(contrastRatio(bg, ink)).toBeGreaterThanOrEqual(4.5);
+    });
+  }
+
+  for (const hex of ["#0000ff", "#ffff00", "#00ff00", "#ffffff", "#ff2d55"]) {
+    it(`keeps active dialog readable for custom light accent ${hex}`, () => {
+      const derived = deriveCustomAccentTokens(hex, "light");
+      expect(contrastRatio(derived.bgActive, "#ffffff")).toBeGreaterThanOrEqual(4.5);
+    });
+  }
+
+  it("resets global button accent background on ForumSidebar .topic rows", () => {
+    const topic = ruleBody(forumSidebarCss, ".topic");
+    expect(declaration(topic, "background")).toBe("transparent");
+  });
 });

@@ -70,6 +70,12 @@ impl ScamRegistry {
 
     pub fn import_snapshot(&self, raw_json: &str, now_sec: i64) -> Result<ScamRegistryStatus, UiError> {
         let entries = parse_and_validate_snapshot(raw_json)?;
+        let mut seen = std::collections::HashSet::new();
+        for entry in &entries {
+            if !seen.insert(entry.user_id.as_str()) {
+                return Err(UiError::new("SCAM_REGISTRY_DUPLICATE_ID", "Duplicate userId"));
+            }
+        }
 
         let mut guard = self.lock();
         let conn = self.ensure_conn_locked(&mut guard)?;
@@ -354,27 +360,19 @@ fn validate_evidence_url(raw: &str) -> Result<String, UiError> {
             "evidenceUrl must include a valid host",
         ));
     }
+    let valid_port = |p: &str| {
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n != 0)
+    };
     let valid_host = if let Some(after_open) = authority.strip_prefix('[') {
         if let Some((v6, port_part)) = after_open.split_once(']') {
-            let port_ok = port_part.is_empty()
-                || port_part
-                    .strip_prefix(':')
-                    .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
-            let v6_ok = !v6.is_empty()
-                && v6.contains(':')
-                && v6
-                    .chars()
-                    .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'));
-            v6_ok && port_ok
+            let port_ok = port_part.is_empty() || port_part.strip_prefix(':').is_some_and(valid_port);
+            v6.parse::<std::net::Ipv6Addr>().is_ok() && port_ok
         } else {
             false
         }
     } else {
         let (host, port_ok) = if let Some((h, port)) = authority.split_once(':') {
-            (
-                h,
-                !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()),
-            )
+            (h, valid_port(port))
         } else {
             (authority, true)
         };
@@ -631,6 +629,32 @@ mod tests {
         let found = reg.lookup("12345", 100).unwrap();
         assert!(found.is_some());
         assert!(reg.lock().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_ids_are_rejected_in_both_orders() {
+        let dir = test_dir("duplicate_ids");
+        let registry = ScamRegistry::new(dir.clone());
+        let entry = |expires_at: i64| {
+            serde_json::json!({
+                "userId": "12345",
+                "sourceId": "test",
+                "evidenceUrl": "https://example.org/report",
+                "expiresAt": expires_at
+            })
+        };
+        let active = entry(101);
+        let expired = entry(99);
+        registry
+            .import_snapshot(&serde_json::json!([active]).to_string(), 100)
+            .unwrap();
+
+        for pair in [[&active, &expired], [&expired, &active]] {
+            let snapshot = serde_json::to_string(&pair).unwrap();
+            assert!(registry.import_snapshot(&snapshot, 100).is_err());
+            assert!(registry.lookup("12345", 100).unwrap().is_some());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

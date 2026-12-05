@@ -226,6 +226,10 @@
     outline-offset: 2px;
   }
 
+  :global(:root[data-eco="true"]) .undo-bar {
+    animation: none;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .undo-bar {
       animation: none;

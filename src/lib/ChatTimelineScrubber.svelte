@@ -80,6 +80,18 @@
     dragging = false;
     (event.currentTarget as HTMLElement | null)?.releasePointerCapture?.(event.pointerId);
   }
+
+  function handleKeydown(event: KeyboardEvent) {
+    if (items.length === 0) return;
+    let idx = activeIdx;
+    if (event.key === "ArrowUp") idx = Math.max(0, idx - 1);
+    else if (event.key === "ArrowDown") idx = Math.min(items.length - 1, idx + 1);
+    else if (event.key === "Home") idx = 0;
+    else if (event.key === "End") idx = items.length - 1;
+    else return;
+    event.preventDefault();
+    onscrub(idx);
+  }
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -89,16 +101,20 @@
   class:dragging
   onpointerenter={() => (hovering = true)}
   onpointerleave={() => (hovering = false)}
+  onfocusin={() => (hovering = true)}
+  onfocusout={() => (hovering = false)}
 >
   <div
     class="timeline-rail"
     bind:this={railEl}
     role="slider"
-    tabindex="-1"
+    tabindex="0"
+    aria-orientation="vertical"
     aria-label="Шкала времени чата"
     aria-valuemin={0}
     aria-valuemax={Math.max(0, items.length - 1)}
     aria-valuenow={activeIdx}
+    onkeydown={handleKeydown}
     onpointerdown={handlePointerDown}
     onpointermove={handlePointerMove}
     onpointerup={finishDrag}
@@ -140,31 +156,37 @@
     top: calc(var(--chat-top-inset, 68px) + 12px);
     bottom: calc(var(--chat-bottom-inset, 72px) + 124px);
     width: 24px;
+    min-height: 0;
     z-index: 6;
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 6px;
-    opacity: 0;
-    pointer-events: none;
+    opacity: 0.34;
+    pointer-events: auto;
     transition: opacity 180ms ease;
   }
 
+  .timeline-scrubber:hover,
   .timeline-scrubber.shown {
     opacity: 1;
-    pointer-events: auto;
   }
 
   .timeline-rail {
     position: relative;
     flex: 1;
     width: 14px;
-    min-height: 72px;
+    min-height: 0;
     border-radius: 999px;
     background: rgb(255 255 255 / 7%);
     border: 1px solid color-mix(in srgb, var(--contour-edge) 55%, transparent);
     cursor: ns-resize;
     touch-action: none;
+  }
+
+  .timeline-rail:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .timeline-marker {
@@ -218,7 +240,7 @@
     border-radius: 50%;
     border: 1px solid color-mix(in srgb, var(--contour-edge) 65%, transparent);
     color: var(--text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
     display: inline-flex;
     align-items: center;

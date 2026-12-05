@@ -121,6 +121,13 @@ beforeEach(() => {
     const bytes = new TextEncoder().encode(payload.path ?? "bytes");
     return bytes.buffer;
   });
+  stubCommand("local_media_thumb", (args: unknown[]) => {
+    const payload = (args[0] ?? {}) as { path?: string };
+    const raw = payload.path ?? "";
+    if (raw.endsWith(".mp4")) return null;
+    const base = raw.split(/[\\/]/).pop() || "thumb";
+    return `C:\\Cache\\media\\local-thumbs\\${base}.jpg`;
+  });
 });
 
 afterEach(() => {
@@ -208,6 +215,17 @@ describe("PhotoPickerModal", () => {
     expect(tiles[0].querySelector(".pp-info-pill")?.textContent?.trim()).toContain("JPG");
     expect(document.querySelector(".pp-sel-summary")?.textContent).toContain("Выбрано: 2");
 
+    const readCallsBeforeSubmit = callsOf("read_local_media_bytes");
+    expect(readCallsBeforeSubmit).toHaveLength(0);
+    const thumbCalls = callsOf("local_media_thumb").map((c) => (c.args[0] as { path: string }).path);
+    expect(thumbCalls).toContain("C:\\Users\\Me\\Pictures\\a.jpg");
+    expect(thumbCalls).toContain("C:\\Users\\Me\\Pictures\\b.png");
+    const renderedImgs = [...document.querySelectorAll<HTMLImageElement>(".pp-tile img")];
+    expect(renderedImgs.map((img) => img.getAttribute("src"))).toEqual([
+      "C:\\Cache\\media\\local-thumbs\\a.jpg.jpg",
+      "C:\\Cache\\media\\local-thumbs\\b.png.jpg",
+    ]);
+
     const confirmBtn = document.querySelector<HTMLButtonElement>(".pp-foot-right button.primary")!;
     expect(confirmBtn.textContent?.trim()).toBe("Выбрать (2)");
     await fireEvent.click(confirmBtn);
@@ -268,5 +286,21 @@ describe("PhotoPickerModal", () => {
     await vi.advanceTimersByTimeAsync(1150);
     await settle();
     expect(document.querySelector(".pp-date-pill")).toBeNull();
+  });
+
+  it("falls back to placeholder without retry loop when thumbnail image errors", async () => {
+    mountPicker();
+    await settle();
+
+    const initialThumbCalls = callsOf("local_media_thumb").length;
+    const firstImg = document.querySelector<HTMLImageElement>(".pp-tile img")!;
+    expect(firstImg).not.toBeNull();
+
+    await fireEvent.error(firstImg);
+    await settle();
+
+    expect(document.querySelectorAll(".pp-tile img")).toHaveLength(1);
+    expect(document.querySelectorAll(".pp-image-placeholder")).toHaveLength(1);
+    expect(callsOf("local_media_thumb").length).toBe(initialThumbCalls);
   });
 });

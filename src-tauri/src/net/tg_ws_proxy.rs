@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use aes::Aes256;
 use cipher::{KeyIvInit, StreamCipher};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use ipnet::IpNet;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,8 +30,8 @@ const PROTO_ABRIDGED: u32 = 0xEFEF_EFEF;
 const PROTO_INTERMEDIATE: u32 = 0xEEEE_EEEE;
 const PROTO_PADDED_INTERMEDIATE: u32 = 0xDDDD_DDDD;
 const FRONTING_SNI: &str = "sprinthost.ru";
-const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-const WS_FRONTING_TIMEOUT: Duration = Duration::from_secs(7);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const WS_FRONTING_TIMEOUT: Duration = Duration::from_secs(4);
 const BRIDGE_IO_TIMEOUT: Duration = Duration::from_secs(120);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const DC_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
@@ -89,6 +90,13 @@ pub fn clear_dc_cooldown() {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clear();
+}
+
+fn clear_dc_cooldown_entry(dc: i32, is_media: bool) {
+    dc_cooldown_map()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&(dc, is_media));
 }
 
 fn is_dc_cooled_down(dc: i32, is_media: bool) -> bool {
@@ -176,6 +184,10 @@ fn classify_v4(ip: Ipv4Addr) -> Option<DcTarget> {
         });
     }
 
+    None
+}
+
+fn classify_v4_cidr(ip: Ipv4Addr) -> Option<DcTarget> {
     // Broad Telegram ASN ranges -> heuristic DC mapping when exact IP isn't in static table.
     let tg_cidrs: &[(&str, i32)] = &[
         ("149.154.175.0/24", 1),
@@ -203,6 +215,29 @@ fn classify_v4(ip: Ipv4Addr) -> Option<DcTarget> {
         }
     }
     None
+}
+
+pub(crate) fn resolve_dc(
+    ip: IpAddr,
+    exact: Option<DcTarget>,
+    init_dc: Option<i16>,
+) -> Option<DcTarget> {
+    exact
+        .or_else(|| {
+            let raw = i32::from(init_dc?);
+            let index = raw.abs();
+            let is_test = index >= 10_000;
+            let dc = if is_test { index - 10_000 } else { index };
+            (index <= 10_010 && ((1..=5).contains(&dc) || dc == 203)).then_some(DcTarget {
+                dc,
+                is_media: raw < 0,
+                is_test,
+            })
+        })
+        .or_else(|| match ip {
+            IpAddr::V4(ip) => classify_v4_cidr(ip),
+            IpAddr::V6(_) => None,
+        })
 }
 
 fn classify_v6(ip: Ipv6Addr) -> Option<DcTarget> {
@@ -426,7 +461,10 @@ pub fn build_relay_init(proto_tag: u32, dc_idx: i16) -> ([u8; 64], Aes256Ctr, Ae
     let mut relay_init = [0u8; 64];
     loop {
         rand::fill(&mut relay_init);
-        if relay_init[0] == 0xef || relay_init[4..8] == [0, 0, 0, 0] {
+        if relay_init[0] == 0xef
+            || relay_init[..4] == [0, 0, 0, 0]
+            || relay_init[4..8] == [0, 0, 0, 0]
+        {
             continue;
         }
         let first4 = &relay_init[..4];
@@ -509,32 +547,30 @@ pub async fn handle_tunnel(
     for i in 0..48 {
         rev[i] = handshake[8 + 47 - i];
     }
-    let clt_enc = Aes256Ctr::new_from_slices(&rev[..32], &rev[32..]).expect("aes-ctr");
+    let mut clt_enc = Aes256Ctr::new_from_slices(&rev[..32], &rev[32..]).expect("aes-ctr");
 
     let custom_map = parse_dc_map(&dc_map_raw);
-    let mut dc_info = classify_telegram_ip(target_addr.ip(), &custom_map);
-
-    // If the client already embedded a valid DC index at [60..62], honor it when IP lookup missed.
-    if dc_info.is_none() && matches!(proto_tag, PROTO_ABRIDGED | PROTO_INTERMEDIATE | PROTO_PADDED_INTERMEDIATE) {
-        let raw_dc = i16::from_le_bytes([decrypted[60], decrypted[61]]) as i32;
-        if raw_dc != 0 && raw_dc.abs() <= 10_010 {
-            let is_media = raw_dc < 0;
-            let mut dc = raw_dc.abs();
-            let is_test = dc >= 10_000;
-            if is_test {
-                dc -= 10_000;
-            }
-            if (1..=5).contains(&dc) || dc == 203 {
-                dc_info = Some(DcTarget {
-                    dc,
-                    is_media,
-                    is_test,
-                });
-            }
-        }
-    }
+    let ip = target_addr.ip();
+    let is_mtproto_obfuscated = matches!(
+        proto_tag,
+        PROTO_ABRIDGED | PROTO_INTERMEDIATE | PROTO_PADDED_INTERMEDIATE
+    );
+    let init_dc = is_mtproto_obfuscated.then(|| i16::from_le_bytes([decrypted[60], decrypted[61]]));
+    let dc_info = resolve_dc(ip, classify_telegram_ip(ip, &custom_map), init_dc);
 
     let Some(target) = dc_info else {
+        if is_mtproto_obfuscated {
+            NetLog::global().record(
+                "ws",
+                "WS-UNCLASSIFIED",
+                &target_addr.to_string(),
+                None,
+                0,
+                false,
+                "unclassified Telegram DC in WS mode; blocked direct passthrough",
+            );
+            return;
+        }
         // Non-Telegram traffic or plain non-obfuscated transport: pass through directly.
         if let Ok(mut remote) = TcpStream::connect(target_addr).await {
             let _ = remote.write_all(&handshake).await;
@@ -546,7 +582,7 @@ pub async fn handle_tunnel(
     LAST_DC.store(target.dc as i64, Ordering::Relaxed);
     let abs_dc = if target.is_test { target.dc + 10_000 } else { target.dc } as i16;
     let dc_idx = if target.is_media { -abs_dc } else { abs_dc };
-    let (relay_init, tg_enc, tg_dec) = build_relay_init(proto_tag, dc_idx);
+    let (relay_init, mut tg_enc, mut tg_dec) = build_relay_init(proto_tag, dc_idx);
 
     if !is_dc_cooled_down(target.dc, target.is_media) {
         match connect_ws_upstream(
@@ -562,8 +598,21 @@ pub async fn handle_tunnel(
                 if ws.send_binary(&relay_init).await.is_ok() {
                     WS_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
                     let splitter = MsgSplitter::new(&relay_init, proto_tag);
-                    bridge_ws(client, ws, splitter, clt_dec, clt_enc, tg_enc, tg_dec).await;
-                    return;
+                    let (bytes_up, bytes_down) = bridge_ws(
+                        &mut client,
+                        ws,
+                        splitter,
+                        &mut clt_dec,
+                        &mut clt_enc,
+                        &mut tg_enc,
+                        &mut tg_dec,
+                        target.dc,
+                        target.is_media,
+                    )
+                    .await;
+                    if bytes_up > 0 || bytes_down > 0 {
+                        return;
+                    }
                 }
                 mark_dc_failed(target.dc, target.is_media);
             }
@@ -591,10 +640,21 @@ pub async fn handle_tunnel(
         .map(|ip| SocketAddr::new(ip, 443))
         .unwrap_or(target_addr);
 
-    if let Ok(Ok(mut remote)) =
-        tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(fb_addr)).await
-    {
-        if remote.write_all(&relay_init).await.is_ok() {
+    match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(fb_addr)).await {
+        Ok(Ok(mut remote)) => {
+            let (fb_init, fb_enc, fb_dec) = build_relay_init(proto_tag, dc_idx);
+            if let Err(err) = remote.write_all(&fb_init).await {
+                NetLog::global().record(
+                    "ws",
+                    "TCP-FB",
+                    &fb_addr.to_string(),
+                    None,
+                    0,
+                    false,
+                    &format!("DC{} TCP fallback write failed: {err}", target.dc),
+                );
+                return;
+            }
             TCP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
             NetLog::global().record(
                 "ws",
@@ -605,9 +665,46 @@ pub async fn handle_tunnel(
                 true,
                 &format!("DC{} TCP fallback", target.dc),
             );
-            bridge_tcp(client, remote, clt_dec, clt_enc, tg_enc, tg_dec).await;
+            bridge_tcp(client, remote, clt_dec, clt_enc, fb_enc, fb_dec).await;
+        }
+        Ok(Err(err)) => {
+            NetLog::global().record(
+                "ws",
+                "TCP-FB",
+                &fb_addr.to_string(),
+                None,
+                0,
+                false,
+                &format!("DC{} TCP fallback connect failed: {err}", target.dc),
+            );
+        }
+        Err(_) => {
+            NetLog::global().record(
+                "ws",
+                "TCP-FB",
+                &fb_addr.to_string(),
+                None,
+                0,
+                false,
+                &format!("DC{} TCP fallback connect timeout", target.dc),
+            );
         }
     }
+}
+
+pub fn select_ws_race_candidates(
+    candidates: Vec<IpAddr>,
+    fallback_ip: &str,
+) -> Vec<IpAddr> {
+    let Ok(fb) = fallback_ip.parse::<IpAddr>() else {
+        return candidates.into_iter().take(3).collect();
+    };
+    candidates
+        .into_iter()
+        .filter(|ip| *ip != fb)
+        .take(3)
+        .chain(std::iter::once(fb))
+        .collect()
 }
 
 pub fn build_ws_candidates(resolved: Vec<IpAddr>, fallback_ip: &str) -> Vec<IpAddr> {
@@ -642,16 +739,28 @@ async fn connect_ws_upstream(
         let start = Instant::now();
         // Prefer IP-literal DoH so WS-bypass connects cleanly even when system DNS is blocked,
         // filtering poisoned bogon IPs and appending the hardcoded/custom DC IP fallback.
-        let resolved = doh::resolve_host_prefer_doh(domain, doh_provider, custom_doh_url, ip_strategy)
-            .await
-            .unwrap_or_default();
-        let candidates = build_ws_candidates(resolved, &fallback_ip);
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(3),
+            doh::resolve_host_prefer_doh(domain, doh_provider, custom_doh_url, ip_strategy),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+        let candidates =
+            select_ws_race_candidates(build_ws_candidates(resolved, &fallback_ip), &fallback_ip);
 
+        // Race up to 3 candidate IPs concurrently so a single dead IP never stalls 4s * N.
+        let mut race = FuturesUnordered::new();
         for ip in candidates {
-            let addr = SocketAddr::new(ip, 443);
-            if let Ok(Ok(tcp)) = tokio::time::timeout(WS_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            race.push(async move {
+                let addr = SocketAddr::new(ip, 443);
+                let tcp = tokio::time::timeout(WS_CONNECT_TIMEOUT, TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| format!("WS TCP timeout ({ip})"))?
+                    .map_err(|e| format!("WS TCP failed ({ip}): {e}"))?;
                 let _ = tcp.set_nodelay(true);
-                match RawWebSocket::connect_tls(
+                RawWebSocket::connect_tls(
                     tcp,
                     domain,
                     domain,
@@ -662,25 +771,28 @@ async fn connect_ws_upstream(
                     WS_CONNECT_TIMEOUT,
                 )
                 .await
-                {
-                    Ok(ws) => {
-                        NetLog::global().record(
-                            "ws",
-                            "WSS",
-                            &format!("wss://{domain}{path} ({ip})"),
-                            Some(101),
-                            start.elapsed().as_millis() as u32,
-                            true,
-                            &format!("DC{}{}", target.dc, if target.is_media { "m" } else { "" }),
-                        );
-                        return Ok(ws);
-                    }
-                    Err(err) => last_err = err,
+                .map(|ws| (ip, ws))
+            });
+        }
+        while let Some(res) = race.next().await {
+            match res {
+                Ok((ip, ws)) => {
+                    NetLog::global().record(
+                        "ws",
+                        "WSS",
+                        &format!("wss://{domain}{path} ({ip})"),
+                        Some(101),
+                        start.elapsed().as_millis() as u32,
+                        true,
+                        &format!("DC{}{}", target.dc, if target.is_media { "m" } else { "" }),
+                    );
+                    return Ok(ws);
                 }
+                Err(err) => last_err = err,
             }
         }
 
-        // Fronting attempt (`sprinthost.ru` SNI against Telegram DC IP, checking CA chain only).
+        // Fronting attempt (`sprinthost.ru` SNI against Telegram DC IP; `FrontingVerifier` validates Telegram cert SANs).
         if let Ok(fb_ip) = fallback_ip.parse::<IpAddr>() {
             let addr = SocketAddr::new(fb_ip, 443);
             if let Ok(Ok(tcp)) =
@@ -720,17 +832,21 @@ async fn connect_ws_upstream(
 }
 
 async fn bridge_ws(
-    client: TcpStream,
+    client: &mut TcpStream,
     ws: RawWebSocket,
     mut splitter: MsgSplitter,
-    mut clt_dec: Aes256Ctr,
-    mut clt_enc: Aes256Ctr,
-    mut tg_enc: Aes256Ctr,
-    mut tg_dec: Aes256Ctr,
-) {
-    let (mut c_read, mut c_write) = tokio::io::split(client);
+    clt_dec: &mut Aes256Ctr,
+    clt_enc: &mut Aes256Ctr,
+    tg_enc: &mut Aes256Ctr,
+    tg_dec: &mut Aes256Ctr,
+    dc: i32,
+    is_media: bool,
+) -> (u64, u64) {
+    let (mut c_read, mut c_write) = client.split();
     let last_active = std::sync::Mutex::new(Instant::now());
     let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
+    let session_bytes_up = AtomicU64::new(0);
+    let session_bytes_down = AtomicU64::new(0);
 
     let ping = async {
         let mut interval = tokio::time::interval(PING_INTERVAL);
@@ -747,20 +863,24 @@ async fn bridge_ws(
         }
     };
 
+    let progress = tokio::sync::Notify::new();
+    let idle = bridge_idle(&progress);
     let up = async {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let n = match tokio::time::timeout(BRIDGE_IO_TIMEOUT, c_read.read(&mut buf)).await {
-                Ok(Ok(0)) => {
+            let n = match c_read.read(&mut buf).await {
+                Ok(0) => {
                     let tail = splitter.flush();
                     if !tail.is_empty() {
                         let _ = ws.send_batch_binary(&tail).await;
                     }
                     break;
                 }
-                Ok(Ok(n)) => n,
-                _ => break,
+                Ok(n) => n,
+                Err(_) => break,
             };
+            progress.notify_one();
+            session_bytes_up.fetch_add(n as u64, Ordering::Relaxed);
             BYTES_UP.fetch_add(n as u64, Ordering::Relaxed);
             *last_active.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
             watchdog
@@ -779,9 +899,15 @@ async fn bridge_ws(
 
     let down = async {
         loop {
-            let Ok(mut data) = ws.recv(BRIDGE_IO_TIMEOUT).await else {
+            let Ok(mut data) = ws.recv(Duration::from_secs(86_400)).await else {
                 break;
             };
+            if !data.is_empty() {
+                progress.notify_one();
+                if session_bytes_down.fetch_add(data.len() as u64, Ordering::Relaxed) == 0 {
+                    clear_dc_cooldown_entry(dc, is_media);
+                }
+            }
             BYTES_DOWN.fetch_add(data.len() as u64, Ordering::Relaxed);
             *last_active.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
             watchdog
@@ -806,12 +932,14 @@ async fn bridge_ws(
                 let g = watchdog.lock().unwrap_or_else(|p| p.into_inner());
                 (g.is_stalled(now), g.bytes_down)
             };
+            if down_bytes > 0 {
+                // Telegram already replied on this WS tunnel; disarm early-stall
+                // guard so fire-and-forget msgs_ack / long-poll frames never trip it.
+                std::future::pending::<()>().await;
+            }
             if stalled {
                 record_stall("tg-ws-proxy", "kws.web.telegram.org", down_bytes);
                 break;
-            }
-            if down_bytes >= EARLY_WINDOW_BYTES {
-                std::future::pending::<()>().await;
             }
         }
     };
@@ -820,9 +948,21 @@ async fn bridge_ws(
         _ = up => {},
         _ = down => {},
         _ = ping => {},
+        _ = idle => {},
         _ = stall_guard => {},
     }
     ws.close().await;
+    (
+        session_bytes_up.load(Ordering::Relaxed),
+        session_bytes_down.load(Ordering::Relaxed),
+    )
+}
+
+async fn bridge_idle(progress: &tokio::sync::Notify) {
+    while tokio::time::timeout(BRIDGE_IO_TIMEOUT, progress.notified())
+        .await
+        .is_ok()
+    {}
 }
 
 async fn bridge_tcp(
@@ -837,15 +977,18 @@ async fn bridge_tcp(
     let (mut r_read, mut r_write) = tokio::io::split(remote);
     let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
 
+    let progress = tokio::sync::Notify::new();
+    let idle = bridge_idle(&progress);
     let up = async {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let Ok(Ok(n)) = tokio::time::timeout(BRIDGE_IO_TIMEOUT, c_read.read(&mut buf)).await else {
+            let Ok(n) = c_read.read(&mut buf).await else {
                 break;
             };
             if n == 0 {
                 break;
             }
+            progress.notify_one();
             let chunk = &mut buf[..n];
             BYTES_UP.fetch_add(n as u64, Ordering::Relaxed);
             watchdog
@@ -863,12 +1006,13 @@ async fn bridge_tcp(
     let down = async {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let Ok(Ok(n)) = tokio::time::timeout(BRIDGE_IO_TIMEOUT, r_read.read(&mut buf)).await else {
+            let Ok(n) = r_read.read(&mut buf).await else {
                 break;
             };
             if n == 0 {
                 break;
             }
+            progress.notify_one();
             let chunk = &mut buf[..n];
             BYTES_DOWN.fetch_add(n as u64, Ordering::Relaxed);
             watchdog
@@ -906,6 +1050,7 @@ async fn bridge_tcp(
     tokio::select! {
         _ = up => {},
         _ = down => {},
+        _ = idle => {},
         _ = stall_guard => {},
     }
 }
@@ -913,6 +1058,71 @@ async fn bridge_tcp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dc_precedence_is_exact_then_valid_hint_then_cidr() {
+        let ip = IpAddr::V4(Ipv4Addr::new(149, 154, 160, 254));
+        let map = parse_dc_map("");
+        let resolve = |hint| {
+            let target = resolve_dc(ip, classify_telegram_ip(ip, &map), hint).unwrap();
+            (target.dc, target.is_media, target.is_test)
+        };
+
+        assert_eq!(resolve(Some(-10_004)), (4, true, true));
+        assert_eq!(resolve(Some(i16::MIN)), (2, false, false));
+        assert_eq!(resolve(None), (2, false, false));
+
+        let exact = DcTarget {
+            dc: 1,
+            is_media: false,
+            is_test: false,
+        };
+        let target = resolve_dc(ip, Some(exact), Some(-10_004)).unwrap();
+        assert_eq!(
+            (target.dc, target.is_media, target.is_test),
+            (1, false, false)
+        );
+    }
+
+    #[test]
+    fn ws_race_candidates_always_include_fallback_with_3_plus_doh_ips() {
+        let fb: IpAddr = "149.154.167.220".parse().unwrap();
+        let resolved: Vec<IpAddr> = vec![
+            "1.1.1.1".parse().unwrap(),
+            "1.0.0.1".parse().unwrap(),
+            "8.8.8.8".parse().unwrap(),
+            "8.8.4.4".parse().unwrap(),
+        ];
+        let candidates = build_ws_candidates(resolved, "149.154.167.220");
+        assert_eq!(
+            select_ws_race_candidates(candidates, "149.154.167.220"),
+            vec![
+                "1.1.1.1".parse::<IpAddr>().unwrap(),
+                "1.0.0.1".parse::<IpAddr>().unwrap(),
+                "8.8.8.8".parse::<IpAddr>().unwrap(),
+                fb,
+            ]
+        );
+    }
+
+    #[test]
+    fn ws_race_candidates_do_not_duplicate_fallback() {
+        let fb: IpAddr = "149.154.167.220".parse().unwrap();
+        let resolved: Vec<IpAddr> = vec![
+            fb,
+            "1.1.1.1".parse().unwrap(),
+            "1.0.0.1".parse().unwrap(),
+        ];
+        let candidates = build_ws_candidates(resolved, "149.154.167.220");
+        assert_eq!(
+            select_ws_race_candidates(candidates, "149.154.167.220"),
+            vec![
+                "1.1.1.1".parse::<IpAddr>().unwrap(),
+                "1.0.0.1".parse::<IpAddr>().unwrap(),
+                fb,
+            ]
+        );
+    }
 
     #[test]
     fn classifies_telegram_dc_ips_and_custom_overrides() {
@@ -953,15 +1163,30 @@ mod tests {
 
     #[test]
     fn relay_init_encodes_proto_and_dc_cleanly() {
-        let (init, _enc, _dec) = build_relay_init(PROTO_INTERMEDIATE, -2);
-        let mut dec_check = Aes256Ctr::new_from_slices(&init[8..40], &init[40..56]).unwrap();
-        let mut copy = init;
-        dec_check.apply_keystream(&mut copy);
-        assert_eq!(
-            u32::from_le_bytes([copy[56], copy[57], copy[58], copy[59]]),
-            PROTO_INTERMEDIATE
-        );
-        assert_eq!(i16::from_le_bytes([copy[60], copy[61]]), -2);
+        for _ in 0..128 {
+            let (init, _enc, _dec) = build_relay_init(PROTO_INTERMEDIATE, -2);
+            assert_ne!(init[0], 0xef);
+            assert_ne!(&init[..4], &[0, 0, 0, 0]);
+            assert_ne!(&init[4..8], &[0, 0, 0, 0]);
+            assert!(!matches!(
+                &init[..4],
+                b"HEAD"
+                    | b"POST"
+                    | b"GET "
+                    | b"OPTI"
+                    | [0x16, 0x03, 0x01, 0x02]
+                    | [0xdd, 0xdd, 0xdd, 0xdd]
+                    | [0xee, 0xee, 0xee, 0xee]
+            ));
+            let mut dec_check = Aes256Ctr::new_from_slices(&init[8..40], &init[40..56]).unwrap();
+            let mut copy = init;
+            dec_check.apply_keystream(&mut copy);
+            assert_eq!(
+                u32::from_le_bytes([copy[56], copy[57], copy[58], copy[59]]),
+                PROTO_INTERMEDIATE
+            );
+            assert_eq!(i16::from_le_bytes([copy[60], copy[61]]), -2);
+        }
     }
 
     #[test]

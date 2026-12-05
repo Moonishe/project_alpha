@@ -68,4 +68,12 @@ describe("settingsPresets & Saved Messages backup", () => {
     settings.pluginBlockedHashes = Array.from({ length: 100 }, (_, i) => `${"a".repeat(56)}${String(i).padStart(8, "0")}`);
     expect(() => buildSavedMessagesBackupPayload("Overflow")).toThrow(/4096/);
   });
+
+  it("migrates legacy presets once and removes the shared key so other slots do not inherit them", () => {
+    const legacy = [{ id: "old-1", name: "Старый", createdAt: 1, json: "{}" }];
+    localStorage.setItem("kyus.settings.presets", JSON.stringify(legacy));
+    expect(listSettingsPresets("slot-a").map((p) => p.name)).toEqual(["Старый"]);
+    expect(localStorage.getItem("kyus.settings.presets")).toBeNull();
+    expect(listSettingsPresets("slot-b")).toEqual([]);
+  });
 });

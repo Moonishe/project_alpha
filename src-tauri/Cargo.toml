@@ -68,6 +68,7 @@ ogg = "0.9"
 # SVG renderer only — the default `image` feature pulls the whole image crate
 # into a size-first binary for a renderer we never use.
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 base64 = "0.22"
 # Structured logging: stderr plus a daily-rotated file, so a tray-only
 # install still leaves a trace when something goes wrong. The appender's
@@ -116,7 +117,7 @@ tauri-plugin-single-instance = "2"
 # WKWebView hands macOS voice recordings over as mp4/aac; features are
 # additive to the base diet above.
 [target.'cfg(target_os = "macos")'.dependencies]
-symphonia = { version = "0.5", features = ["isomp4", "aac"] }
+symphonia = { version = "0.5", default-features = false, features = ["isomp4", "aac"] }
 
 # Size first: the whole point of the project is a small footprint.
 # See https://tauri.app/concept/size/#cargo-configuration

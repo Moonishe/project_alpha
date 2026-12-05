@@ -16,8 +16,16 @@ export function savedTheme(): Theme {
 }
 
 export function applyTheme(theme: Theme) {
-  document.documentElement.dataset.theme = theme;
+  const root = document.documentElement;
+  const switching = Boolean(root.dataset.theme && root.dataset.theme !== theme);
+  if (switching) root.dataset.themeSwitch = "";
+  root.dataset.theme = theme;
   applyVisualSettings();
+  if (switching) {
+    // Apply the new palette before restoring transitions for accent changes.
+    getComputedStyle(root).getPropertyValue("--bubble-out");
+    delete root.dataset.themeSwitch;
+  }
   try {
     localStorage.setItem(KEY, theme);
   } catch {

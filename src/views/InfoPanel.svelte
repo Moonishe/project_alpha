@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { cleanUrlForOpen } from "../lib/urlCleaner";
   import {
     accountJobIsCurrent,
@@ -312,7 +312,16 @@
     membersError = "";
     technicalOpen = false;
     signedGiftOpen = false;
+    copied = false;
+    if (copiedTimer) {
+      clearTimeout(copiedTimer);
+      copiedTimer = null;
+    }
     copiedField = null;
+    if (copiedFieldTimer) {
+      clearTimeout(copiedFieldTimer);
+      copiedFieldTimer = null;
+    }
     linkOpenSeq += 1;
     linkConfirmReturn = null;
     resolvePendingLinkConfirm(false);
@@ -473,9 +482,10 @@
 
   function birthdayText(value: string): string {
     const [day, month, year] = value.split(".");
+    const d = Number(day);
     const name = MONTHS[Number(month) - 1];
-    if (!name) return value;
-    return year ? `${Number(day)} ${name} ${year}` : `${Number(day)} ${name}`;
+    if (!name || !Number.isFinite(d) || d <= 0) return value;
+    return year ? `${d} ${name} ${year}` : `${d} ${name}`;
   }
 
   const tabs = $derived.by(() => {
@@ -585,16 +595,21 @@
   let copiedField = $state<string | null>(null);
   let copiedFieldTimer: ReturnType<typeof setTimeout> | null = null;
 
+  let infoAlive = true;
   // A cleared timer must not fire after the panel closes (or the peer changes).
   $effect(() => () => {
+    infoAlive = false;
     if (copiedTimer) clearTimeout(copiedTimer);
     if (copiedFieldTimer) clearTimeout(copiedFieldTimer);
   });
 
   async function copyLink() {
     if (!shareLink) return;
+    const gen = generation;
+    const id = peerId;
     try {
       await navigator.clipboard.writeText(shareLink);
+      if (!infoAlive || gen !== generation || id !== peerId) return;
       copied = true;
       if (copiedTimer) clearTimeout(copiedTimer);
       copiedTimer = setTimeout(() => {
@@ -611,7 +626,7 @@
     const id = peerId;
     try {
       await navigator.clipboard.writeText(value);
-      if (gen !== generation || id !== peerId) return;
+      if (!infoAlive || gen !== generation || id !== peerId) return;
       copiedField = label;
       if (copiedFieldTimer) clearTimeout(copiedFieldTimer);
       copiedFieldTimer = setTimeout(() => {
@@ -882,6 +897,8 @@
       event.preventDefault();
       event.stopImmediatePropagation();
       viewer = null;
+    } else if (overlayAboveDrawerOpen(panelEl)) {
+      return;
     } else if (!docked) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -896,8 +913,11 @@
   function sidewaysWheel(strip: HTMLElement) {
     const onwheel = (event: WheelEvent) => {
       if (strip.scrollWidth <= strip.clientWidth || event.deltaX !== 0) return;
+      const max = strip.scrollWidth - strip.clientWidth;
+      const next = Math.max(0, Math.min(max, strip.scrollLeft + event.deltaY));
+      if (Math.abs(next - strip.scrollLeft) < 0.5) return;
       event.preventDefault();
-      strip.scrollLeft += event.deltaY;
+      strip.scrollLeft = next;
     };
     strip.addEventListener("wheel", onwheel, { passive: false });
     return () => strip.removeEventListener("wheel", onwheel);
@@ -914,10 +934,11 @@
     }
     const spring = createPillSpring(strip, pill, "x");
     pillSpring = spring;
-    lastPillActive = active;
+    const initialActive = untrack(() => active);
+    lastPillActive = initialActive;
 
-    const syncImmediate = () => {
-      spring.sync(active ? strip.querySelector<HTMLElement>('[role="tab"].on') : null, true);
+    const syncImmediate = (currentActive = untrack(() => active)) => {
+      spring.sync(currentActive ? strip.querySelector<HTMLElement>('[role="tab"].on') : null, true);
     };
 
     let roRaf = 0;
@@ -934,7 +955,7 @@
       scheduleSync();
     };
 
-    syncImmediate();
+    syncImmediate(initialActive);
 
     const observer = new ResizeObserver(scheduleSync);
     observer.observe(strip);
@@ -1482,13 +1503,36 @@
     <div class="stage" onclick={(event) => event.stopPropagation()}>
       {#if viewerVideo && full}
         <!-- svelte-ignore a11y_media_has_caption -->
-        <video src={full} controls autoplay use:videoLifecycle></video>
+        <video
+          src={full}
+          controls
+          controlsList={viewer.exportProtected ? "nodownload" : undefined}
+          disablePictureInPicture={viewer.exportProtected ? true : undefined}
+          autoplay
+          use:videoLifecycle
+          oncontextmenu={(e) => { if (viewer?.exportProtected) e.preventDefault(); }}
+          ondragstart={(e) => { if (viewer?.exportProtected) e.preventDefault(); }}
+        ></video>
       {:else if full && !viewerVideo}
-        <img src={full} alt="" decoding="async" />
+        <img
+          src={full}
+          alt=""
+          decoding="async"
+          draggable={viewer.exportProtected ? false : undefined}
+          oncontextmenu={(e) => { if (viewer?.exportProtected) e.preventDefault(); }}
+          ondragstart={(e) => { if (viewer?.exportProtected) e.preventDefault(); }}
+        />
       {:else if viewer.playable && !viewerError}
         <Progress done={viewerBytes} total={viewer.fileSize} size={84} />
       {:else if thumb}
-        <img src={thumb} alt="" decoding="async" />
+        <img
+          src={thumb}
+          alt=""
+          decoding="async"
+          draggable={viewer.exportProtected ? false : undefined}
+          oncontextmenu={(e) => { if (viewer?.exportProtected) e.preventDefault(); }}
+          ondragstart={(e) => { if (viewer?.exportProtected) e.preventDefault(); }}
+        />
       {:else if !viewerError}
         <Progress size={84} />
       {/if}
@@ -1562,6 +1606,7 @@
     display: flex;
     flex-direction: column;
     overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .panel > * {
@@ -1623,12 +1668,34 @@
   }
 
   header {
+    position: sticky;
+    top: 0;
+    z-index: 4;
     display: flex;
     align-items: center;
     gap: 8px;
     min-height: 52px;
     padding: 8px 8px 8px 16px;
     font-weight: 600;
+    background: var(--glass-bg-elevated, var(--bg-raised));
+    backdrop-filter: blur(var(--glass-blur, 16px));
+    -webkit-backdrop-filter: blur(var(--glass-blur, 16px));
+  }
+
+  .panel.docked header,
+  :global(:root[data-eco="true"]) header,
+  :global(:root[data-hq="false"]) header {
+    background: var(--glass-panel-solid, var(--bg-raised));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    header {
+      background: var(--glass-panel-solid, var(--bg-raised));
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
   }
 
   header .sheet-close-btn {
@@ -1930,6 +1997,7 @@
     gap: 4px;
     max-height: 260px;
     overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .member-row-btn {
@@ -1987,7 +2055,11 @@
     padding: 6px 12px;
     overflow-x: auto;
     border-bottom: 1px solid var(--contour-edge);
-    scrollbar-width: thin;
+    scrollbar-width: none;
+  }
+
+  .tabs::-webkit-scrollbar {
+    display: none;
   }
 
   .tab-pill {
@@ -2230,6 +2302,7 @@
     width: min(420px, 100%);
     max-height: calc(100dvh - 32px);
     overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 12px;
