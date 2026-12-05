@@ -11,7 +11,7 @@ export function glassShine(node: HTMLElement): { destroy(): void } {
   function enabled(): boolean {
     if (typeof document === "undefined") return false;
     const ds = document.documentElement.dataset;
-    if (ds.touchShine !== "on" || ds.eco === "true") return false;
+    if (ds.touchShine !== "on" || ds.eco === "true" || ds.bgIdle === "true") return false;
     if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
       try {
         if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return false;
@@ -29,7 +29,10 @@ export function glassShine(node: HTMLElement): { destroy(): void } {
       return;
     }
     const rect = node.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+    if (rect.width <= 0 || rect.height <= 0) {
+      delete node.dataset.shining;
+      return;
+    }
     node.style.setProperty("--shine-x", `${(lastX - rect.left).toFixed(1)}px`);
     node.style.setProperty("--shine-y", `${(lastY - rect.top).toFixed(1)}px`);
     node.dataset.shining = "true";

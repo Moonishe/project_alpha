@@ -198,10 +198,12 @@
         continue;
       }
       activeHeavyJobs += 1;
-      void next.execute().finally(() => {
-        activeHeavyJobs -= 1;
-        pumpHeavyQueue();
-      });
+      void next.execute()
+        .catch(() => {})
+        .finally(() => {
+          activeHeavyJobs -= 1;
+          pumpHeavyQueue();
+        });
     }
   }
 
@@ -604,7 +606,7 @@
           total += res.compressedBytes;
         }
         if (!isStale()) estimatedCompressedBytes = total;
-      })();
+      })().catch(() => {});
     }, 120);
     return () => {
       cancelled = true;
@@ -768,6 +770,8 @@
       );
       if (unmounted) return;
       onsend(processed, caption, sendAsPhoto);
+    } catch (err) {
+      console.warn("SendFiles reencode failed:", err);
     } finally {
       encoding = false;
     }
@@ -1125,6 +1129,12 @@
     pointer-events: none;
   }
 
+  .item:not(.photo) .item-pills {
+    position: static;
+    flex: none;
+    align-self: center;
+  }
+
   .item-pill {
     background: rgb(10 14 22 / 78%);
     color: #f4f7fb;
@@ -1435,6 +1445,10 @@
 
   .caption-counter.near {
     color: #f59e0b;
+  }
+
+  :global(:root[data-theme="light"]) .caption-counter.near {
+    color: #b45309;
   }
 
   .caption-counter.danger {

@@ -155,18 +155,25 @@
     void loadSecurity();
   });
 
+  let profileSeq = 0;
+
   async function saveProfile(nextProfile: AccountPrivacyProfile, rollback?: AccountPrivacyProfile) {
     if (!selectedSlot || profileBusy) return;
+    const reqSlot = selectedSlot;
+    const seq = ++profileSeq;
     profileBusy = true;
     profileError = "";
     try {
-      const updated = await api.setAccountPrivacy(selectedSlot, nextProfile);
+      const updated = await api.setAccountPrivacy(reqSlot, nextProfile);
+      if (selectedSlot !== reqSlot || seq !== profileSeq) return;
       onprivacyUpdated?.(updated);
     } catch (err) {
-      if (rollback) profileDraft = rollback;
-      profileError = describeError(err);
+      if (selectedSlot === reqSlot && seq === profileSeq) {
+        if (rollback) profileDraft = rollback;
+        profileError = describeError(err);
+      }
     } finally {
-      profileBusy = false;
+      if (seq === profileSeq) profileBusy = false;
     }
   }
 
@@ -215,12 +222,16 @@
 
   async function handleSetPanicPin(clear = false) {
     if (secBusy) return;
+    if (secStatus?.hasPin && currentPinInput.trim().length < 4) {
+      secError = "Введите текущий PIN для изменения Panic PIN";
+      return;
+    }
     secBusy = true;
     secError = "";
     secNotice = "";
     try {
       const next = await api.securitySetPanicPin(
-        secStatus?.hasPin ? currentPinInput || null : null,
+        secStatus?.hasPin ? currentPinInput.trim() : null,
         clear ? null : panicPinInput.trim(),
       );
       commitSecurityStatus(next);
@@ -329,7 +340,7 @@
   }
 
   const canManageHidden = $derived(
-    !secStatus?.hasPin || secStatus.revealed || !secStatus.hideSettingsWhenMasked,
+    secStatus !== null && (!secStatus.hasPin || secStatus.revealed || !secStatus.hideSettingsWhenMasked),
   );
   const spoilerCount = $derived.by(() => {
     const set = new Set<number>([
@@ -354,7 +365,7 @@
         </span>
       </div>
       <div class="sec-inline">
-        <select class="os-select" bind:value={selectedSlot} aria-label="Выбор аккаунта для Ghost-профиля">
+        <select class="os-select" bind:value={selectedSlot} disabled={profileBusy} aria-label="Выбор аккаунта для Ghost-профиля">
           {#each availableSlots as item (item.slot)}
             <option value={item.slot}>{item.label}</option>
           {/each}
@@ -535,11 +546,11 @@
           bind:value={panicPinInput}
           placeholder="Выйти из скрытых и перейти в safe слот"
         />
-        <button type="button" class="ghost" disabled={secBusy || panicPinInput.trim().length < 4} onclick={() => handleSetPanicPin(false)}>
+        <button type="button" class="ghost" disabled={secBusy || panicPinInput.trim().length < 4 || (Boolean(secStatus?.hasPin) && currentPinInput.trim().length < 4)} onclick={() => handleSetPanicPin(false)}>
           Задать
         </button>
         {#if secStatus?.hasPanicPin}
-          <button type="button" class="ghost danger" disabled={secBusy} onclick={() => handleSetPanicPin(true)}>
+          <button type="button" class="ghost danger" disabled={secBusy || (Boolean(secStatus?.hasPin) && currentPinInput.trim().length < 4)} onclick={() => handleSetPanicPin(true)}>
             Сброс
           </button>
         {/if}

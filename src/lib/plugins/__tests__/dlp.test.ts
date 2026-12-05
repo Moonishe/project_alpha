@@ -63,4 +63,21 @@ describe("plugin DLP secret, phone & login-code protection", () => {
     const findings = scanPluginDlp(padded);
     expect(findings.some((f) => f.kind === "api_key")).toBe(true);
   });
+
+  it("detects long secrets straddling a 32 KB chunk boundary", () => {
+    const straddling = " ".repeat(32_700) + "sk-" + "a".repeat(300);
+    const findings = scanPluginDlp(straddling);
+    expect(findings.some((f) => f.kind === "api_key")).toBe(true);
+  });
+
+  it("detects whitespace-padded 5-digit login codes and denies pending prompts when handler unregisters", async () => {
+    const paddedCode = " ".repeat(80) + "54321" + " ".repeat(80);
+    expect(scanPluginDlp(paddedCode).some((f) => f.kind === "telegram_code")).toBe(true);
+
+    registerPluginDlpHandler(() => new Promise(() => {}));
+    const pending = checkPluginOutboundDlp("p1", "P1", "sendMessage", "Код входа: 54321");
+    registerPluginDlpHandler(null);
+    const settled = await pending;
+    expect(settled.decision).toBe("deny");
+  });
 });

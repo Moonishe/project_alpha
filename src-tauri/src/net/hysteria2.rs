@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::QuicClientConfig;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -18,10 +19,24 @@ use crate::net_log::NetLog;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HY2_TCP_REQ_ID: u64 = 0x401;
 
-type PoolKey = (String, String, u16, String, bool);
-static HY2_POOL: OnceLock<Mutex<HashMap<PoolKey, quinn::Connection>>> = OnceLock::new();
+type PoolKey = (String, String, u16, String, bool, [u8; 32], String);
 
-fn pool() -> &'static Mutex<HashMap<PoolKey, quinn::Connection>> {
+struct PooledConnection {
+    conn: quinn::Connection,
+    _ctrl: quinn::SendStream,
+}
+
+impl std::ops::Deref for PooledConnection {
+    type Target = quinn::Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+static HY2_POOL: OnceLock<Mutex<HashMap<PoolKey, Arc<PooledConnection>>>> = OnceLock::new();
+
+fn pool() -> &'static Mutex<HashMap<PoolKey, Arc<PooledConnection>>> {
     HY2_POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -105,9 +120,9 @@ pub fn build_h3_auth_headers_frame(auth: &str) -> Vec<u8> {
     // Required Insert Count = 0, S=0, Delta Base = 0
     block.push(0x00);
     block.push(0x00);
-    // Static table indexed fields (T=1): :method=POST (19), :scheme=https (23), :path=/ (1 -> use literal /auth)
-    block.push(0x80 | 19); // :method = POST
-    block.push(0x80 | 23); // :scheme = https
+    // Static table indexed fields (T=1, prefix 11xxxxxx = 0xC0 | index): :method=POST (20), :scheme=https (23)
+    block.push(0xC0 | 20); // :method = POST
+    block.push(0xC0 | 23); // :scheme = https
     push_h3_literal_header(&mut block, ":path", "/auth");
     push_h3_literal_header(&mut block, ":authority", "hysteria");
     push_h3_literal_header(&mut block, "hysteria-auth", auth);
@@ -120,13 +135,151 @@ pub fn build_h3_auth_headers_frame(auth: &str) -> Vec<u8> {
     frame
 }
 
-fn h3_response_has_status_233(frame_payload: &[u8]) -> bool {
-    // Check QPACK static table / literal `:status` 233 bytes cleanly.
-    if frame_payload.windows(3).any(|w| w == b"233") {
-        return true;
+async fn read_h3_status(recv: &mut quinn::RecvStream) -> Result<String, String> {
+    read_h3_status_from(recv).await
+}
+
+async fn read_h3_status_from<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Result<String, String> {
+    async fn varint<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Result<(u64, usize), String> {
+        let mut b = [0; 8];
+        r.read_exact(&mut b[..1]).await.map_err(|e| e.to_string())?;
+        let n = 1usize << (b[0] >> 6);
+        r.read_exact(&mut b[1..n]).await.map_err(|e| e.to_string())?;
+        decode_quic_varint(&b[..n]).ok_or_else(|| "invalid HTTP/3 varint".into())
     }
-    // RFC 9204 static table does not predefine 233; any compliant Hysteria2 server encodes "233" ASCII.
-    false
+
+    fn integer(s: &mut &[u8], mask: u8) -> Option<usize> {
+        let mut n = (*s.first()? & mask) as usize;
+        *s = &s[1..];
+        if n < mask as usize {
+            return Some(n);
+        }
+        let mut scale = 1usize;
+        loop {
+            let (&b, rest) = s.split_first()?;
+            *s = rest;
+            n = n.checked_add(scale.checked_mul((b & 127) as usize)?)?;
+            if b < 128 {
+                return Some(n);
+            }
+            scale = scale.checked_mul(128)?;
+        }
+    }
+
+    fn literal<'a>(s: &mut &'a [u8], mask: u8) -> Option<&'a [u8]> {
+        let n = integer(s, mask)?;
+        let bytes = *s;
+        *s = bytes.get(n..)?;
+        Some(&bytes[..n])
+    }
+
+    fn static_status(i: usize) -> Option<&'static str> {
+        match i {
+            24..=28 => Some(["103", "200", "304", "404", "503"][i - 24]),
+            63..=71 => Some(["100", "204", "206", "302", "400", "403", "421", "425", "500"][i - 63]),
+            _ => None,
+        }
+    }
+
+    fn digits(v: &[u8], huffman: bool) -> Option<String> {
+        if !huffman {
+            if v.len() != 3 || !v.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            return Some(std::str::from_utf8(v).ok()?.to_owned());
+        }
+        if !(2..=3).contains(&v.len()) {
+            return None;
+        }
+        let mut bits = v.iter().flat_map(|&b| (0..8).rev().map(move |i| (b >> i) & 1));
+        let mut out = String::with_capacity(3);
+        for _ in 0..3 {
+            let p = (0..5).try_fold(0u8, |p, _| Some(2 * p + bits.next()?))?;
+            let d = if p <= 2 {
+                p
+            } else {
+                let q = 2 * p + bits.next()?;
+                if !(25..=31).contains(&q) {
+                    return None;
+                }
+                q - 22
+            };
+            out.push(char::from(b'0' + d));
+        }
+        bits.enumerate().all(|(i, b)| i < 7 && b == 1).then_some(out)
+    }
+
+    fn headers(mut s: &[u8]) -> Option<String> {
+        if integer(&mut s, 0xff)? != 0 || *s.first()? & 0x80 != 0 {
+            return None;
+        }
+        integer(&mut s, 0x7f)?;
+        let mut status = None;
+        while let Some(&tag) = s.first() {
+            let value = match tag {
+                0xc0..=0xff => {
+                    let i = integer(&mut s, 0x3f)?;
+                    if i > 98 {
+                        return None;
+                    }
+                    match static_status(i) {
+                        Some(v) => v.to_owned(),
+                        None => continue,
+                    }
+                }
+                0x50..=0x5f | 0x70..=0x7f | 0x20..=0x3f => {
+                    let is_status = if tag & 0x40 != 0 {
+                        let i = integer(&mut s, 0x0f)?;
+                        if i > 98 {
+                            return None;
+                        }
+                        static_status(i).is_some()
+                    } else {
+                        let name = literal(&mut s, 0x07)?;
+                        if tag & 0x08 == 0 {
+                            name == b":status"
+                        } else {
+                            name == b"\xb8\x84\x8d\x36\xa3"
+                        }
+                    };
+                    let huffman = *s.first()? & 0x80 != 0;
+                    let v = literal(&mut s, 0x7f)?;
+                    if !is_status {
+                        continue;
+                    }
+                    digits(v, huffman)?
+                }
+                _ => return None,
+            };
+            if status.replace(value).is_some() {
+                return None;
+            }
+        }
+        status
+    }
+
+    const LIMIT: u64 = 16 * 1024;
+    let mut skip_budget = LIMIT;
+    let mut payload = Vec::new();
+    loop {
+        let (ty, t) = varint(r).await?;
+        let (len, l) = varint(r).await?;
+        if ty != 1 {
+            skip_budget = skip_budget
+                .checked_sub(len + (t + l) as u64)
+                .ok_or("HTTP/3 skipped frames exceed 16 KiB")?;
+        } else if len > LIMIT {
+            return Err("HTTP/3 HEADERS exceeds 16 KiB".into());
+        }
+        payload.resize(len as usize, 0);
+        r.read_exact(&mut payload)
+            .await
+            .map_err(|e| format!("HTTP/3 frame read: {e}"))?;
+        if ty == 1 {
+            return headers(&payload)
+                .ok_or_else(|| "invalid QPACK response or missing :status".into());
+        }
+    }
 }
 
 pub fn encode_hy2_tcp_request(target: SocketAddr, pad_len: usize) -> Vec<u8> {
@@ -147,13 +300,16 @@ async fn get_or_connect(
     doh_provider: u8,
     custom_doh_url: &str,
     ip_strategy: u8,
-) -> Result<quinn::Connection, String> {
+) -> Result<Arc<PooledConnection>, String> {
+    let secret_hash: [u8; 32] = Sha256::digest(entry.secret.as_bytes()).into();
     let key: PoolKey = (
         entry.id.clone(),
         entry.host.clone(),
         entry.port,
         entry.sni.clone(),
         entry.insecure,
+        secret_hash,
+        entry.alpn.clone(),
     );
     {
         let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
@@ -200,10 +356,14 @@ async fn get_or_connect(
         .map_err(|_| "Hysteria2 QUIC handshake timeout".to_owned())?
         .map_err(|e| format!("Hysteria2 QUIC handshake failed: {e}"))?;
 
-    // Send HTTP/3 control stream (type 0x00 + empty SETTINGS frame 0x04 0x00).
-    if let Ok(mut ctrl) = conn.open_uni().await {
-        let _ = ctrl.write_all(&[0x00, 0x04, 0x00]).await;
-    }
+    // Send HTTP/3 control stream (type 0x00 + empty SETTINGS frame 0x04 0x00) and keep it open.
+    let mut ctrl = conn
+        .open_uni()
+        .await
+        .map_err(|e| format!("Hysteria2 control stream open failed: {e}"))?;
+    ctrl.write_all(&[0x00, 0x04, 0x00])
+        .await
+        .map_err(|e| format!("Hysteria2 SETTINGS write failed: {e}"))?;
 
     // Perform Hysteria2 `/auth` check over HTTP/3 request stream.
     let (mut auth_send, mut auth_recv) = tokio::time::timeout(CONNECT_TIMEOUT, conn.open_bi())
@@ -218,27 +378,31 @@ async fn get_or_connect(
         .map_err(|e| format!("Hysteria2 auth write failed: {e}"))?;
     let _ = auth_send.finish();
 
-    let mut resp_buf = [0u8; 1024];
-    let n = tokio::time::timeout(CONNECT_TIMEOUT, auth_recv.read(&mut resp_buf))
+    let status = tokio::time::timeout(CONNECT_TIMEOUT, read_h3_status(&mut auth_recv))
         .await
-        .map_err(|_| "Hysteria2 auth response timeout".to_owned())?
-        .map_err(|e| format!("Hysteria2 auth read failed: {e}"))?
-        .ok_or_else(|| "Hysteria2 auth closed cleanly without response".to_owned())?;
+        .map_err(|_| "Hysteria2 auth response timeout".to_owned())??;
 
-    if !h3_response_has_status_233(&resp_buf[..n]) {
+    if status != "233" {
         conn.close(0u32.into(), b"auth-rejected");
-        return Err("Hysteria2 authentication rejected (expected HTTP 233)".to_owned());
+        return Err(format!(
+            "Hysteria2 authentication rejected (expected HTTP 233, got {status})"
+        ));
     }
 
     let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
     guard.retain(|_, conn| conn.close_reason().is_none());
+    if let Some(existing) = guard.get(&key) {
+        conn.close(0u32.into(), b"duplicate");
+        return Ok(Arc::clone(existing));
+    }
     if guard.len() >= 16 {
-        for (_, old) in guard.drain() {
-            old.close(0u32.into(), b"pool-evict");
+        if let Some(victim) = guard.keys().next().cloned() {
+            guard.remove(&victim);
         }
     }
-    guard.insert(key, conn.clone());
-    Ok(conn)
+    let session = Arc::new(PooledConnection { conn, _ctrl: ctrl });
+    guard.insert(key, Arc::clone(&session));
+    Ok(session)
 }
 
 pub async fn probe(
@@ -333,19 +497,38 @@ pub async fn handle_tunnel(
         }
     }
 
+    let progress = tokio::sync::Notify::new();
+    let idle = async {
+        while tokio::time::timeout(IDLE_TIMEOUT, progress.notified())
+            .await
+            .is_ok()
+        {}
+    };
+
+    async fn write_payload<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
+        mut payload: &[u8],
+        progress: &tokio::sync::Notify,
+    ) -> Result<(), ()> {
+        while !payload.is_empty() {
+            let n = writer.write(payload).await.map_err(|_| ())?;
+            if n == 0 {
+                return Err(());
+            }
+            progress.notify_one();
+            payload = &payload[n..];
+        }
+        Ok(())
+    }
+
     let up = async {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
-            let Ok(Ok(n)) = tokio::time::timeout(IDLE_TIMEOUT, cr.read(&mut buf)).await else {
-                break;
-            };
+            let n = cr.read(&mut buf).await.map_err(|_| ())?;
             if n == 0 {
-                let _ = remote_send.finish();
-                break;
+                return remote_send.finish().map_err(|_| ());
             }
-            if remote_send.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
+            write_payload(&mut remote_send, &buf[..n], &progress).await?;
             watchdog
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -356,20 +539,17 @@ pub async fn handle_tunnel(
     let down = async {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
-            let Ok(Ok(Some(n))) = tokio::time::timeout(IDLE_TIMEOUT, remote_recv.read(&mut buf)).await else {
-                break;
+            let Some(n) = remote_recv.read(&mut buf).await.map_err(|_| ())? else {
+                return cw.shutdown().await.map_err(|_| ());
             };
             if n == 0 {
-                let _ = cw.shutdown().await;
-                break;
+                continue;
             }
             watchdog
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .record_down(n, Instant::now());
-            if cw.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
+            write_payload(&mut cw, &buf[..n], &progress).await?;
         }
     };
 
@@ -394,8 +574,8 @@ pub async fn handle_tunnel(
     };
 
     tokio::select! {
-        _ = up => {},
-        _ = down => {},
+        _ = async { tokio::try_join!(up, down) } => {},
+        _ = idle => {},
         _ = guard => {},
     }
 }
@@ -426,6 +606,37 @@ mod tests {
         let auth = build_h3_auth_headers_frame("secret123");
         let (ft, u3) = decode_quic_varint(&auth).unwrap();
         assert_eq!(ft, 0x01);
+        let (_, u4) = decode_quic_varint(&auth[u3..]).unwrap();
+        let block = &auth[u3 + u4..];
+        assert_eq!(block[2], 0xC0 | 20, "QPACK static index 20 is :method=POST");
         assert!(auth[u3..].windows(9).any(|w| w == b"secret123"));
+    }
+
+    #[test]
+    fn a_w1a_08_05_fragmented_huffman_status() {
+        use tokio::io::AsyncReadExt;
+        let wire = b"\x40\x40\x40\x03\x32\x33\x33\x01\x08\x00\x00\x5f\x09\x83\x13\x2c\xff";
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for split in 0..=wire.len() {
+            let mut r = (&wire[..split]).chain(&wire[split..]);
+            assert_eq!(rt.block_on(read_h3_status_from(&mut r)).unwrap(), "233");
+        }
+    }
+
+    #[test]
+    fn a_w1a_08_05_status_forms_and_limits() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let read = |mut wire: &[u8]| rt.block_on(read_h3_status_from(&mut wire));
+        assert_eq!(read(b"\x01\x03\x00\x00\xd9").unwrap(), "200");
+        assert_eq!(read(b"\x01\x10\x00\x7f\x01\x27\x00:status\x03233").unwrap(), "233");
+        assert_eq!(read(b"\x01\x0c\x00\x00\x2d\xb8\x84\x8d\x36\xa3\x03404").unwrap(), "404");
+        assert!(read(b"\x01\x08\x00\x00\x5f\x09\x83\x13\x2c\xfe").is_err());
+        assert!(read(b"\x01\x08\x00\x00\x5f\x09\x83\x13\x2c").is_err());
+        assert!(read(b"\x01\x04\x00\x00\xd9\xdb").is_err());
+        let mut wire = vec![0x21, 0x60, 0x00];
+        wire.resize(8195, 0);
+        wire.extend_from_within(..);
+        wire.extend_from_slice(b"\x01\x03\x00\x00\xd9");
+        assert!(read(&wire).unwrap_err().contains("16 KiB"));
     }
 }

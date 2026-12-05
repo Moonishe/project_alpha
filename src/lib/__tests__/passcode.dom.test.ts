@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearPanicCode,
   clearPasscode,
@@ -63,5 +63,33 @@ describe("local PBKDF2 passcode and panic code", () => {
   it("rejects short PINs and identical panic codes", async () => {
     await expect(setPasscode("12")).rejects.toThrow();
     await expect(setPasscode("1234", "1234")).rejects.toThrow();
+  });
+
+  it("does not resurrect a panic code cleared while setPasscode is awaiting derivation", async () => {
+    await setPasscode("1234", "9110", 5);
+    expect(getPasscodeState().hasPanicCode).toBe(true);
+
+    const updatePromise = setPasscode("5678", "", 5, { keepExistingPanic: true });
+    // Clear panic synchronously while PBKDF2 derivation for the new PIN is still pending.
+    clearPanicCode();
+    const next = await updatePromise;
+    expect(next.enabled).toBe(true);
+    expect(next.hasPanicCode).toBe(false);
+    expect(await verifyPasscode("5678")).toBe("ok");
+    expect(await verifyPasscode("9110")).toBe("wrong");
+  });
+
+  it("reports enabled=true from clearPasscode when storage removal fails", async () => {
+    await setPasscode("1234", undefined, 5);
+    const removeSpy = vi.spyOn(localStorage, "removeItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    try {
+      const next = clearPasscode();
+      expect(next.enabled).toBe(true);
+      expect(getPasscodeState().enabled).toBe(true);
+    } finally {
+      removeSpy.mockRestore();
+    }
   });
 });

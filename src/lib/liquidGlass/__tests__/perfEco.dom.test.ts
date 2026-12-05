@@ -28,6 +28,7 @@ describe("perfEco coordinator", () => {
     tauriListeners.clear();
     unlistenSpy.mockClear();
     delete document.documentElement.dataset.eco;
+    delete document.documentElement.dataset.bgIdle;
     delete document.documentElement.dataset.hq;
     delete document.documentElement.dataset.touchGlow;
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
@@ -73,7 +74,57 @@ describe("perfEco coordinator", () => {
     expect(document.documentElement.dataset.eco).toBe("false");
 
     stop();
-    expect(unlistenSpy).toHaveBeenCalledTimes(1);
+    expect(unlistenSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("toggles kyus:bg-idle independently and gates eviction/refresh on aggregate suspension edges", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const optics = await import("../optics");
+    const spring = await import("../spring");
+    vi.mocked(optics.evictAllGlass).mockClear();
+    vi.mocked(optics.refreshAllGlass).mockClear();
+    vi.mocked(spring.pauseAllSprings).mockClear();
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+
+    const { initPerfEco } = await import("../perfEco.svelte");
+    const stop = initPerfEco();
+    await vi.waitFor(() => {
+      expect(tauriListeners.has("kyus:eco")).toBe(true);
+      expect(tauriListeners.has("kyus:bg-idle")).toBe(true);
+    });
+
+    tauriListeners.get("kyus:bg-idle")?.({ payload: true });
+    expect(document.documentElement.dataset.eco).toBe("false");
+    expect(document.documentElement.dataset.bgIdle).toBe("true");
+    expect(optics.evictAllGlass).toHaveBeenCalledTimes(1);
+    expect(spring.pauseAllSprings).toHaveBeenCalledTimes(1);
+    expect(optics.refreshAllGlass).not.toHaveBeenCalled();
+
+    // Entering eco while already bg-idle must NOT double-evict or refresh.
+    tauriListeners.get("kyus:eco")?.({ payload: true });
+    expect(document.documentElement.dataset.eco).toBe("true");
+    expect(document.documentElement.dataset.bgIdle).toBe("true");
+    expect(optics.evictAllGlass).toHaveBeenCalledTimes(1);
+    expect(optics.refreshAllGlass).not.toHaveBeenCalled();
+
+    // Clearing bg-idle while still in eco must NOT refresh yet.
+    tauriListeners.get("kyus:bg-idle")?.({ payload: false });
+    expect(document.documentElement.dataset.eco).toBe("true");
+    expect(document.documentElement.dataset.bgIdle).toBe("false");
+    expect(optics.refreshAllGlass).not.toHaveBeenCalled();
+
+    // Leaving eco restores glass once.
+    tauriListeners.get("kyus:eco")?.({ payload: false });
+    expect(document.documentElement.dataset.eco).toBe("false");
+    expect(document.documentElement.dataset.bgIdle).toBe("false");
+    expect(optics.refreshAllGlass).toHaveBeenCalledTimes(1);
+
+    stop();
+    expect(unlistenSpy).toHaveBeenCalledTimes(2);
   });
 
   it("does not track pointer position or add a flash to glass controls", async () => {

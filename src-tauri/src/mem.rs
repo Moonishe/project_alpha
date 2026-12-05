@@ -8,6 +8,8 @@ use std::collections::HashSet;
 pub struct MemInfo {
     /// Windows: private working set (the Task Manager "Memory" column).
     /// Linux: PSS, which splits shared pages fairly between processes.
+    /// When unavailable, the Windows working-set or Linux VmRSS fallback
+    /// is approximate: a shared resident page may be counted more than once.
     pub bytes: u64,
     pub processes: u32,
 }
@@ -79,6 +81,7 @@ pub fn show_in_title<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
         // Cached pid list of the process tree, stamped with the moment it
         // was last built from a full snapshot (see `usage_cached`).
         let mut tree: Option<(std::time::Instant, Vec<u32>)> = None;
+        let mut starts = std::collections::HashMap::new();
         loop {
             let Some(window) = app.get_webview_window("main") else {
                 shown.clear();
@@ -90,23 +93,25 @@ pub fn show_in_title<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
                 pause_until_wake(&app).await;
                 continue;
             }
-            let (next_tree, info) = match tauri::async_runtime::spawn_blocking(move || {
-                let info = usage_cached(&mut tree);
-                (tree, info)
+            let (next_tree, next_starts, info) = match tauri::async_runtime::spawn_blocking(move || {
+                let info = usage_cached(&mut tree, &mut starts);
+                (tree, starts, info)
             })
             .await
             {
                 Ok(res) => res,
-                Err(_) => (None, None),
+                Err(_) => (None, Default::default(), None),
             };
             tree = next_tree;
-            if let Some(info) = info {
-                let unread = UNREAD.load(std::sync::atomic::Ordering::Relaxed);
-                let count = if unread > 0 { format!(" ({unread})") } else { String::new() };
-                let title = format!("kyus{count} — {} МБ ОЗУ", info.bytes / (1024 * 1024));
-                if title != shown && window.set_title(&title).is_ok() {
-                    shown = title;
-                }
+            starts = next_starts;
+            let unread = UNREAD.load(std::sync::atomic::Ordering::Relaxed);
+            let count = if unread > 0 { format!(" ({unread})") } else { String::new() };
+            let title = match info {
+                Some(info) => format!("kyus{count} — {} МБ ОЗУ", info.bytes / (1024 * 1024)),
+                None => format!("kyus{count}"),
+            };
+            if title != shown && window.set_title(&title).is_ok() {
+                shown = title;
             }
             // Visible: sample on the fixed cadence. Visibility is re-checked at
             // the top of every iteration, so hiding the window is noticed within
@@ -137,8 +142,33 @@ struct TreeProbe {
 /// unless it went stale. While the cached tree is reused the per-pid counters
 /// are read fresh every tick; an aged-out tree is replaced from a new snapshot
 /// without probing its old pids at all.
-fn usage_cached(cached: &mut Option<(std::time::Instant, Vec<u32>)>) -> Option<MemInfo> {
-    usage_cached_with(cached, imp::probe, imp::build_tree)
+fn usage_cached(
+    cached: &mut Option<(std::time::Instant, Vec<u32>)>,
+    starts: &mut std::collections::HashMap<u32, u64>,
+) -> Option<MemInfo> {
+    let rebuilding = std::cell::Cell::new(false);
+    let starts = std::cell::RefCell::new(starts);
+    usage_cached_with(
+        cached,
+        |pids| {
+            let mut starts = starts.borrow_mut();
+            if rebuilding.get() {
+                starts.clear();
+            }
+            imp::probe_checked(pids, |pid, start| {
+                if rebuilding.get() {
+                    starts.insert(pid, start);
+                    true
+                } else {
+                    starts.get(&pid) == Some(&start)
+                }
+            })
+        },
+        || {
+            rebuilding.set(true);
+            imp::build_tree()
+        },
+    )
 }
 
 /// `usage_cached` over injected probe/build steps, so tests can pin which tree
@@ -232,6 +262,12 @@ mod imp {
     /// rebuilds the tree this tick). A valid handle is reused for the memory
     /// query and closed exactly once.
     pub fn probe(pids: &[u32]) -> TreeProbe {
+        probe_checked(pids, |_, _| true)
+    }
+
+    pub fn probe_checked(pids: &[u32], mut accept: impl FnMut(u32, u64) -> bool) -> TreeProbe {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
         let mut alive = HashSet::new();
         let mut info = MemInfo {
             bytes: 0,
@@ -245,10 +281,18 @@ mod imp {
                 if handle.is_null() {
                     continue;
                 }
-                alive.insert(pid);
-                if let Some(bytes) = working_set(handle) {
-                    info.bytes += bytes;
-                    info.processes += 1;
+                let mut times: [FILETIME; 4] = zeroed();
+                let [created, exited, kernel, user] = &mut times;
+                if GetProcessTimes(handle, created, exited, kernel, user) != 0 {
+                    let start = (u64::from(created.dwHighDateTime) << 32)
+                        | u64::from(created.dwLowDateTime);
+                    if accept(pid, start) {
+                        alive.insert(pid);
+                        if let Some(bytes) = working_set(handle) {
+                            info.bytes += bytes;
+                            info.processes += 1;
+                        }
+                    }
                 }
                 CloseHandle(handle);
             }
@@ -317,22 +361,34 @@ mod imp {
         Some(descendants(std::process::id(), &snapshot()?))
     }
 
-    /// Liveness + memory in one /proc pass per pid: a vanished /proc entry
-    /// means the pid is dead; otherwise its PSS is read in the same visit.
-    /// (Two short reads — existence then Pss — but a single logical pass, no
-    /// separate liveness sweep.)
     pub fn probe(pids: &[u32]) -> TreeProbe {
+        probe_checked(pids, |_, _| true)
+    }
+
+    pub fn probe_checked(pids: &[u32], mut accept: impl FnMut(u32, u64) -> bool) -> TreeProbe {
+        use std::os::fd::AsRawFd;
         let mut alive = HashSet::new();
         let mut info = MemInfo {
             bytes: 0,
             processes: 0,
         };
         for &pid in pids {
-            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            let Ok(dir) = fs::File::open(format!("/proc/{pid}")) else {
+                continue;
+            };
+            // Keep dir alive until both reads finish, including across PID reuse.
+            let base = format!("/proc/self/fd/{}", dir.as_raw_fd());
+            let Some((_, start)) = fs::read(format!("{base}/stat"))
+                .ok()
+                .and_then(|stat| stat_identity(&stat))
+            else {
+                continue;
+            };
+            if !accept(pid, start) {
                 continue;
             }
             alive.insert(pid);
-            if let Some(bytes) = proportional_set_size(pid) {
+            if let Some(bytes) = proportional_set_size(&base) {
                 info.bytes += bytes;
                 info.processes += 1;
             }
@@ -349,23 +405,25 @@ mod imp {
             let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
             };
-            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
                 continue;
             };
-            // The command name may contain spaces and parentheses, so parse
-            // from the last ')': " <state> <ppid> ...".
-            let parent = stat
-                .rsplit_once(')')
-                .and_then(|(_, rest)| rest.split_whitespace().nth(1))
-                .and_then(|s| s.parse::<u32>().ok());
-            if let Some(parent) = parent {
+            if let Some((parent, _)) = stat_identity(&stat) {
                 processes.push((pid, parent));
             }
         }
         Some(processes)
     }
 
-    fn proportional_set_size(pid: u32) -> Option<u64> {
+    fn stat_identity(stat: &[u8]) -> Option<(u32, u64)> {
+        let end = stat.iter().rposition(|&byte| byte == b')')?;
+        let mut fields = std::str::from_utf8(&stat[end + 1..]).ok()?.split_ascii_whitespace();
+        let parent = fields.nth(1)?.parse().ok()?; // field 4
+        let start = fields.nth(17)?.parse().ok()?; // field 22
+        Some((parent, start))
+    }
+
+    fn proportional_set_size(base: &str) -> Option<u64> {
         let kib = |path: String, key: &str| {
             fs::read_to_string(path).ok().and_then(|text| {
                 text.lines()
@@ -373,8 +431,8 @@ mod imp {
                     .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
             })
         };
-        kib(format!("/proc/{pid}/smaps_rollup"), "Pss:")
-            .or_else(|| kib(format!("/proc/{pid}/status"), "VmRSS:"))
+        kib(format!("{base}/smaps_rollup"), "Pss:")
+            .or_else(|| kib(format!("{base}/status"), "VmRSS:"))
             .map(|kib| kib * 1024)
     }
 }
@@ -395,7 +453,7 @@ mod imp {
         None
     }
 
-    pub fn probe(_pids: &[u32]) -> TreeProbe {
+    pub fn probe_checked(_pids: &[u32], _accept: impl FnMut(u32, u64) -> bool) -> TreeProbe {
         TreeProbe {
             alive: HashSet::new(),
             memory: None,

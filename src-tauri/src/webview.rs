@@ -25,10 +25,16 @@ fn should_apply_blur_trim(expected_gen: u64, current_gen: u64, minimized: bool) 
     expected_gen == current_gen && !minimized
 }
 
+fn advance_focus_generation() -> u64 {
+    FOCUS_GENERATION
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1)
+}
+
 /// A destroyed window takes its WebView with it, and the next one starts at the
 /// normal level, so the flag must not stay set.
 pub fn on_destroyed<R: Runtime>(window: &Window<R>) {
-    FOCUS_GENERATION.fetch_add(1, Ordering::SeqCst);
+    advance_focus_generation();
     BLUR_LOW.store(false, Ordering::SeqCst);
     LOW.store(false, Ordering::SeqCst);
     // RAM wave 1: the window is gone (closed to tray) — release SQLite's clean
@@ -41,13 +47,11 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
     if LOW.swap(minimized, Ordering::SeqCst) == minimized {
         return;
     }
-    let _ = window.emit("kyus:eco", minimized);
-    if minimized {
-        FOCUS_GENERATION.fetch_add(1, Ordering::SeqCst);
-        BLUR_LOW.store(false, Ordering::SeqCst);
-    } else {
-        BLUR_LOW.store(false, Ordering::SeqCst);
+    advance_focus_generation();
+    if BLUR_LOW.swap(false, Ordering::SeqCst) {
+        let _ = window.emit("kyus:bg-idle", false);
     }
+    let _ = window.emit("kyus:eco", minimized);
     if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
         set_low_memory(&webview, minimized);
     }
@@ -59,11 +63,14 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
 }
 
 pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
-    let generation = FOCUS_GENERATION.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let generation = advance_focus_generation();
     if focused {
-        if BLUR_LOW.swap(false, Ordering::SeqCst) && !LOW.load(Ordering::SeqCst) {
-            if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
-                set_low_memory(&webview, false);
+        if BLUR_LOW.swap(false, Ordering::SeqCst) {
+            let _ = window.emit("kyus:bg-idle", false);
+            if !LOW.load(Ordering::SeqCst) {
+                if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                    set_low_memory(&webview, false);
+                }
             }
         }
         return;
@@ -75,27 +82,23 @@ pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
     let label = window.label().to_owned();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(BLUR_IDLE_TRIM_DELAY).await;
-        if !should_apply_blur_trim(
-            generation,
-            FOCUS_GENERATION.load(Ordering::SeqCst),
-            LOW.load(Ordering::SeqCst),
-        ) {
-            return;
-        }
-        if !BLUR_LOW.swap(true, Ordering::SeqCst) {
+        let main_app = app.clone();
+        let _ = app.run_on_main_thread(move || {
             if !should_apply_blur_trim(
                 generation,
                 FOCUS_GENERATION.load(Ordering::SeqCst),
                 LOW.load(Ordering::SeqCst),
-            ) {
-                BLUR_LOW.store(false, Ordering::SeqCst);
+            ) || BLUR_LOW.load(Ordering::SeqCst)
+            {
                 return;
             }
-            if let Some(webview) = app.get_webview_window(&label) {
+            if let Some(webview) = main_app.get_webview_window(&label) {
+                BLUR_LOW.store(true, Ordering::SeqCst);
+                let _ = webview.emit("kyus:bg-idle", true);
                 set_low_memory(&webview, true);
+                shrink_sqlite_caches(&main_app);
             }
-            shrink_sqlite_caches(&app);
-        }
+        });
     });
 }
 
@@ -103,15 +106,35 @@ pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
 /// pages when the window minimizes or is destroyed to the tray, shrinks scam
 /// registry memory, and trims the host working set afterwards.
 fn shrink_sqlite_caches<R: Runtime>(app: &tauri::AppHandle<R>) {
+    let generation = FOCUS_GENERATION.load(Ordering::SeqCst);
     let live_app = app.clone();
     tauri::async_runtime::spawn(async move {
+        if FOCUS_GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
         if let Some(tg) = live_app.try_state::<crate::tg::Telegram>() {
             tg.shrink_live_caches().await;
         }
-        if let Some(scam) = live_app.try_state::<crate::scam_registry::ScamRegistry>() {
-            scam.shrink_memory();
-        }
-        trim_host_working_set();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let still_idle = || {
+                let idle = live_app.get_webview_window("main").is_none_or(|window| {
+                    matches!(window.is_visible(), Ok(false))
+                        || matches!(window.is_minimized(), Ok(true))
+                        || (BLUR_LOW.load(Ordering::SeqCst)
+                            && matches!(window.is_focused(), Ok(false)))
+                });
+                idle && FOCUS_GENERATION.load(Ordering::SeqCst) == generation
+            };
+            if !still_idle() {
+                return;
+            }
+            if let Some(scam) = live_app.try_state::<crate::scam_registry::ScamRegistry>() {
+                scam.shrink_memory();
+            }
+            if still_idle() {
+                trim_host_working_set();
+            }
+        }).await;
     });
 }
 
@@ -186,6 +209,13 @@ mod blur_tests {
         assert!(should_apply_blur_trim(7, 7, false));
         assert!(!should_apply_blur_trim(7, 8, false));
         assert!(!should_apply_blur_trim(7, 7, true));
+        assert!(!should_apply_blur_trim(7, 8, true));
+    }
+
+    #[test]
+    fn generation_wrap_invalidates_stale_timer() {
+        assert!(!should_apply_blur_trim(u64::MAX, 0, false));
+        assert!(should_apply_blur_trim(0, 0, false));
     }
 }
 

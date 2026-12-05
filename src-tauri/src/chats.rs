@@ -71,6 +71,22 @@ pub async fn cached_dialogs(
     with_db(&db, |conn| cache::load_dialogs_page(conn, page_offset, page_limit))
 }
 
+/// Searches cached dialogs in SQLite by title (Unicode/Cyrillic case-insensitive).
+pub async fn search_cached_dialogs(
+    tg: &Telegram,
+    slot: Option<&str>,
+    query: &str,
+    limit: Option<usize>,
+) -> Result<Vec<DialogRow>, UiError> {
+    let Handles { db, .. } = crate::actions::handles_for_action(tg, slot).await?;
+    let trimmed = query.trim().to_owned();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let page_limit = limit.unwrap_or(150).clamp(1, 500);
+    with_db(&db, |conn| cache::search_dialogs(conn, &trimmed, page_limit))
+}
+
 /// Whether the map still holds exactly this cursor. A reset/reconnect replaces
 /// or removes the entry; the old Arc then must not commit or reconcile.
 fn cursor_is_current(
@@ -309,17 +325,24 @@ pub async fn load_dialogs(
     .await
 }
 
-/// Cached messages older than `before_id`, newest first.
+/// Cached messages older than `before_id`, newest first (optionally scoped to a forum topic).
 pub async fn cached_history(
     tg: &Telegram,
     slot: Option<&str>,
     peer_id: i64,
     before_id: Option<i32>,
     limit: usize,
+    topic_id: Option<i32>,
 ) -> Result<Vec<MessageRow>, UiError> {
+    if let Some(tid) = topic_id {
+        crate::forum::validate_topic(peer_id, tid)?;
+    }
     let Handles { db, .. } = crate::actions::handles_for_action(tg, slot).await?;
     let limit = limit.clamp(1, MAX_HISTORY_PAGE);
-    with_db(&db, |conn| cache::load_messages(conn, peer_id, before_id, limit))
+    with_db(&db, |conn| match topic_id {
+        Some(tid) => cache::load_topic_messages(conn, peer_id, tid, before_id, limit),
+        None => cache::load_messages(conn, peer_id, before_id, limit),
+    })
 }
 
 /// Compact cached reply/quote previews for `ids` in `peer_id`.
@@ -459,21 +482,31 @@ async fn history_sync(
     // Channels (and saved) draw no ticks, so the watermark is of no use to
     // them and the request is skipped entirely (`should_sync_read_outbox`).
     let sync_outbox = before_id.is_none() && should_sync_read_outbox(peer.id.kind());
-    let (rows, server_outbox) = if sync_outbox {
-        let (page, outbox) = tokio::join!(page, server_read_outbox(&handles, &peer));
-        (page?, outbox)
-    } else {
-        (page.await?, None)
-    };
+    let rows = page.await?;
 
     let save = tg.settings.privacy_for(&handles.slot).save_deleted;
     let rows = with_db(&handles.db, |conn| {
+        if cache::dialog_is_removed(conn, peer_id) {
+            return if load_removed_rows {
+                cache::load_messages(conn, peer_id, before_id, limit)
+            } else {
+                Ok(Vec::new())
+            };
+        }
         // Use the page the sync already read inside its transaction: a second
         // read after commit could race a live update and return a different span.
         cache::sync_history_page_bounded(conn, save, peer_id, before_id, limit, &rows, snapshot_upper)
     })?;
-    if let Some(server) = server_outbox {
-        publish_read_outbox(&handles.db, &handles.ui, peer_id, server);
+    if sync_outbox {
+        let client = handles.client.clone();
+        let db = std::sync::Arc::clone(&handles.db);
+        let ui = handles.ui.clone();
+        let peer_ref = peer.clone();
+        tokio::spawn(async move {
+            if let Some(server) = server_read_outbox(&client, &peer_ref).await {
+                publish_read_outbox(&db, &ui, peer_id, server);
+            }
+        });
     }
     Ok(rows)
 }
@@ -490,11 +523,11 @@ fn should_sync_read_outbox(kind: PeerKind) -> bool {
 /// Fresh `read_outbox_max_id` of one dialog. `None` when the peer has no
 /// server dialog (a locally kept removed chat) or the request failed: this is
 /// an overlay on `history`, so its failure must never break the page.
-async fn server_read_outbox(handles: &Handles, peer: &PeerRef) -> Option<i32> {
+async fn server_read_outbox(client: &grammers_client::Client, peer: &PeerRef) -> Option<i32> {
     let request = tl::functions::messages::GetPeerDialogs {
         peers: vec![crate::actions::dialog_peer(peer)],
     };
-    let found = match handles.client.invoke(&request).await.ok()? {
+    let found = match client.invoke(&request).await.ok()? {
         tl::enums::messages::PeerDialogs::Dialogs(found) => found,
     };
     found.dialogs.into_iter().find_map(|dialog| match dialog {
@@ -720,7 +753,7 @@ pub(crate) fn validate_schedule_date_at(
     schedule_date: Option<i32>,
     now_unix: i64,
 ) -> Result<Option<i32>, UiError> {
-    let Some(date) = schedule_date.filter(|&d| d > 0) else {
+    let Some(date) = schedule_date.filter(|&d| d != 0) else {
         return Ok(None);
     };
     if i64::from(date) < now_unix.saturating_add(MIN_SCHEDULE_LEAD_SECS) {
@@ -1292,6 +1325,10 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
                         if fresh_resolved != expected_ext {
                             return Ok(None);
                         }
+                        let refreshed = refresh_client.get_messages_by_id(peer, &[message_id]).await?;
+                        if !refreshed.iter().flatten().any(|m| message_row(m, peer_id).ephemeral) {
+                            return Ok(None);
+                        }
                         Ok(Some(media))
                     }
                 },
@@ -1343,13 +1380,13 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
     // (the hard-delete path spares rows carrying a preserved media_path).
     // Without save_ttl, drop the burned row from SQLite so it does not linger.
     if save_ttl {
-        let _ = with_db(&handles.db, |conn| {
+        with_db(&handles.db, |conn| {
             cache::mark_messages_deleted_inner(conn, Some(peer_id), &[message_id])
-        });
+        })?;
     } else {
-        let _ = with_db(&handles.db, |conn| {
+        with_db(&handles.db, |conn| {
             cache::delete_messages_inner(conn, Some(peer_id), &[message_id])
-        });
+        })?;
     }
     Ok(preserved_path)
 }
@@ -1767,12 +1804,19 @@ async fn download_to_boosted_guarded(
     }
     drop(progress_tx);
 
+    let mut high_water = 0;
+    let mut report = |total| {
+        if total > high_water {
+            high_water = total;
+            progress(total);
+        }
+    };
     let mut progress_open = true;
     loop {
         tokio::select! {
             maybe_bytes = progress_rx.recv(), if progress_open => {
                 match maybe_bytes {
-                    Some(total) => progress(total),
+                    Some(total) => report(total),
                     None => progress_open = false,
                 }
             }
@@ -1795,7 +1839,7 @@ async fn download_to_boosted_guarded(
         }
     }
     while let Ok(total) = progress_rx.try_recv() {
-        progress(total);
+        report(total);
     }
     Ok(())
 }
@@ -2369,7 +2413,9 @@ fn file_name(original: &str, kind: &str, ext: Option<&str>, message_id: i32) -> 
             c => c,
         })
         .collect();
-    let mut cleaned = cleaned.trim().trim_matches('.').to_owned();
+    let mut cleaned = cleaned
+        .trim_matches(|c: char| c.is_whitespace() || c == '.')
+        .to_owned();
     if cleaned.is_empty() {
         let base = match kind {
             "photo" => "photo",
@@ -2400,10 +2446,10 @@ fn is_windows_reserved(name: &str) -> bool {
     if matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$") {
         return true;
     }
-    let bytes = stem.as_bytes();
-    bytes.len() == 4
-        && (bytes.starts_with(b"com") || bytes.starts_with(b"lpt"))
-        && (b'1'..=b'9').contains(&bytes[3])
+    matches!(
+        stem.strip_prefix("com").or_else(|| stem.strip_prefix("lpt")),
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
 }
 
 fn utf16_units(text: &str) -> usize {
@@ -2437,7 +2483,7 @@ fn cap_file_name(name: &str, max: usize) -> String {
     // Truncation can itself land on a device name (e.g. a stem that becomes
     // "con"): defuse it once more.
     if is_windows_reserved(&capped) {
-        format!("_{capped}")
+        cap_file_name(&format!("_{capped}"), max)
     } else {
         capped
     }
@@ -2466,14 +2512,16 @@ fn unique_path(dir: &std::path::Path, name: &str) -> PathBuf {
 /// only on the successful rename, so a crash cannot leave a 0-byte file that
 /// looks like a finished save (R5).
 fn reserve_path(dir: &std::path::Path, name: &str) -> std::io::Result<(PathBuf, PathBuf)> {
-    let (stem, ext) = split_name(name);
     let mut n = 0u32;
     loop {
-        let candidate = if n == 0 {
-            dir.join(name)
+        let suffix = if n == 0 {
+            String::new()
         } else {
-            dir.join(format!("{stem} ({n}){ext}"))
+            format!(" ({n})")
         };
+        let base = cap_file_name(name, 255 - ".oxipart".len() - suffix.len());
+        let (stem, ext) = split_name(&base);
+        let candidate = dir.join(format!("{stem}{suffix}{ext}"));
         // A directory (or any foreign entry) at the final name is a collision:
         // on Windows `create_new` on a directory reports PermissionDenied.
         if candidate.exists() {
@@ -2613,6 +2661,21 @@ fn invite_link(invite: Option<tl::enums::ExportedChatInvite>) -> Option<String> 
         // A revoked primary invite is no longer usable; showing it as valid
         // would send the user to a dead link (UC-4).
         tl::enums::ExportedChatInvite::ChatInviteExported(invite) if !invite.revoked => {
+            if let Some(expiry) = invite.expire_date {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_secs();
+                if expiry <= 0 || expiry as u64 <= now {
+                    return None;
+                }
+            }
+            if invite
+                .usage_limit
+                .is_some_and(|limit| invite.usage.unwrap_or(0) >= limit)
+            {
+                return None;
+            }
             Some(invite.link)
         }
         _ => None,
@@ -3186,6 +3249,9 @@ pub(crate) fn entities(list: &[tl::enums::MessageEntity]) -> Vec<cache::Entity> 
                 E::Email(e) => span("email", e.offset, e.length, None),
                 E::Phone(e) => span("phone", e.offset, e.length, None),
                 E::BotCommand(e) => span("command", e.offset, e.length, None),
+                E::CustomEmoji(e) => {
+                    span("customEmoji", e.offset, e.length, Some(e.document_id.to_string()))
+                }
                 _ => return None,
             })
         })
@@ -3409,7 +3475,9 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         // instant placeholder before the real picture downloads.
         stripped: match &message.raw {
             tl::enums::Message::Message(raw) => raw.media.as_ref().and_then(|media| match media {
-                tl::enums::MessageMedia::Photo(photo) => photo_stripped_thumb(photo),
+                tl::enums::MessageMedia::Photo(photo) if photo.ttl_seconds.is_none() => {
+                    photo_stripped_thumb(photo)
+                }
                 _ => None,
             }),
             _ => None,
@@ -3462,15 +3530,18 @@ pub(crate) fn extract_inline_keyboard(
                         ("other", None)
                     }
                 }
-                tl::enums::InlineButtonType::Url(u) => {
-                    ("url", Some(u.url.chars().take(2048).collect()))
+                tl::enums::InlineButtonType::Url(u) if u.url.chars().nth(2048).is_none() => {
+                    ("url", Some(u.url.clone()))
                 }
-                tl::enums::InlineButtonType::UrlAuth(u) => {
-                    ("url", Some(u.url.chars().take(2048).collect()))
+                tl::enums::InlineButtonType::UrlAuth(u) if u.url.chars().nth(2048).is_none() => {
+                    ("url", Some(u.url.clone()))
                 }
-                tl::enums::InlineButtonType::WebView(w) => {
-                    ("webApp", Some(w.url.chars().take(2048).collect()))
+                tl::enums::InlineButtonType::WebView(w) if w.url.chars().nth(2048).is_none() => {
+                    ("webApp", Some(w.url.clone()))
                 }
+                tl::enums::InlineButtonType::Url(_)
+                | tl::enums::InlineButtonType::UrlAuth(_)
+                | tl::enums::InlineButtonType::WebView(_) => ("other", None),
                 tl::enums::InlineButtonType::Copy(c) => {
                     ("copy", Some(c.copy_text.chars().take(2048).collect()))
                 }
@@ -3566,7 +3637,12 @@ pub fn preview(message: &Message) -> String {
         .take(MAX_CHARS)
         .collect();
     if line.trim().is_empty() {
-        line = format!("[{}]", media::describe_meta(message).kind);
+        let kind = media::describe_meta(message).kind;
+        line = if kind == "text" {
+            "Сообщение".to_owned()
+        } else {
+            format!("[{kind}]")
+        };
     }
     line
 }
@@ -4228,7 +4304,6 @@ pub async fn message_read_participants(
     let raw_participants = handles.client.invoke(&request).await?;
     let participants: Vec<(i64, i64)> = raw_participants
         .into_iter()
-        .take(50)
         .map(|tl::enums::ReadParticipantDate::Date(p)| (p.user_id, i64::from(p.date)))
         .collect();
     let mut resolved: std::collections::HashMap<i64, (String, Option<String>)> =
@@ -4342,7 +4417,13 @@ pub(crate) fn raw_message_row(
         .as_ref()
         .map(raw_peer_dialog_id)
         .filter(|id| *id != 0)
-        .or_else(|| Some(raw_peer_dialog_id(&m.peer_id)).filter(|id| *id != 0));
+        .or_else(|| {
+            if m.out && matches!(&m.peer_id, tl::enums::Peer::User(_)) {
+                None
+            } else {
+                Some(raw_peer_dialog_id(&m.peer_id)).filter(|id| *id != 0)
+            }
+        });
     let sender_name = sender_id
         .and_then(|sid| peers.get(&sid).map(|(n, _)| n.clone()))
         .unwrap_or_default();
@@ -4398,8 +4479,8 @@ pub(crate) fn raw_message_row(
                     image_w = img.width;
                     image_h = img.height;
                 }
+                stripped = photo_stripped_thumb(p);
             }
-            stripped = photo_stripped_thumb(p);
             "photo".to_owned()
         }
         Some(tl::enums::MessageMedia::Document(d)) => {
@@ -4556,7 +4637,12 @@ pub async fn get_replies(
     let peers = peer_lookup_maps(&users, &chats);
     Ok(messages
         .iter()
-        .filter_map(|msg| raw_message_row(msg, peer_id, &peers))
+        .filter_map(|msg| match msg {
+            tl::enums::Message::Message(m) => {
+                raw_message_row(msg, raw_peer_dialog_id(&m.peer_id), &peers)
+            }
+            _ => None,
+        })
         .collect())
 }
 
@@ -4770,9 +4856,51 @@ pub async fn group_members(
     peer_id: i64,
     limit: Option<usize>,
 ) -> Result<Vec<GroupMemberRow>, UiError> {
+    let max_members = limit.unwrap_or(500).min(1000);
+    if max_members == 0 {
+        return Ok(Vec::new());
+    }
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     let peer_ref = resolve_peer(&handles, peer_id).await?;
-    let max_members = limit.unwrap_or(500).min(1000);
+
+    fn append_members(
+        ids: impl Iterator<Item = i64>,
+        users: &[tl::enums::User],
+        seen: &mut std::collections::HashSet<i64>,
+        members: &mut Vec<GroupMemberRow>,
+        limit: usize,
+    ) {
+        let mut rows: std::collections::HashMap<_, _> = users
+            .iter()
+            .filter_map(map_group_member)
+            .map(|row| (row.id, row))
+            .collect();
+        for id in ids {
+            if let Some(row) = rows.remove(&id) {
+                if seen.insert(id) {
+                    members.push(row);
+                    if members.len() == limit {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn channel_member_id(p: &tl::enums::ChannelParticipant) -> Option<i64> {
+        use tl::enums::ChannelParticipant as P;
+        match p {
+            P::Participant(p) => Some(p.user_id),
+            P::ParticipantSelf(p) => Some(p.user_id),
+            P::Creator(p) => Some(p.user_id),
+            P::Admin(p) => Some(p.user_id),
+            P::Banned(p) if !p.left => match &p.peer {
+                tl::enums::Peer::User(u) => Some(u.user_id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 
     match peer_ref.id.kind() {
         PeerKind::User => Ok(Vec::new()),
@@ -4784,15 +4912,18 @@ pub async fn group_members(
                 handles.client.invoke(&request).await?;
             let mut seen = std::collections::HashSet::with_capacity(full.users.len());
             let mut members = Vec::with_capacity(full.users.len().min(max_members));
-            for user in &full.users {
-                if let Some(row) = map_group_member(user) {
-                    if seen.insert(row.id) {
-                        members.push(row);
-                        if members.len() >= max_members {
-                            break;
-                        }
-                    }
-                }
+            if let tl::enums::ChatFull::Full(chat) = &full.full_chat {
+                use tl::enums::{ChatParticipant as P, ChatParticipants};
+                let records: &[P] = match &chat.participants {
+                    ChatParticipants::Participants(p) => &p.participants,
+                    ChatParticipants::Forbidden(p) => p.self_participant.as_slice(),
+                };
+                let ids = records.iter().map(|p| match p {
+                    P::Participant(p) => p.user_id,
+                    P::Creator(p) => p.user_id,
+                    P::Admin(p) => p.user_id,
+                });
+                append_members(ids, &full.users, &mut seen, &mut members, max_members);
             }
             Ok(members)
         }
@@ -4821,7 +4952,7 @@ pub async fn group_members(
                                 "FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT" | "SLOWMODE_WAIT"
                             ) {
                                 tracing::warn!("group_members stopped on flood wait: {err}");
-                                break;
+                                return Ok(members);
                             }
                             if matches!(
                                 rpc.name.as_str(),
@@ -4841,16 +4972,13 @@ pub async fn group_members(
                 if page_len == 0 || p.users.is_empty() {
                     break;
                 }
-                for user in &p.users {
-                    if let Some(row) = map_group_member(user) {
-                        if seen.insert(row.id) {
-                            members.push(row);
-                            if members.len() >= max_members {
-                                break;
-                            }
-                        }
-                    }
-                }
+                append_members(
+                    p.participants.iter().filter_map(channel_member_id),
+                    &p.users,
+                    &mut seen,
+                    &mut members,
+                    max_members,
+                );
                 offset += page_len as i32;
                 if members.len() >= max_members
                     || (p.count > 0 && offset >= p.count)
@@ -4870,19 +4998,25 @@ pub async fn group_members(
                     limit: 100,
                     hash: 0,
                 };
-                if let Ok(tl::enums::channels::ChannelParticipants::Participants(admins)) =
-                    handles.client.invoke(&admin_req).await
-                {
-                    for user in &admins.users {
-                        if let Some(row) = map_group_member(user) {
-                            if seen.insert(row.id) {
-                                members.push(row);
-                                if members.len() >= max_members {
-                                    break;
-                                }
-                            }
-                        }
+                match handles.client.invoke(&admin_req).await {
+                    Ok(tl::enums::channels::ChannelParticipants::Participants(admins)) => {
+                        append_members(
+                            admins.participants.iter().filter_map(channel_member_id),
+                            &admins.users,
+                            &mut seen,
+                            &mut members,
+                            max_members,
+                        );
                     }
+                    Err(grammers_client::InvocationError::Rpc(rpc))
+                        if matches!(
+                            rpc.name.as_str(),
+                            "FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT" | "SLOWMODE_WAIT"
+                        ) =>
+                    {
+                        return Ok(members);
+                    }
+                    _ => {}
                 }
 
                 // 2. Harvest unique authors from our SQLite message cache immediately.
@@ -4984,6 +5118,7 @@ pub(crate) const TEXT_PREVIEW_EXTS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct TextFilePreview {
     pub text: String,
@@ -5215,6 +5350,15 @@ pub async fn read_text_preview(
                         return Ok(None);
                     };
                     if (ephemeral && !allow_ttl) || fresh_ext != expected_ext {
+                        return Ok(None);
+                    }
+                    let grammers_client::media::Media::Document(doc) = &m else {
+                        return Ok(None);
+                    };
+                    let Some(size) = doc.size() else {
+                        return Ok(None);
+                    };
+                    if size == 0 || size as u64 > MAX_TEXT_PREVIEW_FILE_BYTES {
                         return Ok(None);
                     }
                     Ok(Some(m))
@@ -7508,5 +7652,47 @@ mod dialog_cursor_tests {
             super::validate_schedule_date_at(Some((now + 3600) as i32), now).unwrap(),
             Some((now + 3600) as i32)
         );
+        assert!(super::validate_schedule_date_at(Some(-1), now).is_err());
+    }
+
+    #[test]
+    fn text_file_preview_serializes_total_bytes_in_camel_case() {
+        let preview = super::TextFilePreview {
+            text: "hi".into(),
+            truncated: false,
+            total_bytes: 42,
+            ext: "txt".into(),
+        };
+        let json = serde_json::to_value(&preview).unwrap();
+        assert_eq!(json.get("totalBytes").and_then(|v| v.as_u64()), Some(42));
+        assert!(json.get("total_bytes").is_none());
+    }
+
+    #[test]
+    fn export_reservation_fits_after_collision() {
+        for device in ["Com¹", "COM²", "com³", "lPt¹", "LPT²", "lpt³"] {
+            assert!(super::is_windows_reserved(&format!("{device}.tar.gz")));
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "oxigram-export-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let name = format!("{}.txt", "a".repeat(251));
+        let (first, _) = super::reserve_path(&dir, &name).unwrap();
+        let (second, partial) = super::reserve_path(&dir, &name).unwrap();
+        assert_ne!(first, second);
+        assert!(second
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with(" (1).txt"));
+        assert!(super::utf16_units(partial.file_name().unwrap().to_str().unwrap()) <= 255);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

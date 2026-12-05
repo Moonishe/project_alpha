@@ -18,6 +18,7 @@ it("keeps topic history, read receipts, sending and saved drafts in the selected
     readInboxMaxId: 20, readOutboxMaxId: 0, unread: 1, pinned: false, closed: false,
     hidden: false, preview: "",
   };
+  stubCommand("cached_history", []);
   stubCommand("forum_topic_history", { messages: [makeMessage(50, { peerId, text: "Topic history" })], nextBeforeId: null });
   stubCommand("forum_topic_mark_read", undefined);
   stubCommand("submit_outgoing", { queued: false, messages: [makeMessage(51, { peerId, text: "New topic message", outgoing: true })] });
@@ -36,7 +37,7 @@ it("keeps topic history, read receipts, sending and saved drafts in the selected
     await view.findByText("Topic history");
     await waitFor(() => expect(callsOf("forum_topic_mark_read")[0]?.args[0]).toMatchObject({ slot: "1", peerId, topicId: 21, maxId: 50 }));
     expect(callsOf("history")).toHaveLength(0);
-    expect(callsOf("cached_history")).toHaveLength(0);
+    expect(callsOf("cached_history")[0]?.args[0]).toMatchObject({ slot: "1", peerId, beforeId: null, topicId: 21 });
     expect(callsOf("mark_read")).toHaveLength(0);
     expect((view.getByRole("button", { name: "Прикрепить файл" }) as HTMLButtonElement).disabled).toBe(false);
 

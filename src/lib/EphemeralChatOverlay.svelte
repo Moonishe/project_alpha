@@ -38,9 +38,9 @@
     max-height: min(26vh, 220px); overflow: auto; padding: 6px 12px; flex-shrink: 0;
   }
   .card { width: min(100%, 470px); border-radius: 12px; padding: 6px 10px 8px; overflow-wrap: anywhere; }
-  .head { display: flex; justify-content: space-between; align-items: center; gap: 10px; color: var(--text-dim); font-size: 12px; }
+  .head { display: flex; justify-content: space-between; align-items: center; gap: 10px; color: var(--text-dim); font-size: calc(12px * var(--text-scale, var(--scale, 1))); }
   .dismiss { border: 0; background: none; color: inherit; border-radius: 6px; cursor: pointer; display: grid; place-items: center; min-width: 24px; min-height: 24px; }
   .dismiss:hover { background: var(--bg-hover); }
   p { margin: 0; color: var(--text); white-space: pre-wrap; }
-  .attachment { display: block; color: var(--text-dim); font-size: 12px; }
+  .attachment { display: block; color: var(--text-dim); font-size: calc(12px * var(--text-scale, var(--scale, 1))); }
 </style>

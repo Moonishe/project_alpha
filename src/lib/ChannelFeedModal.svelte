@@ -663,10 +663,12 @@
     border-radius: var(--radius-card, 22px);
     border: 1px solid var(--contour-edge, var(--border));
     color: var(--text);
+    overflow: hidden;
     outline: none;
   }
 
   .feed-head {
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -705,6 +707,10 @@
   }
 
   .feed-controls {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -770,8 +776,9 @@
   }
 
   .feed-error {
+    flex: none;
     margin: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--danger, #e5484d);
   }
 
@@ -779,6 +786,7 @@
     flex: 1;
     min-height: 160px;
     overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -800,7 +808,7 @@
     padding: 12px 14px;
     border-radius: var(--radius-control, 14px);
     border: 1px solid rgb(255 255 255 / 11%);
-    background: color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
+    background: color-mix(in srgb, var(--bg-raised) 80%, rgb(var(--glass-rgb, 16 22 34) / 72%));
     color: var(--text);
     font: inherit;
     cursor: pointer;
@@ -846,7 +854,7 @@
     align-self: flex-start;
     padding: 2px 7px;
     border-radius: 999px;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     background: color-mix(in oklch, var(--accent) 18%, transparent);
     color: var(--link);
@@ -855,7 +863,7 @@
   .feed-card-date {
     flex-shrink: 0;
     color: var(--text-dim);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .feed-card-body {
@@ -875,7 +883,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
 
@@ -895,12 +903,12 @@
     margin: 6px 0 4px;
   }
   .feed-unread-pill {
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     padding: 2px 7px;
     border-radius: 999px;
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-text, #fff);
   }
   .feed-search-bar {
     display: flex;
@@ -955,12 +963,18 @@
     gap: 8px;
     max-height: 100px;
     overflow-y: auto;
+    overscroll-behavior: contain;
   }
   .feed-peer-pick {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .feed-card {
+      transition: none;
+    }
   }
   .feed-subnote {
     font-size: 12px;

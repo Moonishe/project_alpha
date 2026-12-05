@@ -66,6 +66,7 @@ pub struct Sender<T: Transport, M: mtp::Mtp> {
     state: connection::State<T, M>,
     requests: Vec<Request>,
     next_ping: Instant,
+    pending_ping: Option<(i64, oneshot::Receiver<Result<Vec<u8>, InvocationError>>)>,
 }
 
 struct Request {
@@ -108,6 +109,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
             state: connection::State::new(transport, mtp),
             requests: vec![],
             next_ping: Instant::now() + PING_DELAY,
+            pending_ping: None,
         })
     }
 
@@ -204,8 +206,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
                 })
             }
             _ = sleep => {
-                self.on_ping_timeout();
-                Ok(Vec::new())
+                self.on_ping_timeout().map(|()| Vec::new())
             }
         };
 
@@ -282,11 +283,25 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         }
     }
 
-    /// Handle a ping timeout, meaning we need to enqueue a new ping request.
-    fn on_ping_timeout(&mut self) {
+    /// Require a matching pong before enqueueing the next keepalive.
+    fn on_ping_timeout(&mut self) -> Result<(), ReadError> {
+        if let Some((id, rx)) = &mut self.pending_ping {
+            let pong = rx
+                .try_recv()
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|body| tl::enums::Pong::from_bytes(&body).ok());
+            if !matches!(pong, Some(tl::enums::Pong::Pong(p)) if p.ping_id == *id) {
+                return Err(ReadError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no matching keepalive pong before deadline",
+                )));
+            }
+        }
         let ping_id = generate_random_id();
         debug!("enqueueing keepalive ping {}", ping_id);
-        let (tx, _rx) = oneshot::channel();
+        let (tx, rx) = oneshot::channel();
+        self.pending_ping = Some((ping_id, rx));
         self.enqueue_body(
             tl::functions::PingDelayDisconnect {
                 ping_id,
@@ -296,6 +311,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
             tx,
         );
         self.next_ping = Instant::now() + PING_DELAY;
+        Ok(())
     }
 
     /// Handle errors that occured while performing I/O.
@@ -576,7 +592,8 @@ pub async fn generate_auth_key<T: Transport>(
         addr: sender.addr,
         state: sender.state.into_encrypted(auth),
         requests: sender.requests,
-        next_ping: Instant::now() + PING_DELAY,
+        next_ping: sender.next_ping,
+        pending_ping: sender.pending_ping,
     })
 }
 

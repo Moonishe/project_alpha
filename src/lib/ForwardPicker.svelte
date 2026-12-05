@@ -405,9 +405,11 @@
   }
 
   .destination-topics {
+    flex: 1 1 auto;
     display: flex;
     flex-direction: column;
     min-height: 0;
+    overflow: hidden;
   }
 
   h2 {
@@ -460,6 +462,7 @@
     min-height: 0;
     margin: 0 -10px;
     overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -573,7 +576,8 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .row {
+    .row,
+    .acct-chip {
       transition: none;
     }
   }

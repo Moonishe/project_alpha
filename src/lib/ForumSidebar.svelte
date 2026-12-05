@@ -123,10 +123,15 @@
     width: 34px;
     height: 34px;
     flex: 0 0 auto;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--text);
   }
 
   .topic-scroll {
     overflow: auto;
+    overscroll-behavior: contain;
     min-height: 0;
     padding: 6px;
   }
@@ -138,8 +143,12 @@
     width: 100%;
     min-height: 45px;
     margin: 1px 0;
+    border: none;
     border-radius: var(--radius-control, 10px);
     padding: 6px 8px;
+    background: transparent;
+    color: var(--text);
+    font-weight: 400;
     text-align: left;
   }
 
@@ -154,8 +163,12 @@
     width: 30px;
     height: 30px;
     flex: 0 0 auto;
-    color: var(--topic-color, var(--accent));
+    color: color-mix(in srgb, var(--topic-color, var(--accent)) 72%, #ffffff 28%);
     font-weight: 700;
+  }
+
+  :global(:root[data-theme="light"]) .mark {
+    color: color-mix(in srgb, var(--topic-color, var(--accent)) 78%, #000000 22%);
   }
 
   .topic-content { min-width: 0; flex: 1; }
@@ -166,8 +179,8 @@
   }
 
   .forum-title, .topic-label { display: block; font-weight: 600; }
-  .topic-preview { display: block; font-size: 12px; color: var(--text-dim); }
-  .unread { font-size: 12px; font-variant-numeric: tabular-nums; }
-  .state { margin: 10px 8px; font-size: 13px; color: var(--text-dim); }
-  .more { margin: 3px 8px; color: var(--accent); padding: 5px 0; }
+  .topic-preview { display: block; font-size: calc(12px * var(--text-scale, var(--scale, 1))); color: var(--text-dim); }
+  .unread { font-size: calc(12px * var(--text-scale, var(--scale, 1))); font-variant-numeric: tabular-nums; }
+  .state { margin: 10px 8px; font-size: calc(13px * var(--text-scale, var(--scale, 1))); color: var(--text-dim); }
+  .more { margin: 3px 8px; background: transparent; border: none; color: var(--accent); padding: 5px 0; }
 </style>

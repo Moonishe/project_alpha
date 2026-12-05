@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
@@ -76,12 +76,31 @@ pub struct RoundWindowCommand {
     pub value: Option<f64>,
 }
 
+struct GeometrySave {
+    path: PathBuf,
+    geometry: RoundWindowGeometry,
+    revision: u64,
+    written: Arc<Mutex<u64>>,
+}
+
+impl GeometrySave {
+    fn write(self) {
+        let mut written = self.written.lock().unwrap_or_else(|p| p.into_inner());
+        if self.revision > *written && save_geometry(&self.path, &self.geometry).is_ok() {
+            *written = self.revision;
+        }
+    }
+}
+
 pub struct RoundWindowState {
+    save_revision: AtomicU64,
+    written_revision: Arc<Mutex<u64>>,
     path: PathBuf,
     geometry: Mutex<RoundWindowGeometry>,
     latest_session: Mutex<Option<RoundWindowSession>>,
     lifecycle: Mutex<()>,
     close_epoch: AtomicU64,
+    applied_capture_mode: Mutex<Option<u8>>,
 }
 
 impl RoundWindowState {
@@ -91,9 +110,12 @@ impl RoundWindowState {
         Self {
             path,
             geometry: Mutex::new(geometry),
+            save_revision: AtomicU64::new(0),
+            written_revision: Arc::new(Mutex::new(0)),
             latest_session: Mutex::new(None),
             lifecycle: Mutex::new(()),
             close_epoch: AtomicU64::new(0),
+            applied_capture_mode: Mutex::new(None),
         }
     }
 
@@ -115,7 +137,7 @@ impl RoundWindowState {
 
     pub fn set_geometry(&self, x: Option<i32>, y: Option<i32>, scale: u32) -> RoundWindowGeometry {
         let next = self.set_geometry_in_memory(x, y, scale);
-        let _ = save_geometry(&self.path, &next);
+        self.persist_geometry();
         next
     }
 
@@ -138,7 +160,7 @@ impl RoundWindowState {
 
     pub fn set_position(&self, x: i32, y: i32) -> RoundWindowGeometry {
         let next = self.update_position_in_memory(x, y);
-        let _ = save_geometry(&self.path, &next);
+        self.persist_geometry();
         next
     }
 
@@ -157,16 +179,24 @@ impl RoundWindowState {
         (self.path.clone(), *self.lock_geometry())
     }
 
+    fn geometry_save(&self) -> GeometrySave {
+        let geometry = self.lock_geometry();
+        GeometrySave {
+            path: self.path.clone(),
+            geometry: *geometry,
+            revision: self.save_revision.fetch_add(1, Ordering::Relaxed) + 1,
+            written: Arc::clone(&self.written_revision),
+        }
+    }
+
     /// Persists the current in-memory geometry to disk synchronously.
     pub fn persist_geometry(&self) {
-        let current = *self.lock_geometry();
-        let _ = save_geometry(&self.path, &current);
+        self.geometry_save().write();
     }
 
     /// Persists the current in-memory geometry to disk on the blocking pool.
     pub fn persist_geometry_async(&self) {
-        let (path, current) = self.persistence_snapshot();
-        spawn_save_geometry(path, current);
+        spawn_save_geometry(self.geometry_save());
     }
 
     pub fn set_latest_session(&self, session: Option<RoundWindowSession>) {
@@ -235,24 +265,62 @@ pub fn clamp_physical_position(
     clamp_to_work_area(physical_x, physical_y, size, area)
 }
 
-fn apply_capture_protection(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
+fn apply_capture_protection(
+    app: &tauri::AppHandle,
+    win: &tauri::WebviewWindow,
+    is_new_window: bool,
+) -> Result<(), UiError> {
     #[cfg(windows)]
-    if let Some(tg) = app.try_state::<crate::tg::Telegram>() {
+    {
+        let tg = app.try_state::<crate::tg::Telegram>().ok_or_else(|| {
+            UiError::new("ROUND_WINDOW_OPEN_FAILED", "Capture settings unavailable")
+        })?;
         let mode = tg.settings.get().capture_protection;
-        if mode > 0 {
-            if let Ok(hwnd) = win.hwnd() {
-                let _ = crate::windows_shell::set_capture_protection(hwnd, mode);
+        let prev_mode = app
+            .try_state::<RoundWindowState>()
+            .and_then(|s| *s.applied_capture_mode.lock().unwrap_or_else(|p| p.into_inner()));
+        if !is_new_window && prev_mode == Some(mode) {
+            return Ok(());
+        }
+        if mode > 0 || prev_mode.is_some_and(|m| m > 0) {
+            if mode > 0 {
+                if let Err(hide_err) = win.hide() {
+                    win.destroy().map_err(|destroy_err| {
+                        UiError::new(
+                            "ROUND_WINDOW_OPEN_FAILED",
+                            format!(
+                                "Could not hide PiP: {hide_err}; could not destroy it: {destroy_err}"
+                            ),
+                        )
+                    })?;
+                    return Err(UiError::new("ROUND_WINDOW_OPEN_FAILED", hide_err.to_string()));
+                }
             }
+            let hwnd = win
+                .hwnd()
+                .map_err(|e| UiError::new("ROUND_WINDOW_OPEN_FAILED", e.to_string()))?;
+            crate::windows_shell::set_capture_protection(hwnd, mode)
+                .map_err(|e| UiError::new("ROUND_WINDOW_OPEN_FAILED", e.to_string()))?;
+        }
+        if let Some(state) = app.try_state::<RoundWindowState>() {
+            *state
+                .applied_capture_mode
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(mode);
         }
     }
     #[cfg(not(windows))]
-    let _ = (app, win);
+    let _ = (app, win, is_new_window);
+    Ok(())
 }
 
 fn open_or_update_in_memory(
     app: &tauri::AppHandle,
     scale: u32,
-) -> Result<Option<(PathBuf, RoundWindowGeometry)>, UiError> {
+) -> Result<Option<GeometrySave>, UiError> {
+    if app.get_webview_window("main").is_none() {
+        return Ok(None);
+    }
     let clamped_scale = clamp_scale(scale);
     let saved = app
         .try_state::<RoundWindowState>()
@@ -276,18 +344,19 @@ fn open_or_update_in_memory(
         area,
     );
 
-    let to_persist = app.try_state::<RoundWindowState>().map(|state| {
-        state.set_geometry_in_memory(Some(target_x), Some(target_y), clamped_scale);
-        state.persistence_snapshot()
-    });
-
     if let Some(win) = app.get_webview_window(ROUND_WINDOW_LABEL) {
         let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
         let _ = win.set_size(PhysicalSize::new(phys_size as u32, phys_size as u32));
-        apply_capture_protection(app, &win);
-        if !win.is_visible().unwrap_or(false) {
-            let _ = win.show();
+        if let Err(err) = apply_capture_protection(app, &win, false)
+            .and_then(|()| win.show().map_err(|e| UiError::new("ROUND_WINDOW_OPEN_FAILED", e.to_string())))
+        {
+            let _ = win.destroy();
+            return Err(err);
         }
+        let to_persist = app.try_state::<RoundWindowState>().map(|state| {
+            state.set_geometry_in_memory(Some(target_x), Some(target_y), clamped_scale);
+            state.geometry_save()
+        });
         return Ok(to_persist);
     }
 
@@ -304,15 +373,24 @@ fn open_or_update_in_memory(
     .resizable(false)
     .focused(false)
     .shadow(false)
-    .visible(true)
+    .visible(false)
     .inner_size(logical_size, logical_size)
     .position(target_x as f64 / sf, target_y as f64 / sf)
     .build()
     .map_err(|e| UiError::new("ROUND_WINDOW_OPEN_FAILED", e.to_string()))?;
     let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
     let _ = win.set_size(PhysicalSize::new(phys_size as u32, phys_size as u32));
-    apply_capture_protection(app, &win);
+    if let Err(err) = apply_capture_protection(app, &win, true)
+        .and_then(|()| win.show().map_err(|e| UiError::new("ROUND_WINDOW_OPEN_FAILED", e.to_string())))
+    {
+        let _ = win.destroy();
+        return Err(err);
+    }
 
+    let to_persist = app.try_state::<RoundWindowState>().map(|state| {
+        state.set_geometry_in_memory(Some(target_x), Some(target_y), clamped_scale);
+        state.geometry_save()
+    });
     Ok(to_persist)
 }
 
@@ -320,8 +398,8 @@ fn open_or_update_in_memory(
 /// stealing keyboard focus from `"main"`, persisting geometry on the blocking
 /// pool so the UI thread never blocks on disk I/O.
 pub fn open_or_update(app: &tauri::AppHandle, scale: u32) -> Result<(), UiError> {
-    if let Some((path, geom)) = open_or_update_in_memory(app, scale)? {
-        spawn_save_geometry(path, geom);
+    if let Some(save) = open_or_update_in_memory(app, scale)? {
+        spawn_save_geometry(save);
     }
     Ok(())
 }
@@ -329,13 +407,13 @@ pub fn open_or_update(app: &tauri::AppHandle, scale: u32) -> Result<(), UiError>
 /// Async variant of [`open_or_update`] for async Tauri commands: awaits
 /// `save_geometry` on `tokio::task::spawn_blocking` off the Win32 UI thread.
 pub async fn open_or_update_async(app: &tauri::AppHandle, scale: u32) -> Result<(), UiError> {
-    if let Some((path, geom)) = open_or_update_in_memory(app, scale)? {
-        persist_geometry_blocking(path, geom).await;
+    if let Some(save) = open_or_update_in_memory(app, scale)? {
+        persist_geometry_blocking(save).await;
     }
     Ok(())
 }
 
-fn close_in_memory(app: &tauri::AppHandle) -> Result<Option<(PathBuf, RoundWindowGeometry)>, UiError> {
+fn close_in_memory(app: &tauri::AppHandle) -> Result<Option<GeometrySave>, UiError> {
     let Some(win) = app.get_webview_window(ROUND_WINDOW_LABEL) else {
         return Ok(None);
     };
@@ -352,10 +430,16 @@ fn close_in_memory(app: &tauri::AppHandle) -> Result<Option<(PathBuf, RoundWindo
                 state.geometry().scale,
             );
             state.update_position_in_memory(clamped_x, clamped_y);
-            to_persist = Some(state.persistence_snapshot());
+            to_persist = Some(state.geometry_save());
         }
     }
 
+    if let Some(state) = app.try_state::<RoundWindowState>() {
+        *state
+            .applied_capture_mode
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
     win.close()
         .map_err(|e| UiError::new("ROUND_WINDOW_CLOSE_FAILED", e.to_string()))?;
     Ok(to_persist)
@@ -364,17 +448,33 @@ fn close_in_memory(app: &tauri::AppHandle) -> Result<Option<(PathBuf, RoundWindo
 /// Closes `"round-pip"` if open, persisting its clamped physical position off
 /// the UI thread.
 pub fn close(app: &tauri::AppHandle) -> Result<(), UiError> {
-    if let Some((path, geom)) = close_in_memory(app)? {
-        spawn_save_geometry(path, geom);
+    if let Some(save) = close_in_memory(app)? {
+        spawn_save_geometry(save);
     }
     Ok(())
+}
+
+/// Synchronously closes `"round-pip"` and flushes geometry (used on process exit).
+pub fn close_sync(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<RoundWindowState>() {
+        state.bump_close_epoch();
+        let _guard = state.lock_lifecycle();
+        state.set_latest_session(None);
+        if let Ok(Some(save)) = close_in_memory(app) {
+            save.write();
+        } else {
+            state.persist_geometry();
+        }
+    } else if let Ok(Some(save)) = close_in_memory(app) {
+        save.write();
+    }
 }
 
 /// Async variant of [`close`] for async Tauri commands: awaits `save_geometry`
 /// on `tokio::task::spawn_blocking` off the Win32 UI thread.
 pub async fn close_async(app: &tauri::AppHandle) -> Result<(), UiError> {
-    if let Some((path, geom)) = close_in_memory(app)? {
-        persist_geometry_blocking(path, geom).await;
+    if let Some(save) = close_in_memory(app)? {
+        persist_geometry_blocking(save).await;
     }
     Ok(())
 }
@@ -470,17 +570,12 @@ fn save_geometry(path: &Path, geometry: &RoundWindowGeometry) -> std::io::Result
     crate::config::write_private_json(path, &raw)
 }
 
-fn spawn_save_geometry(path: PathBuf, geometry: RoundWindowGeometry) {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _ = save_geometry(&path, &geometry);
-    });
+fn spawn_save_geometry(save: GeometrySave) {
+    tauri::async_runtime::spawn_blocking(move || save.write());
 }
 
-async fn persist_geometry_blocking(path: PathBuf, geometry: RoundWindowGeometry) {
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = save_geometry(&path, &geometry);
-    })
-    .await;
+async fn persist_geometry_blocking(save: GeometrySave) {
+    let _ = tokio::task::spawn_blocking(move || save.write()).await;
 }
 
 #[cfg(test)]

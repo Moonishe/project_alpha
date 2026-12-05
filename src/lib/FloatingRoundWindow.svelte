@@ -7,6 +7,7 @@
 
   type RoundApiExt = {
     roundWindowCommand?: (command: RoundWindowCommand) => Promise<void>;
+    roundWindowSession?: () => Promise<RoundWindowSession | null>;
   };
 
   const CIRC = 301.6;
@@ -19,7 +20,7 @@
   let duration = $state(0);
   let error = $state(false);
   let lastProgressSentAt = 0;
-  let lastSentMediaKey = "";
+  let lastSentMediaKey = $state("");
   let destroyed = false;
 
   const total = $derived(duration || session?.durationSec || 0);
@@ -73,7 +74,7 @@
 
     session = next;
     error = false;
-    duration = next.durationSec > 0 ? next.durationSec : duration;
+    duration = next.durationSec > 0 ? next.durationSec : sameMedia ? duration : 0;
     if (!sameMedia && Number.isFinite(next.positionSec) && next.positionSec >= 0) {
       position = next.positionSec;
     }
@@ -148,6 +149,17 @@
         } else {
           unlisten = fn;
           sendCommand("ready", null);
+          const fetchInitial = (api as unknown as RoundApiExt).roundWindowSession;
+          const req = fetchInitial
+            ? fetchInitial()
+            : invoke<RoundWindowSession | null>("round_window_session");
+          void req
+            .then((initial) => {
+              if (!destroyed && !session && initial) {
+                applySession(initial);
+              }
+            })
+            .catch(() => {});
         }
       })
       .catch(() => {});
@@ -175,6 +187,7 @@
     aria-label={session?.title || "Видеосообщение"}
   >
     {#if safeSrc && !error}
+      {#key lastSentMediaKey}
       <!-- svelte-ignore a11y_media_has_caption -->
       <video
         bind:this={video}
@@ -229,6 +242,7 @@
           sendCommand("error", null);
         }}
       ></video>
+      {/key}
     {:else if error}
       <div class="empty-state" data-tauri-drag-region>
         <span>Ошибка видео</span>
@@ -306,7 +320,7 @@
     aspect-ratio: 1;
     border-radius: 50%;
     overflow: hidden;
-    background: rgb(14 20 30 / 0.82);
+    background: color-mix(in srgb, var(--bg, #0e1420) 82%, transparent);
     box-shadow: 0 2px 6px rgb(0 0 0 / 0.28), 0 0 0 0.5px rgb(0 0 0 / 0.38);
     cursor: grab;
   }

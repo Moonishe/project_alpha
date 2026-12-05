@@ -70,45 +70,69 @@ function normalizeAutoLock(value: unknown): AutoLockMinutes {
   return num === 1 || num === 5 || num === 15 || num === 60 ? num : 0;
 }
 
-function readStored(): StoredPasscode | null {
+type StoredReadResult =
+  | { kind: "missing" }
+  | { kind: "corrupt" }
+  | { kind: "ok"; value: StoredPasscode };
+
+function readStoredResult(): StoredReadResult {
   try {
-    if (typeof localStorage === "undefined") return null;
+    if (typeof localStorage === "undefined") return { kind: "missing" };
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
+    if (raw === null) return { kind: "missing" };
+    if (!raw.trim()) return { kind: "corrupt" };
     const parsed = JSON.parse(raw) as Partial<StoredPasscode>;
     if (
+      !parsed ||
+      typeof parsed !== "object" ||
       parsed.version !== 1 ||
       typeof parsed.saltHex !== "string" ||
       typeof parsed.pinHashHex !== "string" ||
       !parsed.saltHex ||
       !parsed.pinHashHex
     ) {
-      return null;
+      return { kind: "corrupt" };
     }
     return {
-      version: 1,
-      saltHex: parsed.saltHex,
-      pinHashHex: parsed.pinHashHex,
-      panicSaltHex: typeof parsed.panicSaltHex === "string" ? parsed.panicSaltHex : null,
-      panicHashHex: typeof parsed.panicHashHex === "string" ? parsed.panicHashHex : null,
-      autoLockMinutes: normalizeAutoLock(parsed.autoLockMinutes),
+      kind: "ok",
+      value: {
+        version: 1,
+        saltHex: parsed.saltHex,
+        pinHashHex: parsed.pinHashHex,
+        panicSaltHex: typeof parsed.panicSaltHex === "string" ? parsed.panicSaltHex : null,
+        panicHashHex: typeof parsed.panicHashHex === "string" ? parsed.panicHashHex : null,
+        autoLockMinutes: normalizeAutoLock(parsed.autoLockMinutes),
+      },
     };
   } catch {
-    return null;
+    return { kind: "corrupt" };
   }
 }
 
+function readStored(): StoredPasscode | null {
+  const res = readStoredResult();
+  return res.kind === "ok" ? res.value : null;
+}
+
 export function getPasscodeState(): PasscodeState {
-  const stored = readStored();
-  if (!stored) {
+  const res = readStoredResult();
+  if (res.kind === "missing") {
     return { enabled: false, hasPanicCode: false, autoLockMinutes: 0 };
   }
+  if (res.kind === "corrupt") {
+    // Fail closed if a persisted passcode record was corrupted/tampered with.
+    return { enabled: true, hasPanicCode: false, autoLockMinutes: 0 };
+  }
+  const stored = res.value;
   return {
     enabled: true,
     hasPanicCode: Boolean(stored.panicSaltHex && stored.panicHashHex),
     autoLockMinutes: stored.autoLockMinutes,
   };
 }
+
+let passcodeSetEpoch = 0;
+let passcodeClearEpoch = 0;
 
 export async function setPasscode(
   pin: string,
@@ -130,7 +154,8 @@ export async function setPasscode(
     }
   }
 
-  const prev = readStored();
+  const mySetEpoch = ++passcodeSetEpoch;
+  const myClearEpoch = passcodeClearEpoch;
   const saltHex = randomSaltHex();
   const pinHashHex = await deriveHashHex(cleanPin, saltHex);
 
@@ -139,13 +164,28 @@ export async function setPasscode(
   if (cleanPanic) {
     panicSaltHex = randomSaltHex();
     panicHashHex = await deriveHashHex(cleanPanic, panicSaltHex);
-  } else if (options?.keepExistingPanic && prev?.panicSaltHex && prev?.panicHashHex) {
-    const panicCollision = await deriveHashHex(cleanPin, prev.panicSaltHex);
-    if (timingSafeEqualHex(panicCollision, prev.panicHashHex)) {
-      throw new Error("Основной PIN должен отличаться от текущего кода паники");
+  } else if (options?.keepExistingPanic) {
+    const latest = readStored();
+    if (latest?.panicSaltHex && latest?.panicHashHex) {
+      const panicCollision = await deriveHashHex(cleanPin, latest.panicSaltHex);
+      if (timingSafeEqualHex(panicCollision, latest.panicHashHex)) {
+        throw new Error("Основной PIN должен отличаться от текущего кода паники");
+      }
+      // Re-read synchronously after the final await so a concurrent clearPanicCode()
+      // cannot have its cleared panic hash resurrected by this write.
+      const afterCollision = readStored();
+      if (
+        afterCollision?.panicSaltHex === latest.panicSaltHex &&
+        afterCollision?.panicHashHex === latest.panicHashHex
+      ) {
+        panicSaltHex = afterCollision.panicSaltHex;
+        panicHashHex = afterCollision.panicHashHex;
+      }
     }
-    panicSaltHex = prev.panicSaltHex;
-    panicHashHex = prev.panicHashHex;
+  }
+
+  if (mySetEpoch !== passcodeSetEpoch || myClearEpoch !== passcodeClearEpoch) {
+    throw new Error("Код-пароль был изменён во время сохранения, повторите попытку");
   }
 
   const payload: StoredPasscode = {
@@ -164,11 +204,18 @@ export function setPasscodeAutoLock(minutes: AutoLockMinutes): PasscodeState {
   const stored = readStored();
   if (!stored) return { enabled: false, hasPanicCode: false, autoLockMinutes: 0 };
   stored.autoLockMinutes = normalizeAutoLock(minutes);
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
+    }
+  } catch {
+    // Ignore storage write errors in restricted environments.
+  }
   return getPasscodeState();
 }
 
 export function clearPasscode(): PasscodeState {
+  passcodeClearEpoch += 1;
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.removeItem(STORAGE_KEY);
@@ -176,7 +223,7 @@ export function clearPasscode(): PasscodeState {
   } catch {
     // Ignore storage removal errors in restricted environments.
   }
-  return { enabled: false, hasPanicCode: false, autoLockMinutes: 0 };
+  return getPasscodeState();
 }
 
 export function clearPanicCode(): PasscodeState {
@@ -195,8 +242,10 @@ export function clearPanicCode(): PasscodeState {
 }
 
 export async function verifyPasscode(input: string): Promise<"ok" | "panic" | "wrong"> {
-  const stored = readStored();
-  if (!stored) return "ok";
+  const res = readStoredResult();
+  if (res.kind === "missing") return "ok";
+  if (res.kind === "corrupt") return "wrong";
+  const stored = res.value;
   const candidate = input.trim();
   if (!candidate) return "wrong";
 

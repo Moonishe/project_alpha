@@ -681,7 +681,7 @@ export function deriveCustomAccentTokens(hex: string, theme: "dark" | "light"): 
     const accentRgb = tuneHslContrast(h, sat, Math.min(0.46, Math.max(0.24, l)), white, 4.7, "down");
     const linkRgb = tuneHslContrast(h, sat, Math.min(0.44, Math.max(0.22, l)), white, 4.7, "down");
     const bubbleRgb = hslToRgb(h, Math.min(0.82, sat), 0.56);
-    const activeRgb = hslToRgb(h, Math.min(0.84, sat), 0.50);
+    const activeRgb = tuneHslContrast(h, Math.min(0.84, sat), 0.44, white, 4.9, "down");
     const bubbleContrastDark = wcagContrast(bubbleRgb, darkInk);
     const bubbleFinalRgb = bubbleContrastDark >= 4.6 ? bubbleRgb : tuneHslContrast(h, sat, 0.58, darkInk, 4.6, "up");
     const onAccentWhite = wcagContrast(accentRgb, white);
@@ -706,14 +706,17 @@ export function deriveCustomAccentTokens(hex: string, theme: "dark" | "light"): 
   const darkInk: [number, number, number] = [6, 18, 31];
   const accentRgb = tuneHslContrast(h, sat, Math.max(0.56, Math.min(0.76, l)), darkRaised, 4.8, "up");
   const linkRgb = tuneHslContrast(h, sat, Math.max(0.62, Math.min(0.80, l + 0.04)), darkRaised, 5.0, "up");
-  const bubbleRgb = tuneHslContrast(h, Math.min(0.66, sat * 0.85), 0.30, white, 5.2, "down");
+  const bubbleSaturation = Math.min(0.66, sat * 0.85);
+  const activeRgb = tuneHslContrast(h, bubbleSaturation, 0.30, white, 5.2, "down");
+  // The white highlight on outgoing bubbles reduces the contrast of their text.
+  const bubbleRgb = tuneHslContrast(h, bubbleSaturation, 0.30, white, 7.6, "down");
   const accentText = wcagContrast(accentRgb, darkInk) >= wcagContrast(accentRgb, white) ? "#06121f" : "#ffffff";
   const irid1 = hslToRgb(h, Math.min(0.92, sat + 0.12), 0.70);
   const irid2 = hslToRgb(h + 38, Math.min(0.92, sat + 0.12), 0.72);
   return {
     accent: rgbToHex(...accentRgb),
     accentText,
-    bgActive: rgbToHex(...bubbleRgb),
+    bgActive: rgbToHex(...activeRgb),
     bubbleOut: rgbToHex(...bubbleRgb),
     link: rgbToHex(...linkRgb),
     iridCyan: `rgb(${irid1[0]} ${irid1[1]} ${irid1[2]} / 26%)`,
@@ -838,205 +841,23 @@ export function listDensityPctToMetrics(pct: number): {
 }
 
 function load(): Stored {
+  let rawStr: string | null = null;
   try {
-    const raw = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Record<string, unknown>;
-    const out: Stored = {
-      ...DEFAULTS,
-      adBlockWhitelist: [...DEFAULTS.adBlockWhitelist],
-      keepLocallyPeers: [...DEFAULTS.keepLocallyPeers],
-      contextQuickActions: [...DEFAULTS.contextQuickActions],
-      pluginBlockedHashes: [...DEFAULTS.pluginBlockedHashes],
-      feedCategories: [],
-      feedHiddenPeers: [],
-      linkGuardAllowlist: [...DEFAULTS.linkGuardAllowlist],
-      photoPickerCustomFolders: [...DEFAULTS.photoPickerCustomFolders],
-      neuralTyping: { ...DEFAULT_NEURAL_TYPING },
-    };
-    // Corrupt/foreign values must not reach CSS: an unknown textSize used to
-    // produce `--scale: "undefined"`, and a string boolean flipped truthiness.
-    out.textSize = pickEnum(raw.textSize, SIZES, DEFAULTS.textSize);
-    if (typeof raw.textScalePct === "number" && Number.isFinite(raw.textScalePct)) {
-      out.textScalePct = Math.round(pickNum(raw.textScalePct, 0, 200, DEFAULTS.textScalePct));
-    } else {
-      out.textScalePct = textSizeToPct(out.textSize);
+    rawStr = localStorage.getItem(KEY);
+    const parsed: unknown = JSON.parse(rawStr ?? "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Settings root is not an object");
     }
-    out.glassTier = pickEnum(raw.glassTier, GLASS_TIERS, DEFAULTS.glassTier);
-    out.glassTransparency = Math.round(
-      pickNum(raw.glassTransparency, 0, 100, DEFAULTS.glassTransparency),
-    );
-    out.atmosphere = pickEnum(raw.atmosphere, ATMOSPHERES, DEFAULTS.atmosphere);
-    out.folderPosition = pickEnum(raw.folderPosition, FOLDER_POSITIONS, DEFAULTS.folderPosition);
-    out.accentPalette = pickEnum(raw.accentPalette, ACCENT_PALETTES, DEFAULTS.accentPalette);
-    out.customAccentColor = normalizeHexColor(raw.customAccentColor, DEFAULTS.customAccentColor);
-    out.iconPack = pickEnum(raw.iconPack, ICON_PACKS, DEFAULTS.iconPack);
-    out.iconTint = pickEnum(raw.iconTint, ICON_TINT_MODES, DEFAULTS.iconTint);
-    out.bubbleRadius = pickEnum(raw.bubbleRadius, BUBBLE_RADII, DEFAULTS.bubbleRadius);
-    if (typeof raw.bubbleRadiusPct === "number" && Number.isFinite(raw.bubbleRadiusPct)) {
-      out.bubbleRadiusPct = Math.round(pickNum(raw.bubbleRadiusPct, 0, 100, DEFAULTS.bubbleRadiusPct));
-      out.bubbleRadius = pctToBubbleRadius(out.bubbleRadiusPct);
-    } else {
-      out.bubbleRadiusPct = bubbleRadiusToPct(out.bubbleRadius);
-    }
-    out.listDensity = pickEnum(raw.listDensity, LIST_DENSITIES, DEFAULTS.listDensity);
-    if (typeof raw.listDensityPct === "number" && Number.isFinite(raw.listDensityPct)) {
-      out.listDensityPct = Math.round(pickNum(raw.listDensityPct, 0, 100, DEFAULTS.listDensityPct));
-      out.listDensity = pctToListDensity(out.listDensityPct);
-    } else {
-      out.listDensityPct = listDensityToPct(out.listDensity);
-    }
-    out.undoSendMode = pickEnum(raw.undoSendMode, UNDO_MODES, DEFAULTS.undoSendMode);
-    out.chatWeekdayMode = pickEnum(raw.chatWeekdayMode, CHAT_WEEKDAY_MODES, DEFAULTS.chatWeekdayMode);
-    out.linkGuardMode = pickEnum(raw.linkGuardMode, LINK_GUARD_MODES, DEFAULTS.linkGuardMode);
-    out.hidePhoneMode = pickEnum(raw.hidePhoneMode, HIDE_PHONE_MODES, DEFAULTS.hidePhoneMode);
-    out.doubleRmbAction = pickEnum(raw.doubleRmbAction, DOUBLE_RMB_ACTIONS, DEFAULTS.doubleRmbAction);
-    if (typeof raw.keywordRadarWords === "string" && raw.keywordRadarWords.length <= 2048) {
-      out.keywordRadarWords = raw.keywordRadarWords;
-    }
-    if (Array.isArray(raw.contextQuickActions)) {
-      const picked: QuickContextActionId[] = [];
-      for (const id of raw.contextQuickActions) {
-        if (
-          typeof id === "string" &&
-          (QUICK_CONTEXT_ACTION_IDS as readonly string[]).includes(id) &&
-          !picked.includes(id as QuickContextActionId)
-        ) {
-          picked.push(id as QuickContextActionId);
-          if (picked.length >= 5) break;
-        }
-      }
-      out.contextQuickActions = picked;
-    }
-    out.pluginProtectionLevel = pickEnum(
-      raw.pluginProtectionLevel,
-      PLUGIN_PROTECTION_LEVELS,
-      DEFAULTS.pluginProtectionLevel,
-    );
-    if (Array.isArray(raw.pluginBlockedHashes)) {
-      const uniq = new Set<string>();
-      for (const h of raw.pluginBlockedHashes) {
-        if (typeof h === "string") {
-          const norm = h.trim().toLowerCase();
-          if (/^[0-9a-f]{16,64}$/.test(norm)) {
-            uniq.add(norm);
-            if (uniq.size >= 200) break;
-          }
-        }
-      }
-      out.pluginBlockedHashes = [...uniq];
-    }
-    out.roundVideoSize = pickEnum(raw.roundVideoSize, ROUND_VIDEO_SIZES, DEFAULTS.roundVideoSize);
-    out.stickerSizePx = Math.round(pickNum(raw.stickerSizePx, 120, 260, DEFAULTS.stickerSizePx));
-    out.customNotifySound = pickEnum(raw.customNotifySound, NOTIFY_SOUND_PRESETS, DEFAULTS.customNotifySound);
-    if (Array.isArray(raw.feedHiddenPeers)) {
-      const uniq = new Set<number>();
-      for (const id of raw.feedHiddenPeers) {
-        if (typeof id === "number" && Number.isSafeInteger(id)) {
-          uniq.add(id);
-          if (uniq.size >= 500) break;
-        }
-      }
-      out.feedHiddenPeers = [...uniq];
-    }
-    if (Array.isArray(raw.feedCategories)) {
-      const cats: FeedCategory[] = [];
-      for (const c of raw.feedCategories) {
-        if (!c || typeof c !== "object") continue;
-        const obj = c as Partial<FeedCategory>;
-        const id = typeof obj.id === "string" ? obj.id.trim().slice(0, 32) : "";
-        const name = typeof obj.name === "string" ? obj.name.trim().slice(0, 32) : "";
-        const emoji = typeof obj.emoji === "string" ? obj.emoji.trim().slice(0, 8) : "📁";
-        const peerIds = Array.isArray(obj.peerIds)
-          ? [...new Set(obj.peerIds.filter((p): p is number => typeof p === "number" && Number.isSafeInteger(p)))].slice(0, 200)
-          : [];
-        if (id && name) {
-          cats.push({ id, name, emoji: emoji || "📁", peerIds });
-          if (cats.length >= 20) break;
-        }
-      }
-      out.feedCategories = cats;
-    }
-    out.overscrollPreset = pickEnum(raw.overscrollPreset, OVERSCROLL_PRESETS, DEFAULTS.overscrollPreset);
-    out.chatHeaderStyle = pickEnum(raw.chatHeaderStyle, CHAT_HEADER_STYLES, DEFAULTS.chatHeaderStyle);
-    out.doubleTapIncoming = pickEnum(
-      raw.doubleTapIncoming,
-      DOUBLE_TAP_ACTIONS.filter((a) => a !== "edit") as DoubleTapAction[],
-      DEFAULTS.doubleTapIncoming,
-    );
-    out.doubleTapOutgoing = pickEnum(raw.doubleTapOutgoing, DOUBLE_TAP_ACTIONS, DEFAULTS.doubleTapOutgoing);
-    for (const key of BOOL_KEYS) {
-      if (typeof raw[key] === "boolean") out[key] = raw[key] as boolean;
-    }
-    out.defaultJpegQuality = Math.round(pickNum(raw.defaultJpegQuality, 1, 100, DEFAULTS.defaultJpegQuality));
-    out.avatarRadiusPct = Math.round(pickNum(raw.avatarRadiusPct, 0, 50, DEFAULTS.avatarRadiusPct));
-    out.undoSendSeconds = Math.round(pickNum(raw.undoSendSeconds, 1, 60, DEFAULTS.undoSendSeconds));
-    out.autoArchiveInactiveHours = Math.round(
-      pickNum(raw.autoArchiveInactiveHours, 1, 8760, DEFAULTS.autoArchiveInactiveHours),
-    );
-    out.localChannelsIntervalMin = Math.round(
-      pickNum(raw.localChannelsIntervalMin, 1, 1440, DEFAULTS.localChannelsIntervalMin),
-    );
-    out.floatingRoundScale = Math.round(pickNum(raw.floatingRoundScale, 100, 200, DEFAULTS.floatingRoundScale));
-    out.glassGlareIntensity = Math.round(pickNum(raw.glassGlareIntensity, 0, 100, DEFAULTS.glassGlareIntensity));
-    if (typeof raw.adBlockKeywords === "string" && raw.adBlockKeywords.length <= 4096) {
-      out.adBlockKeywords = raw.adBlockKeywords;
-    }
-    if (Array.isArray(raw.adBlockWhitelist)) {
-      out.adBlockWhitelist = raw.adBlockWhitelist.filter(
-        (id): id is number => typeof id === "number" && Number.isFinite(id),
-      );
-    }
-    if (Array.isArray(raw.keepLocallyPeers)) {
-      const uniq = new Set<number>();
-      for (const id of raw.keepLocallyPeers) {
-        if (typeof id === "number" && Number.isSafeInteger(id)) {
-          uniq.add(id);
-          if (uniq.size >= 500) break;
-        }
-      }
-      out.keepLocallyPeers = [...uniq];
-    }
-    if (Array.isArray(raw.linkGuardAllowlist)) {
-      out.linkGuardAllowlist = raw.linkGuardAllowlist
-        .filter((item): item is string => typeof item === "string")
-        .map((item) => item.trim().toLowerCase())
-        .filter((item) => item.length > 0)
-        .slice(0, 500);
-    }
-    if (Array.isArray(raw.photoPickerCustomFolders)) {
-      out.photoPickerCustomFolders = raw.photoPickerCustomFolders
-        .filter((item): item is string => typeof item === "string")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0 && s.length <= 512)
-        .slice(0, 20);
-    }
-    out.neuralTyping = loadNeuralTyping(raw.neuralTyping);
-    if (typeof raw.groqApiKey === "string" && raw.groqApiKey.length <= 256) {
-      out.groqApiKey = raw.groqApiKey.trim();
-    }
-    if (
-      typeof raw.groqModel === "string" &&
-      raw.groqModel.trim().length > 0 &&
-      raw.groqModel.trim().length <= 128
-    ) {
-      out.groqModel = raw.groqModel.trim();
-    }
-    if (typeof raw.groqLanguage === "string" && raw.groqLanguage.trim().length <= 16) {
-      out.groqLanguage = raw.groqLanguage.trim();
-    }
-    return out;
+    return parseFromRaw(parsed as Record<string, unknown>);
   } catch {
-    return {
-      ...DEFAULTS,
-      adBlockWhitelist: [...DEFAULTS.adBlockWhitelist],
-      keepLocallyPeers: [...DEFAULTS.keepLocallyPeers],
-      contextQuickActions: [...DEFAULTS.contextQuickActions],
-      pluginBlockedHashes: [...DEFAULTS.pluginBlockedHashes],
-      feedCategories: [],
-      feedHiddenPeers: [],
-      linkGuardAllowlist: [...DEFAULTS.linkGuardAllowlist],
-      photoPickerCustomFolders: [...DEFAULTS.photoPickerCustomFolders],
-      neuralTyping: { ...DEFAULT_NEURAL_TYPING },
-    };
+    if (rawStr && rawStr.trim().length > 0) {
+      try {
+        localStorage.setItem(`${KEY}.corrupt`, rawStr);
+      } catch {
+        // Ignore storage quota/access errors while backing up corrupt settings.
+      }
+    }
+    return parseFromRaw({});
   }
 }
 
@@ -1056,6 +877,7 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
   out.textSize = pickEnum(raw.textSize, SIZES, DEFAULTS.textSize);
   if (typeof raw.textScalePct === "number" && Number.isFinite(raw.textScalePct)) {
     out.textScalePct = Math.round(pickNum(raw.textScalePct, 0, 200, DEFAULTS.textScalePct));
+    out.textSize = pctToTextSize(out.textScalePct);
   } else {
     out.textScalePct = textSizeToPct(out.textSize);
   }
@@ -1141,16 +963,18 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
   }
   if (Array.isArray(raw.feedCategories)) {
     const cats: FeedCategory[] = [];
+    const seenIds = new Set<string>();
     for (const c of raw.feedCategories) {
       if (!c || typeof c !== "object") continue;
       const obj = c as Partial<FeedCategory>;
-      const id = typeof obj.id === "string" ? obj.id.trim().slice(0, 32) : "";
-      const name = typeof obj.name === "string" ? obj.name.trim().slice(0, 32) : "";
-      const emoji = typeof obj.emoji === "string" ? obj.emoji.trim().slice(0, 8) : "📁";
+      const id = typeof obj.id === "string" ? [...obj.id.trim()].slice(0, 32).join("") : "";
+      const name = typeof obj.name === "string" ? [...obj.name.trim()].slice(0, 32).join("") : "";
+      const emoji = typeof obj.emoji === "string" ? [...obj.emoji.trim()].slice(0, 8).join("") : "📁";
       const peerIds = Array.isArray(obj.peerIds)
         ? [...new Set(obj.peerIds.filter((p): p is number => typeof p === "number" && Number.isSafeInteger(p)))].slice(0, 200)
         : [];
-      if (id && name) {
+      if (id && name && !seenIds.has(id)) {
+        seenIds.add(id);
         cats.push({ id, name, emoji: emoji || "📁", peerIds });
         if (cats.length >= 20) break;
       }
@@ -1183,9 +1007,14 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
     out.adBlockKeywords = raw.adBlockKeywords;
   }
   if (Array.isArray(raw.adBlockWhitelist)) {
-    out.adBlockWhitelist = raw.adBlockWhitelist.filter(
-      (id): id is number => typeof id === "number" && Number.isFinite(id),
-    );
+    const uniq = new Set<number>();
+    for (const id of raw.adBlockWhitelist) {
+      if (typeof id === "number" && Number.isSafeInteger(id) && id !== 0) {
+        uniq.add(id);
+        if (uniq.size >= 500) break;
+      }
+    }
+    out.adBlockWhitelist = [...uniq];
   }
   if (Array.isArray(raw.keepLocallyPeers)) {
     const uniq = new Set<number>();
@@ -1247,10 +1076,51 @@ export function applyTextSize() {
   style.setProperty("--ui-scale", uiScaleStr);
 }
 
+export const visualTransition = $state({
+  prevChatBg: "",
+  seq: 0,
+});
+
+let lastAtmosphere: string | null = null;
+let lastTheme: string | null = null;
+let lastAppliedChatBg = "";
+let themeReadyScheduled = false;
+let atmClearTimer: ReturnType<typeof setTimeout> | null = null;
+
 /** Applies visual texture, glow, atmosphere, and folder layout attributes to `:root`. */
-export function applyVisualSettings() {
+export function applyVisualSettings(themeOverride?: "dark" | "light") {
+  if (typeof document === "undefined") return;
   const ds = document.documentElement.dataset;
   const style = document.documentElement.style;
+  const isLight = (themeOverride ?? ds.theme) === "light";
+  const currentTheme = isLight ? "light" : "dark";
+  const nextAtm = pickEnum(settings.atmosphere, ATMOSPHERES, DEFAULTS.atmosphere);
+  const reducedMotion =
+    ds.reducedMotion === "true" ||
+    ds.eco === "true" ||
+    (typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+
+  if (
+    ds.themeReady === "true" &&
+    !reducedMotion &&
+    ((lastAtmosphere !== null && lastAtmosphere !== nextAtm) ||
+      (lastTheme !== null && lastTheme !== currentTheme))
+  ) {
+    const prevChatBg =
+      lastAppliedChatBg ||
+      getComputedStyle(document.documentElement).getPropertyValue("--chat-bg").trim();
+    if (prevChatBg) {
+      visualTransition.prevChatBg = prevChatBg;
+      visualTransition.seq += 1;
+      if (atmClearTimer !== null) clearTimeout(atmClearTimer);
+      atmClearTimer = setTimeout(() => {
+        atmClearTimer = null;
+        visualTransition.prevChatBg = "";
+      }, 600);
+    }
+  }
+
   ds.hq = settings.highQuality ? "true" : "false";
   const tier = pickEnum(settings.glassTier, GLASS_TIERS, DEFAULTS.glassTier);
   ds.glass = tier;
@@ -1260,7 +1130,6 @@ export function applyVisualSettings() {
   style.setProperty("--glass-transparency", String(Number(t.toFixed(3))));
   style.setProperty("--glass-frost", String(Number((1 - t).toFixed(3))));
   // Continuous transparency modulation: crystal clarity in realistic tier + rich depth in natural/soft.
-  const isLight = ds.theme === "light";
   const surfaceMin = tier === "realistic" ? (isLight ? 0.24 : 0.13) : tier === "natural" ? (isLight ? 0.44 : 0.30) : (isLight ? 0.70 : 0.64);
   const surfaceMax = tier === "realistic" ? (isLight ? 0.78 : 0.68) : tier === "natural" ? (isLight ? 0.88 : 0.84) : (isLight ? 0.96 : 0.94);
   const panelMin = tier === "realistic" ? (isLight ? 0.46 : 0.36) : tier === "natural" ? (isLight ? 0.60 : 0.50) : (isLight ? 0.82 : 0.78);
@@ -1293,7 +1162,19 @@ export function applyVisualSettings() {
     style.setProperty("--glass-blur", `blur(${blurPx}px) saturate(${sat})${contrastPart} brightness(${bright})`);
     style.setProperty("--glass-panel-blur", `blur(${panelBlurPx}px) saturate(${Math.max(1.1, sat - 0.1).toFixed(2)})${contrastPart} brightness(${bright})`);
   }
-  ds.atmosphere = pickEnum(settings.atmosphere, ATMOSPHERES, DEFAULTS.atmosphere);
+  ds.atmosphere = nextAtm;
+  lastAtmosphere = nextAtm;
+  lastTheme = currentTheme;
+  if (!themeReadyScheduled) {
+    themeReadyScheduled = true;
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        document.documentElement.dataset.themeReady = "true";
+      });
+    } else {
+      ds.themeReady = "true";
+    }
+  }
   ds.folders = pickEnum(settings.folderPosition, FOLDER_POSITIONS, DEFAULTS.folderPosition);
   const iconPack = pickEnum(settings.iconPack, ICON_PACKS, DEFAULTS.iconPack);
   ds.iconPack = iconPack;
@@ -1320,7 +1201,6 @@ export function applyVisualSettings() {
   let bubblePct = Math.round(pickNum(settings.bubbleRadiusPct, 0, 100, bubbleRadiusToPct(enumRadius)));
   if (pctToBubbleRadius(bubblePct) !== enumRadius) {
     bubblePct = bubbleRadiusToPct(enumRadius);
-    settings.bubbleRadiusPct = bubblePct;
   }
   const { outer, inner } = bubblePctToPx(bubblePct);
   style.setProperty("--bubble-radius", `${outer}px`);
@@ -1329,7 +1209,6 @@ export function applyVisualSettings() {
   let densityPct = Math.round(pickNum(settings.listDensityPct, 0, 100, listDensityToPct(enumDensity)));
   if (pctToListDensity(densityPct) !== enumDensity) {
     densityPct = listDensityToPct(enumDensity);
-    settings.listDensityPct = densityPct;
   }
   ds.density = enumDensity;
   const densityMetrics = listDensityPctToMetrics(densityPct);
@@ -1361,6 +1240,11 @@ export function applyVisualSettings() {
   style.setProperty("--anim-speed-scale", animSpeed === "fast" ? "0.72" : animSpeed === "smooth" ? "1.35" : "1");
   syncDesktopAppearance(document.documentElement, resolveDesktopIcon(iconPack));
   refreshAllGlass();
+  if (typeof getComputedStyle === "function") {
+    lastAppliedChatBg = getComputedStyle(document.documentElement)
+      .getPropertyValue("--chat-bg")
+      .trim();
+  }
 }
 
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1386,9 +1270,23 @@ export function saveSettingsDebounced(delayMs = 180) {
   }, delayMs);
 }
 
+export function flushSettings() {
+  if (persistTimer !== null) persistSettingsNow();
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", flushSettings);
+}
+
 export function saveSettings() {
   applyTextSize();
   applyVisualSettings();
+  persistSettingsNow();
+}
+
+function saveSettingsWithTheme(themeOverride?: "dark" | "light") {
+  applyTextSize();
+  applyVisualSettings(themeOverride);
   persistSettingsNow();
 }
 
@@ -1409,6 +1307,8 @@ export function getSettingsDefaultsSnapshot(): Record<string, unknown> {
 
 const BACKUP_APPEARANCE_KEYS = [
   "textSize", "textScalePct", "highQuality", "glassTier", "glassTransparency", "atmosphere",
+  "glassGlareEnabled", "glassGlareIntensity", "pressStyle", "animSpeed", "glassTouchShine",
+  "glassSelectionFrame", "peerTintedGlass", "profileAccentBackground", "pauseAnimationsOnScroll",
   "folderPosition", "accentPalette", "customAccentColor", "iconPack", "iconTint",
   "bubbleRadius", "bubbleRadiusPct", "listDensity", "listDensityPct", "avatarRadiusPct",
   "hideBubbleTails", "chatHeaderStyle", "chatHeaderUnreadBadge", "chatEnterAnim",
@@ -1467,12 +1367,24 @@ export function importSettingsJson(rawJson: string): "dark" | "light" | undefine
     for (const key of BACKUP_APPEARANCE_KEYS) input[key] = settings[key];
   }
   const next = parseFromRaw(input);
-  if (!next.groqApiKey && preservedGroqKey) {
-    next.groqApiKey = preservedGroqKey;
+  // Never import a foreign Groq API key from an external settings backup.
+  next.groqApiKey = preservedGroqKey;
+  // Preserve active security posture unless backup explicitly opts into importing security settings.
+  if (!(wrapped && (parsed as Record<string, unknown>).includeSecurity === true)) {
+    next.pluginProtectionLevel = settings.pluginProtectionLevel;
+    next.pluginBlockedHashes = [...settings.pluginBlockedHashes];
+    next.adBlockEnabled = settings.adBlockEnabled;
+    next.hideBotsInBlacklist = settings.hideBotsInBlacklist;
+    next.linkGuardMode = settings.linkGuardMode;
+    next.linkGuardAllowlist = [...settings.linkGuardAllowlist];
+    next.scamRegistryEnabled = settings.scamRegistryEnabled;
+    next.hidePhoneMode = settings.hidePhoneMode;
   }
+  const importedTheme =
+    wrapped && parsed.themeIncluded !== false && (parsed.theme === "light" || parsed.theme === "dark")
+      ? parsed.theme
+      : undefined;
   Object.assign(settings, next);
-  saveSettings();
-  if (wrapped && parsed.themeIncluded !== false && (parsed.theme === "light" || parsed.theme === "dark")) {
-    return parsed.theme;
-  }
+  saveSettingsWithTheme(importedTheme);
+  return importedTheme;
 }

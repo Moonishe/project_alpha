@@ -36,4 +36,21 @@ describe("currencyLens", () => {
     expect(usdFromEur).toBeCloseTo(100, 4);
     expect(formatMoney(usdFromEur!, "USD")).toContain("$");
   });
+
+  it("preserves unary minus on negative amounts without breaking ranges", () => {
+    const matches = extractCurrencyMatches("-$50, $-25, -50$, −1 200,50 ₽, -50 TON");
+    expect(matches.map((m) => [m.raw, m.code, m.amount])).toEqual([
+      ["-$50", "USD", -50],
+      ["$-25", "USD", -25],
+      ["-50$", "USD", -50],
+      ["−1 200,50 ₽", "RUB", -1200.5],
+      ["-50 TON", "TON", -50],
+    ]);
+    expect(formatMoney(-50, "TON")).toContain("50");
+    expect(formatMoney(-50, "TON")).toMatch(/^-|−/);
+
+    // Hyphenated word and range must not become negative.
+    const range = extractCurrencyMatches("10-20$ и price-50$");
+    expect(range.every((m) => m.amount > 0)).toBe(true);
+  });
 });

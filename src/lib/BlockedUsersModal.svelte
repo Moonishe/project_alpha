@@ -83,13 +83,13 @@
 
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape" && !event.repeat) {
-      if (overlayAboveDrawerOpen()) return;
+      if (overlayAboveDrawerOpen(box)) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
       onclose();
     } else if (event.key === "Tab") {
-      if (overlayAboveDrawerOpen()) return;
+      if (overlayAboveDrawerOpen(box)) return;
       trapFocusInContainer(event, box);
     }
   }
@@ -200,11 +200,12 @@
             <button
               type="button"
               class="bu-unblock-btn"
-              disabled={busyId === peer.id}
+              disabled={busyId === peer.id || peer.canUnblock === false}
+              title={peer.canUnblock === false ? "Невозможно разблокировать: нет данных о пользователе" : undefined}
               onclick={() => void unblock(peer)}
               use:squish={{ scale: 0.96 }}
             >
-              {busyId === peer.id ? "…" : "Разблокировать"}
+              {busyId === peer.id ? "…" : peer.canUnblock === false ? "Недоступно" : "Разблокировать"}
             </button>
           </div>
         {/each}
@@ -217,7 +218,7 @@
   .bu-overlay {
     position: fixed;
     inset: 0;
-    z-index: calc(var(--z-modal, 60) + 10);
+    z-index: calc(var(--z-modal, 50) + 10);
     display: grid;
     place-items: center;
     padding: 16px;
@@ -231,11 +232,13 @@
     flex-direction: column;
     gap: 10px;
     padding: 16px;
+    overflow: hidden;
     border-radius: var(--radius-card, 20px);
     outline: none;
   }
 
   .bu-head {
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -250,20 +253,21 @@
 
   .bu-title-row h2 {
     margin: 0;
-    font-size: 16px;
+    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
   .bu-count-pill {
     padding: 2px 8px;
     border-radius: 999px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     background: color-mix(in srgb, var(--accent) 16%, transparent);
     color: var(--accent);
   }
 
   .bu-toolbar {
+    flex: none;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -279,26 +283,27 @@
     border: 1px solid var(--border);
     background: var(--bg-input);
     color: var(--text);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
   .bu-bot-toggle {
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     cursor: pointer;
     user-select: none;
   }
 
   .bu-hidden-banner {
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
     padding: 6px 10px;
     border-radius: 10px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     background: color-mix(in srgb, var(--accent) 10%, transparent);
   }
@@ -307,7 +312,7 @@
     border: none;
     background: transparent;
     color: var(--accent);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     cursor: pointer;
     padding: 2px 6px;
@@ -317,6 +322,7 @@
     flex: 1 1 auto;
     min-height: 160px;
     overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -365,7 +371,7 @@
   }
 
   .bu-name {
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -376,14 +382,14 @@
     flex: none;
     padding: 1px 5px;
     border-radius: 5px;
-    font-size: 10px;
+    font-size: calc(10px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
     background: color-mix(in srgb, var(--accent) 18%, transparent);
     color: var(--accent);
   }
 
   .bu-sub {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     overflow: hidden;
     text-overflow: ellipsis;

@@ -19,7 +19,19 @@ const SCRIPTS_DIR: &str = "scripts";
 const MAX_PLUGINS: usize = 64;
 const MAX_SCRIPT_BYTES: usize = 256 * 1024;
 const MAX_BACKUP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REGISTRY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SETTING_VALUE_BYTES: usize = 16 * 1024;
 const MAX_SETTING_KEY_CHARS: usize = 96;
+
+fn validate_setting_value(value: &serde_json::Value) -> Result<(), UiError> {
+    if serde_json::to_vec(value).map_err(UiError::internal)?.len() > MAX_SETTING_VALUE_BYTES {
+        return Err(UiError::new(
+            "PLUGIN_SETTING_LIMIT",
+            "setting value exceeds size limit",
+        ));
+    }
+    Ok(())
+}
 const MAX_SETTINGS_PER_PLUGIN: usize = 128;
 const MAX_ERROR_CHARS: usize = 320;
 const CRASH_STRIKE_LIMIT: u32 = 2;
@@ -38,6 +50,8 @@ const ALLOWED_PERMISSIONS: [&str; 7] = [
 #[serde(rename_all = "camelCase", default)]
 struct RegistryMeta {
     id: String,
+    #[serde(default)]
+    script_rev: u64,
     name: String,
     version: String,
     author: String,
@@ -57,6 +71,7 @@ impl Default for RegistryMeta {
     fn default() -> Self {
         Self {
             id: String::new(),
+            script_rev: 0,
             name: String::new(),
             version: "1.0.0".to_owned(),
             author: String::new(),
@@ -240,15 +255,53 @@ impl PluginStore {
         self.root_dir.join(SCRIPTS_DIR)
     }
 
-    fn script_path(&self, id: &str) -> PathBuf {
-        self.scripts_dir().join(format!("{id}.js"))
+    fn script_path_for(&self, id: &str, rev: u64) -> PathBuf {
+        if rev == 0 {
+            self.scripts_dir().join(format!("{id}.js"))
+        } else {
+            self.scripts_dir().join(format!("{id}.v{rev}.js"))
+        }
+    }
+
+    fn next_script_rev(old: u64) -> Result<u64, UiError> {
+        let next = old.saturating_add(1);
+        if next == old {
+            return Err(UiError::new(
+                "PLUGIN_REV_EXHAUSTED",
+                "no unused script revision",
+            ));
+        }
+        Ok(next)
     }
 
     fn read_registry_locked(&self) -> Result<RegistryFile, UiError> {
         let path = self.registry_path();
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() > MAX_REGISTRY_BYTES as u64 {
+                return Err(UiError::new(
+                    "PLUGIN_REGISTRY_TOO_LARGE",
+                    "plugin registry exceeds size limit",
+                ));
+            }
+        }
         match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<RegistryFile>(&bytes)
-                .map_err(|e| UiError::new("PLUGIN_STORE_CORRUPT", format!("corrupt plugin registry: {e}"))),
+            Ok(bytes) => {
+                let reg = serde_json::from_slice::<RegistryFile>(&bytes).map_err(|e| {
+                    UiError::new("PLUGIN_STORE_CORRUPT", format!("corrupt plugin registry: {e}"))
+                })?;
+                let mut seen = HashSet::new();
+                for meta in &reg.plugins {
+                    let id = validate_plugin_id(&meta.id)
+                        .map_err(|_| UiError::new("PLUGIN_STORE_CORRUPT", "invalid plugin id"))?;
+                    if id != meta.id || !seen.insert(id) {
+                        return Err(UiError::new(
+                            "PLUGIN_STORE_CORRUPT",
+                            "noncanonical or duplicate plugin id",
+                        ));
+                    }
+                }
+                Ok(reg)
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(RegistryFile::default()),
             Err(err) => Err(err.into()),
         }
@@ -256,22 +309,40 @@ impl PluginStore {
 
     fn write_registry_locked(&self, reg: &RegistryFile) -> Result<(), UiError> {
         let raw = serde_json::to_vec_pretty(reg).map_err(UiError::internal)?;
+        if raw.len() > MAX_REGISTRY_BYTES {
+            return Err(UiError::new(
+                "PLUGIN_REGISTRY_TOO_LARGE",
+                "plugin registry exceeds size limit",
+            ));
+        }
         Ok(write_private_json(&self.registry_path(), &raw)?)
     }
 
-    fn write_script_locked(&self, id: &str, source: &str) -> Result<(), UiError> {
-        Ok(write_private_json(&self.script_path(id), source.as_bytes())?)
+    fn write_script_locked(&self, id: &str, rev: u64, source: &str) -> Result<(), UiError> {
+        fs::create_dir_all(self.scripts_dir())?;
+        Ok(write_private_json(
+            &self.script_path_for(id, rev),
+            source.as_bytes(),
+        )?)
     }
 
-    fn read_script_locked(&self, id: &str) -> (String, Option<String>) {
-        match fs::read_to_string(self.script_path(id)) {
+    fn read_script_locked(&self, id: &str, rev: u64) -> (String, Option<String>) {
+        match fs::read_to_string(self.script_path_for(id, rev)) {
             Ok(s) => (s, None),
             Err(err) => (String::new(), Some(format!("missing script: {err}"))),
         }
     }
 
     fn to_record_locked(&self, meta: &RegistryMeta) -> PluginRecord {
-        let (source, read_err) = self.read_script_locked(&meta.id);
+        let (source, read_err) = self.read_script_locked(&meta.id, meta.script_rev);
+        Self::record_from_script(meta, source, read_err)
+    }
+
+    fn record_from_script(
+        meta: &RegistryMeta,
+        source: String,
+        read_err: Option<String>,
+    ) -> PluginRecord {
         PluginRecord {
             id: meta.id.clone(),
             name: meta.name.clone(),
@@ -326,10 +397,13 @@ impl PluginStore {
             ));
         }
 
-        self.write_script_locked(&id, &input.source)?;
+        let old_rev = existing_idx.map(|idx| reg.plugins[idx].script_rev);
+        let new_rev = Self::next_script_rev(old_rev.unwrap_or(0))?;
+        self.write_script_locked(&id, new_rev, &input.source)?;
         let now = current_unix_sec();
         let meta = if let Some(idx) = existing_idx {
             let entry = &mut reg.plugins[idx];
+            entry.script_rev = new_rev;
             entry.name = name;
             entry.version = version;
             entry.author = author;
@@ -344,6 +418,7 @@ impl PluginStore {
         } else {
             let entry = RegistryMeta {
                 id: id.clone(),
+                script_rev: new_rev,
                 name,
                 version,
                 author,
@@ -362,7 +437,13 @@ impl PluginStore {
             entry
         };
 
-        self.write_registry_locked(&reg)?;
+        if let Err(err) = self.write_registry_locked(&reg) {
+            let _ = fs::remove_file(self.script_path_for(&id, new_rev));
+            return Err(err);
+        }
+        if let Some(rev) = old_rev {
+            let _ = fs::remove_file(self.script_path_for(&id, rev));
+        }
         Ok(self.to_record_locked(&meta))
     }
 
@@ -437,6 +518,7 @@ impl PluginStore {
                 "plugin setting limit reached",
             ));
         }
+        validate_setting_value(&value)?;
         reg.plugins[idx].settings.insert(clean_key.to_owned(), value);
         let updated = reg.plugins[idx].clone();
         self.write_registry_locked(&reg)?;
@@ -460,16 +542,22 @@ impl PluginStore {
         let id = validate_plugin_id(id)?;
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut reg = self.read_registry_locked()?;
-        let before = reg.plugins.len();
-        reg.plugins.retain(|p| p.id != id);
-        if reg.plugins.len() == before {
+        let Some(idx) = reg.plugins.iter().position(|p| p.id == id) else {
             return Ok(false);
-        }
+        };
+        let removed = reg.plugins.remove(idx);
         self.write_registry_locked(&reg)?;
-        match fs::remove_file(self.script_path(&id)) {
+        match fs::remove_file(self.script_path_for(&id, removed.script_rev)) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                tracing::warn!(
+                    plugin_id = %id,
+                    rev = removed.script_rev,
+                    ?err,
+                    "plugin removed from registry, but deleting script file failed"
+                );
+            }
         }
         Ok(true)
     }
@@ -503,13 +591,30 @@ impl PluginStore {
     pub fn export_backup(&self) -> Result<String, UiError> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let reg = self.read_registry_locked()?;
-        let snap = self.snapshot_locked(&reg);
+        let mut plugins = Vec::with_capacity(reg.plugins.len());
+        for meta in &reg.plugins {
+            let (source, read_err) = self.read_script_locked(&meta.id, meta.script_rev);
+            if let Some(err) = read_err {
+                return Err(UiError::new(
+                    "PLUGIN_SCRIPT_READ_FAILED",
+                    format!("{}: {err}", meta.id),
+                ));
+            }
+            plugins.push(Self::record_from_script(meta, source, None));
+        }
         let backup = PluginBackupFile {
             schema_version: 1,
-            safe_mode: snap.safe_mode,
-            plugins: snap.plugins,
+            safe_mode: reg.safe_mode,
+            plugins,
         };
-        serde_json::to_string_pretty(&backup).map_err(UiError::internal)
+        let raw = serde_json::to_string_pretty(&backup).map_err(UiError::internal)?;
+        if raw.len() > MAX_BACKUP_BYTES {
+            return Err(UiError::new(
+                "PLUGIN_BACKUP_TOO_LARGE",
+                "plugin backup exceeds size limit",
+            ));
+        }
+        Ok(raw)
     }
 
     pub fn import_backup(&self, raw_json: &str) -> Result<PluginRegistrySnapshot, UiError> {
@@ -545,6 +650,9 @@ impl PluginStore {
                 ));
             }
             validate_source(&p.source)?;
+            for value in p.settings.values() {
+                validate_setting_value(value)?;
+            }
             if p.settings.len() > MAX_SETTINGS_PER_PLUGIN {
                 return Err(UiError::new(
                     "PLUGIN_SETTING_LIMIT",
@@ -565,6 +673,7 @@ impl PluginStore {
                 permissions,
                 granted_permissions,
                 settings: p.settings.clone(),
+                script_rev: 0,
                 crash_strikes: 0,
                 last_error: None,
                 installed_at: if p.installed_at > 0 {
@@ -578,74 +687,28 @@ impl PluginStore {
 
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let old_reg = self.read_registry_locked()?;
-        let scripts_dir = self.scripts_dir();
-        fs::create_dir_all(&scripts_dir)?;
-
-        // Stage every validated script BEFORE touching any existing script or registry.json.
-        let mut staged: Vec<(RegistryMeta, PathBuf, PathBuf)> = Vec::with_capacity(validated.len());
-        let mut stage_err: Option<UiError> = None;
-        for (meta, source) in validated {
-            let final_path = self.script_path(&meta.id);
-            let tmp_path = scripts_dir.join(format!("{}.js.import-tmp", meta.id));
-            if let Err(err) = fs::write(&tmp_path, source.as_bytes()) {
-                stage_err = Some(err.into());
-                break;
-            }
-            staged.push((meta, tmp_path, final_path));
-        }
-        if let Some(err) = stage_err {
-            for (_, tmp_path, _) in staged {
-                let _ = fs::remove_file(tmp_path);
-            }
-            return Err(err);
-        }
-
-        // Back up overwritten scripts so any failure during commit rolls everything back cleanly.
-        let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut promoted: Vec<PathBuf> = Vec::new();
+        let max_old_rev = old_reg.plugins.iter().map(|p| p.script_rev).max().unwrap_or(0);
         let mut new_reg = RegistryFile {
             safe_mode: backup.safe_mode,
-            plugins: Vec::with_capacity(staged.len()),
+            plugins: Vec::with_capacity(validated.len()),
         };
         let commit_res = (|| -> Result<(), UiError> {
-            for (meta, tmp_path, final_path) in &staged {
-                if final_path.is_file() {
-                    let bak_path = scripts_dir.join(format!("{}.js.import-bak", meta.id));
-                    fs::copy(final_path, &bak_path)?;
-                    backups.push((final_path.clone(), bak_path));
-                }
-                if final_path.exists() {
-                    let _ = fs::remove_file(final_path);
-                }
-                fs::rename(tmp_path, final_path)?;
-                promoted.push(final_path.clone());
-                new_reg.plugins.push(meta.clone());
+            for (mut meta, source) in validated {
+                meta.script_rev = Self::next_script_rev(max_old_rev)?;
+                self.write_script_locked(&meta.id, meta.script_rev, &source)?;
+                new_reg.plugins.push(meta);
             }
-            self.write_registry_locked(&new_reg)?;
-            Ok(())
+            self.write_registry_locked(&new_reg)
         })();
 
         if let Err(err) = commit_res {
-            for (_, tmp_path, _) in staged {
-                let _ = fs::remove_file(tmp_path);
-            }
-            for p in promoted {
-                let _ = fs::remove_file(p);
-            }
-            for (orig_path, bak_path) in backups {
-                let _ = fs::rename(bak_path, orig_path);
+            for staged in &new_reg.plugins {
+                let _ = fs::remove_file(self.script_path_for(&staged.id, staged.script_rev));
             }
             return Err(err);
         }
-
-        for (_, bak_path) in backups {
-            let _ = fs::remove_file(bak_path);
-        }
-        let new_ids: HashSet<&str> = new_reg.plugins.iter().map(|m| m.id.as_str()).collect();
         for old in &old_reg.plugins {
-            if !new_ids.contains(old.id.as_str()) {
-                let _ = fs::remove_file(self.script_path(&old.id));
-            }
+            let _ = fs::remove_file(self.script_path_for(&old.id, old.script_rev));
         }
         Ok(self.snapshot_locked(&new_reg))
     }
@@ -790,5 +853,54 @@ mod tests {
         assert_eq!(intact.plugins[0].id, "alpha_1");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setting_limit_counts_json_quotes_and_escapes() {
+        let mut s = "\n".repeat((MAX_SETTING_VALUE_BYTES - 2) / 2);
+        assert!(validate_setting_value(&serde_json::Value::String(s.clone())).is_ok());
+        s.push('x');
+        assert!(validate_setting_value(&serde_json::Value::String(s)).is_err());
+    }
+
+    #[test]
+    fn versioned_update_preserves_committed_script_and_grants_on_failure() {
+        let (dir, store) = temp_store("versioned_update");
+        let id = "sample";
+        store.install(sample_input(id)).unwrap();
+
+        let mut update = sample_input(id);
+        update.source = "return { version: 2 };".into();
+        update.granted_permissions = vec!["ui".into()];
+        let committed = store.install(update).unwrap();
+        assert_eq!(committed.source, "return { version: 2 };");
+        assert_eq!(committed.granted_permissions, vec!["ui"]);
+        assert!(!store.script_path_for(id, 1).exists());
+
+        let mut reg = store.read_registry_locked().unwrap();
+        assert_eq!(reg.plugins[0].script_rev, 2);
+        let key = "padding";
+        reg.plugins[0]
+            .settings
+            .insert(key.into(), serde_json::Value::String(String::new()));
+        let padding = MAX_REGISTRY_BYTES - serde_json::to_vec_pretty(&reg).unwrap().len();
+        reg.plugins[0]
+            .settings
+            .insert(key.into(), serde_json::Value::String("x".repeat(padding)));
+        store.write_registry_locked(&reg).unwrap();
+        let before = fs::read(store.registry_path()).unwrap();
+
+        let mut rejected = sample_input(id);
+        rejected.source = "return { version: 3 };".into();
+        rejected.granted_permissions = vec!["ui".into(), "messages.send".into()];
+        assert!(store.install(rejected).is_err());
+
+        assert_eq!(fs::read(store.registry_path()).unwrap(), before);
+        let persisted = store.read_registry_locked().unwrap();
+        let record = store.to_record_locked(&persisted.plugins[0]);
+        assert_eq!(record.source, committed.source);
+        assert_eq!(record.granted_permissions, committed.granted_permissions);
+        assert!(!store.script_path_for(id, 3).exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

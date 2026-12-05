@@ -1,10 +1,11 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearLookerSlot,
   formatLookerStatus,
   getLookerEntry,
   getLookerHistory,
   recordLookerEvent,
+  retractLookerEvent,
   type LookerAction,
 } from "../theLooker.svelte";
 
@@ -93,12 +94,37 @@ describe("theLooker store", () => {
     recordLookerEvent("slot1", 0, { peerId: 20, chatTitle: "Chat", action: "typing", at: 1 });
     recordLookerEvent("slot1", -5, { peerId: 20, chatTitle: "Chat", action: "typing", at: 1 });
     recordLookerEvent("slot1", 10, { peerId: 0, chatTitle: "Chat", action: "typing", at: 1 });
-    recordLookerEvent("slot1", 10, { peerId: -1, chatTitle: "Chat", action: "typing", at: 1 });
     recordLookerEvent("slot1", 10, { peerId: 10, chatTitle: "Saved", action: "typing", at: 1 });
     recordLookerEvent("slot1", 10, { peerId: 20, chatTitle: "   ", action: "typing", at: 1 });
 
     expect(getLookerEntry("slot1", 10)).toBeNull();
     expect(getLookerHistory("slot1", 10)).toEqual([]);
+  });
+
+  it("records negative Bot-API group/channel peerId while ignoring 0 and userId", () => {
+    recordLookerEvent("slot1", 42, { peerId: 0, chatTitle: "Zero", action: "typing", at: 100 });
+    recordLookerEvent("slot1", 42, { peerId: 42, chatTitle: "Self", action: "typing", at: 200 });
+    recordLookerEvent("slot1", 42, {
+      peerId: -100123456,
+      chatTitle: "Group Chat",
+      action: "typing",
+      at: 300,
+    });
+
+    expect(getLookerEntry("slot1", 42)).toEqual({
+      peerId: -100123456,
+      chatTitle: "Group Chat",
+      action: "typing",
+      at: 300,
+    });
+  });
+
+  it("keeps the freshest entry first when an older event arrives late", () => {
+    recordLookerEvent("slot1", 55, { peerId: -1001, chatTitle: "Newer", action: "typing", at: 2_000 });
+    recordLookerEvent("slot1", 55, { peerId: -1002, chatTitle: "Older", action: "message", at: 1_000 });
+    expect(getLookerEntry("slot1", 55)?.chatTitle).toBe("Newer");
+    recordLookerEvent("slot1", 55, { peerId: -1001, chatTitle: "Newer", action: "read", at: 500 });
+    expect(getLookerEntry("slot1", 55)?.action).toBe("typing");
   });
 
   it("LRU-trims users per slot at 500 entries", () => {
@@ -203,5 +229,43 @@ describe("theLooker store", () => {
 
     clearLookerSlot();
     expect(getLookerEntry("slotB", 1)).toBeNull();
+  });
+
+  it("retracts active typing while keeping message history, trims slots, and rejects invalid timestamps", () => {
+    recordLookerEvent("  slot1  ", 42, { peerId: 500, chatTitle: "Dev", action: "message", at: 1_000 });
+    recordLookerEvent("slot1", 42, { peerId: 501, chatTitle: "Ops", action: "typing", at: 2_000 });
+    recordLookerEvent("slot1", 42, { peerId: 502, chatTitle: "Bad", action: "typing", at: Number.NaN });
+    recordLookerEvent("slot1", 42, { peerId: 503, chatTitle: "Neg", action: "typing", at: -10 });
+
+    expect(getLookerHistory("slot1", 42).map((e) => e.peerId)).toEqual([501, 500]);
+
+    retractLookerEvent(" slot1 ", 42, 501);
+    expect(getLookerHistory("slot1", 42).map((e) => e.peerId)).toEqual([500]);
+    // Must not retract passive "message" entries.
+    retractLookerEvent("slot1", 42, 500);
+    expect(getLookerHistory("slot1", 42).map((e) => e.peerId)).toEqual([500]);
+
+    // Clamps future timestamp skew cleanly in formatLookerStatus.
+    expect(
+      formatLookerStatus({ peerId: 500, chatTitle: "Dev", action: "message", at: 10_000 }, 9_000),
+    ).toBe("был(а) активен в «Dev» · только что");
+  });
+
+  it("schedules 8s expiry timer to refresh active typing status", () => {
+    vi.useFakeTimers();
+    try {
+      const start = 1_700_000_000_000;
+      vi.setSystemTime(start);
+      recordLookerEvent("slot1", 7, { peerId: 90, chatTitle: "Chat", action: "typing", at: start });
+      const entry = getLookerEntry("slot1", 7)!;
+      expect(formatLookerStatus(entry, Date.now())).toBe("печатает в «Chat»");
+
+      vi.advanceTimersByTime(8_100);
+      expect(formatLookerStatus(getLookerEntry("slot1", 7)!, Date.now())).toBe(
+        "был(а) активен в «Chat» · только что",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

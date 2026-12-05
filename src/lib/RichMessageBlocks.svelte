@@ -19,16 +19,33 @@
 
   let full = $state<RichMessage | null>(null);
   let loading = $state(false);
+  let loadError = $state("");
+  let loadGen = 0;
   const visible = $derived(full ?? rich);
+
+  $effect(() => {
+    void rich;
+    loadGen += 1;
+    full = null;
+    loadError = "";
+    loading = false;
+  });
 
   async function load(event: MouseEvent) {
     event.stopPropagation();
     if (!onload || loading) return;
     loading = true;
+    loadError = "";
+    const gen = loadGen;
     try {
-      full = await onload();
+      const loaded = await onload();
+      if (gen !== loadGen) return;
+      full = loaded;
+    } catch (err) {
+      if (gen !== loadGen) return;
+      loadError = err instanceof Error ? err.message : String(err);
     } finally {
-      loading = false;
+      if (gen === loadGen) loading = false;
     }
   }
 </script>
@@ -121,6 +138,9 @@
       {loading ? "Загрузка…" : "Показать полностью"}
     </button>
   {/if}
+  {#if loadError}
+    <p class="error" role="alert">{loadError}</p>
+  {/if}
 </div>
 
 <style>
@@ -144,14 +164,18 @@
   .button-row { display: flex; flex-wrap: wrap; gap: 4px; }
   summary { cursor: pointer; }
   .rich-action {
+    font: inherit;
     max-width: 100%;
     padding: 3px 8px;
     border: 1px solid var(--contour-edge, currentColor);
     border-radius: 8px;
     background: var(--glass-bg, transparent);
     color: inherit;
+    cursor: pointer;
   }
-  .rich-action:disabled { opacity: 0.62; }
-  .document-action { display: flex; align-items: center; gap: 6px; text-align: start; }
+  .rich-action:disabled { opacity: 0.62; cursor: default; }
+  .document-action { display: flex; align-items: center; gap: 6px; text-align: start; min-width: 0; }
+  .document-action > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .document-action small { flex: none; }
   .document-action small, .unsupported { opacity: 0.75; }
 </style>

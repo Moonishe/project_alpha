@@ -1,3 +1,6 @@
+import { lookupFeatureDescription } from "./featureDescriptions";
+import { showHoldDescription } from "./holdDescriptionState.svelte";
+
 export type HoldDescriptionRect = {
   left: number;
   top: number;
@@ -21,11 +24,63 @@ export type HoldDescriptionOptions = {
   onshow?: (payload: HoldDescriptionPayload) => void;
 };
 
-const DEADZONE_MS = 180;
-const DEFAULT_HOLD_DELAY_MS = 1100;
+export type HoldDescriptionScopeOptions = {
+  delayMs?: number;
+  disabled?: boolean;
+  onshow?: (payload: HoldDescriptionPayload) => void;
+};
+
+const DEADZONE_MS = 140;
+const DEFAULT_HOLD_DELAY_MS = 650;
 const MOVE_CANCEL_PX = 8;
-const SWALLOW_SAFETY_MS = 400;
-const SKIP_TARGET_SELECTOR = "input[type=range], .os-range, select, textarea, .os-btn-skip-hold";
+const SWALLOW_SAFETY_MS = 450;
+const SWALLOW_HELD_MAX_MS = 10_000;
+const SKIP_TARGET_SELECTOR = [
+  "input[type=range]",
+  'input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"])',
+  ".os-range",
+  "select",
+  "textarea",
+  '[contenteditable]:not([contenteditable="false"])',
+  '[role="textbox"]',
+  ".os-btn-skip-hold",
+  '[data-skip-hold-desc="true"]',
+  ".drag-handle",
+  ".ox-fw-handle",
+].join(", ");
+
+const SCOPE_CANDIDATE_SELECTOR = [
+  "[data-hold-desc]",
+  ".pref-row",
+  ".pref-block",
+  ".action-row",
+  ".rail-tab",
+  ".preset-chip",
+  ".pm-set-row",
+  ".pm-perm-row",
+  ".pm-safe-toggle",
+  ".pm-guard-btn",
+  ".drawer-nav-item",
+  ".empty-action",
+  ".header-icon-btn",
+  ".cleaner-icon-btn",
+  ".search-btn",
+  ".local-channels-btn",
+  ".folders-manage-btn",
+  ".hub-deeplink-btn",
+  ".fb-btn",
+  ".composer-pill button",
+  ".attach",
+  ".tile",
+  ".net-head",
+  ".sec-row",
+  ".tr-row",
+  ".header-unread-pill",
+  ".pin-all",
+  ".floating-day",
+  ".audio-mini-player button",
+  "header button.icon",
+].join(", ");
 
 function toPlainRect(domRect: DOMRect): HoldDescriptionRect {
   return {
@@ -49,8 +104,93 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return false;
 }
 
+function cleanText(raw: string | null | undefined): string {
+  return (raw ?? "").replace(/\s+/g, " ").trim();
+}
+
+function extractElementTitle(el: HTMLElement): string {
+  const explicit = cleanText(el.dataset.holdTitle);
+  if (explicit) return explicit;
+
+  const headings = el.querySelectorAll<HTMLElement>(
+    ".pref-title, .action-title, .tr-title, .sec-title, .seg-label, .field-label, .rail-tab-label, .pm-set-title, .pm-perm-title",
+  );
+  for (const heading of headings) {
+    const owner = heading.closest<HTMLElement>(SCOPE_CANDIDATE_SELECTOR);
+    if (owner && owner !== el) continue;
+    const t = cleanText(heading.textContent);
+    if (t) return t;
+  }
+
+  const aria = cleanText(el.getAttribute("aria-label"));
+  if (aria) return aria;
+
+  const titleAttr = cleanText(el.getAttribute("title"));
+  if (titleAttr) return titleAttr;
+
+  // For simple buttons/chips/tabs with short direct text content.
+  if (
+    el.tagName === "BUTTON" ||
+    el.classList.contains("rail-tab") ||
+    el.classList.contains("preset-chip") ||
+    el.classList.contains("drawer-nav-item") ||
+    el.classList.contains("tile")
+  ) {
+    const t = cleanText(el.textContent);
+    if (t.length >= 2 && t.length <= 80) return t;
+  }
+  return "";
+}
+
+function extractInlineNote(el: HTMLElement, title: string): string {
+  const noteEls = el.querySelectorAll<HTMLElement>(
+    ".pref-note, .tr-note, .sec-note, .action-desc, .pm-set-desc, .pm-perm-desc",
+  );
+  for (const noteEl of noteEls) {
+    const owner = noteEl.closest<HTMLElement>(SCOPE_CANDIDATE_SELECTOR);
+    if (owner && owner !== el) continue;
+    const t = cleanText(noteEl.textContent);
+    if (t && t.toLowerCase() !== title.toLowerCase()) return t;
+  }
+  const titleAttr = cleanText(el.getAttribute("title"));
+  if (titleAttr && titleAttr.length >= 16 && titleAttr.toLowerCase() !== title.toLowerCase()) {
+    return titleAttr;
+  }
+  return "";
+}
+
+export function resolveElementHoldDescription(
+  el: HTMLElement,
+): { title?: string; text: string } | null {
+  if (el.dataset.skipHoldDesc === "true" || el.closest('[data-skip-hold-desc="true"]')) {
+    return null;
+  }
+
+  const title = extractElementTitle(el);
+  const explicitDesc = cleanText(el.dataset.holdDesc);
+  if (explicitDesc) {
+    return { title: title || undefined, text: explicitDesc };
+  }
+
+  // Prefer curated human-readable Russian catalog over terse inline notes.
+  const fromCatalog =
+    lookupFeatureDescription(title) ??
+    lookupFeatureDescription(el.getAttribute("aria-label")) ??
+    lookupFeatureDescription(el.getAttribute("title"));
+  if (fromCatalog) {
+    return { title: title || undefined, text: fromCatalog };
+  }
+
+  const note = extractInlineNote(el, title);
+  if (note) {
+    return { title: title || undefined, text: note };
+  }
+
+  return null;
+}
+
 /**
- * Svelte action that shows a floating description popover after a sustained press-and-hold
+ * Svelte action that shows a floating description popover after a sustained LMB press-and-hold
  * (with deadzone visual feedback and post-hold click suppression) or via `F1` / `?`.
  */
 export function holdDescription(
@@ -65,6 +205,7 @@ export function holdDescription(
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
   let swallowTimer: ReturnType<typeof setTimeout> | null = null;
   let swallowNextClick = false;
+  let holdTriggered = false;
   let activePointerId: number | null = null;
   let startX = 0;
   let startY = 0;
@@ -72,11 +213,15 @@ export function holdDescription(
   function syncAttributes(): void {
     const text = current.text ?? "";
     if (text.length > 0) {
-      node.dataset.hasHoldDesc = "true";
-      node.dataset.searchNotes = text;
-      node.setAttribute("aria-description", text);
+      if (node.dataset.hasHoldDesc !== "true") node.dataset.hasHoldDesc = "true";
+      if (node.dataset.holdExplicit !== "true") node.dataset.holdExplicit = "true";
+      if (node.dataset.searchNotes !== text) node.dataset.searchNotes = text;
+      if (node.getAttribute("aria-description") !== text) {
+        node.setAttribute("aria-description", text);
+      }
     } else {
       delete node.dataset.hasHoldDesc;
+      delete node.dataset.holdExplicit;
       delete node.dataset.searchNotes;
       node.removeAttribute("aria-description");
     }
@@ -97,28 +242,56 @@ export function holdDescription(
 
   function clearSwallow(): void {
     swallowNextClick = false;
+    holdTriggered = false;
     if (swallowTimer !== null) {
       clearTimeout(swallowTimer);
       swallowTimer = null;
     }
   }
 
+  function armSwallow(timeoutMs: number): void {
+    swallowNextClick = true;
+    if (swallowTimer !== null) clearTimeout(swallowTimer);
+    swallowTimer = setTimeout(() => {
+      swallowTimer = null;
+      if (activePointerId !== null) {
+        // Button is still held down while user reads the description; stay armed until release or window blur.
+        armSwallow(timeoutMs);
+        return;
+      }
+      swallowNextClick = false;
+      holdTriggered = false;
+    }, timeoutMs);
+  }
+
+  function onWindowBlur(): void {
+    clearHoldTimers();
+    clearSwallow();
+  }
+
   function triggerShow(): void {
-    if (!current.text || !current.onshow) return;
-    current.onshow({
+    if (!current.text) return;
+    const payload: HoldDescriptionPayload = {
       title: current.title,
       text: current.text,
       rect: toPlainRect(node.getBoundingClientRect()),
-    });
+    };
+    if (current.onshow) {
+      current.onshow(payload);
+    } else {
+      showHoldDescription(payload);
+    }
   }
 
   function onPointerDown(e: PointerEvent): void {
-    if (current.disabled || !current.text || !current.onshow) return;
-    if (e.pointerType !== "touch" && e.button !== 0) return;
+    if (current.disabled || !current.text) return;
+    if (activePointerId !== null) return;
+    if (e.pointerType !== "touch" && e.button > 0) return;
     const targetEl = e.target instanceof Element ? e.target : null;
     if (targetEl?.closest(SKIP_TARGET_SELECTOR)) return;
 
     clearHoldTimers();
+    holdTriggered = false;
     activePointerId = e.pointerId;
     startX = e.clientX;
     startY = e.clientY;
@@ -133,13 +306,13 @@ export function holdDescription(
     const delayMs = current.delayMs ?? DEFAULT_HOLD_DELAY_MS;
     holdTimer = setTimeout(() => {
       holdTimer = null;
-      clearHoldTimers();
-      clearSwallow();
-      swallowNextClick = true;
-      swallowTimer = setTimeout(() => {
-        swallowTimer = null;
-        swallowNextClick = false;
-      }, SWALLOW_SAFETY_MS);
+      if (deadzoneTimer !== null) {
+        clearTimeout(deadzoneTimer);
+        deadzoneTimer = null;
+      }
+      delete node.dataset.holding;
+      holdTriggered = true;
+      armSwallow(SWALLOW_HELD_MAX_MS);
       triggerShow();
     }, delayMs);
   }
@@ -148,14 +321,23 @@ export function holdDescription(
     if (activePointerId === null) return;
     if (e.pointerId !== activePointerId) return;
     if (Math.hypot(e.clientX - startX, e.clientY - startY) > MOVE_CANCEL_PX) {
+      if (holdTriggered) {
+        // Keep activePointerId alive while button stays pressed so release arms the short post-release swallow.
+        return;
+      }
       clearHoldTimers();
     }
   }
 
   function onPointerEnd(e: PointerEvent): void {
     if (activePointerId === null) return;
-    if (e.type === "pointerup" && e.pointerId !== activePointerId) return;
+    if (e.pointerId !== activePointerId) return;
+    const triggered = holdTriggered;
     clearHoldTimers();
+    if (triggered) {
+      holdTriggered = false;
+      armSwallow(SWALLOW_SAFETY_MS);
+    }
   }
 
   function onClickCapture(e: MouseEvent): void {
@@ -166,8 +348,8 @@ export function holdDescription(
   }
 
   function onKeyDown(e: KeyboardEvent): void {
-    if (current.disabled || !current.text || !current.onshow) return;
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (current.disabled || !current.text) return;
+    if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key !== "F1" && e.key !== "?") return;
     if (isEditableTarget(e.target)) return;
     e.preventDefault();
@@ -183,6 +365,7 @@ export function holdDescription(
   node.addEventListener("pointerleave", onPointerEnd);
   node.addEventListener("click", onClickCapture, true);
   node.addEventListener("keydown", onKeyDown);
+  window.addEventListener("blur", onWindowBlur);
 
   return {
     update(next: HoldDescriptionOptions = {}) {
@@ -190,6 +373,7 @@ export function holdDescription(
       syncAttributes();
       if (current.disabled || !current.text) {
         clearHoldTimers();
+        clearSwallow();
       }
     },
     destroy() {
@@ -202,6 +386,308 @@ export function holdDescription(
       node.removeEventListener("pointerleave", onPointerEnd);
       node.removeEventListener("click", onClickCapture, true);
       node.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", onWindowBlur);
+    },
+  };
+}
+
+/**
+ * Delegated container action that automatically attaches press-and-hold LMB
+ * descriptions (plus `F1`/`?` and `data-search-notes`) to every matching
+ * interactive feature inside `container`, skipping controls that already have
+ * explicit `use:holdDescription`, nested scopes, or `[data-skip-hold-desc="true"]`.
+ */
+export function holdDescriptionScope(
+  container: HTMLElement,
+  opts: HoldDescriptionScopeOptions = {},
+): {
+  update: (next?: HoldDescriptionScopeOptions) => void;
+  destroy: () => void;
+} {
+  let current: HoldDescriptionScopeOptions = { ...opts };
+  let deadzoneTimer: ReturnType<typeof setTimeout> | null = null;
+  let holdTimer: ReturnType<typeof setTimeout> | null = null;
+  let swallowTimer: ReturnType<typeof setTimeout> | null = null;
+  let annotateTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeEl: HTMLElement | null = null;
+  let activePointerId: number | null = null;
+  let swallowEl: HTMLElement | null = null;
+  let holdTriggered = false;
+  let startX = 0;
+  let startY = 0;
+
+  container.dataset.holdDescScope = "true";
+
+  function belongsToThisScope(el: Element): boolean {
+    const nearestScope = el.closest('[data-hold-desc-scope="true"]');
+    return nearestScope === container;
+  }
+
+  function findScopeTarget(raw: EventTarget | null): HTMLElement | null {
+    if (!(raw instanceof Element)) return null;
+    if (raw.closest(SKIP_TARGET_SELECTOR)) return null;
+    // Do not intercept elements that already manage their own explicit holdDescription.
+    const explicitOwner = raw.closest('[data-hold-explicit="true"]');
+    if (explicitOwner && container.contains(explicitOwner)) return null;
+
+    let candidate = raw.closest<HTMLElement>(SCOPE_CANDIDATE_SELECTOR);
+    while (candidate && container.contains(candidate)) {
+      if (!belongsToThisScope(candidate)) return null;
+      if (candidate.dataset.holdExplicit === "true") return null;
+      if (resolveElementHoldDescription(candidate)) return candidate;
+      candidate = candidate.parentElement?.closest<HTMLElement>(SCOPE_CANDIDATE_SELECTOR) ?? null;
+    }
+    return null;
+  }
+
+  function clearElementAnnotation(el: HTMLElement): void {
+    if (el.dataset.holdExplicit === "true") return;
+    delete el.dataset.hasHoldDesc;
+    delete el.dataset.searchNotes;
+    el.removeAttribute("aria-description");
+  }
+
+  function stripAnnotations(): void {
+    const nodes = container.querySelectorAll<HTMLElement>('[data-has-hold-desc="true"]');
+    for (const el of nodes) {
+      if (!belongsToThisScope(el)) continue;
+      clearElementAnnotation(el);
+    }
+  }
+
+  function annotateAll(): void {
+    if (current.disabled) {
+      stripAnnotations();
+      return;
+    }
+    const nodes = container.querySelectorAll<HTMLElement>(SCOPE_CANDIDATE_SELECTOR);
+    for (const el of nodes) {
+      if (el.dataset.holdExplicit === "true") continue;
+      if (!belongsToThisScope(el)) continue;
+      // Innermost candidate wins: do not stamp wrapper blocks that own child candidates.
+      if (el.querySelector(SCOPE_CANDIDATE_SELECTOR)) {
+        clearElementAnnotation(el);
+        continue;
+      }
+      const resolved = resolveElementHoldDescription(el);
+      if (resolved) {
+        if (el.dataset.hasHoldDesc !== "true") {
+          el.dataset.hasHoldDesc = "true";
+        }
+        if (el.dataset.searchNotes !== resolved.text) {
+          el.dataset.searchNotes = resolved.text;
+        }
+        if (el.getAttribute("aria-description") !== resolved.text) {
+          el.setAttribute("aria-description", resolved.text);
+        }
+      } else {
+        clearElementAnnotation(el);
+      }
+    }
+  }
+
+  function scheduleAnnotate(): void {
+    if (annotateTimer !== null) clearTimeout(annotateTimer);
+    annotateTimer = setTimeout(() => {
+      annotateTimer = null;
+      annotateAll();
+    }, 60);
+  }
+
+  function clearHoldTimers(): void {
+    if (deadzoneTimer !== null) {
+      clearTimeout(deadzoneTimer);
+      deadzoneTimer = null;
+    }
+    if (holdTimer !== null) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+    if (activeEl) {
+      delete activeEl.dataset.holding;
+    }
+    activeEl = null;
+    activePointerId = null;
+  }
+
+  function clearSwallow(): void {
+    swallowEl = null;
+    holdTriggered = false;
+    if (swallowTimer !== null) {
+      clearTimeout(swallowTimer);
+      swallowTimer = null;
+    }
+  }
+
+  function armSwallow(el: HTMLElement, timeoutMs: number): void {
+    swallowEl = el;
+    if (swallowTimer !== null) clearTimeout(swallowTimer);
+    swallowTimer = setTimeout(() => {
+      swallowTimer = null;
+      if (activePointerId !== null) {
+        // Button is still held down while user reads the description; stay armed until release or window blur.
+        armSwallow(el, timeoutMs);
+        return;
+      }
+      swallowEl = null;
+      holdTriggered = false;
+    }, timeoutMs);
+  }
+
+  function onWindowBlur(): void {
+    clearHoldTimers();
+    clearSwallow();
+  }
+
+  function emitShow(el: HTMLElement, resolved: { title?: string; text: string }): void {
+    const payload: HoldDescriptionPayload = {
+      title: resolved.title,
+      text: resolved.text,
+      rect: toPlainRect(el.getBoundingClientRect()),
+    };
+    if (current.onshow) {
+      current.onshow(payload);
+    } else {
+      showHoldDescription(payload);
+    }
+  }
+
+  function onPointerDown(e: PointerEvent): void {
+    if (current.disabled) return;
+    if (activePointerId !== null) return;
+    if (e.pointerType !== "touch" && e.button > 0) return;
+    const target = findScopeTarget(e.target);
+    if (!target) return;
+    const resolved = resolveElementHoldDescription(target);
+    if (!resolved) return;
+
+    clearHoldTimers();
+    holdTriggered = false;
+    activeEl = target;
+    activePointerId = e.pointerId;
+    startX = e.clientX;
+    startY = e.clientY;
+
+    deadzoneTimer = setTimeout(() => {
+      deadzoneTimer = null;
+      if (activeEl === target && activePointerId !== null) {
+        target.dataset.holding = "true";
+      }
+    }, DEADZONE_MS);
+
+    const delayMs = current.delayMs ?? DEFAULT_HOLD_DELAY_MS;
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      if (deadzoneTimer !== null) {
+        clearTimeout(deadzoneTimer);
+        deadzoneTimer = null;
+      }
+      delete target.dataset.holding;
+      holdTriggered = true;
+      armSwallow(target, SWALLOW_HELD_MAX_MS);
+      emitShow(target, resolved);
+    }, delayMs);
+  }
+
+  function onPointerMove(e: PointerEvent): void {
+    if (activePointerId === null || !activeEl) return;
+    if (e.pointerId !== activePointerId) return;
+    if (Math.hypot(e.clientX - startX, e.clientY - startY) > MOVE_CANCEL_PX) {
+      if (holdTriggered) {
+        // Keep session alive while pointer stays down so real pointerup arms the 450ms post-release swallow.
+        return;
+      }
+      clearHoldTimers();
+    }
+  }
+
+  function onPointerEnd(e: PointerEvent): void {
+    if (activePointerId === null || !activeEl) return;
+    if (e.pointerId !== activePointerId) return;
+    const target = activeEl;
+    const triggered = holdTriggered;
+    clearHoldTimers();
+    if (triggered) {
+      holdTriggered = false;
+      armSwallow(target, SWALLOW_SAFETY_MS);
+    }
+  }
+
+  function onClickCapture(e: MouseEvent): void {
+    if (!swallowEl) return;
+    const target = e.target instanceof Node ? e.target : null;
+    if (target && (target === swallowEl || swallowEl.contains(target))) {
+      clearSwallow();
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }
+
+  function onKeyDown(e: KeyboardEvent): void {
+    if (current.disabled) return;
+    if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key !== "F1" && e.key !== "?") return;
+    if (isEditableTarget(e.target)) return;
+    const target = findScopeTarget(e.target);
+    if (!target) return;
+    const resolved = resolveElementHoldDescription(target);
+    if (!resolved) return;
+    e.preventDefault();
+    e.stopPropagation();
+    emitShow(target, resolved);
+  }
+
+  annotateAll();
+  const observer =
+    typeof MutationObserver !== "undefined"
+      ? new MutationObserver(() => scheduleAnnotate())
+      : null;
+  observer?.observe(container, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ["data-hold-desc", "data-hold-title", "data-skip-hold-desc", "aria-label", "title"],
+  });
+
+  container.addEventListener("pointerdown", onPointerDown);
+  container.addEventListener("pointermove", onPointerMove);
+  container.addEventListener("pointerup", onPointerEnd);
+  container.addEventListener("pointercancel", onPointerEnd);
+  container.addEventListener("pointerleave", onPointerEnd);
+  container.addEventListener("click", onClickCapture, true);
+  container.addEventListener("keydown", onKeyDown);
+  window.addEventListener("blur", onWindowBlur);
+
+  return {
+    update(next: HoldDescriptionScopeOptions = {}) {
+      current = { ...next };
+      if (current.disabled) {
+        clearHoldTimers();
+        clearSwallow();
+        stripAnnotations();
+      } else {
+        scheduleAnnotate();
+      }
+    },
+    destroy() {
+      if (annotateTimer !== null) {
+        clearTimeout(annotateTimer);
+        annotateTimer = null;
+      }
+      observer?.disconnect();
+      clearHoldTimers();
+      clearSwallow();
+      stripAnnotations();
+      delete container.dataset.holdDescScope;
+      container.removeEventListener("pointerdown", onPointerDown);
+      container.removeEventListener("pointermove", onPointerMove);
+      container.removeEventListener("pointerup", onPointerEnd);
+      container.removeEventListener("pointercancel", onPointerEnd);
+      container.removeEventListener("pointerleave", onPointerEnd);
+      container.removeEventListener("click", onClickCapture, true);
+      container.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", onWindowBlur);
     },
   };
 }

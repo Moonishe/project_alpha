@@ -178,6 +178,27 @@ impl Drop for LeaseInner {
     }
 }
 
+fn validate_slot(slot: &str) -> Result<(), UiError> {
+    if slot.is_empty()
+        || slot == "."
+        || slot == ".."
+        || slot.contains(['/', '\\', ':', '\0'])
+        || slot.ends_with(['.', ' '])
+        || Path::new(slot).file_name() != Some(std::ffi::OsStr::new(slot))
+    {
+        return Err(UiError::internal("invalid media cache slot"));
+    }
+    Ok(())
+}
+
+fn registry_slot(slot: &str) -> Result<String, UiError> {
+    validate_slot(slot)?;
+    #[cfg(windows)]
+    return Ok(slot.to_ascii_lowercase());
+    #[cfg(not(windows))]
+    return Ok(slot.to_owned());
+}
+
 impl Registry {
     fn lease(&self, keys: Vec<Key>) -> Lease {
         Lease {
@@ -194,7 +215,7 @@ impl Registry {
         peer_id: i64,
         message_id: i32,
     ) -> Result<Lease, UiError> {
-        let key = (slot.to_owned(), peer_id, message_id);
+        let key = (registry_slot(slot)?, peer_id, message_id);
         let mut active = self.0.lock().unwrap_or_else(|err| err.into_inner());
         match active.entry(key.clone()).or_insert(Access::InUse(0)) {
             Access::InUse(count) => *count += 1,
@@ -204,9 +225,10 @@ impl Registry {
     }
 
     pub(crate) fn evict(&self, slot: &str, peer_id: i64, ids: &[i32]) -> Result<Lease, UiError> {
+        let slot = registry_slot(slot)?;
         let keys: Vec<_> = ids
             .iter()
-            .map(|&id| (slot.to_owned(), peer_id, id))
+            .map(|&id| (slot.clone(), peer_id, id))
             .collect();
         let mut active = self.0.lock().unwrap_or_else(|err| err.into_inner());
         if keys.iter().any(|key| active.contains_key(key)) {
@@ -234,13 +256,15 @@ pub struct MediaCacheEviction {
     pub failed_paths: u32,
 }
 
-struct CacheDirectory {
-    path: PathBuf,
+pub(crate) struct CacheDirectory {
+    pub(crate) path: PathBuf,
+    #[cfg(unix)]
+    identity: (u64, u64),
     #[cfg(windows)]
     _handle: fs::File,
 }
 
-fn open_directory(
+pub(crate) fn open_directory(
     path: &Path,
     parent: Option<&CacheDirectory>,
 ) -> io::Result<Option<CacheDirectory>> {
@@ -259,11 +283,10 @@ fn open_directory(
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-            FILE_SHARE_WRITE,
         };
         let handle = fs::OpenOptions::new()
             .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let metadata = handle.metadata()?;
@@ -272,15 +295,65 @@ fn open_directory(
         }
         handle
     };
-    let path = path.canonicalize()?;
-    if parent.is_some_and(|parent| path.parent() != Some(parent.path.as_path())) {
+    let canonical = path.canonicalize()?;
+    if parent.is_some_and(|parent| {
+        let same_name = match (canonical.file_name().and_then(|s| s.to_str()), path.file_name().and_then(|s| s.to_str())) {
+            #[cfg(windows)]
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => canonical.file_name() == path.file_name(),
+        };
+        canonical.parent() != Some(parent.path.as_path()) || !same_name
+    }) {
         return Err(io::Error::other("media cache directory escapes its parent"));
     }
     Ok(Some(CacheDirectory {
-        path,
+        path: canonical,
+        #[cfg(unix)]
+        identity: {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        },
         #[cfg(windows)]
         _handle: handle,
     }))
+}
+
+pub(crate) fn remove_checked(
+    root: &CacheDirectory,
+    slot: &CacheDirectory,
+    dir: &CacheDirectory,
+    name: &std::ffi::OsStr,
+    eligible: impl FnOnce(&fs::Metadata) -> bool,
+) -> io::Result<bool> {
+    if Path::new(name).file_name() != Some(name) {
+        return Err(io::Error::other("invalid cache entry name"));
+    }
+    for parent in [root, slot, dir] {
+        let meta = fs::symlink_metadata(&parent.path)?;
+        if !meta.is_dir()
+            || crate::tg::is_link(&meta)
+            || parent.path.canonicalize()? != parent.path
+        {
+            return Err(io::Error::other("media cache directory changed"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != parent.identity {
+                return Err(io::Error::other("media cache directory replaced"));
+            }
+        }
+    }
+    let path = dir.path.join(name);
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.is_file() || crate::tg::is_link(&meta) {
+        return Err(io::Error::other("cache entry is not a regular file"));
+    }
+    if !eligible(&meta) {
+        return Ok(false);
+    }
+    fs::remove_file(path)?;
+    Ok(true)
 }
 
 fn owned_filename(name: &str, stems: &HashSet<String>, files: bool) -> bool {
@@ -312,7 +385,16 @@ fn owned_filename(name: &str, stems: &HashSet<String>, files: bool) -> bool {
             extensions.contains(&ext)
         }
         (Some(pid), Some(seq), Some(ext), Some("part"), None) => {
-            pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok() && extensions.contains(&ext)
+            let decimal = |s: &str| {
+                !s.is_empty()
+                    && (s == "0" || !s.starts_with('0'))
+                    && s.bytes().all(|b| b.is_ascii_digit())
+            };
+            decimal(pid)
+                && pid.parse::<u32>().is_ok()
+                && decimal(seq)
+                && seq.parse::<u64>().is_ok()
+                && extensions.contains(&ext)
         }
         _ => false,
     }
@@ -324,6 +406,7 @@ pub(crate) fn remove(
     peer_id: i64,
     ids: Vec<i32>,
 ) -> Result<MediaCacheEviction, UiError> {
+    validate_slot(slot)?;
     let stems: HashSet<_> = ids.iter().map(|id| format!("{peer_id}_{id}")).collect();
     let mut result = MediaCacheEviction {
         message_ids: ids,
@@ -368,14 +451,10 @@ pub(crate) fn remove(
             {
                 continue;
             }
-            let removed = fs::symlink_metadata(entry.path()).and_then(|metadata| {
-                if !metadata.is_file() || crate::tg::is_link(&metadata) {
-                    return Err(io::Error::other("cache entry is not a regular file"));
-                }
-                fs::remove_file(entry.path())
-            });
+            let removed = remove_checked(&root, &slot, &dir, &entry.file_name(), |_| true);
             match removed {
-                Ok(()) => result.removed_files += 1,
+                Ok(true) => result.removed_files += 1,
+                Ok(false) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => result.failed_paths += 1,
             }

@@ -342,19 +342,14 @@ async fn handle_socks5_client(
 
     let target_addr = match (domain_route, target) {
         (ActiveRoute::Socks5 { entry, doh_provider, custom_doh_url, ip_strategy }, SocksTarget::Domain(host, port)) => {
-            if client
-                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await
-                .is_err()
-            {
-                return;
-            }
             let Ok(ips) = doh::resolve_host(&entry.host, *doh_provider, custom_doh_url, *ip_strategy).await else {
                 NetLog::global().record("proxy", "SOCKS5", &entry.host, None, 0, false, "DNS resolve failed");
+                let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 return;
             };
             let Some(&ip) = ips.first() else {
                 NetLog::global().record("proxy", "SOCKS5", &entry.host, None, 0, false, "DNS returned no IP");
+                let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 return;
             };
             let proxy_addr = SocketAddr::new(ip, entry.port);
@@ -374,6 +369,13 @@ async fn handle_socks5_client(
             };
             match tokio::time::timeout(Duration::from_secs(15), connect_fut).await {
                 Ok(Ok(remote)) => {
+                    if client
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                     stall::relay_with_stall_guard(client, remote, "socks5", &format!("{proxy_addr} -> {host}:{port}")).await;
                 }
                 Ok(Err(err)) => {
@@ -386,6 +388,7 @@ async fn handle_socks5_client(
                         false,
                         &err.to_string(),
                     );
+                    let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 }
                 Err(_) => {
                     NetLog::global().record(
@@ -397,6 +400,7 @@ async fn handle_socks5_client(
                         false,
                         "SOCKS5 connect timeout",
                     );
+                    let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 }
             }
             return;
@@ -575,8 +579,16 @@ fn select_effective_route(
     match media_route {
         Some(mr) if force_media => mr,
         Some(mr) => {
-            let empty_map = std::collections::HashMap::new();
-            if tg_ws_proxy::classify_telegram_ip(target_ip, &empty_map)
+            let custom_map = match (&route, &mr) {
+                (ActiveRoute::TgWsProxy { dc_map, .. }, _) if !dc_map.is_empty() => {
+                    tg_ws_proxy::parse_dc_map(dc_map)
+                }
+                (_, ActiveRoute::TgWsProxy { dc_map, .. }) if !dc_map.is_empty() => {
+                    tg_ws_proxy::parse_dc_map(dc_map)
+                }
+                _ => std::collections::HashMap::new(),
+            };
+            if tg_ws_proxy::classify_telegram_ip(target_ip, &custom_map)
                 .is_some_and(|t| t.is_media)
             {
                 mr

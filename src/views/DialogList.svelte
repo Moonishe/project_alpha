@@ -69,6 +69,7 @@
     onclean,
     compact = false,
     morphing = false,
+    unlimitedPins = false,
     slot = undefined,
     showArchive = $bindable(false),
     folderId = $bindable<number | undefined>(),
@@ -106,6 +107,7 @@
     compact?: boolean;
     /** Sidebar width is actively morphing between expanded and compact rail. */
     morphing?: boolean;
+    unlimitedPins?: boolean;
     /** Account identity for per-account folder persistence. Without it the
      * keyed account remount deliberately starts from "Все чаты". */
     slot?: string;
@@ -177,12 +179,13 @@
   let holdFired = false;
   let headerHolding = $state(false);
 
-  function cancelHeaderHold() {
+  function cancelHeaderHold(resetFired = false) {
     if (headerHoldTimer !== null) {
       clearTimeout(headerHoldTimer);
       headerHoldTimer = null;
     }
     headerHolding = false;
+    if (resetFired) holdFired = false;
   }
 
   function startHeaderHold(event: PointerEvent) {
@@ -216,6 +219,10 @@
   // must not clobber the optimistic state.
   const ghostTouched = new Set<number>();
   const ghostTypingTouched = new Set<number>();
+  const ghostReqSeq = new Map<number, number>();
+  const ghostTypingReqSeq = new Map<number, number>();
+  let ghostLoadFailed = $state(false);
+  let ghostTypingLoadFailed = $state(false);
 
   // The backend is the source of truth: load the persisted exceptions once,
   // so a chat the user excepted in an earlier session shows the right label
@@ -227,6 +234,8 @@
     ghostTypingExcepted = new Set();
     ghostTouched.clear();
     ghostTypingTouched.clear();
+    ghostLoadFailed = false;
+    ghostTypingLoadFailed = false;
 
     api.ghostExceptions(currentSlot).then(
       (ids) => {
@@ -238,7 +247,10 @@
         }
         ghostExcepted = loaded;
       },
-      () => {},
+      () => {
+        if (!live || currentSlot !== slot) return;
+        ghostLoadFailed = true;
+      },
     );
     api.ghostTypingExceptions(currentSlot).then(
       (ids) => {
@@ -250,7 +262,10 @@
         }
         ghostTypingExcepted = loaded;
       },
-      () => {},
+      () => {
+        if (!live || currentSlot !== slot) return;
+        ghostTypingLoadFailed = true;
+      },
     );
     return () => {
       live = false;
@@ -303,12 +318,14 @@
       const index = Number(event.code.slice(5)) - 1;
       if (index === 0) {
         event.preventDefault();
+        query = "";
         chooseFolder(0);
         return;
       }
       const targetFolder = orderedFolders[index - 1];
       if (targetFolder) {
         event.preventDefault();
+        query = "";
         chooseFolder(targetFolder.id);
         return;
       }
@@ -343,6 +360,8 @@
   let people = $state.raw<FoundChat[]>([]);
   let remoteSearch = $state<SearchState>("idle");
   let searchError = $state("");
+  let peopleSearchError = $state("");
+  let localResultsLimit = $state(30);
   let searchRetry = $state(0);
   let searchSequence = 0;
   $effect(() => {
@@ -352,6 +371,8 @@
     found = [];
     people = [];
     searchError = "";
+    peopleSearchError = "";
+    localResultsLimit = 30;
     if (needle.length < 2) {
       remoteSearch = "idle";
       return;
@@ -363,7 +384,9 @@
         (list) => {
           if (live && sequence === searchSequence) people = list ?? [];
         },
-        () => {},
+        (err) => {
+          if (live && sequence === searchSequence) peopleSearchError = describeError(err);
+        },
       );
       api.searchGlobal(needle, slot).then(
         (list) => {
@@ -467,7 +490,7 @@
 
   /** A vertical mouse wheel scrolls the tab strip sideways. */
   function sideways(strip: HTMLElement) {
-    if (settings.folderPosition === "side") return;
+    if (settings.folderPosition === "side" && !compactSearchOpen) return;
     const onwheel = (event: WheelEvent) => {
       if (strip.scrollWidth <= strip.clientWidth || event.deltaX !== 0) return;
       event.preventDefault();
@@ -564,12 +587,24 @@
     if (suppressTrailing) {
       suppressFolderDragClick = true;
       stripEl?.addEventListener("click", swallowFolderClick, { capture: true, once: true });
-      if (folderSuppressResetTimer !== null) clearTimeout(folderSuppressResetTimer);
-      folderSuppressResetTimer = setTimeout(() => {
+      const clearSuppression = () => {
+        if (folderSuppressResetTimer !== null) {
+          clearTimeout(folderSuppressResetTimer);
+          folderSuppressResetTimer = null;
+        }
+        window.removeEventListener("pointerup", scheduleClear, true);
+        window.removeEventListener("pointercancel", scheduleClear, true);
         suppressFolderDragClick = false;
         stripEl?.removeEventListener("click", swallowFolderClick, { capture: true });
-        folderSuppressResetTimer = null;
-      }, 0);
+      };
+      const scheduleClear = () => {
+        if (folderSuppressResetTimer !== null) clearTimeout(folderSuppressResetTimer);
+        folderSuppressResetTimer = setTimeout(clearSuppression, 0);
+      };
+      window.addEventListener("pointerup", scheduleClear, true);
+      window.addEventListener("pointercancel", scheduleClear, true);
+      if (folderSuppressResetTimer !== null) clearTimeout(folderSuppressResetTimer);
+      folderSuppressResetTimer = setTimeout(clearSuppression, 350);
     }
   }
 
@@ -706,6 +741,7 @@
     let anchor: DragAnchor | null = null;
     let moved = false;
     let pointerId: number | null = null;
+    let suppressOffsetUntil = 0;
     const swallowClick = (event: MouseEvent) => {
       event.stopImmediatePropagation();
     };
@@ -736,9 +772,11 @@
       }
       return null;
     };
+    let requireButtons = false;
     const onpointerdown = (event: PointerEvent) => {
       if (folderReorderActive) return;
       if (event.pointerType !== "mouse" || event.button !== 0) return;
+      requireButtons = event.buttons !== 0;
       const isSideAxis = settings.folderPosition === "side" && !compactSearchOpen;
       const hasLayout = isSideAxis ? strip.clientHeight > 0 : strip.clientWidth > 0;
       const overflows = isSideAxis
@@ -765,6 +803,7 @@
         lastFolderId: activeFolderId,
       };
       moved = false;
+      suppressOffsetUntil = 0;
       pointerId = event.pointerId;
     };
     const onpointermove = (event: PointerEvent) => {
@@ -772,7 +811,11 @@
         if (anchor) resetDrag();
         return;
       }
-      if (!anchor) return;
+      if (!anchor || (pointerId !== null && event.pointerId !== pointerId)) return;
+      if (requireButtons && event.buttons === 0) {
+        resetDrag();
+        return;
+      }
       if (!moved) {
         if (Math.hypot(event.clientX - anchor.x, event.clientY - anchor.y) <= 4) return;
         moved = true;
@@ -803,6 +846,8 @@
           anchor.lastFolderId = hoveredId;
           anchor.x = event.clientX;
           anchor.y = event.clientY;
+          pillSpring?.clearDragOffset();
+          suppressOffsetUntil = performance.now() + 240;
           chooseFolder(hoveredId);
           return;
         }
@@ -817,7 +862,9 @@
         const stretch = atEdge
           ? 1 + Math.min(0.05, Math.abs(rawDelta) * 0.001)
           : 1 + Math.min(0.22, Math.abs(rawDelta) * 0.004);
-        pillSpring?.setDragOffset(dampedDelta, stretch);
+        if (performance.now() >= suppressOffsetUntil) {
+          pillSpring?.setDragOffset(dampedDelta, stretch);
+        }
         return;
       }
       if (anchor.vertical) {
@@ -828,6 +875,7 @@
     };
     const resetDrag = () => {
       lensHoveredId = null;
+      suppressOffsetUntil = 0;
       if (anchor?.mode === "scrub") {
         pillSpring?.setLift(false);
         pillSpring?.clearDragOffset();
@@ -835,19 +883,23 @@
       releaseCapture();
       anchor = null;
       moved = false;
+      pointerId = null;
     };
-    const onpointerup = () => {
+    const onpointerup = (event: PointerEvent) => {
+      if (!anchor || (pointerId !== null && event.pointerId !== pointerId)) return;
       if (folderReorderActive) {
-        if (anchor) resetDrag();
+        resetDrag();
         return;
       }
       if (moved) {
-        if (anchor?.mode === "scrub" && Math.abs(anchor.vel) > 180) {
+        const idleMs = Math.max(0, performance.now() - anchor.lastMoveTime);
+        const decayedVel = idleMs > 90 ? 0 : anchor.vel * Math.max(0, 1 - idleMs / 90);
+        if (anchor.mode === "scrub" && Math.abs(decayedVel) > 180) {
           const isSideAxis = settings.folderPosition === "side" && !compactSearchOpen;
           const stripRect = strip.getBoundingClientRect();
           const projectedLocal = isSideAxis
-            ? anchor.axisPos - stripRect.top + strip.scrollTop + anchor.vel * 0.11
-            : anchor.axisPos - stripRect.left + strip.scrollLeft + anchor.vel * 0.11;
+            ? anchor.axisPos - stripRect.top + strip.scrollTop + decayedVel * 0.11
+            : anchor.axisPos - stripRect.left + strip.scrollLeft + decayedVel * 0.11;
           let closestId: number | null = null;
           let bestDist = Infinity;
           for (const tab of strip.querySelectorAll<HTMLElement>(".tab[data-folder-id]")) {
@@ -861,15 +913,15 @@
               if (Number.isFinite(parsed)) closestId = parsed;
             }
           }
-          const vel = anchor.vel;
           pillSpring?.setLift(false);
           pillSpring?.clearDragOffset();
           if (closestId !== null && closestId !== activeFolderId) chooseFolder(closestId);
-          pillSpring?.throwWithVelocity(vel);
+          pillSpring?.throwWithVelocity(decayedVel);
           releaseCapture();
           lensHoveredId = null;
           anchor = null;
           moved = false;
+          pointerId = null;
         }
         // The release over a tab replays a click; eat exactly that one (the
         // flag is removed before the next interaction can matter).
@@ -878,6 +930,10 @@
       }
       if (anchor) resetDrag();
     };
+    const onpointercancel = (event: PointerEvent) => {
+      if (pointerId !== null && event.pointerId !== pointerId) return;
+      resetDrag();
+    };
     const onlostcapture = () => {
       if (anchor) resetDrag();
     };
@@ -885,7 +941,9 @@
     strip.addEventListener("pointerdown", onpointerdown);
     strip.addEventListener("pointermove", onpointermove);
     strip.addEventListener("pointerup", onpointerup);
-    strip.addEventListener("pointercancel", resetDrag);
+    window.addEventListener("pointerup", onpointerup);
+    strip.addEventListener("pointercancel", onpointercancel);
+    window.addEventListener("pointercancel", onpointercancel);
     strip.addEventListener("lostpointercapture", onlostcapture);
     return () => {
       if (cancelFoldersStripDrag === resetDrag) cancelFoldersStripDrag = null;
@@ -893,7 +951,9 @@
       strip.removeEventListener("pointerdown", onpointerdown);
       strip.removeEventListener("pointermove", onpointermove);
       strip.removeEventListener("pointerup", onpointerup);
-      strip.removeEventListener("pointercancel", resetDrag);
+      window.removeEventListener("pointerup", onpointerup);
+      strip.removeEventListener("pointercancel", onpointercancel);
+      window.removeEventListener("pointercancel", onpointercancel);
       strip.removeEventListener("lostpointercapture", onlostcapture);
       strip.removeEventListener("click", swallowClick, { capture: true });
     };
@@ -954,7 +1014,7 @@
     const sRect = strip.getBoundingClientRect();
     const hasRect = tRect.width > 0 || tRect.height > 0;
 
-    if (settings.folderPosition === "side") {
+    if (settings.folderPosition === "side" && !compactSearchOpen) {
       const viewH = strip.clientHeight;
       const tabTop = hasRect ? tRect.top - sRect.top + strip.scrollTop : tab.offsetTop;
       const tabH = hasRect ? tRect.height : tab.offsetHeight;
@@ -1000,7 +1060,7 @@
     }
     const spring = createPillSpring(strip, pill, axis);
     pillSpring = spring;
-    lastPillFolder = activeFolderId;
+    lastPillFolder = untrack(() => activeFolderId);
 
     let syncRaf = 0;
     const syncImmediate = () => {
@@ -1059,11 +1119,49 @@
     manualOrder = loadChatOrder(slot, activeFolderId);
   });
 
+  let cachedSearchGen = 0;
+  let cachedSearchResult = $state.raw<{ query: string; slot: string | undefined; hits: Dialog[] } | null>(null);
+
+  $effect(() => {
+    const trimmed = query.trim();
+    const searchSlot = slot;
+    const gen = ++cachedSearchGen;
+    cachedSearchResult = null;
+    if (!trimmed || typeof api?.searchCachedDialogs !== "function") return;
+    const timer = setTimeout(() => {
+      void api
+        .searchCachedDialogs(trimmed, searchSlot, 150)
+        .then((hits) => {
+          if (gen !== cachedSearchGen || slot !== searchSlot || query.trim() !== trimmed) return;
+          cachedSearchResult = { query: trimmed, slot: searchSlot, hits: Array.isArray(hits) ? hits : [] };
+        })
+        .catch(() => {});
+    }, 120);
+    return () => {
+      clearTimeout(timer);
+      cachedSearchGen += 1;
+    };
+  });
+
   const shown = $derived.by(() => {
-    const needle = query.trim().toLocaleLowerCase();
+    const trimmed = query.trim();
+    const needle = trimmed.toLocaleLowerCase();
     // Searching looks through every chat, archived or not.
     if (needle) {
-      return dialogs.filter((dialog) => lowerTitle(dialog).includes(needle));
+      const localHits = dialogs.filter((dialog) => lowerTitle(dialog).includes(needle));
+      const extra = cachedSearchResult;
+      if (!extra || extra.query !== trimmed || extra.slot !== slot || !Array.isArray(extra.hits) || extra.hits.length === 0) {
+        return localHits;
+      }
+      const inMemoryIds = new Set(dialogs.map((d) => d.id));
+      const merged = [...localHits];
+      for (const hit of extra.hits) {
+        if (inMemoryIds.has(hit.id)) continue;
+        if (!lowerTitle(hit).includes(needle)) continue;
+        inMemoryIds.add(hit.id);
+        merged.push(hit);
+      }
+      return merged;
     }
     let baseList: Dialog[];
     if (activeFolderMatcher && !showArchive) {
@@ -1079,14 +1177,20 @@
           if (pinRank.has(d.id)) pinned.push(d);
           else rest.push(d);
         }
-        pinned.sort((a, b) => (pinRank.get(a.id) ?? 0) - (pinRank.get(b.id) ?? 0));
+        if (unlimitedPins) {
+          pinned.sort((a, b) => (b.localPinOrder ?? 0) - (a.localPinOrder ?? 0));
+        } else {
+          pinned.sort((a, b) => (pinRank.get(a.id) ?? 0) - (pinRank.get(b.id) ?? 0));
+        }
         baseList = [...pinned, ...rest];
       }
     } else {
       baseList = dialogs.filter((dialog) => dialog.archived === showArchive);
     }
     if (!showArchive && manualOrder.length > 0) {
-      return applyChatOrder(baseList, manualOrder);
+      const pinnedRows = baseList.filter((d) => d.pinned);
+      const unpinnedRows = baseList.filter((d) => !d.pinned);
+      return [...applyChatOrder(pinnedRows, manualOrder), ...applyChatOrder(unpinnedRows, manualOrder)];
     }
     return baseList;
   });
@@ -1307,11 +1411,11 @@
       return;
     }
     const movedId = dragDialog?.id;
-    const fromIdx = dragFromIndex;
     const targetIdx = dragTargetIndex;
     const currentIds = shown.map((d) => d.id);
+    const currentFromIdx = movedId !== undefined ? currentIds.indexOf(movedId) : -1;
     finishChatDrag(true);
-    if (movedId !== undefined && targetIdx >= 0 && targetIdx !== fromIdx) {
+    if (movedId !== undefined && targetIdx >= 0 && currentFromIdx !== -1 && targetIdx !== currentFromIdx) {
       const nextOrder = moveChatInOrder(currentIds, movedId, targetIdx);
       manualOrder = nextOrder;
       saveChatOrder(slot, activeFolderId, nextOrder);
@@ -1449,6 +1553,8 @@
   }
 
   function menuFor(event: MouseEvent, dialog: Dialog) {
+    const capturedSlot = slot;
+    const capturedFolderId = activeFolderId;
     openMenu(event, [
       { label: "Открыть", icon: "open", action: () => onopen(dialog) },
       {
@@ -1476,19 +1582,25 @@
       {
         // ghost_exceptions = chats where read receipts are ALLOWED even when
         // the global ghost_read switch is on. So "allow here" = add exception.
-        label: ghostExcepted.has(dialog.id)
-          ? "Не отправлять прочтение здесь"
-          : "Отправлять прочтения здесь",
+        label: ghostLoadFailed
+          ? "Исключения прочтения (ошибка загрузки)"
+          : ghostExcepted.has(dialog.id)
+            ? "Не отправлять прочтение здесь"
+            : "Отправлять прочтения здесь",
         icon: "read",
+        disabled: ghostLoadFailed,
         action: () => {
+          if (ghostLoadFailed) return;
           const next = !ghostExcepted.has(dialog.id);
+          const seq = (ghostReqSeq.get(dialog.id) ?? 0) + 1;
+          ghostReqSeq.set(dialog.id, seq);
           const updated = new Set(ghostExcepted);
           if (next) updated.add(dialog.id);
           else updated.delete(dialog.id);
           ghostExcepted = updated;
           ghostTouched.add(dialog.id);
-          api.ghostException(dialog.id, next, slot).catch(() => {
-            // Revert the optimistic toggle on failure.
+          api.ghostException(dialog.id, next, capturedSlot).catch(() => {
+            if (ghostReqSeq.get(dialog.id) !== seq) return;
             const reverted = new Set(ghostExcepted);
             if (next) reverted.delete(dialog.id);
             else reverted.add(dialog.id);
@@ -1500,19 +1612,25 @@
         // ghost_typing_exceptions = chats where the typing notice is still
         // SENT even when the global ghost_typing switch is on. So "show
         // here" = add exception, mirroring the read-receipt toggle above.
-        label: ghostTypingExcepted.has(dialog.id)
-          ? "Не показывать печатание здесь"
-          : "Показывать печатание здесь",
+        label: ghostTypingLoadFailed
+          ? "Исключения печатания (ошибка загрузки)"
+          : ghostTypingExcepted.has(dialog.id)
+            ? "Не показывать печатание здесь"
+            : "Показывать печатание здесь",
         icon: "edit",
+        disabled: ghostTypingLoadFailed,
         action: () => {
+          if (ghostTypingLoadFailed) return;
           const next = !ghostTypingExcepted.has(dialog.id);
+          const seq = (ghostTypingReqSeq.get(dialog.id) ?? 0) + 1;
+          ghostTypingReqSeq.set(dialog.id, seq);
           const updated = new Set(ghostTypingExcepted);
           if (next) updated.add(dialog.id);
           else updated.delete(dialog.id);
           ghostTypingExcepted = updated;
           ghostTypingTouched.add(dialog.id);
-          api.ghostTypingException(dialog.id, next, slot).catch(() => {
-            // Revert the optimistic toggle on failure.
+          api.ghostTypingException(dialog.id, next, capturedSlot).catch(() => {
+            if (ghostTypingReqSeq.get(dialog.id) !== seq) return;
             const reverted = new Set(ghostTypingExcepted);
             if (next) reverted.delete(dialog.id);
             else reverted.add(dialog.id);
@@ -1534,8 +1652,8 @@
               label: "Сбросить порядок чатов",
               icon: "rotate",
               action: () => {
-                clearChatOrder(slot, activeFolderId);
-                manualOrder = [];
+                clearChatOrder(capturedSlot, capturedFolderId);
+                if (capturedFolderId === activeFolderId) manualOrder = [];
               },
             },
           ]
@@ -1636,7 +1754,11 @@
         <span class="date">{formatListDate(dialog.lastDate)}</span>
       </span>
       <span class="bottom">
-        <span class="preview" class:spoiler-blur={spoilerChatIds.has(dialog.id)}>
+        <span
+          class="preview"
+          class:spoiler-blur={spoilerChatIds.has(dialog.id)}
+          aria-hidden={spoilerChatIds.has(dialog.id) ? "true" : undefined}
+        >
           {#if typing[dialog.id]}<span class="typing">{typingText(typing[dialog.id].action)}</span
             >{:else if drafts[dialog.id] && dialog.id !== activeId}<span class="draft">Черновик: </span
             >{drafts[dialog.id].replace(/\s+/g, " ")}{:else}
@@ -1708,7 +1830,7 @@
         </button>
       </div>
     {:else}
-      {#if showArchive && !query}
+      {#if showArchive && !query.trim()}
         <button class="icon" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => (showArchive = false)} aria-label="Назад к чатам">
           <Icon name="chevron-left" size={20} strokeWidth={2} />
         </button>
@@ -1757,18 +1879,25 @@
         <button
           type="button"
           class="icon ghost-header-btn"
+          data-skip-hold-desc="true"
           class:active={ghostModeActive}
           class:holding={headerHolding}
           class:revealed={Boolean(securityStatus?.revealed)}
           use:squish={{ dragPull: true, scale: 0.94 }}
           onpointerdown={startHeaderHold}
-          onpointerup={cancelHeaderHold}
-          onpointerleave={cancelHeaderHold}
-          onpointercancel={cancelHeaderHold}
+          onpointerup={() => cancelHeaderHold(false)}
+          onpointerleave={() => cancelHeaderHold(true)}
+          onpointercancel={() => cancelHeaderHold(true)}
           onclick={onGhostBadgeClick}
+          onkeydown={(event) => {
+            if (event.shiftKey && event.key === "Enter" && onheaderHoldUnlock) {
+              event.preventDefault();
+              onheaderHoldUnlock();
+            }
+          }}
           aria-pressed={ghostModeActive}
-          aria-label="Ghost Мод (удерживайте 3 сек для скрытых аккаунтов)"
-          title="Клик: Ghost Мод · Удержание 3с: скрытые аккаунты"
+          aria-label="Ghost Мод (удерживайте 3 сек или Shift+Enter для скрытых аккаунтов)"
+          title="Клик: Ghost Мод · Удержание 3с или Shift+Enter: скрытые аккаунты"
         >
           <Icon name="ghost" size={18} strokeWidth={1.9} />
         </button>
@@ -2001,7 +2130,7 @@
     {/if}
 
     <div class="pane-main">
-      {#if archivedCount > 0 && !showArchive && !query}
+      {#if archivedCount > 0 && !showArchive && !query.trim()}
         <button class="archive" title={compact ? "Архив" : undefined} onclick={() => (showArchive = true)}>
           <span class="archive-icon" aria-hidden="true">
             <Icon name="archive" size={22} filled />
@@ -2016,9 +2145,16 @@
       <div class="list">
         {#if query.trim()}
           <div class="results">
-            {#each shown.slice(0, 30) as dialog (dialog.id)}
+            {#each shown.slice(0, localResultsLimit) as dialog (dialog.id)}
               <div class="result-row">{@render dialogRow(dialog)}</div>
             {/each}
+            {#if shown.length > localResultsLimit}
+              <button
+                type="button"
+                class="retry"
+                onclick={() => (localResultsLimit += 30)}
+              >Показать ещё ({shown.length - localResultsLimit})</button>
+            {/if}
             {#if people.length > 0}
               <p class="section">Люди и чаты</p>
               {#each people as p (p.id)}
@@ -2064,7 +2200,11 @@
                     <span class="date">{formatListDate(hit.message.date)}</span>
                   </span>
                   <span class="bottom">
-                    <span class="preview" class:spoiler-blur={spoilerChatIds.has(hit.message.peerId)}>{previewText(hit.message.text || kindLabel(hit.message.kind) || "")}</span>
+                    <span
+                      class="preview"
+                      class:spoiler-blur={spoilerChatIds.has(hit.message.peerId)}
+                      aria-hidden={spoilerChatIds.has(hit.message.peerId) ? "true" : undefined}
+                    >{previewText(hit.message.text || kindLabel(hit.message.kind) || "")}</span>
                   </span>
                 </span>
               </button>
@@ -2076,6 +2216,11 @@
                 <p>{searchError}</p>
                 <button class="retry" onclick={retrySearch}>Повторить</button>
               </div>
+            {:else if peopleSearchError && people.length === 0 && found.length === 0}
+              <div class="search-error" role="alert">
+                <p>{peopleSearchError}</p>
+                <button class="retry" onclick={retrySearch}>Повторить</button>
+              </div>
             {:else if searchStatus === "empty"}
               <p class="dim placeholder">Ничего не найдено</p>
             {:else if searchStatus === "idle" && query.trim()}
@@ -2084,7 +2229,7 @@
           </div>
         {:else if shown.length === 0}
           <p class="dim placeholder">
-            {query ? "Ничего не найдено" : loading ? "Загрузка чатов…" : "Чатов нет"}
+            {query.trim() ? "Ничего не найдено" : loading ? "Загрузка чатов…" : "Чатов нет"}
           </p>
         {:else}
           {#key `${slot ?? "account-remount"}:${activeFolderId}:${showArchive}`}
@@ -2195,7 +2340,7 @@
   .icon:hover {
     background:
       linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(var(--glass-rgb, 16 22 34) / 72%));
     border-color: rgb(255 255 255 / 16%);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%);
     color: var(--text);
@@ -2217,7 +2362,7 @@
     border-radius: var(--radius-pill, 9999px);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
+      color-mix(in srgb, var(--bg-input) 78%, rgb(var(--glass-rgb, 16 22 34) / 68%));
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     transition: border-color 150ms ease, box-shadow 150ms ease;
@@ -2245,7 +2390,7 @@
     border-radius: var(--radius-pill, 9999px);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+      color-mix(in srgb, var(--bg-input) 76%, rgb(var(--glass-rgb, 16 22 34) / 68%));
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
@@ -2257,7 +2402,7 @@
   .local-channels-btn:hover {
     background:
       linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(var(--glass-rgb, 16 22 34) / 72%));
     border-color: color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 20%));
   }
 
@@ -2331,7 +2476,7 @@
     border-radius: 16px;
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
+      color-mix(in srgb, var(--bg-input) 76%, rgb(var(--glass-rgb, 16 22 34) / 68%));
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--accent);
     transition: background 150ms ease, border-color 150ms ease;
@@ -2340,7 +2485,7 @@
   .retry:hover {
     background:
       linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
+      color-mix(in srgb, var(--bg-hover) 82%, rgb(var(--glass-rgb, 16 22 34) / 72%));
     border-color: color-mix(in srgb, var(--accent) 40%, rgb(255 255 255 / 18%));
   }
 
@@ -2579,6 +2724,14 @@
 
   .dialog.active {
     background: var(--bg-active);
+    color: #fff;
+  }
+
+  @media (forced-colors: active) {
+    .dialog.active {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
   }
 
   .dialog:focus-visible,
@@ -2642,7 +2795,7 @@
   }
 
   :global(:root[data-theme="light"]) .dialog.active .ticks {
-    stroke: #071c30;
+    stroke: #fff;
   }
 
   .date {
@@ -2667,7 +2820,7 @@
   :global(:root[data-theme="light"]) .dialog.active .you,
   :global(:root[data-theme="light"]) .dialog.active .pin,
   :global(:root[data-theme="light"]) .dialog.active .muted-icon {
-    color: #092540;
+    color: #ffffff;
   }
 
   .folders-wrap {
@@ -3240,8 +3393,8 @@
 
   .folders.side .tab-badge {
     position: absolute;
-    top: 2px;
-    right: 3px;
+    top: 4px;
+    right: 4px;
     z-index: 2;
     min-width: 15px;
     height: 15px;
@@ -3252,13 +3405,11 @@
     font-weight: 700;
     background: var(--accent);
     color: var(--accent-text);
-    box-shadow: 0 0 0 2px var(--glass-panel-solid);
   }
 
   .folders.side .tab:not(.on) .tab-badge {
     background: color-mix(in srgb, var(--text) 14%, var(--glass-bg-elevated));
     color: var(--text);
-    box-shadow: 0 0 0 2px var(--glass-panel-solid);
   }
 
   .results {
@@ -3307,7 +3458,7 @@
 
   :global(:root[data-theme="light"]) .dialog.active .draft,
   :global(:root[data-theme="light"]) .dialog.active .typing {
-    color: #071c30;
+    color: #ffffff;
   }
 
   .unread.quiet {
@@ -3457,7 +3608,9 @@
   }
 
   @media (prefers-reduced-transparency: reduce) {
-    .pane.compact.searching {
+    .pane.compact.searching,
+    .fold-nav,
+    .fold-nav-exit {
       background: var(--glass-panel-solid);
       backdrop-filter: none;
       -webkit-backdrop-filter: none;

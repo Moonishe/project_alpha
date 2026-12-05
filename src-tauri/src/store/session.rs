@@ -252,6 +252,7 @@ impl SqliteSession {
         // even avoids clobbering a newer value another writer committed. The
         // cache guard is released before conn is locked, preserving the strict
         // conn→cache order (no cache→conn nesting anywhere).
+        let mut conn = self.conn()?;
         let dirty: Vec<PeerInfo> = {
             let cache = self.cache()?;
             let mut folded: Vec<PeerInfo> = Vec::with_capacity(peers.len());
@@ -295,7 +296,9 @@ impl SqliteSession {
                             }
                             let mut probe = existing.clone();
                             probe.extend_info(peer);
-                            !persistent_eq(&probe, existing)
+                            (cache.self_id == Some(id)
+                                && matches!(probe, PeerInfo::User { is_self: Some(false), .. }))
+                                || !persistent_eq(&probe, existing)
                         }
                     }
                 })
@@ -306,10 +309,7 @@ impl SqliteSession {
             return Ok(());
         }
 
-        // Phase 2 — conn→cache, exactly as before. A parallel store_peers must
-        // not commit a newer merge and then have this older one overwrite the
-        // cache, so the conn guard stays held through the write-through update.
-        let mut conn = self.conn()?;
+        // Keep the phase-1 connection guard through commit and cache publication.
         let mut merged_list = Vec::with_capacity(dirty.len());
         {
             let tx = conn.transaction()?;
@@ -346,6 +346,10 @@ impl SqliteSession {
             if let Some(id) = info.id().bot_api_dialog_id() {
                 if matches!(info, PeerInfo::User { is_self: Some(true), .. }) {
                     cache.self_id = Some(id);
+                } else if cache.self_id == Some(id)
+                    && matches!(info, PeerInfo::User { is_self: Some(false), .. })
+                {
+                    cache.self_id = None;
                 }
                 cache.insert_peer(id, info);
             }

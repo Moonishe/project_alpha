@@ -36,16 +36,25 @@
     // Re-runs when the account changes; reads the slot inside the effect so a
     // remount/switch never fetches the previous account's contacts.
     const accountSlot = slot;
+    let cancelled = false;
+    loading = true;
+    error = "";
+    contacts = [];
     api.contacts(accountSlot).then(
       (list) => {
+        if (cancelled || accountSlot !== slot) return;
         contacts = list;
         loading = false;
       },
       (err) => {
+        if (cancelled || accountSlot !== slot) return;
         error = describeError(err);
         loading = false;
       },
     );
+    return () => {
+      cancelled = true;
+    };
   });
 
   const shown = $derived.by(() => {
@@ -224,6 +233,12 @@
   .contacts-export-btn:disabled {
     opacity: 0.45;
     cursor: default;
+  }
+
+  :global(:root[data-theme="light"]) .contacts-export-btn {
+    background: rgb(255 255 255 / 76%);
+    border-color: rgb(15 23 42 / 12%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
   h2 {

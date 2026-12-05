@@ -3,6 +3,7 @@
   import { lazyComponent } from "./lib/lazy.svelte";
   import Confirm from "./lib/Confirm.svelte";
   import ContextMenu from "./lib/ContextMenu.svelte";
+  import HoldDescriptionPopover from "./lib/HoldDescriptionPopover.svelte";
   import Logo from "./lib/Logo.svelte";
   import { desktopIconAsset } from "./lib/desktopAppearance";
   import { settings } from "./lib/settings.svelte";
@@ -332,6 +333,7 @@
   {/if}
 
   <ContextMenu />
+  <HoldDescriptionPopover />
 {/if}
 
 <style>
@@ -513,5 +515,13 @@
   .connect-net-btn:hover {
     color: var(--text);
     background: rgb(255 255 255 / 10%);
+  }
+
+  :global(:root[data-theme="light"]) .connect-net-btn {
+    background: rgb(15 23 42 / 5%);
+  }
+
+  :global(:root[data-theme="light"]) .connect-net-btn:hover {
+    background: rgb(15 23 42 / 9%);
   }
 </style>

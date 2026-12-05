@@ -101,19 +101,21 @@ fn is_sqlite_file(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && &magic == b"SQLite format 3\0"
 }
 
-fn rewrite_media_paths_conn(conn: &rusqlite::Connection, src_cache: &Path, dst_cache: &Path) {
+fn rewrite_media_paths_conn(
+    conn: &rusqlite::Connection,
+    src_cache: &Path,
+    dst_cache: &Path,
+) -> rusqlite::Result<()> {
     if src_cache == dst_cache {
-        return;
+        return Ok(());
     }
-    let has_messages: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
-            [],
-            |_| Ok(()),
-        )
-        .is_ok();
+    let has_messages: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages')",
+        [],
+        |row| row.get(0),
+    )?;
     if !has_messages {
-        return;
+        return Ok(());
     }
 
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -134,45 +136,43 @@ fn rewrite_media_paths_conn(conn: &rusqlite::Connection, src_cache: &Path, dst_c
         pairs.push((src_fwd, dst_fwd));
     }
     if pairs.is_empty() {
-        return;
+        return Ok(());
     }
 
-    let Ok(mut select) = conn.prepare(
+    let tx = conn.unchecked_transaction()?;
+    let has_path: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages')
+                       WHERE name = 'media_path' COLLATE NOCASE)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_path {
+        return Ok(());
+    }
+    let mut select = tx.prepare(
         "SELECT rowid, media_path FROM messages WHERE media_path IS NOT NULL AND media_path != ''",
-    ) else {
-        return;
-    };
-    let Ok(rows) = select.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
-    else {
-        return;
-    };
-    let updates: Vec<(i64, String)> = rows
-        .filter_map(Result::ok)
-        .filter_map(|(rowid, path)| {
-            for (from, to) in &pairs {
-                if let Some(rest) = path.strip_prefix(from.as_str()) {
-                    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
-                        return Some((rowid, format!("{to}{rest}")));
-                    }
+    )?;
+    let rows = select.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut updates = Vec::new();
+    for row in rows {
+        let (rowid, path) = row?;
+        for (from, to) in &pairs {
+            if let Some(rest) = path.strip_prefix(from.as_str()) {
+                if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+                    updates.push((rowid, format!("{to}{rest}")));
+                    break;
                 }
             }
-            None
-        })
-        .collect();
-    drop(select);
-
-    if updates.is_empty() {
-        return;
-    }
-    if let Ok(tx) = conn.unchecked_transaction() {
-        for (rowid, next_path) in updates {
-            let _ = tx.execute(
-                "UPDATE messages SET media_path = ?1 WHERE rowid = ?2",
-                rusqlite::params![next_path, rowid],
-            );
         }
-        let _ = tx.commit();
     }
+    drop(select);
+    for (rowid, next_path) in updates {
+        tx.execute(
+            "UPDATE messages SET media_path = ?1 WHERE rowid = ?2",
+            rusqlite::params![next_path, rowid],
+        )?;
+    }
+    tx.commit()
 }
 
 /// Copies `src_db` (+ `-wal` / `-shm`) into a temporary snapshot beside `dst_db`,
@@ -239,7 +239,7 @@ fn snapshot_sqlite_db(
 
         {
             let conn = rusqlite::Connection::open(&snap).map_err(UiError::internal)?;
-            rewrite_media_paths_conn(&conn, src_cache, dst_cache);
+            rewrite_media_paths_conn(&conn, src_cache, dst_cache).map_err(UiError::internal)?;
         }
     } else {
         fs::copy(src_db, &snap)?;
@@ -252,6 +252,114 @@ fn snapshot_sqlite_db(
         return Err(err.into());
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn publish_no_clobber_fallback(tmp: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let src_wide: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_wide: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both pointers are valid null-terminated UTF-16 buffers alive across the call.
+    // flags = 0 omits MOVEFILE_REPLACE_EXISTING so Windows refuses to overwrite an existing dst.
+    let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error().map(|c| c as u32),
+        Some(ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS)
+    ) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+#[cfg(not(windows))]
+fn publish_no_clobber_fallback(tmp: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::io::{self, ErrorKind};
+    let mut input = fs::File::open(tmp)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut out = match opts.open(dst) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let res = io::copy(&mut input, &mut out).and_then(|_| out.sync_all());
+    drop(out);
+    if let Err(e) = res {
+        let _ = fs::remove_file(dst);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::PermissionDenied) {
+        return true;
+    }
+    // On Windows exFAT/FAT32, CreateHardLinkW returns ERROR_INVALID_FUNCTION (1).
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(1) {
+        return true;
+    }
+    false
+}
+
+fn copy_if_missing(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::io::{self, ErrorKind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let mut input = fs::File::open(src)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (tmp, mut out) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dst.with_file_name(format!(".migrating-config-{}-{id}", std::process::id()));
+        match options.open(&tmp) {
+            Ok(out) => break (tmp, out),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = io::copy(&mut input, &mut out).and_then(|_| out.sync_all());
+    drop(out);
+    let published = written.and_then(|_| match fs::hard_link(&tmp, dst) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(e) if is_hard_link_unsupported(&e) => publish_no_clobber_fallback(&tmp, dst),
+        Err(e) => Err(e),
+    });
+    let cleanup = match fs::remove_file(&tmp) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    };
+    published.and_then(|copied| cleanup.map(|_| copied))
 }
 
 fn effective_keys(config_dir: &Path) -> Result<ApiKeys, UiError> {
@@ -286,15 +394,27 @@ fn read_hidden_slots(config_dir: &Path) -> Result<HashSet<String>, UiError> {
     Ok(parsed.hidden_slots.into_iter().collect())
 }
 
-fn remove_legacy_slot_dbs(slot_dir: &Path) {
-    for legacy in ["oxigram.db", "session.sqlite3"] {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let p = slot_dir.join(format!("{legacy}{suffix}"));
-            if p.exists() {
-                let _ = fs::remove_file(p);
+fn migration_db(dirs: &[&Path]) -> Result<Option<std::path::PathBuf>, UiError> {
+    for dir in dirs {
+        let target = dir.join(TARGET_DB);
+        if target.is_file() {
+            return Ok(Some(target));
+        }
+        let ox = dir.join("oxigram.db");
+        let sess = dir.join("session.sqlite3");
+        match (ox.is_file(), sess.is_file()) {
+            (true, true) => {
+                return Err(UiError::new(
+                    "MIGRATION_DB_CONFLICT",
+                    "both oxigram.db and session.sqlite3 exist; refusing to choose",
+                ));
             }
+            (true, false) => return Ok(Some(ox)),
+            (false, true) => return Ok(Some(sess)),
+            (false, false) => {}
         }
     }
+    Ok(None)
 }
 
 fn dir_has_slots(accounts_dir: &Path) -> bool {
@@ -360,28 +480,39 @@ pub fn migrate_from_roots(
 
     // Check API keys & security rules BEFORE copying or publishing any session.
     let src_keys = effective_keys(src_config)?;
-    let _ = effective_keys(dst_config)?;
+    let old_keys = effective_keys(dst_config)?;
+    let has_sessions = has_dst_accounts || find_db_in(dst_data, &ALL_DB_NAMES).is_some();
+    let proposed_keys = if !dst_config.join("keys.json").try_exists()?
+        && src_config.join("keys.json").is_file()
+    {
+        &src_keys
+    } else {
+        &old_keys
+    };
+    let conflict = || {
+        UiError::new(
+            "MIGRATION_KEYS_CONFLICT",
+            "legacy and current API keys differ; refusing to mix sessions",
+        )
+    };
+    if proposed_keys != &src_keys || (has_sessions && proposed_keys != &old_keys) {
+        return Err(conflict());
+    }
     let src_hidden = read_hidden_slots(src_config)?;
     let _ = read_hidden_slots(dst_config)?;
 
-    for name in CONFIG_FILES {
-        if name == "config.json" && has_dst_accounts {
+    for name in std::iter::once("keys.json").chain(CONFIG_FILES.into_iter().filter(|n| *n != "keys.json")) {
+        if name == "config.json" && has_sessions {
             continue;
         }
         let from = src_config.join(name);
         let to = dst_config.join(name);
-        if from.is_file() && !to.exists() {
-            fs::copy(&from, &to)?;
+        if from.is_file() && !to.try_exists()? && copy_if_missing(&from, &to)? {
             report.copied_configs.push(name.to_owned());
         }
-    }
-
-    let dst_keys = effective_keys(dst_config)?;
-    if src_keys != dst_keys {
-        return Err(UiError::new(
-            "MIGRATION_KEYS_CONFLICT",
-            "legacy and current API keys differ; refusing to mix sessions",
-        ));
+        if name == "keys.json" && effective_keys(dst_config)? != src_keys {
+            return Err(conflict());
+        }
     }
     let dst_hidden = read_hidden_slots(dst_config)?;
 
@@ -420,21 +551,19 @@ pub fn migrate_from_roots(
                         copy_missing_dir_tree(&from_media, &dst_media.join(&slot))?;
                     }
                     copy_missing_non_db_tree(&src_slot, &dst_slot)?;
-                    if let Some(legacy_name) =
-                        find_db_in(&dst_slot, &["oxigram.db", "session.sqlite3"]).or_else(|| {
-                            find_db_in(&src_slot, &ALL_DB_NAMES)
-                        })
-                    {
-                        let db_src = if dst_slot.join(legacy_name).is_file() {
-                            dst_slot.join(legacy_name)
-                        } else {
-                            src_slot.join(legacy_name)
-                        };
+                    if let Some(db_src) = migration_db(&[&dst_slot, &src_slot])? {
                         let temp_target = dst_slot.join(".migrating-kyus.db");
                         let _ = fs::remove_file(&temp_target);
                         snapshot_sqlite_db(&db_src, &temp_target, src_cache, dst_cache)?;
-                        fs::rename(&temp_target, dst_slot.join(TARGET_DB))?;
-                        remove_legacy_slot_dbs(&dst_slot);
+                        let target_db = dst_slot.join(TARGET_DB);
+                        fs::rename(&temp_target, &target_db)?;
+                        if db_src.parent() == Some(dst_slot.as_path()) && db_src != target_db {
+                            for suffix in ["", "-wal", "-shm", "-journal"] {
+                                let mut path = db_src.as_os_str().to_owned();
+                                path.push(suffix);
+                                let _ = fs::remove_file(path);
+                            }
+                        }
                         report.migrated_slots.push(slot);
                     } else {
                         report.skipped_existing_slots.push(slot);
@@ -455,9 +584,9 @@ pub fn migrate_from_roots(
                 let _ = fs::remove_dir_all(&staging);
             }
             copy_missing_non_db_tree(&src_slot, &staging)?;
-            if let Some(db_name) = find_db_in(&src_slot, &ALL_DB_NAMES) {
+            if let Some(db_src) = migration_db(&[&src_slot])? {
                 snapshot_sqlite_db(
-                    &src_slot.join(db_name),
+                    &db_src,
                     &staging.join(TARGET_DB),
                     src_cache,
                     dst_cache,
@@ -470,16 +599,15 @@ pub fn migrate_from_roots(
             report.migrated_slots.push(slot);
         }
     } else {
-        let flat_name = find_db_in(src_data, &["oxigram.db", "kyus.db", "session.sqlite3"]);
         let dst_flat_db = dst_data.join(TARGET_DB);
-        if let Some(flat_name) = flat_name {
-            if !dst_flat_db.exists() && !has_dst_accounts {
+        if !dst_flat_db.exists() && !has_dst_accounts {
+            if let Some(flat_src) = migration_db(&[src_data])? {
                 if src_media.is_dir() {
                     copy_missing_dir_tree(&src_media, &dst_media)?;
                 }
                 let staged_flat = dst_data.join(".migrating-flat-kyus.db");
                 let _ = fs::remove_file(&staged_flat);
-                snapshot_sqlite_db(&src_data.join(flat_name), &staged_flat, src_cache, dst_cache)?;
+                snapshot_sqlite_db(&flat_src, &staged_flat, src_cache, dst_cache)?;
                 fs::rename(&staged_flat, &dst_flat_db)?;
                 report.copied_flat_session = true;
             }
@@ -825,5 +953,77 @@ mod tests {
         );
         drop(check);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn media_rewrite_skips_missing_schema_but_rolls_back_failed_updates() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let rewrite = || rewrite_media_paths_conn(&conn, Path::new("/old"), Path::new("/new"));
+        assert!(rewrite().is_ok());
+        conn.execute_batch("CREATE TABLE messages(id INTEGER PRIMARY KEY);")
+            .unwrap();
+        assert!(rewrite().is_ok());
+        conn.execute_batch(
+            "ALTER TABLE messages ADD COLUMN media_path TEXT;
+             INSERT INTO messages VALUES (1, '/old/a'), (2, '/old/b');
+             CREATE TRIGGER reject_b BEFORE UPDATE ON messages WHEN OLD.id = 2
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        assert!(rewrite().is_err());
+        let unchanged: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM messages WHERE media_path IN ('/old/a', '/old/b')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unchanged, 2);
+    }
+
+    #[test]
+    fn config_publication_never_replaces_an_existing_file() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "oxigram-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir)?;
+        let src = dir.join("legacy.json");
+        let dst = dir.join("keys.json");
+        fs::write(&src, b"first")?;
+        assert!(copy_if_missing(&src, &dst)?);
+        fs::write(&src, b"second")?;
+        assert!(!copy_if_missing(&src, &dst)?);
+        assert_eq!(fs::read(&dst)?, b"first");
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn publish_no_clobber_fallback_never_overwrites_existing_dst() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "oxigram-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir)?;
+        let tmp1 = dir.join("tmp1.json");
+        let tmp2 = dir.join("tmp2.json");
+        let dst = dir.join("settings.json");
+        fs::write(&tmp1, b"initial")?;
+        assert!(publish_no_clobber_fallback(&tmp1, &dst)?);
+        assert_eq!(fs::read(&dst)?, b"initial");
+
+        fs::write(&tmp2, b"overwrite-attempt")?;
+        assert!(!publish_no_clobber_fallback(&tmp2, &dst)?);
+        assert_eq!(fs::read(&dst)?, b"initial");
+        fs::remove_dir_all(dir)
     }
 }

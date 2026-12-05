@@ -82,9 +82,12 @@ pub fn build_tls_config(insecure: bool, alpn_csv: &str) -> Arc<ClientConfig> {
             .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
             .with_no_client_auth()
     } else {
-        let verifier = WebPkiServerVerifier::builder(roots)
-            .build()
-            .expect("webpki verifier");
+        let verifier = WebPkiServerVerifier::builder_with_provider(
+            roots,
+            Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .build()
+        .expect("webpki verifier");
         builder
             .dangerous()
             .with_custom_certificate_verifier(verifier)
@@ -193,6 +196,18 @@ pub async fn probe(
         };
         let ws = if entry.security == "none" {
             RawWebSocket::connect_plain(tcp, http_host, path, None, None, CONNECT_TIMEOUT).await?
+        } else if entry.insecure {
+            RawWebSocket::connect_tls_with_config(
+                tcp,
+                sni_host,
+                http_host,
+                path,
+                None,
+                None,
+                build_tls_config(true, "http/1.1"),
+                CONNECT_TIMEOUT,
+            )
+            .await?
         } else {
             RawWebSocket::connect_tls(
                 tcp,
@@ -201,7 +216,7 @@ pub async fn probe(
                 path,
                 None,
                 None,
-                !entry.insecure,
+                true,
                 CONNECT_TIMEOUT,
             )
             .await?
@@ -262,6 +277,18 @@ pub async fn handle_tunnel(
         };
         let ws_res = if entry.security == "none" {
             RawWebSocket::connect_plain(tcp, http_host, path, None, None, CONNECT_TIMEOUT).await
+        } else if entry.insecure {
+            RawWebSocket::connect_tls_with_config(
+                tcp,
+                sni_host,
+                http_host,
+                path,
+                None,
+                None,
+                build_tls_config(true, "http/1.1"),
+                CONNECT_TIMEOUT,
+            )
+            .await
         } else {
             RawWebSocket::connect_tls(
                 tcp,
@@ -270,7 +297,7 @@ pub async fn handle_tunnel(
                 path,
                 None,
                 None,
-                !entry.insecure,
+                true,
                 CONNECT_TIMEOUT,
             )
             .await
@@ -324,19 +351,38 @@ async fn relay_stream_vless<R>(
     }
     let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
 
+    let progress = tokio::sync::Notify::new();
+    let idle = async {
+        while tokio::time::timeout(IDLE_TIMEOUT, progress.notified())
+            .await
+            .is_ok()
+        {}
+    };
+
+    async fn write_payload<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
+        mut payload: &[u8],
+        progress: &tokio::sync::Notify,
+    ) -> Result<(), ()> {
+        while !payload.is_empty() {
+            let n = writer.write(payload).await.map_err(|_| ())?;
+            if n == 0 {
+                return Err(());
+            }
+            progress.notify_one();
+            payload = &payload[n..];
+        }
+        Ok(())
+    }
+
     let up = async {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
-            let Ok(Ok(n)) = tokio::time::timeout(IDLE_TIMEOUT, cr.read(&mut buf)).await else {
-                break;
-            };
+            let n = cr.read(&mut buf).await.map_err(|_| ())?;
             if n == 0 {
-                let _ = rw.shutdown().await;
-                break;
+                return rw.shutdown().await.map_err(|_| ());
             }
-            if rw.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
+            write_payload(&mut rw, &buf[..n], &progress).await?;
             watchdog
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -349,13 +395,14 @@ async fn relay_stream_vless<R>(
         let mut header_buf = Vec::new();
         let mut header_done = false;
         loop {
-            let Ok(Ok(n)) = tokio::time::timeout(IDLE_TIMEOUT, rr.read(&mut buf)).await else {
-                break;
-            };
+            let n = rr.read(&mut buf).await.map_err(|_| ())?;
             if n == 0 {
-                let _ = cw.shutdown().await;
-                break;
+                if !header_done {
+                    return Err(());
+                }
+                return cw.shutdown().await.map_err(|_| ());
             }
+            progress.notify_one();
             let slice = &buf[..n];
             let payload: &[u8] = if header_done {
                 slice
@@ -367,7 +414,7 @@ async fn relay_stream_vless<R>(
                         header_done = true;
                         &header_buf[consumed..]
                     }
-                    Err(_) => break,
+                    Err(_) => return Err(()),
                 }
             };
             if !payload.is_empty() {
@@ -375,9 +422,7 @@ async fn relay_stream_vless<R>(
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .record_down(payload.len(), Instant::now());
-                if cw.write_all(payload).await.is_err() {
-                    break;
-                }
+                write_payload(&mut cw, payload, &progress).await?;
             }
             if header_done && !header_buf.is_empty() {
                 header_buf.clear();
@@ -406,8 +451,8 @@ async fn relay_stream_vless<R>(
     };
 
     tokio::select! {
-        _ = up => {},
-        _ = down => {},
+        _ = async { tokio::try_join!(up, down) } => {},
+        _ = idle => {},
         _ = guard => {},
     }
 }

@@ -3,6 +3,11 @@
   import { liquidGlass } from "./liquidGlass";
   import { toastState } from "./notify.svelte";
 
+  let viewportWidth = $state(0);
+  let viewportHeight = $state(0);
+  let toastWidth = $state(0);
+  let toastHeight = $state(0);
+
   const iconName = $derived<IconName>(
     toastState.kind === "ok"
       ? "check-circle"
@@ -14,17 +19,19 @@
   const anchoredPos = $derived.by(() => {
     const anchor = toastState.anchor;
     if (!anchor) return null;
-    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
-    const vh = typeof window !== "undefined" ? window.innerHeight : 720;
-    const minX = Math.min(90, vw / 2);
-    const maxX = Math.max(minX, vw - 90);
-    const x = Math.round(Math.max(minX, Math.min(anchor.x, maxX)));
-    const minY = 58;
-    const maxY = Math.max(minY, vh - 46);
-    const y = Math.round(Math.max(minY, Math.min(anchor.y - 40, maxY)));
+    const vw = viewportWidth || 1280;
+    const vh = viewportHeight || 720;
+    const inset = 12;
+    const minX = toastWidth ? Math.min(vw / 2, toastWidth / 2 + inset) : vw / 2;
+    const maxY = Math.max(inset, vh - toastHeight - inset);
+    const minY = Math.min(58, maxY);
+    const x = Math.max(minX, Math.min(anchor.x, vw - minX));
+    const y = Math.max(minY, Math.min(anchor.y - 40, maxY));
     return { x, y };
   });
 </script>
+
+<svelte:window bind:innerWidth={viewportWidth} bind:innerHeight={viewportHeight} />
 
 {#if toastState.text}
   {#key toastState.seq}
@@ -34,6 +41,8 @@
       class:anchored={Boolean(anchoredPos)}
       style:--toast-x={anchoredPos ? `${anchoredPos.x}px` : undefined}
       style:--toast-y={anchoredPos ? `${anchoredPos.y}px` : undefined}
+      bind:offsetWidth={toastWidth}
+      bind:offsetHeight={toastHeight}
       data-kind={toastState.kind}
       role="status"
       use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}
@@ -49,14 +58,19 @@
 <style>
   .toast {
     position: fixed;
-    top: 74px;
+    top: min(var(--toast-safe-top, 88px), 22dvh);
     bottom: auto;
     left: 50%;
     z-index: var(--z-toast, 80);
+    width: max-content;
     max-width: min(480px, calc(100% - 32px));
+    max-height: calc(100dvh - min(var(--toast-safe-top, 88px), 22dvh) - 16px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
     transform: translateX(-50%);
     display: inline-flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px;
     padding: 8px 16px;
     border-radius: var(--radius-capsule, 26px);
@@ -65,7 +79,7 @@
     color: var(--text);
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     text-align: center;
-    pointer-events: none;
+    pointer-events: auto;
   }
 
   :global(:root[data-theme="light"]) .toast {
@@ -75,15 +89,34 @@
   .toast.anchored {
     left: var(--toast-x, 50%);
     top: var(--toast-y, 74px);
+    max-height: calc(100dvh - var(--toast-y, 74px) - 12px);
     padding: 6px 12px;
     gap: 6px;
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
-    pointer-events: none;
+    pointer-events: auto;
   }
 
   .toast.glass-surface {
-    background: color-mix(in srgb, var(--glass-bg-elevated) 82%, transparent);
+    background-color: rgb(var(--glass-elevated-rgb, 18 24 36) / max(0.92, var(--glass-elevated-alpha, 0.72)));
+    background-image: linear-gradient(
+      180deg,
+      rgb(255 255 255 / 9%) 0%,
+      transparent 55%,
+      rgb(0 0 0 / 10%) 100%
+    );
+    backdrop-filter: var(--glass-panel-blur);
+    -webkit-backdrop-filter: var(--glass-panel-blur);
     animation: toast-island-in 240ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  :global(:root[data-theme="light"]) .toast.glass-surface {
+    background-color: rgb(var(--glass-elevated-rgb, 255 255 255) / max(0.94, var(--glass-elevated-alpha, 0.84)));
+    background-image: linear-gradient(
+      180deg,
+      rgb(255 255 255 / 50%) 0%,
+      transparent 55%,
+      rgb(15 25 40 / 4%) 100%
+    );
   }
 
   .toast.anchored.glass-surface {
@@ -105,6 +138,11 @@
     flex: none;
     color: var(--accent);
     animation: toast-icon-pop 150ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  .toast-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .toast[data-kind="ok"] .toast-icon {
@@ -189,7 +227,9 @@
 
   @media (prefers-reduced-motion: reduce) {
     .toast.glass-surface,
+    .toast.anchored.glass-surface,
     .toast.glass-surface.leaving,
+    .toast.anchored.glass-surface.leaving,
     .toast-icon {
       animation: none;
     }

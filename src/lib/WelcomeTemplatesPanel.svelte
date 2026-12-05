@@ -10,10 +10,24 @@
   let loading = $state(false);
   let busy = $state(false);
   let error = $state("");
-  let editor = $state<{ id: number | null; text: string } | null>(null);
+  let editor = $state<{ id: number | null; text: string; slot: string; peerId: number } | null>(null);
   let confirming = $state<number | null>(null);
   let generation = 0;
-  $effect(() => () => { ++generation; });
+  $effect(() => {
+    void slot;
+    void peerId;
+    ++generation;
+    expanded = false;
+    rows = null;
+    loading = false;
+    busy = false;
+    error = "";
+    editor = null;
+    confirming = null;
+    return () => {
+      ++generation;
+    };
+  });
 
   function operation() {
     const account = startAccountJob(slot);
@@ -63,6 +77,7 @@
 
   async function mutate(command: string, payload: { id: number | null; text?: string }) {
     if (loading || busy) return;
+    if (command === "welcome_template_save" && editor && (editor.slot !== slot || editor.peerId !== peerId)) return;
     const request = operation();
     if (!request.current()) return;
     error = "";
@@ -105,7 +120,7 @@
                   <button type="button" disabled={busy} onclick={() => (confirming = null)}>Отмена</button>
                 {:else}
                   {#if row.editable}
-                    <button type="button" disabled={busy || loading} onclick={() => { editor = { id: row.id, text: row.text }; confirming = null; }}>Изменить</button>
+                    <button type="button" disabled={busy || loading} onclick={() => { editor = { id: row.id, text: row.text, slot, peerId }; confirming = null; }}>Изменить</button>
                   {/if}
                   <button type="button" class="danger" disabled={busy || loading} onclick={() => { confirming = row.id; editor = null; }}>Удалить</button>
                 {/if}
@@ -126,7 +141,7 @@
           </div>
         </form>
       {:else if rows && confirming === null}
-        <button type="button" disabled={busy || loading} onclick={() => (editor = { id: null, text: "" })}>Добавить сообщение</button>
+        <button type="button" disabled={busy || loading} onclick={() => (editor = { id: null, text: "", slot, peerId })}>Добавить сообщение</button>
       {/if}
       {#if error && !loading && !busy}
         <button type="button" onclick={() => void load()}>Обновить список</button>
@@ -137,15 +152,15 @@
 
 <style>
   .templates { background: var(--surface-1, var(--bg-hover)); border-radius: 12px; }
-  button { border: 0; background: transparent; color: var(--accent); cursor: pointer; font: inherit; padding: 4px 0; }
+  button { border: 0; background: transparent; color: var(--accent); cursor: pointer; font: inherit; padding: 6px 10px; border-radius: 8px; }
   button:disabled { opacity: 0.6; cursor: default; }
   .toggle {
     width: 100%; padding: 11px 12px; display: flex; align-items: center; gap: 10px;
     border-radius: inherit; color: var(--text); text-align: left;
   }
-  .toggle:hover { background: var(--bg-hover); }
+  .toggle:hover { background: color-mix(in srgb, var(--text) 7%, transparent); }
   small { margin-inline-start: auto; }
-  .body { padding: 2px 12px 12px; color: var(--text-dim); font-size: 13px; }
+  .body { padding: 2px 12px 12px; color: var(--text-dim); font-size: calc(13px * var(--text-scale, var(--scale, 1))); }
   p, ul { margin: 0; }
   ul { list-style: none; padding: 0; }
   li { padding: 8px 0; overflow-wrap: anywhere; }

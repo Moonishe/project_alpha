@@ -27,10 +27,20 @@ impl ApiKeys {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Deserialize)]
 struct ConfigFile {
-    #[serde(flatten)]
-    keys: Option<ApiKeys>,
+    #[serde(default, deserialize_with = "present")]
+    api_id: Option<i32>,
+    #[serde(default, deserialize_with = "present")]
+    api_hash: Option<String>,
+}
+
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 fn path(dir: &Path) -> PathBuf {
@@ -56,20 +66,55 @@ pub fn load_keys_status(dir: &Path) -> LoadedKeys {
             return LoadedKeys::Corrupt;
         }
     };
-    let file: ConfigFile = match serde_json::from_slice(&raw) {
+    let value: serde_json::Value = match serde_json::from_slice(&raw) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!("config.json is corrupt ({err}); refusing built-in key fallback");
+            return LoadedKeys::Corrupt;
+        }
+    };
+    if !value.is_object() {
+        tracing::warn!("config.json is not a JSON object; refusing built-in key fallback");
+        return LoadedKeys::Corrupt;
+    }
+    let file: ConfigFile = match serde_json::from_value(value) {
         Ok(file) => file,
         Err(err) => {
             tracing::warn!("config.json is corrupt ({err}); refusing built-in key fallback");
             return LoadedKeys::Corrupt;
         }
     };
-    match file.keys {
-        Some(keys) => match ApiKeys::parse(keys.api_id, &keys.api_hash) {
-            Some(parsed) => LoadedKeys::Found(parsed),
-            None => LoadedKeys::Corrupt,
-        },
-        None => LoadedKeys::Missing,
+    match (file.api_id, file.api_hash) {
+        (None, None) => LoadedKeys::Missing,
+        (Some(id), Some(hash)) => ApiKeys::parse(id, &hash)
+            .map_or(LoadedKeys::Corrupt, LoadedKeys::Found),
+        _ => LoadedKeys::Corrupt,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn partial_key_pairs_are_corrupt() {
+    let dir = std::env::temp_dir().join(format!(
+        "oxigram-partial-keys-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    fs::create_dir(&dir).unwrap();
+    for raw in [
+        r#"{"api_id":2040}"#,
+        r#"{"api_hash":"b18441a1ff607e10a989891a5462e627"}"#,
+        r#"{"api_id":null}"#,
+    ] {
+        fs::write(path(&dir), raw).unwrap();
+        assert!(matches!(load_keys_status(&dir), LoadedKeys::Corrupt), "{raw}");
+    }
+    fs::write(path(&dir), "{}").unwrap();
+    assert!(matches!(load_keys_status(&dir), LoadedKeys::Missing));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Returns the user's saved keys when present and valid.
@@ -127,12 +172,20 @@ pub fn write_private_json(path: &Path, raw: &[u8]) -> io::Result<()> {
         file.flush()?;
         file.sync_all()?;
         replace_file(&temp, path)?;
+        #[cfg(unix)]
+        sync_parent_dir(parent)?;
         restrict_to_owner(path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(dir: &Path) -> io::Result<()> {
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    fs::File::open(dir)?.sync_all()
 }
 
 #[cfg(not(windows))]
@@ -176,17 +229,19 @@ fn restrict_dir_to_owner(_path: &Path) -> io::Result<()> {
 }
 
 pub fn save_keys(dir: &Path, keys: &ApiKeys) -> io::Result<()> {
-    let file = ConfigFile {
-        keys: Some(keys.clone()),
-    };
-    let raw = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
+    let raw = serde_json::to_vec_pretty(keys).map_err(io::Error::other)?;
     write_private_json(&path(dir), &raw)
 }
 
 pub fn clear_keys(dir: &Path) -> io::Result<()> {
     match fs::remove_file(path(dir)) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-        _ => Ok(()),
+        Ok(()) => {
+            #[cfg(unix)]
+            sync_parent_dir(dir)?;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
 }
 

@@ -37,7 +37,7 @@
       stroke-dashoffset={percent === null ? LENGTH * 0.72 : LENGTH * (1 - percent / 100)}
     />
   </svg>
-  {#if percent !== null}<span>{percent}%</span>{/if}
+  {#if percent !== null}<span aria-hidden="true">{percent}%</span>{/if}
 </div>
 
 <style>
@@ -47,8 +47,8 @@
     align-items: center;
     justify-content: center;
     border-radius: 50%;
-    background: rgb(10 14 22 / 54%);
-    border: 1px solid rgb(255 255 255 / 16%);
+    background: rgb(14 20 28 / 82%);
+    border: 1px solid rgb(255 255 255 / 18%);
     box-shadow: 0 8px 24px rgb(0 0 0 / 30%);
   }
 

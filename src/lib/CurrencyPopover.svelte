@@ -15,11 +15,14 @@
   let box = $state<HTMLDivElement>();
   let snapshot = $state<CurrencyRatesSnapshot | null>(null);
   let refreshing = $state(false);
+  let ratesReqId = 0;
 
   const primaryMatch = $derived(
     currencyPopover.activeIndex >= 0
       ? currencyPopover.matches[currencyPopover.activeIndex] ?? currencyPopover.matches[0]
-      : null,
+      : currencyPopover.matches.length === 1
+        ? currencyPopover.matches[0]
+        : null,
   );
   const summaryMode = $derived(
     currencyPopover.activeIndex < 0 && currencyPopover.matches.length > 1,
@@ -29,7 +32,7 @@
     const w = typeof window !== "undefined" ? window.innerWidth : 960;
     const h = typeof window !== "undefined" ? window.innerHeight : 680;
     const width = 300;
-    const estH = summaryMode ? 280 : 190;
+    const estH = summaryMode ? Math.min(360, 140 + currencyPopover.matches.length * 26) : 190;
     const left = Math.max(8, Math.min(currencyPopover.x, w - width - 8));
     const top = Math.max(8, Math.min(currencyPopover.y, h - estH - 8));
     return { left, top };
@@ -61,15 +64,30 @@
       return {
         raw: m.raw,
         converted: val === null ? "—" : formatMoney(val, prefs.currencyLensTarget),
-        numeric: val ?? 0,
+        numeric: val,
       };
     });
   });
 
+  const summaryConvertedCount = $derived(
+    summaryRows.reduce((acc, row) => acc + (row.numeric !== null ? 1 : 0), 0),
+  );
+  const summaryMissingCount = $derived(summaryRows.length - summaryConvertedCount);
+
   const summaryTotal = $derived.by(() => {
-    if (!summaryMode || summaryRows.length === 0) return null;
-    const sum = summaryRows.reduce((acc, row) => acc + row.numeric, 0);
+    if (!summaryMode || summaryRows.length === 0 || summaryMissingCount > 0) return null;
+    const sum = summaryRows.reduce((acc, row) => acc + (row.numeric ?? 0), 0);
     return formatMoney(sum, prefs.currencyLensTarget);
+  });
+
+  const summaryPartial = $derived.by(() => {
+    if (!summaryMode || summaryMissingCount === 0 || summaryConvertedCount === 0) return null;
+    const sum = summaryRows.reduce((acc, row) => acc + (row.numeric ?? 0), 0);
+    return {
+      count: summaryConvertedCount,
+      total: summaryRows.length,
+      text: formatMoney(sum, prefs.currencyLensTarget),
+    };
   });
 
   $effect(() => {
@@ -78,21 +96,39 @@
   });
 
   async function loadRates(force: boolean) {
+    const reqId = ++ratesReqId;
     refreshing = true;
     try {
-      snapshot = await getCurrencyRates(force);
+      const next = await getCurrencyRates(force);
+      if (reqId === ratesReqId) {
+        snapshot = next;
+      }
     } finally {
-      refreshing = false;
+      if (reqId === ratesReqId) {
+        refreshing = false;
+      }
     }
   }
 
-  function copyResult() {
-    const text = summaryMode
-      ? `${summaryRows.map((r) => `${r.raw} = ${r.converted}`).join("\n")}\nИтого: ${summaryTotal ?? ""}`
-      : convertedPrimary ?? "";
+  async function copyResult() {
+    let text = "";
+    if (summaryMode) {
+      const lines = summaryRows.map((r) => `${r.raw} = ${r.converted}`).join("\n");
+      if (summaryTotal) {
+        text = `${lines}\nИтого: ${summaryTotal}`;
+      } else if (summaryPartial) {
+        text = `${lines}\nЧастично (${summaryPartial.count} из ${summaryPartial.total}): ${summaryPartial.text}`;
+      }
+    } else {
+      text = convertedPrimary ?? "";
+    }
     if (!text) return;
-    void navigator.clipboard?.writeText(text);
-    showToast("Скопировано");
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("Скопировано");
+    } catch {
+      showToast("Не удалось скопировать");
+    }
   }
 
   onMount(() => {
@@ -109,11 +145,16 @@
         closeCurrencyPopover();
       }
     };
+    const onResize = () => {
+      if (currencyPopover.open) closeCurrencyPopover();
+    };
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("resize", onResize);
     return () => {
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("resize", onResize);
     };
   });
 </script>
@@ -181,9 +222,19 @@
           <span>Итого</span>
           <strong>{summaryTotal}</strong>
         </div>
+      {:else if summaryPartial}
+        <div class="cl-total cl-total-partial">
+          <span>Частично ({summaryPartial.count} из {summaryPartial.total})</span>
+          <strong>{summaryPartial.text}</strong>
+        </div>
+      {:else if snapshot && summaryRows.length > 0}
+        <div class="cl-total cl-total-partial">
+          <span>Итого</span>
+          <strong>Курс недоступен</strong>
+        </div>
       {/if}
     {:else}
-      <div class="cl-main-value">{convertedPrimary ?? "Загрузка…"}</div>
+      <div class="cl-main-value">{snapshot ? (convertedPrimary ?? "Курс недоступен") : "Загрузка…"}</div>
       {#if secondaryRows.length > 0}
         <div class="cl-secondary">
           {#each secondaryRows as sec (sec.code)}
@@ -197,7 +248,13 @@
       <span class="cl-source">
         {snapshot?.source === "live" ? "Актуальный курс" : snapshot?.source === "cache" ? "Из кэша" : "Базовый курс"}
       </span>
-      <button type="button" class="cl-copy-btn" onclick={copyResult} use:squish={{ scale: 0.95 }}>
+      <button
+        type="button"
+        class="cl-copy-btn"
+        disabled={summaryMode ? !summaryTotal && !summaryPartial : !convertedPrimary}
+        onclick={() => void copyResult()}
+        use:squish={{ scale: 0.95 }}
+      >
         Копировать
       </button>
     </div>
@@ -225,7 +282,7 @@
   }
 
   .cl-title {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text-dim);
     overflow: hidden;
@@ -246,7 +303,7 @@
     border: 1px solid var(--border);
     background: var(--bg-input);
     color: var(--text);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .cl-icon-btn {
@@ -257,7 +314,7 @@
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
   }
 
@@ -267,7 +324,7 @@
   }
 
   .cl-main-value {
-    font-size: 20px;
+    font-size: calc(20px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
     letter-spacing: -0.01em;
     color: var(--text);
@@ -282,7 +339,7 @@
   .cl-chip {
     padding: 2px 7px;
     border-radius: 7px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     background: color-mix(in srgb, var(--bg-input) 75%, transparent);
     color: var(--text-dim);
   }
@@ -301,7 +358,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .cl-raw {
@@ -311,7 +368,11 @@
   .cl-total {
     padding-top: 6px;
     border-top: 1px solid var(--border);
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .cl-total-partial {
+    color: var(--text-dim);
   }
 
   .cl-foot {
@@ -322,7 +383,7 @@
   }
 
   .cl-source {
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
 
@@ -333,7 +394,7 @@
     border: 1px solid var(--border);
     background: var(--bg-input);
     color: var(--text);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
   }

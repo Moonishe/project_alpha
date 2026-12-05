@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   acceptKeyOffer,
   clearP2pKeysForSlot,
@@ -104,5 +104,34 @@ describe("p2pCrypto ECDH + AES-GCM invisible ink & time capsule", () => {
     const newInk = parseP2pEnvelope(await encryptInvisibleInk("alice", 200, "после ротации"));
     if (!newInk || newInk.kind !== "ink") return;
     expect(await decryptInvisibleInk("bob", 100, newInk)).toBe("после ротации");
+  });
+
+  it("serializes concurrent createKeyOffer calls and falls back cleanly on storage errors", async () => {
+    const [o1, o2] = await Promise.all([createKeyOffer("alice", 300), createKeyOffer("alice", 300)]);
+    const e1 = parseP2pEnvelope(o1);
+    const e2 = parseP2pEnvelope(o2);
+    expect(e1?.kind).toBe("key");
+    expect(e2?.kind).toBe("key");
+    if (e1?.kind === "key" && e2?.kind === "key") {
+      expect(e1.pubKey).toBe(e2.pubKey);
+    }
+
+    vi.stubGlobal("localStorage", {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error("quota exceeded");
+      },
+      removeItem: () => {},
+      clear: () => {},
+      key: () => null,
+      length: 0,
+    });
+    try {
+      const o3 = await createKeyOffer("bob", 301);
+      const e3 = parseP2pEnvelope(o3);
+      expect(e3?.kind).toBe("key");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -181,4 +181,25 @@ describe("floatingWindow action", () => {
 
     action.destroy();
   });
+
+  it("keeps resize handles anchored to visible edges when root container scrolls and restores transform on destroy", () => {
+    const { node, header } = buildModal(true);
+    node.style.transform = "translate(-50%, -50%)";
+    const action = floatingWindow(node, { key: "scroll-test" });
+
+    Object.defineProperty(node, "scrollTop", { value: 90, configurable: true });
+    Object.defineProperty(node, "scrollLeft", { value: 12, configurable: true });
+    node.dispatchEvent(new Event("scroll"));
+    for (const h of node.querySelectorAll<HTMLElement>(".ox-fw-handle")) {
+      expect(h.style.transform).toBe("translate3d(12px, 90px, 0)");
+    }
+
+    header.dispatchEvent(pointerEvent("pointerdown", { clientX: 300, clientY: 120 }));
+    window.dispatchEvent(pointerEvent("pointermove", { clientX: 340, clientY: 150 }));
+    expect(node.style.transform).toBe("none");
+    window.dispatchEvent(pointerEvent("pointerup", { clientX: 340, clientY: 150 }));
+
+    action.destroy();
+    expect(node.style.transform).toBe("translate(-50%, -50%)");
+  });
 });

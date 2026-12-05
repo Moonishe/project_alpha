@@ -46,6 +46,21 @@
 
   const slotKey = $derived(String(accountSlot));
 
+  // svelte-ignore state_referenced_locally
+  let prevSlotKey = String(accountSlot);
+  $effect(() => {
+    const current = slotKey;
+    if (current === prevSlotKey) return;
+    prevSlotKey = current;
+    if (running) stopMirror();
+    sourcePeerId = dialogs[0]?.id ?? 0;
+    targetPeerId = dialogs[1]?.id ?? dialogs[0]?.id ?? 0;
+    statusText = "";
+    errorText = "";
+    copiedCount = 0;
+    scannedCount = 0;
+  });
+
   function dedupStorageKey(src: number, dst: number): string {
     return `kyus:mirror:${slotKey}:${src}->${dst}`;
   }
@@ -452,7 +467,7 @@
 
   .grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
   }
 
@@ -460,12 +475,14 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+    min-width: 0;
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
 
   select,
   input[type="date"] {
+    max-width: 100%;
     padding: 8px 10px;
     border-radius: var(--radius-control, 12px);
     border: 1px solid rgb(255 255 255 / 12%);
@@ -592,6 +609,7 @@
 
   .actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;

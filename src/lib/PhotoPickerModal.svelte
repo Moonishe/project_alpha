@@ -78,7 +78,6 @@
   const MAX_THUMB_CACHE = 64;
   const MAX_SUBMIT_CONCURRENCY = 2;
   const EAGER_THUMB_COUNT = 12;
-  const THUMB_MAX_WIDTH = 220;
 
   let box = $state<HTMLDivElement>();
   let gridViewport = $state<HTMLDivElement>();
@@ -101,9 +100,9 @@
   let knownItems = new Map<string, LocalMediaItem>();
 
   let thumbUrls = $state<Record<string, string>>({});
-  const trackedUrls = new Set<string>();
   const thumbOrder: string[] = [];
   const requestedThumbs = new Set<string>();
+  const failedThumbs = new Set<string>();
   const thumbQueue: LocalMediaItem[] = [];
   let activeThumbReads = 0;
 
@@ -141,15 +140,23 @@
     }
   }
 
+  function revokeIfBlob(url: string | undefined) {
+    if (url && url.startsWith("blob:")) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore invalid object URLs.
+      }
+    }
+  }
+
   function clearThumbs() {
     thumbGen += 1;
     thumbQueue.length = 0;
     thumbOrder.length = 0;
     requestedThumbs.clear();
-    for (const url of trackedUrls) {
-      URL.revokeObjectURL(url);
-    }
-    trackedUrls.clear();
+    failedThumbs.clear();
+    for (const url of Object.values(thumbUrls)) revokeIfBlob(url);
     thumbUrls = {};
   }
 
@@ -160,105 +167,48 @@
     }
   }
 
-  async function decodeThumbUrl(bytes: ArrayBuffer, mime: string, gen: number): Promise<string | null> {
-    const isStale = () => unmounted || gen !== thumbGen;
-    const blob = new Blob([bytes], { type: mime || "image/jpeg" });
-    if (typeof createImageBitmap !== "function") {
-      if (isStale()) return null;
-      return URL.createObjectURL(blob);
-    }
-    let bitmap: ImageBitmap | null = null;
-    let canvas: HTMLCanvasElement | null = null;
-    try {
-      try {
-        bitmap = await createImageBitmap(blob, { resizeWidth: THUMB_MAX_WIDTH });
-      } catch {
-        if (isStale()) return null;
-        bitmap = await createImageBitmap(blob);
-      }
-      if (isStale()) return null;
-      const scale = Math.min(1, THUMB_MAX_WIDTH / Math.max(1, bitmap.width));
-      canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        return URL.createObjectURL(blob);
-      }
-      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    } catch {
-      if (isStale()) return null;
-      return URL.createObjectURL(blob);
-    } finally {
-      if (bitmap) {
-        try {
-          bitmap.close();
-        } catch {
-          // Ignore bitmap close errors.
-        }
-        bitmap = null;
-      }
-    }
-    if (isStale() || !canvas) {
-      if (canvas) {
-        canvas.width = 0;
-        canvas.height = 0;
-      }
-      return null;
-    }
-    const outMime = mime === "image/png" || mime === "image/webp" ? "image/png" : "image/jpeg";
-    let outBlob: Blob | null = null;
-    try {
-      if (typeof canvas.toBlob === "function") {
-        outBlob = await new Promise<Blob | null>((resolve) => {
-          try {
-            canvas!.toBlob((result) => resolve(result), outMime, 0.78);
-          } catch {
-            resolve(null);
-          }
-        });
-      }
-    } finally {
-      canvas.width = 0;
-      canvas.height = 0;
-    }
-    if (isStale()) return null;
-    return URL.createObjectURL(outBlob ?? blob);
+  function handleThumbError(path: string, url: string) {
+    if (thumbUrls[path] !== url) return;
+    revokeIfBlob(url);
+    failedThumbs.add(path);
+    requestedThumbs.delete(path);
+    const nextMap = { ...thumbUrls };
+    delete nextMap[path];
+    thumbUrls = nextMap;
+    const idx = thumbOrder.indexOf(path);
+    if (idx !== -1) thumbOrder.splice(idx, 1);
   }
 
   function pumpThumbQueue() {
     while (activeThumbReads < MAX_THUMB_CONCURRENCY && thumbQueue.length > 0) {
       const next = thumbQueue.shift()!;
-      if (next.isVideo || thumbUrls[next.path]) continue;
+      if (next.isVideo || thumbUrls[next.path] || failedThumbs.has(next.path)) continue;
       const gen = thumbGen;
       activeThumbReads += 1;
       void (async () => {
         try {
-          const bytes = await api.readLocalMediaBytes(next.path);
+          const url = await api.localMediaThumb(next.path);
           if (unmounted || gen !== thumbGen) return;
-          const url = await decodeThumbUrl(bytes, next.mime, gen);
-          if (!url) return;
-          if (unmounted || gen !== thumbGen) {
-            URL.revokeObjectURL(url);
+          if (!url) {
+            failedThumbs.add(next.path);
+            requestedThumbs.delete(next.path);
             return;
           }
-          trackedUrls.add(url);
           const nextMap = { ...thumbUrls, [next.path]: url };
           thumbOrder.push(next.path);
           while (thumbOrder.length > MAX_THUMB_CACHE) {
             const evictPath = thumbOrder.shift()!;
             if (evictPath === next.path) continue;
-            const oldUrl = nextMap[evictPath];
-            if (oldUrl) {
-              URL.revokeObjectURL(oldUrl);
-              trackedUrls.delete(oldUrl);
-              delete nextMap[evictPath];
-            }
+            revokeIfBlob(nextMap[evictPath]);
+            delete nextMap[evictPath];
             requestedThumbs.delete(evictPath);
           }
           thumbUrls = nextMap;
         } catch {
-          // Keep tile fallback icon when thumbnail bytes cannot be read.
+          if (!unmounted && gen === thumbGen) {
+            failedThumbs.add(next.path);
+            requestedThumbs.delete(next.path);
+          }
         } finally {
           activeThumbReads -= 1;
           pumpThumbQueue();
@@ -269,7 +219,9 @@
 
   function enqueueThumb(item: LocalMediaItem) {
     if (item.isVideo) return;
-    if (thumbUrls[item.path] || requestedThumbs.has(item.path)) return;
+    if (thumbUrls[item.path] || requestedThumbs.has(item.path) || failedThumbs.has(item.path)) {
+      return;
+    }
     requestedThumbs.add(item.path);
     thumbQueue.push(item);
     pumpThumbQueue();
@@ -300,7 +252,6 @@
           if (!path) continue;
           const item = byPath.get(path);
           if (item) enqueueThumb(item);
-          observer?.unobserve(entry.target);
         }
       },
       {
@@ -780,7 +731,13 @@
                     </span>
                   </span>
                 {:else if thumb}
-                  <img src={thumb} alt="" decoding="async" loading="lazy" />
+                  <img
+                    src={thumb}
+                    alt=""
+                    decoding="async"
+                    loading="lazy"
+                    onerror={() => handleThumbError(item.path, thumb)}
+                  />
                 {:else}
                   <span class="pp-image-placeholder" aria-hidden="true">
                     <Icon name="image" size={22} tone="muted" />
@@ -1070,8 +1027,14 @@
     color: var(--text);
   }
 
+  .pp-folder-chip-inner:focus-visible,
+  .pp-folder-remove:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
   .pp-folder-count {
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     opacity: 0.72;
     font-variant-numeric: tabular-nums;
   }
@@ -1197,6 +1160,7 @@
     width: 100%;
     height: 100%;
     background: color-mix(in srgb, var(--bg-input) 85%, transparent);
+    color: var(--text-dim);
   }
 
   .pp-video-preview {

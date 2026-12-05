@@ -5,6 +5,9 @@ use grammers_client::{InvocationError, tl};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static QUOTE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 use std::time::{Duration, Instant};
 use tauri::State;
 
@@ -17,6 +20,7 @@ pub(crate) struct GiftCheckouts(Mutex<CheckoutState>);
 #[derive(Default)]
 struct CheckoutState {
     quotes: HashMap<String, Checkout>,
+    latest_accepted: HashMap<String, u64>,
     submitting: HashSet<(i64, String)>,
 }
 
@@ -30,13 +34,18 @@ struct Checkout {
 }
 
 impl GiftCheckouts {
-    fn add(&self, slot: String, account: i64, checkout: Checkout) -> Result<(), UiError> {
+    fn add(&self, slot: String, account: i64, checkout: Checkout, sequence: u64) -> Result<(), UiError> {
         let mut active = self.0.lock().unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
         active.quotes.retain(|_, entry| entry.expires > now);
         if active.submitting.contains(&(account, checkout.slug_key.clone())) {
             return Err(uncertain_payment());
         }
+        let latest = active.latest_accepted.entry(slot.clone()).or_default();
+        if sequence <= *latest {
+            return Err(UiError::new("GIFT_QUOTE_EXPIRED", "Запросите актуальную цену подарка"));
+        }
+        *latest = sequence;
         active.quotes.insert(slot, checkout);
         Ok(())
     }
@@ -75,7 +84,7 @@ fn payment_was_rejected(error: &InvocationError) -> bool {
     matches!(error, InvocationError::Rpc(rpc) if matches!(rpc.name.as_str(),
         "BALANCE_TOO_LOW" | "FORM_EXPIRED" | "STARS_FORM_AMOUNT_MISMATCH" |
         "STARGIFT_NOT_FOUND" | "STARGIFT_USAGE_LIMITED" | "STARGIFT_OWNER_INVALID" |
-        "STARGIFT_SLUG_INVALID" | "TO_ID_INVALID" | "USER_ID_INVALID" |
+        "STARGIFT_SLUG_INVALID" | "TO_ID_INVALID" | "USER_ID_INVALID" | "PEER_ID_INVALID" |
         "PRECHECKOUT_FAILED" | "API_GIFT_RESTRICTED_UPDATE_APP" | "FORM_UNSUPPORTED"
     ))
 }
@@ -94,6 +103,7 @@ fn gift_slug(value: &str) -> Result<&str, UiError> {
     let slug = value
         .strip_prefix("https://t.me/nft/")
         .or_else(|| value.strip_prefix("t.me/nft/"))
+        .or_else(|| value.strip_prefix("tg://nft?slug="))
         .unwrap_or(value);
     let valid = slug.len() <= 120
         && slug.rsplit_once('-').is_some_and(|(name, number)| {
@@ -158,6 +168,7 @@ pub(crate) async fn quote_signed_gift(
             "Комментарий к подарку слишком длинный",
         ));
     }
+    let sequence = QUOTE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let handles = actions::handles_for_action(&tg, Some(&slot)).await?;
     let recipient = chats::resolve_peer(&handles, recipient_id).await?;
     let invoice: tl::enums::InputInvoice = tl::types::InputInvoiceStarGiftResale {
@@ -193,6 +204,7 @@ pub(crate) async fn quote_signed_gift(
             invoice,
             form_id,
         },
+        sequence,
     )?;
     Ok(GiftQuote {
         token,
@@ -227,6 +239,9 @@ pub(crate) async fn confirm_signed_gift(
         Ok(tl::enums::payments::PaymentResult::Result(_)) => {
             checkouts.release(handles.self_id, checkout.slug_key);
             Ok(())
+        }
+        Ok(tl::enums::payments::PaymentResult::PaymentVerificationNeeded(verification)) => {
+            Err(UiError::new("GIFT_PAYMENT_VERIFICATION_NEEDED", verification.url))
         }
         Err(err) if payment_was_rejected(&err) => {
             checkouts.release(handles.self_id, checkout.slug_key);
@@ -274,15 +289,15 @@ mod tests {
             .into(),
             form_id: 8,
         };
-        checkouts.add("111".to_owned(), 42, make_quote()).unwrap();
+        checkouts.add("111".to_owned(), 42, make_quote(), 1).unwrap();
         assert!(checkouts.consume("222", 42, 7, "token").is_err());
         assert!(checkouts.consume("111", 42, 8, "token").is_err());
         assert!(checkouts.consume("111", 42, 7, "other").is_err());
         assert_eq!(checkouts.consume("111", 42, 7, "token").unwrap().form_id, 8);
         assert!(checkouts.consume("111", 42, 7, "token").is_err());
-        assert!(checkouts.add("222".to_owned(), 42, make_quote()).is_err());
-        assert!(checkouts.add("333".to_owned(), 99, make_quote()).is_ok());
+        assert!(checkouts.add("222".to_owned(), 42, make_quote(), 2).is_err());
+        assert!(checkouts.add("333".to_owned(), 99, make_quote(), 3).is_ok());
         checkouts.release(42, "gift-1".to_owned());
-        assert!(checkouts.add("222".to_owned(), 42, make_quote()).is_ok());
+        assert!(checkouts.add("222".to_owned(), 42, make_quote(), 4).is_ok());
     }
 }

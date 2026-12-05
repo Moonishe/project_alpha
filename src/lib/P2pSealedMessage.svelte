@@ -42,21 +42,31 @@
       : 0,
   );
 
+  let envGen = 0;
+
   $effect(() => {
     void envelope;
+    envGen += 1;
+    busy = false;
     revealedText = null;
     errMsg = "";
     keyAccepted = false;
   });
 
   $effect(() => {
+    const kind = envelope.kind;
     if (tickTimer !== null) {
       clearInterval(tickTimer);
       tickTimer = null;
     }
-    if (envelope.kind === "capsule" && remainingSec > 0) {
+    if (kind === "capsule" && envelope.unlockAt * 1000 > Date.now()) {
       tickTimer = setInterval(() => {
-        nowMs = Date.now();
+        const now = Date.now();
+        nowMs = now;
+        if (envelope.unlockAt * 1000 <= now && tickTimer !== null) {
+          clearInterval(tickTimer);
+          tickTimer = null;
+        }
       }, 1000);
     }
     return () => {
@@ -86,18 +96,20 @@
 
   async function handleAcceptKey() {
     if (envelope.kind !== "key" || busy) return;
+    const gen = envGen;
     busy = true;
     errMsg = "";
     try {
       const { replyOffer } = await acceptKeyOffer(slot, peerId, envelope.pubKey);
+      if (gen !== envGen) return;
       keyAccepted = true;
       if (replyOffer && onreplykey) {
         await onreplykey(replyOffer);
       }
     } catch (err) {
-      errMsg = describeError(err);
+      if (gen === envGen) errMsg = describeError(err);
     } finally {
-      busy = false;
+      if (gen === envGen) busy = false;
     }
   }
 
@@ -107,14 +119,16 @@
       revealedText = null;
       return;
     }
+    const gen = envGen;
     busy = true;
     errMsg = "";
     try {
-      revealedText = await decryptInvisibleInk(slot, peerId, envelope);
+      const decrypted = await decryptInvisibleInk(slot, peerId, envelope);
+      if (gen === envGen) revealedText = decrypted;
     } catch (err) {
-      errMsg = describeError(err);
+      if (gen === envGen) errMsg = describeError(err);
     } finally {
-      busy = false;
+      if (gen === envGen) busy = false;
     }
   }
 
@@ -124,19 +138,21 @@
       revealedText = null;
       return;
     }
+    const gen = envGen;
     busy = true;
     errMsg = "";
     try {
       const res = await decryptTimeCapsule(slot, peerId, envelope, Date.now());
+      if (gen !== envGen) return;
       if (res.locked) {
         nowMs = Date.now();
       } else {
         revealedText = res.text;
       }
     } catch (err) {
-      errMsg = describeError(err);
+      if (gen === envGen) errMsg = describeError(err);
     } finally {
-      busy = false;
+      if (gen === envGen) busy = false;
     }
   }
 </script>
@@ -207,7 +223,7 @@
     border-radius: 12px;
     border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
     background: color-mix(in srgb, var(--accent) 8%, transparent);
-    min-width: 210px;
+    min-width: min(210px, 100%);
     max-width: 340px;
   }
 
@@ -257,6 +273,14 @@
 
   .p2p-btn:hover:not(:disabled) {
     background: rgb(255 255 255 / 16%);
+  }
+
+  :global(:root[data-theme="light"]) .p2p-btn {
+    background: rgb(15 23 42 / 5%);
+  }
+
+  :global(:root[data-theme="light"]) .p2p-btn:hover:not(:disabled) {
+    background: rgb(15 23 42 / 10%);
   }
 
   .p2p-err {

@@ -78,6 +78,7 @@ export function moveFolderInOrder(
   targetIndex: number,
 ): number[] {
   const clean = sanitizeIds(currentIds);
+  if (typeof folderId !== "number" || !Number.isSafeInteger(folderId)) return clean;
   const next = clean.filter((id) => id !== folderId);
   const finiteTarget = Number.isFinite(targetIndex) ? Math.trunc(targetIndex) : 0;
   const clamped = Math.max(0, Math.min(next.length, finiteTarget));

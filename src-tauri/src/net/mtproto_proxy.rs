@@ -16,7 +16,7 @@ use tokio::net::TcpStream;
 
 use crate::net::doh;
 use crate::net::proxy_store::{MtprotoSecretKind, ParsedMtprotoSecret, ProxyEntry, parse_mtproto_secret};
-use crate::net::tg_ws_proxy::classify_telegram_ip;
+use crate::net::tg_ws_proxy::{classify_telegram_ip, resolve_dc};
 use crate::net_log::NetLog;
 
 type Aes256Ctr = ctr::Ctr128BE<Aes256>;
@@ -57,24 +57,12 @@ impl Transport for PaddedIntermediate {
     }
 
     fn unpack(&mut self, buffer: &mut [u8]) -> Result<UnpackedOffset, MtError> {
-        if buffer.len() < 4 {
-            return Err(MtError::MissingBytes);
-        }
-        let len = i32::from_le_bytes(buffer[0..4].try_into().unwrap());
-        if len < 0 || len == 4 {
-            if len == 4 {
-                if buffer.len() < 8 {
-                    return Err(MtError::MissingBytes);
-                }
-                let data = i32::from_le_bytes(buffer[4..8].try_into().unwrap());
-                return Err(MtError::BadStatus { status: (-data) as u32 });
-            }
-            return Err(MtError::BadLen { got: len });
+        let len = checked_mtproto_len(buffer)?;
+        if len == 4 {
+            let data = i32::from_le_bytes(buffer[4..8].try_into().unwrap());
+            return Err(MtError::BadStatus { status: (-data) as u32 });
         }
         let len_u = len as usize;
-        if buffer.len() < 4 + len_u {
-            return Err(MtError::MissingBytes);
-        }
         if len_u < 20 {
             return Err(MtError::BadLen { got: len });
         }
@@ -402,12 +390,30 @@ pub async fn handle_tunnel(
     }
     let mut clt_enc = Aes256Ctr::new_from_slices(&rev[..32], &rev[32..]).expect("aes-ctr");
 
-    let dc_idx = classify_telegram_ip(target_addr.ip(), &Default::default())
-        .map(|t| {
-            let base = if t.is_test { t.dc + 10_000 } else { t.dc } as i16;
-            if t.is_media { -base } else { base }
-        })
-        .unwrap_or(2);
+    let is_obfuscated = matches!(proto_tag, 0xEFEF_EFEF | 0xEEEE_EEEE | 0xDDDD_DDDD);
+    let init_dc = is_obfuscated.then(|| i16::from_le_bytes([decrypted[60], decrypted[61]]));
+    let Some(target) = resolve_dc(
+        target_addr.ip(),
+        classify_telegram_ip(target_addr.ip(), &Default::default()),
+        init_dc,
+    ) else {
+        NetLog::global().record(
+            "mtproto",
+            "DC",
+            &target_addr.to_string(),
+            None,
+            0,
+            false,
+            "unable to classify Telegram DC for MTProto tunnel",
+        );
+        return;
+    };
+    let base = if target.is_test {
+        target.dc + 10_000
+    } else {
+        target.dc
+    } as i16;
+    let dc_idx = if target.is_media { -base } else { base };
 
     let (mut remote, secret) =
         match connect_and_handshake(entry, doh_provider, custom_doh_url, ip_strategy).await {
@@ -443,15 +449,14 @@ pub async fn handle_tunnel(
         &format!("DC{dc_idx}"),
     );
 
-    let (mut c_read, mut c_write) = tokio::io::split(client);
-    let (mut r_read, mut r_write) = tokio::io::split(remote);
+    let activity = tokio::sync::Notify::new();
+    let (mut c_read, mut c_write) = tokio::io::split(relay_idle::Tracked(client, &activity));
+    let (mut r_read, mut r_write) = tokio::io::split(relay_idle::Tracked(remote, &activity));
 
     let up = async {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
-            let Ok(n) = c_read.read(&mut buf).await else {
-                break;
-            };
+            let n = c_read.read(&mut buf).await?;
             if n == 0 {
                 break;
             }
@@ -459,60 +464,121 @@ pub async fn handle_tunnel(
             clt_dec.apply_keystream(chunk);
             tg_enc.apply_keystream(chunk);
             if is_ee {
-                if write_tls_appdata(&mut r_write, chunk).await.is_err() {
-                    break;
-                }
-            } else if r_write.write_all(chunk).await.is_err() {
-                break;
+                write_tls_appdata(&mut r_write, chunk).await?;
+            } else {
+                r_write.write_all(chunk).await?;
             }
         }
+        r_write.shutdown().await
     };
 
     let down = async {
         if is_ee {
             let mut hdr = [0u8; 5];
             loop {
-                if r_read.read_exact(&mut hdr).await.is_err() {
+                let n = r_read.read(&mut hdr).await?;
+                if n == 0 {
                     break;
                 }
+                r_read.read_exact(&mut hdr[n..]).await?;
                 let rtype = hdr[0];
                 let rlen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
                 let mut body = vec![0u8; rlen];
-                if rlen > 0 && r_read.read_exact(&mut body).await.is_err() {
-                    break;
-                }
+                r_read.read_exact(&mut body).await?;
                 if rtype == TLS_APPDATA {
                     tg_dec.apply_keystream(&mut body);
                     clt_enc.apply_keystream(&mut body);
-                    if c_write.write_all(&body).await.is_err() {
-                        break;
-                    }
+                    c_write.write_all(&body).await?;
                 } else if rtype != TLS_CCS && rtype != TLS_HANDSHAKE {
-                    break;
+                    return Err(std::io::ErrorKind::InvalidData.into());
                 }
             }
         } else {
             let mut buf = vec![0u8; 32 * 1024];
             loop {
-                let Ok(n) = r_read.read(&mut buf).await else {
-                    break;
-                };
+                let n = r_read.read(&mut buf).await?;
                 if n == 0 {
                     break;
                 }
                 let chunk = &mut buf[..n];
                 tg_dec.apply_keystream(chunk);
                 clt_enc.apply_keystream(chunk);
-                if c_write.write_all(chunk).await.is_err() {
-                    break;
-                }
+                c_write.write_all(chunk).await?;
             }
         }
+        c_write.shutdown().await
     };
 
+    let idle = async {
+        let limit = std::time::Duration::from_secs(120);
+        while tokio::time::timeout(limit, activity.notified()).await.is_ok() {}
+    };
     tokio::select! {
-        _ = up => {},
-        _ = down => {},
+        _ = async { tokio::try_join!(up, down) } => {},
+        _ = idle => {},
+    }
+}
+
+fn checked_mtproto_len(buffer: &[u8]) -> Result<i32, MtError> {
+    let header = buffer.get(..4).ok_or(MtError::MissingBytes)?;
+    let len = i32::from_le_bytes(header.try_into().unwrap());
+    if !(0..=16 * 1024 * 1024).contains(&len) {
+        return Err(MtError::BadLen { got: len });
+    }
+    if buffer.len() - 4 < len as usize {
+        return Err(MtError::MissingBytes);
+    }
+    Ok(len)
+}
+
+mod relay_idle {
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::{
+        io::{AsyncRead, AsyncWrite, ReadBuf},
+        sync::Notify,
+    };
+
+    pub(super) struct Tracked<'a, T>(pub(super) T, pub(super) &'a Notify);
+
+    impl<T: AsyncRead + Unpin> AsyncRead for Tracked<'_, T> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let result = Pin::new(&mut self.0).poll_read(cx, buf);
+            if buf.filled().len() > before {
+                self.1.notify_one();
+            }
+            result
+        }
+    }
+
+    impl<T: AsyncWrite + Unpin> AsyncWrite for Tracked<'_, T> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let result = Pin::new(&mut self.0).poll_write(cx, buf);
+            if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+                self.1.notify_one();
+            }
+            result
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
     }
 }
 
@@ -570,5 +636,19 @@ mod tests {
         assert_eq!(&buf[..4], &PaddedIntermediate::TAG);
         let unpacked = rx.unpack(&mut buf[4..]).expect("unpack padded frame");
         assert_eq!(&buf[4 + unpacked.data_range.start..4 + unpacked.data_range.end], b"1234567890123456789012340123456789abcdef");
+    }
+
+    #[test]
+    fn oversized_mtproto_header_is_rejected_without_waiting_for_payload() {
+        let cap = 16 * 1024 * 1024_i32;
+        assert!(matches!(
+            checked_mtproto_len(&cap.to_le_bytes()),
+            Err(MtError::MissingBytes)
+        ));
+        let len = cap + 1;
+        assert!(matches!(
+            checked_mtproto_len(&len.to_le_bytes()),
+            Err(MtError::BadLen { got }) if got == len
+        ));
     }
 }

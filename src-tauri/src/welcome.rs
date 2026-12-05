@@ -16,6 +16,19 @@ use crate::tg::{Handles, Telegram};
 use crate::updates::UiEvent;
 
 const MAX_AGE_SECONDS: i64 = 5 * 60;
+const CLOCK_SKEW_SECONDS: i64 = 5 * 60;
+
+// One main-window list, bounded to the most recently loaded account and peer.
+// A save without a matching baseline must reload rather than overwrite.
+struct TemplateBaseline {
+    slot: String,
+    generation: String,
+    peer_id: i64,
+    rows: std::collections::HashMap<i32, String>,
+}
+
+static TEMPLATE_BASELINE: std::sync::Mutex<Option<TemplateBaseline>> =
+    std::sync::Mutex::new(None);
 const MAX_TEXT_CHARS: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
@@ -55,8 +68,8 @@ fn decode(
         || raw.welcome_template
         || raw.id == 0
         || date <= 0
-        || date > now + 60
-        || date < now - MAX_AGE_SECONDS
+        || date > now.saturating_add(CLOCK_SKEW_SECONDS)
+        || date < now.saturating_sub(MAX_AGE_SECONDS)
     {
         return None;
     }
@@ -278,6 +291,13 @@ pub async fn welcome_templates(
     let (handles, peer) = admin_peer(&tg, &slot, peer_id).await?;
     let result = templates(&handles, &peer).await?;
     ensure_account(&tg, &handles)?;
+    *TEMPLATE_BASELINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(TemplateBaseline {
+        slot,
+        generation: handles.generation.to_string(),
+        peer_id,
+        rows: result.iter().filter(|row| row.editable)
+            .map(|row| (row.id, row.text.clone())).collect(),
+    });
     Ok(result)
 }
 
@@ -299,26 +319,69 @@ pub async fn welcome_template_save(
     }
     let (handles, peer) = admin_peer(&tg, &slot, peer_id).await?;
     if let Some(id) = id {
+        let baseline = {
+            let guard = TEMPLATE_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref()
+                .filter(|b| b.slot == slot && b.peer_id == peer_id
+                    && b.generation == handles.generation.to_string())
+                .and_then(|b| b.rows.get(&id)).cloned()
+        };
         let current = templates(&handles, &peer).await?;
-        if !current.iter().any(|row| row.id == id && row.editable) {
+        ensure_account(&tg, &handles)?;
+        let Some(row) = current.iter().find(|row| row.id == id && row.editable) else {
             return Err(UiError::new(
                 "WELCOME_EDIT_UNSUPPORTED",
                 "the template is unavailable or has formatted content",
             ));
+        };
+        if row.text == text {
+            return Ok(());
         }
-        ensure_account(&tg, &handles)?;
+        if baseline.as_deref() != Some(row.text.as_str()) {
+            return Err(UiError::new(
+                "WELCOME_EDIT_UNSUPPORTED",
+                "the template changed or was not loaded; reload before editing",
+            ));
+        }
         handles
             .client
-            .invoke(&edit_template_request((&peer).into(), id, text))
+            .invoke(&edit_template_request((&peer).into(), id, text.clone()))
             .await?;
+        record_baseline_edit(&slot, peer_id, &handles.generation.to_string(), id, text);
     } else {
         let random_id = generate_random_ids(1)[0];
         handles
             .client
             .invoke(&new_template_request((&peer).into(), text, random_id))
             .await?;
+        if let Ok(refreshed) = templates(&handles, &peer).await {
+            if ensure_account(&tg, &handles).is_ok() {
+                let mut guard = TEMPLATE_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(b) = guard.as_mut() {
+                    if b.slot == slot
+                        && b.peer_id == peer_id
+                        && b.generation == handles.generation.to_string()
+                    {
+                        b.rows = refreshed
+                            .iter()
+                            .filter(|row| row.editable)
+                            .map(|row| (row.id, row.text.clone()))
+                            .collect();
+                    }
+                }
+            }
+        }
     }
     Ok(())
+}
+
+fn record_baseline_edit(slot: &str, peer_id: i64, generation: &str, id: i32, text: String) {
+    let mut guard = TEMPLATE_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(b) = guard.as_mut() {
+        if b.slot == slot && b.peer_id == peer_id && b.generation == generation {
+            b.rows.insert(id, text);
+        }
+    }
 }
 
 #[tauri::command]
@@ -349,6 +412,14 @@ pub async fn welcome_template_delete(
             "WELCOME_DELETE_REJECTED",
             "Telegram did not confirm template removal",
         ));
+    }
+    if let Some(b) = TEMPLATE_BASELINE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if b.slot == slot
+            && b.peer_id == peer_id
+            && b.generation == handles.generation.to_string()
+        {
+            b.rows.remove(&id);
+        }
     }
     Ok(())
 }

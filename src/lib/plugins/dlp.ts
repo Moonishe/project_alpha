@@ -64,7 +64,7 @@ const LOGIN_CODE_CONTEXT_RE =
 const BARE_5_DIGIT_RE = /^\s*(\d{5})\s*$/;
 
 const CHUNK_SIZE = 32_768;
-const CHUNK_OVERLAP = 256;
+const CHUNK_OVERLAP = 2048;
 const MAX_SCAN_CHARS = 512 * 1024;
 
 /**
@@ -84,7 +84,8 @@ export function scanPluginDlp(text: string): DlpFinding[] {
     findings.push({ kind, label, preview: maskPreview(raw) });
   };
 
-  const bare = BARE_5_DIGIT_RE.exec(text.length <= 64 ? text : "");
+  const trimmed = text.trim();
+  const bare = trimmed.length <= 64 ? BARE_5_DIGIT_RE.exec(trimmed) : null;
   if (bare?.[1]) {
     add("telegram_code", "5-значный код входа", bare[1]);
   }
@@ -152,14 +153,23 @@ type DlpResolver = (prompt: PluginDlpPrompt) => Promise<PluginDlpDecision>;
 let promptSeq = 0;
 let activeHandler: DlpResolver | null = null;
 
+const DLP_PROMPT_TIMEOUT_MS = 60_000;
+const pendingDlpCancels = new Set<() => void>();
+
 /** Registers the UI handler (e.g. Main.svelte modal) that resolves DLP prompts. */
 export function registerPluginDlpHandler(handler: DlpResolver | null): void {
   activeHandler = handler;
+  if (!handler) {
+    for (const cancel of Array.from(pendingDlpCancels)) {
+      cancel();
+    }
+    pendingDlpCancels.clear();
+  }
 }
 
 /**
  * Checks `text` against DLP rules; when sensitive data is found, prompts the user
- * (failing closed to `"deny"` if no UI handler is attached).
+ * (failing closed to `"deny"` if no UI handler is attached or if the prompt times out/unmounts).
  */
 export async function checkPluginOutboundDlp(
   pluginId: string,
@@ -171,7 +181,8 @@ export async function checkPluginOutboundDlp(
   if (findings.length === 0) {
     return { decision: "once", findings: [] };
   }
-  if (!activeHandler) {
+  const handler = activeHandler;
+  if (!handler) {
     return { decision: "deny", findings };
   }
   const prompt: PluginDlpPrompt = {
@@ -181,10 +192,26 @@ export async function checkPluginOutboundDlp(
     action,
     findings,
   };
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let cancelPending: (() => void) | null = null;
   try {
-    const decision = await activeHandler(prompt);
+    const decision = await new Promise<PluginDlpDecision>((resolve) => {
+      let settled = false;
+      const done = (value: PluginDlpDecision) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      cancelPending = () => done("deny");
+      pendingDlpCancels.add(cancelPending);
+      timer = setTimeout(() => done("deny"), DLP_PROMPT_TIMEOUT_MS);
+      Promise.resolve(handler(prompt))
+        .then((res) => done(res))
+        .catch(() => done("deny"));
+    });
     return { decision, findings };
-  } catch {
-    return { decision: "deny", findings };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (cancelPending) pendingDlpCancels.delete(cancelPending);
   }
 }

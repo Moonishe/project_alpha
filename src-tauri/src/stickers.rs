@@ -50,12 +50,17 @@ fn next_lru_seq() -> u64 {
 }
 
 pub fn clear_picker_cache() {
-    let Some(cache) = PICKER_DOC_CACHE.get() else {
-        return;
-    };
-    if let Ok(mut guard) = cache.lock() {
-        guard.clear();
-        guard.shrink_to_fit();
+    if let Some(cache) = PICKER_DOC_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
+    }
+    if let Some(sources) = PICKER_DOC_SOURCES.get() {
+        if let Ok(mut guard) = sources.lock() {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
     }
 }
 
@@ -412,28 +417,34 @@ pub async fn picker_media_thumb(
         return Ok(None);
     };
     let dir = tg.cache_dir_for(&handles.slot).join("picker");
-    let path = dir.join(format!("{id}.{}", initial_thumb.ext));
-    if !path.exists() {
+    let mut final_path = dir.join(format!("{id}.{}", initial_thumb.ext));
+    if !final_path.exists() {
         let _ = std::fs::create_dir_all(&dir);
         let source = cached.source.clone();
         let client = handles.client.clone();
-        let path_ref = &path;
-        with_picker_ref_retry(
+        let dir_ref = &dir;
+        let written_path = with_picker_ref_retry(
             cached,
             |doc| {
                 let client = client.clone();
                 async move {
                     let Some(thumb) = doc.thumb else {
-                        return Ok(());
+                        return Ok(None);
                     };
-                    media::fetch(&client, &thumb, path_ref).await
+                    let target = dir_ref.join(format!("{id}.{}", thumb.ext));
+                    media::fetch(&client, &thumb, &target).await?;
+                    Ok(Some(target))
                 }
             },
             || refresh_picker_doc(&handles, &source, id),
         )
         .await?;
+        let Some(p) = written_path else {
+            return Ok(None);
+        };
+        final_path = p;
     }
-    Ok(Some(path.to_string_lossy().into_owned()))
+    Ok(Some(final_path.to_string_lossy().into_owned()))
 }
 
 #[tauri::command]
@@ -504,6 +515,7 @@ pub async fn send_saved_document(
         || refresh_picker_doc(&handles, &source, id),
     )
     .await?;
+    crate::actions::schedule_send_offline(&tg, &handles);
     Ok(())
 }
 

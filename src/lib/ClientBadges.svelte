@@ -62,6 +62,7 @@
   }
 
   .client-badge {
+    position: relative;
     display: grid;
     place-items: center;
     flex: none;
@@ -72,11 +73,18 @@
     border-radius: 6px;
     background: color-mix(in srgb, var(--badge-ink, var(--text)) 11%, var(--bg-raised));
     color: var(--badge-ink, var(--text));
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 750;
     line-height: 1;
     cursor: pointer;
     transition: background 140ms ease, border-color 140ms ease;
+  }
+
+  .client-badge::before {
+    content: "";
+    position: absolute;
+    inset: -3px;
+    border-radius: inherit;
   }
 
   .client-badge:hover {

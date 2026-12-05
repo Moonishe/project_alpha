@@ -87,6 +87,7 @@ export function moveChatInOrder(
   targetIndex: number,
 ): number[] {
   const clean = sanitizeIds(currentIds);
+  if (typeof peerId !== "number" || !Number.isSafeInteger(peerId)) return clean;
   const next = clean.filter((id) => id !== peerId);
   const finiteTarget = Number.isFinite(targetIndex) ? Math.trunc(targetIndex) : 0;
   const clamped = Math.max(0, Math.min(next.length, finiteTarget));

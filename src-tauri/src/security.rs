@@ -5,9 +5,9 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,10 @@ struct SecurityFile {
     auto_hide_timeout_sec: i32,
     hide_notifications: bool,
     hide_settings_when_masked: bool,
+    #[serde(default)]
+    failed_attempts: u32,
+    #[serde(default)]
+    cooldown_until_unix: u64,
 }
 
 impl Default for SecurityFile {
@@ -83,6 +87,8 @@ impl Default for SecurityFile {
             auto_hide_timeout_sec: 120,
             hide_notifications: true,
             hide_settings_when_masked: true,
+            failed_attempts: 0,
+            cooldown_until_unix: 0,
         }
     }
 }
@@ -92,7 +98,8 @@ pub struct SecurityStore {
     cached: Mutex<Option<SecurityFile>>,
     revealed: AtomicBool,
     corrupt: AtomicBool,
-    fail_state: Mutex<(u32, Option<Instant>)>,
+    generation: AtomicU64,
+    attempt_gate: Mutex<Option<Instant>>,
 }
 
 impl SecurityStore {
@@ -102,8 +109,76 @@ impl SecurityStore {
             cached: Mutex::new(None),
             revealed: AtomicBool::new(false),
             corrupt: AtomicBool::new(false),
-            fail_state: Mutex::new((0, None)),
+            generation: AtomicU64::new(0),
+            attempt_gate: Mutex::new(None),
         }
+    }
+
+    fn provisioned_path(&self) -> PathBuf {
+        self.path.with_file_name(".security-provisioned")
+    }
+
+    fn marker_state(marker: &std::path::Path) -> std::io::Result<bool> {
+        use std::io::{Error, ErrorKind};
+
+        match fs::symlink_metadata(marker) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(Error::new(ErrorKind::InvalidData, "invalid PIN marker")),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn ensure_marker_at(marker: &std::path::Path, strict: bool) -> Result<bool, UiError> {
+        match Self::marker_state(marker) {
+            Ok(true) => Ok(false),
+            Ok(false) => {
+                if let Err(err) = crate::config::write_private_json(marker, b"true") {
+                    tracing::warn!(?err, "failed to write .security-provisioned marker");
+                    if strict {
+                        return Err(err.into());
+                    }
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => Err(err.into()),
+            Err(err) => {
+                if strict {
+                    return Err(err.into());
+                }
+                tracing::warn!(?err, "cannot stat .security-provisioned marker; trusting loaded security.json");
+                Ok(false)
+            }
+        }
+    }
+
+    fn provisioned_marker_exists(&self) -> std::io::Result<bool> {
+        Self::marker_state(&self.provisioned_path())
+    }
+
+    fn validate_pin_pairs(file: &SecurityFile) -> Result<(), UiError> {
+        if file.pin_hash.is_some() != file.pin_salt.is_some()
+            || file.panic_pin_hash.is_some() != file.panic_pin_salt.is_some()
+        {
+            return Err(UiError::new(
+                "SECURITY_CORRUPT",
+                "incomplete PIN hash/salt pair",
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_provisioned_marker(&self, strict: bool) -> Result<bool, UiError> {
+        Self::ensure_marker_at(&self.provisioned_path(), strict)
+    }
+
+    fn validate_and_mark_pinned(&self, file: &SecurityFile) -> Result<(), UiError> {
+        Self::validate_pin_pairs(file)?;
+        if file.pin_hash.is_some() {
+            let _ = self.ensure_provisioned_marker(false)?;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<SecurityFile>> {
@@ -117,19 +192,38 @@ impl SecurityStore {
             return file.clone();
         }
         let loaded = match fs::read(&self.path) {
-            Ok(raw) => match serde_json::from_slice::<SecurityFile>(&raw) {
-                Ok(parsed) => {
+            Ok(raw) => match serde_json::from_slice::<SecurityFile>(&raw)
+                .map_err(UiError::internal)
+                .and_then(|parsed| {
+                    self.validate_and_mark_pinned(&parsed)?;
+                    Ok(parsed)
+                }) {
+                Ok(mut parsed) => {
+                    parsed.auto_hide_timeout_sec = parsed.auto_hide_timeout_sec.clamp(0, 3600);
                     self.corrupt.store(false, Ordering::Release);
                     parsed
                 }
                 Err(err) => {
-                    tracing::warn!("security.json corrupt ({err}); failing closed without overwriting");
+                    tracing::warn!(
+                        ?err,
+                        "cannot trust security.json or PIN marker; failing closed without overwriting"
+                    );
                     self.corrupt.store(true, Ordering::Release);
                     self.revealed.store(false, Ordering::Release);
                     SecurityFile::default()
                 }
             },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && match self.provisioned_marker_exists() {
+                        Ok(false) => true,
+                        // An obstructed marker path (e.g. a directory where the marker file
+                        // should be) when no security.json exists yet is not a deleted-PIN
+                        // tamper; let save_locked fail cleanly before writing security.json.
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => true,
+                        _ => false,
+                    } =>
+            {
                 self.corrupt.store(false, Ordering::Release);
                 SecurityFile::default()
             }
@@ -162,8 +256,24 @@ impl SecurityStore {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
+        Self::validate_pin_pairs(&next)?;
         let raw = serde_json::to_vec_pretty(&next).map_err(UiError::internal)?;
-        crate::config::write_private_json(&self.path, &raw)?;
+        let created_marker = if next.pin_hash.is_some() {
+            self.ensure_provisioned_marker(true)?
+        } else {
+            false
+        };
+        if let Err(err) = crate::config::write_private_json(&self.path, &raw) {
+            if created_marker {
+                if let Err(rm_err) = fs::remove_file(self.provisioned_path()) {
+                    tracing::warn!(
+                        ?rm_err,
+                        "failed to roll back newly created .security-provisioned marker"
+                    );
+                }
+            }
+            return Err(err.into());
+        }
         *guard = Some(next.clone());
         Ok(next)
     }
@@ -234,9 +344,109 @@ impl SecurityStore {
         (file.hidden_slots, file.safe_slot)
     }
 
+    fn ceil_secs(d: Duration) -> u64 {
+        d.as_secs().saturating_add(u64::from(d.subsec_nanos() != 0))
+    }
+
+    // Lock order: attempt_gate, then cached. Return cached still locked so
+    // the caller cannot race a lock/PIN change between validation and commit.
+    fn checked_attempt<T>(
+        &self,
+        check: impl FnOnce(&SecurityFile) -> (bool, T),
+    ) -> Result<(std::sync::MutexGuard<'_, Option<SecurityFile>>, SecurityFile, T), UiError> {
+        const MAX_DELAY: Duration = Duration::from_secs(30);
+
+        let mut deadline = self.attempt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let (generation, snapshot) = {
+            let mut guard = self.lock();
+            let mut f = self.ensure_loaded_locked(&mut guard);
+            self.reject_if_corrupt()?;
+
+            let now = Instant::now();
+            let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+
+            if deadline.is_none() && f.cooldown_until_unix != 0 {
+                let cap = Self::ceil_secs(wall + MAX_DELAY);
+                if f.cooldown_until_unix > cap {
+                    f.cooldown_until_unix = cap;
+                    f = self.save_locked(&mut guard, f)?;
+                }
+                let left = Duration::from_secs(f.cooldown_until_unix)
+                    .saturating_sub(wall)
+                    .min(MAX_DELAY);
+                *deadline = Some(now + left);
+            }
+
+            if let Some(until) = *deadline {
+                let left = until.saturating_duration_since(now);
+                if !left.is_zero() {
+                    let wait = Self::ceil_secs(left);
+                    return Err(UiError::new(
+                        "PIN_RATE_LIMITED",
+                        format!("слишком много неверных попыток PIN; повторите через {wait}с"),
+                    ));
+                }
+            }
+
+            if f.pin_hash.is_some() || f.panic_pin_hash.is_some() {
+                f.failed_attempts = f.failed_attempts.saturating_add(1);
+                let secs = if f.failed_attempts < 5 {
+                    0
+                } else {
+                    (2u64 << (f.failed_attempts - 5).min(4)).min(30)
+                };
+                let delay = Duration::from_secs(secs);
+                f.cooldown_until_unix = if secs == 0 {
+                    0
+                } else {
+                    Self::ceil_secs(wall + delay)
+                };
+                f = self.save_locked(&mut guard, f)?;
+                *deadline = (secs != 0).then(|| now + delay);
+            }
+
+            (self.generation.load(Ordering::Relaxed), f)
+        };
+
+        let (authenticated, value) = check(&snapshot);
+        let mut guard = self.lock();
+        let mut f = self.ensure_loaded_locked(&mut guard);
+        self.reject_if_corrupt()?;
+        if self.generation.load(Ordering::Relaxed) != generation {
+            return Err(UiError::new(
+                "PIN_STATE_CHANGED",
+                "состояние PIN изменилось; повторите попытку",
+            ));
+        }
+        if authenticated {
+            if f.failed_attempts != 0 || f.cooldown_until_unix != 0 {
+                f.failed_attempts = 0;
+                f.cooldown_until_unix = 0;
+                f = self.save_locked(&mut guard, f)?;
+            }
+            *deadline = None;
+        }
+        Ok((guard, f, value))
+    }
+
+    fn current_pin_locked(
+        &self,
+        pin: Option<&str>,
+    ) -> Result<(std::sync::MutexGuard<'_, Option<SecurityFile>>, SecurityFile), UiError> {
+        let (guard, file, result) = self.checked_attempt(|f| {
+            let result = verify_existing_pin_if_set(f, pin);
+            (result.is_ok(), result)
+        })?;
+        result?;
+        Ok((guard, file))
+    }
+
     pub fn lock_hidden(&self) -> SecurityStatus {
+        let mut guard = self.lock();
+        let file = self.ensure_loaded_locked(&mut guard);
+        self.generation.fetch_add(1, Ordering::Relaxed);
         self.revealed.store(false, Ordering::Release);
-        self.status()
+        self.status_from(&file)
     }
 
     pub fn set_pin(
@@ -245,12 +455,7 @@ impl SecurityStore {
         new_pin: &str,
     ) -> Result<SecurityStatus, UiError> {
         validate_pin(new_pin)?;
-        let mut file = {
-            let mut guard = self.lock();
-            self.ensure_loaded_locked(&mut guard)
-        };
-        self.reject_if_corrupt()?;
-        verify_existing_pin_if_set(&file, current_pin)?;
+        let (mut guard, mut file) = self.current_pin_locked(current_pin)?;
         if matches_hash(
             new_pin,
             file.panic_pin_salt.as_deref(),
@@ -262,24 +467,16 @@ impl SecurityStore {
             ));
         }
         let (salt, hash) = hash_pin(new_pin);
-        let mut guard = self.lock();
-        file = self.ensure_loaded_locked(&mut guard);
         file.pin_salt = Some(salt);
         file.pin_hash = Some(hash);
         let saved = self.save_locked(&mut guard, file)?;
+        self.generation.fetch_add(1, Ordering::Relaxed);
         self.revealed.store(true, Ordering::Release);
         Ok(self.status_from(&saved))
     }
 
     pub fn clear_pin(&self, current_pin: &str) -> Result<SecurityStatus, UiError> {
-        let file = {
-            let mut guard = self.lock();
-            self.ensure_loaded_locked(&mut guard)
-        };
-        self.reject_if_corrupt()?;
-        verify_existing_pin_if_set(&file, Some(current_pin))?;
-        let mut guard = self.lock();
-        let mut file = self.ensure_loaded_locked(&mut guard);
+        let (mut guard, mut file) = self.current_pin_locked(Some(current_pin))?;
         file.pin_hash = None;
         file.pin_salt = None;
         file.panic_pin_hash = None;
@@ -287,6 +484,17 @@ impl SecurityStore {
         file.hidden_slots.clear();
         file.safe_slot = None;
         let saved = self.save_locked(&mut guard, file)?;
+        match fs::remove_file(self.provisioned_path()) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    "PIN was cleared in security.json, but removing .security-provisioned marker failed"
+                );
+            }
+        }
+        self.generation.fetch_add(1, Ordering::Relaxed);
         self.revealed.store(false, Ordering::Release);
         Ok(self.status_from(&saved))
     }
@@ -296,18 +504,13 @@ impl SecurityStore {
         current_pin: Option<&str>,
         panic_pin: Option<&str>,
     ) -> Result<SecurityStatus, UiError> {
-        let file = {
-            let mut guard = self.lock();
-            self.ensure_loaded_locked(&mut guard)
-        };
-        self.reject_if_corrupt()?;
+        let (mut guard, mut file) = self.current_pin_locked(current_pin)?;
         if file.pin_hash.is_none() || file.pin_salt.is_none() {
             return Err(UiError::new(
                 "PIN_REQUIRED",
                 "сначала задайте основной Rust PIN",
             ));
         }
-        verify_existing_pin_if_set(&file, current_pin)?;
         let next_panic = match panic_pin {
             Some(pin) => {
                 validate_pin(pin)?;
@@ -322,35 +525,19 @@ impl SecurityStore {
             }
             None => (None, None),
         };
-        let mut guard = self.lock();
-        let mut file = self.ensure_loaded_locked(&mut guard);
         file.panic_pin_salt = next_panic.0;
         file.panic_pin_hash = next_panic.1;
         let saved = self.save_locked(&mut guard, file)?;
+        self.generation.fetch_add(1, Ordering::Relaxed);
         Ok(self.status_from(&saved))
     }
 
     pub fn verify_pin(&self, pin: &str) -> Result<PinVerifyResult, UiError> {
-        {
-            let guard = self.fail_state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(until) = guard.1 {
-                let now = Instant::now();
-                if now < until {
-                    let wait = (until - now).as_secs().max(1);
-                    return Err(UiError::new(
-                        "PIN_RATE_LIMITED",
-                        format!("слишком много неверных попыток PIN; повторите через {wait}с"),
-                    ));
-                }
-            }
-        }
         let pin = pin.trim();
-        let file = {
-            let mut guard = self.lock();
-            self.ensure_loaded_locked(&mut guard)
-        };
-        self.reject_if_corrupt()?;
         if pin.is_empty() {
+            let mut guard = self.lock();
+            let file = self.ensure_loaded_locked(&mut guard);
+            self.reject_if_corrupt()?;
             return Ok(PinVerifyResult {
                 outcome: PinOutcome::Invalid,
                 status: self.status_from(&file),
@@ -358,41 +545,25 @@ impl SecurityStore {
                 failed_slots: Vec::new(),
             });
         }
-        if matches_hash(
-            pin,
-            file.panic_pin_salt.as_deref(),
-            file.panic_pin_hash.as_deref(),
-        ) {
-            *self.fail_state.lock().unwrap_or_else(|p| p.into_inner()) = (0, None);
-            self.revealed.store(false, Ordering::Release);
-            return Ok(PinVerifyResult {
-                outcome: PinOutcome::Panic,
-                status: self.status_from(&file),
-                wiped_slots: Vec::new(),
-                failed_slots: Vec::new(),
-            });
-        }
-        if matches_hash(pin, file.pin_salt.as_deref(), file.pin_hash.as_deref()) {
-            *self.fail_state.lock().unwrap_or_else(|p| p.into_inner()) = (0, None);
-            self.revealed.store(true, Ordering::Release);
-            return Ok(PinVerifyResult {
-                outcome: PinOutcome::Ok,
-                status: self.status_from(&file),
-                wiped_slots: Vec::new(),
-                failed_slots: Vec::new(),
-            });
-        }
-        {
-            let mut guard = self.fail_state.lock().unwrap_or_else(|p| p.into_inner());
-            guard.0 = guard.0.saturating_add(1);
-            if guard.0 >= 5 {
-                let shift = (guard.0 - 5).min(4);
-                let secs = (2u64 << shift).min(30);
-                guard.1 = Some(Instant::now() + Duration::from_secs(secs));
-            }
+        let (_guard, file, outcome) = self.checked_attempt(|f| {
+            let outcome = if matches_hash(pin, f.panic_pin_salt.as_deref(), f.panic_pin_hash.as_deref())
+            {
+                PinOutcome::Panic
+            } else if matches_hash(pin, f.pin_salt.as_deref(), f.pin_hash.as_deref()) {
+                PinOutcome::Ok
+            } else {
+                PinOutcome::Invalid
+            };
+            (outcome != PinOutcome::Invalid, outcome)
+        })?;
+
+        match outcome {
+            PinOutcome::Ok => self.revealed.store(true, Ordering::Release),
+            PinOutcome::Panic => self.revealed.store(false, Ordering::Release),
+            PinOutcome::Invalid => {}
         }
         Ok(PinVerifyResult {
-            outcome: PinOutcome::Invalid,
+            outcome,
             status: self.status_from(&file),
             wiped_slots: Vec::new(),
             failed_slots: Vec::new(),
@@ -404,7 +575,15 @@ impl SecurityStore {
         let mut file = self.ensure_loaded_locked(&mut guard);
         self.reject_if_corrupt()?;
         file.hidden_slots.retain(|slot| !wiped_slots.iter().any(|w| w == slot));
+        if file
+            .safe_slot
+            .as_deref()
+            .is_some_and(|safe| wiped_slots.iter().any(|w| w == safe))
+        {
+            file.safe_slot = None;
+        }
         self.save_locked(&mut guard, file)?;
+        self.generation.fetch_add(1, Ordering::Relaxed);
         self.revealed.store(false, Ordering::Release);
         Ok(())
     }
@@ -626,6 +805,140 @@ mod tests {
         let reloaded = SecurityStore::new(dir.clone());
         assert!(!reloaded.is_slot_hidden_now("222"));
         assert_eq!(reloaded.hidden_and_safe_slots(), (Vec::<String>::new(), None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn half_populated_pin_pair_fails_closed() {
+        let dir = test_dir("half-pair");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(FILE_NAME),
+            br#"{"pinSalt":"00112233445566778899aabbccddeeff","hiddenSlots":["slot1"]}"#,
+        )
+        .unwrap();
+
+        let store = SecurityStore::new(dir.clone());
+        let st = store.status();
+        assert!(st.has_pin);
+        assert!(!st.revealed);
+        assert!(store.is_slot_hidden_now("slot1"));
+        assert!(store.set_pin(None, "1234").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_security_json_after_provisioned_fails_closed() {
+        let dir = test_dir("missing-after-provisioned");
+        let _ = fs::remove_dir_all(&dir);
+        let store = SecurityStore::new(dir.clone());
+        store.set_pin(None, "2468").unwrap();
+        assert!(dir.join(".security-provisioned").is_file());
+        fs::remove_file(dir.join(FILE_NAME)).unwrap();
+
+        let reloaded = SecurityStore::new(dir.clone());
+        assert!(reloaded.status().has_pin);
+        assert!(reloaded.is_slot_hidden_now("slot1"));
+        assert!(reloaded.set_pin(None, "9999").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rate_limit_applies_to_pin_management_and_persists_across_reload() {
+        let dir = test_dir("rate-limit-mgmt");
+        let _ = fs::remove_dir_all(&dir);
+        let store = SecurityStore::new(dir.clone());
+        store.set_pin(None, "2468").unwrap();
+        for _ in 0..5 {
+            assert_eq!(store.verify_pin("0000").unwrap().outcome, PinOutcome::Invalid);
+        }
+        assert_eq!(
+            store.set_pin(Some("2468"), "1357").unwrap_err().code,
+            "PIN_RATE_LIMITED"
+        );
+        assert_eq!(
+            store.clear_pin("2468").unwrap_err().code,
+            "PIN_RATE_LIMITED"
+        );
+
+        let reloaded = SecurityStore::new(dir.clone());
+        assert_eq!(
+            reloaded.verify_pin("2468").unwrap_err().code,
+            "PIN_RATE_LIMITED"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_security_json_write_on_first_pin_setup_leaves_no_provisioned_marker() {
+        let dir = test_dir("failed-first-pin-write");
+        let _ = fs::remove_dir_all(&dir);
+        let store = SecurityStore::new(dir.clone());
+        assert!(!store.status().has_pin);
+
+        fs::create_dir_all(dir.join(FILE_NAME)).unwrap();
+        assert!(store.set_pin(None, "2468").is_err());
+        assert!(!dir.join(".security-provisioned").exists());
+
+        fs::remove_dir(dir.join(FILE_NAME)).unwrap();
+        let reloaded = SecurityStore::new(dir.clone());
+        assert!(!reloaded.status().has_pin);
+        assert!(reloaded.set_pin(None, "2468").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_wiped_hidden_slots_clears_dangling_safe_slot_and_clamps_timeout() {
+        let dir = test_dir("wiped-safe-slot-clamp");
+        let _ = fs::remove_dir_all(&dir);
+        let store = SecurityStore::new(dir.clone());
+        store.set_pin(None, "1234").unwrap();
+        let _ = store.verify_pin("1234").unwrap();
+        store
+            .set_hidden_config(
+                vec!["hidden1".into()],
+                Some("hidden1".into()),
+                60,
+                true,
+                false,
+            )
+            .unwrap();
+
+        // Corrupt timeout above 3600 on disk and verify clamp on reload.
+        let path = dir.join(FILE_NAME);
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        raw["autoHideTimeoutSec"] = serde_json::json!(99_999);
+        fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        let reloaded = SecurityStore::new(dir.clone());
+        assert_eq!(reloaded.status().auto_hide_timeout_sec, 3600);
+
+        reloaded
+            .remove_wiped_hidden_slots(&["hidden1".to_string()])
+            .unwrap();
+        assert_eq!(reloaded.status().safe_slot, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_pin_does_not_write_security_json_when_marker_path_is_blocked() {
+        let dir = test_dir("marker-dir-no-write");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".security-provisioned")).unwrap();
+
+        let store = SecurityStore::new(dir.clone());
+        assert!(store.set_pin(None, "1234").is_err());
+        assert!(!dir.join(FILE_NAME).exists());
+        assert!(!store.status().has_pin);
+
+        // Removing the obstructing directory allows clean reload with no SECURITY_CORRUPT.
+        fs::remove_dir(dir.join(".security-provisioned")).unwrap();
+        let reloaded = SecurityStore::new(dir.clone());
+        assert!(!reloaded.status().has_pin);
+        assert!(reloaded.set_pin(None, "1234").is_ok());
+        assert!(reloaded.status().has_pin);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -170,7 +170,10 @@
       // Reduced motion: the mic's pulse is an inline transform, which no CSS
       // transition guard can stop — skip the analyser loop entirely and keep
       // the icon at rest. The recording itself is unaffected.
-      if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      if (
+        !window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
+        document.documentElement.dataset.eco !== "true"
+      ) {
         audio = new AudioContext();
         const node = audio.createAnalyser();
         node.fftSize = 256;
@@ -313,6 +316,10 @@
 
   .recorder.glass-surface {
     background: rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.44));
+  }
+
+  :global(:root[data-theme="light"]) .recorder.glass-surface {
+    background: rgb(var(--glass-rgb, 255 255 255) / var(--glass-surface-alpha, 0.78));
   }
 
   @keyframes recorder-in {
@@ -459,6 +466,12 @@
       padding: 6px 10px;
       font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     }
+  }
+
+  :global(:root[data-eco="true"]) .recorder,
+  :global(:root[data-eco="true"]) .mic.active::after,
+  :global(:root[data-eco="true"]) .dot {
+    animation: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

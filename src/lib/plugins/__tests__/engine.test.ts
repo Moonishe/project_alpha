@@ -423,4 +423,27 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
       "Отсутствуют зависимости: nonexistent-plugin",
     );
   });
+
+  it("clamps imported backup grantedPermissions to manifest-declared permissions + ui", async () => {
+    await pluginEngine.init();
+    const backup = JSON.stringify({
+      safeMode: false,
+      plugins: [
+        {
+          id: "clamped-plugin",
+          name: "Clamped",
+          source: `// @id clamped-plugin\n// @permissions messages.read\nreturn {};`,
+          enabled: false,
+          grantedPermissions: ["ui", "messages.read", "messages.send", "contacts.write"],
+        },
+      ],
+    });
+    await pluginEngine.importBackup(backup);
+    const rec = pluginEngine.plugins.find((p) => p.id === "clamped-plugin");
+    expect(rec).toBeTruthy();
+    expect(rec?.grantedPermissions).toContain("ui");
+    expect(rec?.grantedPermissions).toContain("messages.read");
+    expect(rec?.grantedPermissions).not.toContain("messages.send");
+    expect(rec?.grantedPermissions).not.toContain("contacts.write");
+  });
 });

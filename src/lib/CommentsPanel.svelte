@@ -136,6 +136,8 @@
     const currentPostId = post.id;
     loading = true;
     loaded = false;
+    loadingMore = false;
+    sending = false;
     error = null;
     sendError = null;
     replies = [];
@@ -222,7 +224,7 @@
   }
 
   function onComposerKeydown(event: KeyboardEvent) {
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       void handleSend();
     }
@@ -594,6 +596,7 @@
     flex: 1 1 auto;
     min-height: 160px;
     overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     padding: 12px 12px 10px;
@@ -933,6 +936,8 @@
     font: inherit;
     font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     line-height: 1.35;
+    field-sizing: content;
+    min-height: 28px;
     max-height: 110px;
   }
 

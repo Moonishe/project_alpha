@@ -84,7 +84,14 @@
 
   async function loadPreview(explicit = false) {
     if (!explicit && !settings.autoloadImages) return;
-    if (explicit ? !allowMessageCacheLoad(slot, peerId, messageId) : Boolean(cacheState)) return;
+    if (explicit) {
+      if (!allowMessageCacheLoad(slot, peerId, messageId)) {
+        error = "Загрузка заблокирована настройками кэша";
+        return;
+      }
+    } else if (Boolean(cacheState)) {
+      return;
+    }
     if (loading || preview) return;
     const cacheKey = `${slot}:${peerId}:${messageId}`;
     const cached = getCachedPreview(cacheKey);
@@ -108,6 +115,7 @@
         if (!explicit && errorCode(err) === "AUTO_DOWNLOAD_BLOCKED") {
           error = "";
         } else {
+          requested = false;
           error = describeError(err);
         }
       }
@@ -302,6 +310,7 @@
     padding: 8px 10px;
     max-height: 240px;
     overflow: auto;
+    overscroll-behavior: contain;
     font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     line-height: 1.42;

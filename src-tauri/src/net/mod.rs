@@ -64,15 +64,70 @@ impl Default for NetManager {
     }
 }
 
-pub fn route_signature(route: &ActiveRoute, vpn_bypassed: bool, settings: &AppSettings) -> String {
-    format!(
-        "{}:{}:{}:{}:{}",
-        route.label(),
-        if vpn_bypassed { 1 } else { 0 },
-        settings.active_proxy_id.as_deref().unwrap_or(""),
-        settings.media_route_mode,
-        settings.media_proxy_id.as_deref().unwrap_or("")
+fn proxy_route_key(p: &proxy_store::ProxyEntry) -> impl serde::Serialize + '_ {
+    (
+        p.id.as_str(),
+        &p.kind,
+        p.host.as_str(),
+        p.port,
+        p.username.as_str(),
+        p.password.as_str(),
+        p.secret.as_str(),
+        p.sni.as_str(),
+        p.transport.as_str(),
+        p.path.as_str(),
+        p.ws_host.as_str(),
+        p.security.as_str(),
+        p.alpn.as_str(),
+        p.insecure,
+        p.flow.as_str(),
+        p.enabled,
     )
+}
+
+pub fn route_signature(route: &ActiveRoute, vpn_bypassed: bool, settings: &AppSettings) -> String {
+    use std::{collections::hash_map::RandomState, hash::BuildHasher, sync::OnceLock};
+
+    let selected = |id: &Option<String>| {
+        settings
+            .proxies
+            .iter()
+            .find(|p| p.enabled && Some(&p.id) == id.as_ref())
+    };
+    let allow_main = !vpn_bypassed && !settings.tg_ws_proxy_enabled;
+    let main_enabled = allow_main && settings.proxy_enabled;
+    let main = main_enabled
+        .then(|| selected(&settings.active_proxy_id))
+        .flatten();
+    let media = (!vpn_bypassed && settings.media_route_mode == "proxy")
+        .then(|| selected(&settings.media_proxy_id))
+        .flatten();
+    let dc_map = match route {
+        ActiveRoute::TgWsProxy { dc_map, .. } => Some(dc_map),
+        _ if !vpn_bypassed && matches!(settings.media_route_mode.as_str(), "ws" | "tgWsProxy") => {
+            Some(&settings.tg_ws_proxy_dc_map)
+        }
+        _ => None,
+    };
+
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    let fields = serde_json::to_vec(&(
+        route.label(),
+        vpn_bypassed,
+        main_enabled,
+        &settings.active_proxy_id,
+        main.map(proxy_route_key),
+        (allow_main && main.is_none()).then(|| settings.proxy_url.trim()),
+        &settings.media_route_mode,
+        &settings.media_proxy_id,
+        media.map(proxy_route_key),
+        dc_map,
+        settings.doh_provider,
+        &settings.custom_doh_url,
+        settings.ip_strategy,
+    ))
+    .expect("route settings must be JSON-serializable");
+    format!("{:016x}", KEY.get_or_init(RandomState::new).hash_one(fields))
 }
 
 impl NetManager {
@@ -112,21 +167,12 @@ impl NetManager {
     ) -> Result<EffectiveConnectionSpec, UiError> {
         let vpn_active = vpn::is_vpn_active();
         let (route, vpn_bypassed) = compute_route(settings, vpn_active);
-        let media_route = compute_media_route(settings, vpn_active);
-        let sig = route_signature(&route, vpn_bypassed, settings);
-        *self
-            .last_applied_route
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(sig.clone());
-        let use_ipv6 = settings.ip_strategy == 2;
-        let obfuscated = route.uses_obfuscated_transport();
-        let padded_intermediate = route.uses_padded_intermediate();
-        self.bridge.set_routes(route.clone(), media_route.clone());
+        let media_route = try_compute_media_route(settings, vpn_active)?;
 
         if settings.proxy_enabled
             && !vpn_bypassed
             && !settings.tg_ws_proxy_enabled
-            && !route.needs_bridge()
+            && matches!(route, ActiveRoute::Direct { .. })
         {
             return Err(UiError::new(
                 "PROXY_UNAVAILABLE",
@@ -134,6 +180,19 @@ impl NetManager {
             ));
         }
 
+        let sig = route_signature(&route, vpn_bypassed, settings);
+        let use_ipv6 = settings.ip_strategy == 2;
+        let obfuscated = route.uses_obfuscated_transport();
+        let padded_intermediate = route.uses_padded_intermediate();
+        let commit = |spec: EffectiveConnectionSpec| {
+            let mut applied = self
+                .last_applied_route
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.bridge.set_routes(route.clone(), media_route.clone());
+            *applied = Some(spec.route_sig.clone());
+            Ok(spec)
+        };
         let need_bridge = route.needs_bridge() || media_route.is_some();
         if !need_bridge {
             let legacy = if vpn_bypassed {
@@ -142,7 +201,7 @@ impl NetManager {
                 let raw = settings.proxy_url.trim();
                 (!raw.is_empty()).then(|| raw.to_owned())
             };
-            return Ok(EffectiveConnectionSpec {
+            return commit(EffectiveConnectionSpec {
                 proxy_url: legacy,
                 use_ipv6,
                 obfuscated_transport: false,
@@ -168,7 +227,7 @@ impl NetManager {
                     let socks_url = entry.to_socks5_url().ok_or_else(|| {
                         UiError::new("PROXY_INVALID", "active SOCKS5 proxy entry is invalid")
                     })?;
-                    return Ok(EffectiveConnectionSpec {
+                    return commit(EffectiveConnectionSpec {
                         proxy_url: Some(socks_url),
                         use_ipv6,
                         obfuscated_transport: false,
@@ -194,7 +253,7 @@ impl NetManager {
                 let media_padded_intermediate = media_route
                     .as_ref()
                     .is_some_and(ActiveRoute::uses_padded_intermediate);
-                Ok(EffectiveConnectionSpec {
+                commit(EffectiveConnectionSpec {
                     proxy_url: Some(format!("socks5://{u}:{p}@127.0.0.1:{port}")),
                     use_ipv6,
                     obfuscated_transport: obfuscated,
@@ -222,10 +281,14 @@ impl NetManager {
     pub fn status(&self, settings: &AppSettings) -> NetStatus {
         let vpn_active = vpn::is_vpn_active();
         let (route, vpn_bypassed) = compute_route(settings, vpn_active);
-        let media = compute_media_route(settings, vpn_active);
+        let media = try_compute_media_route(settings, vpn_active);
         NetStatus {
             effective_route: route.label().to_owned(),
-            media_route: media.as_ref().map(|r| r.label().to_owned()).unwrap_or_else(|| "same".to_owned()),
+            media_route: match media {
+                Ok(Some(r)) => r.label().to_owned(),
+                Ok(None) => "same".to_owned(),
+                Err(_) => "unavailable".to_owned(),
+            },
             vpn_active,
             vpn_bypassed,
             bridge_port: self.bridge.port_if_started(),
@@ -238,10 +301,17 @@ impl NetManager {
 }
 
 pub fn compute_media_route(settings: &AppSettings, vpn_active: bool) -> Option<ActiveRoute> {
+    try_compute_media_route(settings, vpn_active).ok().flatten()
+}
+
+pub fn try_compute_media_route(
+    settings: &AppSettings,
+    vpn_active: bool,
+) -> Result<Option<ActiveRoute>, UiError> {
     if settings.bypass_proxy_on_vpn && vpn_active {
-        return None;
+        return Ok(None);
     }
-    match settings.media_route_mode.as_str() {
+    Ok(match settings.media_route_mode.as_str() {
         "direct" => Some(ActiveRoute::Direct {
             doh_provider: settings.doh_provider,
             custom_doh_url: settings.custom_doh_url.clone(),
@@ -253,14 +323,18 @@ pub fn compute_media_route(settings: &AppSettings, vpn_active: bool) -> Option<A
             custom_doh_url: settings.custom_doh_url.clone(),
             ip_strategy: settings.ip_strategy,
         }),
-        "proxy" => settings
-            .media_proxy_id
-            .as_deref()
-            .and_then(|id| settings.proxies.iter().find(|p| p.id == id && p.enabled))
-            .cloned()
-            .map(|entry| route_for_entry(entry, settings)),
+        "proxy" => {
+            let entry = settings
+                .media_proxy_id
+                .as_deref()
+                .and_then(|id| settings.proxies.iter().find(|p| p.id == id && p.enabled))
+                .ok_or_else(|| {
+                    UiError::new("MEDIA_PROXY_UNAVAILABLE", "no enabled media proxy is selected")
+                })?;
+            Some(route_for_entry(entry.clone(), settings))
+        }
         _ => None,
-    }
+    })
 }
 
 pub fn compute_route(settings: &AppSettings, vpn_active: bool) -> (ActiveRoute, bool) {
@@ -299,8 +373,8 @@ pub fn compute_route(settings: &AppSettings, vpn_active: bool) -> (ActiveRoute, 
         }
     }
 
-    // Legacy single SOCKS5 URL fallback (when `proxy_url` is set directly).
-    if !settings.proxy_url.trim().is_empty() {
+    // Legacy single SOCKS5 URL fallback (only when modern proxy mode is disabled).
+    if !settings.proxy_enabled && !settings.proxy_url.trim().is_empty() {
         if let Some(entry) = proxy_store::parse_single_proxy_link(&settings.proxy_url) {
             return (route_for_entry(entry, settings), false);
         }
@@ -378,5 +452,89 @@ mod tests {
         let media_url = spec.media_proxy_url.expect("media_proxy_url must be set for split route");
         assert!(media_url.contains("-media:"));
         assert!(spec.proxy_url.as_deref().unwrap_or_default().starts_with("socks5://"));
+    }
+
+    #[test]
+    fn endpoint_edits_drift_and_failed_selections_do_not_commit() {
+        let proxy = |url: &str| {
+            let mut entry = proxy_store::parse_single_proxy_link(url).unwrap();
+            entry.id = "selected".into();
+            entry.enabled = true;
+            entry
+        };
+        let mut settings = AppSettings {
+            bypass_proxy_on_vpn: false,
+            tg_ws_proxy_enabled: false,
+            proxy_enabled: true,
+            proxy_url: String::new(),
+            active_proxy_id: Some("selected".into()),
+            proxies: vec![proxy("socks5://127.0.0.1:1080")],
+            media_route_mode: "same".into(),
+            doh_provider: 0,
+            ip_strategy: 0,
+            ..AppSettings::default()
+        };
+        let net = NetManager::new();
+        let applied = net.prepare_connection_sync(&settings).unwrap().route_sig;
+        let rejected = |s: &AppSettings| {
+            assert!(net.prepare_connection_sync(s).is_err());
+            assert_eq!(
+                net.last_applied_route.lock().unwrap().as_deref(),
+                Some(applied.as_str())
+            );
+        };
+
+        assert!(!net.route_drift_detected(&settings));
+        settings.proxies[0] = proxy("socks5://127.0.0.1:1081");
+        assert!(net.route_drift_detected(&settings));
+
+        settings.proxy_enabled = false;
+        settings.media_route_mode = "proxy".into();
+        settings.media_proxy_id = settings.active_proxy_id.clone();
+        let media_sig = net.current_route_signature(&settings);
+        settings.proxies[0] = proxy("socks5://127.0.0.1:1082");
+        assert_ne!(net.current_route_signature(&settings), media_sig);
+
+        settings.proxies[0].enabled = false;
+        rejected(&settings);
+        settings.media_proxy_id = None;
+        rejected(&settings);
+        settings.bypass_proxy_on_vpn = true;
+        assert!(matches!(try_compute_media_route(&settings, true), Ok(None)));
+
+        settings.bypass_proxy_on_vpn = false;
+        settings.media_route_mode = "same".into();
+        settings.proxy_enabled = true;
+        rejected(&settings);
+    }
+
+    #[test]
+    fn route_signature_ignores_volatile_proxy_metadata_but_tracks_transport() {
+        let mut entry = proxy_store::parse_single_proxy_link("socks5://user:pass@127.0.0.1:1080").unwrap();
+        entry.id = "selected".into();
+        entry.enabled = true;
+        let mut settings = AppSettings {
+            bypass_proxy_on_vpn: false,
+            tg_ws_proxy_enabled: false,
+            proxy_enabled: true,
+            proxy_url: String::new(),
+            active_proxy_id: Some("selected".into()),
+            proxies: vec![entry],
+            media_route_mode: "same".into(),
+            doh_provider: 0,
+            ip_strategy: 0,
+            ..AppSettings::default()
+        };
+        let (route, vpn_bypassed) = compute_route(&settings, false);
+        let baseline = route_signature(&route, vpn_bypassed, &settings);
+
+        settings.proxies[0].last_ping_ms = Some(42);
+        settings.proxies[0].last_checked_at = Some(1_700_000_000);
+        settings.proxies[0].label = "renamed".into();
+        settings.proxies[0].subscription_id = Some("sub-1".into());
+        assert_eq!(route_signature(&route, vpn_bypassed, &settings), baseline);
+
+        settings.proxies[0].port = 1081;
+        assert_ne!(route_signature(&route, vpn_bypassed, &settings), baseline);
     }
 }

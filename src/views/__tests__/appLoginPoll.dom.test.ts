@@ -76,7 +76,9 @@ describe("App account list refetch during QR polling", () => {
       expires: Math.floor(Date.now() / 1000) + 30,
     }));
     await vi.advanceTimersByTimeAsync(2000);
-    expect(container.querySelector("#fresh")).not.toBeNull();
+    const qrImg = container.querySelector<HTMLImageElement>(".qr-svg img.qr-img");
+    expect(qrImg?.getAttribute("src")).toContain(encodeURIComponent("<svg id='fresh'></svg>"));
+    expect(container.querySelector(".qr-svg svg")).toBeNull();
     expect(timer()).toBe("Код обновится через 30 с");
   });
 });

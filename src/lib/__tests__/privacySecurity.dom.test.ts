@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { tick } from "svelte";
 
 vi.mock("@tauri-apps/api/core", async () => {
   const mock = await import("../test-setup/tauri");
@@ -100,6 +101,7 @@ describe("PrivacySecuritySection", () => {
       },
     });
     await Promise.resolve();
+    await tick();
     expect(view.container.textContent).not.toContain("Не отправлять прочтения");
     expect(view.container.querySelector(".sec-check span")?.textContent).toContain("VeryLongAccountName");
   });

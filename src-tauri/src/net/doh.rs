@@ -14,10 +14,20 @@ use crate::net_log::NetLog;
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const DOH_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(super) fn append_bounded(bytes: &mut Vec<u8>, chunk: &[u8], limit: usize) -> bool {
+    if bytes.len() > limit || chunk.len() > limit - bytes.len() {
+        return false;
+    }
+    bytes.extend_from_slice(chunk);
+    true
+}
+
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
+            let is_this_net = o[0] == 0;
+            let is_reserved = o[0] >= 240;
             let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
             let is_bench = o[0] == 198 && (o[1] == 18 || o[1] == 19);
             !v4.is_loopback()
@@ -27,15 +37,45 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 && !v4.is_broadcast()
                 && !v4.is_multicast()
                 && !v4.is_documentation()
+                && !is_this_net
+                && !is_reserved
                 && !is_cgnat
                 && !is_bench
         }
         IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return false;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            #[allow(deprecated)]
+            if let Some(v4) = v6.to_ipv4() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 -> inspect embedded IPv4
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0
+            {
+                let v4 = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    (s[6] & 0xff) as u8,
+                    (s[7] >> 8) as u8,
+                    (s[7] & 0xff) as u8,
+                );
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let is_doc = s[0] == 0x2001 && s[1] == 0x0db8; // 2001:db8::/32
+            let is_site_local = (s[0] & 0xffc0) == 0xfec0; // fec0::/10
+            let is_discard = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0; // 100::/64
             !v6.is_loopback()
                 && !v6.is_unspecified()
                 && !v6.is_multicast()
                 && !v6.is_unique_local()
                 && !v6.is_unicast_link_local()
+                && !is_doc
+                && !is_site_local
+                && !is_discard
         }
     }
 }
@@ -144,17 +184,15 @@ async fn resolve_host_inner(
             }
         }
     } else {
-        match doh_lookup(host, provider, custom_url, ip_strategy).await {
-            Ok(ips) => {
-                let clean = filter_public(ips);
-                if !clean.is_empty() {
-                    (clean, true)
-                } else {
-                    (filter_public(system_lookup(host, ip_strategy).await?), false)
-                }
-            }
-            Err(_) => (filter_public(system_lookup(host, ip_strategy).await?), false),
+        let ips = doh_lookup(host, provider, custom_url, ip_strategy).await?;
+        let clean = filter_public(ips);
+        if clean.is_empty() {
+            return Err(UiError::new(
+                "DNS_FAILED",
+                format!("DoH returned no public IP addresses for {host}"),
+            ));
         }
+        (clean, true)
     };
 
     if ips.is_empty() {
@@ -295,28 +333,34 @@ async fn query_rr(
         .send()
         .await;
     match resp {
-        Ok(r) => {
+        Ok(mut r) => {
             let status = r.status().as_u16();
             if r.content_length().is_some_and(|n| n > MAX_DOH_BYTES as u64) {
                 NetLog::global().record("doh", rr, &format!("{endpoint} -> {host}"), Some(status), start.elapsed().as_millis() as u32, false, "response > 64 KiB");
                 return Vec::new();
             }
-            if let Ok(bytes) = r.bytes().await {
-                if bytes.len() > MAX_DOH_BYTES {
+            let mut bytes = Vec::new();
+            loop {
+                let chunk = match r.chunk().await {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => break,
+                    Err(_) => return Vec::new(),
+                };
+                if !append_bounded(&mut bytes, &chunk, MAX_DOH_BYTES) {
                     return Vec::new();
                 }
-                let parsed = parse_doh_json(&bytes);
-                NetLog::global().record(
-                    "doh",
-                    rr,
-                    &format!("{endpoint} -> {host}"),
-                    Some(status),
-                    start.elapsed().as_millis() as u32,
-                    !parsed.is_empty(),
-                    &format!("{} record(s)", parsed.len()),
-                );
-                return parsed;
             }
+            let parsed = parse_doh_json(&bytes);
+            NetLog::global().record(
+                "doh",
+                rr,
+                &format!("{endpoint} -> {host}"),
+                Some(status),
+                start.elapsed().as_millis() as u32,
+                !parsed.is_empty(),
+                &format!("{} record(s)", parsed.len()),
+            );
+            return parsed;
         }
         Err(err) => {
             let detail = err.without_url().to_string();
@@ -439,6 +483,12 @@ mod tests {
         assert!(!is_public_ip("100.64.0.1".parse().unwrap()));
         assert!(!is_public_ip("::1".parse().unwrap()));
         assert!(!is_public_ip("fe80::1".parse().unwrap()));
+        assert!(!is_public_ip("::127.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("64:ff9b::7f00:1".parse().unwrap()));
+        assert!(!is_public_ip("2001:db8::1".parse().unwrap()));
+        assert!(!is_public_ip("fec0::1".parse().unwrap()));
+        assert!(!is_public_ip("100::1".parse().unwrap()));
+        assert!(is_public_ip("2606:4700:4700::1111".parse().unwrap()));
         assert!(is_public_ip("149.154.167.99".parse().unwrap()));
         assert!(is_local_hostname("localhost"));
         assert!(is_local_hostname("printer.local"));

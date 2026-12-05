@@ -49,6 +49,9 @@
     if (slot !== loadedSlot) {
       loadedSlot = slot;
       orderIds = loadFolderOrder(slot);
+      if (view === "edit") cancelEdit();
+      confirmDeleteId = null;
+      errorText = "";
     }
   });
 
@@ -94,7 +97,9 @@
     };
   });
 
+  let modalDestroyed = false;
   onDestroy(() => {
+    modalDestroyed = true;
     stopDrag(false);
   });
 
@@ -108,6 +113,11 @@
         stopDrag(false);
         return;
       }
+      if (confirmDeleteId !== null) {
+        confirmDeleteId = null;
+        return;
+      }
+      if (busy) return;
       if (view === "edit") {
         cancelEdit();
       } else {
@@ -492,6 +502,7 @@
     errorText = "";
     try {
       const next = await api.saveFolder(selfId, input, slot);
+      if (modalDestroyed) return;
       const nextOrder = applyFolderOrder(next, orderIds).map((f) => f.id);
       orderIds = nextOrder;
       saveFolderOrder(slot, nextOrder);
@@ -499,9 +510,9 @@
       view = "list";
       editingFolderId = null;
     } catch (err) {
-      errorText = describeError(err);
+      if (!modalDestroyed) errorText = describeError(err);
     } finally {
-      busy = false;
+      if (!modalDestroyed) busy = false;
     }
   }
 </script>
@@ -1092,6 +1103,7 @@
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 12px 20px;
   }
 
@@ -1291,6 +1303,7 @@
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 14px 20px;
     display: flex;
     flex-direction: column;
@@ -1425,6 +1438,7 @@
     min-height: 120px;
     max-height: 220px;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding-right: 2px;
   }
 

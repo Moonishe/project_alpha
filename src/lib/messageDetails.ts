@@ -72,7 +72,10 @@ const detailsTimeFormat = new Intl.DateTimeFormat("ru", {
 });
 
 function formatDetailsTimestamp(unixSeconds: number): string {
-  return detailsTimeFormat.format(unixSeconds * 1000);
+  const ms = unixSeconds * 1000;
+  const d = new Date(ms);
+  if (!Number.isFinite(ms) || Number.isNaN(d.getTime())) return "—";
+  return detailsTimeFormat.format(d);
 }
 
 /**
@@ -109,6 +112,8 @@ function hasTtlMarker(raw: Record<string, unknown>): boolean {
   if (raw.ephemeral === true || raw.isTtl === true || raw.ttlMedia === true) return true;
   if (typeof raw.ttl === "number" && raw.ttl > 0) return true;
   if (typeof raw.ttlSeconds === "number" && raw.ttlSeconds > 0) return true;
+  if (typeof raw.ttlPeriod === "number" && raw.ttlPeriod > 0) return true;
+  if (typeof raw.ttl_period === "number" && raw.ttl_period > 0) return true;
   return false;
 }
 

@@ -54,9 +54,8 @@ impl NetLog {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let entry = NetLogEntry {
-            id,
+        let mut entry = NetLogEntry {
+            id: 0,
             ts_ms,
             kind: kind.chars().take(24).collect(),
             method: method.chars().take(24).collect(),
@@ -73,12 +72,17 @@ impl NetLog {
         if guard.len() >= MAX_ENTRIES {
             guard.pop_front();
         }
+        entry.id = self.next_id.fetch_add(1, Ordering::Relaxed);
         guard.push_back(entry);
     }
 
     pub fn list(&self, limit: usize, query: Option<&str>) -> Vec<NetLogEntry> {
         let cap = limit.clamp(1, MAX_ENTRIES);
-        let q = query.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+        let query = query.unwrap_or_default().trim();
+        if query.len() > MAX_DETAIL_CHARS * 4 {
+            return Vec::new();
+        }
+        let q = query.to_ascii_lowercase();
         let guard = self
             .entries
             .lock()
@@ -111,17 +115,21 @@ impl NetLog {
 
 /// Masks tokens, API keys, credentials in URLs, and bridge secrets before storing.
 pub fn redact_secrets(input: &str) -> String {
-    let mut out = input.to_owned();
-    out = redact_scheme_userinfo(&out);
+    // Cutting before an authority's '@' could expose the username and password.
+    if input.len() > MAX_DETAIL_CHARS * 4 {
+        return "***".to_owned();
+    }
+    let mut out = redact_scheme_userinfo(input);
     for prefix in [
+        "authorization:",
+        "x-session-token:",
+        "x-api-key:",
+        "sec-websocket-protocol:",
+        "set-cookie:",
+        "cookie:",
         "bearer ",
-        "authorization: ",
-        "x-session-token: ",
         "x-session-token=",
-        "x-api-key: ",
         "x-api-key=",
-        "sec-websocket-protocol: ",
-        "cookie: ",
         "api_key=",
         "apikey=",
         "token=",
@@ -169,6 +177,33 @@ fn redact_after_marker_ci(input: &str, marker_lower: &str) -> String {
         let start = pos + marker_lower.len();
         result.push_str(&input[cursor..start]);
         let after = &input[start..];
+        if marker_lower.ends_with(':') {
+            let value = after.trim_start_matches([' ', '\t']);
+            result.push_str(&after[..after.len() - value.len()]);
+            let end = value.find(['\r', '\n']).unwrap_or(value.len());
+            if end != 0 {
+                result.push_str("***");
+            }
+            cursor = start + after.len() - value.len() + end;
+            continue;
+        }
+        if marker_lower.ends_with('=')
+            && let Some(&quote @ (b'"' | b'\'')) = after.as_bytes().first()
+        {
+            let mut escaped = false;
+            result.push(char::from(quote));
+            result.push_str("***");
+            cursor = input.len();
+            for (i, &byte) in after.as_bytes().iter().enumerate().skip(1) {
+                if !escaped && byte == quote {
+                    result.push(char::from(quote));
+                    cursor = start + i + 1;
+                    break;
+                }
+                escaped = !escaped && byte == b'\\';
+            }
+            continue;
+        }
         let end = after
             .find(|c: char| matches!(c, '&' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ',' | ';'))
             .unwrap_or(after.len());

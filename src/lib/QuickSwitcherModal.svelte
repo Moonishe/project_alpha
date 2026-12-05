@@ -521,7 +521,7 @@
       moveSelection(-1);
       return;
     }
-    if (event.key === "Enter") {
+    if (event.key === "Enter" && !event.isComposing) {
       const current = results[activeIndex];
       if (current) {
         event.preventDefault();
@@ -648,7 +648,7 @@
     position: relative;
     z-index: var(--z-modal, 50);
     width: min(540px, 100%);
-    max-height: min(520px, calc(100dvh - 48px));
+    max-height: min(520px, calc(100dvh - min(12vh, 96px) - 40px));
     display: flex;
     flex-direction: column;
     border-radius: var(--radius-sheet, 22px);
@@ -729,6 +729,7 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 8px;
     display: flex;
     flex-direction: column;

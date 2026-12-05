@@ -114,24 +114,34 @@ impl fmt::Display for RpcError {
 
 impl From<tl::types::RpcError> for RpcError {
     fn from(error: tl::types::RpcError) -> Self {
-        // Extract the numeric value in the error, if any
-        if let Some((value, parsed_value)) = error
-            .error_message
-            .split(|c: char| !c.is_ascii_digit())
-            .flat_map(|value| {
-                value
-                    .parse::<u32>()
-                    .map(|parsed_value| (value, parsed_value))
-            })
-            .next()
-        {
-            let mut to_remove = String::with_capacity(1 + value.len());
-            to_remove.push('_');
-            to_remove.push_str(value);
+        // Extract a complete numeric `_`-delimited value (suffix like FLOOD_WAIT_42
+        // or infix like FILE_PART_3_MISSING) without misparsing tokens like 2FA_REQUIRED.
+        let mut parsed: Option<(String, u32)> = None;
+        let parts: Vec<&str> = error.error_message.split('_').collect();
+        if parts.len() >= 2 {
+            if let Some(pos) = parts
+                .iter()
+                .rposition(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            {
+                if let Ok(value) = parts[pos].parse::<u32>() {
+                    let name = parts
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| i != pos)
+                        .map(|(_, part)| *part)
+                        .collect::<Vec<_>>()
+                        .join("_");
+                    if !name.is_empty() {
+                        parsed = Some((name, value));
+                    }
+                }
+            }
+        }
+        if let Some((name, value)) = parsed {
             Self {
                 code: error.error_code,
-                name: error.error_message.replace(&to_remove, ""),
-                value: Some(parsed_value),
+                name,
+                value: Some(value),
                 caused_by: None,
             }
         } else {

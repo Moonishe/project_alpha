@@ -190,6 +190,18 @@ pub async fn cached_dialogs(
 }
 
 #[tauri::command]
+pub async fn search_cached_dialogs(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<DialogRow>, UiError> {
+    ensure_main_window(&window)?;
+    chats::search_cached_dialogs(&tg, slot.as_deref(), &query, limit).await
+}
+
+#[tauri::command]
 pub async fn load_dialogs(
     window: tauri::Window,
     tg: State<'_, Telegram>,
@@ -208,9 +220,10 @@ pub async fn cached_history(
     peer_id: i64,
     before_id: Option<i32>,
     limit: usize,
+    topic_id: Option<i32>,
 ) -> Result<Vec<MessageRow>, UiError> {
     ensure_main_window(&window)?;
-    chats::cached_history(&tg, slot.as_deref(), peer_id, before_id, limit).await
+    chats::cached_history(&tg, slot.as_deref(), peer_id, before_id, limit, topic_id).await
 }
 
 #[tauri::command]
@@ -339,13 +352,13 @@ pub async fn send_file(
         peer_id: header("x-peer").parse().map_err(|_| UiError::new("BAD_REQUEST", "peer"))?,
         name: header("x-name"),
         caption: header("x-caption"),
-        reply_to: header("x-reply-to").parse().ok(),
+        reply_to: parse_optional_header(&header("x-reply-to"), "invalid reply id")?,
         topic_id: parse_topic_header(&header("x-topic-id"))?,
         as_photo: header("x-as-photo") == "1",
         token: header("x-token"),
         video: actions::parse_video(&header("x-video")),
         silent: header("x-silent") == "1",
-        schedule_date: header("x-schedule-date").parse().ok(),
+        schedule_date: parse_optional_header(&header("x-schedule-date"), "invalid schedule date")?,
     };
     let slot = header("x-slot");
     let token = file.token.clone();
@@ -355,7 +368,9 @@ pub async fn send_file(
         let path = actions::staging_path(&slot, &token)?;
         let size = std::fs::metadata(&path)?.len();
         let result = actions::send_file_staged(&tg, &slot, file, &path, size).await;
-        actions::discard_staged(&slot, &token);
+        if result.is_ok() {
+            actions::discard_staged(&slot, &token);
+        }
         result
     } else {
         let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
@@ -393,14 +408,26 @@ pub async fn send_voice(
             .unwrap_or_default()
     };
     let peer: i64 = header("x-peer").parse().map_err(|_| UiError::new("BAD_REQUEST", "peer"))?;
-    let reply_to = header("x-reply-to").parse().ok();
+    let reply_to = parse_optional_header(&header("x-reply-to"), "invalid reply id")?;
     let slot = header("x-slot");
     actions::send_voice(&tg, &slot, peer, reply_to, bytes, parse_topic_header(&header("x-topic-id"))?).await
 }
 
+fn parse_optional_header<T: std::str::FromStr>(
+    value: &str,
+    error: &'static str,
+) -> Result<Option<T>, UiError> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .parse()
+        .map(Some)
+        .map_err(|_| UiError::new("BAD_REQUEST", error))
+}
+
 fn parse_topic_header(value: &str) -> Result<Option<i32>, UiError> {
-    if value.is_empty() { return Ok(None); }
-    value.parse().map(Some).map_err(|_| UiError::new("BAD_REQUEST", "invalid topic id"))
+    parse_optional_header(value, "invalid topic id")
 }
 
 /// Uploads one file of an album; `send_album` sends them together.
@@ -426,7 +453,9 @@ pub async fn upload_file(
         let path = actions::staging_path(&slot, &token)?;
         let size = std::fs::metadata(&path)?.len();
         let result = actions::upload_file_staged(&tg, &slot, &name, &token, &path, size).await;
-        actions::discard_staged(&slot, &token);
+        if result.is_ok() {
+            actions::discard_staged(&slot, &token);
+        }
         result
     } else {
         let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
@@ -1721,9 +1750,9 @@ pub async fn cleaner_purge_own(
 
 /// Cancels an active `cleaner_purge_own` run.
 #[tauri::command]
-pub fn cleaner_cancel(window: tauri::Window) -> Done {
+pub fn cleaner_cancel(window: tauri::Window, slot: Option<String>) -> Done {
     ensure_main_window(&window)?;
-    cleaner::cleaner_cancel();
+    cleaner::cleaner_cancel(slot.as_deref());
     Ok(())
 }
 
@@ -2200,6 +2229,22 @@ pub fn round_window_command(
 }
 
 #[tauri::command]
+pub fn round_window_session(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+) -> Result<Option<RoundWindowSession>, UiError> {
+    if !matches!(window.label(), "main" | round_window::ROUND_WINDOW_LABEL) {
+        return Err(UiError::new(
+            "FORBIDDEN_WINDOW",
+            "command not allowed from this window",
+        ));
+    }
+    Ok(app
+        .try_state::<round_window::RoundWindowState>()
+        .and_then(|s| s.latest_session()))
+}
+
+#[tauri::command]
 pub async fn list_local_media_folders(
     window: tauri::Window,
     app: tauri::AppHandle,
@@ -2229,6 +2274,16 @@ pub async fn read_local_media_bytes(
     crate::media_picker::read_local_media_bytes(path)
         .await
         .map(tauri::ipc::Response::new)
+}
+
+#[tauri::command]
+pub async fn local_media_thumb(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<Option<String>, UiError> {
+    ensure_main_window(&window)?;
+    crate::media_picker::local_media_thumb(app, path).await
 }
 
 #[tauri::command]
@@ -2403,7 +2458,7 @@ pub async fn net_save_proxy(
     crate::net::http_client::clear_client_cache();
     crate::net::webproxy::clear_client_cache();
     crate::net::hysteria2::clear_connection_pool();
-    tg.reconnect_all().await;
+    tg.spawn_reconnect_all();
     Ok(redact_settings_for_ui(&tg, updated))
 }
 
@@ -2418,7 +2473,7 @@ pub async fn net_delete_proxy(
     crate::net::http_client::clear_client_cache();
     crate::net::webproxy::clear_client_cache();
     crate::net::hysteria2::clear_connection_pool();
-    tg.reconnect_all().await;
+    tg.spawn_reconnect_all();
     Ok(redact_settings_for_ui(&tg, updated))
 }
 
@@ -2434,7 +2489,7 @@ pub async fn net_import_proxies(
     crate::net::webproxy::clear_client_cache();
     crate::net::hysteria2::clear_connection_pool();
     if updated.proxy_enabled {
-        tg.reconnect_all().await;
+        tg.spawn_reconnect_all();
     }
     Ok(redact_settings_for_ui(&tg, updated))
 }
@@ -2450,7 +2505,7 @@ pub async fn net_select_proxy(
     crate::net::http_client::clear_client_cache();
     crate::net::webproxy::clear_client_cache();
     crate::net::hysteria2::clear_connection_pool();
-    tg.reconnect_all().await;
+    tg.spawn_reconnect_all();
     Ok(redact_settings_for_ui(&tg, updated))
 }
 
@@ -2465,7 +2520,7 @@ pub async fn net_set_proxy_enabled(
     crate::net::http_client::clear_client_cache();
     crate::net::webproxy::clear_client_cache();
     crate::net::hysteria2::clear_connection_pool();
-    tg.reconnect_all().await;
+    tg.spawn_reconnect_all();
     Ok(redact_settings_for_ui(&tg, updated))
 }
 
@@ -2554,7 +2609,7 @@ pub async fn net_set_tg_ws_proxy(
     crate::net::http_client::clear_client_cache();
     crate::net::webproxy::clear_client_cache();
     crate::net::hysteria2::clear_connection_pool();
-    tg.reconnect_all().await;
+    tg.spawn_reconnect_all();
     Ok(redact_settings_for_ui(&tg, updated))
 }
 
@@ -2583,7 +2638,7 @@ pub async fn net_set_advanced(
     crate::net::http_client::clear_client_cache();
     crate::net::webproxy::clear_client_cache();
     crate::net::hysteria2::clear_connection_pool();
-    tg.reconnect_all().await;
+    tg.spawn_reconnect_all();
     Ok(redact_settings_for_ui(&tg, updated))
 }
 
@@ -2626,7 +2681,7 @@ pub async fn net_delete_subscription(
     crate::net::http_client::clear_client_cache();
     crate::net::webproxy::clear_client_cache();
     crate::net::hysteria2::clear_connection_pool();
-    tg.reconnect_all().await;
+    tg.spawn_reconnect_all();
     Ok(redact_settings_for_ui(&tg, updated))
 }
 
@@ -2663,7 +2718,7 @@ pub async fn net_set_media_route(
     crate::net::http_client::clear_client_cache();
     crate::net::webproxy::clear_client_cache();
     crate::net::hysteria2::clear_connection_pool();
-    tg.reconnect_all().await;
+    tg.spawn_reconnect_all();
     Ok(redact_settings_for_ui(&tg, updated))
 }
 

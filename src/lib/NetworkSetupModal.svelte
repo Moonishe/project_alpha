@@ -39,13 +39,16 @@
 
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
-      event.stopPropagation();
+      event.preventDefault();
+      event.stopImmediatePropagation();
       onclose();
     } else if (event.key === "Tab") {
       trapFocusInContainer(event, box);
     }
   }
 </script>
+
+<svelte:window onkeydowncapture={onkeydown} />
 
 <div class="net-backdrop" onclick={onclose} role="presentation"></div>
 <div
@@ -55,7 +58,6 @@
   aria-labelledby="net-setup-title"
   tabindex="-1"
   bind:this={box}
-  {onkeydown}
   use:liquidGlass={{ radius: 22, tier: "panel" }}
 >
   <div class="net-modal-head">
@@ -91,6 +93,13 @@
     z-index: var(--z-modal, 50);
     background: var(--scrim, rgba(5, 10, 18, 0.52));
     backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+  }
+
+  :global(:root[data-eco="true"]) .net-backdrop,
+  :global(:root[data-hq="false"]) .net-backdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
 
   .net-modal {
@@ -147,6 +156,7 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 4px 18px 18px;
   }
 

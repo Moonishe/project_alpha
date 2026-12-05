@@ -386,6 +386,7 @@
     width: min(460px, 100%);
     max-height: calc(100dvh - 32px);
     overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -409,6 +410,23 @@
 
   .gm-modal :is(input:not([type="checkbox"]):not([type="radio"]), textarea, button:not(.sheet-close-btn):not(.chip):not(.pill):not(.os-switch)) {
     border-radius: var(--radius-control, 12px);
+  }
+
+  .gm-modal .os-switch {
+    padding: 0;
+    border: 0;
+    flex: none;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .field > span {
+    color: var(--text-dim);
   }
 
   .hint {
@@ -539,6 +557,7 @@
       0 4px 14px rgb(0 0 0 / 16%);
   }
 
+  .gm-modal input:not([type="checkbox"]):not([type="radio"]),
   textarea {
     width: 100%;
     padding: 8px 12px;
@@ -546,13 +565,17 @@
     border-radius: var(--radius-control, 12px);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 4.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 70%));
+      color-mix(in srgb, var(--bg-input) 78%, rgb(var(--glass-rgb, 16 22 34) / 70%));
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
     color: var(--text);
     font: inherit;
+  }
+
+  textarea {
     resize: vertical;
   }
 
+  .gm-modal input:not([type="checkbox"]):not([type="radio"]):focus,
   textarea:focus {
     border-color: var(--accent);
   }
@@ -565,6 +588,7 @@
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 10px rgb(15 23 42 / 6%);
   }
 
+  :global(:root[data-theme="light"]) .gm-modal input:not([type="checkbox"]):not([type="radio"]),
   :global(:root[data-theme="light"]) textarea {
     background: rgb(255 255 255 / 80%);
     border-color: rgb(15 23 42 / 12%);

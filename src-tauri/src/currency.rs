@@ -47,18 +47,15 @@ impl CurrencyCache {
             return None;
         }
         parsed.source = "cache".to_owned();
-        if let Ok(mut guard) = self.inner.lock() {
-            *guard = Some(parsed.clone());
-        }
-        Some(parsed)
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Some(guard.get_or_insert(parsed).clone())
     }
 
     fn store_cached(&self, snapshot: &CurrencyRatesSnapshot) {
-        if let Ok(mut guard) = self.inner.lock() {
-            let mut cached = snapshot.clone();
-            cached.source = "cache".to_owned();
-            *guard = Some(cached);
-        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cached = snapshot.clone();
+        cached.source = "cache".to_owned();
+        *guard = Some(cached);
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -79,7 +76,9 @@ fn now_unix_secs() -> i64 {
 }
 
 fn is_fresh(snapshot: &CurrencyRatesSnapshot, now: i64) -> bool {
-    snapshot.updated_at > 0 && now.saturating_sub(snapshot.updated_at) < RATES_TTL_SECS
+    snapshot.updated_at > 0
+        && snapshot.updated_at <= now
+        && now - snapshot.updated_at < RATES_TTL_SECS
 }
 
 pub fn fallback_rates() -> HashMap<String, f64> {
@@ -169,7 +168,7 @@ async fn fetch_limited_text(
     url: &str,
     timeout: Duration,
 ) -> Result<String, String> {
-    let resp = client
+    let mut resp = client
         .get(url)
         .timeout(timeout)
         .send()
@@ -179,15 +178,18 @@ async fn fetch_limited_text(
         return Err(format!("HTTP {}", resp.status()));
     }
     if let Some(len) = resp.content_length() {
-        if len as usize > MAX_RESPONSE_BYTES {
+        if len > MAX_RESPONSE_BYTES as u64 {
             return Err("response too large".to_owned());
         }
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err("response body too large".to_owned());
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+            return Err("response body too large".to_owned());
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())
+    String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
 async fn fetch_live_rates() -> Result<CurrencyRatesSnapshot, String> {
@@ -198,9 +200,7 @@ async fn fetch_live_rates() -> Result<CurrencyRatesSnapshot, String> {
         .map_err(|e| e.to_string())?;
 
     let fiat_body = fetch_limited_text(&client, ER_API_URL, Duration::from_secs(8)).await?;
-    let mut rates = fallback_rates();
-    let parsed_fiat = parse_er_api_rates(&fiat_body)?;
-    rates.extend(parsed_fiat);
+    let mut rates = parse_er_api_rates(&fiat_body)?;
 
     if let Ok(crypto_body) =
         fetch_limited_text(&client, COINGECKO_URL, Duration::from_secs(5)).await
@@ -236,7 +236,14 @@ pub async fn currency_rates(
     }
 
     match fetch_live_rates().await {
-        Ok(live) => {
+        Ok(mut live) => {
+            if let Some(previous) = cached.as_ref() {
+                for code in ["TON", "BTC", "ETH", "USDT"] {
+                    if let Some(&rate) = previous.rates.get(code) {
+                        live.rates.entry(code.to_owned()).or_insert(rate);
+                    }
+                }
+            }
             cache.store_cached(&live);
             Ok(live)
         }
@@ -266,6 +273,10 @@ mod tests {
         assert!((rates["TON"] - 0.2).abs() < 1e-9);
         assert!((rates["BTC"] - 0.00001).abs() < 1e-12);
         assert!((rates["USDT"] - 1.0).abs() < 1e-9);
+
+        let fiat_only = parse_er_api_rates(er).unwrap();
+        assert!(!fiat_only.contains_key("BTC"));
+        assert!(!fiat_only.contains_key("TON"));
     }
 
     #[test]

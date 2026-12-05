@@ -250,6 +250,12 @@ pub async fn transcribe_media(
         ));
     }
 
+    if model.chars().nth(128).is_some()
+        || language.as_deref().is_some_and(|s| s.chars().nth(16).is_some())
+    {
+        return Err(UiError::new("TRANSCRIBE_FAILED", "Model or language is too long"));
+    }
+
     let key = api_key.trim();
     if key.is_empty() {
         return Err(UiError::new(
@@ -270,7 +276,23 @@ pub async fn transcribe_media(
         .await
         .map_err(|_| UiError::new("TRANSCRIBE_FAILED", "transcription queue closed"))?;
 
-    let path_str = crate::chats::message_file(tg, slot, peer_id, message_id, |_| {}).await?;
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let peer = crate::chats::resolve_peer(&handles, peer_id).await?;
+    let messages = handles
+        .client
+        .get_messages_by_id(peer, &[message_id])
+        .await
+        .map_err(UiError::from)?;
+    let known_size = messages.into_iter().flatten().next().and_then(|msg| {
+        use grammers_client::{media::Media, tl};
+        let Media::Document(media) = msg.media()? else { return None };
+        let tl::enums::Document::Document(doc) = media.raw.document? else { return None };
+        u64::try_from(doc.size).ok()
+    });
+    if known_size.is_some_and(|size| size > MAX_MEDIA_BYTES) {
+        return Err(UiError::new("FILE_TOO_BIG", "media exceeds the 24 MiB transcription limit"));
+    }
+    let path_str = crate::chats::message_file(tg, Some(&handles.slot), peer_id, message_id, |_| {}).await?;
     let path = Path::new(&path_str);
     let filename = path
         .file_name()
@@ -362,11 +384,9 @@ pub async fn transcribe_media(
         ));
     }
 
-    if let Ok(parsed) = serde_json::from_slice::<TranscriptionResponse>(capped) {
-        return Ok(parsed.text.trim().to_owned());
-    }
-
-    Ok(String::from_utf8_lossy(capped).trim().to_owned())
+    let parsed = serde_json::from_slice::<TranscriptionResponse>(capped)
+        .map_err(|_| UiError::new("TRANSCRIBE_FAILED", "Invalid Groq transcription response"))?;
+    Ok(parsed.text.trim().to_owned())
 }
 
 #[cfg(test)]

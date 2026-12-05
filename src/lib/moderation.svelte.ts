@@ -48,6 +48,7 @@ export type BlockedPeerDetail = {
   username: string | null;
   isBot: boolean;
   blockedDate: number;
+  canUnblock?: boolean;
 };
 
 export function loadBlockedPeerDetails(slot: string): Promise<BlockedPeerDetail[]> {

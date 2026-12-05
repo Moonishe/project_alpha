@@ -47,6 +47,9 @@ use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Ensure rustls always has an explicit CryptoProvider installed globally
+    // before any WebSocket/TLS client (e.g. TG WS-Proxy) runs.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     // Small runtime: a few workers with 512 KB stacks instead of the default
     // one 2 MB-stack worker per core (which reserves tens of MB of stacks).
     // The blocking pool still handles transcode/eviction off the workers.
@@ -85,10 +88,22 @@ pub fn run() {
             // daily-rotated file in the OS log directory, so tray-only
             // installs leave a trace too. RUST_LOG overrides the level.
             let log_dir = app.path().app_log_dir()?;
-            std::fs::create_dir_all(&log_dir)?;
-            let (file_writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
-                .buffered_lines_limit(512)
-                .finish(tracing_appender::rolling::daily(&log_dir, "kyus.log"));
+            use tracing_appender::rolling::{RollingFileAppender, Rotation};
+            let appender = std::fs::create_dir_all(&log_dir).ok().and_then(|()| {
+                RollingFileAppender::builder()
+                    .rotation(Rotation::DAILY)
+                    .filename_prefix("kyus.log")
+                    .max_log_files(14)
+                    .build(&log_dir)
+                    .ok()
+            });
+            let (file_writer, guard) = appender
+                .map(|appender| {
+                    tracing_appender::non_blocking::NonBlockingBuilder::default()
+                        .buffered_lines_limit(512)
+                        .finish(appender)
+                })
+                .unzip();
             use tracing_subscriber::layer::SubscriberExt;
             use tracing_subscriber::util::SubscriberInitExt;
             let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -98,18 +113,13 @@ pub fn run() {
             tracing_subscriber::registry()
                 .with(filter)
                 .with(stderr_layer)
-                .with(
+                .with(file_writer.map(|writer| {
                     tracing_subscriber::fmt::layer()
                         .with_ansi(false)
-                        .with_writer(file_writer),
-                )
+                        .with_writer(writer)
+                }))
                 .init();
-            // WHY: the non-blocking writer only flushes when its guard
-            // drops, and the app logs for its whole life — so the guard
-            // must never drop. Forgetting it leaks one small struct on
-            // purpose; storing it in managed state would buy nothing,
-            // process exit does not run destructors either way.
-            std::mem::forget(guard);
+            app.manage(std::sync::Mutex::new(guard));
             let panic_log_path = log_dir.join("panic.log");
             let prev_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
@@ -272,7 +282,8 @@ pub fn run() {
             let _ = tray::init(app.handle());
             // The main window has `create: false` in `tauri.conf.json` so
             // starting into the tray never spawns WebView2 at all.
-            let minimized = std::env::args().any(|arg| arg == tray::MINIMIZED_ARG);
+            let minimized = std::env::args_os()
+                .any(|arg| arg == std::ffi::OsStr::new(tray::MINIMIZED_ARG));
             if !minimized || !tray::available() {
                 tray::show_main(app.handle());
             }
@@ -307,6 +318,9 @@ pub fn run() {
                             scale,
                         );
                         state.update_position_in_memory(clamped_x, clamped_y);
+                        if clamped_x != pos.x || clamped_y != pos.y {
+                            let _ = window.set_position(tauri::PhysicalPosition::new(clamped_x, clamped_y));
+                        }
                     }
                 }
             }
@@ -315,7 +329,16 @@ pub fn run() {
                 if let Ok(hwnd) = window.hwnd() {
                     windows_shell::clear(hwnd);
                 }
-                let _ = round_window::close(window.app_handle());
+                if let Some(state) =
+                    window.app_handle().try_state::<round_window::RoundWindowState>()
+                {
+                    state.bump_close_epoch();
+                    let _guard = state.lock_lifecycle();
+                    state.set_latest_session(None);
+                    let _ = round_window::close(window.app_handle());
+                } else {
+                    let _ = round_window::close(window.app_handle());
+                }
             }
             tauri::WindowEvent::Destroyed => {
                 if window.label() == "main" {
@@ -353,6 +376,7 @@ pub fn run() {
             commands::accounts_cancel_add,
             commands::accounts_logout,
             commands::cached_dialogs,
+            commands::search_cached_dialogs,
             commands::load_dialogs,
             commands::cached_history,
             commands::quote_previews,
@@ -492,9 +516,11 @@ pub fn run() {
             commands::round_window_update,
             commands::round_window_close,
             commands::round_window_command,
+            commands::round_window_session,
             commands::list_local_media_folders,
             commands::list_local_media,
             commands::read_local_media_bytes,
+            commands::local_media_thumb,
             commands::plugins_list,
             commands::plugins_install,
             commands::plugins_toggle,
@@ -552,9 +578,18 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, event| {
-            #[cfg(windows)]
-            if matches!(&event, tauri::RunEvent::ExitRequested { code: Some(_), .. }) {
+            if matches!(&event, tauri::RunEvent::Exit) {
+                #[cfg(windows)]
                 windows_shell::set_recording_system_mute(false);
+                if let Some(guard) = _app.try_state::<
+                    std::sync::Mutex<Option<tracing_appender::non_blocking::WorkerGuard>>,
+                >() {
+                    drop(guard.lock().unwrap_or_else(|e| e.into_inner()).take());
+                }
+            }
+            if matches!(&event, tauri::RunEvent::ExitRequested { code: Some(_), .. }) {
+                round_window::close_sync(_app);
+                #[cfg(windows)]
                 if let Some(window) = _app.get_webview_window("main") {
                     if let Ok(hwnd) = window.hwnd() {
                         windows_shell::clear(hwnd);

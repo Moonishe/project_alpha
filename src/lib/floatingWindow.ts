@@ -2,8 +2,6 @@ export type FloatingWindowOptions = {
   key: string;
   minWidth?: number;
   minHeight?: number;
-  defaultScale?: number;
-  allowScale?: boolean;
 };
 
 type ResizeDir = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
@@ -15,9 +13,7 @@ type Rect = {
   h: number;
 };
 
-type StoredWindowState = Partial<Rect> & {
-  scale?: number;
-};
+type StoredWindowState = Partial<Rect>;
 
 const STORAGE_PREFIX = "kyus.win.";
 const RESIZE_DIRS: readonly ResizeDir[] = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
@@ -78,7 +74,7 @@ function removeStoredState(key: string): void {
 
 /**
  * Svelte action making modal/overlay windows draggable, 8-edge resizable,
- * per-window zoomable (70%–150%), and viewport-clamped with localStorage persistence.
+ * and viewport-clamped with localStorage persistence.
  */
 export function floatingWindow(
   node: HTMLElement,
@@ -95,6 +91,7 @@ export function floatingWindow(
     height: node.style.height,
     maxWidth: node.style.maxWidth,
     maxHeight: node.style.maxHeight,
+    transform: node.style.transform,
   };
 
   let rect: Rect | null = null;
@@ -153,6 +150,7 @@ export function floatingWindow(
     node.style.height = `${rect.h}px`;
     node.style.maxWidth = "none";
     node.style.maxHeight = "none";
+    node.style.transform = "none";
   }
 
   function clearRectStyles(): void {
@@ -164,6 +162,7 @@ export function floatingWindow(
     node.style.height = origStyle.height;
     node.style.maxWidth = origStyle.maxWidth;
     node.style.maxHeight = origStyle.maxHeight;
+    node.style.transform = origStyle.transform;
     ensurePositionedForHandles();
   }
 
@@ -377,6 +376,15 @@ export function floatingWindow(
     persist();
   }
 
+  function syncHandlesScroll(): void {
+    const sx = node.scrollLeft;
+    const sy = node.scrollTop;
+    const tf = sx || sy ? `translate3d(${sx}px, ${sy}px, 0)` : "";
+    for (const h of handles) {
+      if (h.style.transform !== tf) h.style.transform = tf;
+    }
+  }
+
   // Mount handles
   for (const dir of RESIZE_DIRS) {
     const handle = document.createElement("div");
@@ -392,10 +400,12 @@ export function floatingWindow(
 
   loadFromStorage(options.key);
   ensurePositionedForHandles();
+  syncHandlesScroll();
 
   const onLostPointerCapture = () => finishPointerInteraction();
   node.addEventListener("pointerdown", onNodePointerDown);
   node.addEventListener("dblclick", onNodeDblClick);
+  node.addEventListener("scroll", syncHandlesScroll, { passive: true });
   window.addEventListener("pointermove", onWindowPointerMove);
   window.addEventListener("pointerup", finishPointerInteraction);
   window.addEventListener("pointercancel", finishPointerInteraction);
@@ -421,11 +431,13 @@ export function floatingWindow(
         rect = clampRectToViewport(rect);
         applyRect();
       }
+      syncHandlesScroll();
     },
     destroy() {
       finishPointerInteraction();
       node.removeEventListener("pointerdown", onNodePointerDown);
       node.removeEventListener("dblclick", onNodeDblClick);
+      node.removeEventListener("scroll", syncHandlesScroll);
       window.removeEventListener("pointermove", onWindowPointerMove);
       window.removeEventListener("pointerup", finishPointerInteraction);
       window.removeEventListener("pointercancel", finishPointerInteraction);
@@ -445,6 +457,7 @@ export function floatingWindow(
       node.style.height = origStyle.height;
       node.style.maxWidth = origStyle.maxWidth;
       node.style.maxHeight = origStyle.maxHeight;
+      node.style.transform = origStyle.transform;
     },
   };
 }

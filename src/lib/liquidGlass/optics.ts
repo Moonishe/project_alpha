@@ -676,13 +676,16 @@ function readEnvironment(): {
     return { eco: false, hq: true, glass: "realistic", theme: "dark", transparencyPct: 65 };
   }
   const ds = document.documentElement.dataset;
-  const eco = ds.eco === "true";
+  const eco = ds.eco === "true" || ds.bgIdle === "true";
   const hq = ds.hq !== "false";
   const glassRaw = ds.glass;
   const glass: GlassTier =
     glassRaw === "natural" || glassRaw === "soft" ? glassRaw : "realistic";
   const theme: ThemeMode = ds.theme === "light" ? "light" : "dark";
-  const rawT = Number(ds.glassTransparency);
+  const rawT =
+    ds.glassTransparency !== undefined && ds.glassTransparency !== ""
+      ? Number(ds.glassTransparency)
+      : NaN;
   const transparencyPct = Number.isFinite(rawT) ? clamp(Math.round(rawT), 0, 100) : 65;
   return { eco, hq, glass, theme, transparencyPct };
 }
