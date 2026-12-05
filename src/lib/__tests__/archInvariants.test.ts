@@ -141,11 +141,49 @@ describe("Architectural invariants (promoted from prose)", () => {
     expect(missingAriaModal, "Modal dialog component must declare aria-modal").toEqual([]);
   });
 
-  it("keeps production code, scripts, README, and AGENTS.md free of machine-local user paths and broken assets", () => {
+  it("keeps overlay.ts selector lists structurally consistent across keyboard layers", () => {
+    const ov = readFileSync(join(SRC_DIR, "lib/overlay.ts"), "utf8");
+    const lists = new Map<string, Set<string>>();
+    for (const m of ov.matchAll(
+      /const\s+(LAYERS|FOREIGN|MODALS|OVERLAY_ABOVE_DRAWER|LAYER_ABOVE_COMPACT_SEARCH|LAYER_ABOVE_BIRTHDAYS)\s*=\s*"([^"]+)"/g,
+    )) {
+      lists.set(m[1], new Set(m[2].split(",").map((s) => s.trim()).filter(Boolean)));
+    }
+    expect(lists.size).toBe(6);
+
+    const aboveDrawerSimple = [...lists.get("OVERLAY_ABOVE_DRAWER")!].filter((s) => !s.includes(":not("));
+    expect(aboveDrawerSimple.filter((s) => !lists.get("LAYERS")!.has(s)), "Missing from LAYERS").toEqual([]);
+    expect(
+      aboveDrawerSimple.filter((s) => !lists.get("LAYER_ABOVE_COMPACT_SEARCH")!.has(s)),
+      "Missing from LAYER_ABOVE_COMPACT_SEARCH",
+    ).toEqual([]);
+    expect(
+      aboveDrawerSimple.filter((s) => s !== ".hold-desc-popover" && !lists.get("MODALS")!.has(s)),
+      "Missing from MODALS",
+    ).toEqual([]);
+    expect(
+      aboveDrawerSimple.filter((s) => s !== ".bday-popover" && !lists.get("LAYER_ABOVE_BIRTHDAYS")!.has(s)),
+      "Missing from LAYER_ABOVE_BIRTHDAYS",
+    ).toEqual([]);
+  });
+
+  it("enforces compact AGENTS.md prose budget and blocks stale plan/spec sprawl", () => {
+    const agentsPath = join(ROOT, "AGENTS.md");
+    expect(existsSync(agentsPath), "Root AGENTS.md must exist").toBe(true);
+    const bytes = Buffer.byteLength(readFileSync(agentsPath, "utf8"), "utf8");
+    expect(bytes, "AGENTS.md exceeded 3072-byte irreducible-judgment budget").toBeLessThanOrEqual(3072);
+
+    const staleDirs = [join(ROOT, "docs/superpowers"), join(ROOT, "docs/redesign-ios27")];
+    const staleFound = staleDirs.filter((d) => existsSync(d)).map((d) => relative(ROOT, d).replace(/\\/g, "/"));
+    expect(staleFound, "Stale prose directories must not return to tracked docs/").toEqual([]);
+  });
+
+  it("keeps production code, scripts, README, AGENTS.md, and docs free of machine-local user paths and broken assets", () => {
     const checkedFiles = [
       ...walkFiles(SRC_DIR, (rel) => /\.(ts|svelte|css|js)$/.test(rel) && !rel.includes(".test.")),
       ...walkFiles(RUST_SRC_DIR, (rel) => rel.endsWith(".rs")),
       ...walkFiles(join(ROOT, "scripts"), (rel) => /\.(mjs|js|ts)$/.test(rel)),
+      ...walkFiles(join(ROOT, "docs"), (rel) => rel.endsWith(".md")),
       join(ROOT, "README.md"),
       join(ROOT, "README.ru.md"),
       ...(existsSync(join(ROOT, "AGENTS.md")) ? [join(ROOT, "AGENTS.md")] : []),
