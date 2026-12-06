@@ -31,7 +31,8 @@ mod sender_pool;
 mod updates_receiver;
 
 pub use configuration::{
-    AutoSleep, ConnectionParams, NoRetries, RetryContext, RetryPolicy, SaltStore, UpdatesConfiguration,
+    AutoSleep, ConnectionParams, NoRetries, RetryContext, RetryPolicy, SaltStore,
+    UpdatesBatchMeta, UpdatesConfiguration, UpdatesSyncEvent,
 };
 pub use errors::{InvocationError, ReadError, RpcError};
 pub use net::ServerAddr;

@@ -13,7 +13,44 @@ export type CurrencyRatesSnapshot = {
   updatedAt: number;
   rates: Record<string, number>;
   source: string;
+  fiatUpdatedAt?: number | null;
+  cryptoUpdatedAt?: number | null;
+  fiatSource?: string | null;
+  cryptoSource?: string | null;
 };
+
+const CRYPTO_CURRENCIES = new Set(["TON", "BTC", "ETH", "USDT"]);
+
+export function isCryptoCurrency(code: string): boolean {
+  return CRYPTO_CURRENCIES.has(code.toUpperCase());
+}
+
+export function resolveRateGroupFreshness(
+  snap: CurrencyRatesSnapshot,
+  codes: readonly string[],
+): { source: string; updatedAt: number; mixedStale: boolean } {
+  const usesCrypto = codes.some((c) => isCryptoCurrency(c));
+  const usesFiat = codes.some((c) => !isCryptoCurrency(c));
+  const fiatSrc = snap.fiatSource ?? snap.source;
+  const fiatTs = snap.fiatUpdatedAt ?? snap.updatedAt;
+  const cryptoSrc = snap.cryptoSource ?? snap.source;
+  const cryptoTs = snap.cryptoUpdatedAt ?? snap.updatedAt;
+
+  if (usesCrypto && !usesFiat) {
+    return { source: cryptoSrc, updatedAt: cryptoTs, mixedStale: false };
+  }
+  if (!usesCrypto) {
+    return { source: fiatSrc, updatedAt: fiatTs, mixedStale: false };
+  }
+  const rank = (s: string) => (s === "live" ? 2 : s === "cache" ? 1 : 0);
+  const worstSource = rank(cryptoSrc) <= rank(fiatSrc) ? cryptoSrc : fiatSrc;
+  const oldestTs = Math.min(fiatTs || snap.updatedAt, cryptoTs || snap.updatedAt);
+  return {
+    source: worstSource,
+    updatedAt: oldestTs,
+    mixedStale: cryptoSrc !== fiatSrc || cryptoTs !== fiatTs,
+  };
+}
 
 export const CURRENCY_LABELS: Record<string, string> = {
   RUB: "₽ RUB",
@@ -287,19 +324,40 @@ export function formatMoney(amount: number, code: string): string {
   return symbol ? `${formatted} ${symbol}` : `${formatted} ${code}`;
 }
 
+let ratesRequestGen = 0;
+let lastAppliedRatesGen = 0;
+
+export function resetCurrencyRatesCacheForTest(): void {
+  cachedRates = null;
+  inflightRates = null;
+  ratesRequestGen = 0;
+  lastAppliedRatesGen = 0;
+}
+
 export async function getCurrencyRates(forceRefresh = false): Promise<CurrencyRatesSnapshot> {
   const now = Date.now();
-  if (!forceRefresh && cachedRates && now - cachedRates.updatedAt * 1000 < CACHE_TTL_MS) {
+  if (
+    !forceRefresh &&
+    cachedRates &&
+    cachedRates.updatedAt > 0 &&
+    cachedRates.updatedAt * 1000 <= now &&
+    now - cachedRates.updatedAt * 1000 < CACHE_TTL_MS
+  ) {
     return cachedRates;
   }
   if (!forceRefresh && inflightRates) {
     return inflightRates;
   }
+  const reqGen = ++ratesRequestGen;
   const task = invoke<CurrencyRatesSnapshot>("currency_rates", { forceRefresh })
     .then((snap) => {
       if (snap && snap.rates && Object.keys(snap.rates).length > 0) {
-        cachedRates = snap;
-        return snap;
+        if (reqGen >= lastAppliedRatesGen) {
+          lastAppliedRatesGen = reqGen;
+          cachedRates = snap;
+          return snap;
+        }
+        return cachedRates ?? snap;
       }
       throw new Error("empty rates");
     })
@@ -310,6 +368,10 @@ export async function getCurrencyRates(forceRefresh = false): Promise<CurrencyRa
         updatedAt: Math.floor(now / 1000),
         rates: FALLBACK_RATES,
         source: "fallback",
+        fiatUpdatedAt: Math.floor(now / 1000),
+        cryptoUpdatedAt: Math.floor(now / 1000),
+        fiatSource: "fallback",
+        cryptoSource: "fallback",
       };
     })
     .finally(() => {

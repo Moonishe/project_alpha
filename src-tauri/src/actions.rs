@@ -233,6 +233,7 @@ pub(crate) fn accepted_pending_row(
         kind: "text".to_owned(),
         outgoing: true,
         edited: false,
+        edit_date: None,
         image_w: 0,
         image_h: 0,
         file_name: String::new(),
@@ -362,10 +363,33 @@ fn mime_for_name(name: &str) -> String {
 
 pub async fn pin_dialog(tg: &Telegram, slot: Option<&str>, peer_id: i64, pinned: bool) -> Result<(), UiError> {
     let handles = handles_for_action(tg, slot).await?;
-    if tg.settings.get().unlimited_pins {
-        // Device-only pin: no RPC, no server five-pin limit. The window
-        // lifts the row optimistically; resyncs preserve the local order.
-        with_db(&handles.db, |conn| cache::set_local_pin(conn, peer_id, pinned))?;
+    let unlimited = tg.settings.get().unlimited_pins;
+    if unlimited {
+        // #011: Separate server pins vs local pins — unpin by source!
+        let is_server_pinned = with_db(&handles.db, |conn| cache::dialog_server_pinned(conn, peer_id))?;
+        if pinned {
+            if is_server_pinned {
+                // Already pinned on Telegram: do not duplicate into local_pins.
+                return Ok(());
+            }
+            with_db(&handles.db, |conn| cache::set_local_pin(conn, peer_id, true))?;
+            return Ok(());
+        }
+        if is_server_pinned {
+            let peer = resolve_peer(&handles, peer_id).await?;
+            let request = tl::functions::messages::ToggleDialogPin {
+                pinned: false,
+                peer: dialog_peer(&peer),
+            };
+            handles.client.invoke(&request).await?;
+            with_db(&handles.db, |conn| {
+                cache::set_server_pin_with_mode(conn, peer_id, false, true)?;
+                cache::set_local_pin(conn, peer_id, false)
+            })?;
+            return Ok(());
+        }
+        // Purely local pin: zero Telegram RPC.
+        with_db(&handles.db, |conn| cache::set_local_pin(conn, peer_id, false))?;
         return Ok(());
     }
     let peer = resolve_peer(&handles, peer_id).await?;
@@ -374,7 +398,9 @@ pub async fn pin_dialog(tg: &Telegram, slot: Option<&str>, peer_id: i64, pinned:
         peer: dialog_peer(&peer),
     };
     handles.client.invoke(&request).await?;
-    let _ = with_db(&handles.db, |conn| cache::set_server_pin(conn, peer_id, pinned));
+    with_db(&handles.db, |conn| {
+        cache::set_server_pin_with_mode(conn, peer_id, pinned, false)
+    })?;
     Ok(())
 }
 
@@ -1109,6 +1135,8 @@ pub async fn pin_message(
 pub struct ForwardResult {
     pub rows: Vec<MessageRow>,
     pub skipped: u32,
+    #[serde(default)]
+    pub forwarded_source_ids: Vec<i32>,
 }
 
 /// Forwards messages into another chat and returns them as they appear there.
@@ -1127,6 +1155,7 @@ pub async fn forward(
     let handles = handles_for_action(tg, slot).await?;
     let source = resolve_peer(&handles, from_peer_id).await?;
     let destination = resolve_peer(&handles, to_peer_id).await?;
+    let source_ids = ids.to_vec();
     let random_ids = generate_random_ids(ids.len());
     let request = tl::functions::messages::ForwardMessages {
         silent: false,
@@ -1179,7 +1208,11 @@ pub async fn forward(
         rows.last().map(|r| r.id),
     )
     .await;
-    Ok(ForwardResult { rows, skipped: 0 })
+    Ok(ForwardResult {
+        rows,
+        skipped: 0,
+        forwarded_source_ids: source_ids,
+    })
 }
 
 /// Telegram refused the forward because the source channel forbids saving its
@@ -1231,11 +1264,20 @@ pub async fn cross_account_forward(
         return Ok(ForwardResult {
             rows: Vec::new(),
             skipped: 0,
+            forwarded_source_ids: Vec::new(),
         });
     }
     let from_handles = handles_for_action(tg, from_slot).await?;
     let to_handles = handles_for_action(tg, Some(to_slot)).await?;
     if from_handles.slot == to_handles.slot {
+        if from_handles.generation != to_handles.generation
+            || !tg.slot_is_current(&from_handles.slot, from_handles.generation)
+        {
+            return Err(UiError::new(
+                "ACCOUNT_GONE",
+                "account slot changed during forward",
+            ));
+        }
         return forward(
             tg,
             Some(&from_handles.slot),
@@ -1261,6 +1303,7 @@ pub async fn cross_account_forward(
         }
     }
     let mut rows = Vec::new();
+    let mut forwarded_source_ids = Vec::new();
     let mut first_error: Option<UiError> = None;
     for message in source_messages.into_iter().flatten() {
         match copy_resend_one(
@@ -1277,6 +1320,7 @@ pub async fn cross_account_forward(
         {
             Ok(CopyPlan::Row(row)) => {
                 schedule_send_offline(tg, &to_handles);
+                forwarded_source_ids.push(message.id());
                 rows.push(row);
             }
             Ok(CopyPlan::Unsupported) => {}
@@ -1305,7 +1349,11 @@ pub async fn cross_account_forward(
         rows.last().map(|r| r.id),
     )
     .await;
-    Ok(ForwardResult { rows, skipped })
+    Ok(ForwardResult {
+        rows,
+        skipped,
+        forwarded_source_ids,
+    })
 }
 
 /// Parses duration in seconds from an MP4 `mvhd` box (clamped to 1.0..=60.0)
@@ -1389,6 +1437,18 @@ fn parse_mp4_duration_secs(path: &std::path::Path) -> f64 {
 /// `chats::message_file`, never trusting arbitrary IPC paths) to a 480x480 square
 /// H.264/AAC video note using system `ffmpeg` on PATH with strict `-protocol_whitelist file`
 /// and a 90-second kill-on-timeout guard.
+fn reject_unc_path(raw: &str) -> Result<(), UiError> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("\\\\?\\unc\\")
+        || lower.starts_with("\\\\.\\unc\\")
+        || lower.starts_with("//")
+        || (lower.starts_with("\\\\") && !lower.starts_with("\\\\?\\"))
+    {
+        return Err(UiError::new("INVALID_PATH", "сетевые пути UNC запрещены"));
+    }
+    Ok(())
+}
+
 pub async fn send_video_as_round(
     tg: &Telegram,
     slot: Option<&str>,
@@ -1409,16 +1469,21 @@ pub async fn send_video_as_round(
         |_| {},
     )
     .await?;
+    // Reject UNC paths and symlinks/reparse points BEFORE canonicalize() so Windows
+    // never initiates an SMB/NTLM handshake to `\\attacker\share` during resolution.
+    reject_unc_path(&resolved_path)?;
+    if std::fs::symlink_metadata(&resolved_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(UiError::new("INVALID_PATH", "символические ссылки запрещены"));
+    }
     let src = std::fs::canonicalize(&resolved_path).map_err(|_| {
         UiError::new("FILE_NOT_FOUND", "исходный видеофайл не найден")
     })?;
     let src_str = src.to_string_lossy();
-    // Reject UNC paths (`\\server\share` or `\\?\UNC\...`) to prevent SMB/NTLM leakage.
-    if src_str.starts_with("\\\\?\\UNC\\")
-        || (src_str.starts_with("\\\\") && !src_str.starts_with("\\\\?\\"))
-    {
-        return Err(UiError::new("INVALID_PATH", "сетевые пути UNC запрещены"));
-    }
+    // Re-check after canonicalize() in case an ancestor junction pointed to a UNC share.
+    reject_unc_path(&src_str)?;
     let meta = std::fs::metadata(&src).map_err(|_| {
         UiError::new("FILE_NOT_FOUND", "исходный видеофайл не найден")
     })?;
@@ -1639,6 +1704,7 @@ async fn copy_resend(
         }
     }
     let mut rows = Vec::new();
+    let mut forwarded_source_ids = Vec::new();
     let mut first_error: Option<UiError> = None;
     for message in source_messages.into_iter().flatten() {
         match copy_resend_one(
@@ -1654,6 +1720,7 @@ async fn copy_resend(
         .await {
             Ok(CopyPlan::Row(row)) => {
                 schedule_send_offline(tg, handles);
+                forwarded_source_ids.push(message.id());
                 rows.push(row);
             }
             // Skipped kinds (polls, service, TTL media with saving off) are
@@ -1686,7 +1753,11 @@ async fn copy_resend(
         rows.last().map(|r| r.id),
     )
     .await;
-    Ok(ForwardResult { rows, skipped })
+    Ok(ForwardResult {
+        rows,
+        skipped,
+        forwarded_source_ids,
+    })
 }
 
 /// Download one source message (or none, for text) via `from_handles` and
@@ -2309,6 +2380,27 @@ pub struct Contact {
     pub title: String,
     pub photo_id: Option<String>,
     pub presence: Option<cache::Presence>,
+    /// Phone number when Telegram exposes it on the contact (#023).
+    pub phone: Option<String>,
+    /// Primary username (or first active alias) when present (#023).
+    pub username: Option<String>,
+}
+
+fn extract_user_username(user: &tl::types::User) -> Option<String> {
+    user.username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            user.usernames.as_ref().and_then(|list| {
+                list.iter().find_map(|item| {
+                    let tl::enums::Username::Username(un) = item;
+                    let trimmed = un.username.trim();
+                    (un.active && !trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+            })
+        })
 }
 
 /// The user's contacts, online ones first, then by name. Their peers are
@@ -2354,11 +2446,20 @@ pub async fn contacts(tg: &Telegram, slot: Option<&str>) -> Result<Vec<Contact>,
                 _ => None,
             };
             let presence = user.status.as_ref().map(chats::presence);
+            let phone = user
+                .phone
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned);
+            let username = extract_user_username(&user);
             Some(Contact {
                 id,
                 title,
                 photo_id,
                 presence,
+                phone,
+                username,
             })
         })
         .collect();
@@ -2871,9 +2972,27 @@ pub fn staging_path(slot: &str, token: &str) -> Result<std::path::PathBuf, UiErr
 
 /// Appends one chunk to a staged upload, returning the accumulated size. The
 /// window sends chunks sequentially, so a plain append is race-free per token.
+fn staging_lock_for(slot: &str, token: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() > 256 {
+        guard.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+    }
+    std::sync::Arc::clone(
+        guard
+            .entry((slot.to_owned(), token.to_owned()))
+            .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(()))),
+    )
+}
+
 pub fn stage_chunk(slot: &str, token: &str, bytes: &[u8], offset: u64) -> Result<u64, UiError> {
     use std::io::Write;
     let path = staging_path(slot, token)?;
+    let lock = staging_lock_for(slot, token);
+    let _stage_guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     // checked_add: a crafted x-offset header must not wrap past the cap.
     offset
         .checked_add(bytes.len() as u64)
@@ -3070,6 +3189,12 @@ async fn upload_file_inner(
     let size = source.size();
     let boost = tg.settings.get().download_boost;
     let uploaded = upload_source(&handles, name, token, source, boost).await?;
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new(
+            "ACCOUNT_GONE",
+            "account slot changed during file upload",
+        ));
+    }
     let key = crate::tg::upload_key(&handles.slot, token);
     {
         let mut waiting = tg
@@ -3311,6 +3436,19 @@ pub(crate) async fn resend_staged_album(
     let (caption, entities) = crate::markup::parse(caption.trim());
     if caption.encode_utf16().count() > 1024 {
         return Err(UiError::new("CAPTION_TOO_LONG", "the caption is too long"));
+    }
+    if !(2..=10).contains(&files.len()) {
+        return Err(UiError::new(
+            "BAD_REQUEST",
+            "albums must contain between 2 and 10 files",
+        ));
+    }
+    let mut seen_tokens = std::collections::HashSet::with_capacity(files.len());
+    if files
+        .iter()
+        .any(|f| f.item.token.is_empty() || !seen_tokens.insert(f.item.token.as_str()))
+    {
+        return Err(UiError::new("BAD_REQUEST", "invalid album item tokens"));
     }
     let mut seen = std::collections::HashSet::new();
     if files.len() != random_ids.len()
@@ -5200,13 +5338,18 @@ mod tests {
             last_reply_to_id: None,
             last_reply_sender_id: None,
             unread: 0,
+            unread_mark: false,
             pinned: false,
+            server_pinned: false,
+            server_pin_order: 0,
             local_pin_order: 0,
             archived: false,
             photo_id: None,
             read_outbox: 0,
+            read_inbox_max_id: 0,
             unread_reactions: 0,
             muted: false,
+            mute_until: 0,
             contact: false,
             bot: false,
             presence: None,
@@ -5289,5 +5432,42 @@ mod tests {
             grammers_session::types::PeerKind::Channel,
             &rpc("FLOOD_WAIT")
         ));
+    }
+
+    #[test]
+    fn reject_unc_path_blocks_smb_paths_before_fs_access() {
+        for bad in [
+            r"\\attacker\share\video.mp4",
+            r"\\?\UNC\attacker\share\video.mp4",
+            r"\\?\UnC\attacker\share\video.mp4",
+            r"\\.\UNC\attacker\share\video.mp4",
+            r"\\?\unc\attacker\share\video.mp4",
+            "//attacker/share/video.mp4",
+        ] {
+            assert_eq!(
+                super::reject_unc_path(bad).unwrap_err().code,
+                "INVALID_PATH",
+                "expected UNC rejection for {bad}"
+            );
+        }
+        assert!(super::reject_unc_path(r"C:\Users\Me\cache\clip.mp4").is_ok());
+        assert!(super::reject_unc_path(r"\\?\C:\Users\Me\cache\clip.mp4").is_ok());
+    }
+
+    #[test]
+    fn stage_chunk_serializes_and_rejects_duplicate_offset() {
+        let slot = format!("stage-lock-{}", std::process::id());
+        let token = "tok_dup_1";
+        super::discard_staged(&slot, token);
+        assert_eq!(super::stage_chunk(&slot, token, b"hello", 0).unwrap(), 5);
+        assert_eq!(
+            super::stage_chunk(&slot, token, b"world", 5).unwrap(),
+            10
+        );
+        assert_eq!(
+            super::stage_chunk(&slot, token, b"again", 5).unwrap_err().code,
+            "STAGING_OFFSET"
+        );
+        super::discard_staged(&slot, token);
     }
 }

@@ -211,7 +211,15 @@ export type Contact = {
 /**
  * Also the ID of the private chat with them.
  */
-id: number, title: string, photoId: string | null, presence: Presence | null, };
+id: number, title: string, photoId: string | null, presence: Presence | null,
+/**
+ * Phone number when Telegram exposes it on the contact (#023).
+ */
+phone: string | null,
+/**
+ * Primary username (or first active alias) when present (#023).
+ */
+username: string | null, };
 
 export type DialogPage = { dialogs: Array<DialogRow>,
 /**
@@ -240,7 +248,21 @@ lastId: number,
 /**
  * Origin for account-side preview visibility. Older caches may lack it.
  */
-lastSenderId?: number, lastReplySenderId?: number, unread: number, pinned: boolean,
+lastSenderId?: number, lastReplySenderId?: number, unread: number,
+/**
+ * Manual "mark as unread" badge synced from Telegram (`Dialog.unread_mark` / `UpdateDialogUnreadMark`).
+ */
+unreadMark?: boolean, pinned: boolean,
+/**
+ * True when this dialog is pinned on Telegram's server (kept separately from `local_pin_order`
+ * so unlimited-pins mode shows both server and local pins and unpins by source).
+ */
+serverPinned?: boolean,
+/**
+ * Telegram server pin rank (ascending; lower = closer to top). Kept separate
+ * from `local_pin_order` so server pins stay in Telegram order in unlimited mode (#011).
+ */
+serverPinOrder?: number,
 /**
  * Device-only pin order (unlimitedPins mode): 0 = not locally pinned.
  * The newest pin carries the highest number; the pinned block sorts
@@ -327,6 +349,8 @@ export type ForumPinsPage = { rows: Array<MessageRow>, total: number, nextBefore
 
 export type ForumSearchHit = { message: MessageRow, topicId: number, };
 
+export type ForumSearchPage = { hits: Array<ForumSearchHit>, total: number, nextBeforeId: number | null, };
+
 export type ForumTopic = { id: number, title: string, iconColor: number, iconEmojiId: string | null, topMessageId: number, lastDate: number, readInboxMaxId: number, readOutboxMaxId: number, unread: number, pinned: boolean, closed: boolean, hidden: boolean, preview: string, };
 
 export type ForumTopicsPage = { topics: Array<ForumTopic>, deletedIds: Array<number>, next: ForumCursor | null, };
@@ -339,7 +363,7 @@ export type ForumTopicsPage = { topics: Array<ForumTopic>, deletedIds: Array<num
  * reports `skipped = 0`; its echo may legitimately be empty or short without
  * meaning anything was skipped.
  */
-export type ForwardResult = { rows: Array<MessageRow>, skipped: number, };
+export type ForwardResult = { rows: Array<MessageRow>, skipped: number, forwardedSourceIds: Array<number>, };
 
 /**
  * A chat found by its public @username.
@@ -399,6 +423,8 @@ export type MessageDetailsExport = { schemaVersion: number, peerId: string, mess
 export type MessageMediaDetailsExport = { mimeType: string | null, width: number | null, height: number | null, durationSeconds: number | null, sizeBytes: number | null, codec: string | null, bitrate: number | null, stickerSetId: string | null, dcId: number | null, };
 
 export type MessageReactionEntry = { peerId: number, name: string, photoId: string | null, emoji: string, date: number, };
+
+export type MessageReactionsPage = { entries: Array<MessageReactionEntry>, total: number, nextOffset: string | null, };
 
 export type MessageRow = { id: number, peerId: number, senderId: number | null, senderName: string, date: number, text: string,
 /**
@@ -638,6 +664,8 @@ export type ReadReceipt = { maxId: number, at: number, };
 
 export type RefreshLocalChannelsResult = { refreshed: number, newMessages: number, floodWaitSec: number | null, };
 
+export type RepliesPage = { rows: Array<MessageRow>, total: number, nextOffsetId: number | null, hasMore: boolean, };
+
 /**
  * One archived version of a message, as it was BEFORE an edit (AyuMode
  * edit history). `date` is the message's own date at that version;
@@ -678,7 +706,15 @@ export type TelegramPeerWarnings = { scam: boolean, fake: boolean, };
 
 export type TextFilePreview = { text: string, truncated: boolean, totalBytes: number, ext: string, };
 
-export type TgWsProxyStats = { activeTunnels: number, wsConnections: number, tcpFallbacks: number, bytesUp: number, bytesDown: number, lastDc: number, lastError: string, };
+export type TgWsProxyStats = { activeTunnels: number, wsConnections: number, tcpFallbacks: number, bytesUp: number, bytesDown: number, lastDc: number, lastError: string,
+/**
+ * Last successful route label (e.g. "WSS DNS", "WSS fallback IP", "WSS fronting", "Direct TCP").
+ */
+lastRoute?: string,
+/**
+ * Multi-DC diagnostic summary populated by `net_check_tg_ws_proxy` (#038).
+ */
+probeSummary?: string, };
 
 export type TranslatedMessage = { text: string, entities: Array<Entity>, provider: string, targetLang: string, fromCache: boolean, };
 
@@ -704,7 +740,11 @@ peer: PeerSummary, topicId?: number,
 /**
  * Local visibility projection. The full message still goes to history.
  */
-hiddenByBlockList?: boolean, } | { "type": "edited", message: MessageRow, } | { "type": "blockedPeers", peers: Array<number>, revision: number, ready: boolean, } | { "type": "ephemeralMessage", message: EphemeralChatMessage, edited: boolean, } | { "type": "ephemeralMessagesDeleted", peerId: number, ids: Array<number>, } | { "type": "forumTopicsChanged", peerId: number, topicIds: Array<number>, } | { "type": "deleted", peerId: number | null, ids: Array<number>, } | { "type": "connection", online: boolean, } | { "type": "outgoingQueue", peerId: number, messages: Array<MessageRow>, topicId: number | null, } | { "type": "readOutbox", peerId: number, maxId: number, source: ReadOutboxSource, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, topicId?: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "dialogPinned", peerId: number, pinned: boolean, } | { "type": "pinnedDialogs", order: Array<number>, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, } | { "type": "forwards", peerId: number, id: number, forwards: number, };
+hiddenByBlockList?: boolean,
+/**
+ * True when Telegram marked the incoming message as silent (#042).
+ */
+silent?: boolean, } | { "type": "edited", message: MessageRow, } | { "type": "blockedPeers", peers: Array<number>, revision: number, ready: boolean, } | { "type": "ephemeralMessage", message: EphemeralChatMessage, edited: boolean, } | { "type": "ephemeralMessagesDeleted", peerId: number, ids: Array<number>, } | { "type": "forumTopicsChanged", peerId: number, topicIds: Array<number>, } | { "type": "deleted", peerId: number | null, ids: Array<number>, } | { "type": "connection", online: boolean, } | { "type": "outgoingQueue", peerId: number, messages: Array<MessageRow>, topicId: number | null, } | { "type": "readOutbox", peerId: number, maxId: number, source: ReadOutboxSource, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, topicId?: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "dialogPinned", peerId: number, pinned: boolean, } | { "type": "pinnedDialogs", order: Array<number>, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, } | { "type": "forwards", peerId: number, id: number, forwards: number, } | { "type": "resyncRequired" } | { "type": "unreadMark", peerId: number, unreadMark: boolean, } | { "type": "dialogArchived", peerId: number, archived: boolean, } | { "type": "dialogMuted", peerId: number, muted: boolean, } | { "type": "foldersChanged" };
 
 /**
  * One live event, tagged with the account (slot) it belongs to. The window

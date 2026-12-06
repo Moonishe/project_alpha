@@ -96,8 +96,8 @@
 
   .ring-wrap {
     position: relative;
-    width: 26px;
-    height: 26px;
+    width: calc(26px * var(--text-scale, var(--scale, 1)));
+    height: calc(26px * var(--text-scale, var(--scale, 1)));
     flex: none;
     display: flex;
     align-items: center;
@@ -105,6 +105,8 @@
   }
 
   .ring-wrap svg {
+    width: 100%;
+    height: 100%;
     transform: rotate(-90deg);
   }
 

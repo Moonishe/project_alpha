@@ -86,20 +86,20 @@ it("searches General by default, ignores an older search, and opens an unloaded 
     messages: (args[0] as { topicId: number }).topicId === 77 ? [match] : [makeMessage(52, { peerId })],
     nextBeforeId: null,
   }));
-  const pending = deferredInvoke<{ message: ReturnType<typeof makeMessage>; topicId: number }[]>("forum_search");
+  const pending = deferredInvoke<{ hits: { message: ReturnType<typeof makeMessage>; topicId: number }[]; total: number; nextBeforeId: number | null }>("forum_search");
   const view = renderForum();
   await settle();
   await fireEvent.click(view.getByText("Проект"));
   await settle();
   await fireEvent.click(view.getByRole("button", { name: "Поиск в теме" }));
   await fireEvent.input(view.getByRole("searchbox", { name: "Поиск в теме" }), { target: { value: "чертёж" } });
-  await waitFor(() => expect(callsOf("forum_search")[0]?.args[0]).toMatchObject({ slot: "42", peerId, topicId: 1, query: "чертёж" }));
+  await waitFor(() => expect(callsOf("forum_search")[0]?.args[0]).toMatchObject({ slot: "42", peerId, topicId: 1, query: "чертёж", beforeId: null }));
 
-  stubCommand("forum_search", [{ message: match, topicId: 77 }]);
+  stubCommand("forum_search", { hits: [{ message: match, topicId: 77 }], total: 1, nextBeforeId: null });
   await fireEvent.click(view.getByRole("button", { name: "По всему форуму" }));
   const hit = await view.findByRole("button", { name: /Проектный чертёж/ });
-  expect(callsOf("forum_search").at(-1)?.args[0]).toMatchObject({ topicId: null });
-  pending.resolve([{ message: makeMessage(62, { peerId, text: "Устаревший результат" }), topicId: 1 }]);
+  expect(callsOf("forum_search").at(-1)?.args[0]).toMatchObject({ topicId: null, beforeId: null });
+  pending.resolve({ hits: [{ message: makeMessage(62, { peerId, text: "Устаревший результат" }), topicId: 1 }], total: 1, nextBeforeId: null });
   await settle();
   expect(view.queryByText("Устаревший результат")).toBeNull();
   await fireEvent.click(hit);
@@ -112,7 +112,7 @@ it("keeps a manually selected topic when a previous result's topic arrives late"
   const firstTopics = { topics: [topic(1, "Общая"), topic(21, "Задачи")], deletedIds: [], next: null };
   stubCommand("forum_topics", firstTopics);
   stubCommand("forum_topic_history", { messages: [], nextBeforeId: null });
-  stubCommand("forum_search", [{ message: makeMessage(81, { peerId, text: "Чертёж из заметок" }), topicId: 77 }]);
+  stubCommand("forum_search", { hits: [{ message: makeMessage(81, { peerId, text: "Чертёж из заметок" }), topicId: 77 }], total: 1, nextBeforeId: null });
 
   const view = renderForum();
   await settle();

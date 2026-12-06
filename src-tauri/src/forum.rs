@@ -172,6 +172,15 @@ async fn search_topic_rows(
     Ok((hits, total, next))
 }
 
+#[derive(Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ForumSearchPage {
+    pub hits: Vec<ForumSearchHit>,
+    pub total: i32,
+    pub next_before_id: Option<i32>,
+}
+
 #[tauri::command]
 pub async fn forum_search(
     window: tauri::Window,
@@ -180,13 +189,19 @@ pub async fn forum_search(
     peer_id: i64,
     topic_id: Option<i32>,
     query: String,
-) -> Result<Vec<ForumSearchHit>, UiError> {
+    before_id: Option<i32>,
+) -> Result<ForumSearchPage, UiError> {
     crate::commands::ensure_main_window(&window)?;
     let query = query.trim().to_owned();
     if query.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ForumSearchPage {
+            hits: Vec::new(),
+            total: 0,
+            next_before_id: None,
+        });
     }
-    let (hits, _, _) = search_topic_rows(
+    let before_id = before_id.filter(|&id| id > 0);
+    let (hits, total, next_before_id) = search_topic_rows(
         &tg,
         &slot,
         peer_id,
@@ -194,12 +209,16 @@ pub async fn forum_search(
             topic_id,
             query,
             filter: tl::enums::MessagesFilter::InputMessagesFilterEmpty,
-            before_id: None,
+            before_id,
             limit: 50,
         },
     )
     .await?;
-    Ok(hits)
+    Ok(ForumSearchPage {
+        hits,
+        total: total.max(0),
+        next_before_id,
+    })
 }
 
 #[tauri::command]

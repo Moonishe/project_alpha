@@ -112,6 +112,8 @@ function buildRule(raw: string, isAutoSelf: boolean): CompiledKeywordRule | null
   };
 }
 
+const MAX_CUSTOM_RADAR_RULES = 100;
+
 export function compileKeywordRadar(
   rawWords: string,
   selfName?: string | null,
@@ -119,13 +121,15 @@ export function compileKeywordRadar(
 ): CompiledKeywordRadar {
   const rules: CompiledKeywordRule[] = [];
   const seenNorm = new Set<string>();
+  let customCount = 0;
 
   const push = (token: string, isAutoSelf: boolean) => {
-    if (rules.length >= 100) return;
+    if (!isAutoSelf && customCount >= MAX_CUSTOM_RADAR_RULES) return;
     const rule = buildRule(token, isAutoSelf);
     if (!rule || seenNorm.has(rule.norm)) return;
     seenNorm.add(rule.norm);
     rules.push(rule);
+    if (!isAutoSelf) customCount += 1;
   };
 
   for (const part of rawWords.split(/[\n\r,;]+/)) {

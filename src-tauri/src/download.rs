@@ -33,6 +33,74 @@ const ARCHIVE_AUTO_DOWNLOAD_EXTS: &[&str] = &[
     "lzh", "apk",
 ];
 
+const DANGEROUS_AUTO_DOWNLOAD_MIMES: &[&str] = &[
+    "application/x-msdownload",
+    "application/x-dosexec",
+    "application/x-msdos-program",
+    "application/vnd.microsoft.portable-executable",
+    "application/x-msi",
+    "application/x-ms-shortcut",
+    "application/x-executable",
+    "application/x-sh",
+    "application/x-shellscript",
+    "text/x-shellscript",
+    "application/x-bat",
+    "application/x-csh",
+    "application/x-powershell",
+    "application/javascript",
+    "text/javascript",
+    "application/x-javascript",
+    "application/java-archive",
+    "application/hta",
+    "application/x-ms-hta",
+    "application/x-vbs",
+    "text/vbscript",
+];
+
+const ARCHIVE_AUTO_DOWNLOAD_MIMES: &[&str] = &[
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/x-7z-compressed",
+    "application/x-rar-compressed",
+    "application/vnd.rar",
+    "application/x-tar",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-bzip2",
+    "application/x-xz",
+    "application/zstd",
+    "application/x-iso9660-image",
+    "application/vnd.ms-cab-compressed",
+    "application/vnd.android.package-archive",
+];
+
+/// Returns `true` when an automatic/background download of `file_name` (or its
+/// declared `mime_type`) should be blocked by the dangerous-file or archive guard.
+pub(crate) fn is_auto_download_blocked_with_mime(
+    file_name: &str,
+    mime_type: Option<&str>,
+    block_dangerous: bool,
+    block_archives: bool,
+) -> bool {
+    if is_auto_download_blocked(file_name, block_dangerous, block_archives) {
+        return true;
+    }
+    let Some(raw_mime) = mime_type else {
+        return false;
+    };
+    let mime = raw_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.is_empty() {
+        return false;
+    }
+    (block_dangerous && DANGEROUS_AUTO_DOWNLOAD_MIMES.contains(&mime.as_str()))
+        || (block_archives && ARCHIVE_AUTO_DOWNLOAD_MIMES.contains(&mime.as_str()))
+}
+
 /// Returns `true` when an automatic/background download of `file_name` should be
 /// blocked by the Windows dangerous-file or archive auto-download guard.
 pub(crate) fn is_auto_download_blocked(
@@ -689,5 +757,45 @@ mod tests {
         assert!(!is_auto_download_blocked("voice.ogg", true, true));
         assert!(!is_auto_download_blocked("report.pdf", true, true));
         assert!(!is_auto_download_blocked("no_extension", true, true));
+    }
+
+    #[test]
+    fn auto_download_guard_blocks_dangerous_and_archive_mime_types() {
+        assert!(is_auto_download_blocked_with_mime(
+            "innocent_no_ext",
+            Some("application/x-msdownload"),
+            true,
+            false
+        ));
+        assert!(is_auto_download_blocked_with_mime(
+            "notes.txt",
+            Some("text/javascript; charset=utf-8"),
+            true,
+            false
+        ));
+        assert!(!is_auto_download_blocked_with_mime(
+            "innocent_no_ext",
+            Some("application/x-msdownload"),
+            false,
+            false
+        ));
+        assert!(!is_auto_download_blocked_with_mime(
+            "archive_no_ext",
+            Some("application/zip"),
+            true,
+            false
+        ));
+        assert!(is_auto_download_blocked_with_mime(
+            "archive_no_ext",
+            Some("application/zip"),
+            true,
+            true
+        ));
+        assert!(!is_auto_download_blocked_with_mime(
+            "photo.jpg",
+            Some("image/jpeg"),
+            true,
+            true
+        ));
     }
 }

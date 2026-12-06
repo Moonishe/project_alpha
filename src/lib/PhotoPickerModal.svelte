@@ -77,6 +77,7 @@
   const MAX_THUMB_CONCURRENCY = 2;
   const MAX_THUMB_CACHE = 64;
   const MAX_SUBMIT_CONCURRENCY = 2;
+  const MAX_SUBMIT_BATCH_BYTES = 128 * 1024 * 1024;
   const EAGER_THUMB_COUNT = 12;
 
   let box = $state<HTMLDivElement>();
@@ -265,16 +266,18 @@
   }
 
   function resolveFolderPaths(folderList: LocalMediaFolder[], folderId: string): string[] {
-    if (folderId === "all") {
-      const defaults = folderList.filter((f) => f.kind !== "custom");
-      const target = defaults.length > 0 ? defaults : folderList;
-      return target.map((f) => f.path);
+    if (folderId !== "all") {
+      const found = folderList.find((f) => f.id === folderId);
+      if (found) return [found.path];
     }
-    const found = folderList.find((f) => f.id === folderId);
-    if (found) return [found.path];
-    const defaults = folderList.filter((f) => f.kind !== "custom");
-    const target = defaults.length > 0 ? defaults : folderList;
-    return target.map((f) => f.path);
+    const seen = new Set<string>();
+    const paths: string[] = [];
+    for (const folder of folderList) {
+      if (!folder.path || seen.has(folder.path)) continue;
+      seen.add(folder.path);
+      paths.push(folder.path);
+    }
+    return paths;
   }
 
   async function loadMedia() {
@@ -301,14 +304,19 @@
     try {
       const result = await api.listLocalMedia(paths, mediaFilter);
       if (unmounted || gen !== loadGen) return;
-      items = result;
+      const seenItemPaths = new Set<string>();
+      const uniqueItems: LocalMediaItem[] = [];
       for (const item of result) {
+        if (seenItemPaths.has(item.path)) continue;
+        seenItemPaths.add(item.path);
+        uniqueItems.push(item);
         knownItems.set(item.path, item);
       }
+      items = uniqueItems;
       loading = false;
       await tick();
       if (unmounted || gen !== loadGen) return;
-      setupThumbLoading(result);
+      setupThumbLoading(uniqueItems);
     } catch (err) {
       if (unmounted || gen !== loadGen) return;
       items = [];
@@ -410,25 +418,49 @@
   async function submitSelection() {
     const targets = [...selectedItems];
     if (targets.length === 0 || submitting) return;
+    const estimatedBytes = targets.reduce((sum, item) => sum + Math.max(0, item.size || 0), 0);
+    if (estimatedBytes > MAX_SUBMIT_BATCH_BYTES) {
+      submitError = `Выбрано слишком много данных (${formatFileSize(estimatedBytes)}). Максимум за один раз — ${formatFileSize(MAX_SUBMIT_BATCH_BYTES)}.`;
+      return;
+    }
     submitting = true;
     submitError = "";
     try {
       const files = new Array<File>(targets.length);
       let cursor = 0;
+      let totalBytes = 0;
+      let hasFailed = false;
+      let failed: unknown = undefined;
       const worker = async () => {
-        while (cursor < targets.length) {
+        while (!unmounted && !hasFailed && cursor < targets.length) {
           const idx = cursor++;
           const item = targets[idx];
-          const buf = await api.readLocalMediaBytes(item.path);
-          files[idx] = new File([buf], item.name, {
-            type: item.mime || "application/octet-stream",
-            lastModified: item.modifiedMs || Date.now(),
-          });
+          try {
+            const buf = await api.readLocalMediaBytes(item.path);
+            if (unmounted || hasFailed) return;
+            totalBytes += buf.byteLength;
+            if (totalBytes > MAX_SUBMIT_BATCH_BYTES) {
+              hasFailed = true;
+              failed = new Error(
+                `Выбрано слишком много данных (>${formatFileSize(MAX_SUBMIT_BATCH_BYTES)}). Уменьшите выборку.`,
+              );
+              return;
+            }
+            files[idx] = new File([buf], item.name, {
+              type: item.mime || "application/octet-stream",
+              lastModified: item.modifiedMs || Date.now(),
+            });
+          } catch (err) {
+            hasFailed = true;
+            failed = err;
+            return;
+          }
         }
       };
       const workerCount = Math.min(MAX_SUBMIT_CONCURRENCY, targets.length);
       await Promise.all(Array.from({ length: workerCount }, () => worker()));
       if (unmounted) return;
+      if (hasFailed) throw failed ?? new Error("Не удалось прочитать выбранные файлы");
       onpick(files);
     } catch (err) {
       if (unmounted) return;
@@ -1005,10 +1037,12 @@
 
   .pp-folder-remove {
     flex: none;
-    width: 22px;
-    height: 24px;
+    width: 26px;
+    height: 26px;
+    min-width: 26px;
+    min-height: 26px;
     padding: 0;
-    margin-right: 3px;
+    margin-right: 1px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -1140,6 +1174,11 @@
     border-color: rgb(255 255 255 / 32%);
   }
 
+  .pp-tile:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
   .pp-tile.selected {
     border-color: var(--accent);
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
@@ -1202,7 +1241,7 @@
     border: 1.5px solid rgb(255 255 255 / 82%);
     background: rgb(10 14 22 / 46%);
     color: var(--accent-text, #fff);
-    font-size: 11px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
     line-height: 19px;
     text-align: center;
@@ -1232,7 +1271,7 @@
     background: rgb(10 14 22 / 78%);
     color: #f4f7fb;
     border: 1px solid rgb(255 255 255 / 16%);
-    font-size: 10.5px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     line-height: 1.2;
     font-variant-numeric: tabular-nums;
@@ -1344,6 +1383,10 @@
   :global(:root[data-theme="light"]) .pp-tile {
     border-color: rgb(15 23 42 / 12%);
     background: rgb(241 245 249 / 92%);
+  }
+
+  :global(:root[data-theme="light"]) .pp-tile:hover {
+    border-color: rgb(15 23 42 / 34%);
   }
 
   :global(:root[data-theme="light"]) .pp-tile.selected {

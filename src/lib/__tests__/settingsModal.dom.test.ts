@@ -550,6 +550,15 @@ describe("SettingsModal", () => {
       await settle();
 
       const phoneBtn = document.querySelector<HTMLButtonElement>("button.account-phone-btn")!;
+      // Default hidePhoneMode="off" must not blur and copies on first click (#047).
+      expect(phoneBtn.classList.contains("blurred")).toBe(false);
+      await fireEvent.click(phoneBtn);
+      await settle();
+      expect(writeText).toHaveBeenCalledWith("+70000000000");
+
+      writeText.mockClear();
+      settings.hidePhoneMode = "spoiler";
+      await settle();
       expect(phoneBtn.classList.contains("blurred")).toBe(true);
       await fireEvent.click(phoneBtn);
       await settle();
@@ -570,6 +579,7 @@ describe("SettingsModal", () => {
       settings.iconPack = "default";
       settings.iconTint = "adaptive";
       settings.theLookerEnabled = true;
+      settings.hidePhoneMode = "off";
       if (prevClipboard) {
         Object.defineProperty(navigator, "clipboard", prevClipboard);
       }

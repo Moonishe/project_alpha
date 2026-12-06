@@ -56,6 +56,7 @@
     onmarkread,
     oninfo,
     onpin,
+    onpinfolder,
     onunread,
     onarchive,
     onmute,
@@ -86,6 +87,7 @@
     onheaderHoldUnlock,
   }: {
     onpin: (dialog: Dialog) => void;
+    onpinfolder?: (folderId: number, dialog: Dialog, pinned: boolean) => void;
     onunread: (dialog: Dialog) => void;
     onarchive: (dialog: Dialog) => void;
     onmute: (dialog: Dialog) => void;
@@ -348,7 +350,7 @@
     const trackUnread = folders.length > 0;
     for (const d of dialogs) {
       if (d.archived) archivedCount += 1;
-      if (trackUnread && d.unread > 0 && (settings.countMutedInFolders || !d.muted)) unreadDialogs.push(d);
+      if (trackUnread && (d.unread > 0 || d.unreadMark) && (settings.countMutedInFolders || !d.muted)) unreadDialogs.push(d);
     }
     return { archivedCount, unreadDialogs };
   });
@@ -1163,34 +1165,30 @@
       }
       return merged;
     }
-    let baseList: Dialog[];
     if (activeFolderMatcher && !showArchive) {
+      // #016: Inside a folder, ALWAYS use the folder's own pinnedPeers order (never
+      // global localPinOrder or global dialog.pinned), and apply manualOrder only to
+      // the remaining non-folder-pinned rows so global pins never outrank folder pins.
       const matched = dialogs.filter(activeFolderMatcher);
-      const pinnedPeers = folder?.pinnedPeers;
-      if (!pinnedPeers || pinnedPeers.length === 0) {
-        baseList = matched;
-      } else {
-        const pinRank = new Map(pinnedPeers.map((id, i) => [id, i]));
-        const pinned: Dialog[] = [];
-        const rest: Dialog[] = [];
-        for (const d of matched) {
-          if (pinRank.has(d.id)) pinned.push(d);
-          else rest.push(d);
-        }
-        if (unlimitedPins) {
-          pinned.sort((a, b) => (b.localPinOrder ?? 0) - (a.localPinOrder ?? 0));
-        } else {
-          pinned.sort((a, b) => (pinRank.get(a.id) ?? 0) - (pinRank.get(b.id) ?? 0));
-        }
-        baseList = [...pinned, ...rest];
+      const pinnedPeers = folder?.pinnedPeers ?? [];
+      if (pinnedPeers.length === 0) {
+        return manualOrder.length > 0 ? applyChatOrder(matched, manualOrder) : matched;
       }
-    } else {
-      baseList = dialogs.filter((dialog) => dialog.archived === showArchive);
+      const pinRank = new Map(pinnedPeers.map((id, i) => [id, i]));
+      const pinned: Dialog[] = [];
+      const rest: Dialog[] = [];
+      for (const d of matched) {
+        if (pinRank.has(d.id)) pinned.push(d);
+        else rest.push(d);
+      }
+      pinned.sort((a, b) => (pinRank.get(a.id) ?? 0) - (pinRank.get(b.id) ?? 0));
+      return [...pinned, ...(manualOrder.length > 0 ? applyChatOrder(rest, manualOrder) : rest)];
     }
+    const baseList = dialogs.filter((dialog) => dialog.archived === showArchive);
     if (!showArchive && manualOrder.length > 0) {
       const pinnedRows = baseList.filter((d) => d.pinned);
       const unpinnedRows = baseList.filter((d) => !d.pinned);
-      return [...applyChatOrder(pinnedRows, manualOrder), ...applyChatOrder(unpinnedRows, manualOrder)];
+      return [...pinnedRows, ...applyChatOrder(unpinnedRows, manualOrder)];
     }
     return baseList;
   });
@@ -1526,6 +1524,55 @@
     openMenu(event, items, null);
   }
 
+  function onMorePointerDown(event: PointerEvent) {
+    holdFired = false;
+    startHeaderHold(event);
+  }
+
+  function openHeaderMenu(event: MouseEvent) {
+    const items: Array<{ label: string; icon: string; action: () => void }> = [];
+    if (onquickToggleGhost) {
+      items.push({
+        label: ghostModeActive ? "Выключить Ghost Мод" : "Ghost Мод",
+        icon: "ghost",
+        action: () => onquickToggleGhost?.(),
+      });
+    }
+    if (settings.localChannelsBarButton && onopenlocalchannels) {
+      items.push({
+        label:
+          localChannelsUnread > 0
+            ? `Локальные каналы (${formatCount(localChannelsUnread)})`
+            : "Локальные каналы",
+        icon: "broadcast",
+        action: () => onopenlocalchannels?.(),
+      });
+    }
+    if (archivedCount > 0 && !showArchive) {
+      items.push({
+        label: `Архив (${formatCount(archivedCount)})`,
+        icon: "archive",
+        action: () => (showArchive = true),
+      });
+    }
+    if (onmanagefolders) {
+      items.push({
+        label: "Управление папками",
+        icon: "folder",
+        action: () => onmanagefolders?.(),
+      });
+    }
+    if (items.length > 0) openMenu(event, items, null);
+  }
+
+  function onHeaderMoreClick(event: MouseEvent) {
+    if (event.detail > 0 && holdFired) {
+      holdFired = false;
+      return;
+    }
+    openHeaderMenu(event);
+  }
+
   $effect(() => {
     visibleDialogs = shown;
     onvisiblechange?.(shown);
@@ -1555,14 +1602,28 @@
   function menuFor(event: MouseEvent, dialog: Dialog) {
     const capturedSlot = slot;
     const capturedFolderId = activeFolderId;
+    const capturedFolder = folder && !showArchive ? folder : null;
+    const pinnedInScope = capturedFolder
+      ? (capturedFolder.pinnedPeers?.includes(dialog.id) ?? false)
+      : dialog.pinned;
     openMenu(event, [
       { label: "Открыть", icon: "open", action: () => onopen(dialog) },
       {
-        label: dialog.pinned ? "Открепить" : "Закрепить",
-        icon: dialog.pinned ? "unpin" : "pin",
-        action: () => onpin(dialog),
+        // #015: Folder view pins/unpins inside that folder instead of mutating global account pins.
+        label: capturedFolder
+          ? pinnedInScope
+            ? "Открепить из папки"
+            : "Закрепить в папке"
+          : pinnedInScope
+            ? "Открепить"
+            : "Закрепить",
+        icon: pinnedInScope ? "unpin" : "pin",
+        action: () =>
+          capturedFolder && onpinfolder
+            ? onpinfolder(capturedFolder.id, dialog, !pinnedInScope)
+            : onpin(dialog),
       },
-      dialog.unread > 0
+      dialog.unread > 0 || dialog.unreadMark
         ? { label: "Отметить как прочитанное", icon: "read", action: () => onmarkread(dialog) }
         : { label: "Отметить как непрочитанное", icon: "unread", action: () => onunread(dialog) },
       {
@@ -1725,8 +1786,12 @@
         {slot}
       />
       {#if isOnline(dialog.presence, now)}<span class="online"></span>{/if}
-      {#if compact && !compactSearchOpen && dialog.unread > 0}
-        <span class="unread badge">{dialog.unread > 99 ? "99+" : dialog.unread}</span>
+      {#if compact && !compactSearchOpen && (dialog.unread > 0 || dialog.unreadMark)}
+        {#if dialog.unread > 0}
+          <span class="unread badge">{dialog.unread > 99 ? "99+" : dialog.unread}</span>
+        {:else}
+          <span class="unread badge unread-dot" aria-label="Не прочитано"></span>
+        {/if}
       {/if}
     </span>
     <span class="body" aria-hidden={compact && !compactSearchOpen}>
@@ -1779,6 +1844,8 @@
         {/if}
         {#if dialog.unread > 0}
           <span class="unread" class:quiet={dialog.muted}>{dialog.unread > 999 ? "999+" : dialog.unread}</span>
+        {:else if dialog.unreadMark}
+          <span class="unread unread-dot" class:quiet={dialog.muted} aria-label="Не прочитано"></span>
         {/if}
       </span>
     </span>
@@ -1806,7 +1873,7 @@
   style:--effective-row-height="{rowHeight}px"
   bind:this={paneEl}
 >
-  <header>
+  <header class:compact>
     {#if compact && compactSearchOpen}
       <div class="compact-search glass-panel-static">
         <input
@@ -1865,6 +1932,7 @@
             class:filtered={activeFolderId !== 0}
             use:squish={{ dragPull: true, scale: 0.94 }}
             onclick={openCompactFolderMenu}
+            aria-haspopup="menu"
             aria-label="Папки чатов"
             title="Папки чатов"
           >
@@ -1896,8 +1964,12 @@
             }
           }}
           aria-pressed={ghostModeActive}
-          aria-label="Ghost Мод (удерживайте 3 сек или Shift+Enter для скрытых аккаунтов)"
-          title="Клик: Ghost Мод · Удержание 3с или Shift+Enter: скрытые аккаунты"
+          aria-label={securityStatus?.revealed
+            ? "Ghost Мод (удерживайте 3 сек или Shift+Enter для скрытых аккаунтов)"
+            : "Ghost Мод"}
+          title={securityStatus?.revealed
+            ? "Клик: Ghost Мод · Удержание 3с или Shift+Enter: скрытые аккаунты"
+            : "Ghost Мод"}
         >
           <Icon name="ghost" size={18} strokeWidth={1.9} />
         </button>
@@ -1921,14 +1993,62 @@
           {/if}
         </button>
       {/if}
+      {#if !compact && (onquickToggleGhost || onheaderHoldUnlock || (settings.localChannelsBarButton && onopenlocalchannels) || onmanagefolders || (archivedCount > 0 && !showArchive))}
+        <button
+          type="button"
+          class="icon header-more-btn"
+          data-skip-hold-desc="true"
+          class:active={ghostModeActive}
+          class:holding={headerHolding}
+          class:revealed={Boolean(securityStatus?.revealed)}
+          use:squish={{ dragPull: true, scale: 0.94 }}
+          onpointerdown={onMorePointerDown}
+          onpointerup={() => cancelHeaderHold(false)}
+          onpointerleave={() => cancelHeaderHold(true)}
+          onpointercancel={() => cancelHeaderHold(true)}
+          onclick={onHeaderMoreClick}
+          onkeydown={(event) => {
+            if (event.shiftKey && event.key === "Enter" && onheaderHoldUnlock) {
+              event.preventDefault();
+              onheaderHoldUnlock();
+            }
+          }}
+          aria-haspopup="menu"
+          aria-label="Ещё"
+          title="Ещё"
+        >
+          <span class="more-glyph" aria-hidden="true">⋯</span>
+          {#if (onquickToggleGhost && ghostModeActive) || (settings.localChannelsBarButton && onopenlocalchannels && localChannelsUnread > 0)}
+            <span class="header-more-dot" aria-hidden="true"></span>
+          {/if}
+        </button>
+      {/if}
     {/if}
   </header>
 
-  {#if !query.trim() && settings.showBirthdaysPill}
-    <div class="collapse-chrome" class:collapsed={compact}>
-      <div class="collapse-chrome-inner">
-        <BirthdaysPill {slot} onopenchat={(id) => onopenchat?.(id)} />
-      </div>
+  {#if !query.trim() && ((archivedCount > 0 && !showArchive) || (settings.showBirthdaysPill && (!compact || compactSearchOpen)))}
+    <div class="quick-chips" class:compact-mode={compact && !compactSearchOpen}>
+      {#if archivedCount > 0 && !showArchive}
+        <button
+          type="button"
+          class="archive quick-chip"
+          class:icon-only={compact && !compactSearchOpen}
+          title={compact ? "Архив" : `Архив · ${formatCount(archivedCount)} ${chatsWord(archivedCount)}`}
+          aria-label={`Архив (${formatCount(archivedCount)})`}
+          onclick={() => (showArchive = true)}
+        >
+          <span class="archive-icon" aria-hidden="true">
+            <Icon name="archive" size={compact && !compactSearchOpen ? 18 : 14} filled />
+          </span>
+          <span class="body" aria-hidden={compact && !compactSearchOpen}>
+            <span class="title">Архив</span>
+            <span class="preview">{formatCount(archivedCount)} {chatsWord(archivedCount)}</span>
+          </span>
+        </button>
+      {/if}
+      {#if settings.showBirthdaysPill && (!compact || compactSearchOpen)}
+        <BirthdaysPill {slot} compactChip onopenchat={(id) => onopenchat?.(id)} />
+      {/if}
     </div>
   {/if}
 
@@ -2130,18 +2250,6 @@
     {/if}
 
     <div class="pane-main">
-      {#if archivedCount > 0 && !showArchive && !query.trim()}
-        <button class="archive" title={compact ? "Архив" : undefined} onclick={() => (showArchive = true)}>
-          <span class="archive-icon" aria-hidden="true">
-            <Icon name="archive" size={22} filled />
-          </span>
-          <span class="body" aria-hidden={compact && !compactSearchOpen}>
-            <span class="title">Архив</span>
-            <span class="preview">{formatCount(archivedCount)} {chatsWord(archivedCount)}</span>
-          </span>
-        </button>
-      {/if}
-
       <div class="list">
         {#if query.trim()}
           <div class="results">
@@ -2223,13 +2331,11 @@
               </div>
             {:else if searchStatus === "empty"}
               <p class="dim placeholder">Ничего не найдено</p>
-            {:else if searchStatus === "idle" && query.trim()}
-              <p class="dim placeholder">Введите ещё хотя бы один символ</p>
             {/if}
           </div>
         {:else if shown.length === 0}
           <p class="dim placeholder">
-            {query.trim() ? "Ничего не найдено" : loading ? "Загрузка чатов…" : "Чатов нет"}
+            {loading ? "Загрузка чатов…" : "Чатов нет"}
           </p>
         {:else}
           {#key `${slot ?? "account-remount"}:${activeFolderId}:${showArchive}`}
@@ -2308,9 +2414,11 @@
     flex: none;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     min-height: 52px;
-    padding: 8px 12px;
+    padding: 8px 10px;
+    container-type: inline-size;
+    container-name: dialog-header;
     transition:
       padding 260ms cubic-bezier(0.22, 1, 0.36, 1),
       gap 260ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -2333,24 +2441,17 @@
       height 240ms cubic-bezier(0.22, 1, 0.36, 1),
       background 150ms ease,
       border-color 150ms ease,
-      color 150ms ease,
-      box-shadow 150ms ease;
+      color 150ms ease;
   }
 
   .icon:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(var(--glass-rgb, 16 22 34) / 72%));
-    border-color: rgb(255 255 255 / 16%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%);
+    background: var(--hover-quiet, var(--bg-hover));
     color: var(--text);
   }
 
-  :global(:root[data-theme="light"]) .icon:hover {
-    background: rgb(255 255 255 / 84%);
-    border-color: rgb(15 23 42 / 12%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 8px rgb(15 23 42 / 8%);
-    color: var(--text);
+  .icon:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .search {
@@ -2358,20 +2459,11 @@
     min-width: 0;
     height: 36px;
     padding: 0 14px;
-    border: 1px solid rgb(255 255 255 / 12%);
+    border: 1px solid var(--border, rgb(255 255 255 / 12%));
     border-radius: var(--radius-pill, 9999px);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 78%, rgb(var(--glass-rgb, 16 22 34) / 68%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    background: var(--bg-input);
     color: var(--text);
-    transition: border-color 150ms ease, box-shadow 150ms ease;
-  }
-
-  :global(:root[data-theme="light"]) .search {
-    background: rgb(255 255 255 / 76%);
-    border-color: rgb(15 23 42 / 12%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+    transition: border-color 150ms ease;
   }
 
   .search:focus {
@@ -2386,35 +2478,167 @@
     gap: 6px;
     height: 36px;
     padding: 0 10px;
-    border: 1px solid rgb(255 255 255 / 12%);
+    border: 1px solid var(--border, rgb(255 255 255 / 12%));
     border-radius: var(--radius-pill, 9999px);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 76%, rgb(var(--glass-rgb, 16 22 34) / 68%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    background: var(--bg-input);
     color: var(--text);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     cursor: pointer;
-    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+    transition: background 150ms ease, border-color 150ms ease;
   }
 
   .local-channels-btn:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(var(--glass-rgb, 16 22 34) / 72%));
-    border-color: color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 20%));
+    background: var(--hover-quiet, var(--bg-hover));
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border, rgb(255 255 255 / 20%)));
   }
 
-  :global(:root[data-theme="light"]) .local-channels-btn {
-    background: rgb(255 255 255 / 76%);
-    border-color: rgb(15 23 42 / 12%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 6px rgb(15 23 42 / 6%);
+  .header-more-btn {
+    position: relative;
   }
 
-  :global(:root[data-theme="light"]) .local-channels-btn:hover {
-    background: rgb(255 255 255 / 92%);
-    border-color: color-mix(in srgb, var(--accent) 44%, rgb(15 23 42 / 14%));
+  .more-glyph {
+    font-size: 20px;
+    line-height: 1;
+    transform: translateY(-1px);
+  }
+
+  .header-more-dot {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 2px var(--bg, transparent);
+    pointer-events: none;
+  }
+
+  @container dialog-header (max-width: 419.98px) {
+    header:not(.compact) .ghost-header-btn,
+    header:not(.compact) .local-channels-btn {
+      display: none;
+    }
+  }
+
+  @container dialog-header (min-width: 420px) {
+    .header-more-dot {
+      display: none;
+    }
+  }
+
+  .quick-chips {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 10px 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .quick-chips:not(:has(*)) {
+    display: none;
+    padding: 0;
+  }
+
+  .quick-chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  .quick-chips.compact-mode {
+    justify-content: safe center;
+    padding: 2px 6px 6px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    header,
+    .icon,
+    .quick-chips .archive {
+      transition: none;
+    }
+  }
+
+  .quick-chips .archive {
+    flex: none;
+    width: auto;
+    height: auto;
+    min-height: 28px;
+    margin: 0;
+    padding: 3px 10px 3px 8px;
+    gap: 6px;
+    border: 1px solid var(--border, rgb(255 255 255 / 12%));
+    border-radius: var(--radius-pill, 9999px);
+    background: var(--bg-input);
+    color: var(--text);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    transition: background-color 150ms ease, border-color 150ms ease;
+  }
+
+  .quick-chips .archive:hover {
+    background: var(--hover-quiet, var(--bg-hover));
+  }
+
+  .quick-chips .archive .archive-icon {
+    width: 18px;
+    height: 18px;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+    color: var(--text-dim);
+  }
+
+  .quick-chips .archive:hover .archive-icon {
+    background: transparent;
+    border-color: transparent;
+    color: var(--accent);
+  }
+
+  .quick-chips .archive .body {
+    flex: none;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .quick-chips .archive .title {
+    font-size: inherit;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .quick-chips .archive .preview {
+    min-height: 18px;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    color: var(--text);
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+
+  .quick-chips .archive.icon-only {
+    width: 36px;
+    min-height: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .quick-chips .archive.icon-only .body {
+    display: none;
+  }
+
+  .quick-chips .archive.icon-only .archive-icon {
+    width: 20px;
+    height: 20px;
   }
 
   .local-channels-btn.compact {
@@ -2570,6 +2794,11 @@
     overflow: hidden;
   }
 
+  .list :global(.viewport) {
+    box-sizing: border-box;
+    padding-bottom: var(--pill-dock-h, 0px);
+  }
+
   .list-stage {
     position: relative;
     height: 100%;
@@ -2611,7 +2840,7 @@
     border-radius: 14px;
     color: var(--text);
     box-shadow:
-      0 12px 28px rgb(0 0 0 / 34%),
+      var(--glass-shadow),
       0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
     will-change: transform;
   }
@@ -2828,95 +3057,35 @@
     flex: none;
     min-width: 0;
     max-width: 100%;
+    box-sizing: border-box;
     overflow: hidden;
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    border: 0;
-    background-color: rgb(var(--glass-rgb, 16 22 34) / 56%);
-    background-image:
-      radial-gradient(110% 55% at 50% -12%, rgb(255 255 255 / 14%) 0%, transparent 58%),
-      linear-gradient(
-        156deg,
-        color-mix(in srgb, var(--contour-top) 16%, transparent) 0%,
-        transparent 38%,
-        color-mix(in srgb, var(--irid-violet) 10%, transparent) 100%
-      );
-    box-shadow:
-      0 10px 24px -6px rgb(0 0 0 / 38%),
-      0 2px 6px rgb(0 0 0 / 22%),
-      0 0 0 0.5px rgb(0 0 0 / 42%),
-      inset 0 5px 12px -5px rgb(0 0 0 / 36%),
-      inset 0 1.2px 0.8px rgb(255 255 255 / 52%),
-      inset 0 -1px 0.8px rgb(190 225 255 / 18%);
-  }
-
-  .folders-wrap::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    border-radius: inherit;
-    padding: 1px;
-    background: linear-gradient(
-      138deg,
-      color-mix(in srgb, var(--contour-top) 92%, transparent) 0%,
-      color-mix(in srgb, var(--irid-cyan) 44%, var(--contour-edge)) 24%,
-      color-mix(in srgb, var(--contour-edge) 44%, transparent) 52%,
-      color-mix(in srgb, var(--irid-violet) 40%, var(--contour-edge)) 78%,
-      color-mix(in srgb, var(--contour-mid) 88%, transparent) 100%
-    );
-    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-    -webkit-mask-composite: xor;
-    mask-composite: exclude;
-    pointer-events: none;
-    z-index: 3;
-    opacity: 0.78;
-    transition: opacity 160ms ease;
-  }
-
-  :global(:root[data-theme="light"]) .folders-wrap {
-    background-color: color-mix(in srgb, var(--bg-raised) 86%, transparent);
-    box-shadow:
-      0 8px 20px -6px rgb(15 28 46 / 11%),
-      0 2px 6px rgb(15 28 46 / 6%),
-      0 0 0 0.5px var(--glass-outer-stroke, rgb(15 25 40 / 12%)),
-      inset 0 4px 10px -5px rgb(15 28 46 / 7%),
-      inset 0 1px 0.5px color-mix(in srgb, var(--contour-top) 95%, white 20%),
-      inset 0 -1px 0.5px color-mix(in srgb, var(--contour-mid) 82%, transparent);
-  }
-
-  :global(:root[data-eco="true"]) .folders-wrap,
-  :global(:root[data-hq="false"]) .folders-wrap {
-    background-color: var(--glass-panel-solid);
+    background-color: color-mix(in srgb, var(--text) 5%, transparent);
     background-image: none;
-    border: 1px solid var(--contour-edge);
+    border: 1px solid var(--border);
     box-shadow: none;
   }
 
-  :global(:root[data-eco="true"]) .folders-wrap::after,
-  :global(:root[data-hq="false"]) .folders-wrap::after {
-    display: none;
+  .folders-wrap::after {
+    content: none;
   }
 
-  :global(:root[data-theme="light"][data-eco="true"]) .folders-wrap,
-  :global(:root[data-theme="light"][data-hq="false"]) .folders-wrap {
-    border-color: var(--border);
+  :global(:root[data-theme="light"]) .folders-wrap,
+  :global(:root[data-eco="true"]) .folders-wrap,
+  :global(:root[data-hq="false"]) .folders-wrap {
+    background-color: color-mix(in srgb, var(--text) 4%, transparent);
   }
 
   @media (prefers-reduced-transparency: reduce) {
-    .folders-wrap {
+    .folders-wrap,
+    :global(:root[data-theme="light"]) .folders-wrap,
+    :global(:root[data-eco="true"]) .folders-wrap,
+    :global(:root[data-hq="false"]) .folders-wrap {
       background-color: var(--glass-panel-solid);
       background-image: none;
-      border: 1px solid var(--contour-edge);
+      border: 1px solid var(--border);
       box-shadow: none;
-    }
-
-    .folders-wrap::after {
-      display: none;
-    }
-
-    :global(:root[data-theme="light"]) .folders-wrap {
-      border-color: var(--border);
     }
   }
 
@@ -2985,7 +3154,7 @@
     flex-direction: column;
     gap: 4px;
     margin: 0;
-    padding: 8px 6px;
+    padding: 8px 6px calc(8px + var(--pill-dock-h, 0px));
     border-radius: 0;
     background: transparent;
     box-shadow: none;
@@ -3115,34 +3284,18 @@
     border-radius: 999px;
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    background: color-mix(in srgb, var(--accent) 16%, rgb(255 255 255 / 12%));
-    background-image: linear-gradient(
-      180deg,
-      rgb(255 255 255 / 16%) 0%,
-      transparent 48%,
-      rgb(0 0 0 / 12%) 100%
-    );
+    background: color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 10%));
     box-shadow:
-      0 4px 12px rgb(0 0 0 / 22%),
-      0 1px 8px -2px color-mix(in srgb, var(--accent) 20%, transparent),
-      inset 0 1px 0 rgb(255 255 255 / 44%),
-      inset 0 -1px 0 rgb(0 0 0 / 24%);
+      0 2px 8px rgb(0 0 0 / 16%),
+      inset 0 1px 0 rgb(255 255 255 / 20%);
     transition: background-color 180ms ease, box-shadow 200ms ease;
   }
 
   :global(:root[data-theme="light"]) .folder-pill {
     background: color-mix(in srgb, var(--accent) 12%, rgb(255 255 255 / 88%));
-    background-image: linear-gradient(
-      180deg,
-      rgb(255 255 255 / 72%) 0%,
-      transparent 55%,
-      rgb(15 28 46 / 4%) 100%
-    );
     box-shadow:
-      0 4px 12px rgb(15 28 46 / 9%),
-      0 2px 10px -2px color-mix(in srgb, var(--accent) 16%, transparent),
-      inset 0 1px 0 rgb(255 255 255 / 96%),
-      inset 0 -1px 0 rgb(15 28 46 / 10%);
+      0 2px 8px rgb(15 28 46 / 8%),
+      inset 0 0 0 1px rgb(15 28 46 / 8%);
   }
 
   .folder-pill.side {
@@ -3414,6 +3567,8 @@
 
   .results {
     height: 100%;
+    box-sizing: border-box;
+    padding-bottom: var(--pill-dock-h, 0px);
     overflow-y: auto;
   }
 
@@ -3492,6 +3647,13 @@
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     text-align: center;
+  }
+
+  .unread.unread-dot {
+    min-width: 10px;
+    width: 10px;
+    height: 10px;
+    padding: 0;
   }
 
   .dialog.active .unread {
@@ -3664,8 +3826,7 @@
     display: none;
   }
 
-  .compact:not(.searching) .dialog,
-  .compact:not(.searching) .archive {
+  .compact:not(.searching) .dialog {
     width: calc(100% - 12px);
     margin: 2px 6px;
     justify-content: flex-start;

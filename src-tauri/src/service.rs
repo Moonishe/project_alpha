@@ -9,9 +9,21 @@ use grammers_client::tl::enums::MessageAction as Action;
 /// ordinary message.
 pub fn text(message: &Message) -> Option<String> {
     let action = message.action()?;
-    let you = message.outgoing();
-    let sender_id = message.sender_id().and_then(|id| id.bare_id());
-    let name = message.sender().and_then(Peer::name).unwrap_or_default();
+    Some(text_from_action(
+        action,
+        message.outgoing(),
+        message.sender_id().and_then(|id| id.bare_id()),
+        message.sender().and_then(Peer::name).unwrap_or_default(),
+    ))
+}
+
+/// Formats a raw TL `MessageAction` into the same localized service line used by live updates (#059).
+pub fn text_from_action(
+    action: &Action,
+    you: bool,
+    sender_id: Option<i64>,
+    name: &str,
+) -> String {
     // "Вы создали" vs "Анна создал(а)": Russian verbs agree with the subject.
     let who = |you_form: &str, other_form: &str| -> String {
         if you {
@@ -23,7 +35,7 @@ pub fn text(message: &Message) -> Option<String> {
         }
     };
 
-    Some(match action {
+    match action {
         Action::ChatCreate(a) => format!(
             "{} группу «{}»",
             who("создали", "создал(а)"),
@@ -93,7 +105,7 @@ pub fn text(message: &Message) -> Option<String> {
         Action::TopicCreate(a) => format!("Создана тема «{}»", a.title),
         Action::CustomAction(a) => a.message.clone(),
         _ => "Служебное сообщение".to_owned(),
-    })
+    }
 }
 
 fn capitalize(text: &str) -> String {

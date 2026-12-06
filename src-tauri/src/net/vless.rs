@@ -169,15 +169,115 @@ async fn connect_tcp_endpoint(
     Err(last_err)
 }
 
+async fn verify_vless_stream<S>(mut stream: S, uuid: &[u8; 16]) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    const PROBE_TARGET: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::new(149, 154, 167, 51),
+        443,
+    ));
+    let mut payload = encode_vless_request(uuid, PROBE_TARGET);
+    // Append an unencrypted Intermediate MTProto req_pq_multi probe so the VLESS server
+    // validates our UUID, dials DC2, and echoes the VLESS v0 response header [0x00, addons_len] (#060).
+    payload.extend_from_slice(&0xEEEE_EEEEu32.to_le_bytes());
+    let mut nonce = [0u8; 16];
+    rand::fill(&mut nonce);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_700_000_000);
+    let msg_id = (now_secs << 32) & !3;
+    payload.extend_from_slice(&40u32.to_le_bytes());
+    payload.extend_from_slice(&0u64.to_le_bytes());
+    payload.extend_from_slice(&msg_id.to_le_bytes());
+    payload.extend_from_slice(&20u32.to_le_bytes());
+    payload.extend_from_slice(&0xbe7e_8ef1u32.to_le_bytes());
+    payload.extend_from_slice(&nonce);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        stream
+            .write_all(&payload)
+            .await
+            .map_err(|e| format!("VLESS probe write failed: {e}"))?;
+        let mut resp = Vec::with_capacity(64);
+        let mut tmp = [0u8; 64];
+        loop {
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("VLESS probe read failed: {e}"))?;
+            if n == 0 {
+                return Err("VLESS server closed connection (invalid UUID or rejected request)".to_owned());
+            }
+            resp.extend_from_slice(&tmp[..n]);
+            if decode_vless_response_prefix(&resp)?.is_some() {
+                return Ok(());
+            }
+            if resp.len() > 1024 {
+                return Err("VLESS response header exceeds limit".to_owned());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "VLESS protocol handshake timed out".to_owned())?
+}
+
+async fn verify_vless_ws(ws: RawWebSocket, uuid: &[u8; 16]) -> Result<(), String> {
+    const PROBE_TARGET: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::new(149, 154, 167, 51),
+        443,
+    ));
+    let mut payload = encode_vless_request(uuid, PROBE_TARGET);
+    payload.extend_from_slice(&0xEEEE_EEEEu32.to_le_bytes());
+    let mut nonce = [0u8; 16];
+    rand::fill(&mut nonce);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_700_000_000);
+    let msg_id = (now_secs << 32) & !3;
+    payload.extend_from_slice(&40u32.to_le_bytes());
+    payload.extend_from_slice(&0u64.to_le_bytes());
+    payload.extend_from_slice(&msg_id.to_le_bytes());
+    payload.extend_from_slice(&20u32.to_le_bytes());
+    payload.extend_from_slice(&0xbe7e_8ef1u32.to_le_bytes());
+    payload.extend_from_slice(&nonce);
+
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        ws.send_binary(&payload).await?;
+        let mut resp = Vec::with_capacity(64);
+        loop {
+            let chunk = ws
+                .recv(Duration::from_secs(5))
+                .await
+                .map_err(|e| format!("VLESS-WS closed before response header: {e}"))?;
+            if chunk.is_empty() {
+                continue;
+            }
+            resp.extend_from_slice(&chunk);
+            if decode_vless_response_prefix(&resp)?.is_some() {
+                return Ok(());
+            }
+            if resp.len() > 1024 {
+                return Err("VLESS-WS response header exceeds limit".to_owned());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "VLESS-WS protocol handshake timed out".to_owned())?;
+    let _ = tokio::time::timeout(Duration::from_millis(500), ws.close()).await;
+    res
+}
+
 pub async fn probe(
     entry: &ProxyEntry,
     doh_provider: u8,
     custom_doh_url: &str,
     ip_strategy: u8,
 ) -> Result<(), String> {
-    if parse_uuid_bytes(&entry.secret).is_none() {
-        return Err("invalid VLESS UUID".to_owned());
-    }
+    crate::net::proxy_store::validate_vless_entry(entry)?;
+    let uuid = parse_uuid_bytes(&entry.secret).ok_or_else(|| "invalid VLESS UUID".to_owned())?;
     let tcp = connect_tcp_endpoint(entry, doh_provider, custom_doh_url, ip_strategy).await?;
     let sni_host = if !entry.sni.is_empty() {
         entry.sni.as_str()
@@ -221,21 +321,20 @@ pub async fn probe(
             )
             .await?
         };
-        ws.close().await;
-        return Ok(());
+        return verify_vless_ws(ws, &uuid).await;
     }
 
     if entry.security == "none" {
-        return Ok(());
+        return verify_vless_stream(tcp, &uuid).await;
     }
     let server_name = ServerName::try_from(sni_host.to_owned())
         .map_err(|_| format!("invalid VLESS SNI: {sni_host}"))?;
     let connector = TlsConnector::from(build_tls_config(entry.insecure, &entry.alpn));
-    let _tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+    let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
         .await
         .map_err(|_| "VLESS TLS timeout".to_owned())?
         .map_err(|e| format!("VLESS TLS failed: {e}"))?;
-    Ok(())
+    verify_vless_stream(tls, &uuid).await
 }
 
 pub async fn handle_tunnel(

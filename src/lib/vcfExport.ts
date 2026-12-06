@@ -1,7 +1,10 @@
 import type { Contact } from "./ipc";
 import { sanitizeDisplayLabel } from "./textSanitize";
 
-type VcfContact = Contact & { phone?: string | null; username?: string | null };
+type VcfContact = Omit<Contact, "phone" | "username"> & {
+  phone?: string | null;
+  username?: string | null;
+};
 
 export function escapeVcardValue(raw: string): string {
   return raw
@@ -22,9 +25,10 @@ export function buildContactsVcf(contacts: readonly VcfContact[]): string {
       `FN:${fn}`,
       `N:;${fn};;;`,
     ];
-    const phone = typeof contact.phone === "string" ? contact.phone.replace(/[^\d+]/g, "") : "";
-    if (phone) {
-      lines.push(`TEL;TYPE=CELL:${phone.startsWith("+") ? phone : `+${phone}`}`);
+    const rawPhone = typeof contact.phone === "string" ? contact.phone.trim() : "";
+    const digits = rawPhone.replace(/\D/g, "");
+    if (digits) {
+      lines.push(`TEL;TYPE=CELL:+${digits}`);
     }
     const notes: string[] = [`Telegram ID: ${contact.id}`];
     if (typeof contact.username === "string" && contact.username.trim()) {

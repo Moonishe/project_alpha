@@ -117,7 +117,7 @@ describe("Chat Stage 2 (Wave C & D)", () => {
 
     messageElement(5).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     await settle();
-    contextMenu.items.find((i) => i.label === "Информация")?.action();
+    contextMenu.items.find((i) => i.label === "Информация о сообщении")?.action();
     await settle();
 
     const infoText = document.querySelector(".msg-info")?.textContent ?? "";
@@ -143,7 +143,7 @@ describe("Chat Stage 2 (Wave C & D)", () => {
 
     messageElement(5).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     await settle();
-    contextMenu.items.find((i) => i.label === "Информация")?.action();
+    contextMenu.items.find((i) => i.label === "Информация о сообщении")?.action();
     await settle();
 
     const infoText = document.querySelector(".msg-info")?.textContent ?? "";
@@ -155,9 +155,13 @@ describe("Chat Stage 2 (Wave C & D)", () => {
       { userId: 42, name: "Alice", photoId: null, date: 1_700_000_300 },
       { userId: 43, name: "Bob", photoId: null, date: 1_700_000_400 },
     ]);
-    stubCommand("message_reactions_list", () => [
-      { peerId: 42, name: "Alice", photoId: null, emoji: "👍", date: 1_700_000_350 },
-    ]);
+    stubCommand("message_reactions_list", () => ({
+      entries: [
+        { peerId: 42, name: "Alice", photoId: null, emoji: "👍", date: 1_700_000_350 },
+      ],
+      total: 1,
+      nextOffset: null,
+    }));
 
     mountChat({
       slot: "111",
@@ -176,7 +180,7 @@ describe("Chat Stage 2 (Wave C & D)", () => {
 
     messageElement(10).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     await settle();
-    contextMenu.items.find((i) => i.label === "Информация")?.action();
+    contextMenu.items.find((i) => i.label === "Информация о сообщении")?.action();
     await settle();
 
     const infoText = document.querySelector(".msg-info")?.textContent ?? "";
@@ -228,9 +232,14 @@ describe("Chat Stage 2 (Wave C & D)", () => {
       unreadCount: 0,
       post: null,
     }));
-    stubCommand("get_replies", () => [
-      makeMessage(801, { peerId: -2002, senderId: 55, senderName: "Commenter", text: "First!" }),
-    ]);
+    stubCommand("get_replies", () => ({
+      rows: [
+        makeMessage(801, { peerId: -2002, senderId: 55, senderName: "Commenter", text: "First!" }),
+      ],
+      total: 4,
+      nextOffsetId: null,
+      hasMore: false,
+    }));
     stubCommand("send_message", (args: unknown) => {
       const a = args as { peerId: number; text: string; replyTo: number | null };
       return makeMessage(802, {
@@ -301,9 +310,14 @@ describe("Chat Stage 2 (Wave C & D)", () => {
       unreadCount: 0,
       post: null,
     }));
-    stubCommand("get_replies", () => [
-      makeMessage(801, { peerId: -2002, senderId: 55, senderName: "Commenter", text: "First!" }),
-    ]);
+    stubCommand("get_replies", () => ({
+      rows: [
+        makeMessage(801, { peerId: -2002, senderId: 55, senderName: "Commenter", text: "First!" }),
+      ],
+      total: 4,
+      nextOffsetId: null,
+      hasMore: false,
+    }));
 
     mountChat({
       slot: "111",
@@ -382,7 +396,7 @@ describe("Chat Stage 2 (Wave C & D)", () => {
 
     messageElement(5).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     await settle();
-    contextMenu.items.find((i) => i.label === "Информация")?.action();
+    contextMenu.items.find((i) => i.label === "Информация о сообщении")?.action();
     await settle();
 
     const infoText = document.querySelector(".msg-info")?.textContent ?? "";
@@ -468,7 +482,7 @@ describe("Chat Stage 2 (Wave C & D)", () => {
       expect(fwdText).toBe(`Переслано от Source Channel· ${formatDay(fwdDate)} ${formatTime(fwdDate)}`);
 
       openContextMenu(messageElement(10));
-      runMenuAction("Информация");
+      runMenuAction("Информация о сообщении");
       await settle();
 
       const infoRows = [...document.querySelectorAll(".msg-info .msg-info-row")].map(
@@ -529,11 +543,11 @@ describe("Chat Stage 2 (Wave C & D)", () => {
       await settle();
 
       openContextMenu(messageElement(12));
-      runMenuAction("Информация");
+      runMenuAction("Информация о сообщении");
       await settle();
 
       const techBtn = [...document.querySelectorAll<HTMLButtonElement>(".msg-info-actions button")].find(
-        (b) => b.textContent?.trim() === "Технические данные",
+        (b) => b.textContent?.trim() === "Технические детали",
       );
       expect(techBtn).toBeDefined();
       techBtn!.click();
@@ -672,7 +686,7 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     await settle();
 
     openContextMenu(messageElement(5));
-    runMenuAction("Информация");
+    runMenuAction("Информация о сообщении");
     await settle();
 
     const box = document.querySelector<HTMLElement>(".revisions-box");

@@ -8,4 +8,12 @@ export type Contact = {
 /**
  * Also the ID of the private chat with them.
  */
-id: number, title: string, photoId: string | null, presence: Presence | null, };
+id: number, title: string, photoId: string | null, presence: Presence | null, 
+/**
+ * Phone number when Telegram exposes it on the contact (#023).
+ */
+phone: string | null, 
+/**
+ * Primary username (or first active alias) when present (#023).
+ */
+username: string | null, };

@@ -198,6 +198,10 @@
     background: var(--bubble-out, #2b5278);
   }
 
+  :global(:root[data-theme="light"]) .nt-bubble.out {
+    background: var(--bubble-out, #3d8ee6);
+  }
+
   .nt-meta {
     display: inline-block;
     margin-left: 8px;

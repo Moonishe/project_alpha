@@ -56,15 +56,49 @@ export const TEXT_PREVIEW_EXTENSIONS = new Set([
   "dart",
 ]);
 
+export const TEXT_PREVIEW_DOTFILES = new Set([
+  ".env",
+  ".gitignore",
+  ".gitattributes",
+  ".gitmodules",
+  ".editorconfig",
+  ".npmrc",
+  ".nvmrc",
+  ".yarnrc",
+  ".prettierrc",
+  ".eslintrc",
+  ".babelrc",
+  ".dockerignore",
+  ".htaccess",
+  ".bashrc",
+  ".zshrc",
+  ".profile",
+  ".vimrc",
+]);
+
 export function fileExtensionLower(fileName: string): string {
-  const base = fileName.trim();
-  const dot = base.lastIndexOf(".");
-  if (dot <= 0 || dot >= base.length - 1) return "";
-  return base.slice(dot + 1).toLowerCase();
+  const trimmed = fileName.trim();
+  const base = trimmed.split(/[/\\]/).pop() ?? trimmed;
+  const lower = base.toLowerCase();
+  if (!lower) return "";
+  if (TEXT_PREVIEW_DOTFILES.has(lower)) {
+    return lower.slice(1);
+  }
+  if (lower.startsWith(".env.") && lower.length > 5) {
+    return "env";
+  }
+  const dot = lower.lastIndexOf(".");
+  if (dot <= 0 || dot >= lower.length - 1) return "";
+  return lower.slice(dot + 1);
 }
 
 export function isTextPreviewableFile(fileName: string, fileSize: number): boolean {
   if (!fileName || fileSize <= 0 || fileSize > MAX_TEXT_PREVIEW_BYTES) return false;
+  const trimmed = fileName.trim();
+  const base = (trimmed.split(/[/\\]/).pop() ?? trimmed).toLowerCase();
+  if (TEXT_PREVIEW_DOTFILES.has(base) || (base.startsWith(".env.") && base.length > 5)) {
+    return true;
+  }
   return TEXT_PREVIEW_EXTENSIONS.has(fileExtensionLower(fileName));
 }
 

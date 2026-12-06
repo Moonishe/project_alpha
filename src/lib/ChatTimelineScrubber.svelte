@@ -20,6 +20,8 @@
     visible = false,
     pinnedId = null,
     localPinIds = new Set<number>(),
+    cumHeights = undefined,
+    totalHeight = undefined,
     onscrub,
     onbottom,
   }: {
@@ -28,6 +30,8 @@
     visible?: boolean;
     pinnedId?: number | null;
     localPinIds?: ReadonlySet<number>;
+    cumHeights?: ArrayLike<number>;
+    totalHeight?: number;
     onscrub: (index: number) => void;
     onbottom: () => void;
   } = $props();
@@ -41,8 +45,10 @@
     dragging ? dragRatio : Math.min(1, Math.max(0, Number.isFinite(scrollRatio) ? scrollRatio : 1)),
   );
   const shown = $derived(items.length > 0 && (visible || hovering || dragging));
-  const markers = $derived(shown ? buildTimelineMarkers(items, pinnedId, localPinIds) : []);
-  const activeIdx = $derived(ratioToItemIndex(clampedRatio, items.length));
+  const markers = $derived(
+    shown ? buildTimelineMarkers(items, pinnedId, localPinIds, 32, cumHeights, totalHeight) : [],
+  );
+  const activeIdx = $derived(ratioToItemIndex(clampedRatio, items.length, cumHeights, totalHeight));
   const dateLabel = $derived(
     items[activeIdx] ? formatScrubberDate(items[activeIdx].first.date) : "",
   );
@@ -57,7 +63,7 @@
   function scrubAtClientY(clientY: number) {
     const r = ratioFromClientY(clientY);
     dragRatio = r;
-    onscrub(ratioToItemIndex(r, items.length));
+    onscrub(ratioToItemIndex(r, items.length, cumHeights, totalHeight));
   }
 
   function handlePointerDown(event: PointerEvent) {
@@ -155,14 +161,14 @@
     right: 6px;
     top: calc(var(--chat-top-inset, 68px) + 12px);
     bottom: calc(var(--chat-bottom-inset, 72px) + 124px);
-    width: 24px;
+    width: 30px;
     min-height: 0;
     z-index: 6;
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 6px;
-    opacity: 0.34;
+    opacity: 0.56;
     pointer-events: auto;
     transition: opacity 180ms ease;
   }
@@ -175,7 +181,7 @@
   .timeline-rail {
     position: relative;
     flex: 1;
-    width: 14px;
+    width: 16px;
     min-height: 0;
     border-radius: 999px;
     background: rgb(255 255 255 / 7%);
@@ -234,11 +240,12 @@
   }
 
   .timeline-bottom-btn {
-    width: 24px;
-    height: 24px;
+    width: 30px;
+    height: 30px;
     padding: 0;
     border-radius: 50%;
     border: 1px solid color-mix(in srgb, var(--contour-edge) 65%, transparent);
+    background: var(--glass-bg-elevated, var(--bg-raised));
     color: var(--text);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
@@ -247,6 +254,17 @@
     justify-content: center;
     cursor: pointer;
     flex: none;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .timeline-bottom-btn:hover {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, var(--glass-bg-elevated, var(--bg-raised)));
+  }
+
+  .timeline-bottom-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   :global(:root[data-theme="light"]) .timeline-rail {

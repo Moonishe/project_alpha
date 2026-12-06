@@ -509,6 +509,8 @@
     <span class="state">Не удалось загрузить</span>
   {:else if !wanted}
     <span class="state">Показать</span>
+  {:else}
+    <span class="img-skeleton" aria-hidden="true"></span>
   {/if}
   {#if playable && !loopSrc && wanted}
     <span class="play" aria-hidden="true"><Icon name="play" size={20} filled tone="solid" /></span>
@@ -542,6 +544,34 @@
   .image:disabled {
     opacity: 1;
     cursor: default;
+  }
+
+  .img-skeleton {
+    position: absolute;
+    inset: 0;
+    background: color-mix(in srgb, var(--text) 8%, var(--bg-input));
+    animation: img-skel-pulse 1.3s ease-in-out infinite;
+    pointer-events: none;
+  }
+
+  @keyframes img-skel-pulse {
+    0%,
+    100% {
+      opacity: 0.45;
+    }
+    50% {
+      opacity: 0.85;
+    }
+  }
+
+  :global(:root[data-eco="true"]) .img-skeleton {
+    animation: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .img-skeleton {
+      animation: none;
+    }
   }
 
   .image.cover {

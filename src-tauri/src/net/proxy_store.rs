@@ -168,7 +168,6 @@ impl ProxyEntry {
             return None;
         }
         if matches!(self.kind, ProxyKind::Vless) {
-            parse_uuid_bytes(&self.secret)?;
             if self.transport.is_empty() {
                 self.transport = "tcp".to_owned();
             }
@@ -178,6 +177,7 @@ impl ProxyEntry {
             if !self.path.is_empty() && !self.path.starts_with('/') {
                 self.path = format!("/{}", self.path);
             }
+            validate_vless_entry(&self).ok()?;
         }
         if matches!(self.kind, ProxyKind::Hysteria2) {
             if self.secret.is_empty() {
@@ -235,6 +235,62 @@ impl ProxyEntry {
             Some(parsed.to_string())
         }
     }
+}
+
+/// Validates that a VLESS entry uses only transport/security/flow combinations implemented by
+/// Kyus's pure-Rust VLESS client (`tcp`/`ws`, `none`/`tls`, empty `flow`) (#061).
+pub fn validate_vless_entry(entry: &ProxyEntry) -> Result<(), String> {
+    if parse_uuid_bytes(&entry.secret).is_none() {
+        return Err("некорректный VLESS UUID".to_owned());
+    }
+    let transport = if entry.transport.is_empty() {
+        "tcp"
+    } else {
+        entry.transport.as_str()
+    };
+    if !matches!(transport, "tcp" | "ws") {
+        return Err(format!(
+            "VLESS transport '{transport}' не поддерживается (доступны: tcp, ws)"
+        ));
+    }
+    let security = if entry.security.is_empty() {
+        "tls"
+    } else {
+        entry.security.as_str()
+    };
+    if !matches!(security, "none" | "tls") {
+        return Err(format!(
+            "VLESS security '{security}' не поддерживается (доступны: tls, none)"
+        ));
+    }
+    if !entry.flow.trim().is_empty() {
+        return Err(format!(
+            "VLESS flow '{}' не поддерживается (поддерживается только стандартный VLESS без flow)",
+            entry.flow.trim()
+        ));
+    }
+    Ok(())
+}
+
+fn decode_percent_strict(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 pub fn make_proxy_id(entry: &ProxyEntry) -> String {
@@ -555,14 +611,37 @@ fn parse_hysteria2_url(parsed: &Url) -> Option<ProxyEntry> {
 
 fn parse_socks_url_to_entry(raw: &str) -> Option<ProxyEntry> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("tg://") || trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("tg://") || lower.starts_with("https://") || lower.starts_with("http://") {
         return None;
     }
-    let rest = trimmed
-        .strip_prefix("socks5://")
-        .or_else(|| trimmed.strip_prefix("socks5h://"))
-        .unwrap_or(trimmed);
-    let (username, password, host_port) = match rest.rsplit_once('@') {
+    // URI form (`socks5://` / `socks5h://`): parse via `Url` and percent-decode credentials ONCE (#056).
+    if lower.starts_with("socks5://") || lower.starts_with("socks5h://") {
+        let parsed = Url::parse(trimmed).ok()?;
+        let host = parsed.host_str()?.trim_matches(|c| c == '[' || c == ']').to_owned();
+        let port = parsed.port()?;
+        if host.is_empty() || port == 0 {
+            return None;
+        }
+        let username = decode_percent_strict(parsed.username())?;
+        let password = match parsed.password() {
+            Some(p) => decode_percent_strict(p)?,
+            None => String::new(),
+        };
+        let label = parsed.fragment().map(decode_percent).unwrap_or_default();
+        return ProxyEntry {
+            label,
+            kind: ProxyKind::Socks5,
+            host,
+            port,
+            username,
+            password,
+            ..ProxyEntry::default()
+        }
+        .normalized();
+    }
+    // Manual `host:port` or `user:pass@host:port` shorthand (credentials taken literally).
+    let (username, password, host_port) = match trimmed.rsplit_once('@') {
         Some((creds, hp)) if !creds.contains(']') && hp.contains(':') => {
             if creds.is_empty()
                 || creds
@@ -574,7 +653,7 @@ fn parse_socks_url_to_entry(raw: &str) -> Option<ProxyEntry> {
             let (u, p) = creds.split_once(':').unwrap_or((creds, ""));
             (u.to_owned(), p.to_owned(), hp)
         }
-        _ => (String::new(), String::new(), rest),
+        _ => (String::new(), String::new(), trimmed),
     };
     let (host, port_str) = host_port.rsplit_once(':')?;
     let port: u16 = port_str.parse().ok()?;
@@ -723,5 +802,55 @@ mod tests {
             .map(|e| (e.username.as_str(), e.password.as_str()))
             .collect();
         assert_eq!(credentials, [("a|b", "c"), ("a", "b|c"), ("a", "c")]);
+    }
+
+    #[test]
+    fn wave2_socks5_uri_decodes_percent_credentials_and_rejects_invalid_escape() {
+        let parsed =
+            parse_single_proxy_link("socks5://user%40mail:p%3Ass%251@proxy.example.com:1080#S1")
+                .expect("valid percent-encoded socks5 URI");
+        assert_eq!(parsed.kind, ProxyKind::Socks5);
+        assert_eq!(parsed.username, "user@mail");
+        assert_eq!(parsed.password, "p:ss%1");
+        assert_eq!(parsed.host, "proxy.example.com");
+        assert_eq!(parsed.port, 1080);
+
+        let socks5h = parse_single_proxy_link("socks5h://u%201:p%2F2@[2001:db8::9]:1081")
+            .expect("valid socks5h IPv6 URI");
+        assert_eq!(socks5h.username, "u 1");
+        assert_eq!(socks5h.password, "p/2");
+        assert_eq!(socks5h.host, "2001:db8::9");
+        assert_eq!(socks5h.port, 1081);
+
+        assert!(
+            parse_single_proxy_link("socks5://bad%ZZuser:pass@proxy.example.com:1080").is_none(),
+            "malformed percent escape must be rejected"
+        );
+    }
+
+    #[test]
+    fn wave2_vless_validator_rejects_unsupported_transport_security_and_flow() {
+        let ok = ProxyEntry {
+            kind: ProxyKind::Vless,
+            host: "edge.example.com".into(),
+            port: 443,
+            secret: "550e8400-e29b-41d4-a716-446655440000".into(),
+            transport: "ws".into(),
+            security: "tls".into(),
+            ..Default::default()
+        };
+        assert!(validate_vless_entry(&ok).is_ok());
+
+        let mut reality = ok.clone();
+        reality.security = "reality".into();
+        assert!(validate_vless_entry(&reality).is_err());
+
+        let mut grpc = ok.clone();
+        grpc.transport = "grpc".into();
+        assert!(validate_vless_entry(&grpc).is_err());
+
+        let mut vision = ok.clone();
+        vision.flow = "xtls-rprx-vision".into();
+        assert!(validate_vless_entry(&vision).is_err());
     }
 }

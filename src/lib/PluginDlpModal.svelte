@@ -117,8 +117,9 @@
     position: absolute;
     inset: 0;
     border: none;
-    background: rgb(0 0 0 / 52%);
+    background: var(--scrim);
     backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
   }
 
   :global(:root[data-eco="true"]) .dlp-backdrop,
@@ -130,11 +131,12 @@
   .dlp-box {
     position: relative;
     z-index: 1;
+    isolation: isolate;
     width: min(440px, 100%);
     max-height: calc(100dvh - 32px);
     overflow: hidden;
     padding: 18px 20px;
-    border-radius: 18px;
+    border-radius: var(--radius-sheet, 20px);
     display: flex;
     flex-direction: column;
     gap: 12px;

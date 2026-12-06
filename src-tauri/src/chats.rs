@@ -167,6 +167,9 @@ where
 
     let start = cursor.loaded;
     let resync_id = cursor.generation;
+    // Capture per-dialog live_rev BEFORE the network page fetch so unchanged
+    // rows refresh cleanly while concurrent live updates stay protected (#014).
+    let page_revs = with_db(db, |conn| cache::dialog_live_revs(conn)).unwrap_or_default();
     let (mut rows, done, preserve_removed, unlimited_pins) = match &mut cursor.state {
         DialogCursorState::Done => {
             return Ok(DialogPage {
@@ -178,10 +181,14 @@ where
         }
         DialogCursorState::Active {
             iter,
+            start_revs,
             preserve_removed,
             unlimited_pins,
             ..
         } => {
+            if start == 0 && start_revs.is_empty() {
+                *start_revs = page_revs.clone();
+            }
             let page = match fetch_page(iter, *preserve_removed).await {
                 Ok(page) => page,
                 Err(err) => {
@@ -206,12 +213,13 @@ where
     // Save each page, but do NOT mass-delete or mass-mark the previous list.
     // A full reconcile is valid only after the server iterator is exhausted.
     if let Err(err) = with_db(db, |conn| {
-        cache::save_dialogs_generation_page(
+        cache::save_dialogs_generation_page_with_revs(
             conn,
             start,
             &rows,
             preserve_removed,
             unlimited_pins,
+            &page_revs,
         )?;
         if unlimited_pins && !(done && start == 0) {
             // The window replaces its list with this page: reflect the
@@ -241,10 +249,16 @@ where
 
     if done {
         if let Err(err) = with_db(db, |conn| {
-            let DialogCursorState::Active { seen, .. } = &cursor.state else {
+            let DialogCursorState::Active { seen, start_revs, .. } = &cursor.state else {
                 return Ok(());
             };
-            cache::reconcile_dialog_generation(conn, seen, preserve_removed, unlimited_pins)?;
+            cache::reconcile_dialog_generation_with_revs(
+                conn,
+                seen,
+                Some(start_revs),
+                preserve_removed,
+                unlimited_pins,
+            )?;
             if start == 0 {
                 // A full generation has a canonical snapshot: this is what the
                 // window replaces its list with, not merely the final page.
@@ -312,6 +326,7 @@ pub async fn load_dialogs(
             state: DialogCursorState::Active {
                 iter: client.iter_dialogs(),
                 seen: Default::default(),
+                start_revs: Default::default(),
                 preserve_removed: slot_privacy.cache_removed_chats,
                 unlimited_pins: settings.unlimited_pins,
             },
@@ -479,9 +494,32 @@ async fn history_sync(
     // `getPeerDialogs` is read-only (it marks nothing read, so the ghost model
     // is untouched) and rides along the page fetch — opening a chat gains no
     // round-trip. Older pages never ask: the watermark is one absolute value.
-    // Channels (and saved) draw no ticks, so the watermark is of no use to
-    // them and the request is skipped entirely (`should_sync_read_outbox`).
-    let sync_outbox = before_id.is_none() && should_sync_read_outbox(peer.id.kind());
+    // Broadcast channels (and saved) draw no ticks; users, basic groups, and
+    // supergroups/megagroups DO draw ticks (`#030`).
+    let sync_outbox = if before_id.is_none() {
+        let channel_kind = if peer.id.kind() == PeerKind::Channel {
+            match grammers_session::Session::peer(&*handles.session, peer.id).await {
+                Ok(Some(grammers_session::types::PeerInfo::Channel { kind, .. })) => kind,
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let cached_dialog_kind: Option<String> = with_db(&handles.db, |conn| {
+            conn.prepare_cached("SELECT kind FROM dialogs WHERE peer_id = ?1")?
+                .query_row([peer_id], |r| r.get(0))
+                .optional()
+        })
+        .ok()
+        .flatten();
+        should_sync_read_outbox_for_dialog(
+            peer.id.kind(),
+            channel_kind,
+            cached_dialog_kind.as_deref(),
+        )
+    } else {
+        false
+    };
     let rows = page.await?;
 
     let save = tg.settings.privacy_for(&handles.slot).save_deleted;
@@ -512,12 +550,30 @@ async fn history_sync(
 }
 
 /// Whether the ✓✓ watermark is worth a `getPeerDialogs` round-trip on the
-/// head page: ticks are drawn only for users and basic groups (Chat.svelte
-/// gates them on `kind === "user" || "group"`), so broadcast channels and
-/// saved messages — which also carry `read_outbox_max_id` in their dialog —
-/// get no RPC and no event.
+/// head page: ticks are drawn for users, basic groups, and supergroups/megagroups
+/// (Chat.svelte gates them on `kind === "user" || "group"`), while broadcast channels
+/// and Saved Messages get no RPC (#030).
+fn should_sync_read_outbox_for_dialog(
+    kind: PeerKind,
+    channel_kind: Option<grammers_session::types::ChannelKind>,
+    cached_dialog_kind: Option<&str>,
+) -> bool {
+    if cached_dialog_kind == Some("saved") {
+        return false;
+    }
+    match kind {
+        PeerKind::User | PeerKind::Chat => true,
+        PeerKind::Channel => match channel_kind {
+            Some(grammers_session::types::ChannelKind::Broadcast) => false,
+            Some(_) => true,
+            None => cached_dialog_kind == Some("group"),
+        },
+    }
+}
+
+#[cfg(test)]
 fn should_sync_read_outbox(kind: PeerKind) -> bool {
-    matches!(kind, PeerKind::User | PeerKind::Chat)
+    should_sync_read_outbox_for_dialog(kind, None, None)
 }
 
 /// Fresh `read_outbox_max_id` of one dialog. `None` when the peer has no
@@ -717,9 +773,25 @@ pub async fn send_message_with_options(
     silent: bool,
     schedule_date: Option<i32>,
     topic_id: Option<i32>,
+    plain_mode: bool,
 ) -> Result<MessageRow, UiError> {
-    let (plain, entities) = prepare_text(text)?;
+    let (plain, entities) = if plain_mode {
+        prepare_plain_text(text)?
+    } else {
+        prepare_text(text)?
+    };
     send_prepared_text(tg, slot, peer_id, plain, entities, reply_to, silent, schedule_date, topic_id, None, None).await
+}
+
+pub(crate) fn prepare_plain_text(text: &str) -> Result<(String, Vec<tl::enums::MessageEntity>), UiError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(UiError::new("MESSAGE_EMPTY", "message is empty"));
+    }
+    if trimmed.encode_utf16().count() > MAX_MESSAGE_LEN {
+        return Err(UiError::new("MESSAGE_TOO_LONG", "message is too long"));
+    }
+    Ok((trimmed.to_owned(), Vec::new()))
 }
 
 pub(crate) fn prepare_text(text: &str) -> Result<(String, Vec<tl::enums::MessageEntity>), UiError> {
@@ -1086,8 +1158,10 @@ pub async fn message_file_with_mode(
             .ok_or_else(no_picture)?;
             let allow_ttl = tg.settings.privacy_for(&handles.slot).save_ttl;
             let info = media::describe_with_opts(&message, allow_ttl, false);
-            if crate::download::is_auto_download_blocked(
+            let mime = media::document_mime(&message);
+            if crate::download::is_auto_download_blocked_with_mime(
                 &info.file_name,
+                mime.as_deref(),
                 settings_snap.block_dangerous_auto_download,
                 settings_snap.block_archive_auto_download,
             ) {
@@ -1134,9 +1208,11 @@ pub async fn message_file_with_mode(
         let settings_snap = tg.settings.get();
         let allow_ttl = tg.settings.privacy_for(&handles.slot).save_ttl;
         let info = media::describe_with_opts(&message, allow_ttl, false);
+        let mime = media::document_mime(&message);
         if auto
-            && crate::download::is_auto_download_blocked(
+            && crate::download::is_auto_download_blocked_with_mime(
                 &info.file_name,
+                mime.as_deref(),
                 settings_snap.block_dangerous_auto_download,
                 settings_snap.block_archive_auto_download,
             )
@@ -1691,6 +1767,10 @@ async fn download_to_boosted_guarded(
         };
         let file = std::sync::Arc::new(file);
         let mut download = crate::download::SafeDownloadIter::new(client.clone(), media);
+        const MAX_SEQUENTIAL_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        let max_bytes = known_size
+            .map(|expected| expected.min(MAX_SEQUENTIAL_DOWNLOAD_BYTES))
+            .unwrap_or(MAX_SEQUENTIAL_DOWNLOAD_BYTES);
         let mut done = 0u64;
         loop {
             if let Some(token) = &cancel {
@@ -1706,8 +1786,17 @@ async fn download_to_boosted_guarded(
                 break;
             };
             let len = chunk.len() as u64;
+            let next_done = done.checked_add(len).ok_or_else(|| {
+                UiError::new("MEDIA_TOO_LARGE", "download exceeded maximum supported file size")
+            })?;
+            if next_done > max_bytes {
+                return Err(UiError::new(
+                    "MEDIA_TOO_LARGE",
+                    "download exceeded expected or maximum file size",
+                ));
+            }
             write_chunk(std::sync::Arc::clone(&file), cancel.clone(), chunk, done, lease.clone()).await?;
-            done += len;
+            done = next_done;
             progress(done);
         }
         // A known-size file that ended short is corrupt, not complete (C11).
@@ -2130,19 +2219,36 @@ pub(crate) async fn save_file(
         // whole export on the blocking pool, keeping the reserve+rename
         // atomicity and the cleanup exactly as before.
         let db = handles.db.clone();
-        let path = tauri::async_runtime::spawn_blocking(move || {
-            let _lease = lease;
+        let copy_lease = lease.clone();
+        let (path, partial) = tauri::async_runtime::spawn_blocking(move || {
+            let _lease = copy_lease;
             let (path, partial) = reserve_export_path(&folders, &name)?;
             let copied = (|| -> Result<(), UiError> {
                 std::fs::copy(&source, &partial)?;
                 check_cached_export_denial(&db, peer_id, message_id)?;
-                std::fs::rename(&partial, &path)?;
                 Ok(())
             })();
             if copied.is_err() {
                 let _ = std::fs::remove_file(&partial);
             }
             copied?;
+            Ok::<_, UiError>((path, partial))
+        })
+        .await
+        .map_err(UiError::internal)??;
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            let _ = std::fs::remove_file(&partial);
+            return Err(UiError::new(
+                "ACCOUNT_GONE",
+                "account slot changed during export",
+            ));
+        }
+        let path = tauri::async_runtime::spawn_blocking(move || {
+            let _lease = lease;
+            if let Err(err) = std::fs::rename(&partial, &path) {
+                let _ = std::fs::remove_file(&partial);
+                return Err(UiError::from(err));
+            }
             Ok::<_, UiError>(path)
         })
         .await
@@ -2647,13 +2753,18 @@ const MEDIA_FILTERS: [(&str, tl::enums::MessagesFilter); 7] = [
     ("gif", tl::enums::MessagesFilter::InputMessagesFilterGif),
 ];
 
-fn is_muted(settings: &tl::enums::PeerNotifySettings) -> bool {
+pub(crate) fn mute_until_ts(settings: &tl::enums::PeerNotifySettings) -> i64 {
     let tl::enums::PeerNotifySettings::Settings(settings) = settings;
+    settings.mute_until.map(i64::from).unwrap_or(0).max(0)
+}
+
+fn is_muted(settings: &tl::enums::PeerNotifySettings) -> bool {
+    let until = mute_until_ts(settings);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or_default();
-    settings.mute_until.is_some_and(|until| i64::from(until) > now)
+    until > now
 }
 
 fn invite_link(invite: Option<tl::enums::ExportedChatInvite>) -> Option<String> {
@@ -3046,16 +3157,19 @@ pub fn peer_summary(peer: Option<&Peer>) -> PeerSummary {
 }
 
 fn dialog_row(dialog: &Dialog) -> DialogRow {
-    let (unread, pinned, mut archived, read_outbox, unread_reactions, muted) = match &dialog.raw {
+    let (unread, unread_mark, pinned, mut archived, read_outbox, read_inbox_max_id, unread_reactions, muted, mute_until) = match &dialog.raw {
         tl::enums::Dialog::Dialog(raw) => (
             raw.unread_count,
+            raw.unread_mark,
             raw.pinned,
             raw.folder_id == Some(ARCHIVE_FOLDER),
             raw.read_outbox_max_id,
+            raw.read_inbox_max_id,
             raw.unread_reactions_count,
             is_muted(&raw.notify_settings),
+            mute_until_ts(&raw.notify_settings),
         ),
-        _ => (0, false, false, 0, 0, false),
+        _ => (0, false, false, false, 0, 0, 0, false, 0),
     };
     // Chat caching keeps a defunct group in the list, but out of the way:
     // it lands in the archive folder until the user opens it again.
@@ -3087,12 +3201,17 @@ fn dialog_row(dialog: &Dialog) -> DialogRow {
         last_reply_to_id: last.and_then(message_reply_in_dialog),
         last_reply_sender_id: None,
         unread,
+        unread_mark,
         pinned,
+        server_pinned: pinned,
+        server_pin_order: 0,
         archived,
         photo_id: summary.photo_id,
         read_outbox,
+        read_inbox_max_id,
         unread_reactions,
         muted,
+        mute_until,
         contact,
         bot,
         presence,
@@ -3445,6 +3564,7 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         // Telegram also stamps an edit date for changes it marks hidden
         // (reactions, for one); official clients do not say "edited" then.
         edited: message.edit_date().is_some() && !message.edit_hide(),
+        edit_date: message.edit_date().map(|d| d.as_second()),
         image_w,
         image_h,
         file_name: info.file_name,
@@ -4154,6 +4274,14 @@ pub async fn message_technical_details(
     let is_ephemeral = cached_row.as_ref().is_some_and(|r| r.ephemeral) || tl_ephemeral;
     if is_ephemeral {
         details.cached_file_available = false;
+        details.mime_type = None;
+        details.width = None;
+        details.height = None;
+        details.duration_seconds = None;
+        details.size_bytes = None;
+        details.codec = None;
+        details.bitrate = None;
+        details.encoder = None;
     } else {
         let local_file =
             find_cached_media_file(tg, &handles.slot, peer_id, message_id, cached_row.as_ref());
@@ -4250,23 +4378,36 @@ pub(crate) fn peer_lookup_maps(
     map
 }
 
+#[derive(Clone, Debug, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MessageReactionsPage {
+    pub entries: Vec<MessageReactionEntry>,
+    pub total: i32,
+    pub next_offset: Option<String>,
+}
+
 pub async fn message_reactions_list(
     tg: &Telegram,
     slot: Option<&str>,
     peer_id: i64,
     message_id: i32,
-) -> Result<Vec<MessageReactionEntry>, UiError> {
+    offset: Option<String>,
+) -> Result<MessageReactionsPage, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let request = tl::functions::messages::GetMessageReactionsList {
         peer: (&peer).into(),
         id: message_id,
         reaction: None,
-        offset: None,
+        offset: offset.filter(|s| !s.is_empty()),
         limit: 50,
     };
     let tl::enums::messages::MessageReactionsList::List(list) =
         handles.client.invoke(&request).await?;
+    cache_raw_peers(&handles, &list.users, &list.chats).await;
+    let total = list.count.max(0);
+    let next_offset = list.next_offset.filter(|s| !s.is_empty());
     let peers = peer_lookup_maps(&list.users, &list.chats);
     let mut entries = Vec::with_capacity(list.reactions.len());
     for tl::enums::MessagePeerReaction::Reaction(r) in list.reactions {
@@ -4286,7 +4427,11 @@ pub async fn message_reactions_list(
             date: i64::from(r.date),
         });
     }
-    Ok(entries)
+    Ok(MessageReactionsPage {
+        entries,
+        total,
+        next_offset,
+    })
 }
 
 pub async fn message_read_participants(
@@ -4409,8 +4554,76 @@ pub(crate) fn raw_message_row(
     peer_id: i64,
     peers: &std::collections::HashMap<i64, (String, Option<String>)>,
 ) -> Option<MessageRow> {
-    let tl::enums::Message::Message(m) = raw_msg else {
-        return None;
+    let m = match raw_msg {
+        tl::enums::Message::Message(m) => m,
+        // #059: Include Message::Service in messages_around & raw history conversions.
+        tl::enums::Message::Service(s) => {
+            let sender_id = s
+                .from_id
+                .as_ref()
+                .map(raw_peer_dialog_id)
+                .filter(|id| *id != 0)
+                .or_else(|| {
+                    if s.out && matches!(&s.peer_id, tl::enums::Peer::User(_)) {
+                        None
+                    } else {
+                        Some(raw_peer_dialog_id(&s.peer_id)).filter(|id| *id != 0)
+                    }
+                });
+            let bare_sender_id = s.from_id.as_ref().and_then(|p| match p {
+                tl::enums::Peer::User(u) => Some(u.user_id),
+                _ => None,
+            });
+            let sender_name = sender_id
+                .and_then(|sid| peers.get(&sid).map(|(n, _)| n.clone()))
+                .unwrap_or_default();
+            let text = crate::service::text_from_action(
+                &s.action,
+                s.out,
+                bare_sender_id,
+                &sender_name,
+            );
+            return Some(MessageRow {
+                id: s.id,
+                peer_id,
+                date: i64::from(s.date),
+                sender_id,
+                sender_name,
+                text,
+                kind: "service".to_owned(),
+                outgoing: s.out,
+                edited: false,
+                edit_date: None,
+                image_w: 0,
+                image_h: 0,
+                file_name: String::new(),
+                file_size: 0,
+                playable: false,
+                duration: 0,
+                grouped_id: None,
+                reactions: Vec::new(),
+                reply_to_id: same_dialog_reply_id(&s.reply_to, peer_id),
+                entities: Vec::new(),
+                web: None,
+                deleted: false,
+                deleted_at: None,
+                media_path: None,
+                ephemeral: false,
+                stripped: None,
+                fwd_name: String::new(),
+                fwd_date: 0,
+                poll: None,
+                comments: false,
+                replies_count: 0,
+                invert_media: false,
+                forwards: 0,
+                inline_keyboard: None,
+                rich_content: None,
+                export_protected: None,
+                topic_id: crate::forum::message_topic_id(raw_msg),
+            });
+        }
+        tl::enums::Message::Empty(_) => return None,
     };
     let sender_id = m
         .from_id
@@ -4520,6 +4733,7 @@ pub(crate) fn raw_message_row(
         kind,
         outgoing: m.out,
         edited: m.edit_date.is_some() && !m.edit_hide,
+        edit_date: m.edit_date.map(i64::from),
         image_w,
         image_h,
         file_name,
@@ -4569,6 +4783,52 @@ pub(crate) async fn cache_raw_peers(
     }
 }
 
+#[derive(Clone, Debug, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RepliesPage {
+    pub rows: Vec<MessageRow>,
+    pub total: i32,
+    pub next_offset_id: Option<i32>,
+    pub has_more: bool,
+}
+
+fn pick_discussion_root<'a>(
+    messages: &'a [tl::enums::Message],
+    source_peer_id: i64,
+) -> Option<(&'a tl::enums::Message, &'a tl::types::Message, i64)> {
+    // #066: `GetDiscussionMessage` returns messages newest-first; pick from the END
+    // (oldest/root), preferring a message living in the linked discussion chat.
+    let candidate = |msg: &'a tl::enums::Message| {
+        let tl::enums::Message::Message(m) = msg else {
+            return None;
+        };
+        let dpid = raw_peer_dialog_id(&m.peer_id);
+        (m.id > 0 && dpid != 0).then_some((msg, m, dpid))
+    };
+    messages
+        .iter()
+        .rev()
+        .filter_map(candidate)
+        .find(|(_, _, dpid)| *dpid != source_peer_id)
+        .or_else(|| messages.iter().rev().find_map(candidate))
+}
+
+fn compute_replies_cursor(
+    messages: &[tl::enums::Message],
+    offset_id: Option<i32>,
+    total: i32,
+    terminal: bool,
+) -> (Option<i32>, bool) {
+    let next_candidate = messages
+        .iter()
+        .map(tl::enums::Message::id)
+        .filter(|&id| id > 0 && offset_id.is_none_or(|before| id < before))
+        .min();
+    let has_more = !terminal && total > 0 && !messages.is_empty() && next_candidate.is_some();
+    (if has_more { next_candidate } else { None }, has_more)
+}
+
 pub async fn get_discussion_message(
     tg: &Telegram,
     slot: Option<&str>,
@@ -4585,18 +4845,10 @@ pub async fn get_discussion_message(
         handles.client.invoke(&request).await?;
     cache_raw_peers(&handles, &disc.users, &disc.chats).await;
     let peers = peer_lookup_maps(&disc.users, &disc.chats);
-    let (discussion_peer_id, top_msg_id, post) = disc
-        .messages
-        .iter()
-        .find_map(|msg| {
-            let tl::enums::Message::Message(m) = msg else {
-                return None;
-            };
-            let dpid = raw_peer_dialog_id(&m.peer_id);
-            let row = raw_message_row(msg, dpid, &peers);
-            Some((dpid, m.id, row))
-        })
+    let (raw, root, discussion_peer_id) = pick_discussion_root(&disc.messages, peer_id)
         .ok_or_else(|| UiError::new("not_found", "Обсуждение не найдено"))?;
+    let top_msg_id = root.id;
+    let post = raw_message_row(raw, discussion_peer_id, &peers);
     Ok(DiscussionInfo {
         discussion_peer_id,
         top_msg_id,
@@ -4613,9 +4865,10 @@ pub async fn get_replies(
     msg_id: i32,
     offset_id: Option<i32>,
     limit: i32,
-) -> Result<Vec<MessageRow>, UiError> {
+) -> Result<RepliesPage, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
+    let offset_id = offset_id.filter(|&id| id > 0);
     let request = tl::functions::messages::GetReplies {
         peer: (&peer).into(),
         msg_id,
@@ -4627,23 +4880,46 @@ pub async fn get_replies(
         min_id: 0,
         hash: 0,
     };
-    let (users, chats, messages) = match handles.client.invoke(&request).await? {
-        tl::enums::messages::Messages::Messages(m) => (m.users, m.chats, m.messages),
-        tl::enums::messages::Messages::Slice(m) => (m.users, m.chats, m.messages),
-        tl::enums::messages::Messages::ChannelMessages(m) => (m.users, m.chats, m.messages),
-        tl::enums::messages::Messages::NotModified(_) => return Ok(Vec::new()),
+    let (users, chats, messages, total, terminal) = match handles.client.invoke(&request).await? {
+        tl::enums::messages::Messages::Messages(m) => {
+            let total = m.messages.len() as i32;
+            (m.users, m.chats, m.messages, total, true)
+        }
+        tl::enums::messages::Messages::Slice(m) => (m.users, m.chats, m.messages, m.count.max(0), false),
+        tl::enums::messages::Messages::ChannelMessages(m) => {
+            (m.users, m.chats, m.messages, m.count.max(0), false)
+        }
+        tl::enums::messages::Messages::NotModified(m) => {
+            return Ok(RepliesPage {
+                rows: Vec::new(),
+                total: m.count.max(0),
+                next_offset_id: None,
+                has_more: false,
+            });
+        }
     };
     cache_raw_peers(&handles, &users, &chats).await;
+    let (next_offset_id, has_more) = compute_replies_cursor(&messages, offset_id, total, terminal);
     let peers = peer_lookup_maps(&users, &chats);
-    Ok(messages
+    let mut rows: Vec<MessageRow> = messages
         .iter()
         .filter_map(|msg| match msg {
             tl::enums::Message::Message(m) => {
                 raw_message_row(msg, raw_peer_dialog_id(&m.peer_id), &peers)
             }
-            _ => None,
+            tl::enums::Message::Service(s) => {
+                raw_message_row(msg, raw_peer_dialog_id(&s.peer_id), &peers)
+            }
+            tl::enums::Message::Empty(_) => None,
         })
-        .collect())
+        .collect();
+    rows.sort_by(|a, b| b.id.cmp(&a.id));
+    Ok(RepliesPage {
+        rows,
+        total,
+        next_offset_id,
+        has_more,
+    })
 }
 
 /// One contact's birthday entry from `contacts.getBirthdays`.
@@ -5127,11 +5403,48 @@ pub struct TextFilePreview {
     pub ext: String,
 }
 
+pub(crate) const TEXT_PREVIEW_DOTFILES: &[&str] = &[
+    ".env",
+    ".gitignore",
+    ".gitattributes",
+    ".gitmodules",
+    ".editorconfig",
+    ".npmrc",
+    ".nvmrc",
+    ".yarnrc",
+    ".prettierrc",
+    ".eslintrc",
+    ".babelrc",
+    ".dockerignore",
+    ".htaccess",
+    ".bashrc",
+    ".zshrc",
+    ".profile",
+    ".vimrc",
+];
+
 fn preview_extension_allowed(file_name: &str) -> Option<String> {
-    let (_, ext) = file_name.trim().rsplit_once('.')?;
-    let lower = ext.to_ascii_lowercase();
-    if TEXT_PREVIEW_EXTS.contains(&lower.as_str()) {
-        Some(lower)
+    let base = file_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return None;
+    }
+    if TEXT_PREVIEW_DOTFILES.contains(&base.as_str()) {
+        return Some(base.trim_start_matches('.').to_owned());
+    }
+    if base.starts_with(".env.") && base.len() > 5 {
+        return Some("env".to_owned());
+    }
+    let (stem, ext) = base.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    if TEXT_PREVIEW_EXTS.contains(&ext) {
+        Some(ext.to_owned())
     } else {
         None
     }
@@ -5220,7 +5533,7 @@ pub async fn read_text_preview(
         }
         if let Some(p) = media_path {
             let pb = PathBuf::from(p);
-            if pb.is_file() {
+            if safe_preview_cache_path(&tg.cache_dir_for(&handles.slot), &pb).is_some() {
                 cached_file = Some(pb);
             }
         }
@@ -5232,13 +5545,13 @@ pub async fn read_text_preview(
             let preview_path = cache_dir
                 .join("files")
                 .join(format!("{peer_id}_{message_id}.preview.{ext_hint}"));
-            if preview_path.is_file() {
+            if safe_preview_cache_path(&cache_dir, &preview_path).is_some() {
                 cached_file = Some(preview_path);
             } else {
                 let normal_path = cache_dir
                     .join("files")
                     .join(format!("{peer_id}_{message_id}.{ext_hint}"));
-                if normal_path.is_file() {
+                if safe_preview_cache_path(&cache_dir, &normal_path).is_some() {
                     cached_file = Some(normal_path);
                 }
             }
@@ -5248,7 +5561,9 @@ pub async fn read_text_preview(
                 if ephemeral && !allow_ttl {
                     return Err(UiError::new("MEDIA_EPHEMERAL", "self-destructing media cannot be previewed"));
                 }
-                cached_file = Some(path);
+                if safe_preview_cache_path(&cache_dir, &path).is_some() {
+                    cached_file = Some(path);
+                }
             }
         }
     }
@@ -5289,9 +5604,11 @@ pub async fn read_text_preview(
             return Err(UiError::new("MEDIA_EPHEMERAL", "self-destructing media cannot be previewed"));
         }
         let info = media::describe_with_opts(&message, allow_ttl, false);
+        let mime = media::document_mime(&message);
         if background
-            && crate::download::is_auto_download_blocked(
+            && crate::download::is_auto_download_blocked_with_mime(
                 &info.file_name,
+                mime.as_deref(),
                 settings_snap.block_dangerous_auto_download,
                 settings_snap.block_archive_auto_download,
             )
@@ -5392,11 +5709,27 @@ pub async fn read_text_preview(
         (target, ext)
     };
 
+    let preview_cache_root = tg.cache_dir_for(&handles.slot);
     tauri::async_runtime::spawn_blocking(move || -> Result<TextFilePreview, UiError> {
         let _lease = lease;
         use std::io::Read;
-        let file = std::fs::File::open(&target_path)?;
-        let total_bytes = file.metadata()?.len();
+        let verified = safe_preview_cache_path(&preview_cache_root, &target_path).ok_or_else(|| {
+            UiError::new("MEDIA_PATH_INVALID", "preview path is outside account cache or symlinked")
+        })?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut opts, 0x0020_0000);
+        let file = opts.open(&verified)?;
+        let file_meta = file.metadata()?;
+        #[cfg(windows)]
+        if std::os::windows::fs::MetadataExt::file_attributes(&file_meta) & 0x400 != 0 {
+            return Err(UiError::new(
+                "MEDIA_PATH_INVALID",
+                "preview file is a reparse point",
+            ));
+        }
+        let total_bytes = file_meta.len();
         if total_bytes > MAX_TEXT_PREVIEW_FILE_BYTES {
             return Err(UiError::new("PREVIEW_TOO_LARGE", "file exceeds 512 KB preview limit"));
         }
@@ -5407,6 +5740,28 @@ pub async fn read_text_preview(
     })
     .await
     .map_err(UiError::internal)?
+}
+
+/// Ensures a text-preview candidate is a regular non-symlink file inside `cache_dir`.
+fn safe_preview_cache_path(cache_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    if let Some(parent) = candidate.parent() {
+        if std::fs::symlink_metadata(parent)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+    }
+    let canon_root = std::fs::canonicalize(cache_dir).ok()?;
+    let canon_file = std::fs::canonicalize(candidate).ok()?;
+    if !canon_file.starts_with(&canon_root) {
+        return None;
+    }
+    Some(canon_file)
 }
 
 /// Whether a read receipt may be sent for `peer_id`: ghost mode keeps the
@@ -5909,7 +6264,7 @@ mod slot_tests {
         let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
         let bad = "../x";
-        let send_err = send_message_with_options(&tg, Some(bad), 1, "hello", None, false, None, None)
+        let send_err = send_message_with_options(&tg, Some(bad), 1, "hello", None, false, None, None, false)
             .await
             .expect_err("send_message_with_options must validate the slot");
         assert_eq!(send_err.code, "SLOT_INVALID");
@@ -6332,13 +6687,18 @@ mod read_outbox_tests {
             last_reply_sender_id: None,
             last_outgoing: false,
             unread: 0,
+            unread_mark: false,
             pinned: false,
+            server_pinned: false,
+            server_pin_order: 0,
             local_pin_order: 0,
             archived: false,
             photo_id: None,
             read_outbox: 0,
+            read_inbox_max_id: 0,
             unread_reactions: 0,
             muted: false,
+            mute_until: 0,
             contact: false,
             bot: false,
             presence: None,
@@ -6697,6 +7057,7 @@ mod read_outbox_tests {
             kind: "text".into(),
             outgoing: false,
             edited: false,
+            edit_date: None,
             image_w: 0,
             image_h: 0,
             file_name: String::new(),
@@ -7275,13 +7636,18 @@ mod dialog_cursor_tests {
             last_reply_to_id: None,
             last_reply_sender_id: None,
             unread: 0,
+            unread_mark: false,
             pinned: false,
+            server_pinned: false,
+            server_pin_order: 0,
             local_pin_order: 0,
             archived: false,
             photo_id: None,
             read_outbox: 0,
+            read_inbox_max_id: 0,
             unread_reactions: 0,
             muted: false,
+            mute_until: 0,
             contact: true,
             bot: false,
             presence: None,
@@ -7299,6 +7665,7 @@ mod dialog_cursor_tests {
                 state: DialogCursorState::Active {
                     iter: client.iter_dialogs(),
                     seen: Default::default(),
+                    start_revs: Default::default(),
                     preserve_removed: false,
                     unlimited_pins: false,
                 },
@@ -7521,6 +7888,7 @@ mod dialog_cursor_tests {
                     kind: "text".into(),
                     outgoing: true,
                     edited: false,
+                    edit_date: None,
                     image_w: 0,
                     image_h: 0,
                     file_name: String::new(),
@@ -7656,6 +8024,14 @@ mod dialog_cursor_tests {
     }
 
     #[test]
+    fn prepare_plain_text_preserves_markdown_punctuation_verbatim() {
+        let payload = "#kyus_preset test\n{\"note\":\"**важно** __keep__ `raw`\"}";
+        let (plain, entities) = super::prepare_plain_text(payload).unwrap();
+        assert_eq!(plain, payload);
+        assert!(entities.is_empty());
+    }
+
+    #[test]
     fn text_file_preview_serializes_total_bytes_in_camel_case() {
         let preview = super::TextFilePreview {
             text: "hi".into(),
@@ -7694,5 +8070,116 @@ mod dialog_cursor_tests {
             .ends_with(" (1).txt"));
         assert!(super::utf16_units(partial.file_name().unwrap().to_str().unwrap()) <= 255);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wave5_raw_service_discussion_root_and_replies_cursor() {
+        use grammers_client::tl;
+        // #059: Message::Service converts cleanly in raw_message_row.
+        let svc = tl::enums::Message::Service(tl::types::MessageService {
+            out: true,
+            mentioned: false,
+            media_unread: false,
+            reactions_are_possible: false,
+            silent: false,
+            post: false,
+            legacy: false,
+            id: 44,
+            from_id: Some(tl::enums::Peer::User(tl::types::PeerUser { user_id: 7 })),
+            peer_id: tl::enums::Peer::Chat(tl::types::PeerChat { chat_id: 99 }),
+            saved_peer_id: None,
+            reply_to: None,
+            date: 1_700_000_000,
+            action: tl::enums::MessageAction::PinMessage,
+            reactions: None,
+            ttl_period: None,
+        });
+        let row = super::raw_message_row(&svc, -99, &std::collections::HashMap::new())
+            .expect("service message must be retained in raw_message_row");
+        assert_eq!(row.id, 44);
+        assert_eq!(row.kind, "service");
+        assert!(row.text.contains("закрепили сообщение"));
+
+        // #066: Discussion root is picked from the END (oldest), preferring linked discussion peer.
+        let make_raw = |id: i32, chan_id: i64| {
+            tl::enums::Message::Message(tl::types::Message {
+                out: false,
+                mentioned: false,
+                media_unread: false,
+                silent: false,
+                post: false,
+                from_scheduled: false,
+                legacy: false,
+                edit_hide: false,
+                pinned: false,
+                noforwards: false,
+                invert_media: false,
+                offline: false,
+                video_processing_pending: false,
+                paid_suggested_post_stars: false,
+                paid_suggested_post_ton: false,
+                id,
+                from_id: None,
+                from_boosts_applied: None,
+                peer_id: tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: chan_id }),
+                saved_peer_id: None,
+                fwd_from: None,
+                via_bot_id: None,
+                via_business_bot_id: None,
+                reply_to: None,
+                date: 100,
+                message: format!("m{id}"),
+                media: None,
+                reply_markup: None,
+                entities: None,
+                views: None,
+                forwards: None,
+                replies: None,
+                edit_date: None,
+                post_author: None,
+                grouped_id: None,
+                reactions: None,
+                restriction_reason: None,
+                ttl_period: None,
+                quick_reply_shortcut_id: None,
+                effect: None,
+                factcheck: None,
+                report_delivery_until_date: None,
+                paid_message_stars: None,
+                suggested_post: None,
+                schedule_repeat_period: None,
+                summary_from_language: None,
+                rich_message: None,
+                from_rank: None,
+                guestchat_via_from: None,
+            })
+        };
+        let disc_msgs = vec![make_raw(500, 200), make_raw(100, 200)];
+        let (_, root, dpid) = super::pick_discussion_root(&disc_msgs, -1_000_000_000_100).unwrap();
+        assert_eq!(root.id, 100, "oldest message at end of vector is discussion root");
+        assert_eq!(dpid, -1_000_000_000_200);
+
+        // #069: Raw cursor uses ALL TL variants including Empty so filtered pages still advance.
+        let slice_msgs = vec![
+            tl::enums::Message::Empty(tl::types::MessageEmpty { id: 15, peer_id: None }),
+            svc,
+        ];
+        let (next, has_more) = super::compute_replies_cursor(&slice_msgs, Some(50), 100, false);
+        assert_eq!(next, Some(15));
+        assert!(has_more);
+        let (term_next, term_more) = super::compute_replies_cursor(&slice_msgs, None, 2, true);
+        assert_eq!(term_next, None);
+        assert!(!term_more);
+    }
+
+    #[test]
+    fn preview_extension_allows_dotfiles_and_rejects_binaries() {
+        assert_eq!(super::preview_extension_allowed(".env").as_deref(), Some("env"));
+        assert_eq!(super::preview_extension_allowed(".env.local").as_deref(), Some("env"));
+        assert_eq!(super::preview_extension_allowed(".gitignore").as_deref(), Some("gitignore"));
+        assert_eq!(super::preview_extension_allowed(".editorconfig").as_deref(), Some("editorconfig"));
+        assert_eq!(super::preview_extension_allowed("config.toml").as_deref(), Some("toml"));
+        assert_eq!(super::preview_extension_allowed("image.png"), None);
+        assert_eq!(super::preview_extension_allowed("archive.bin"), None);
     }
 }

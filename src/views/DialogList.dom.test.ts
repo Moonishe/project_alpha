@@ -41,6 +41,8 @@ function mountList(
     dialogs?: Dialog[];
     onmanagefolders?: () => void;
     onreorderfolders?: (order: number[]) => void;
+    onvisiblechange?: (rows: Dialog[]) => void;
+    unlimitedPins?: boolean;
   } = {},
 ) {
   const target = document.createElement("div");
@@ -68,6 +70,8 @@ function mountList(
       ondelete: vi.fn(),
       onmanagefolders: options.onmanagefolders,
       onreorderfolders: options.onreorderfolders,
+      onvisiblechange: options.onvisiblechange,
+      unlimitedPins: options.unlimitedPins ?? false,
       compact: options.compact ?? false,
       slot: options.slot,
       folders: options.folders ?? [],
@@ -1112,6 +1116,37 @@ describe("DialogList folder gear button and 3s hold-to-reorder", () => {
     expect(getFolderLabels()).toEqual(["Все чаты", "Folder 34", "Folder 12"]);
 
     await vi.advanceTimersByTimeAsync(1);
+    view.unmount();
+  });
+
+  it("uses folder pinnedPeers order even with unlimitedPins and manualOrder, ignoring global pins (#015, #016)", () => {
+    const dialogs: Dialog[] = [
+      makeDialog({ id: 1, title: "GlobalPin", pinned: true, localPinOrder: 99, lastDate: 500 }),
+      makeDialog({ id: 2, title: "FolderPinSecond", pinned: false, localPinOrder: 10, lastDate: 400 }),
+      makeDialog({ id: 3, title: "FolderPinFirst", pinned: false, localPinOrder: 1, lastDate: 300 }),
+      makeDialog({ id: 4, title: "Regular", pinned: false, localPinOrder: 0, lastDate: 200 }),
+    ];
+    const workFolder: Folder = {
+      ...makeFolder(12),
+      include: [1, 4],
+      pinnedPeers: [3, 2],
+    };
+    localStorage.setItem("kyus.chatOrder:acc1:12", JSON.stringify([4, 1, 2, 3]));
+    let visible: Dialog[] = [];
+    const view = mountList({
+      slot: "acc1",
+      dialogs,
+      folders: [workFolder],
+      unlimitedPins: true,
+      onvisiblechange: (rows: Dialog[]) => {
+        visible = rows;
+      },
+    });
+    tabNamed(view.target, "Folder 12").click();
+    flushSync();
+    // Folder pins [3, 2] MUST come first in exact folder.pinnedPeers order (NOT localPinOrder),
+    // and manualOrder applies only to the non-folder-pinned remainder [4, 1] (global pin 1 does NOT outrank!).
+    expect(visible.map((d) => d.id)).toEqual([3, 2, 4, 1]);
     view.unmount();
   });
 });

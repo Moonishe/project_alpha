@@ -17,9 +17,11 @@
   let {
     slot = undefined,
     onopenchat,
+    compactChip = false,
   }: {
     slot?: string;
     onopenchat: (peerId: number) => void;
+    compactChip?: boolean;
   } = $props();
 
   let rawEntries = $state.raw<BirthdayEntry[]>([]);
@@ -28,6 +30,50 @@
   let wrapEl = $state<HTMLDivElement>();
   let popoverEl = $state<HTMLDivElement>();
   let pillBtn = $state<HTMLButtonElement>();
+
+  function localDayKey(d: Date): string {
+    return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+  }
+
+  $effect(() => {
+    let midnightTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const refreshIfDayChanged = () => {
+      const now = new Date();
+      if (localDayKey(now) !== localDayKey(refDate)) {
+        refDate = now;
+      }
+    };
+
+    const scheduleMidnight = () => {
+      if (midnightTimer !== null) clearTimeout(midnightTimer);
+      const now = new Date();
+      const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 250);
+      const delay = Math.max(1000, Math.min(86_400_000, nextMidnight.getTime() - now.getTime()));
+      midnightTimer = setTimeout(() => {
+        midnightTimer = null;
+        refreshIfDayChanged();
+        scheduleMidnight();
+      }, delay);
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") refreshIfDayChanged();
+    };
+
+    scheduleMidnight();
+    window.addEventListener("focus", refreshIfDayChanged);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      if (midnightTimer !== null) {
+        clearTimeout(midnightTimer);
+        midnightTimer = null;
+      }
+      window.removeEventListener("focus", refreshIfDayChanged);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  });
 
   $effect(() => {
     if (open && popoverEl) {
@@ -111,7 +157,46 @@
     return out;
   });
 
-  const pillGroups = $derived(groups.slice(0, 2));
+  const pillGroups = $derived(groups.slice(0, compactChip ? 1 : 2));
+  let popoverStyle = $state("");
+
+  function placePopover() {
+    const btn = pillBtn;
+    if (!btn) return;
+    const r = btn.getBoundingClientRect();
+    const m = 8;
+    const width = Math.min(300, Math.max(200, window.innerWidth - m * 2));
+    const height = popoverEl?.offsetHeight ?? 260;
+    const below = r.bottom + 6;
+    const rawTop =
+      below + height > window.innerHeight - m && r.top - 6 - height > m
+        ? r.top - 6 - height
+        : below;
+    const top = Math.max(m, Math.min(rawTop, Math.max(m, window.innerHeight - height - m)));
+    const left = Math.min(Math.max(m, r.left), Math.max(m, window.innerWidth - width - m));
+    popoverStyle = `top:${Math.round(top)}px;left:${Math.round(left)}px;width:${Math.round(width)}px;`;
+  }
+
+  $effect(() => {
+    if (!open || !compactChip) {
+      popoverStyle = "";
+      return;
+    }
+    const reposition = () => placePopover();
+    placePopover();
+    void tick().then(() => {
+      if (open) reposition();
+    });
+    window.addEventListener("resize", reposition);
+    window.addEventListener("scroll", reposition, true);
+    const ro = typeof ResizeObserver !== "undefined" && pillBtn ? new ResizeObserver(reposition) : null;
+    if (ro && pillBtn) ro.observe(pillBtn);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", reposition);
+      window.removeEventListener("scroll", reposition, true);
+    };
+  });
 
   function openPerson(peerId: number) {
     open = false;
@@ -144,7 +229,7 @@
 <svelte:window onkeydowncapture={onWindowKeydown} />
 
 {#if settings.showBirthdaysPill && pillGroups.length > 0}
-  <div class="bday-wrap" bind:this={wrapEl}>
+  <div class="bday-wrap" class:compact={compactChip} bind:this={wrapEl}>
     <button
       type="button"
       class="bday-pill"
@@ -175,7 +260,15 @@
     </button>
 
     {#if open}
-      <div class="bday-popover glass-panel" role="dialog" tabindex="-1" bind:this={popoverEl} aria-label="Ближайшие дни рождения">
+      <div
+        class="bday-popover glass-panel"
+        class:anchored={compactChip}
+        style={compactChip ? popoverStyle : undefined}
+        role="dialog"
+        tabindex="-1"
+        bind:this={popoverEl}
+        aria-label="Ближайшие дни рождения"
+      >
         <div class="bday-head">Дни рождения</div>
         <div class="bday-list">
           {#each groups as group (group.key)}
@@ -336,7 +429,7 @@
     top: calc(100% - 2px);
     left: 10px;
     right: 10px;
-    z-index: var(--z-popover, 40);
+    z-index: var(--z-popover, 20);
     max-width: 296px;
     max-height: min(320px, calc(100vh - 160px));
     display: flex;
@@ -379,6 +472,7 @@
   }
 
   .bday-list {
+    min-height: 0;
     overflow-y: auto;
     padding: 8px;
     display: flex;
@@ -439,5 +533,44 @@
   .bday-age {
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim-glass, var(--text-dim));
+  }
+
+  .bday-wrap.compact {
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+  }
+
+  .bday-wrap.compact .bday-pill {
+    min-height: 28px;
+    padding: 3px 10px;
+    gap: 6px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    box-shadow: none;
+  }
+
+  .bday-wrap.compact .bday-pill:hover,
+  .bday-wrap.compact .bday-pill.open {
+    background: var(--hover-quiet, var(--bg-hover));
+  }
+
+  .bday-wrap.compact .bday-sep {
+    height: 12px;
+  }
+
+  .bday-wrap.compact .bday-ava {
+    box-shadow: 0 0 0 1.5px var(--bg-input);
+  }
+
+  .bday-popover.anchored {
+    position: fixed;
+    right: auto;
+    z-index: var(--z-popover, 20);
+    max-width: min(300px, calc(100vw - 16px));
+    max-height: min(60vh, 360px);
+    overflow: hidden;
   }
 </style>

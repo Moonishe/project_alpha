@@ -712,6 +712,9 @@ pub enum DialogCursorState {
         /// Peers actually returned during THIS generation. Final destructive
         /// reconciliation happens only when the iterator is exhausted.
         seen: std::collections::HashSet<i64>,
+        /// Per-dialog `live_rev` snapshot captured at generation start so final
+        /// reconciliation spares dialogs created or updated live mid-resync (#014).
+        start_revs: std::collections::HashMap<i64, i64>,
         /// Settings captured at generation start, so a mid-resync toggle cannot
         /// mix old and new retention/pin semantics.
         preserve_removed: bool,
@@ -833,7 +836,8 @@ pub struct Accounts {
     /// round-trip. The first caller's Handles ride with the batch, so a
     /// mid-window account switch cannot redirect the fetch to another
     /// account — and two accounts in the same chat never share a batch.
-    image_batches: Arc<std::sync::Mutex<HashMap<(String, i64), (Handles, Vec<(i32, PictureWaiter)>)>>>,
+    image_batches:
+        Arc<std::sync::Mutex<HashMap<(String, u64, i64), (Handles, Vec<(i32, PictureWaiter)>)>>>,
     /// Single-flight results for avatar/message-image/custom-emoji work, by
     /// (slot, lifecycle generation, key): concurrent requests for one picture
     /// share ONE fetch instead of each spending a round-trip.
@@ -867,6 +871,8 @@ pub struct Accounts {
     /// `schedule_unread_retry`): the last change of a burst must reach the
     /// tray even when no further event arrives to trigger a sweep.
     unread_trailing: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic sequence for unread sweeps so a slow sweep cannot overwrite a newer total.
+    unread_sweep_seq: std::sync::atomic::AtomicU64,
     /// One delayed offline packet may be pending at a time PER ACCOUNT
     /// (ghost online): a burst of sends costs one packet, not one per
     /// message — but account B's send must never coalesce into account A's
@@ -889,9 +895,8 @@ pub struct Accounts {
     /// next value, so a supervisor or a half-finished connect can tell its own
     /// connection from a replacement (A-M1).
     connection_seq: std::sync::atomic::AtomicU64,
-    /// Desired active chat peer id for the active account (`0` = none), kept
-    /// atomically so `set_active_chat` never drops an update under lock contention.
-    desired_active_chat: std::sync::atomic::AtomicI64,
+    /// Desired active chat + optional forum topic for the active account (#041).
+    desired_active_view: std::sync::Mutex<crate::updates::ActiveView>,
     /// Serializes concurrent `reconnect_all` invocations so proxy/advanced changes
     /// cannot race each other while rebuilding pools.
     reconnect_lock: tokio::sync::Mutex<()>,
@@ -1256,16 +1261,64 @@ pub fn migrate_legacy_layout(data_dir: &Path, cache_dir: &Path) -> Result<Option
 
     let home = account_dir(data_dir, &slot);
     if home.exists() {
-        // Never overwrite an account: the legacy file steps aside instead.
-        std::fs::rename(&legacy, data_dir.join(format!("{DB_FILE}.legacy")))?;
+        // Never overwrite an account or a prior backup: the legacy file steps aside
+        // along with its WAL/SHM sidecars using a non-clobbering archive name.
+        let base_free = |candidate: &str| {
+            !data_dir.join(candidate).exists()
+                && !data_dir.join(format!("{candidate}-wal")).exists()
+                && !data_dir.join(format!("{candidate}-shm")).exists()
+        };
+        let base_name = if base_free(&format!("{DB_FILE}.legacy")) {
+            format!("{DB_FILE}.legacy")
+        } else {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut chosen = format!("{DB_FILE}.legacy.{ts}");
+            let mut seq = 1u32;
+            while !base_free(&chosen) {
+                chosen = format!("{DB_FILE}.legacy.{ts}.{seq}");
+                seq = seq.saturating_add(1);
+            }
+            chosen
+        };
+        let dest_legacy = data_dir.join(&base_name);
+        std::fs::rename(&legacy, &dest_legacy)?;
+        let mut moved_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = data_dir.join(format!("{DB_FILE}{suffix}"));
+            if sidecar.exists() {
+                let dest_sidecar = data_dir.join(format!("{base_name}{suffix}"));
+                if let Err(err) = std::fs::rename(&sidecar, &dest_sidecar) {
+                    for (src_sc, dst_sc) in moved_sidecars.into_iter().rev() {
+                        let _ = std::fs::rename(dst_sc, src_sc);
+                    }
+                    let _ = std::fs::rename(&dest_legacy, &legacy);
+                    return Err(err.into());
+                }
+                moved_sidecars.push((sidecar, dest_sidecar));
+            }
+        }
         return Ok(None);
     }
     std::fs::create_dir_all(&home)?;
-    std::fs::rename(&legacy, home.join(DB_FILE))?;
+    let dest_db = home.join(DB_FILE);
+    std::fs::rename(&legacy, &dest_db)?;
+    let mut moved_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
     for suffix in ["-wal", "-shm"] {
         let sidecar = data_dir.join(format!("{DB_FILE}{suffix}"));
         if sidecar.exists() {
-            let _ = std::fs::rename(&sidecar, home.join(format!("{DB_FILE}{suffix}")));
+            let dest_sidecar = home.join(format!("{DB_FILE}{suffix}"));
+            if let Err(err) = std::fs::rename(&sidecar, &dest_sidecar) {
+                for (src_sc, dst_sc) in moved_sidecars.into_iter().rev() {
+                    let _ = std::fs::rename(dst_sc, src_sc);
+                }
+                let _ = std::fs::rename(&dest_db, &legacy);
+                let _ = std::fs::remove_dir(&home);
+                return Err(err.into());
+            }
+            moved_sidecars.push((sidecar, dest_sidecar));
         }
     }
     // The name is only known after the next sign-in check; a minimal file
@@ -1830,12 +1883,13 @@ impl Accounts {
             qr_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             qr_dead: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             unread_trailing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            unread_sweep_seq: std::sync::atomic::AtomicU64::new(0),
             offline_pending: std::sync::Mutex::new(HashMap::new()),
             connect_retrying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             slot_lifecycle: Arc::new(std::sync::Mutex::new(HashMap::new())),
             logging_out: Arc::new(std::sync::Mutex::new(HashMap::new())),
             connection_seq: std::sync::atomic::AtomicU64::new(0),
-            desired_active_chat: std::sync::atomic::AtomicI64::new(0),
+            desired_active_view: std::sync::Mutex::new(crate::updates::ActiveView::default()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             route_syncing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_proxy_rotation: std::sync::Mutex::new(None),
@@ -2431,6 +2485,7 @@ impl Accounts {
                 snap.doh_provider,
                 snap.custom_doh_url.clone(),
                 snap.ip_strategy,
+                snap.tg_ws_proxy_dc_map.clone(),
             )
             .await;
             self.settings.update_proxy_pings(&results)?
@@ -2487,14 +2542,76 @@ impl Accounts {
         Ok(Some(fresh))
     }
 
+    /// Returns the active account's home DC ID (defaulting to DC2 when unavailable),
+    /// used by multi-DC TG WS Proxy diagnostics (#038).
+    pub async fn active_home_dc(&self) -> i32 {
+        let inner = self.inner.lock().await;
+        let slot = inner.active.as_str();
+        let session = inner
+            .accounts
+            .get(slot)
+            .and_then(|acc| acc.connection.as_ref())
+            .map(|conn| Arc::clone(&conn.session));
+        drop(inner);
+        session
+            .and_then(|s| grammers_session::Session::home_dc_id(&*s).ok())
+            .filter(|dc| (1..=5).contains(dc))
+            .unwrap_or(2)
+    }
+
+    fn subscription_refresh_gens() -> &'static std::sync::Mutex<HashMap<String, u64>> {
+        static SUB_GEN: OnceLock<std::sync::Mutex<HashMap<String, u64>>> = OnceLock::new();
+        SUB_GEN.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    }
+
+    fn next_subscription_refresh_gen(sub_id: &str) -> u64 {
+        let mut g = Self::subscription_refresh_gens()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = g.entry(sub_id.to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    fn is_latest_subscription_refresh_gen(sub_id: &str, gen_id: u64) -> bool {
+        let g = Self::subscription_refresh_gens()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        g.get(sub_id).copied().unwrap_or(0) == gen_id
+    }
+
+    fn effective_proxy_route_signature(
+        s: &crate::settings::AppSettings,
+    ) -> (bool, bool, Option<crate::net::proxy_store::ProxyEntry>, String, Option<crate::net::proxy_store::ProxyEntry>) {
+        let active = s
+            .active_proxy_id
+            .as_deref()
+            .and_then(|id| s.proxies.iter().find(|p| p.id == id))
+            .cloned();
+        let media = s
+            .media_proxy_id
+            .as_deref()
+            .and_then(|id| s.proxies.iter().find(|p| p.id == id))
+            .cloned();
+        (
+            s.tg_ws_proxy_enabled,
+            s.proxy_enabled,
+            active,
+            s.media_route_mode.clone(),
+            media,
+        )
+    }
+
     pub async fn refresh_subscription_by_id(&self, id: &str) -> Result<crate::settings::AppSettings, UiError> {
         let snap = self.settings.get();
+        let before_route = Self::effective_proxy_route_signature(&snap);
         let sub = snap
             .proxy_subscriptions
             .iter()
             .find(|s| s.id == id)
             .cloned()
             .ok_or_else(|| UiError::new("SUB_NOT_FOUND", "subscription not found"))?;
+        let gen_id = Self::next_subscription_refresh_gen(id);
         let hwid = crate::net::subscription::compute_hwid_token(&self.config_dir);
         let res = crate::net::subscription::fetch_subscription(
             &sub,
@@ -2505,9 +2622,16 @@ impl Accounts {
         )
         .await
         .map_err(|e| e.message);
+        // Drop stale out-of-order refresh responses (#064).
+        if !Self::is_latest_subscription_refresh_gen(id, gen_id) {
+            return Ok(self.settings.get());
+        }
         let ok = res.is_ok();
-        let updated = self.settings.apply_subscription_refresh(id, res)?;
-        if ok && updated.proxy_enabled {
+        let updated = self
+            .settings
+            .apply_subscription_refresh_checked(id, Some(&sub.url), res)?;
+        // Reconnect ONLY when the effective active/media route actually changed (#063).
+        if ok && Self::effective_proxy_route_signature(&updated) != before_route {
             crate::net::http_client::clear_client_cache();
             crate::net::webproxy::clear_client_cache();
             crate::net::hysteria2::clear_connection_pool();
@@ -2518,6 +2642,7 @@ impl Accounts {
 
     pub async fn refresh_due_subscriptions(&self, force: bool) -> Result<crate::settings::AppSettings, UiError> {
         let snap = self.settings.get();
+        let before_route = Self::effective_proxy_route_signature(&snap);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -2535,6 +2660,7 @@ impl Accounts {
                     continue;
                 }
             }
+            let gen_id = Self::next_subscription_refresh_gen(&sub.id);
             let res = crate::net::subscription::fetch_subscription(
                 sub,
                 &hwid,
@@ -2544,11 +2670,18 @@ impl Accounts {
             )
             .await
             .map_err(|e| e.message);
+            if !Self::is_latest_subscription_refresh_gen(&sub.id, gen_id) {
+                latest = self.settings.get();
+                continue;
+            }
             let fetched = res.is_ok();
-            latest = match self.settings.apply_subscription_refresh(&sub.id, res) {
+            latest = match self
+                .settings
+                .apply_subscription_refresh_checked(&sub.id, Some(&sub.url), res)
+            {
                 Ok(updated) => updated,
                 Err(err) => {
-                    if any_ok && latest.proxy_enabled {
+                    if any_ok && Self::effective_proxy_route_signature(&latest) != before_route {
                         crate::net::http_client::clear_client_cache();
                         crate::net::webproxy::clear_client_cache();
                         crate::net::hysteria2::clear_connection_pool();
@@ -2559,7 +2692,7 @@ impl Accounts {
             };
             any_ok |= fetched;
         }
-        if any_ok && latest.proxy_enabled {
+        if any_ok && Self::effective_proxy_route_signature(&latest) != before_route {
             crate::net::http_client::clear_client_cache();
             crate::net::webproxy::clear_client_cache();
             crate::net::hysteria2::clear_connection_pool();
@@ -3027,7 +3160,14 @@ impl Accounts {
                 // check_password). Re-fetch through our guard so the phone flow
                 // gets the same validation as the QR flow. The clone is scoped
                 // to this arm (no ready/adopt here), so it never blocks a rename.
-                let client = self.connect(&mut inner, &slot)?.client.clone();
+                let client = match self.connect(&mut inner, &slot) {
+                    Ok(conn) => conn.client.clone(),
+                    Err(err) => {
+                        self.ensure_account(&mut inner, &slot).login =
+                            Login::PasswordPending { hint: None };
+                        return Err(err);
+                    }
+                };
                 match self.probe_password(&client).await {
                     Ok(Some(token)) => {
                         let hint = token.hint().map(str::to_owned);
@@ -3322,8 +3462,9 @@ impl Accounts {
         // E1: demote the previous active to lazy — drop its connection/update
         // task but keep its record and database for the unread sweep.
         if previous != committed && !previous.is_empty() {
-            self.desired_active_chat
-                .store(0, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut view) = self.desired_active_view.lock() {
+                *view = crate::updates::ActiveView::default();
+            }
             self.demote_to_lazy(&mut inner, &previous).await;
             inner.lazy_unread_cache.remove(previous.as_str());
         }
@@ -3565,8 +3706,9 @@ impl Accounts {
         if inner.active != active || !self.security.is_slot_hidden_now(&active) {
             return;
         }
-        self.desired_active_chat
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut view) = self.desired_active_view.lock() {
+            *view = crate::updates::ActiveView::default();
+        }
         self.demote_to_lazy(&mut inner, &active).await;
         inner.active.clear();
         self.sync_window_active(&inner);
@@ -3797,24 +3939,36 @@ impl Accounts {
     }
 
     pub fn set_active_chat(&self, peer_id: Option<i64>) {
-        self.desired_active_chat
-            .store(peer_id.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+        let view = crate::updates::ActiveView::new(peer_id, None);
+        if let Ok(mut guard) = self.desired_active_view.lock() {
+            *guard = view;
+        }
         if let Ok(inner) = self.inner.try_lock() {
             if let Some(slot) = inner.accounts.get(&inner.active) {
-                slot.ui.set_active_chat(peer_id);
+                slot.ui.set_active_view(view);
             }
         }
     }
 
-    pub async fn set_active_chat_async(&self, peer_id: Option<i64>) {
-        self.desired_active_chat
-            .store(peer_id.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    pub async fn set_active_chat_async(
+        &self,
+        peer_id: Option<i64>,
+        topic_id: Option<i32>,
+        expected_slot: Option<&str>,
+    ) {
+        let view = crate::updates::ActiveView::new(peer_id, topic_id);
         let inner = self.inner.lock().await;
-        let latest = self
-            .desired_active_chat
-            .load(std::sync::atomic::Ordering::Relaxed);
+        // Reject delayed active-view updates from a previously active account (#041).
+        if let Some(expected) = expected_slot {
+            if inner.active != expected {
+                return;
+            }
+        }
+        if let Ok(mut guard) = self.desired_active_view.lock() {
+            *guard = view;
+        }
         if let Some(slot) = inner.accounts.get(&inner.active) {
-            slot.ui.set_active_chat((latest != 0).then_some(latest));
+            slot.ui.set_active_view(view);
         }
     }
 
@@ -4302,7 +4456,7 @@ impl Accounts {
         self.image_batches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|(owner, _), _| owner.as_str() != slot);
+            .retain(|(owner, _, _), _| owner.as_str() != slot);
         // Single-flight registries: an erased account must not leave waiters
         // (or cached results) that the next account could join.
         self.media_flights
@@ -4485,19 +4639,22 @@ impl Accounts {
     /// the backend notifications are unaffected — they run before send.
     fn sync_window_active(&self, inner: &Inner) {
         let desired = self
-            .desired_active_chat
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let desired_opt = (desired != 0).then_some(desired);
+            .desired_active_view
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_default();
         for (slot, account) in &inner.accounts {
             let active = slot == &inner.active;
             account.ui.set_window_active(active);
             if active {
-                account.ui.set_active_chat(desired_opt);
+                account.ui.set_active_view(desired);
             } else {
                 // A private-chat peer id exists in every account: a stale
-                // active_chat on a foreign sink would suppress that account's
+                // active_view on a foreign sink would suppress that account's
                 // notifications while the user reads the same peer id here.
-                account.ui.set_active_chat(None);
+                account
+                    .ui
+                    .set_active_view(crate::updates::ActiveView::default());
             }
         }
     }
@@ -4780,6 +4937,7 @@ impl Accounts {
                     if let Some(task) = inner.qr_task.take() {
                         task.stop().await;
                     }
+                    self.ensure_account(inner, slot).login = Login::Idle;
                 }
                 return self.qr_password_step(inner, slot, &client).await;
             }
@@ -4814,6 +4972,7 @@ impl Accounts {
                                 if let Some(task) = inner.qr_task.take() {
                                     task.stop().await;
                                 }
+                                self.ensure_account(inner, slot).login = Login::Idle;
                             }
                             return self.qr_password_step(inner, slot, &client).await;
                         }
@@ -6078,20 +6237,30 @@ impl Accounts {
             if invalidate_lazy_cache {
                 inner.lazy_unread_cache.clear();
             }
-            self.prepare_unread_snapshot(&inner, &slots, false, !invalidate_lazy_cache)
+            let sweep_seq = self
+                .unread_sweep_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                .wrapping_add(1);
+            (
+                self.prepare_unread_snapshot(&inner, &slots, false, !invalidate_lazy_cache),
+                sweep_seq,
+            )
         };
+        let (snapshot, sweep_seq) = snapshot;
         let (total, populated) = evaluate_unread_snapshot_parts(&self.data_dir, snapshot);
         if !populated.is_empty() {
             if let Ok(mut inner) = self.inner.try_lock() {
                 self.commit_lazy_unread_cache(&mut inner, populated);
             }
         }
-        self.apply_unread_total(total);
+        if self.unread_sweep_seq.load(std::sync::atomic::Ordering::Acquire) == sweep_seq {
+            self.apply_unread_total(total);
+        }
     }
 
     async fn refresh_unread_async(&self, invalidate_lazy_cache: bool) {
         let slots = self.visible_slots();
-        let snapshot = {
+        let (snapshot, sweep_seq) = {
             let mut inner = self.inner.lock().await;
             let now = std::time::Instant::now();
             if inner
@@ -6106,7 +6275,14 @@ impl Accounts {
             if invalidate_lazy_cache {
                 inner.lazy_unread_cache.clear();
             }
-            self.prepare_unread_snapshot(&inner, &slots, false, !invalidate_lazy_cache)
+            let sweep_seq = self
+                .unread_sweep_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                .wrapping_add(1);
+            (
+                self.prepare_unread_snapshot(&inner, &slots, false, !invalidate_lazy_cache),
+                sweep_seq,
+            )
         };
         let data_dir = self.data_dir.clone();
         let (total, populated) = tauri::async_runtime::spawn_blocking(move || {
@@ -6118,7 +6294,9 @@ impl Accounts {
             let mut inner = self.inner.lock().await;
             self.commit_lazy_unread_cache(&mut inner, populated);
         }
-        self.apply_unread_total(total);
+        if self.unread_sweep_seq.load(std::sync::atomic::Ordering::Acquire) == sweep_seq {
+            self.apply_unread_total(total);
+        }
     }
 
     fn request_unread_refresh(&self, inner: &Inner) {
@@ -6204,10 +6382,16 @@ impl Accounts {
             )
             .await;
         }
+        if !self.slot_is_current(&handles.slot, handles.generation) {
+            return Err(UiError::new(
+                "ACCOUNT_GONE",
+                "account slot changed before picture batch fetch",
+            ));
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
-        // The slot rides with the Handles: two accounts in the same chat
-        // never share a batch, even while the manager lock is busy.
-        let key = (handles.slot.clone(), peer_id);
+        // The slot + lifecycle generation ride with the Handles: two accounts or
+        // two lifecycles of the same slot never share a picture batch.
+        let key = (handles.slot.clone(), handles.generation, peer_id);
         let first = {
             let mut batches = self
                 .image_batches
@@ -7323,12 +7507,17 @@ mod tests {
             last_reply_to_id: None,
             last_reply_sender_id: None,
             unread,
+            unread_mark: false,
             pinned: false,
+            server_pinned: false,
+            server_pin_order: 0,
             archived: false,
             photo_id: None,
             read_outbox: 0,
+            read_inbox_max_id: 0,
             unread_reactions: 0,
             muted,
+            mute_until: 0,
             contact: false,
             bot: false,
             presence: None,
@@ -8247,8 +8436,9 @@ mod tests {
         );
         tg.uploads.lock().unwrap().insert(upload_key("111", "t"), uploaded.clone());
         tg.uploads.lock().unwrap().insert(upload_key("222", "t"), uploaded);
-        tg.image_batches.lock().unwrap().insert(("111".to_owned(), 5i64), (handles111.clone(), Vec::new()));
-        tg.image_batches.lock().unwrap().insert(("222".to_owned(), 5i64), (handles222.clone(), Vec::new()));
+        let gen222 = handles222.generation;
+        tg.image_batches.lock().unwrap().insert(("111".to_owned(), gen_seq, 5i64), (handles111.clone(), Vec::new()));
+        tg.image_batches.lock().unwrap().insert(("222".to_owned(), gen222, 5i64), (handles222.clone(), Vec::new()));
         tg.offline_pending.lock().unwrap().insert("111".to_owned(), Arc::new(std::sync::atomic::AtomicBool::new(true)));
         tg.offline_pending.lock().unwrap().insert("222".to_owned(), Arc::new(std::sync::atomic::AtomicBool::new(true)));
         tg.connect_retrying.lock().unwrap().insert("111".to_owned());
@@ -8264,8 +8454,8 @@ mod tests {
         assert!(!tg.slot_is_current("111", gen_seq), "captured handles are stale after forget");
         assert!(tg.uploads.lock().unwrap().get(&upload_key("111", "t")).is_none());
         assert!(tg.uploads.lock().unwrap().get(&upload_key("222", "t")).is_some());
-        assert!(tg.image_batches.lock().unwrap().get(&("111".to_owned(), 5i64)).is_none());
-        assert!(tg.image_batches.lock().unwrap().get(&("222".to_owned(), 5i64)).is_some());
+        assert!(tg.image_batches.lock().unwrap().get(&("111".to_owned(), gen_seq, 5i64)).is_none());
+        assert!(tg.image_batches.lock().unwrap().get(&("222".to_owned(), gen222, 5i64)).is_some());
         assert!(tg.offline_pending.lock().unwrap().get("111").is_none());
         assert!(tg.offline_pending.lock().unwrap().get("222").is_some());
         assert!(!tg.connect_retrying.lock().unwrap().contains("111"));
@@ -10800,6 +10990,7 @@ mod tests {
             kind: "text".into(),
             outgoing: false,
             edited: false,
+            edit_date: None,
             image_w: 0,
             image_h: 0,
             file_name: String::new(),
@@ -11356,6 +11547,7 @@ mod tests {
                 state: DialogCursorState::Active {
                     iter: h_no_auth.client.iter_dialogs(),
                     seen: Default::default(),
+                    start_revs: Default::default(),
                     preserve_removed: false,
                     unlimited_pins: false,
                 },
@@ -11717,5 +11909,15 @@ mod tests {
         assert!(!should_switch_proxy(Some(1000), 950, false)); // <30% gain despite >30ms
         assert!(should_switch_proxy(Some(100), 69, false));
         assert!(should_switch_proxy(Some(200), 100, false));
+    }
+
+    #[test]
+    fn subscription_refresh_gen_shares_state_across_increment_and_check() {
+        let sub = format!("sub-gen-test-{}", std::process::id());
+        let g1 = Telegram::next_subscription_refresh_gen(&sub);
+        assert!(Telegram::is_latest_subscription_refresh_gen(&sub, g1));
+        let g2 = Telegram::next_subscription_refresh_gen(&sub);
+        assert!(!Telegram::is_latest_subscription_refresh_gen(&sub, g1));
+        assert!(Telegram::is_latest_subscription_refresh_gen(&sub, g2));
     }
 }

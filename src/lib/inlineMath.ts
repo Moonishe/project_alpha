@@ -67,24 +67,33 @@ function tokenize(raw: string): Token[] | null {
   return tokens;
 }
 
-export function evaluateArithmetic(expr: string): string | null {
+type EvalOutcome =
+  | { status: "ok"; value: string }
+  | { status: "syntax" }
+  | { status: "eval" };
+
+function evaluateArithmeticDetailed(expr: string): EvalOutcome {
   const trimmed = expr.trim();
-  if (!trimmed || trimmed.length > MAX_EXPR_LEN) return null;
+  if (!trimmed || trimmed.length > MAX_EXPR_LEN) return { status: "syntax" };
   const tokens = tokenize(trimmed);
-  if (!tokens || tokens.length === 0) return null;
+  if (!tokens || tokens.length === 0) return { status: "syntax" };
 
   // Require at least one operator or supported function call so plain numbers/words don't compute.
   const hasComputation = tokens.some(
     (t) => t.type === "op" || (t.type === "ident" && FUNCTIONS.has(t.value)),
   );
-  if (!hasComputation) return null;
+  if (!hasComputation) return { status: "syntax" };
 
   let pos = 0;
+  let evalFailed = false;
   const peek = () => tokens[pos];
   const consume = () => tokens[pos++];
 
   function parseExpr(depth: number): number | null {
-    if (depth > MAX_DEPTH) return null;
+    if (depth > MAX_DEPTH) {
+      evalFailed = true;
+      return null;
+    }
     let left = parseTerm(depth + 1);
     if (left === null) return null;
     while (true) {
@@ -94,13 +103,19 @@ export function evaluateArithmetic(expr: string): string | null {
       const right = parseTerm(depth + 1);
       if (right === null) return null;
       left = tok.value === "+" ? left + right : left - right;
-      if (!Number.isFinite(left)) return null;
+      if (!Number.isFinite(left)) {
+        evalFailed = true;
+        left = 0;
+      }
     }
     return left;
   }
 
   function parseTerm(depth: number): number | null {
-    if (depth > MAX_DEPTH) return null;
+    if (depth > MAX_DEPTH) {
+      evalFailed = true;
+      return null;
+    }
     let left = parseUnary(depth + 1);
     if (left === null) return null;
     while (true) {
@@ -111,20 +126,30 @@ export function evaluateArithmetic(expr: string): string | null {
       consume();
       const right = parseUnary(depth + 1);
       if (right === null) return null;
-      if ((tok.value === "/" || tok.value === "%") && right === 0) return null;
+      if ((tok.value === "/" || tok.value === "%") && right === 0) {
+        evalFailed = true;
+        left = 0;
+        continue;
+      }
       left =
         tok.value === "*"
           ? left * right
           : tok.value === "/"
             ? left / right
             : left % right;
-      if (!Number.isFinite(left)) return null;
+      if (!Number.isFinite(left)) {
+        evalFailed = true;
+        left = 0;
+      }
     }
     return left;
   }
 
   function parseUnary(depth: number): number | null {
-    if (depth > MAX_DEPTH) return null;
+    if (depth > MAX_DEPTH) {
+      evalFailed = true;
+      return null;
+    }
     const tok = peek();
     if (tok && tok.type === "op" && (tok.value === "+" || tok.value === "-")) {
       consume();
@@ -136,23 +161,36 @@ export function evaluateArithmetic(expr: string): string | null {
   }
 
   function parsePower(depth: number): number | null {
-    if (depth > MAX_DEPTH) return null;
+    if (depth > MAX_DEPTH) {
+      evalFailed = true;
+      return null;
+    }
     const base = parsePrimary(depth + 1);
     if (base === null) return null;
     const tok = peek();
     if (tok && tok.type === "op" && tok.value === "^") {
       consume();
       const exp = parseUnary(depth + 1);
-      if (exp === null || Math.abs(exp) > 1000) return null;
+      if (exp === null) return null;
+      if (Math.abs(exp) > 1000) {
+        evalFailed = true;
+        return 0;
+      }
       const res = Math.pow(base, exp);
-      if (!Number.isFinite(res)) return null;
+      if (!Number.isFinite(res)) {
+        evalFailed = true;
+        return 0;
+      }
       return res;
     }
     return base;
   }
 
   function parsePrimary(depth: number): number | null {
-    if (depth > MAX_DEPTH) return null;
+    if (depth > MAX_DEPTH) {
+      evalFailed = true;
+      return null;
+    }
     const tok = peek();
     if (!tok) return null;
     if (tok.type === "num") {
@@ -194,19 +232,32 @@ export function evaluateArithmetic(expr: string): string | null {
               : tok.value === "floor"
                 ? Math.floor(arg)
                 : Math.ceil(arg);
-      return Number.isFinite(fnResult) ? fnResult : null;
+      if (!Number.isFinite(fnResult)) {
+        evalFailed = true;
+        return 0;
+      }
+      return fnResult;
     }
     return null;
   }
 
   const result = parseExpr(0);
-  if (result === null || pos !== tokens.length || !Number.isFinite(result)) return null;
-  if (Math.abs(result) > 1e15) return null;
+  if (result === null || pos !== tokens.length) {
+    return evalFailed ? { status: "eval" } : { status: "syntax" };
+  }
+  if (evalFailed || !Number.isFinite(result) || Math.abs(result) > 1e15) {
+    return { status: "eval" };
+  }
   const cleaned =
     Math.abs(result) < 1e-9 && result !== 0
       ? Number(result.toPrecision(10))
       : Number(result.toFixed(10));
-  return Object.is(cleaned, -0) ? "0" : String(cleaned);
+  return { status: "ok", value: Object.is(cleaned, -0) ? "0" : String(cleaned) };
+}
+
+export function evaluateArithmetic(expr: string): string | null {
+  const outcome = evaluateArithmeticDetailed(expr);
+  return outcome.status === "ok" ? outcome.value : null;
 }
 
 export type InlineMathMatch = {
@@ -224,6 +275,9 @@ const TRAILING_MATH_RE = /(?:^|[\s:;,.=])([0-9a-zA-Z.+\-*/%^()×÷− ]{2,80})=$
 
 /**
  * Extracts a trailing `expr=` arithmetic expression from the composer draft.
+ * Skips prose prefixes (`Total `, `v1.2.3 `) until the first syntactically valid
+ * math segment; if that whole segment fails evaluation (e.g. `10 / 0 + 1=`),
+ * rejects it immediately instead of salvaging a shorter suffix (`0 + 1=`).
  */
 export function extractTrailingInlineMath(draft: string): InlineMathMatch | null {
   if (!draft || !draft.endsWith("=")) return null;
@@ -238,14 +292,17 @@ export function extractTrailingInlineMath(draft: string): InlineMathMatch | null
     if (i > 0 && !/\s/.test(rawExpr[i - 1])) continue;
     const expr = rawExpr.slice(i).trim();
     if (!expr) break;
-    const value = evaluateArithmetic(expr);
-    if (value !== null) {
+    const outcome = evaluateArithmeticDetailed(expr);
+    if (outcome.status === "ok") {
       return {
         start: rawStart + i,
         end: draft.length,
         expr,
-        value,
+        value: outcome.value,
       };
+    }
+    if (outcome.status === "eval") {
+      return null;
     }
   }
   return null;

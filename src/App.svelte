@@ -234,7 +234,7 @@
                 type="text"
                 bind:value={proxyDraft}
                 oninput={() => (proxyTouched = true)}
-                placeholder="Прокси: host:port (пусто — напрямую)"
+                placeholder="Прокси: host:port"
                 aria-label="Прокси"
                 spellcheck="false"
               />

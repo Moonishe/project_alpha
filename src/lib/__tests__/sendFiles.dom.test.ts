@@ -175,7 +175,10 @@ describe("SendFiles image compression controls", () => {
       width: 0,
       height: 0,
       getContext: vi.fn(() => fakeCtx),
-      convertToBlob: vi.fn(async () => new Blob(["rotated-jpeg"], { type: "image/jpeg" })),
+      convertToBlob: vi.fn(
+        async ({ type }: { type?: string } = {}) =>
+          new Blob(["rotated-bytes"], { type: type ?? "image/png" }),
+      ),
     };
     vi.stubGlobal(
       "OffscreenCanvas",
@@ -200,7 +203,9 @@ describe("SendFiles image compression controls", () => {
       expect(onsend).toHaveBeenCalledTimes(1);
       const [sentFiles, , sentAsPhoto] = onsend.mock.calls[0];
       expect(sentAsPhoto).toBe(false);
-      expect(sentFiles[0].name).toBe("photo.jpg");
+      expect(sentFiles[0].name).toBe("photo.png");
+      expect(sentFiles[0].type).toBe("image/png");
+      expect(fakeCtx.fillRect).not.toHaveBeenCalled();
       expect(fakeCanvas.width).toBe(100);
       expect(fakeCanvas.height).toBe(200);
       expect(ops).toEqual([
@@ -355,7 +360,7 @@ describe("SendFiles image compression controls", () => {
       expect(peakInFlight).toBe(2);
       expect(firstPreviewRejected).toBe(true);
       expect(closeSpy).toHaveBeenCalledTimes(12);
-      expect(document.querySelector(".quality-est")?.textContent).not.toContain("…");
+      expect(document.querySelector(".compression-badge")?.textContent).not.toContain("…");
     } finally {
       vi.useRealTimers();
       vi.unstubAllGlobals();
@@ -405,7 +410,7 @@ describe("SendFiles image compression controls", () => {
       await settle();
 
       expect(reencodeSpy).toHaveBeenCalledTimes(2);
-      expect(document.querySelector(".quality-est")?.textContent).not.toContain("…");
+      expect(document.querySelector(".compression-badge")?.textContent).not.toContain("…");
 
       reencodeSpy.mockClear();
 
@@ -729,5 +734,37 @@ describe("reencodeImageFile rotation and flip transform order", () => {
       "draw(-200,-100,400,200)",
       "restore",
     ]);
+  });
+
+  it("Escape peels open compression settings and returns focus to summary before closing SendFiles", async () => {
+    const onclose = vi.fn();
+    render(SendFiles, {
+      props: {
+        files: [makePngFile()],
+        onsend: vi.fn(),
+        onadd: vi.fn(),
+        onpick: vi.fn(),
+        onremove: vi.fn(),
+        onclose,
+      },
+    });
+    await settle();
+
+    const details = document.querySelector<HTMLDetailsElement>("details.compression-details")!;
+    const summary = details.querySelector<HTMLElement>("summary")!;
+    const slider = details.querySelector<HTMLInputElement>("input.quality-slider")!;
+    details.open = true;
+    slider.focus();
+    expect(document.activeElement).toBe(slider);
+
+    await fireEvent.keyDown(slider, { key: "Escape" });
+    await settle();
+    expect(details.open).toBe(false);
+    expect(onclose).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(summary);
+
+    await fireEvent.keyDown(summary, { key: "Escape" });
+    await settle();
+    expect(onclose).toHaveBeenCalledTimes(1);
   });
 });

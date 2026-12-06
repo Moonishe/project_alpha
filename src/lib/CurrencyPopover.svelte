@@ -5,6 +5,7 @@
     convertAmount,
     formatMoney,
     getCurrencyRates,
+    resolveRateGroupFreshness,
     type CurrencyRatesSnapshot,
   } from "./currencyLens";
   import { closeCurrencyPopover, currencyPopover } from "./currencyPopoverState.svelte";
@@ -90,6 +91,30 @@
     };
   });
 
+  const sourceLabel = $derived.by(() => {
+    if (!snapshot) return "Загрузка…";
+    const codes = summaryMode
+      ? [...currencyPopover.matches.map((m) => m.code), prefs.currencyLensTarget]
+      : primaryMatch
+        ? [primaryMatch.code, prefs.currencyLensTarget]
+        : [prefs.currencyLensTarget];
+    const freshness = resolveRateGroupFreshness(snapshot, codes);
+    const label =
+      freshness.source === "live"
+        ? "Актуальный курс"
+        : freshness.source === "cache"
+          ? "Из кэша"
+          : "Базовый курс";
+    if (freshness.updatedAt > 0) {
+      const timeStr = new Date(freshness.updatedAt * 1000).toLocaleTimeString("ru-RU", {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      return `${label} · ${timeStr}`;
+    }
+    return label;
+  });
+
   $effect(() => {
     if (!currencyPopover.open) return;
     void loadRates(false);
@@ -130,6 +155,20 @@
       showToast("Не удалось скопировать");
     }
   }
+
+  let invoker: HTMLElement | null = null;
+
+  $effect(() => {
+    if (currencyPopover.open) {
+      invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      return () => {
+        if (invoker?.isConnected && (!document.activeElement || document.activeElement === document.body || box?.contains(document.activeElement))) {
+          invoker.focus();
+        }
+        invoker = null;
+      };
+    }
+  });
 
   onMount(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -175,7 +214,7 @@
       </span>
       <div class="cl-actions">
         <select
-          class="cl-select"
+          class="os-select cl-select"
           aria-label="Целевая валюта"
           value={prefs.currencyLensTarget}
           onchange={(e) => {
@@ -245,9 +284,7 @@
     {/if}
 
     <div class="cl-foot">
-      <span class="cl-source">
-        {snapshot?.source === "live" ? "Актуальный курс" : snapshot?.source === "cache" ? "Из кэша" : "Базовый курс"}
-      </span>
+      <span class="cl-source">{sourceLabel}</span>
       <button
         type="button"
         class="cl-copy-btn"
@@ -265,13 +302,14 @@
   .cl-popover {
     position: fixed;
     z-index: calc(var(--z-menu, 70) + 5);
+    isolation: isolate;
     width: 300px;
     padding: 12px;
-    border-radius: 16px;
+    border-radius: var(--radius-md, 14px);
     display: flex;
     flex-direction: column;
     gap: 8px;
-    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.36);
+    box-shadow: var(--glass-shadow);
   }
 
   .cl-head {
@@ -297,19 +335,15 @@
   }
 
   .cl-select {
-    height: 24px;
-    padding: 0 6px;
-    border-radius: 7px;
-    border: 1px solid var(--border);
-    background: var(--bg-input);
-    color: var(--text);
-    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    min-height: 28px;
+    padding: 3px 8px;
+    font-size: var(--fs-xs);
   }
 
   .cl-icon-btn {
-    width: 24px;
-    height: 24px;
-    border-radius: 7px;
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-xs, 6px);
     border: none;
     background: transparent;
     color: var(--text-dim);
@@ -401,5 +435,12 @@
 
   .cl-copy-btn:hover {
     background: color-mix(in srgb, var(--accent) 16%, var(--bg-input));
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * {
+      animation: none !important;
+      transition: none !important;
+    }
   }
 </style>

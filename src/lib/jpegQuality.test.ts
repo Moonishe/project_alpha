@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { reencodeImageFile, type RotateDeg } from "./jpegQuality";
+import { NO_DOWNSCALE, reencodeImageFile, type RotateDeg } from "./jpegQuality";
 
 function setupCanvasStub(bitmapWidth = 400, bitmapHeight = 200) {
   const ops: string[] = [];
@@ -39,7 +39,7 @@ function setupCanvasStub(bitmapWidth = 400, bitmapHeight = 200) {
     width: 0,
     height: 0,
     getContext: vi.fn(() => fakeCtx),
-    convertToBlob: vi.fn(async () => new Blob(["jpeg-bytes"], { type: "image/jpeg" })),
+    convertToBlob: vi.fn(async (opts?: { type?: string }) => new Blob(["jpeg-bytes"], { type: opts?.type ?? "image/jpeg" })),
   };
 
   vi.stubGlobal(
@@ -193,5 +193,25 @@ describe("reencodeImageFile (node logic environment)", () => {
       width: 0,
       height: 0,
     });
+  });
+
+  it("source output mode preserves 4000x2000 PNG dimensions, alpha, and PNG container after 90-degree rotation", async () => {
+    const { fakeCtx, fakeCanvas } = setupCanvasStub(4000, 2000);
+    const input = new File(["raw-4k-png"], "wide.png", { type: "image/png" });
+
+    const result = await reencodeImageFile(input, {
+      quality: 100,
+      rotateDeg: 90,
+      maxSide: NO_DOWNSCALE,
+      output: "source",
+    });
+
+    expect(result.width).toBe(2000);
+    expect(result.height).toBe(4000);
+    expect(fakeCanvas.width).toBe(2000);
+    expect(fakeCanvas.height).toBe(4000);
+    expect(fakeCtx.fillRect).not.toHaveBeenCalled();
+    expect(result.file.type).toBe("image/png");
+    expect(result.file.name).toBe("wide.png");
   });
 });

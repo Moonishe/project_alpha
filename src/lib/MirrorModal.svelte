@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
+  import { parseFloodWaitSec, sleepAbortable } from "./autoArchiver";
   import { api, type Dialog, type Message } from "./ipc";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
   import { squish } from "./liquidGlass";
+  import { MirrorDedupStore } from "./mirrorDedup";
   import { trapFocusInContainer } from "./overlay";
 
   let {
@@ -15,8 +17,6 @@
     accountSlot: string | number;
     onclose: () => void;
   } = $props();
-
-  const DEDUP_CAP = 5000;
 
   let sourcePeerId = $state<number>(0);
   let targetPeerId = $state<number>(0);
@@ -38,6 +38,7 @@
   let errorText = $state("");
   let floodWaitLeft = $state(0);
   let copiedCount = $state(0);
+  let skippedCount = $state(0);
   let scannedCount = $state(0);
   let dedupCount = $state(0);
   let abortController: AbortController | null = null;
@@ -58,6 +59,7 @@
     statusText = "";
     errorText = "";
     copiedCount = 0;
+    skippedCount = 0;
     scannedCount = 0;
   });
 
@@ -65,31 +67,26 @@
     return `kyus:mirror:${slotKey}:${src}->${dst}`;
   }
 
-  function loadDedupSet(src: number, dst: number): Set<number> {
+  function loadDedupStore(src: number, dst: number): MirrorDedupStore {
     try {
       const raw = localStorage.getItem(dedupStorageKey(src, dst));
-      if (!raw) return new Set();
-      const arr = JSON.parse(raw);
-      if (!Array.isArray(arr)) return new Set();
-      return new Set(arr.filter((n): n is number => typeof n === "number"));
+      return MirrorDedupStore.parse(raw);
     } catch {
-      return new Set();
+      return new MirrorDedupStore();
     }
   }
 
-  function saveDedupSet(src: number, dst: number, set: Set<number>) {
+  function saveDedupStore(src: number, dst: number, store: MirrorDedupStore) {
     try {
-      const arr = Array.from(set);
-      const trimmed = arr.length > DEDUP_CAP ? arr.slice(arr.length - DEDUP_CAP) : arr;
-      localStorage.setItem(dedupStorageKey(src, dst), JSON.stringify(trimmed));
-      dedupCount = trimmed.length;
+      localStorage.setItem(dedupStorageKey(src, dst), store.serialize());
+      dedupCount = store.size;
     } catch {
       // Ignore storage quota errors.
     }
   }
 
   $effect(() => {
-    dedupCount = loadDedupSet(sourcePeerId, targetPeerId).size;
+    dedupCount = loadDedupStore(sourcePeerId, targetPeerId).size;
   });
 
   function clearHistory() {
@@ -125,29 +122,6 @@
     return true;
   }
 
-  function parseFloodWaitSec(err: unknown): number | null {
-    const msg = err instanceof Error ? err.message : String(err ?? "");
-    const m = msg.match(/FLOOD_WAIT[_\s:]*(\d+)/i);
-    if (!m) return null;
-    const sec = Number(m[1]);
-    return Number.isFinite(sec) && sec > 0 ? sec : 1;
-  }
-
-  async function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
-    if (signal.aborted) return false;
-    return new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(true);
-      }, ms);
-      const onAbort = () => {
-        clearTimeout(timer);
-        resolve(false);
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-  }
-
   async function startMirror() {
     if (running) return;
     if (!sourcePeerId || !targetPeerId || sourcePeerId === targetPeerId) {
@@ -158,6 +132,7 @@
     errorText = "";
     statusText = "Загрузка истории…";
     copiedCount = 0;
+    skippedCount = 0;
     scannedCount = 0;
     floodWaitLeft = 0;
     running = true;
@@ -166,7 +141,7 @@
     abortController = controller;
     const { signal } = controller;
 
-    const dedup = loadDedupSet(sourcePeerId, targetPeerId);
+    const dedup = loadDedupStore(sourcePeerId, targetPeerId);
     const clampedBatch = Math.max(10, Math.min(100, Math.round(batchSize)));
     const clampedDelayMs = Math.max(1, Math.min(60, Math.round(delaySec))) * 1000;
 
@@ -207,16 +182,35 @@
 
       for (let i = 0; i < toForward.length && !signal.aborted; i += clampedBatch) {
         const chunk = toForward.slice(i, i + clampedBatch);
+        const chunkSet = new Set(chunk);
         let sent = false;
 
         while (!sent && !signal.aborted) {
           try {
-            statusText = `Копирование ${copiedCount} / ${toForward.length}…`;
-            await api.forwardMessages(sourcePeerId, chunk, targetPeerId, dropAuthor, slotKey);
+            statusText =
+              skippedCount > 0
+                ? `Копирование ${copiedCount} / ${toForward.length} (пропущено ${skippedCount})…`
+                : `Копирование ${copiedCount} / ${toForward.length}…`;
+            const res = await api.forwardMessages(sourcePeerId, chunk, targetPeerId, dropAuthor, slotKey);
             sent = true;
-            for (const id of chunk) dedup.add(id);
-            saveDedupSet(sourcePeerId, targetPeerId, dedup);
-            copiedCount += chunk.length;
+            let confirmedIds: number[];
+            if (Array.isArray(res?.forwardedSourceIds)) {
+              confirmedIds = res.forwardedSourceIds.filter((id) => chunkSet.has(id));
+            } else if ((res?.skipped ?? 0) === 0 && (res?.rows?.length ?? 0) > 0) {
+              confirmedIds = chunk;
+            } else {
+              confirmedIds = [];
+            }
+            const batchSkipped = Math.max(
+              res?.skipped ?? 0,
+              Math.max(0, chunk.length - confirmedIds.length),
+            );
+            if (confirmedIds.length > 0) {
+              dedup.addMany(confirmedIds);
+              saveDedupStore(sourcePeerId, targetPeerId, dedup);
+            }
+            copiedCount += confirmedIds.length;
+            skippedCount += batchSkipped;
           } catch (err) {
             const flood = parseFloodWaitSec(err);
             if (flood !== null) {
@@ -240,9 +234,15 @@
       }
 
       if (!signal.aborted) {
-        statusText = `Готово: скопировано ${copiedCount} сообщ.`;
+        statusText =
+          skippedCount > 0
+            ? `Готово: скопировано ${copiedCount} сообщ. (пропущено ${skippedCount})`
+            : `Готово: скопировано ${copiedCount} сообщ.`;
       } else {
-        statusText = `Остановлено (скопировано ${copiedCount})`;
+        statusText =
+          skippedCount > 0
+            ? `Остановлено (скопировано ${copiedCount}, пропущено ${skippedCount})`
+            : `Остановлено (скопировано ${copiedCount})`;
       }
     } catch (err) {
       errorText = err instanceof Error ? err.message : String(err);
@@ -325,7 +325,7 @@
     <div class="grid">
       <label class="field">
         <span>Источник</span>
-        <select bind:value={sourcePeerId} disabled={running}>
+        <select class="os-select" bind:value={sourcePeerId} disabled={running}>
           {#each dialogs as d (d.id)}
             <option value={d.id}>{d.title || d.id}</option>
           {/each}
@@ -334,7 +334,7 @@
 
       <label class="field">
         <span>Назначение</span>
-        <select bind:value={targetPeerId} disabled={running}>
+        <select class="os-select" bind:value={targetPeerId} disabled={running}>
           {#each dialogs as d (d.id)}
             <option value={d.id}>{d.title || d.id}</option>
           {/each}
@@ -480,16 +480,18 @@
     color: var(--text-dim);
   }
 
-  select,
+  .os-select {
+    max-width: 100%;
+    width: 100%;
+  }
+
   input[type="date"] {
     max-width: 100%;
     padding: 8px 10px;
-    border-radius: var(--radius-control, 12px);
-    border: 1px solid rgb(255 255 255 / 12%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 70%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    border-radius: var(--radius-control, 10px);
+    border: 1px solid var(--field-border);
+    background: var(--field-bg);
+    box-shadow: var(--field-inset);
     color: var(--text);
     font: inherit;
   }

@@ -27,14 +27,19 @@ export function tomorrowMorningUnix(nowMs = Date.now(), hour = 9): number {
   return Math.floor(next.getTime() / 1000);
 }
 
+/** Must match `MIN_SCHEDULE_LEAD_SECS` in `src-tauri/src/chats.rs`. */
+export const MIN_SCHEDULE_LEAD_SEC = 15;
+const MAX_UNIX_I32 = 2_147_483_647;
+
 export function validateScheduleInput(
   value: string,
   nowMs = Date.now(),
-  minLeadSec = 10,
+  minLeadSec = MIN_SCHEDULE_LEAD_SEC,
 ): number | null {
   if (!value.trim()) return null;
   const ts = Math.floor(new Date(value).getTime() / 1000);
-  if (!Number.isFinite(ts) || ts <= Math.floor(nowMs / 1000) + minLeadSec) {
+  const nowSec = Math.floor(nowMs / 1000);
+  if (!Number.isFinite(ts) || ts < nowSec + minLeadSec || ts > MAX_UNIX_I32) {
     return null;
   }
   return ts;

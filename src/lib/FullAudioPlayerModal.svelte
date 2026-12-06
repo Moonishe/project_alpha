@@ -165,6 +165,8 @@
     return { artistName: "", trackName: clean };
   }
 
+  const LYRICS_TIMEOUT_MS = 10_000;
+
   /** Click-only LRCLIB lyrics lookup (strictly never fires automatically). */
   async function loadLyrics() {
     if (lyricsState === "loading") return;
@@ -173,6 +175,11 @@
     lyricsAbort = ac;
     lyricsState = "loading";
     lyricsError = "";
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      ac.abort();
+    }, LYRICS_TIMEOUT_MS);
     try {
       const { artistName, trackName } = parseTrackMeta(title, artist);
       if (!trackName) {
@@ -186,7 +193,7 @@
         signal: ac.signal,
         headers: { Accept: "application/json" },
       });
-      if (ac.signal.aborted) return;
+      if (ac.signal.aborted && !timedOut) return;
       if (res.status === 404) {
         lyrics = "";
         lyricsState = "empty";
@@ -205,9 +212,16 @@
         lyricsState = "loaded";
       }
     } catch (err) {
-      if (ac.signal.aborted) return;
-      lyricsError = err instanceof Error ? err.message : String(err);
+      if (ac.signal.aborted && !timedOut) return;
+      lyricsError = timedOut
+        ? "Превышено время ожидания"
+        : err instanceof Error
+          ? err.message
+          : String(err);
       lyricsState = "error";
+    } finally {
+      clearTimeout(timeoutId);
+      if (lyricsAbort === ac) lyricsAbort = null;
     }
   }
 
@@ -279,6 +293,7 @@
 
     <div class="fap-seek">
       <input
+        class="os-range"
         type="range"
         min="0"
         max={Math.max(1, duration)}
@@ -385,16 +400,19 @@
   .fap-modal {
     position: relative;
     z-index: 1;
+    isolation: isolate;
     width: min(420px, 100%);
     max-height: min(620px, calc(100dvh - 32px));
     padding: 18px 20px;
-    border-radius: 24px;
+    border-radius: var(--radius-sheet, 20px);
+    border: 1px solid var(--contour-edge);
+    box-shadow: var(--glass-shadow);
     display: flex;
     flex-direction: column;
     gap: 14px;
     outline: none;
     background:
-      radial-gradient(280px 180px at 50% 0%, color-mix(in srgb, var(--fap-accent) 32%, transparent), transparent 72%),
+      radial-gradient(280px 180px at 50% 0%, color-mix(in srgb, var(--fap-accent, var(--accent)) 26%, transparent), transparent 72%),
       var(--glass-panel-solid, var(--glass-bg-elevated, var(--bg-raised, #151c26)));
   }
   .fap-head {
@@ -424,7 +442,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background: color-mix(in srgb, var(--fap-accent) 22%, var(--bg-panel, var(--bg-raised)));
+    background: color-mix(in srgb, var(--fap-accent, var(--accent)) 22%, var(--bg-raised));
     color: var(--text);
   }
   .fap-cover img {
@@ -454,7 +472,7 @@
   }
   .fap-seek input[type="range"] {
     width: 100%;
-    accent-color: var(--fap-accent);
+    accent-color: var(--fap-accent, var(--accent));
   }
   .fap-times {
     display: flex;
@@ -474,7 +492,7 @@
     height: 50px;
     border-radius: 50%;
     border: none;
-    background: color-mix(in srgb, var(--fap-accent) 78%, #000);
+    background: color-mix(in srgb, var(--fap-accent, var(--accent)) 84%, #000);
     color: var(--fap-play-fg, #fff);
     display: inline-flex;
     align-items: center;
@@ -519,5 +537,12 @@
   }
   .fap-note.err {
     color: var(--danger, #ff7b7b);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * {
+      animation: none !important;
+      transition: none !important;
+    }
   }
 </style>

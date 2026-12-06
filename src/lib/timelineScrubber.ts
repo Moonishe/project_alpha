@@ -18,15 +18,24 @@ export function buildTimelineMarkers(
   pinnedId: number | null,
   localPinIds: ReadonlySet<number>,
   maxMarkers = 32,
+  cumHeights?: ArrayLike<number>,
+  totalHeight?: number,
 ): TimelineMarker[] {
   const n = items.length;
   if (n === 0 || maxMarkers <= 0) return [];
+  const useHeights = Boolean(
+    cumHeights && cumHeights.length >= n && typeof totalHeight === "number" && totalHeight > 0,
+  );
   const pins: TimelineMarker[] = [];
   const reactions: TimelineMarker[] = [];
 
   for (let i = 0; i < n; i++) {
     const msg = items[i].first;
-    const ratio = n <= 1 ? 1 : i / (n - 1);
+    const ratio = useHeights
+      ? Math.min(1, Math.max(0, (cumHeights![i] ?? 0) / totalHeight!))
+      : n <= 1
+        ? 1
+        : i / (n - 1);
     if ((pinnedId !== null && msg.id === pinnedId) || localPinIds.has(msg.id)) {
       pins.push({ ratio, kind: "pin", index: i, messageId: msg.id });
     } else if (msg.reactions && msg.reactions.length > 0) {
@@ -52,9 +61,25 @@ export function buildTimelineMarkers(
   return out;
 }
 
-export function ratioToItemIndex(ratio: number, count: number): number {
+export function ratioToItemIndex(
+  ratio: number,
+  count: number,
+  cumHeights?: ArrayLike<number>,
+  totalHeight?: number,
+): number {
   if (count <= 1) return 0;
   const clamped = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 1;
+  if (cumHeights && cumHeights.length >= count && typeof totalHeight === "number" && totalHeight > 0) {
+    const targetY = clamped * totalHeight;
+    let lo = 0;
+    let hi = count - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >>> 1;
+      if ((cumHeights[mid] ?? 0) <= targetY) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  }
   return Math.min(count - 1, Math.max(0, Math.round(clamped * (count - 1))));
 }
 

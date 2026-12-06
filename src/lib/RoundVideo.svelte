@@ -828,7 +828,8 @@
     {/if}
 
     <svg class="ring" viewBox="0 0 100 100" aria-hidden="true">
-      <circle cx="50" cy="50" r="48" style:stroke-dashoffset={CIRC * (1 - progress)} />
+      <circle class="ring-track" cx="50" cy="50" r="48" />
+      <circle class="ring-progress" cx="50" cy="50" r="48" style:stroke-dashoffset={CIRC * (1 - progress)} />
     </svg>
 
     <button
@@ -847,6 +848,7 @@
 
     <div class="scrub">
       <input
+        class="os-range"
         type="range"
         min="0"
         max={Math.max(1, total)}
@@ -918,10 +920,16 @@
   }
   .ring circle {
     fill: none;
-    stroke: var(--accent);
     stroke-width: 3;
-    stroke-dasharray: 301.6;
     stroke-linecap: round;
+  }
+  .ring .ring-track {
+    stroke: rgb(255 255 255 / 30%);
+    filter: drop-shadow(0 0 1px rgb(0 0 0 / 55%));
+  }
+  .ring .ring-progress {
+    stroke: var(--accent);
+    stroke-dasharray: 301.6;
   }
   .center {
     position: absolute;
@@ -954,9 +962,11 @@
     position: absolute;
     left: 14%;
     right: 14%;
-    bottom: 12%;
-    height: 14px;
-    opacity: 0.4;
+    bottom: 10%;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    opacity: 0.55;
     transition: opacity 0.15s;
   }
   .round-player:hover .scrub,
@@ -986,9 +996,16 @@
   }
   .err {
     position: absolute;
-    inset: auto 0 30% 0;
+    left: 50%;
+    bottom: 26%;
+    transform: translateX(-50%);
+    max-width: calc(100% - 24px);
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgb(10 16 24 / 0.82);
+    border: 1px solid rgb(255 255 255 / 18%);
     text-align: center;
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: #fff;
   }
   .expand,

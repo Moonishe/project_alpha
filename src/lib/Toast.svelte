@@ -97,7 +97,8 @@
   }
 
   .toast.glass-surface {
-    background-color: rgb(var(--glass-elevated-rgb, 18 24 36) / max(0.92, var(--glass-elevated-alpha, 0.72)));
+    isolation: isolate;
+    background-color: rgb(var(--glass-elevated-rgb, 18 24 36) / max(0.92, var(--glass-elevated-alpha, 0.86)));
     background-image: linear-gradient(
       180deg,
       rgb(255 255 255 / 9%) 0%,

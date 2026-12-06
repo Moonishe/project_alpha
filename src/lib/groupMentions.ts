@@ -131,10 +131,128 @@ export function saveGroupMentions(config: GroupMentionsConfig): void {
   }
 }
 
+type TextRange = [number, number];
+
+function mergeTextRanges(ranges: TextRange[]): TextRange[] {
+  if (ranges.length <= 1) return ranges;
+  ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const out: TextRange[] = [ranges[0]];
+  for (let i = 1; i < ranges.length; i += 1) {
+    const [start, end] = ranges[i];
+    const last = out[out.length - 1];
+    if (start <= last[1]) {
+      if (end > last[1]) last[1] = end;
+    } else {
+      out.push([start, end]);
+    }
+  }
+  return out;
+}
+
+/**
+ * Returns sorted UTF-16 ranges inside `text` that must never be rewritten by
+ * group-mention keyword expansion: URLs, fenced/inline code, Markdown links,
+ * and paired Markdown formatting spans.
+ */
+function protectedMentionRanges(text: string): TextRange[] {
+  const ranges: TextRange[] = [];
+  const len = text.length;
+  let i = 0;
+
+  while (i < len) {
+    // Fenced code blocks ```...``` (unclosed fence protects through EOF).
+    if (text.startsWith("```", i)) {
+      const close = text.indexOf("```", i + 3);
+      const end = close >= 0 ? close + 3 : len;
+      ranges.push([i, end]);
+      i = end;
+      continue;
+    }
+    // Inline code with matching exact backtick-run length (CommonMark rule).
+    if (text[i] === "`") {
+      let ticks = 1;
+      while (i + ticks < len && text[i + ticks] === "`") ticks += 1;
+      let j = i + ticks;
+      let closeEnd = -1;
+      while (j < len) {
+        if (text[j] === "`") {
+          let run = 1;
+          while (j + run < len && text[j + run] === "`") run += 1;
+          if (run === ticks) {
+            closeEnd = j + run;
+            break;
+          }
+          j += run;
+          continue;
+        }
+        j += 1;
+      }
+      if (closeEnd >= 0) {
+        ranges.push([i, closeEnd]);
+        i = closeEnd;
+        continue;
+      }
+      i += ticks;
+      continue;
+    }
+    // Markdown links / images: [label](destination) with balanced parentheses.
+    if (text[i] === "[") {
+      const closeBracket = text.indexOf("]", i + 1);
+      if (closeBracket > i + 1 && text[closeBracket + 1] === "(") {
+        let depth = 1;
+        let j = closeBracket + 2;
+        while (j < len && depth > 0) {
+          if (text[j] === "\\" && j + 1 < len) {
+            j += 2;
+            continue;
+          }
+          if (text[j] === "(") depth += 1;
+          else if (text[j] === ")") depth -= 1;
+          j += 1;
+        }
+        if (depth === 0) {
+          ranges.push([i, j]);
+          i = j;
+          continue;
+        }
+      }
+    }
+    // Paired two-character formatting delimiters (**bold**, __italic__, ~~strike~~, ||spoiler||).
+    const two = text.slice(i, i + 2);
+    if (two === "**" || two === "__" || two === "~~" || two === "||") {
+      const close = text.indexOf(two, i + 2);
+      if (close > i + 2 && !text.slice(i + 2, close).includes("\n")) {
+        const end = close + 2;
+        ranges.push([i, end]);
+        i = end;
+        continue;
+      }
+    }
+    i += 1;
+  }
+
+  // Raw URLs (http/https/tg/kyus/www./t.me/telegram.me).
+  const urlRe = /(?:(?:https?|tg|kyus):\/\/|(?:www\.|t\.me\/|telegram\.me\/))[^\s<>"']+/gi;
+  for (const m of text.matchAll(urlRe)) {
+    const start = m.index ?? 0;
+    ranges.push([start, start + m[0].length]);
+  }
+
+  return mergeTextRanges(ranges);
+}
+
+function overlapsProtected(start: number, end: number, ranges: TextRange[]): boolean {
+  for (const [rs, re] of ranges) {
+    if (rs >= end) break;
+    if (re > start) return true;
+  }
+  return false;
+}
+
 /**
  * Expands enabled group-mention triggers in `text` using Unicode Cyrillic + Latin
- * word boundaries while skipping triggers already preceded by `@` or `/`, and
- * enforcing per-group cooldowns.
+ * word boundaries while skipping URLs, formatted/code spans, triggers already
+ * preceded by `@` or `/`, and enforcing per-group cooldowns.
  */
 export function expandGroupMentions(
   text: string,
@@ -173,6 +291,7 @@ export function expandGroupMentions(
     patterns.push(escapeRegExp(g.trigger.trim()));
   }
 
+  const protectedRanges = protectedMentionRanges(text);
   const regex = new RegExp(
     `(?<![\\p{L}\\p{N}_@/])(${patterns.join("|")})(?![\\p{L}\\p{N}_])`,
     "giu",
@@ -181,7 +300,10 @@ export function expandGroupMentions(
   const triggeredIds: string[] = [];
   const triggeredSet = new Set<string>();
 
-  const nextText = text.replace(regex, (match) => {
+  const nextText = text.replace(regex, (match, _capture, offset: number) => {
+    if (overlapsProtected(offset, offset + match.length, protectedRanges)) {
+      return match;
+    }
     const group = byTrigger.get(match.toLowerCase());
     if (!group) return match;
     if (!triggeredSet.has(group.id)) {

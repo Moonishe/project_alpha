@@ -395,7 +395,7 @@ export function bakeDisplacementMap(
     ch = Math.max(2, Math.floor(ch * capScale));
   }
 
-  const t = clamp(transparencyPct / 100, 0, 1);
+  const t = clamp(tBucket / 100, 0, 1);
   const clarityGain = 0.68 + 0.52 * t;
   const maxShift = (isRealistic ? 28 : 16) * clarityGain;
   const mapScale = Math.max(1, 2 * Math.ceil(maxShift + 0.5));
@@ -540,7 +540,7 @@ export function bakeRimMap(
     return { rimUrl: "", w: sw, h: sh };
   }
 
-  const t = clamp(transparencyPct / 100, 0, 1);
+  const t = clamp(tBucket / 100, 0, 1);
   const isLight = theme === "light";
   const specBoost =
     glass === "realistic"

@@ -287,6 +287,7 @@ pub async fn send_message(
     silent: Option<bool>,
     schedule_date: Option<i32>,
     topic_id: Option<i32>,
+    plain: Option<bool>,
 ) -> Result<MessageRow, UiError> {
     ensure_main_window(&window)?;
     chats::send_message_with_options(
@@ -298,8 +299,15 @@ pub async fn send_message(
         silent.unwrap_or(false),
         schedule_date,
         topic_id,
+        plain.unwrap_or(false),
     )
     .await
+}
+
+#[tauri::command]
+pub fn supported_voice_mime_types(window: tauri::Window) -> Result<Vec<String>, UiError> {
+    ensure_main_window(&window)?;
+    Ok(crate::voice::supported_voice_mime_types())
 }
 
 type Done = Result<(), UiError>;
@@ -650,15 +658,18 @@ pub async fn set_desktop_appearance(
     }
 }
 
-/// The chat open in the window (or none), so its messages do not ring.
+/// The chat (and optional forum topic) open in the window, so its messages do not ring (#041).
 #[tauri::command]
 pub async fn set_active_chat(
     window: tauri::Window,
     tg: State<'_, Telegram>,
     peer_id: Option<i64>,
+    topic_id: Option<i32>,
+    expected_slot: Option<String>,
 ) -> Done {
     ensure_main_window(&window)?;
-    tg.set_active_chat_async(peer_id).await;
+    tg.set_active_chat_async(peer_id, topic_id, expected_slot.as_deref())
+        .await;
     Ok(())
 }
 
@@ -965,9 +976,10 @@ pub async fn message_reactions_list(
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
-) -> Result<Vec<chats::MessageReactionEntry>, UiError> {
+    offset: Option<String>,
+) -> Result<chats::MessageReactionsPage, UiError> {
     ensure_main_window(&window)?;
-    chats::message_reactions_list(&tg, slot.as_deref(), peer_id, message_id).await
+    chats::message_reactions_list(&tg, slot.as_deref(), peer_id, message_id, offset).await
 }
 
 #[tauri::command]
@@ -1017,7 +1029,7 @@ pub async fn get_replies(
     msg_id: i32,
     offset_id: Option<i32>,
     limit: i32,
-) -> Result<Vec<crate::store::chats::MessageRow>, UiError> {
+) -> Result<chats::RepliesPage, UiError> {
     ensure_main_window(&window)?;
     chats::get_replies(&tg, slot.as_deref(), peer_id, msg_id, offset_id, limit).await
 }
@@ -2543,6 +2555,7 @@ pub async fn net_check_proxy(
         snap.doh_provider,
         &snap.custom_doh_url,
         snap.ip_strategy,
+        &snap.tg_ws_proxy_dc_map,
     )
     .await;
     let updated = tg.settings.update_proxy_pings(&[(id, ping, ts)])?;
@@ -2561,6 +2574,7 @@ pub async fn net_check_all_proxies(
         snap.doh_provider,
         snap.custom_doh_url,
         snap.ip_strategy,
+        snap.tg_ws_proxy_dc_map,
     )
     .await;
     let updated = tg.settings.update_proxy_pings(&results)?;
@@ -2574,10 +2588,13 @@ pub async fn net_check_tg_ws_proxy(
 ) -> Result<Option<i32>, UiError> {
     ensure_main_window(&window)?;
     let snap = tg.settings.get();
-    Ok(crate::net::ping::check_tg_ws_proxy(
+    let home_dc = tg.active_home_dc().await;
+    Ok(crate::net::ping::check_tg_ws_proxy_for_home_dc(
+        home_dc,
         snap.doh_provider,
         &snap.custom_doh_url,
         snap.ip_strategy,
+        &snap.tg_ws_proxy_dc_map,
     )
     .await)
 }

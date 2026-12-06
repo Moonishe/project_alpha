@@ -501,19 +501,28 @@ pub async fn cleaner_purge_own(
 
             deleted = deleted.saturating_add(batch_ids.len() as u32);
             let save_deleted = tg.settings.privacy_for(&handles.slot).save_deleted;
-            let db_res = with_db(&handles.db, |conn| {
+            let mut db_res = with_db(&handles.db, |conn| {
                 cache::delete_messages(conn, save_deleted, Some(peer_id), &batch_ids)?;
                 crate::actions::refresh_deleted_dialog_preview(conn, peer_id, &batch_ids)
             });
+            if db_res.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                db_res = with_db(&handles.db, |conn| {
+                    cache::delete_messages(conn, save_deleted, Some(peer_id), &batch_ids)?;
+                    crate::actions::refresh_deleted_dialog_preview(conn, peer_id, &batch_ids)
+                });
+            }
+            // Telegram already deleted this batch: publish UiEvent::Deleted even if
+            // local SQLite persistence failed so open chats do not display ghost rows.
+            handles.ui.send(vec![crate::updates::UiEvent::Deleted {
+                peer_id: Some(peer_id),
+                ids: batch_ids,
+            }]);
             if let Err(err) = db_res {
                 let err: UiError = err.into();
                 let _ = emit(scanned, deleted, total, true, false, Some(err.message.clone()));
                 return Err(err);
             }
-            handles.ui.send(vec![crate::updates::UiEvent::Deleted {
-                peer_id: Some(peer_id),
-                ids: batch_ids,
-            }]);
             if *cancel.borrow() || !is_current() {
                 let _ = emit(scanned, deleted, total, true, true, None);
                 return Ok(());

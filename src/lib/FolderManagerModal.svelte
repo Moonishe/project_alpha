@@ -1167,8 +1167,11 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 16px;
-    height: 24px;
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    margin-inline: -4px;
     flex: none;
     touch-action: none;
     color: var(--text-dim);
@@ -1525,6 +1528,13 @@
       linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
     border-color: rgb(15 23 42 / 11%);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 10px rgb(15 23 42 / 6%);
+  }
+
+  :global(:root[data-theme="light"]) .folder-card.dragging {
+    border-color: color-mix(in srgb, var(--accent) 62%, rgb(15 23 42 / 14%));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 94%),
+      0 14px 28px rgb(15 23 42 / 16%);
   }
 
   :global(:root[data-theme="light"]) .glass-input,

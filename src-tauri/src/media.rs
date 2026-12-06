@@ -81,6 +81,21 @@ pub fn describe(message: &Message) -> MediaInfo {
     describe_with_opts(message, false, true)
 }
 
+/// Returns the declared Telegram document MIME type when `message` carries a document/sticker.
+pub(crate) fn document_mime(message: &Message) -> Option<String> {
+    let raw = match message.media()? {
+        Media::Document(doc) => doc.raw.document,
+        Media::Sticker(st) => st.document.raw.document,
+        _ => None,
+    };
+    match raw {
+        Some(tl::enums::Document::Document(doc)) if !doc.mime_type.is_empty() => {
+            Some(doc.mime_type)
+        }
+        _ => None,
+    }
+}
+
 /// Metadata-only variant of `describe`: skips cloning `grammers::Message` into
 /// `ImageRefresh` when callers only need dimensions, kind or file metadata.
 pub fn describe_meta(message: &Message) -> MediaInfo {
@@ -720,6 +735,24 @@ fn commit_image(path: &Path, bytes: &[u8], expected_size: Option<usize>) -> Resu
                 format!("picture size mismatch: expected {expected} bytes, got {}", bytes.len()),
             ));
         }
+    }
+    // Reject symlinked target or local cache subdirectories (leaf + up to 2 cache-local
+    // ancestors) without false-positiving on OS-level temp symlinks like macOS /var -> /private/var.
+    let mut check = Some(path);
+    for _ in 0..3 {
+        let Some(cur) = check else {
+            break;
+        };
+        if std::fs::symlink_metadata(cur)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(UiError::new(
+                "MEDIA_PATH_INVALID",
+                "refusing to write media cache through symlink path",
+            ));
+        }
+        check = cur.parent();
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
