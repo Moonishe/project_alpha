@@ -10,6 +10,7 @@ const DRAFTS_KEY = "kyus.drafts";
 const RECENT_FORWARDS_PREFIX = "kyus.recentForwards.v1:";
 const CHAT_ORDER_PREFIX = "kyus.chatOrder:";
 const FOLDER_ORDER_PREFIX = "kyus.folderOrder:";
+const MIRROR_PREFIX = "kyus:mirror:";
 
 /**
  * Erases every WebView-side localStorage / in-memory cache entry belonging to
@@ -34,11 +35,19 @@ export function clearSlotWebData(slot: string): boolean {
             ),
           );
           localStorage.setItem(DRAFTS_KEY, JSON.stringify(next));
+        } else {
+          // Corrupt/unexpected shape must not leave stale data behind on wipe.
+          localStorage.removeItem(DRAFTS_KEY);
         }
       }
     }
   } catch {
     storageOk = false;
+    try {
+      if (typeof localStorage !== "undefined") localStorage.removeItem(DRAFTS_KEY);
+    } catch {
+      // Already marked storageOk = false.
+    }
   }
 
   try {
@@ -46,10 +55,11 @@ export function clearSlotWebData(slot: string): boolean {
       localStorage.removeItem(`${RECENT_FORWARDS_PREFIX}${slot}`);
       localStorage.removeItem(`${FOLDER_ORDER_PREFIX}${slot}`);
       const chatOrderPrefix = `${CHAT_ORDER_PREFIX}${slot}:`;
+      const mirrorPrefix = `${MIRROR_PREFIX}${slot}:`;
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i += 1) {
         const key = localStorage.key(i);
-        if (key && key.startsWith(chatOrderPrefix)) {
+        if (key && (key.startsWith(chatOrderPrefix) || key.startsWith(mirrorPrefix))) {
           keysToRemove.push(key);
         }
       }

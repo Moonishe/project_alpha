@@ -37,6 +37,25 @@ const WINDOWS: usize = 100;
 /// Other decoders can grow their reusable mono buffer to fit a larger block.
 const MAX_DECODED: usize = 5760;
 
+/// Returns the MediaRecorder MIME types this binary has compiled decoders for.
+/// On macOS `symphonia` includes `isomp4` + `aac` for WKWebView's MP4/AAC recordings;
+/// Windows/Linux builds only bundle WebM/OGG/PCM/WAV decoders to keep binary size small.
+pub fn supported_voice_mime_types() -> Vec<String> {
+    #[allow(unused_mut)]
+    let mut mimes = vec![
+        "audio/webm;codecs=opus".to_owned(),
+        "audio/webm".to_owned(),
+        "audio/ogg;codecs=opus".to_owned(),
+        "audio/ogg".to_owned(),
+    ];
+    #[cfg(target_os = "macos")]
+    {
+        mimes.push("audio/mp4;codecs=mp4a.40.2".to_owned());
+        mimes.push("audio/mp4".to_owned());
+    }
+    mimes
+}
+
 /// The result of a successful conversion, ready for upload.
 pub struct ConvertedVoice {
     pub ogg: Vec<u8>,
@@ -283,7 +302,18 @@ pub fn convert_with_bitrate(input: Vec<u8>, bitrate_kbps: u16) -> Result<Convert
     convert_inner(input, bps).map_err(|message| UiError::new("VOICE_CONVERT_FAILED", message))
 }
 
+const MAX_VOICE_INPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_VOICE_OUTPUT_SAMPLES: u64 = (RATE as u64) * 3600;
+const MAX_VOICE_MAX_PACKETS: usize = 250_000;
+const MAX_VOICE_OUTPUT_BYTES: usize = 48 * 1024 * 1024;
+
 fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String> {
+    if input.len() > MAX_VOICE_INPUT_BYTES {
+        return Err(format!(
+            "voice input exceeds {} MiB limit",
+            MAX_VOICE_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
     // Symphonia's stream type owns a 'static source. Taking the input by value
     // moves the caller's buffer straight into the cursor — no second copy.
     let ogg_input = input.starts_with(b"OggS");
@@ -475,8 +505,20 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
                 output_samples += n;
                 packet_energies.push((energy, n));
             }
+            if output_samples > MAX_VOICE_OUTPUT_SAMPLES
+                || packet_energies.len() > MAX_VOICE_MAX_PACKETS
+            {
+                return Err("voice recording exceeds maximum 1 hour duration".into());
+            }
         }
         encoder.finish(&mut writer)?;
+    }
+
+    if ogg.len() > MAX_VOICE_OUTPUT_BYTES {
+        return Err(format!(
+            "converted voice exceeds {} MiB limit",
+            MAX_VOICE_OUTPUT_BYTES / (1024 * 1024)
+        ));
     }
 
     // The waveform is drawn over the note as heard: energy spread by output
@@ -730,5 +772,24 @@ mod tests {
                 "rate {rate} must be rejected, not amplified"
             );
         }
+    }
+
+    #[test]
+    fn supported_voice_mime_types_match_compiled_decoders() {
+        let mimes = super::supported_voice_mime_types();
+        assert!(mimes.iter().any(|m| m.starts_with("audio/webm")));
+        let has_mp4 = mimes.iter().any(|m| m.starts_with("audio/mp4"));
+        assert_eq!(has_mp4, cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn convert_rejects_oversized_input_before_probing() {
+        let oversized = vec![0u8; MAX_VOICE_INPUT_BYTES + 1];
+        let err = match convert_with_bitrate(oversized, 32) {
+            Ok(_) => panic!("oversized voice input must fail before probing"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "VOICE_CONVERT_FAILED");
+        assert!(err.message.contains("limit"), "unexpected error: {}", err.message);
     }
 }

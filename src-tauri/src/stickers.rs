@@ -447,6 +447,49 @@ pub async fn picker_media_thumb(
     Ok(Some(final_path.to_string_lossy().into_owned()))
 }
 
+fn confirmed_sent_id(updates: &tl::enums::Updates, random_id: i64, peer_id: i64) -> Option<i32> {
+    fn from_list(list: &[tl::enums::Update], random_id: i64, peer_id: i64) -> Option<i32> {
+        for upd in list {
+            if let tl::enums::Update::MessageId(m) = upd {
+                if m.random_id == random_id && m.id > 0 {
+                    return Some(m.id);
+                }
+            }
+        }
+        let mut fallback: Option<i32> = None;
+        for upd in list {
+            let msg = match upd {
+                tl::enums::Update::NewMessage(m) => Some(&m.message),
+                tl::enums::Update::NewChannelMessage(m) => Some(&m.message),
+                _ => None,
+            };
+            if let Some(tl::enums::Message::Message(raw)) = msg {
+                if raw.out && raw.id > 0 {
+                    let msg_peer = match &raw.peer_id {
+                        tl::enums::Peer::User(u) => u.user_id,
+                        tl::enums::Peer::Chat(c) => -c.chat_id,
+                        tl::enums::Peer::Channel(c) => -1_000_000_000_000 - c.channel_id,
+                    };
+                    if msg_peer == peer_id {
+                        if fallback.is_some() {
+                            return None;
+                        }
+                        fallback = Some(raw.id);
+                    }
+                }
+            }
+        }
+        fallback
+    }
+
+    match updates {
+        tl::enums::Updates::UpdateShortSentMessage(s) if s.id > 0 => Some(s.id),
+        tl::enums::Updates::Updates(u) => from_list(&u.updates, random_id, peer_id),
+        tl::enums::Updates::Combined(u) => from_list(&u.updates, random_id, peer_id),
+        _ => None,
+    }
+}
+
 #[tauri::command]
 pub async fn send_saved_document(
     window: tauri::Window,
@@ -467,7 +510,9 @@ pub async fn send_saved_document(
     let peer = crate::chats::resolve_peer(&handles, peer_id).await?;
     let source = cached.source.clone();
     let client = handles.client.clone();
-    with_picker_ref_retry(
+    // Generate random_id ONCE outside retry closure so file_reference retry is idempotent (#018).
+    let random_id = generate_random_ids(1)[0];
+    let sent_id = with_picker_ref_retry(
         cached,
         |doc| {
             let client = client.clone();
@@ -493,7 +538,7 @@ pub async fn send_saved_document(
                         query: None,
                     }),
                     message: String::new(),
-                    random_id: generate_random_ids(1)[0],
+                    random_id,
                     reply_markup: None,
                     entities: None,
                     schedule_date: None,
@@ -508,13 +553,15 @@ pub async fn send_saved_document(
                     allow_paid_stars: None,
                     suggested_post: None,
                 };
-                client.invoke(&request).await?;
-                Ok(())
+                let updates = client.invoke(&request).await?;
+                Ok(confirmed_sent_id(&updates, random_id, peer_id))
             }
         },
         || refresh_picker_doc(&handles, &source, id),
     )
     .await?;
+    // #018: Honor "Read after send" consistently with text/file/voice sends.
+    crate::chats::maybe_mark_read_after_send(&tg, &handles, peer_id, topic_id, sent_id).await;
     crate::actions::schedule_send_offline(&tg, &handles);
     Ok(())
 }
@@ -645,5 +692,33 @@ mod tests {
         .unwrap_err();
         assert_eq!(other_err.code, "NETWORK");
         assert_eq!(other_refreshes.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn wave3_confirmed_sent_id_extracts_matching_random_id_and_short_sent() {
+        let short = tl::enums::Updates::UpdateShortSentMessage(tl::types::UpdateShortSentMessage {
+            out: true,
+            id: 42,
+            pts: 1,
+            pts_count: 1,
+            date: 100,
+            media: None,
+            entities: None,
+            ttl_period: None,
+        });
+        assert_eq!(confirmed_sent_id(&short, 999, 10), Some(42));
+
+        let combined = tl::enums::Updates::Updates(tl::types::Updates {
+            updates: vec![
+                tl::enums::Update::MessageId(tl::types::UpdateMessageId { id: 11, random_id: 1 }),
+                tl::enums::Update::MessageId(tl::types::UpdateMessageId { id: 77, random_id: 555 }),
+            ],
+            users: vec![],
+            chats: vec![],
+            date: 100,
+            seq: 1,
+        });
+        assert_eq!(confirmed_sent_id(&combined, 555, 10), Some(77));
+        assert_eq!(confirmed_sent_id(&combined, 999, 10), None);
     }
 }

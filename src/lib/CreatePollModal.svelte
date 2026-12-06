@@ -216,7 +216,7 @@
     position: fixed;
     inset: 0;
     z-index: var(--z-modal, 50);
-    background: rgb(0 0 0 / 42%);
+    background: var(--scrim);
   }
 
   .poll-modal {
@@ -230,7 +230,7 @@
     overflow: auto;
     overscroll-behavior: contain;
     padding: 16px 18px;
-    border-radius: 22px;
+    border-radius: var(--radius-sheet, 20px);
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -326,5 +326,12 @@
   .icon-btn {
     padding: 5px;
     border-radius: 8px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * {
+      animation: none !important;
+      transition: none !important;
+    }
   }
 </style>

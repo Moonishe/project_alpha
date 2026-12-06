@@ -13,7 +13,21 @@ lastId: number,
 /**
  * Origin for account-side preview visibility. Older caches may lack it.
  */
-lastSenderId?: number, lastReplySenderId?: number, unread: number, pinned: boolean, 
+lastSenderId?: number, lastReplySenderId?: number, unread: number, 
+/**
+ * Manual "mark as unread" badge synced from Telegram (`Dialog.unread_mark` / `UpdateDialogUnreadMark`).
+ */
+unreadMark?: boolean, pinned: boolean, 
+/**
+ * True when this dialog is pinned on Telegram's server (kept separately from `local_pin_order`
+ * so unlimited-pins mode shows both server and local pins and unpins by source).
+ */
+serverPinned?: boolean, 
+/**
+ * Telegram server pin rank (ascending; lower = closer to top). Kept separate
+ * from `local_pin_order` so server pins stay in Telegram order in unlimited mode (#011).
+ */
+serverPinOrder?: number, 
 /**
  * Device-only pin order (unlimitedPins mode): 0 = not locally pinned.
  * The newest pin carries the highest number; the pinned block sorts

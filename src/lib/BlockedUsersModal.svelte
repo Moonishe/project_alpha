@@ -231,9 +231,9 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 16px;
+    padding: var(--space-5, 20px);
     overflow: hidden;
-    border-radius: var(--radius-card, 20px);
+    border-radius: var(--radius-sheet, 20px);
     outline: none;
   }
 
@@ -427,5 +427,12 @@
     text-align: center;
     font-size: 13px;
     color: var(--text-dim);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * {
+      animation: none !important;
+      transition: none !important;
+    }
   }
 </style>

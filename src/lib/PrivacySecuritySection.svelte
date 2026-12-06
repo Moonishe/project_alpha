@@ -664,7 +664,7 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 10px 12px;
+    padding: 12px 14px;
   }
   .sec-embedded {
     padding: 0;
@@ -683,6 +683,9 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+  :global(.settings-hub:not(.show-notes):not(.searching)) .sec-copy > .sec-note {
+    display: none;
   }
   .sec-title {
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
@@ -709,7 +712,7 @@
     flex-direction: column;
     gap: 8px;
     padding-top: 8px;
-    border-top: 1px solid rgb(255 255 255 / 9%);
+    border-top: 1px solid var(--border);
   }
   .sec-slots {
     display: flex;
@@ -724,8 +727,8 @@
     min-width: 0;
     padding: 5px 10px;
     border-radius: 10px;
-    border: 1px solid var(--contour-edge);
-    background: rgb(255 255 255 / 5%);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
     color: var(--text);
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
@@ -753,9 +756,6 @@
     border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent);
     background: color-mix(in srgb, var(--ok) 12%, transparent);
     color: var(--ok);
-  }
-  :global(:root[data-theme="light"]) .sec-sub {
-    border-top-color: rgb(15 23 42 / 9%);
   }
   :global(:root[data-theme="light"]) .sec-check {
     background: rgb(15 23 42 / 4%);

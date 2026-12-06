@@ -14,7 +14,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 39;
+const SCHEMA_VERSION: i64 = 41;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -947,6 +947,98 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             tx.execute_batch(
                 "ALTER TABLE local_channels ADD COLUMN catchup_floor_id INTEGER NOT NULL DEFAULT 0;",
             )?;
+        }
+    }
+    if version < 40 {
+        let has_edit_date: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'edit_date')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_edit_date {
+            tx.execute_batch("ALTER TABLE messages ADD COLUMN edit_date INTEGER;")?;
+        }
+        let has_local_rev: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'local_rev')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_local_rev {
+            tx.execute_batch(
+                "ALTER TABLE messages ADD COLUMN local_rev INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS message_tombstones (
+                 peer_id INTEGER NOT NULL,
+                 message_id INTEGER NOT NULL,
+                 deleted_at INTEGER NOT NULL,
+                 PRIMARY KEY (peer_id, message_id)
+             ) WITHOUT ROWID;",
+        )?;
+    }
+    if version < 41 {
+        let has_dialogs: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'dialogs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_dialogs {
+            let dialog_cols: Vec<String> = {
+                let mut stmt = tx.prepare("PRAGMA table_info(dialogs)")?;
+                stmt.query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            if !dialog_cols.iter().any(|c| c == "unread_mark") {
+                tx.execute_batch(
+                    "ALTER TABLE dialogs ADD COLUMN unread_mark INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            if !dialog_cols.iter().any(|c| c == "read_inbox_max_id") {
+                tx.execute_batch(
+                    "ALTER TABLE dialogs ADD COLUMN read_inbox_max_id INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            if !dialog_cols.iter().any(|c| c == "live_rev") {
+                tx.execute_batch(
+                    "ALTER TABLE dialogs ADD COLUMN live_rev INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            if !dialog_cols.iter().any(|c| c == "mute_until") {
+                tx.execute_batch(
+                    "ALTER TABLE dialogs ADD COLUMN mute_until INTEGER NOT NULL DEFAULT 0;
+                     UPDATE dialogs SET mute_until = 2147483647 WHERE muted = 1 AND mute_until = 0;",
+                )?;
+            }
+            if !dialog_cols.iter().any(|c| c == "server_pinned") {
+                tx.execute_batch(
+                    "ALTER TABLE dialogs ADD COLUMN server_pinned INTEGER NOT NULL DEFAULT 0;
+                     UPDATE dialogs SET server_pinned = 1 WHERE pinned = 1 AND local_pin_order = 0;",
+                )?;
+            }
+            if !dialog_cols.iter().any(|c| c == "server_pin_order") {
+                tx.execute_batch(
+                    "ALTER TABLE dialogs ADD COLUMN server_pin_order INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+        }
+        let has_local_channels: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'local_channels')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_local_channels {
+            let has_initial_synced: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_channels') WHERE name = 'initial_synced')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_initial_synced {
+                tx.execute_batch(
+                    "ALTER TABLE local_channels ADD COLUMN initial_synced INTEGER NOT NULL DEFAULT 0;
+                     UPDATE local_channels SET initial_synced = 1 WHERE last_msg_id > 0;",
+                )?;
+            }
         }
     }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.

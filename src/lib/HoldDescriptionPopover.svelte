@@ -90,7 +90,8 @@
 <style>
   .global-hold-desc {
     position: fixed;
-    z-index: calc(var(--z-confirm, 79) + 6);
+    z-index: var(--z-menu, 70);
+    isolation: isolate;
     max-height: calc(100vh - 24px);
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -98,13 +99,13 @@
     flex-direction: column;
     gap: 6px;
     padding: 11px 13px;
-    border-radius: 16px;
+    border-radius: var(--radius-md, 14px);
     color: var(--text);
     background: var(--glass-bg-elevated, var(--bg-raised));
     border: 1px solid var(--contour-edge, rgb(255 255 255 / 14%));
     box-shadow:
-      0 14px 36px rgb(0 0 0 / 34%),
-      inset 0 1px 0 rgb(255 255 255 / 20%);
+      var(--glass-shadow),
+      inset 0 1px 0 rgb(255 255 255 / 14%);
     animation: global-hold-in 150ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
@@ -145,9 +146,9 @@
 
   .hold-desc-body {
     margin: 0;
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
-    color: var(--text-dim);
-    line-height: 1.42;
+    font-size: var(--fs-sm);
+    color: color-mix(in srgb, var(--text) 84%, var(--text-dim));
+    line-height: 1.45;
   }
 
   :global(:root[data-theme="light"]) .global-hold-desc {
@@ -173,6 +174,12 @@
     to {
       opacity: 1;
       transform: translateY(0) scale(1);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .global-hold-desc {
+      animation: none;
     }
   }
 </style>

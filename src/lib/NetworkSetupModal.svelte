@@ -108,9 +108,10 @@
     left: 50%;
     transform: translate(-50%, -50%);
     z-index: calc(var(--z-modal, 50) + 1);
+    isolation: isolate;
     width: min(620px, calc(100vw - 28px));
     max-height: min(680px, calc(100vh - 36px));
-    border-radius: 22px;
+    border-radius: var(--radius-sheet, 20px);
     border: 1px solid var(--contour-edge, rgb(255 255 255 / 14%));
     display: flex;
     flex-direction: column;
@@ -124,7 +125,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 14px 18px 10px;
+    padding: 14px 18px 12px;
+    border-bottom: 1px solid var(--hairline);
     flex: none;
   }
 
@@ -168,5 +170,12 @@
     background: color-mix(in srgb, var(--danger) 12%, transparent);
     color: var(--danger);
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * {
+      animation: none !important;
+      transition: none !important;
+    }
   }
 </style>

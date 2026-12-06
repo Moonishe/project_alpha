@@ -54,7 +54,7 @@ beforeEach(() => {
       getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }),
     },
   });
-  stubCommand("contacts", () => [{ id: 5, title: "Bob", photoId: null, presence: null }]);
+  stubCommand("contacts", () => [{ id: 5, title: "Bob", photoId: null, presence: null, phone: null, username: null }]);
 });
 
 afterEach(() => {

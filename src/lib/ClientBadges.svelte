@@ -66,14 +66,14 @@
     display: grid;
     place-items: center;
     flex: none;
-    width: 19px;
+    min-width: 19px;
     height: 19px;
-    padding: 0;
+    padding: 0 3px;
     border: 1px solid color-mix(in srgb, currentColor 28%, transparent);
     border-radius: 6px;
     background: color-mix(in srgb, var(--badge-ink, var(--text)) 11%, var(--bg-raised));
     color: var(--badge-ink, var(--text));
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-size: calc(11.5px * min(var(--text-scale, var(--scale, 1)), 1.15));
     font-weight: 750;
     line-height: 1;
     cursor: pointer;

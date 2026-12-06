@@ -6,7 +6,9 @@
     decryptInvisibleInk,
     decryptTimeCapsule,
     hasPeerKey,
+    hasPendingKeyReply,
     isOwnKeyOffer,
+    markKeyOfferReplySent,
     type P2pEnvelope,
   } from "./p2pCrypto";
   import { describeError } from "./ipc";
@@ -36,6 +38,12 @@
     envelope.kind === "key" && (outgoing || isOwnKeyOffer(slot, peerId, envelope.pubKey)),
   );
   const alreadyPaired = $derived(hasPeerKey(slot, peerId));
+  let pendingReplyRetry = $state(false);
+  const needsReplySend = $derived(
+    envelope.kind === "key" &&
+      !isOwnKey &&
+      (pendingReplyRetry || hasPendingKeyReply(slot, peerId, envelope.pubKey)),
+  );
   const remainingSec = $derived(
     envelope.kind === "capsule"
       ? Math.max(0, envelope.unlockAt - Math.floor(nowMs / 1000))
@@ -51,6 +59,7 @@
     revealedText = null;
     errMsg = "";
     keyAccepted = false;
+    pendingReplyRetry = false;
   });
 
   $effect(() => {
@@ -102,10 +111,16 @@
     try {
       const { replyOffer } = await acceptKeyOffer(slot, peerId, envelope.pubKey);
       if (gen !== envGen) return;
-      keyAccepted = true;
       if (replyOffer && onreplykey) {
+        pendingReplyRetry = true;
         await onreplykey(replyOffer);
+        if (gen !== envGen) return;
+        markKeyOfferReplySent(slot, peerId, envelope.pubKey);
+        pendingReplyRetry = false;
+      } else if (!replyOffer) {
+        pendingReplyRetry = false;
       }
+      keyAccepted = true;
     } catch (err) {
       if (gen === envGen) errMsg = describeError(err);
     } finally {
@@ -167,6 +182,11 @@
       <p class="p2p-note">
         {alreadyPaired ? "Ключ отправлен · пара активна" : "Ожидание ответного ключа собеседника"}
       </p>
+    {:else if needsReplySend}
+      <p class="p2p-note">Ключ собеседника принят, но ответный ключ ещё не отправлен</p>
+      <button type="button" class="p2p-btn primary" onclick={handleAcceptKey} disabled={busy}>
+        {busy ? "Отправка…" : "Повторить отправку ключа"}
+      </button>
     {:else if keyAccepted || alreadyPaired}
       <p class="p2p-note">Общий P2P-ключ установлен</p>
       <button type="button" class="p2p-btn" onclick={handleAcceptKey} disabled={busy}>
@@ -219,17 +239,23 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 8px 10px;
-    border-radius: 12px;
-    border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
-    background: color-mix(in srgb, var(--accent) 8%, transparent);
+    padding: 4px 2px 4px 10px;
+    border-radius: var(--radius-xs, 6px);
+    border: none;
+    border-left: 2.5px solid color-mix(in srgb, var(--accent) 68%, transparent);
+    background: color-mix(in srgb, var(--accent) 6%, transparent);
     min-width: min(210px, 100%);
     max-width: 340px;
   }
 
   .p2p-card.outgoing {
-    border-color: rgb(255 255 255 / 26%);
-    background: rgb(255 255 255 / 10%);
+    border-left-color: rgb(255 255 255 / 58%);
+    background: rgb(255 255 255 / 8%);
+  }
+
+  :global(:root[data-theme="light"]) .p2p-card.outgoing {
+    border-left-color: rgb(7 28 48 / 55%);
+    background: rgb(255 255 255 / 20%);
   }
 
   .p2p-head {

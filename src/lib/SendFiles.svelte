@@ -3,8 +3,10 @@
   import { formatFileSize } from "./ipc";
   import {
     DEFAULT_MAX_SIDE,
+    NO_DOWNSCALE,
     normalizeRotateDeg,
     reencodeImageFile,
+    type ReencodeOutput,
     type ReencodeResult,
     type RotateDeg,
   } from "./jpegQuality";
@@ -36,6 +38,7 @@
 
   let box = $state<HTMLDivElement>();
   let captionInput = $state<HTMLTextAreaElement>();
+  let compressionDetailsEl = $state<HTMLDetailsElement>();
   let invoker: HTMLElement | null = null;
 
   onMount(() => {
@@ -120,7 +123,19 @@
   let order = $state<number[]>([]);
   let prevFiles: File[] = [];
   let encoding = $state(false);
+  let encodeFallbackWarning = $state("");
+  let pendingFallbackFiles = $state<File[] | null>(null);
+  let pendingFallbackAsPhoto = $state(false);
   let estimatedCompressedBytes = $state<number | null>(null);
+
+  $effect(() => {
+    void files;
+    void asPhoto;
+    void rotations;
+    void flipped;
+    encodeFallbackWarning = "";
+    pendingFallbackFiles = null;
+  });
 
   const MAX_CONCURRENT = 2;
   const MAX_CACHE_PER_FILE = 12;
@@ -241,10 +256,11 @@
     flipHorizontal: boolean,
     rotateDeg: RotateDeg,
     maxSide: number,
+    output: ReencodeOutput = "jpeg",
   ): string {
     const clampedQuality = Math.max(10, Math.min(100, Math.round(quality)));
     const rot = normalizeRotateDeg(rotateDeg);
-    return `${clampedQuality}:${flipHorizontal ? 1 : 0}:${rot}:${maxSide}`;
+    return `${output}:${clampedQuality}:${flipHorizontal ? 1 : 0}:${rot}:${maxSide}`;
   }
 
   function cachedEntryBytes(result: ReencodeResult): number {
@@ -260,7 +276,9 @@
       const rot = rotations[i] ?? 0;
       const flip = Boolean(flipped[i]);
       if (!sendAsPhoto && rot === 0 && !flip) continue;
-      const key = reencodeKey(sendAsPhoto ? jpegQuality : 100, flip, rot, DEFAULT_MAX_SIDE);
+      const key = sendAsPhoto
+        ? reencodeKey(jpegQuality, flip, rot, DEFAULT_MAX_SIDE, "jpeg")
+        : reencodeKey(100, flip, rot, NO_DOWNSCALE, "source");
       let set = active.get(f);
       if (!set) {
         set = new Set();
@@ -387,12 +405,14 @@
       flipHorizontal: boolean;
       rotateDeg: RotateDeg;
       maxSide?: number;
+      output?: ReencodeOutput;
     },
     priority: JobPriority,
     isCancelled: () => boolean,
   ): Promise<ReencodeResult | undefined> {
     const maxSide = opts.maxSide ?? DEFAULT_MAX_SIDE;
-    const key = reencodeKey(opts.quality, opts.flipHorizontal, opts.rotateDeg, maxSide);
+    const output: ReencodeOutput = opts.output ?? "jpeg";
+    const key = reencodeKey(opts.quality, opts.flipHorizontal, opts.rotateDeg, maxSide, output);
 
     const cached = getCachedReencode(file, key);
     if (cached) return cached;
@@ -416,6 +436,7 @@
         flipHorizontal: opts.flipHorizontal,
         rotateDeg: opts.rotateDeg,
         maxSide,
+        output,
       }).then((res) => {
         if (!unmounted && inFlightReencodes.get(file)?.get(key)?.token === token) {
           setCachedReencode(file, key, res);
@@ -553,6 +574,27 @@
       settings.rememberImageCompression = false;
     }
     saveSettings();
+  }
+
+  function handleCompressionDetailsKeydown(e: KeyboardEvent) {
+    const details = e.currentTarget as HTMLDetailsElement;
+    if (e.key === "Escape" && details.open) {
+      e.preventDefault();
+      e.stopPropagation();
+      details.open = false;
+      details.querySelector<HTMLElement>("summary")?.focus();
+    }
+  }
+
+  function handleCompressionModeKeydown(e: KeyboardEvent) {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown") {
+      e.preventDefault();
+      const next = !asPhoto;
+      setCompressionMode(next);
+      const group = e.currentTarget as HTMLElement;
+      const radios = [...group.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+      radios[next ? 0 : 1]?.focus();
+    }
   }
 
   function setCompressionMode(compressed: boolean) {
@@ -730,8 +772,19 @@
     return `Отправить ${files.length} ${fileWord(files.length)}`;
   });
 
+  function confirmFallbackSend() {
+    if (!pendingFallbackFiles || encoding) return;
+    const filesToSend = pendingFallbackFiles;
+    const photoMode = pendingFallbackAsPhoto;
+    encodeFallbackWarning = "";
+    pendingFallbackFiles = null;
+    onsend(filesToSend, caption, photoMode);
+  }
+
   async function submit() {
     if (files.length === 0 || encoding) return;
+    encodeFallbackWarning = "";
+    pendingFallbackFiles = null;
     if (pictures.length > 0) {
       persistCompressionChoice();
     }
@@ -747,6 +800,8 @@
     }
     encoding = true;
     try {
+      let encodeFallbackCount = 0;
+      let transformFallbackCount = 0;
       const processed = await Promise.all(
         orderedIndices.map(async (origIndex) => {
           const file = files[origIndex];
@@ -756,22 +811,55 @@
           if (!sendAsPhoto && rot === 0 && !flip) return file;
           const res = await reencodeWithQueue(
             file,
-            {
-              quality: sendAsPhoto ? jpegQuality : 100,
-              flipHorizontal: flip,
-              rotateDeg: rot,
-              maxSide: DEFAULT_MAX_SIDE,
-            },
+            sendAsPhoto
+              ? {
+                  quality: jpegQuality,
+                  flipHorizontal: flip,
+                  rotateDeg: rot,
+                  maxSide: DEFAULT_MAX_SIDE,
+                  output: "jpeg",
+                }
+              : {
+                  quality: 100,
+                  flipHorizontal: flip,
+                  rotateDeg: rot,
+                  maxSide: NO_DOWNSCALE,
+                  output: "source",
+                },
             PRIORITY_SUBMIT,
             () => unmounted,
           );
+          if (!res || res.fallback) {
+            if (rot !== 0 || flip) transformFallbackCount += 1;
+            else if (sendAsPhoto) encodeFallbackCount += 1;
+          }
           return res ? res.file : file;
         }),
       );
       if (unmounted) return;
+      const totalFallbacks = transformFallbackCount + encodeFallbackCount;
+      if (totalFallbacks > 0) {
+        pendingFallbackFiles = processed;
+        pendingFallbackAsPhoto = sendAsPhoto;
+        if (transformFallbackCount > 0) {
+          encodeFallbackWarning =
+            transformFallbackCount === 1
+              ? "Не удалось применить поворот/отражение к изображению. Вы можете отменить или отправить оригинал без изменений."
+              : `Не удалось применить поворот/отражение к ${transformFallbackCount} изображениям. Вы можете отменить или отправить оригиналы без изменений.`;
+        } else {
+          encodeFallbackWarning =
+            encodeFallbackCount === 1
+              ? "Не удалось сжать изображение. Вы можете отменить или отправить оригинал без сжатия."
+              : `Не удалось сжать ${encodeFallbackCount} изображений. Вы можете отменить или отправить оригиналы без сжатия.`;
+        }
+        return;
+      }
       onsend(processed, caption, sendAsPhoto);
     } catch (err) {
       console.warn("SendFiles reencode failed:", err);
+      if (!unmounted) {
+        encodeFallbackWarning = "Ошибка обработки изображения перед отправкой.";
+      }
     } finally {
       encoding = false;
     }
@@ -782,9 +870,18 @@
       // Capture + stopImmediate: a live VoiceRecorder underneath also listens
       // on the window bubble phase; stopPropagation alone would not stop it,
       // and one Escape would close the sendbox AND cancel the recording
-      // (final-accept MED-2). Same pattern as Confirm.
+      // (final-accept MED-2). Peel open compression settings before closing the dialog.
       event.preventDefault();
       event.stopImmediatePropagation();
+      const details = compressionDetailsEl;
+      if (details?.open) {
+        const focusInside = details.contains(document.activeElement);
+        details.open = false;
+        if (focusInside) {
+          (details.querySelector<HTMLElement>("summary") ?? details).focus();
+        }
+        return;
+      }
       onclose();
     } else if (event.key === "Tab") {
       trapTab(event);
@@ -927,79 +1024,106 @@
     </div>
 
     {#if pictures.length > 0}
-      <div class="compression-card">
-        <div class="compression-seg" role="radiogroup" aria-label="Режим отправки изображений">
-          <button
-            type="button"
-            role="radio"
-            aria-checked={asPhoto}
-            class="seg-btn"
-            class:active={asPhoto}
-            onclick={() => setCompressionMode(true)}
-            use:squish={{ dragPull: true, scale: 0.94 }}
-          >Сжатие (как фото)</button>
-          <button
-            type="button"
-            role="radio"
-            aria-checked={!asPhoto}
-            class="seg-btn"
-            class:active={!asPhoto}
-            onclick={() => setCompressionMode(false)}
-            use:squish={{ dragPull: true, scale: 0.94 }}
-          >Без сжатия (как файл)</button>
-        </div>
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <details
+        class="compression-card compression-details"
+        bind:this={compressionDetailsEl}
+        onkeydown={handleCompressionDetailsKeydown}
+      >
+        <summary class="compression-summary">
+          <span class="compression-summary-label">
+            {#if asPhoto}
+              Сжатие · JPEG {jpegQuality}%
+            {:else}
+              Без сжатия · {formatFileSize(originalPictureBytes)}
+            {/if}
+          </span>
+          {#if asPhoto}
+            <span class="compression-badge">
+              {formatFileSize(originalPictureBytes)} →
+              {estimatedCompressedBytes !== null ? formatFileSize(estimatedCompressedBytes) : "…"}
+              {#if estimatedCompressedBytes !== null}
+                ({savingsPct > 0 ? `−${savingsPct}%` : savingsPct < 0 ? `+${Math.abs(savingsPct)}%` : "0%"})
+              {/if}
+            </span>
+          {/if}
+          <span class="compression-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="compression-body">
+          <!-- svelte-ignore a11y_interactive_supports_focus -->
+          <div
+            class="compression-seg"
+            role="radiogroup"
+            aria-label="Режим отправки изображений"
+            onkeydown={handleCompressionModeKeydown}
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={asPhoto}
+              tabindex={asPhoto ? 0 : -1}
+              class="seg-btn"
+              class:active={asPhoto}
+              onclick={() => setCompressionMode(true)}
+              use:squish={{ dragPull: true, scale: 0.94 }}
+            >Сжатие (как фото)</button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={!asPhoto}
+              tabindex={!asPhoto ? 0 : -1}
+              class="seg-btn"
+              class:active={!asPhoto}
+              onclick={() => setCompressionMode(false)}
+              use:squish={{ dragPull: true, scale: 0.94 }}
+            >Без сжатия (как файл)</button>
+          </div>
 
-        {#if asPhoto}
-          <div class="quality-box">
-            <div class="quality-head">
-              <span>Качество JPEG: <strong>{jpegQuality}%</strong></span>
-              <span class="quality-est">
-                {formatFileSize(originalPictureBytes)} →
-                {estimatedCompressedBytes !== null ? formatFileSize(estimatedCompressedBytes) : "…"}
-                {#if estimatedCompressedBytes !== null}
-                  ({savingsPct >= 0 ? `−${savingsPct}%` : `+${Math.abs(savingsPct)}%`})
-                {/if}
-              </span>
+          {#if asPhoto}
+            <div class="quality-box">
+              <div class="quality-head">
+                <span>Качество JPEG: <strong>{jpegQuality}%</strong></span>
+              </div>
+              <input
+                type="range"
+                class="os-range quality-slider"
+                min="10"
+                max="100"
+                step="1"
+                bind:value={jpegQuality}
+                onchange={() => {
+                  if (rememberChoice) persistCompressionChoice();
+                }}
+                aria-label="Качество JPEG"
+              />
+              <div class="quality-chips">
+                {#each [60, 80, 90, 100] as preset}
+                  <button
+                    type="button"
+                    class="chip"
+                    class:active={jpegQuality === preset}
+                    onclick={() => setJpegQuality(preset)}
+                    use:squish={{ dragPull: true, scale: 0.94 }}
+                  >{preset}%</button>
+                {/each}
+              </div>
             </div>
+          {:else}
+            <div class="original-hint">
+              Без сжатия · {formatFileSize(originalPictureBytes)}
+            </div>
+          {/if}
+
+          <label class="check remember-check">
             <input
-              type="range"
-              class="quality-slider"
-              min="10"
-              max="100"
-              step="1"
-              bind:value={jpegQuality}
-              onchange={() => {
-                if (rememberChoice) persistCompressionChoice();
-              }}
-              aria-label="Качество JPEG"
+              type="checkbox"
+              bind:checked={rememberChoice}
+              onchange={persistCompressionChoice}
             />
-            <div class="quality-chips">
-              {#each [60, 80, 90, 100] as preset}
-                <button
-                  type="button"
-                  class="chip"
-                  class:active={jpegQuality === preset}
-                  onclick={() => setJpegQuality(preset)}
-                  use:squish={{ dragPull: true, scale: 0.94 }}
-                >{preset}%</button>
-              {/each}
-            </div>
-          </div>
-        {:else}
-          <div class="original-hint">
-            Оригинальное качество без перекодирования · {formatFileSize(originalPictureBytes)}
-          </div>
-        {/if}
-
-        <label class="check remember-check">
-          <input
-            type="checkbox"
-            bind:checked={rememberChoice}
-            onchange={persistCompressionChoice}
-          />
-          <span>Запомнить выбор</span>
-        </label>
-      </div>
+            <span>Запомнить выбор</span>
+          </label>
+        </div>
+      </details>
     {/if}
 
     <textarea
@@ -1008,6 +1132,7 @@
       rows="1"
       maxlength="1024"
       placeholder="Подпись"
+      aria-label="Подпись"
     ></textarea>
     {#if caption.length > 0}
       <div
@@ -1015,6 +1140,19 @@
         class:near={caption.length >= 800}
         class:danger={caption.length >= 960}
       >{caption.length}/1024</div>
+    {/if}
+
+    {#if encodeFallbackWarning}
+      <div class="encode-warning" role="alert">
+        <span>{encodeFallbackWarning}</span>
+        {#if pendingFallbackFiles}
+          <button
+            type="button"
+            class="ghost warn-send-original"
+            onclick={confirmFallbackSend}
+          >Отправить оригинал</button>
+        {/if}
+      </div>
     {/if}
 
     <div class="actions">
@@ -1067,10 +1205,9 @@
     max-height: 100%;
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    padding: 20px;
-    border-radius: var(--radius-sheet, 22px);
-    font-size: calc(14.5px * var(--text-scale, var(--scale, 1)));
+    gap: 10px;
+    padding: 16px;
+    border-radius: var(--radius-sheet);
     overflow: clip;
     animation: send-box-in 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
@@ -1100,7 +1237,7 @@
 
   h2 {
     margin: 0;
-    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-lg);
     font-weight: 600;
   }
 
@@ -1108,7 +1245,7 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     overflow-y: auto;
   }
 
@@ -1116,7 +1253,7 @@
     position: relative;
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
   }
 
   .item-pills {
@@ -1140,16 +1277,15 @@
     color: #f4f7fb;
     border: 1px solid rgb(255 255 255 / 16%);
     border-radius: 999px;
-    font-size: 10.5px;
+    font-size: var(--fs-xs);
     font-weight: 600;
-    padding: 2px 6px;
+    padding: 1px 6px;
     line-height: 1.2;
     font-variant-numeric: tabular-nums;
   }
 
   .remove {
     flex: none;
-    margin-left: auto;
     width: 32px;
     height: 32px;
     padding: 0;
@@ -1264,17 +1400,82 @@
   }
 
   .compression-card {
+    display: block;
+    padding: 0;
+    border-radius: var(--radius-card);
+    background: color-mix(in srgb, var(--bg-input) 55%, transparent);
+    border: 1px solid var(--hairline);
+    box-shadow: none;
+    overflow: hidden;
+  }
+
+  .compression-details > summary {
+    list-style: none;
+  }
+
+  .compression-details > summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .compression-summary {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-height: var(--ctrl-h-sm);
+    padding: 6px 10px;
+    cursor: pointer;
+    user-select: none;
+    font-size: var(--fs-sm);
+    color: var(--text);
+  }
+
+  .compression-summary:hover {
+    background: var(--hover-quiet, var(--bg-hover));
+  }
+
+  .compression-summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .compression-summary-label {
+    font-weight: 500;
+  }
+
+  .compression-badge {
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .compression-chevron {
+    flex: none;
+    margin-left: auto;
+    width: 7px;
+    height: 7px;
+    border-right: 1.6px solid currentColor;
+    border-bottom: 1.6px solid currentColor;
+    transform: rotate(45deg);
+    opacity: 0.72;
+    transition: transform 140ms ease;
+  }
+
+  .compression-details[open] .compression-chevron {
+    transform: rotate(-135deg);
+  }
+
+  .compression-body {
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 10px 12px;
-    border-radius: 14px;
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.30));
-    box-shadow:
-      inset 0 1px 0.5px var(--contour-top),
-      inset 0 0 0 1px var(--contour-edge);
+    padding: 0 12px 12px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .compression-chevron {
+      transition: none;
+    }
   }
 
   .compression-seg {
@@ -1337,12 +1538,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
-  }
-
-  .quality-est {
-    color: var(--text-dim);
-    font-variant-numeric: tabular-nums;
+    font-size: var(--fs-sm);
   }
 
   .quality-slider {
@@ -1422,11 +1618,13 @@
 
   textarea {
     min-width: 0;
+    min-height: 44px;
+    max-height: 160px;
     resize: none;
-    padding: 10px 12px;
-    border: 1px solid var(--contour-edge);
-    border-radius: var(--radius-control, 12px);
-    background: var(--bg-input);
+    padding: 9px 12px;
+    border: 1px solid var(--field-border);
+    border-radius: var(--radius-control);
+    background: var(--field-bg);
     color: var(--text);
     font: inherit;
   }
@@ -1468,6 +1666,7 @@
   }
 
   .primary {
+    min-width: 104px;
     background: var(--accent);
     color: var(--accent-text);
   }
@@ -1485,15 +1684,6 @@
   :global(:root[data-theme="light"]) .seg-btn:hover:not(.active) {
     color: var(--text);
     background: rgb(15 23 42 / 6%);
-  }
-
-  :global(:root[data-theme="light"]) .compression-card {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 82%) 0%, rgb(255 255 255 / 64%) 100%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 94%),
-      inset 0 0 0 1px rgb(15 23 42 / 10%),
-      0 2px 8px rgb(15 23 42 / 5%);
   }
 
   :global(:root[data-theme="light"]) .seg-btn.active {
@@ -1534,6 +1724,27 @@
 
   :global(:root[data-theme="light"]) .primary:hover:not(:disabled) {
     filter: brightness(0.95);
+  }
+
+  .encode-warning {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm, 10px);
+    border: 1px solid color-mix(in srgb, var(--danger, #e5534b) 42%, transparent);
+    background: color-mix(in srgb, var(--danger, #e5534b) 12%, transparent);
+    color: var(--text);
+    font-size: var(--fs-xs, 12px);
+    line-height: 1.35;
+  }
+
+  .warn-send-original {
+    flex: none;
+    padding: 4px 10px;
+    font-size: var(--fs-xs, 12px);
   }
 
   @media (prefers-reduced-motion: reduce) {

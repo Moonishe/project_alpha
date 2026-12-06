@@ -151,7 +151,7 @@
   <span
     class="nt-root"
     class:nt-done={completed}
-    class:nt-no-blur={config.blurLevel <= 0}
+    class:nt-no-blur={config.blurLevel <= 0 || tokens.length > 40}
     class:grow={config.growBubble}
     style:--nt-dur="{enterDurationMs}ms"
     style:--nt-ease={enterEasing}
@@ -167,7 +167,7 @@
         <span class="nt-word">
           {#each group.items as item (item.index)}
             {@const age = revealedCount - 1 - item.index}
-            {@const isFresh = age < 4}
+            {@const isFresh = age < 2}
             {@const offset = moveOffset(config.moveDir, config.movePx, item.index)}
             {@const scrambled =
               config.scramble && age === 0 && !finished && item.tok.trim().length > 0}
@@ -210,10 +210,6 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     unicode-bidi: isolate;
-  }
-
-  .nt-root.grow {
-    transition: min-height 140ms ease;
   }
 
   .nt-word {

@@ -514,50 +514,58 @@ async fn handle_socks5_client(
                 NetLog::global().record("proxy", "SOCKS5", &entry.host, None, 0, false, "DNS resolve failed");
                 return;
             };
-            let Some(&ip) = ips.first() else {
+            if ips.is_empty() {
                 NetLog::global().record("proxy", "SOCKS5", &entry.host, None, 0, false, "DNS returned no IP");
                 return;
-            };
-            let proxy_addr = SocketAddr::new(ip, entry.port);
-            let connect_fut = async {
-                if entry.username.is_empty() {
-                    tokio_socks::tcp::Socks5Stream::connect(proxy_addr, target_addr).await
-                } else {
-                    tokio_socks::tcp::Socks5Stream::connect_with_password(
-                        proxy_addr,
-                        target_addr,
-                        &entry.username,
-                        &entry.password,
-                    )
-                    .await
+            }
+            // Try every resolved IP in preference order with a bounded per-address timeout (#087).
+            let per_ip_timeout = Duration::from_secs(5);
+            let total_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            let mut connected = None;
+            let mut last_err = String::from("SOCKS5 connect failed");
+            let mut last_addr = SocketAddr::new(ips[0], entry.port);
+            for ip in ips {
+                let remaining = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    last_err = "SOCKS5 connect timeout".to_owned();
+                    break;
                 }
-            };
-            match tokio::time::timeout(Duration::from_secs(15), connect_fut).await {
-                Ok(Ok(remote)) => {
-                    stall::relay_with_stall_guard(client, remote, "socks5", &format!("{proxy_addr} -> {target_addr}")).await;
+                let proxy_addr = SocketAddr::new(ip, entry.port);
+                last_addr = proxy_addr;
+                let connect_fut = async {
+                    if entry.username.is_empty() {
+                        tokio_socks::tcp::Socks5Stream::connect(proxy_addr, target_addr).await
+                    } else {
+                        tokio_socks::tcp::Socks5Stream::connect_with_password(
+                            proxy_addr,
+                            target_addr,
+                            &entry.username,
+                            &entry.password,
+                        )
+                        .await
+                    }
+                };
+                match tokio::time::timeout(per_ip_timeout.min(remaining), connect_fut).await {
+                    Ok(Ok(remote)) => {
+                        connected = Some((proxy_addr, remote));
+                        break;
+                    }
+                    Ok(Err(err)) => last_err = err.to_string(),
+                    Err(_) => last_err = "SOCKS5 connect timeout".to_owned(),
                 }
-                Ok(Err(err)) => {
-                    NetLog::global().record(
-                        "proxy",
-                        "SOCKS5",
-                        &format!("{proxy_addr} -> {target_addr}"),
-                        None,
-                        0,
-                        false,
-                        &err.to_string(),
-                    );
-                }
-                Err(_) => {
-                    NetLog::global().record(
-                        "proxy",
-                        "SOCKS5",
-                        &format!("{proxy_addr} -> {target_addr}"),
-                        None,
-                        0,
-                        false,
-                        "SOCKS5 connect timeout",
-                    );
-                }
+            }
+            if let Some((proxy_addr, remote)) = connected {
+                stall::relay_with_stall_guard(client, remote, "socks5", &format!("{proxy_addr} -> {target_addr}")).await;
+            } else {
+                NetLog::global().record(
+                    "proxy",
+                    "SOCKS5",
+                    &format!("{last_addr} -> {target_addr}"),
+                    None,
+                    0,
+                    false,
+                    &last_err,
+                );
             }
         }
         ActiveRoute::Direct { .. } => {

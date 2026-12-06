@@ -157,15 +157,42 @@ impl SecurityStore {
         Self::marker_state(&self.provisioned_path())
     }
 
-    fn validate_pin_pairs(file: &SecurityFile) -> Result<(), UiError> {
-        if file.pin_hash.is_some() != file.pin_salt.is_some()
-            || file.panic_pin_hash.is_some() != file.panic_pin_salt.is_some()
-        {
-            return Err(UiError::new(
+    fn validate_pin_pair(
+        salt: Option<&str>,
+        hash: Option<&str>,
+        label: &str,
+    ) -> Result<(), UiError> {
+        match (salt, hash) {
+            (None, None) => Ok(()),
+            (Some(salt_hex), Some(hash_hex)) => {
+                let salt_bytes = hex::decode(salt_hex).map_err(|_| {
+                    UiError::new("SECURITY_CORRUPT", format!("invalid hex in {label} salt"))
+                })?;
+                let hash_bytes = hex::decode(hash_hex).map_err(|_| {
+                    UiError::new("SECURITY_CORRUPT", format!("invalid hex in {label} hash"))
+                })?;
+                if salt_bytes.len() != 16 || hash_bytes.len() != 32 {
+                    return Err(UiError::new(
+                        "SECURITY_CORRUPT",
+                        format!("unexpected length in {label} hash/salt"),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(UiError::new(
                 "SECURITY_CORRUPT",
-                "incomplete PIN hash/salt pair",
-            ));
+                format!("incomplete {label} hash/salt pair"),
+            )),
         }
+    }
+
+    fn validate_pin_pairs(file: &SecurityFile) -> Result<(), UiError> {
+        Self::validate_pin_pair(file.pin_salt.as_deref(), file.pin_hash.as_deref(), "PIN")?;
+        Self::validate_pin_pair(
+            file.panic_pin_salt.as_deref(),
+            file.panic_pin_hash.as_deref(),
+            "panic PIN",
+        )?;
         Ok(())
     }
 
@@ -177,6 +204,22 @@ impl SecurityStore {
         Self::validate_pin_pairs(file)?;
         if file.pin_hash.is_some() {
             let _ = self.ensure_provisioned_marker(false)?;
+        } else {
+            match self.provisioned_marker_exists() {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(UiError::new(
+                        "SECURITY_CORRUPT",
+                        "security.json lacks PIN while .security-provisioned marker is present",
+                    ));
+                }
+                Err(e) => {
+                    return Err(UiError::new(
+                        "SECURITY_CORRUPT",
+                        format!("cannot verify .security-provisioned marker: {e}"),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -939,6 +982,67 @@ mod tests {
         assert!(!reloaded.status().has_pin);
         assert!(reloaded.set_pin(None, "1234").is_ok());
         assert!(reloaded.status().has_pin);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_json_with_provisioned_marker_fails_closed() {
+        let dir = test_dir("empty-json-tamper");
+        let _ = fs::remove_dir_all(&dir);
+        let store = SecurityStore::new(dir.clone());
+        store.set_pin(None, "2468").unwrap();
+        store
+            .set_hidden_config(vec!["secret".into()], None, 60, true, false)
+            .unwrap();
+        assert!(dir.join(".security-provisioned").is_file());
+
+        // Attacker replaces security.json with valid empty JSON to strip the PIN.
+        fs::write(dir.join(FILE_NAME), b"{}").unwrap();
+
+        let reloaded = SecurityStore::new(dir.clone());
+        let st = reloaded.status();
+        assert!(st.has_pin, "tampered empty security.json must fail closed");
+        assert!(!st.revealed);
+        assert!(reloaded.is_slot_hidden_now("secret"));
+        assert!(reloaded.should_hide_notifications("secret"));
+        assert_eq!(
+            reloaded.set_pin(None, "9999").unwrap_err().code,
+            "SECURITY_CORRUPT"
+        );
+
+        // Replacing the marker file with a directory while security.json is `{}` must ALSO fail closed.
+        fs::remove_file(dir.join(".security-provisioned")).unwrap();
+        fs::create_dir_all(dir.join(".security-provisioned")).unwrap();
+        let reloaded_dir_tamper = SecurityStore::new(dir.clone());
+        assert!(reloaded_dir_tamper.status().has_pin);
+        assert!(reloaded_dir_tamper.is_slot_hidden_now("secret"));
+        assert_eq!(
+            reloaded_dir_tamper.set_pin(None, "9999").unwrap_err().code,
+            "SECURITY_CORRUPT"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_hex_pin_hash_or_salt_fails_closed() {
+        let dir = test_dir("bad-hex-pin");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(FILE_NAME),
+            br#"{"pinSalt":"zzzz","pinHash":"deadbeef","hiddenSlots":["slot1"]}"#,
+        )
+        .unwrap();
+
+        let store = SecurityStore::new(dir.clone());
+        let st = store.status();
+        assert!(st.has_pin);
+        assert!(!st.revealed);
+        assert!(store.is_slot_hidden_now("slot1"));
+        assert_eq!(
+            store.verify_pin("1234").unwrap_err().code,
+            "SECURITY_CORRUPT"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

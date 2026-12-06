@@ -330,4 +330,58 @@ describe("CommentsPanel", () => {
     expect(failSend.target.querySelector(".send-error")?.textContent).toContain("Slow mode active");
     expect(textarea.value).toBe("Draft stays");
   });
+
+  it("displays server total separately from visible comments and hides blocked comments while keeping raw pagination cursor (#068, #069, #070)", async () => {
+    const blockedReply = makeMessage(12, { peerId: -2002, senderId: 666, senderName: "Spammer", text: "Blocked text" });
+    const goodReply = makeMessage(10, { peerId: -2002, senderId: 77, senderName: "Alice", text: "Clean comment" });
+    const olderReply = makeMessage(5, { peerId: -2002, senderId: 88, senderName: "Bob", text: "Earlier comment" });
+    const loadMore = vi.fn(async () => ({
+      rows: [olderReply],
+      total: 25,
+      nextOffsetId: null,
+      hasMore: false,
+    }));
+    const target = document.createElement("div");
+    document.body.append(target);
+    const component = mount(CommentsPanel, {
+      target,
+      props: {
+        post: makeMessage(500, { peerId: -1009, text: "Post", repliesCount: 25 }),
+        hideBlockedMessages: true,
+        hideBlockedReplies: false,
+        blockedPeers: new Set([666]),
+        loadThread: vi.fn(async () => ({
+          discussionPeerId: -2002,
+          topMsgId: 50,
+          rows: [blockedReply, goodReply],
+          total: 25,
+          nextOffsetId: 9,
+          hasMore: true,
+        })),
+        loadMore,
+        sendComment: vi.fn(async () => goodReply),
+        onclose: vi.fn(),
+        onlink: vi.fn(),
+        onmention: vi.fn(),
+        onmentionid: vi.fn(),
+      },
+    });
+    flushSync();
+    await settle();
+
+    // #068: Shows server total (25) separately from visible count (1).
+    expect(target.querySelector(".comments-count")?.textContent).toContain("25 комментариев");
+    expect(target.querySelector(".comments-count")?.textContent).toContain("показано 1");
+    // #070: Blocked sender is hidden from DOM.
+    expect(target.textContent).not.toContain("Blocked text");
+    expect(target.textContent).toContain("Clean comment");
+
+    // #069: Load more passes raw server cursor (9), NOT visible oldest ID (10).
+    target.querySelector<HTMLButtonElement>(".load-more-btn")?.click();
+    await settle();
+    expect(loadMore).toHaveBeenCalledWith(-2002, 50, 9);
+    expect(target.textContent).toContain("Earlier comment");
+
+    unmount(component);
+  });
 });

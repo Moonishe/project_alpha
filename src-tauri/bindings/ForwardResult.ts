@@ -9,4 +9,4 @@ import type { MessageRow } from "./MessageRow";
  * reports `skipped = 0`; its echo may legitimately be empty or short without
  * meaning anything was skipped.
  */
-export type ForwardResult = { rows: Array<MessageRow>, skipped: number, };
+export type ForwardResult = { rows: Array<MessageRow>, skipped: number, forwardedSourceIds: Array<number>, };

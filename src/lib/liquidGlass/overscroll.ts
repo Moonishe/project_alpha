@@ -156,17 +156,24 @@ export function overscroll(
     return resolveOverscrollPhysics(preset, bounce, zoom);
   }
 
+  let appliedTransform = false;
+  let prevOverscrollY: string | null = null;
+
   function apply(physics = getPhysics()): void {
     if (
       options.disabled ||
       physics.maxPull <= 0 ||
       (Math.abs(offset) < SETTLE_PX && Math.abs(targetOffset) < SETTLE_PX)
     ) {
-      if (node.style.transform) node.style.transform = "";
-      if (node.style.transformOrigin) node.style.transformOrigin = "";
+      if (appliedTransform) {
+        if (node.style.transform) node.style.transform = "";
+        if (node.style.transformOrigin) node.style.transformOrigin = "";
+        appliedTransform = false;
+      }
       return;
     }
     const maxPull = options.maxPull ?? physics.maxPull;
+    appliedTransform = true;
     if (physics.zoom > 0 && Math.abs(offset) >= SETTLE_PX) {
       const scale = Math.max(0.972, 1 - (Math.abs(offset) / Math.max(1, maxPull)) * 0.02 * physics.zoom);
       node.style.transformOrigin = offset > 0 ? "50% 0%" : "50% 100%";
@@ -195,8 +202,11 @@ export function overscroll(
     offset = 0;
     velocity = 0;
     targetOffset = 0;
-    if (node.style.transform) node.style.transform = "";
-    if (node.style.transformOrigin) node.style.transformOrigin = "";
+    if (appliedTransform) {
+      if (node.style.transform) node.style.transform = "";
+      if (node.style.transformOrigin) node.style.transformOrigin = "";
+      appliedTransform = false;
+    }
   }
 
   function releasePull(): void {
@@ -390,6 +400,10 @@ export function overscroll(
 
   function bindScroller(target: HTMLElement | null) {
     if (!target) return;
+    prevOverscrollY = target.style.overscrollBehaviorY;
+    if (!target.style.overscrollBehaviorY) {
+      target.style.overscrollBehaviorY = "contain";
+    }
     lastScrollTop = target.scrollTop;
     lastScrollAt = nowMs();
     target.addEventListener("wheel", onWheel, { passive: true });
@@ -402,6 +416,10 @@ export function overscroll(
 
   function unbindScroller(target: HTMLElement | null) {
     if (!target) return;
+    if (prevOverscrollY !== null) {
+      target.style.overscrollBehaviorY = prevOverscrollY;
+      prevOverscrollY = null;
+    }
     target.removeEventListener("wheel", onWheel);
     target.removeEventListener("touchstart", onTouchStart);
     target.removeEventListener("touchmove", onTouchMove);

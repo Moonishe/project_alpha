@@ -458,11 +458,13 @@ fn eligible_ext(
     block_archives: bool,
 ) -> Option<String> {
     let info = media::describe(message);
+    let mime = media::document_mime(message);
     if !matches!(
         info.kind,
         "photo" | "video" | "voice" | "audio" | "sticker" | "gif" | "round"
-    ) || crate::download::is_auto_download_blocked(
+    ) || crate::download::is_auto_download_blocked_with_mime(
         &info.file_name,
+        mime.as_deref(),
         block_dangerous,
         block_archives,
     ) {

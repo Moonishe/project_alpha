@@ -326,7 +326,7 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 10px 12px;
+    padding: 12px 14px;
   }
   .tr-title {
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
@@ -337,12 +337,15 @@
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
+  :global(.settings-hub:not(.show-notes):not(.searching)) .tr-title + .tr-note {
+    display: none;
+  }
   .tr-sub {
     display: flex;
     flex-direction: column;
     gap: 8px;
     padding-top: 8px;
-    border-top: 1px solid rgb(255 255 255 / 9%);
+    border-top: 1px solid var(--border);
   }
   .tr-area {
     width: 100%;
@@ -371,8 +374,5 @@
     border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent);
     background: color-mix(in srgb, var(--ok) 12%, transparent);
     color: var(--ok);
-  }
-  :global(:root[data-theme="light"]) .tr-sub {
-    border-top-color: rgb(15 23 42 / 9%);
   }
 </style>

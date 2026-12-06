@@ -44,7 +44,12 @@
     formatFileSize,
     startAccountJob,
   } from "./ipc";
-  import { DEFAULT_PREVIEW_CHARS, DEFAULT_PREVIEW_LINES, slicePreviewLines } from "./textPreview";
+  import {
+    DEFAULT_PREVIEW_CHARS,
+    DEFAULT_PREVIEW_LINES,
+    fileExtensionLower,
+    slicePreviewLines,
+  } from "./textPreview";
   import { allowMessageCacheLoad, messageCacheState } from "./messageMediaCache.svelte";
   import { settings } from "./settings.svelte";
 
@@ -53,11 +58,17 @@
     messageId,
     slot,
     fileName,
+    fileSize = 0,
+    edited = false,
+    mediaPath = null,
   }: {
     peerId: number;
     messageId: number;
     slot: string;
     fileName: string;
+    fileSize?: number;
+    edited?: boolean;
+    mediaPath?: string | null;
   } = $props();
 
   let preview = $state.raw<TextFilePreview | null>(null);
@@ -70,6 +81,9 @@
   let dwellTimer: ReturnType<typeof setTimeout> | null = null;
   let loadSeq = 0;
   const cacheState = $derived(messageCacheState(slot, peerId, messageId));
+  const previewCacheKey = $derived(
+    `${slot}:${peerId}:${messageId}:${fileName}:${fileSize}:${edited ? 1 : 0}:${mediaPath ?? ""}`,
+  );
 
   function cleanupTrigger() {
     if (dwellTimer !== null) {
@@ -93,7 +107,7 @@
       return;
     }
     if (loading || preview) return;
-    const cacheKey = `${slot}:${peerId}:${messageId}`;
+    const cacheKey = previewCacheKey;
     const cached = getCachedPreview(cacheKey);
     if (cached) {
       preview = cached;
@@ -107,11 +121,11 @@
     const job = startAccountJob(slot);
     try {
       const res = await api.readTextPreview(peerId, messageId, slot, !explicit);
-      if (seq !== loadSeq || !accountJobIsCurrent(job) || reqKey !== `${slot}:${peerId}:${messageId}`) return;
+      if (seq !== loadSeq || !accountJobIsCurrent(job) || reqKey !== previewCacheKey) return;
       setCachedPreview(reqKey, res);
       preview = res;
     } catch (err) {
-      if (seq === loadSeq && accountJobIsCurrent(job) && reqKey === `${slot}:${peerId}:${messageId}`) {
+      if (seq === loadSeq && accountJobIsCurrent(job) && reqKey === previewCacheKey) {
         if (!explicit && errorCode(err) === "AUTO_DOWNLOAD_BLOCKED") {
           error = "";
         } else {
@@ -120,14 +134,14 @@
         }
       }
     } finally {
-      if (seq === loadSeq && reqKey === `${slot}:${peerId}:${messageId}`) {
+      if (seq === loadSeq && reqKey === previewCacheKey) {
         loading = false;
       }
     }
   }
 
   $effect(() => {
-    const key = `${slot}:${peerId}:${messageId}`;
+    const key = previewCacheKey;
     loadSeq += 1;
     const cached = getCachedPreview(key);
     preview = cached ?? null;
@@ -140,7 +154,10 @@
   $effect(() => {
     if (cacheState !== "evicted") return;
     loadSeq += 1;
-    previewCache.delete(`${slot}:${peerId}:${messageId}`);
+    const msgPrefix = `${slot}:${peerId}:${messageId}:`;
+    for (const key of Array.from(previewCache.keys())) {
+      if (key.startsWith(msgPrefix)) previewCache.delete(key);
+    }
     preview = null;
     loading = false;
     error = "";
@@ -196,7 +213,9 @@
     return slicePreviewLines(preview.text, DEFAULT_PREVIEW_LINES, DEFAULT_PREVIEW_CHARS);
   });
 
-  const tokens = $derived(sliced ? tokenizeCodeBlock(sliced.visible) : []);
+  const tokens = $derived(
+    sliced ? tokenizeCodeBlock(sliced.visible, preview?.ext || fileExtensionLower(fileName)) : [],
+  );
   const canToggleExpand = $derived(
     Boolean(preview && (expanded || (sliced && sliced.hasMore) || preview.truncated)),
   );
@@ -312,10 +331,10 @@
     overflow: auto;
     overscroll-behavior: contain;
     font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
-    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
-    line-height: 1.42;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.45;
+    white-space: pre;
+    overflow-x: auto;
     color: var(--text);
   }
 
@@ -323,11 +342,11 @@
     max-height: 440px;
   }
 
-  .tok-kw { color: #c792ea; }
-  .tok-str { color: #c3e88d; }
-  .tok-num { color: #f78c6c; }
+  .tok-kw { color: #c084fc; }
+  .tok-str { color: #4ade80; }
+  .tok-num { color: #fb923c; }
   .tok-cmt { color: var(--text-dim); font-style: italic; }
-  .tok-fn { color: #82aaff; }
+  .tok-fn { color: #60a5fa; }
   :global(:root[data-theme="light"]) .tok-kw { color: #7e22ce; }
   :global(:root[data-theme="light"]) .tok-str { color: #15803d; }
   :global(:root[data-theme="light"]) .tok-num { color: #c2410c; }

@@ -5,6 +5,7 @@
   import { extractCurrencyMatches } from "./currencyLens";
   import { openCurrencyPopover } from "./currencyPopoverState.svelte";
   import { autoLinkEntities, allowedLinkHref, groupCurrencyRuns, groupPieces, type Piece } from "./richText";
+  import { parseSettingsDeeplink } from "./settingsDeeplink";
   import { settings } from "./settings.svelte";
   import { sanitizeTextWithEntities } from "./textSanitize";
 
@@ -141,6 +142,13 @@
     else if (link.kind === "email") onlink({ href: `mailto:${link.value}`, label: link.label });
     else if (link.kind === "phone") void navigator.clipboard?.writeText?.(link.value).catch(() => {});
     else {
+      // Recognize strictly validated internal settings deeplinks before the
+      // external-scheme filter so `kyus://settings/<tab>` opens internally
+      // without ever whitelisting arbitrary `kyus:` URIs for the OS opener.
+      if (parseSettingsDeeplink(link.value) !== null) {
+        onlink({ href: link.value.trim(), label: link.label });
+        return;
+      }
       // Never hand an arbitrary scheme (javascript:, data:, file:, …) to the
       // OS opener. Unknown schemes are ignored, not opened.
       const href = allowedLinkHref(link.value);
@@ -154,7 +162,10 @@
     const link = piece.link;
     if (!link) return "#";
     if (link.kind === "email") return `mailto:${link.value}`;
-    if (link.kind === "url") return allowedLinkHref(link.value) ?? "#";
+    if (link.kind === "url") {
+      if (parseSettingsDeeplink(link.value) !== null) return link.value.trim();
+      return allowedLinkHref(link.value) ?? "#";
+    }
     return "#";
   }
 
@@ -301,9 +312,12 @@
     position: relative;
     display: block;
     margin: 4px 0;
-    padding: 8px 30px 8px 10px;
-    border-radius: 10px;
-    white-space: pre-wrap;
+    padding: 8px 32px 8px 10px;
+    border-radius: var(--radius-sm, 10px);
+    white-space: pre;
+    overflow-x: auto;
+    max-width: 100%;
+    scrollbar-width: thin;
   }
 
   .pre-copy-btn {
@@ -406,14 +420,14 @@
   }
 
   .spoiler:not(.shown) {
-    background-color: color-mix(in srgb, var(--text-dim) 68%, transparent);
-    background-image:
-      radial-gradient(circle at 20% 35%, rgb(255 255 255 / 55%) 0.8px, transparent 1.2px),
-      radial-gradient(circle at 65% 70%, rgb(255 255 255 / 45%) 0.8px, transparent 1.2px),
-      radial-gradient(circle at 82% 28%, rgb(255 255 255 / 50%) 0.7px, transparent 1.1px),
-      linear-gradient(120deg, rgb(255 255 255 / 14%) 0%, transparent 45%, rgb(255 255 255 / 16%) 100%);
-    background-size: 18px 14px, 22px 16px, 16px 12px, 100% 100%;
-    animation: spoiler-sparkle 1.8s ease-in-out infinite;
+    background-color: color-mix(in srgb, var(--text-dim) 58%, transparent);
+    background-image: linear-gradient(
+      120deg,
+      color-mix(in srgb, currentColor 8%, transparent) 0%,
+      transparent 55%,
+      color-mix(in srgb, currentColor 10%, transparent) 100%
+    );
+    animation: spoiler-sparkle 2.4s ease-in-out infinite;
   }
 
   @keyframes spoiler-sparkle {

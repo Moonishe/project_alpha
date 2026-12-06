@@ -61,6 +61,7 @@
     accounts,
     activeSlot,
     theme,
+    spoilerChatIds = [],
     onclose,
     onopenchat,
     onselectfolder,
@@ -78,6 +79,7 @@
     accounts: AccountInfo[];
     activeSlot: string;
     theme: Theme;
+    spoilerChatIds?: ReadonlySet<number> | readonly number[];
     onclose: () => void;
     onopenchat: (peerId: number) => void;
     onselectfolder: (id: number | null) => void;
@@ -90,6 +92,10 @@
     onopenplugins?: () => void;
     onopenfeed?: () => void;
   } = $props();
+
+  const spoilerSet = $derived(
+    spoilerChatIds instanceof Set ? spoilerChatIds : new Set(spoilerChatIds ?? []),
+  );
 
   const DIALOG_LIMIT = 30;
   const SECTION_TITLES: Record<QuickSwitcherItem["section"], string> = {
@@ -325,6 +331,7 @@
     const matchedDialogs: Array<{ score: number; item: QuickSwitcherItem }> = [];
     for (const dialog of orderedDialogs) {
       const title = dialogTitle(dialog);
+      const isSpoiler = spoilerSet.has(dialog.id);
       const username = (dialog as Dialog & { username?: string | null }).username;
       const usernameHandle = username
         ? username.startsWith("@")
@@ -332,7 +339,10 @@
           : `@${username}`
         : undefined;
       const score = needle
-        ? bestFieldScore([title, usernameHandle, username, dialog.lastText], needle)
+        ? bestFieldScore(
+            isSpoiler ? [title, usernameHandle, username] : [title, usernameHandle, username, dialog.lastText],
+            needle,
+          )
         : 0;
       if (score >= 0) {
         matchedDialogs.push({
@@ -341,7 +351,9 @@
             key: `dialog:${dialog.id}`,
             section: "dialogs",
             label: title,
-            subtitle: usernameHandle ?? (dialog.lastText || undefined),
+            subtitle: isSpoiler
+              ? usernameHandle ?? "Скрытое сообщение"
+              : usernameHandle ?? (dialog.lastText || undefined),
             dialog,
             run: () => runAction(() => onopenchat(dialog.id)),
           },

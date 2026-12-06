@@ -1100,14 +1100,10 @@
   .primary-btn {
     width: 100%;
     padding: 10px 16px;
-    border-radius: 12px;
-    border: 1px solid color-mix(in srgb, var(--accent) 52%, rgb(255 255 255 / 24%));
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 18%) 0%, rgb(255 255 255 / 4%) 100%),
-      var(--accent);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 28%),
-      0 4px 14px color-mix(in srgb, var(--accent) 24%, transparent);
+    border-radius: var(--radius-control, 10px);
+    border: 1px solid transparent;
+    background: var(--accent);
+    box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 18%, transparent);
     color: var(--accent-text);
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
@@ -1309,13 +1305,20 @@
   .hidden-pin-backdrop {
     position: fixed;
     inset: 0;
-    z-index: var(--z-confirm, 55);
+    z-index: var(--z-confirm, 79);
+    isolation: isolate;
     display: flex;
     align-items: center;
     justify-content: center;
     background: var(--scrim, rgb(5 10 18 / 55%));
     backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
+  }
+
+  :global(:root[data-eco="true"]) .hidden-pin-backdrop,
+  :global(:root[data-hq="false"]) .hidden-pin-backdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
 
   @media (prefers-reduced-transparency: reduce) {

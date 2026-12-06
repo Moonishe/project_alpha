@@ -13,6 +13,8 @@ const ER_API_URL: &str = "https://open.er-api.com/v6/latest/USD";
 const COINGECKO_URL: &str = "https://api.coingecko.com/api/v3/simple/price?ids=the-open-network,bitcoin,ethereum,tether&vs_currencies=usd";
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
+const CRYPTO_CODES: [&str; 4] = ["TON", "BTC", "ETH", "USDT"];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CurrencyRatesSnapshot {
@@ -20,6 +22,20 @@ pub struct CurrencyRatesSnapshot {
     pub updated_at: i64,
     pub rates: HashMap<String, f64>,
     pub source: String,
+    #[serde(default)]
+    pub fiat_updated_at: Option<i64>,
+    #[serde(default)]
+    pub crypto_updated_at: Option<i64>,
+    #[serde(default)]
+    pub fiat_source: Option<String>,
+    #[serde(default)]
+    pub crypto_source: Option<String>,
+}
+
+fn demote_live_source(source: &mut Option<String>) {
+    if source.as_deref() == Some("live") {
+        *source = Some("cache".to_owned());
+    }
 }
 
 pub struct CurrencyCache {
@@ -47,6 +63,25 @@ impl CurrencyCache {
             return None;
         }
         parsed.source = "cache".to_owned();
+        if parsed.fiat_updated_at.is_none() {
+            parsed.fiat_updated_at = Some(parsed.updated_at);
+        }
+        if parsed.fiat_source.is_none() {
+            parsed.fiat_source = Some("cache".to_owned());
+        } else {
+            demote_live_source(&mut parsed.fiat_source);
+        }
+        let has_crypto = CRYPTO_CODES.iter().any(|c| parsed.rates.contains_key(*c));
+        if has_crypto {
+            if parsed.crypto_updated_at.is_none() {
+                parsed.crypto_updated_at = Some(parsed.updated_at);
+            }
+            if parsed.crypto_source.is_none() {
+                parsed.crypto_source = Some("cache".to_owned());
+            } else {
+                demote_live_source(&mut parsed.crypto_source);
+            }
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Some(guard.get_or_insert(parsed).clone())
     }
@@ -55,6 +90,8 @@ impl CurrencyCache {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut cached = snapshot.clone();
         cached.source = "cache".to_owned();
+        demote_live_source(&mut cached.fiat_source);
+        demote_live_source(&mut cached.crypto_source);
         *guard = Some(cached);
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -109,6 +146,10 @@ fn fallback_snapshot(now: i64) -> CurrencyRatesSnapshot {
         updated_at: now,
         rates: fallback_rates(),
         source: "fallback".to_owned(),
+        fiat_updated_at: Some(now),
+        crypto_updated_at: Some(now),
+        fiat_source: Some("fallback".to_owned()),
+        crypto_source: Some("fallback".to_owned()),
     }
 }
 
@@ -140,9 +181,9 @@ pub fn parse_er_api_rates(body: &str) -> Result<HashMap<String, f64>, String> {
     Ok(rates)
 }
 
-pub fn merge_coingecko_crypto(rates: &mut HashMap<String, f64>, body: &str) {
+pub fn merge_coingecko_crypto(rates: &mut HashMap<String, f64>, body: &str) -> usize {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
-        return;
+        return 0;
     };
     let mappings = [
         ("the-open-network", "TON"),
@@ -150,6 +191,7 @@ pub fn merge_coingecko_crypto(rates: &mut HashMap<String, f64>, body: &str) {
         ("ethereum", "ETH"),
         ("tether", "USDT"),
     ];
+    let mut inserted = 0usize;
     for (id, code) in mappings {
         if let Some(usd_price) = val
             .get(id)
@@ -157,9 +199,44 @@ pub fn merge_coingecko_crypto(rates: &mut HashMap<String, f64>, body: &str) {
             .and_then(|v| v.as_f64())
         {
             if usd_price.is_finite() && usd_price > 0.0 {
-                rates.insert(code.to_owned(), 1.0 / usd_price);
+                let reciprocal = 1.0 / usd_price;
+                if reciprocal.is_finite() && reciprocal > 0.0 {
+                    rates.insert(code.to_owned(), reciprocal);
+                    inserted += 1;
+                }
             }
         }
+    }
+    inserted
+}
+
+fn carry_over_stale_crypto(
+    live: &mut CurrencyRatesSnapshot,
+    previous: Option<&CurrencyRatesSnapshot>,
+) {
+    let Some(prev) = previous else {
+        return;
+    };
+    let is_live_crypto = live.crypto_source.as_deref() == Some("live");
+    let mut copied = false;
+    for code in CRYPTO_CODES {
+        if !live.rates.contains_key(code) {
+            if let Some(&rate) = prev.rates.get(code) {
+                if rate.is_finite() && rate > 0.0 {
+                    live.rates.insert(code.to_owned(), rate);
+                    copied = true;
+                }
+            }
+        }
+    }
+    if copied && !is_live_crypto {
+        live.crypto_updated_at = prev.crypto_updated_at.or(Some(prev.updated_at));
+        let prev_src = prev.crypto_source.as_deref().unwrap_or(prev.source.as_str());
+        live.crypto_source = Some(if prev_src == "fallback" {
+            "fallback".to_owned()
+        } else {
+            "cache".to_owned()
+        });
     }
 }
 
@@ -202,17 +279,23 @@ async fn fetch_live_rates() -> Result<CurrencyRatesSnapshot, String> {
     let fiat_body = fetch_limited_text(&client, ER_API_URL, Duration::from_secs(8)).await?;
     let mut rates = parse_er_api_rates(&fiat_body)?;
 
+    let mut crypto_fresh = false;
     if let Ok(crypto_body) =
         fetch_limited_text(&client, COINGECKO_URL, Duration::from_secs(5)).await
     {
-        merge_coingecko_crypto(&mut rates, &crypto_body);
+        crypto_fresh = merge_coingecko_crypto(&mut rates, &crypto_body) > 0;
     }
 
+    let now = now_unix_secs();
     Ok(CurrencyRatesSnapshot {
         base: "USD".to_owned(),
-        updated_at: now_unix_secs(),
+        updated_at: now,
         rates,
         source: "live".to_owned(),
+        fiat_updated_at: Some(now),
+        crypto_updated_at: crypto_fresh.then_some(now),
+        fiat_source: Some("live".to_owned()),
+        crypto_source: crypto_fresh.then(|| "live".to_owned()),
     })
 }
 
@@ -237,13 +320,7 @@ pub async fn currency_rates(
 
     match fetch_live_rates().await {
         Ok(mut live) => {
-            if let Some(previous) = cached.as_ref() {
-                for code in ["TON", "BTC", "ETH", "USDT"] {
-                    if let Some(&rate) = previous.rates.get(code) {
-                        live.rates.entry(code.to_owned()).or_insert(rate);
-                    }
-                }
-            }
+            carry_over_stale_crypto(&mut live, cached.as_ref());
             cache.store_cached(&live);
             Ok(live)
         }
@@ -293,16 +370,92 @@ mod tests {
             updated_at: 1_000_000,
             rates: HashMap::from([("USD".to_owned(), 1.0), ("RUB".to_owned(), 95.0)]),
             source: "live".to_owned(),
+            fiat_updated_at: Some(1_000_000),
+            crypto_updated_at: None,
+            fiat_source: Some("live".to_owned()),
+            crypto_source: None,
         };
         cache.store_cached(&snap);
 
         let cache2 = CurrencyCache::new(path);
         let loaded = cache2.load_cached().unwrap();
         assert_eq!(loaded.source, "cache");
+        assert_eq!(loaded.fiat_source.as_deref(), Some("cache"));
+        assert_eq!(loaded.fiat_updated_at, Some(1_000_000));
         assert_eq!(loaded.rates.get("RUB"), Some(&95.0));
         assert!(is_fresh(&loaded, 1_000_000 + RATES_TTL_SECS - 1));
         assert!(!is_fresh(&loaded, 1_000_000 + RATES_TTL_SECS));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_crypto_carryover_preserves_old_crypto_timestamp_and_cache_source() {
+        let prev = CurrencyRatesSnapshot {
+            base: "USD".to_owned(),
+            updated_at: 1_000_000,
+            rates: HashMap::from([
+                ("USD".to_owned(), 1.0),
+                ("RUB".to_owned(), 90.0),
+                ("TON".to_owned(), 0.2),
+            ]),
+            source: "cache".to_owned(),
+            fiat_updated_at: Some(1_000_000),
+            crypto_updated_at: Some(900_000),
+            fiat_source: Some("cache".to_owned()),
+            crypto_source: Some("cache".to_owned()),
+        };
+        let mut live = CurrencyRatesSnapshot {
+            base: "USD".to_owned(),
+            updated_at: 2_000_000,
+            rates: HashMap::from([("USD".to_owned(), 1.0), ("RUB".to_owned(), 95.0)]),
+            source: "live".to_owned(),
+            fiat_updated_at: Some(2_000_000),
+            crypto_updated_at: None,
+            fiat_source: Some("live".to_owned()),
+            crypto_source: None,
+        };
+        carry_over_stale_crypto(&mut live, Some(&prev));
+        assert_eq!(live.rates.get("TON"), Some(&0.2));
+        assert_eq!(live.fiat_updated_at, Some(2_000_000));
+        assert_eq!(live.fiat_source.as_deref(), Some("live"));
+        assert_eq!(live.crypto_updated_at, Some(900_000));
+        assert_eq!(live.crypto_source.as_deref(), Some("cache"));
+    }
+
+    #[test]
+    fn coingecko_rejects_subnormal_reciprocal_overflow_and_partial_carryover_fills_missing() {
+        let mut rates = HashMap::new();
+        let inserted = merge_coingecko_crypto(
+            &mut rates,
+            r#"{"bitcoin":{"usd":1e-320},"the-open-network":{"usd":5.0}}"#,
+        );
+        assert_eq!(inserted, 1);
+        assert!(!rates.contains_key("BTC"), "infinite reciprocal must be rejected");
+        assert_eq!(rates.get("TON"), Some(&0.2));
+
+        let prev = CurrencyRatesSnapshot {
+            base: "USD".to_owned(),
+            updated_at: 1_000,
+            rates: HashMap::from([("BTC".to_owned(), 0.00001), ("TON".to_owned(), 0.25)]),
+            source: "cache".to_owned(),
+            fiat_updated_at: Some(1_000),
+            crypto_updated_at: Some(1_000),
+            fiat_source: Some("cache".to_owned()),
+            crypto_source: Some("cache".to_owned()),
+        };
+        let mut partial_live = CurrencyRatesSnapshot {
+            base: "USD".to_owned(),
+            updated_at: 2_000,
+            rates,
+            source: "live".to_owned(),
+            fiat_updated_at: Some(2_000),
+            crypto_updated_at: Some(2_000),
+            fiat_source: Some("live".to_owned()),
+            crypto_source: Some("live".to_owned()),
+        };
+        carry_over_stale_crypto(&mut partial_live, Some(&prev));
+        assert_eq!(partial_live.rates.get("TON"), Some(&0.2));
+        assert_eq!(partial_live.rates.get("BTC"), Some(&0.00001));
     }
 }

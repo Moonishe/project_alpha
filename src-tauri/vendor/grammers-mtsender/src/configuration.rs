@@ -12,6 +12,8 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use grammers_mtproto::transport::{self, Transport};
+use grammers_session::types::UpdatesState;
+use tokio::sync::mpsc;
 
 use crate::errors::{InvocationError, RpcError};
 
@@ -99,12 +101,42 @@ pub struct ConnectionParams {
     pub __non_exhaustive: (),
 }
 
+/// Lifecycle and cursor-sync notifications emitted by [`crate::UpdatesReceiver`]
+/// independently of non-empty update rows.
+#[derive(Clone, Debug)]
+pub enum UpdatesSyncEvent {
+    /// A protocol sync (`GetState`, empty `GetDifference`, or empty `GetChannelDifference`)
+    /// succeeded, confirming connectivity and providing the confirmed cursor.
+    SyncAlive { state: UpdatesState },
+    /// Telegram returned `updates.differenceTooLong`: the account gap was too large for
+    /// incremental replay and higher layers should resync dialogs/active history.
+    DifferenceTooLong { state: UpdatesState },
+}
+
+/// Exact server-response framing metadata paired 1-to-1 with each non-empty batch
+/// returned from [`crate::UpdatesReceiver::next`].
+#[derive(Clone, Debug)]
+pub struct UpdatesBatchMeta {
+    /// Exact number of `(Update, State)` tuples in the paired response batch.
+    pub count: usize,
+    /// True when the batch came from an atomic difference response whose rows share
+    /// the final watermark and must commit before advancing durable `pts`.
+    pub atomic: bool,
+    /// Post-apply `UpdatesState` snapshot for the message box.
+    pub state: UpdatesState,
+}
+
 /// Configuration that controls [`crate::UpdatesReceiver`].
 pub struct UpdatesConfiguration {
     /// Should the [`crate::UpdatesReceiver`] catch-up on updates sent to it while it was offline?
     ///
     /// By default, updates sent while the [`crate::UpdatesReceiver`] was offline are ignored.
     pub catch_up: bool,
+    /// Optional side channel receiving empty-sync alive notifications and `DifferenceTooLong` signals.
+    pub sync_events: Option<mpsc::UnboundedSender<UpdatesSyncEvent>>,
+    /// Optional side channel receiving exact response-boundary metadata paired with each non-empty
+    /// batch returned by `UpdatesReceiver::next()`.
+    pub batch_meta: Option<mpsc::UnboundedSender<UpdatesBatchMeta>>,
 }
 
 /// This trait controls how the [`SenderPoolRunner`] should behave when
@@ -191,7 +223,11 @@ impl Default for ConnectionParams {
 impl Default for UpdatesConfiguration {
     /// Returns an instance that will not catch up.
     fn default() -> Self {
-        Self { catch_up: false }
+        Self {
+            catch_up: false,
+            sync_events: None,
+            batch_meta: None,
+        }
     }
 }
 

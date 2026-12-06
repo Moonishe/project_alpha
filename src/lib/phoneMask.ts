@@ -1,6 +1,16 @@
 export const HIDE_PHONE_MODES = ["off", "spoiler", "hidden"] as const;
 export type HidePhoneMode = (typeof HIDE_PHONE_MODES)[number];
 
+/** Returns true only when the phone should render with CSS blur (spoiler mode while unrevealed). */
+export function isPhoneBlurred(mode: HidePhoneMode, revealed: boolean): boolean {
+  return mode === "spoiler" && !revealed;
+}
+
+/** Returns true when clicking the phone should reveal it before copying (spoiler/hidden while unrevealed). */
+export function needsPhoneReveal(mode: HidePhoneMode, revealed: boolean): boolean {
+  return mode !== "off" && !revealed;
+}
+
 /**
  * Formats a phone number according to `hidePhoneMode`:
  * - `"off"` or `revealed`: full `+digits`
@@ -12,7 +22,7 @@ export function formatMaskedPhone(
   mode: HidePhoneMode,
   revealed = false,
 ): string {
-  const digits = phone.trim().replace(/^\+/, "");
+  const digits = phone.trim().replace(/^\++/, "");
   if (!digits) return "";
   if (mode === "off" || revealed) return `+${digits}`;
   if (mode === "hidden") return "Номер скрыт";

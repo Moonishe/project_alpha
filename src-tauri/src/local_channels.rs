@@ -20,6 +20,7 @@ use crate::tg::{Handles, Telegram};
 const SOFT_WARNING_THRESHOLD: usize = 30;
 const STAGGER_MS: u64 = 800;
 const LOCAL_CHANNEL_LIVE_CAP: usize = 5000;
+const LOCAL_HISTORY_LIMIT: usize = 20;
 
 static REFRESH_LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
@@ -287,7 +288,7 @@ async fn fetch_channel_history(
         offset_id,
         offset_date: 0,
         add_offset: 0,
-        limit: 20,
+        limit: LOCAL_HISTORY_LIMIT as i32,
         max_id: 0,
         min_id: 0,
         hash: 0,
@@ -295,18 +296,23 @@ async fn fetch_channel_history(
     handles.client.invoke(&request).await
 }
 
+fn account_refresh_key(slot: &str, self_id: i64) -> String {
+    format!("{slot}:{self_id}")
+}
+
 pub async fn refresh_local_channels(
     tg: &Telegram,
     slot: Option<&str>,
 ) -> Result<RefreshLocalChannelsResult, UiError> {
     let handles = handles_for_action(tg, slot).await?;
-    let _refresh_guard = acquire_refresh_lock(&handles.slot).await;
+    let account_key = account_refresh_key(&handles.slot, handles.self_id);
+    let _refresh_guard = acquire_refresh_lock(&account_key).await;
     let deadlines = FLOOD_DEADLINES.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     {
         let mut deadlines = deadlines.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         deadlines.retain(|_, until| *until > now);
-        if let Some(until) = deadlines.get(handles.slot.as_str()) {
+        if let Some(until) = deadlines.get(account_key.as_str()) {
             let remaining = *until - now;
             let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
             return Ok(RefreshLocalChannelsResult {
@@ -407,6 +413,14 @@ pub async fn refresh_local_channels(
         let mut pages = 0usize;
         let head_max = raw_messages.iter().map(|m| m.id()).max();
         let mut oldest = raw_messages.iter().map(|m| m.id()).min();
+        let mut raw_seen_ids: std::collections::HashSet<i32> =
+            raw_messages.iter().map(|m| m.id()).collect();
+        let mut contiguous_floor: Option<i32> = if raw_messages.len() < LOCAL_HISTORY_LIMIT {
+            Some(1)
+        } else {
+            oldest
+        };
+        let mut jumped_gap = false;
         let (prev_head, prev_floor) = if row.last_msg_id > 0 {
             let (h, f) = chats::with_db(&handles.db, |conn| {
                 cache::get_local_channel_catchup(conn, row.peer_id)
@@ -425,6 +439,7 @@ pub async fn refresh_local_channels(
                 bridged_prev = true;
                 if oldest.is_some_and(|id| prev_floor < id) {
                     oldest = Some(prev_floor);
+                    jumped_gap = true;
                 }
             }
             let min_above_watermark: Option<i32> = chats::with_db(&handles.db, |conn| {
@@ -447,6 +462,7 @@ pub async fn refresh_local_channels(
                     })?;
                     if cached_span == i64::from(cur_oldest - m) {
                         oldest = Some(m);
+                        jumped_gap = true;
                         if !bridged_prev && m <= prev_head {
                             bridged_prev = true;
                             if prev_floor < m {
@@ -488,11 +504,20 @@ pub async fn refresh_local_channels(
                 tracing::warn!(peer_id = row.peer_id, offset, "history cursor did not advance");
                 break;
             }
+            raw_seen_ids.extend(messages.iter().map(|m| m.id()));
+            if !jumped_gap {
+                if messages.len() < LOCAL_HISTORY_LIMIT {
+                    contiguous_floor = Some(1);
+                } else if let Some(p_min) = page_oldest {
+                    contiguous_floor = Some(contiguous_floor.map_or(p_min, |cur| cur.min(p_min)));
+                }
+            }
             oldest = page_oldest;
             if !bridged_prev && oldest.is_some_and(|id| id <= prev_head) {
                 bridged_prev = true;
                 if oldest.is_some_and(|id| prev_floor < id) {
                     oldest = Some(prev_floor);
+                    jumped_gap = true;
                 }
             }
             chats::cache_raw_peers(&handles, &users, &chats).await;
@@ -527,6 +552,8 @@ pub async fn refresh_local_channels(
             None
         };
 
+        let save_deleted = tg.settings.privacy_for(&handles.slot).save_deleted;
+        let reconcile_ts = now_unix();
         let unread_delta = chats::with_db(&handles.db, |conn| {
             let tx = conn.transaction()?;
             let delta = cache::update_local_channel_sync_in_tx(
@@ -545,6 +572,16 @@ pub async fn refresh_local_channels(
                 cache::set_local_channel_catchup(&tx, row.peer_id, ch_head, ch_floor)?;
             }
             cache::save_messages_inner(&tx, &rows)?;
+            if let Some(min_confirmed) = contiguous_floor {
+                cache::reconcile_local_channel_deleted_in_tx(
+                    &tx,
+                    row.peer_id,
+                    min_confirmed,
+                    &raw_seen_ids,
+                    save_deleted,
+                    reconcile_ts,
+                )?;
+            }
             if gap_closed {
                 cache::trim_live_messages(&tx, row.peer_id, LOCAL_CHANNEL_LIVE_CAP)?;
             } else {
@@ -565,7 +602,7 @@ pub async fn refresh_local_channels(
 
     if let Some(wait) = flood_wait_sec {
         deadlines.lock().unwrap_or_else(|p| p.into_inner()).insert(
-            handles.slot.to_string(),
+            account_key,
             Instant::now() + Duration::from_secs(u64::from(wait)),
         );
     }
@@ -656,6 +693,14 @@ pub async fn join_channel(
         channel: (&peer_ref).into(),
     };
     let _ = handles.client.invoke(&request).await?;
+    if let Err(err) = chats::with_db(&handles.db, |conn| cache::remove_local_channel(conn, peer_id)) {
+        tracing::warn!(
+            slot = %handles.slot,
+            peer_id,
+            "joined channel on Telegram, but removing local_channels entry failed: {}",
+            err.message
+        );
+    }
     channel_status_with_handles(&handles, peer_id).await
 }
 
@@ -778,5 +823,13 @@ mod tests {
         assert_eq!(cache::get_local_channel_catchup(&conn, peer_id).unwrap(), (400, 81));
         cache::set_local_channel_catchup(&conn, peer_id, 0, 0).unwrap();
         assert_eq!(cache::get_local_channel_catchup(&conn, peer_id).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn account_refresh_key_isolates_different_accounts_in_same_slot() {
+        let k1 = super::account_refresh_key("slot-1", 1001);
+        let k2 = super::account_refresh_key("slot-1", 2002);
+        assert_ne!(k1, k2);
+        assert_eq!(k1, super::account_refresh_key("slot-1", 1001));
     }
 }

@@ -178,24 +178,34 @@
   .lock-overlay {
     position: fixed;
     inset: 0;
-    z-index: 9999;
+    z-index: var(--z-lock, 90);
+    isolation: isolate;
     display: grid;
     place-items: center;
     padding: 20px;
-    background: color-mix(in srgb, var(--bg, #0d1016) 94%, transparent);
-    backdrop-filter: blur(22px) saturate(135%);
+    background: color-mix(in srgb, var(--bg, #0d1016) 92%, transparent);
+    backdrop-filter: blur(10px) saturate(120%);
+    -webkit-backdrop-filter: blur(10px) saturate(120%);
   }
 
   .lock-card {
     width: min(340px, 100%);
     padding: 26px 24px 22px;
-    border-radius: 24px;
+    border-radius: var(--radius-sheet, 20px);
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 10px;
     text-align: center;
-    box-shadow: 0 22px 60px rgb(0 0 0 / 45%);
+    box-shadow: var(--glass-shadow);
+  }
+
+  :global(:root[data-eco="true"]) .lock-overlay,
+  :global(:root[data-bg-idle="true"]) .lock-overlay,
+  :global(:root[data-hq="false"]) .lock-overlay {
+    background: var(--bg, #0d1016);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
 
   .lock-icon {
@@ -256,6 +266,13 @@
     .lock-overlay {
       background: var(--bg, #0d1016);
       backdrop-filter: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * {
+      animation: none !important;
+      transition: none !important;
     }
   }
 </style>

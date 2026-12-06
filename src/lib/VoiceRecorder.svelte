@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { formatDuration } from "./ipc";
+  import { api, formatDuration } from "./ipc";
   import { liquidGlass, squish } from "./liquidGlass";
   import Icon from "./Icon.svelte";
 
@@ -137,7 +137,24 @@
       return;
     }
     try {
-      const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4;codecs=mp4a.40.2", "audio/mp4"];
+      let candidates: string[] = [
+        "audio/webm;codecs=opus",
+        "audio/webm",
+        "audio/ogg;codecs=opus",
+        "audio/ogg",
+      ];
+      try {
+        const backendMimes = await api.supportedVoiceMimeTypes();
+        if (Array.isArray(backendMimes) && backendMimes.length > 0) {
+          candidates = backendMimes;
+        }
+      } catch {
+        // Fallback keeps strictly WebM/OGG (never audio/mp4 without backend confirmation).
+      }
+      if (disposed) {
+        releaseStream();
+        return;
+      }
       const supported = candidates.find((candidate) => MediaRecorder.isTypeSupported(candidate));
       if (!supported) throw new DOMException("No supported recording format", "NotSupportedError");
       type = supported;
@@ -447,6 +464,12 @@
 
   .primary:hover:not(:disabled) {
     filter: brightness(1.06);
+  }
+
+  .primary:disabled {
+    opacity: 0.48;
+    cursor: default;
+    filter: saturate(0.45);
   }
 
   .error {

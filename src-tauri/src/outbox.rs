@@ -10,9 +10,10 @@ use crate::{
     tg::{Handles, Telegram},
     updates::UiEvent,
 };
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -181,6 +182,14 @@ impl Job {
             Payload::Text { .. } | Payload::Rich { .. } => &[],
         }
     }
+
+    /// 0 = lightweight text/rich, 1 = heavy file/voice uploads.
+    fn delivery_class(&self) -> u8 {
+        match self.payload {
+            Payload::Text { .. } | Payload::Rich { .. } => 0,
+            Payload::Files { .. } | Payload::Voice { .. } => 1,
+        }
+    }
 }
 
 fn insert(
@@ -258,23 +267,72 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
 }
 
 fn next_ready_filtered(db: &Db, now: i64, blocked_peers: &[i64]) -> Result<Option<Job>, UiError> {
-    if blocked_peers.is_empty() {
-        return next_ready(db, now);
-    }
     crate::chats::with_db(db, |conn| {
-        let mut query = conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM outgoing_queue job
-             WHERE job.error IS NULL AND job.next_try <= ?1 AND NOT EXISTS (
-                 SELECT 1 FROM outgoing_queue earlier WHERE earlier.id < job.id
-                     AND earlier.peer_id = job.peer_id AND COALESCE(earlier.topic_id, ?2) = COALESCE(job.topic_id, ?2)
-                     AND earlier.error IS NULL
-             ) ORDER BY job.id"
-        ))?;
-        let mut rows = query.query(params![now, GENERAL_TOPIC])?;
-        while let Some(row) = rows.next()? {
-            let job = from_row(row)?;
-            if !blocked_peers.contains(&job.peer_id) {
-                return Ok(Some(job));
+        // Loop so that isolating a corrupt lane head immediately unblocks the next
+        // valid job in the same peer/topic lane without waiting for another tick.
+        for _ in 0..32 {
+            let mut corrupt_rows: Vec<(i64, String)> = Vec::new();
+            let best = {
+                let mut query = conn.prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM outgoing_queue job
+                     WHERE job.error IS NULL AND job.next_try <= ?1 AND NOT EXISTS (
+                         SELECT 1 FROM outgoing_queue earlier WHERE earlier.id < job.id
+                             AND earlier.peer_id = job.peer_id AND COALESCE(earlier.topic_id, ?2) = COALESCE(job.topic_id, ?2)
+                             AND earlier.error IS NULL
+                     ) ORDER BY job.id"
+                ))?;
+                let mut rows = query.query(params![now, GENERAL_TOPIC])?;
+                // Keep strict FIFO per peer (each peer's oldest eligible lane head),
+                // then prioritize lightweight text/rich over unstarted heavy uploads
+                // across different peers.
+                let mut seen_peers: HashSet<i64> = HashSet::new();
+                let mut best: Option<Job> = None;
+                while let Some(row) = rows.next()? {
+                    let job = match from_row(row) {
+                        Ok(job) => job,
+                        Err(err) => {
+                            if let Ok(bad_id) = row.get::<_, i64>(0) {
+                                tracing::warn!(
+                                    job_id = bad_id,
+                                    "isolating corrupt outbox row so it cannot poison queue: {err}"
+                                );
+                                corrupt_rows.push((bad_id, format!("CORRUPT_ROW: {err}")));
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    if blocked_peers.contains(&job.peer_id) || !seen_peers.insert(job.peer_id) {
+                        continue;
+                    }
+                    let better = match &best {
+                        None => true,
+                        Some(prev) => {
+                            (job.delivery_class(), job.id) < (prev.delivery_class(), prev.id)
+                        }
+                    };
+                    if better {
+                        best = Some(job);
+                        if best.as_ref().is_some_and(|j| j.delivery_class() == 0) {
+                            // Rows arrive ordered by id ASC; the first class-0 peer head
+                            // is strictly optimal.
+                            break;
+                        }
+                    }
+                }
+                best
+            };
+            if corrupt_rows.is_empty() {
+                return Ok(best);
+            }
+            for (bad_id, reason) in corrupt_rows {
+                let _ = conn.execute(
+                    "UPDATE outgoing_queue SET error = ?2 WHERE id = ?1 AND error IS NULL",
+                    params![bad_id, reason],
+                );
+            }
+            if best.is_some() {
+                return Ok(best);
             }
         }
         Ok(None)
@@ -282,16 +340,7 @@ fn next_ready_filtered(db: &Db, now: i64, blocked_peers: &[i64]) -> Result<Optio
 }
 
 fn next_ready(db: &Db, now: i64) -> Result<Option<Job>, UiError> {
-    crate::chats::with_db(db, |conn| {
-        conn.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM outgoing_queue job
-         WHERE job.error IS NULL AND job.next_try <= ?1 AND NOT EXISTS (
-             SELECT 1 FROM outgoing_queue earlier WHERE earlier.id < job.id
-                 AND earlier.peer_id = job.peer_id AND COALESCE(earlier.topic_id, ?2) = COALESCE(job.topic_id, ?2)
-                 AND earlier.error IS NULL
-         ) ORDER BY job.id LIMIT 1"
-    ))?.query_row(params![now, GENERAL_TOPIC], from_row).optional()
-    })
+    next_ready_filtered(db, now, &[])
 }
 
 fn get(db: &Db, id: i64) -> Result<Option<Job>, UiError> {
@@ -513,6 +562,99 @@ fn outbox_file(folder: &Path, random_id: i64) -> PathBuf {
     folder.join(format!("{:016x}.data", random_id as u64))
 }
 
+const ORPHAN_GRACE: Duration = Duration::from_secs(60);
+
+fn parse_outbox_data_filename(name: &str) -> Option<u64> {
+    let hex_part = name.strip_suffix(".data")?;
+    if hex_part.len() != 16 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex_part, 16).ok()
+}
+
+/// Removes unreferenced `<16hex>.data` files left behind after a crash between
+/// `copy_staged_files` and `enqueue_batch` (or after DB removal before unlink) (#040).
+/// Must be called only while holding the account's staging write lock.
+fn reconcile_orphan_outbox_files(
+    db: &Db,
+    folder: &Path,
+    now: SystemTime,
+) -> Result<usize, UiError> {
+    if !folder.is_dir() {
+        return Ok(0);
+    }
+    // Collect EVERY referenced random_id across all queued jobs (including failed ones).
+    // Fail closed if any row cannot be parsed so we never delete live attachments.
+    let referenced: HashSet<u64> = crate::chats::with_db(db, |conn| {
+        let mut stmt = conn.prepare_cached("SELECT random_ids FROM outgoing_queue")?;
+        let mut rows = stmt.query([])?;
+        let mut ids = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            let parsed: Vec<i64> = serde_json::from_str(&raw).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })?;
+            for id in parsed {
+                ids.insert(id as u64);
+            }
+        }
+        Ok(ids)
+    })?;
+
+    let entries = match std::fs::read_dir(folder) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(file_id) = parse_outbox_data_filename(&name) else {
+            continue;
+        };
+        if referenced.contains(&file_id) {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            // Future mtime: skip conservatively.
+            continue;
+        };
+        if age < ORPHAN_GRACE {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(path = %path.display(), "orphan outbox cleanup failed: {err}");
+            }
+        }
+    }
+    Ok(removed)
+}
+
 fn copy_staged_files(
     folder: &Path,
     slot: &str,
@@ -715,6 +857,10 @@ pub(crate) struct Queue {
     sticky_suppressed: Mutex<HashSet<PeerKey>>,
     pub(crate) peer_epoch: Mutex<HashMap<PeerKey, u64>>,
     peer_locks: Mutex<HashMap<PeerKey, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-(slot, generation) RW lock: submissions hold a read lock across
+    /// `copy_staged_files` -> `enqueue_batch`, while orphan cleanup acquires
+    /// a non-blocking `try_write_owned()` so active staging is never touched (#040).
+    staging_locks: Mutex<HashMap<Account, Arc<tokio::sync::RwLock<()>>>>,
     wake: Notify,
 }
 
@@ -834,6 +980,21 @@ impl Queue {
             .unwrap_or(0)
     }
 
+    fn staging_lock(&self, slot: &str, generation: u64) -> Arc<tokio::sync::RwLock<()>> {
+        let key = (slot.to_owned(), generation);
+        let mut map = self
+            .staging_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.len() > 64 {
+            map.retain(|k, lock| k == &key || Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(()))),
+        )
+    }
+
     fn blocked_peers(&self, slot: &str, generation: u64) -> Vec<i64> {
         let mut peers: Vec<i64> = self
             .suppressed
@@ -908,6 +1069,13 @@ fn retry_delay(error: &UiError, attempt: u32) -> Option<i64> {
     .then(|| i64::from((3u32 << attempt.min(5)).min(60)))
 }
 
+fn delivery_timeout(payload: &Payload) -> Duration {
+    match payload {
+        Payload::Text { .. } | Payload::Rich { .. } => Duration::from_secs(60),
+        Payload::Files { .. } | Payload::Voice { .. } => Duration::from_secs(300),
+    }
+}
+
 async fn process(
     tg: &Telegram,
     queue: &Queue,
@@ -918,10 +1086,28 @@ async fn process(
         return Ok(None);
     };
     let peer_lock = queue.peer_lock(&handles.slot, handles.generation, job.peer_id);
-    let _peer_guard = peer_lock.lock().await;
-    publish(handles, &job, Vec::new());
+    let limit = delivery_timeout(&job.payload);
+    let started = std::time::Instant::now();
     let folder = tg.outbox_folder(handles);
-    let delivery = deliver(tg, queue, handles, &folder, &job).await;
+    let _peer_guard = tokio::time::timeout(limit, peer_lock.lock()).await.ok();
+    let delivery = if _peer_guard.is_some() {
+        publish(handles, &job, Vec::new());
+        let remaining = limit.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            Err(UiError::new("TIMEOUT", "outgoing delivery timed out"))
+        } else {
+            match tokio::time::timeout(remaining, deliver(tg, queue, handles, &folder, &job)).await
+            {
+                Ok(res) => res,
+                Err(_) => Err(UiError::new("TIMEOUT", "outgoing delivery timed out")),
+            }
+        }
+    } else {
+        Err(UiError::new(
+            "TIMEOUT",
+            "outgoing delivery timed out waiting for peer lock",
+        ))
+    };
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         return Ok(None);
     }
@@ -1091,6 +1277,12 @@ pub(crate) async fn submit_outgoing(
         });
     }
     let folder = tg.outbox_folder(&handles);
+    let staging_lock = queue.staging_lock(&handles.slot, handles.generation);
+    let _staging_guard = if !staged.is_empty() {
+        Some(staging_lock.clone().read_owned().await)
+    } else {
+        None
+    };
     if !staged.is_empty() {
         let (folder, slot, ids, staged) = (
             folder.clone(),
@@ -1098,7 +1290,9 @@ pub(crate) async fn submit_outgoing(
             staged_ids.clone(),
             staged.clone(),
         );
+        let blocking_guard = staging_lock.read_owned().await;
         tauri::async_runtime::spawn_blocking(move || {
+            let _guard = blocking_guard;
             copy_staged_files(&folder, &slot, &ids, &staged)
         })
         .await
@@ -1226,35 +1420,112 @@ pub(crate) async fn change_outgoing(
 }
 
 pub(crate) async fn work(app: tauri::AppHandle) {
+    const MAX_CONCURRENT_SLOTS: usize = 4;
+    const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
     let tg = app.state::<Telegram>();
     let queue = app.state::<Queue>();
+    let tg_ref: &Telegram = &tg;
+    let queue_ref: &Queue = &queue;
     let mut cursor: usize = 0;
     let mut reconciled: HashSet<(String, u64)> = HashSet::new();
+    let mut last_orphan_sweep: HashMap<(String, u64), std::time::Instant> = HashMap::new();
+    let mut inflight: HashSet<String> = HashSet::new();
+    let mut ready: VecDeque<String> = VecDeque::new();
+    let mut queued_ready: HashSet<String> = HashSet::new();
+    let mut rescan_after_run: HashSet<String> = HashSet::new();
+    let mut scan_requested = true;
+    let mut running: FuturesUnordered<
+        std::pin::Pin<Box<dyn std::future::Future<Output = (String, bool)> + Send + '_>>,
+    > = FuturesUnordered::new();
+
+    let mut tick = tokio::time::interval(Duration::from_secs(3));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let notified = queue_ref.wake.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
     loop {
-        tokio::select! {
-            _ = queue.wake.notified() => (),
-            _ = tokio::time::sleep(Duration::from_secs(3)) => (),
+        // #001: Only scan ready accounts when explicitly requested (startup, wake,
+        // or 3s periodic tick) — never immediately re-scan after an empty pass!
+        if scan_requested {
+            scan_requested = false;
+            let mut slots: Vec<String> = tg_ref.ready_outbox_slots().await.into_iter().collect();
+            if !slots.is_empty() {
+                let shift = cursor % slots.len();
+                slots.rotate_left(shift);
+                cursor = cursor.wrapping_add(1);
+                for slot in slots {
+                    if inflight.contains(&slot) {
+                        rescan_after_run.insert(slot);
+                    } else if queued_ready.insert(slot.clone()) {
+                        ready.push_back(slot);
+                    }
+                }
+            }
         }
-        let mut slots: std::collections::VecDeque<String> =
-            tg.ready_outbox_slots().await.into_iter().collect();
-        if slots.is_empty() {
-            continue;
-        }
-        let shift = cursor % slots.len();
-        slots.rotate_left(shift);
-        cursor = cursor.wrapping_add(1);
-        while let Some(slot) = slots.pop_front() {
-            let Ok(handles) = tg.handles_for(&slot).await else {
+        while running.len() < MAX_CONCURRENT_SLOTS {
+            let Some(slot) = ready.pop_front() else {
+                break;
+            };
+            queued_ready.remove(&slot);
+            let Ok(handles) = tg_ref.handles_for(&slot).await else {
                 continue;
             };
             let key = (handles.slot.clone(), handles.generation);
-            if reconciled.insert(key) {
-                if let Err(err) = reconcile_peer_purge_pending(&handles.db, &queue, &handles.slot) {
-                    tracing::warn!(slot = %handles.slot, "outbox purge reconcile failed: {}", err.message);
+            reconciled.retain(|(s, g)| s != &handles.slot || *g == handles.generation);
+            last_orphan_sweep.retain(|(s, g), _| s != &handles.slot || *g == handles.generation);
+            if !inflight.insert(handles.slot.clone()) {
+                continue;
+            }
+            if !reconciled.contains(&key) {
+                match reconcile_peer_purge_pending(&handles.db, queue_ref, &handles.slot) {
+                    Ok(()) => {
+                        reconciled.insert(key.clone());
+                    }
+                    Err(err) => {
+                        tracing::warn!(slot = %handles.slot, "outbox purge reconcile failed: {}", err.message);
+                    }
                 }
             }
-            if matches!(process(&tg, &queue, &handles, None).await, Ok(Some(_))) {
-                slots.push_back(slot);
+            // #040: Startup + periodic orphan `.data` cleanup under non-blocking write lease.
+            let due_sweep = last_orphan_sweep
+                .get(&key)
+                .is_none_or(|prev| prev.elapsed() >= ORPHAN_SWEEP_INTERVAL);
+            if due_sweep {
+                let lock = queue_ref.staging_lock(&handles.slot, handles.generation);
+                if let Ok(_write_guard) = lock.try_write_owned() {
+                    if tg_ref.slot_is_current(&handles.slot, handles.generation) {
+                        let folder = tg_ref.outbox_folder(&handles);
+                        if let Err(err) = reconcile_orphan_outbox_files(&handles.db, &folder, SystemTime::now()) {
+                            tracing::warn!(slot = %handles.slot, "outbox orphan cleanup failed: {}", err.message);
+                        } else {
+                            last_orphan_sweep.insert(key, std::time::Instant::now());
+                        }
+                    }
+                }
+            }
+            running.push(Box::pin(async move {
+                let progressed = matches!(process(tg_ref, queue_ref, &handles, None).await, Ok(Some(_)));
+                (handles.slot.clone(), progressed)
+            }));
+        }
+        tokio::select! {
+            _ = notified.as_mut() => {
+                notified.set(queue_ref.wake.notified());
+                notified.as_mut().enable();
+                scan_requested = true;
+            }
+            _ = tick.tick() => {
+                scan_requested = true;
+            }
+            done = running.next(), if !running.is_empty() => {
+                if let Some((slot, progressed)) = done {
+                    inflight.remove(&slot);
+                    let rescan = rescan_after_run.remove(&slot);
+                    if (progressed || rescan) && queued_ready.insert(slot.clone()) {
+                        ready.push_back(slot);
+                    }
+                }
             }
         }
     }
@@ -1779,5 +2050,108 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(200), q.wake.notified())
             .await
             .expect("worker must be woken even on sticky suppression");
+    }
+
+    #[test]
+    fn wave3_outbox_priority_prefers_other_peer_text_while_preserving_same_peer_fifo() {
+        let db = crate::store::open(":memory:").unwrap();
+        // Peer 10 enqueues heavy file first, then text for Peer 10, then text for Peer 20.
+        let file_p10 = enqueue(
+            &db,
+            10,
+            None,
+            None,
+            &[101],
+            &Payload::Voice { size: 4096 },
+            100,
+        )
+        .unwrap();
+        let text_p10 = enqueue(&db, 10, None, None, &[102], &text("after voice"), 100).unwrap();
+        let text_p20 = enqueue(&db, 20, None, None, &[201], &text("fast text"), 100).unwrap();
+
+        // Across peers, Peer 20 text jumps ahead of unstarted Peer 10 voice upload.
+        let first = next_ready(&db, 100).unwrap().unwrap();
+        assert_eq!(first.id, text_p20);
+        remove(&db, first.id).unwrap();
+
+        // Within Peer 10, FIFO is strictly preserved: voice MUST go before text!
+        let second = next_ready(&db, 100).unwrap().unwrap();
+        assert_eq!(second.id, file_p10);
+        remove(&db, second.id).unwrap();
+
+        let third = next_ready(&db, 100).unwrap().unwrap();
+        assert_eq!(third.id, text_p10);
+    }
+
+    #[test]
+    fn wave3_orphan_reconcile_cleans_only_old_unreferenced_data_files() {
+        let db = crate::store::open(":memory:").unwrap();
+        let folder = std::env::temp_dir().join(format!("kyus-outbox-orphans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+
+        // Queued job (including negative random_id and failed job) must survive!
+        let neg_id: i64 = -42;
+        let failed_id =
+            enqueue(&db, 10, None, None, &[neg_id], &Payload::Voice { size: 5 }, 100).unwrap();
+        fail(&db, failed_id, "PERM_ERR").unwrap();
+        std::fs::write(outbox_file(&folder, neg_id), b"alive").unwrap();
+
+        // Unreferenced orphan .data file + non-outbox stray file.
+        let orphan = outbox_file(&folder, 7777);
+        std::fs::write(&orphan, b"orphan").unwrap();
+        let stray = folder.join("notes.txt");
+        std::fs::write(&stray, b"keep").unwrap();
+
+        // Fresh orphan (now = current time) must survive grace window.
+        let removed_fresh = reconcile_orphan_outbox_files(&db, &folder, SystemTime::now()).unwrap();
+        assert_eq!(removed_fresh, 0);
+        assert!(orphan.exists());
+
+        // Old orphan (now = +120s) is removed; referenced failed job & stray survive.
+        let future = SystemTime::now() + Duration::from_secs(120);
+        let removed_old = reconcile_orphan_outbox_files(&db, &folder, future).unwrap();
+        assert_eq!(removed_old, 1);
+        assert!(!orphan.exists());
+        assert!(outbox_file(&folder, neg_id).exists());
+        assert!(stray.exists());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn corrupt_outbox_row_is_isolated_and_does_not_block_subsequent_jobs() {
+        let db = crate::store::open(":memory:").unwrap();
+        // Put the corrupt job and the valid successor in the SAME peer/topic lane.
+        let bad_id = enqueue(&db, 10, None, None, &[101], &text("will corrupt"), 100).unwrap();
+        let good_id = enqueue(&db, 10, None, None, &[202], &text("valid successor"), 100).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE outgoing_queue SET payload = '{not-json' WHERE id = ?1",
+                params![bad_id],
+            )
+            .unwrap();
+        }
+
+        let picked = next_ready(&db, 100)
+            .unwrap()
+            .expect("valid successor in same peer lane must be picked immediately");
+        assert_eq!(picked.id, good_id);
+
+        let err_col: Option<String> = {
+            let conn = db.lock().unwrap();
+            conn.query_row(
+                "SELECT error FROM outgoing_queue WHERE id = ?1",
+                params![bad_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(
+            err_col.as_deref().is_some_and(|e| e.starts_with("CORRUPT_ROW:")),
+            "corrupt row should be marked with CORRUPT_ROW error, got {err_col:?}"
+        );
     }
 }

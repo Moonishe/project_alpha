@@ -11,6 +11,10 @@ type StoredPeerKeys = {
   peerPubSpki?: string;
   ownHistory?: JsonWebKey[];
   peerHistory?: string[];
+  /** True once we generated an outbound offer or confirmed delivery of a reply offer for this ownPubSpki. */
+  ownOfferDelivered?: boolean;
+  /** Peer public key for which our reply offer send succeeded. */
+  replySentToPeerPub?: string;
 };
 
 const MAX_KEY_HISTORY = 16;
@@ -331,9 +335,49 @@ async function decryptWithKeyHistory(
   throw lastErr ?? new Error("Не удалось расшифровать P2P-сообщение");
 }
 
-export async function createKeyOffer(slot: string, peerId: number, rotate = false): Promise<string> {
+export async function createKeyOffer(
+  slot: string,
+  peerId: number,
+  rotate = false,
+  markDelivered = true,
+): Promise<string> {
   const entry = await ensureOwnPair(slot, peerId, rotate);
+  if (markDelivered) {
+    markOwnKeyOfferSent(slot, peerId);
+  }
   return `${KEY_PREFIX}${entry.ownPubSpki}`;
+}
+
+export function markOwnKeyOfferSent(slot: string, peerId: number): void {
+  const store = readStore();
+  const key = peerStorageKey(slot, peerId);
+  const current = store[key];
+  if (!current) return;
+  store[key] = {
+    ...current,
+    ownOfferDelivered: true,
+  };
+  writeStore(store);
+}
+
+export function markKeyOfferReplySent(slot: string, peerId: number, peerPubKey: string): void {
+  const store = readStore();
+  const key = peerStorageKey(slot, peerId);
+  const current = store[key];
+  if (!current) return;
+  store[key] = {
+    ...current,
+    ownOfferDelivered: true,
+    replySentToPeerPub: peerPubKey,
+  };
+  writeStore(store);
+}
+
+export function hasPendingKeyReply(slot: string, peerId: number, peerPubKey: string): boolean {
+  const entry = readStore()[peerStorageKey(slot, peerId)];
+  if (!entry || !entry.ownPubSpki) return false;
+  if (entry.peerPubSpki !== peerPubKey) return false;
+  return !entry.ownOfferDelivered && entry.replySentToPeerPub !== peerPubKey;
 }
 
 export async function acceptKeyOffer(
@@ -352,7 +396,16 @@ export async function acceptKeyOffer(
   );
   const store = readStore();
   const key = peerStorageKey(slot, peerId);
-  const hadOwn = Boolean(store[key]?.ownPrivJwk && store[key]?.ownPubSpki);
+  const existing = store[key];
+  // Legacy entries stored before `ownOfferDelivered` existed and with no peer key yet
+  // came from `createKeyOffer`, so keep backward compatibility with them.
+  const alreadyDeliveredOwn = Boolean(
+    existing?.ownPrivJwk &&
+      existing?.ownPubSpki &&
+      (existing.ownOfferDelivered === true ||
+        existing.replySentToPeerPub === peerPubKey ||
+        (existing.ownOfferDelivered === undefined && !existing.peerPubSpki)),
+  );
   const own = await ensureOwnPair(slot, peerId);
   const freshStore = readStore();
   const current = freshStore[key] ?? own;
@@ -364,11 +417,12 @@ export async function acceptKeyOffer(
   freshStore[key] = {
     ...current,
     peerPubSpki: peerPubKey,
+    ownOfferDelivered: alreadyDeliveredOwn,
     ...(peerHistory?.length ? { peerHistory } : {}),
   };
   writeStore(freshStore);
   return {
-    replyOffer: hadOwn ? null : `${KEY_PREFIX}${own.ownPubSpki}`,
+    replyOffer: alreadyDeliveredOwn ? null : `${KEY_PREFIX}${own.ownPubSpki}`,
   };
 }
 

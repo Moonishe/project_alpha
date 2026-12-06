@@ -128,20 +128,13 @@ describe("ContextMenu hold-to-morph, ordering & copy toast", () => {
         "Перевести",
         "Закрепить",
         "Выделить",
-        "Информация",
-        "Детали сообщения",
+        "Информация о сообщении",
         "Удалить",
       ]);
       expect(labels).not.toContain("Закрепить у себя");
+      expect(labels).not.toContain("Детали сообщения");
       expect(contextMenu.items.find((i) => i.label === "Выделить")?.separator).toBe(true);
       expect(contextMenu.items.find((i) => i.label === "Удалить")?.separator).toBe(true);
-
-      const detailsBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')).find((b) =>
-        b.textContent?.includes("Детали сообщения"),
-      )!;
-      await fireEvent.click(detailsBtn);
-      await settle();
-      expect(document.querySelectorAll(".submenu-list .submenu-row").length).toBeGreaterThanOrEqual(3);
 
       const copyBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')).find((b) =>
         b.textContent?.includes("Копировать текст"),

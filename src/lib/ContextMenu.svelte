@@ -643,6 +643,7 @@
 
   /* Two-capsule Liquid Glass overlay (wrapper stays opacity: 1 for Chromium BackdropRoot). */
   .menu.glass-wrap {
+    isolation: isolate;
     background: transparent;
     box-shadow: none;
     overflow: visible;
@@ -784,10 +785,10 @@
   }
 
   :global(:root[data-theme="light"]) .menu-hover-pill {
-    background: rgb(15 23 42 / 7%);
+    background: rgb(15 23 42 / 10%);
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 80%),
-      0 1px 4px rgb(15 23 42 / 6%);
+      0 1px 3px rgb(15 23 42 / 6%);
   }
 
   :global(:root[data-theme="light"]) .menu-hover-pill.danger {
@@ -946,11 +947,11 @@
   }
 
   .menu.glass-wrap .emoji:hover {
-    transform: translateY(-3px) scale(1.26);
+    transform: scale(1.16);
   }
 
   .menu.glass-wrap .strip.glass-surface.scrollable .emoji:hover {
-    transform: translateY(-2px) scale(1.2);
+    transform: scale(1.14);
   }
 
   .menu.glass-wrap .emoji.on {
@@ -997,6 +998,7 @@
   @media (prefers-reduced-motion: reduce) {
     .strip.glass-surface,
     .strip.glass-surface > .emoji,
+    .quick-bar.glass-surface,
     .menu-items.glass-surface,
     .menu-items-scroll,
     .morph-charge {

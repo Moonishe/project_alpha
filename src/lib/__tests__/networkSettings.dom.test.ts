@@ -127,4 +127,114 @@ describe("NetworkSettingsSection", () => {
     await settle();
     expect(callsOf("net_set_media_route").length).toBe(1);
   });
+
+  it("keeps WS lastError visible even after previous successful WS connections", async () => {
+    const base = { ...makeSettings(), tgWsProxyEnabled: true };
+    stubCommand("net_status", () => ({
+      effectiveRoute: "tg-ws-proxy",
+      mediaRoute: "same",
+      stallEvents: 0,
+      wsStats: {
+        activeTunnels: 0,
+        wsConnections: 3,
+        tcpFallbacks: 1,
+        bytesUp: 512,
+        bytesDown: 0,
+        lastDc: 2,
+        lastError: "DC2: WS closed before MTProto response (WsRead(\"EOF\"))",
+      },
+    }));
+
+    const { getByText } = render(NetworkSettingsSection, {
+      props: { privacy: base },
+    });
+    await settle();
+
+    expect(getByText(/WS closed before MTProto response/)).toBeTruthy();
+  });
+
+  it("matches canonical subscription URL and closes add form even if initial refresh fails (#065)", async () => {
+    const base = makeSettings();
+    const savedSub = {
+      id: "sub-canonical",
+      name: "sub.example.test",
+      url: "https://sub.example.test/list",
+      userAgent: "",
+      sendHwid: false,
+      autoUpdateHours: 12,
+      lastUpdatedAt: null,
+      lastError: "",
+      uploadBytes: null,
+      downloadBytes: null,
+      totalBytes: null,
+      expireAt: null,
+      nodeCount: 0,
+    };
+    stubCommand("net_save_subscription", () => ({
+      ...base,
+      proxySubscriptions: [savedSub],
+    }));
+    stubCommand("net_refresh_subscription", () => {
+      throw new Error("timeout");
+    });
+
+    const { getByLabelText, getByText, queryByLabelText } = render(NetworkSettingsSection, {
+      props: { privacy: base },
+    });
+    await settle();
+
+    await fireEvent.click(getByText("+ Подписка"));
+    await settle();
+
+    await fireEvent.input(getByLabelText("URL подписки"), {
+      target: { value: "HTTPS://SUB.EXAMPLE.TEST/list" },
+    });
+    await fireEvent.click(getByText("Добавить и загрузить"));
+    await settle();
+
+    expect(callsOf("net_refresh_subscription")[0]?.args).toEqual([{ id: "sub-canonical" }]);
+    expect(queryByLabelText("URL подписки")).toBeNull();
+  });
+
+  it("does not highlight pool proxy as active while TG WS-Proxy overrides it and shows insecure badge (#093)", async () => {
+    const base = {
+      ...makeSettings(),
+      tgWsProxyEnabled: true,
+      proxyEnabled: true,
+      activeProxyId: "p1",
+      proxies: [
+        {
+          id: "p1",
+          kind: "vless" as const,
+          label: "Node A",
+          host: "node.example",
+          port: 443,
+          username: "00000000-0000-0000-0000-000000000001",
+          password: "",
+          secret: "",
+          sni: "node.example",
+          transport: "tcp",
+          path: "",
+          wsHost: "",
+          security: "tls",
+          alpn: "",
+          insecure: true,
+          flow: "",
+          subscriptionId: null,
+          enabled: true,
+          lastPingMs: 44,
+          lastCheckedAt: 1_750_000_000,
+        },
+      ],
+    };
+
+    const { container, getByText } = render(NetworkSettingsSection, {
+      props: { privacy: base },
+    });
+    await settle();
+
+    expect(container.querySelector(".net-proxy-item.active")).toBeNull();
+    expect(getByText("перекрыт WS")).toBeTruthy();
+    expect(getByText("без TLS")).toBeTruthy();
+  });
 });

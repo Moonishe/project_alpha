@@ -146,6 +146,7 @@
     if (effective) local = { ...effective, tgWsProxyEnabled: enabled };
     void runAction(async () => {
       try {
+        wsPingMs = undefined;
         applyUpdated(await api.netSetTgWsProxy(enabled, dcMapDraft));
       } catch (err) {
         local = prevLocal;
@@ -156,6 +157,7 @@
 
   function saveDcMap() {
     void runAction(async () => {
+      wsPingMs = undefined;
       applyUpdated(await api.netSetTgWsProxy(Boolean(effective?.tgWsProxyEnabled), dcMapDraft));
     });
   }
@@ -257,8 +259,20 @@
     });
   }
 
+  function canonicalSubUrl(raw: string): string {
+    const trimmed = raw.trim();
+    try {
+      const parsed = new URL(trimmed);
+      parsed.hash = "";
+      return parsed.toString();
+    } catch {
+      return trimmed;
+    }
+  }
+
   function submitAddSubscription() {
     if (!subUrl.trim()) return;
+    const prevIds = new Set((effective?.proxySubscriptions ?? []).map((s) => s.id));
     const sub: ProxySubscription = {
       id: "",
       name: subName.trim(),
@@ -274,18 +288,20 @@
       expireAt: null,
       nodeCount: 0,
     };
+    const targetUrl = canonicalSubUrl(sub.url);
     void runAction(async () => {
       const saved = await api.netSaveSubscription(sub);
       applyUpdated(saved);
+      showSubForm = false;
+      subName = "";
+      subUrl = "";
       const added =
-        saved.proxySubscriptions.find((s) => s.url === sub.url && s.name === sub.name) ??
+        saved.proxySubscriptions.find((s) => canonicalSubUrl(s.url) === targetUrl) ??
+        saved.proxySubscriptions.find((s) => !prevIds.has(s.id)) ??
         saved.proxySubscriptions[saved.proxySubscriptions.length - 1];
       if (added) {
         applyUpdated(await api.netRefreshSubscription(added.id));
       }
-      showSubForm = false;
-      subName = "";
-      subUrl = "";
     });
   }
 
@@ -345,6 +361,7 @@
   }>) {
     if (!effective) return;
     void runAction(async () => {
+      wsPingMs = undefined;
       applyUpdated(
         await api.netSetAdvanced({
           dohProvider: patch.dohProvider ?? effective.dohProvider,
@@ -362,6 +379,13 @@
     void runAction(async () => {
       applyUpdated(await api.setSetting(key, value));
     });
+  }
+
+  function routeLabel(route: string | undefined): string {
+    if (!route || route === "direct") return "напрямую";
+    if (route === "ws" || route === "tg-ws-proxy") return "WS";
+    if (route === "proxy") return "прокси";
+    return route;
   }
 
   function kindLabel(kind: ProxyKind): string {
@@ -383,9 +407,6 @@
     <div class="pref-row net-head">
       <div class="pref-copy">
         <span class="pref-title">Встроенный TG WS-Proxy</span>
-        <span class="pref-note">
-          Прямой туннель через WebSocket (kws*.web.telegram.org) с DoH и TCP-резервом
-        </span>
       </div>
       <label class="net-switch-label" aria-label="Встроенный TG WS-Proxy">
         <input
@@ -399,28 +420,36 @@
       </label>
     </div>
 
-    <div class="net-pills net-pad">
-      <span class="net-pill">Маршрут: {status?.effectiveRoute ?? "direct"}</span>
+    <div class="net-status-line net-pad">
+      <span>Маршрут: {routeLabel(status?.effectiveRoute)}</span>
       {#if status?.mediaRoute && status.mediaRoute !== "same"}
-        <span class="net-pill">Файлы: {status.mediaRoute}</span>
-      {/if}
-      {#if (status?.stallEvents ?? 0) > 0}
-        <span class="net-pill">Анти-зависание: {status?.stallEvents}</span>
+        <span>· Файлы: {routeLabel(status.mediaRoute)}</span>
       {/if}
       {#if status?.wsStats}
-        <span class="net-pill">WS: {status.wsStats.wsConnections}</span>
-        <span class="net-pill">Активно: {status.wsStats.activeTunnels}</span>
-        <span class="net-pill">TCP-резерв: {status.wsStats.tcpFallbacks}</span>
+        <span>· WS с ответом: {status.wsStats.wsConnections}</span>
+        <span>· Туннелей: {status.wsStats.activeTunnels}</span>
+        {#if status.wsStats.tcpFallbacks > 0}
+          <span>· TCP-резерв: {status.wsStats.tcpFallbacks}</span>
+        {/if}
         {#if status.wsStats.lastDc > 0}
-          <span class="net-pill">DC{status.wsStats.lastDc}</span>
+          <span>· DC{status.wsStats.lastDc}</span>
+        {/if}
+        {#if status.wsStats.lastRoute}
+          <span>· {status.wsStats.lastRoute}</span>
         {/if}
       {/if}
+      {#if (status?.stallEvents ?? 0) > 0}
+        <span>· Сбоев: {status?.stallEvents}</span>
+      {/if}
       {#if wsPingMs !== undefined}
-        <span class="net-pill">{wsPingMs === null ? "WS недоступен" : `WS: ${wsPingMs} мс`}</span>
+        <span>· Тест WS: {wsPingMs === null ? "нет ответа MTProto" : `${wsPingMs} мс`}</span>
       {/if}
     </div>
-    {#if effective?.tgWsProxyEnabled && status?.wsStats?.lastError && status.wsStats.wsConnections === 0}
-      <p class="net-sub-err net-pad-row">WS: {status.wsStats.lastError}</p>
+    {#if status?.wsStats?.probeSummary}
+      <p class="net-probe-summary net-pad-row">{status.wsStats.probeSummary}</p>
+    {/if}
+    {#if effective?.tgWsProxyEnabled && status?.wsStats?.lastError}
+      <p class="net-sub-err net-pad-row" role="alert">WS: {status.wsStats.lastError}</p>
     {/if}
 
     <div class="net-row-inline net-pad-row">
@@ -428,7 +457,7 @@
         class="os-input net-flex-input"
         bind:value={dcMapDraft}
         oninput={() => (dcMapDirty = true)}
-        placeholder="Свои DC:IP (напр. 2:149.154.167.51, 4:149.154.167.91)"
+        placeholder="DC:IP через запятую (напр. 2:149.154.167.220)"
         aria-label="Свои DC:IP для TG WS-Proxy"
         spellcheck="false"
       />
@@ -440,8 +469,8 @@
   <div class="card-group net-card">
     <div class="pref-row net-head">
       <div class="pref-copy">
-        <span class="pref-title">Мульти-прокси (VLESS / Hysteria2 / SOCKS5 / MTProto)</span>
-        <span class="pref-note">Нативный пул прокси с проверкой задержки, авторотацией и детектором зависаний</span>
+        <span class="pref-title">Прокси</span>
+        <span class="pref-note">VLESS, Hysteria2, SOCKS5, MTProto</span>
       </div>
       <label class="net-switch-label" aria-label="Включить мульти-прокси">
         <input
@@ -457,10 +486,10 @@
 
     <div class="net-actions net-pad">
       <button type="button" class="ghost" onclick={() => (showAddForm = !showAddForm)}>
-        {showAddForm ? "Скрыть форму" : "+ Добавить"}
+        {showAddForm ? "Скрыть" : "Добавить"}
       </button>
       <button type="button" class="ghost" onclick={() => (showImport = !showImport)}>
-        Импорт ссылок / Base64
+        Импорт
       </button>
       <button
         type="button"
@@ -468,11 +497,11 @@
         onclick={pingAllProxies}
         disabled={busy || !(effective?.proxies?.length)}
       >
-        Проверить все
+        Проверить
       </button>
       {#if (effective?.proxies?.length ?? 0) > 1}
         <button type="button" class="ghost" onclick={rotateNow} disabled={busy}>
-          Авто-выбор
+          Выбрать лучший
         </button>
       {/if}
     </div>
@@ -495,19 +524,19 @@
             <option value="mtproto">MTProto (dd / ee)</option>
             <option value="webProxy">WebProxy (HTTPS/WSS)</option>
           </select>
-          <input class="os-input net-flex-input" bind:value={newLabel} placeholder="Название (необяз.)" />
+          <input class="os-input net-flex-input" bind:value={newLabel} placeholder="Название" aria-label="Название прокси" />
         </div>
         <div class="net-row-inline">
-          <input class="os-input net-flex-input" bind:value={newHost} placeholder="Хост / домен" />
-          <input class="os-input net-port" bind:value={newPort} placeholder="Порт" inputmode="numeric" />
+          <input class="os-input net-flex-input" bind:value={newHost} placeholder="Хост" aria-label="Хост прокси" />
+          <input class="os-input net-port" bind:value={newPort} placeholder="Порт" aria-label="Порт прокси" inputmode="numeric" />
         </div>
         {#if newKind === "socks5"}
           <div class="net-row-inline">
-            <input class="os-input net-flex-input" bind:value={newUser} placeholder="Логин (опц.)" />
-            <input class="os-input net-flex-input" type="password" bind:value={newPass} placeholder="Пароль (опц.)" />
+            <input class="os-input net-flex-input" bind:value={newUser} placeholder="Логин" aria-label="Логин SOCKS5" />
+            <input class="os-input net-flex-input" type="password" bind:value={newPass} placeholder="Пароль" aria-label="Пароль SOCKS5" />
           </div>
         {:else if newKind === "vless"}
-          <input class="os-input" bind:value={newUser} placeholder="UUID (напр. 11111111-2222-3333-4444-555555555555)" />
+          <input class="os-input" bind:value={newUser} placeholder="UUID" aria-label="UUID VLESS" />
           <div class="net-row-inline">
             <select class="os-select" bind:value={newTransport} aria-label="Транспорт VLESS">
               <option value="tcp">TCP</option>
@@ -517,39 +546,40 @@
               <option value="tls">TLS</option>
               <option value="none">Без TLS</option>
             </select>
-            <input class="os-input net-flex-input" bind:value={newSni} placeholder="SNI (опц.)" />
+            <input class="os-input net-flex-input" bind:value={newSni} placeholder="SNI" aria-label="SNI VLESS" />
           </div>
           {#if newTransport === "ws"}
             <div class="net-row-inline">
-              <input class="os-input net-flex-input" bind:value={newPath} placeholder="WS путь (/ws)" />
-              <input class="os-input net-flex-input" bind:value={newWsHost} placeholder="WS Host (опц.)" />
+              <input class="os-input net-flex-input" bind:value={newPath} placeholder="Путь WS" aria-label="Путь WebSocket" />
+              <input class="os-input net-flex-input" bind:value={newWsHost} placeholder="WS Host" aria-label="Заголовок Host для WebSocket" />
             </div>
           {/if}
           <div class="net-row-inline">
-            <input class="os-input net-flex-input" bind:value={newAlpn} placeholder="ALPN (напр. h2,http/1.1)" />
+            <input class="os-input net-flex-input" bind:value={newAlpn} placeholder="ALPN" aria-label="ALPN" />
             <label class="net-inline-check">
               <input type="checkbox" bind:checked={newInsecure} />
-              <span>Разрешить самоподписанный TLS</span>
+              <span>Самоподписанный TLS</span>
             </label>
           </div>
         {:else if newKind === "hysteria2"}
-          <input class="os-input" type="password" bind:value={newPass} placeholder="Пароль аутентификации Hysteria2" />
+          <input class="os-input" type="password" bind:value={newPass} placeholder="Пароль" aria-label="Пароль Hysteria2" />
           <div class="net-row-inline">
-            <input class="os-input net-flex-input" bind:value={newSni} placeholder="SNI (опц.)" />
+            <input class="os-input net-flex-input" bind:value={newSni} placeholder="SNI" aria-label="SNI Hysteria2" />
             <label class="net-inline-check">
               <input type="checkbox" bind:checked={newInsecure} />
-              <span>Insecure TLS</span>
+              <span>Самоподписанный TLS</span>
             </label>
           </div>
         {:else}
           <input
             class="os-input"
             bind:value={newSecret}
-            placeholder={newKind === "mtproto" ? "Секрет (hex/b64, dd... или ee...)" : "Секрет WebProxy (hex/b64)"}
+            placeholder={newKind === "mtproto" ? "Секрет (dd… или ee…)" : "Секрет (hex или base64)"}
+            aria-label="Секрет прокси"
           />
         {/if}
         <button type="button" class="net-primary-btn" onclick={submitAddProxy} disabled={busy || !newHost.trim()}>
-          Добавить в список
+          Сохранить
         </button>
       </div>
     {/if}
@@ -569,12 +599,25 @@
     {/if}
 
     {#if effective?.proxies?.length}
+      {@const wsOverridesPool = Boolean(effective.tgWsProxyEnabled)}
+      {#if wsOverridesPool && effective.proxyEnabled}
+        <p class="net-override-note net-pad-row">
+          Встроенный TG WS-Proxy имеет приоритет — выбранный прокси из пула сейчас в резерве.
+        </p>
+      {/if}
       <div class="net-list">
         {#each effective.proxies as p (p.id)}
-          {@const active = effective.proxyEnabled && effective.activeProxyId === p.id}
+          {@const selected = effective.activeProxyId === p.id}
+          {@const active = !wsOverridesPool && effective.proxyEnabled && selected}
           <div class="net-proxy-item" class:active>
             <button type="button" class="net-proxy-main" onclick={() => selectProxy(p.id)} disabled={busy}>
               <span class="net-badge">{kindLabel(p.kind)}</span>
+              {#if p.insecure}
+                <span class="net-badge net-badge-warn" title="Проверка TLS-сертификата отключена">без TLS</span>
+              {/if}
+              {#if wsOverridesPool && effective.proxyEnabled && selected}
+                <span class="net-badge net-badge-muted">перекрыт WS</span>
+              {/if}
               <span class="net-proxy-label">{p.label || `${p.host}:${p.port}`}</span>
               <span class="net-ping" class:ok={p.lastPingMs !== null}>
                 {p.lastPingMs !== null ? `${p.lastPingMs} мс` : p.lastCheckedAt ? "offline" : "—"}
@@ -934,7 +977,7 @@
   .net-group {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 14px;
   }
 
   .net-head {
@@ -949,11 +992,11 @@
   }
 
   .net-pad {
-    padding: 0 10px 8px;
+    padding: 12px 14px;
   }
 
   .net-pad-row {
-    padding: 8px 10px;
+    padding: 12px 14px;
   }
 
   .net-err {
@@ -966,13 +1009,17 @@
     border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
   }
 
-  .net-pills,
   .net-actions,
   .net-row-inline {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
+  }
+
+  .net-row-inline > button {
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .net-flex-input {
@@ -990,42 +1037,50 @@
   }
 
   .net-mini {
-    padding: 3px 8px;
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    min-height: 28px;
+    padding: 4px 10px;
+    font-size: var(--fs-xs);
   }
 
   .net-primary-btn {
     align-self: flex-start;
     padding: 6px 12px;
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-sm);
   }
 
-  .net-pill,
-  .net-badge {
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
-    padding: 2px 7px;
-    border-radius: 999px;
-    border: 1px solid var(--contour-edge);
-    background: rgb(255 255 255 / 5%);
+  .net-status-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    font-size: var(--fs-xs);
     color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .net-badge {
+    font-size: var(--fs-xs);
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--hairline);
+    background: rgb(255 255 255 / 4%);
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
   }
 
   .net-subform {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 10px;
-    background: rgb(255 255 255 / 2%);
+    padding: 8px var(--row-pad-x, 12px);
+    background: transparent;
   }
 
   .net-list {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    padding: 6px 10px;
-    max-height: 190px;
-    overflow-y: auto;
-    overscroll-behavior: contain;
+    padding: 6px var(--row-pad-x, 12px);
   }
 
   .net-proxy-item {
@@ -1052,7 +1107,7 @@
     color: var(--text);
     text-align: left;
     cursor: pointer;
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-sm);
     min-width: 0;
     padding: 2px 0;
     font-weight: 400;
@@ -1066,7 +1121,8 @@
   }
 
   .net-ping {
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
     color: var(--text-dim);
   }
 
@@ -1078,12 +1134,12 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    padding: 0 10px 10px;
-    max-height: 210px;
+    padding: 0 var(--row-pad-x, 12px) 10px;
+    max-height: 160px;
     overflow-y: auto;
     overscroll-behavior: contain;
     font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-xs);
   }
 
   .net-log-row {
@@ -1102,7 +1158,7 @@
   }
 
   .net-log-target {
-    word-break: break-all;
+    overflow-wrap: anywhere;
     color: var(--text);
   }
 
@@ -1139,7 +1195,7 @@
 
   .net-sub-name {
     flex: 1;
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-sm);
     font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1150,26 +1206,48 @@
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
     color: var(--text-dim);
   }
 
   .net-sub-err {
     margin: 0;
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-xs);
     color: var(--danger);
   }
 
-  :global(:root[data-theme="light"]) .net-pill,
-  :global(:root[data-theme="light"]) .net-badge {
-    background: rgb(15 23 42 / 5%);
-    border-color: rgb(15 23 42 / 12%);
+  .net-probe-summary,
+  .net-override-note {
+    margin: 0;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
   }
 
-  :global(:root[data-theme="light"]) .net-subform,
+  .net-badge-warn {
+    color: var(--warning-fg);
+    border-color: color-mix(in srgb, var(--warning-border) 75%, transparent);
+    background: color-mix(in srgb, var(--warning-bg) 42%, transparent);
+  }
+
+  .net-badge-muted {
+    color: var(--text-dim);
+  }
+
+  :global(:root[data-theme="light"]) .net-badge {
+    background: rgb(15 23 42 / 4%);
+    border-color: var(--hairline);
+  }
+
+  :global(:root[data-theme="light"]) .net-badge-warn {
+    color: var(--warning-fg);
+    background: var(--warning-bg);
+    border-color: var(--warning-border);
+  }
+
   :global(:root[data-theme="light"]) .net-sub-item,
   :global(:root[data-theme="light"]) .net-log-row {
     background: rgb(15 23 42 / 4%);
-    border-color: rgb(15 23 42 / 9%);
+    border-color: var(--hairline);
   }
 </style>

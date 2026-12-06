@@ -74,8 +74,19 @@ export function openMenu(
   contextMenu.quickActions = quickActions.slice(0, 5);
   contextMenu.onRepeatRmb = onRepeatRmb;
   contextMenu.items = items;
-  contextMenu.x = event.clientX;
-  contextMenu.y = event.clientY;
+  if (
+    event.detail === 0 &&
+    event.clientX === 0 &&
+    event.clientY === 0 &&
+    event.currentTarget instanceof Element
+  ) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    contextMenu.x = Math.round(rect.left);
+    contextMenu.y = Math.round(rect.bottom + 4);
+  } else {
+    contextMenu.x = event.clientX;
+    contextMenu.y = event.clientY;
+  }
 }
 
 /** The next focused button in a menu, wrapping at both ends. Keeps Tab and

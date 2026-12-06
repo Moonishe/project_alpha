@@ -517,6 +517,11 @@ impl Settings {
     }
 
     pub fn save_proxy(&self, entry: crate::net::proxy_store::ProxyEntry) -> Result<AppSettings, UiError> {
+        if matches!(entry.kind, crate::net::proxy_store::ProxyKind::Vless) {
+            if let Err(reason) = crate::net::proxy_store::validate_vless_entry(&entry) {
+                return Err(UiError::new("PROXY_INVALID", reason));
+            }
+        }
         let normalized = entry
             .normalized()
             .ok_or_else(|| UiError::new("PROXY_INVALID", "invalid proxy configuration"))?;
@@ -567,6 +572,35 @@ impl Settings {
     pub fn import_proxies(&self, raw: &str) -> Result<(AppSettings, usize), UiError> {
         let imported = crate::net::proxy_store::parse_proxy_links(raw);
         if imported.is_empty() {
+            // Surface an explicit VLESS validation reason when a VLESS link was pasted (#061).
+            for tok in raw.split_whitespace() {
+                if let Ok(parsed) = url::Url::parse(tok.trim()) {
+                    if parsed.scheme().eq_ignore_ascii_case("vless") {
+                        let mut transport = "tcp".to_owned();
+                        let mut security = "tls".to_owned();
+                        let mut flow = String::new();
+                        for (k, v) in parsed.query_pairs() {
+                            match k.as_ref() {
+                                "type" => transport = v.to_ascii_lowercase(),
+                                "security" => security = v.to_ascii_lowercase(),
+                                "flow" => flow = v.into_owned(),
+                                _ => {}
+                            }
+                        }
+                        let probe = crate::net::proxy_store::ProxyEntry {
+                            kind: crate::net::proxy_store::ProxyKind::Vless,
+                            secret: parsed.username().to_owned(),
+                            transport,
+                            security,
+                            flow,
+                            ..crate::net::proxy_store::ProxyEntry::default()
+                        };
+                        if let Err(reason) = crate::net::proxy_store::validate_vless_entry(&probe) {
+                            return Err(UiError::new("PROXY_INVALID", reason));
+                        }
+                    }
+                }
+            }
             return Err(UiError::new("PROXY_INVALID", "no supported proxy links found"));
         }
         let mut cached = self.lock();
@@ -617,7 +651,8 @@ impl Settings {
         let mut current = self.ensure_loaded_locked(&mut cached);
         for (id, ping, ts) in results {
             if let Some(entry) = current.proxies.iter_mut().find(|p| &p.id == id) {
-                if entry.last_checked_at.is_none_or(|previous| *ts > previous) {
+                // Allow same-second re-pings (`>=`) so rapid manual re-checks are never dropped (#092).
+                if entry.last_checked_at.is_none_or(|previous| *ts >= previous) {
                     entry.last_ping_ms = *ping;
                     entry.last_checked_at = Some(*ts);
                 }
@@ -654,13 +689,16 @@ impl Settings {
         proxy_rotation_timeout_sec: u16,
     ) -> Result<AppSettings, UiError> {
         let doh_provider = doh_provider.min(6);
-        let custom_doh = custom_doh_url.trim().to_owned();
-        if doh_provider == 6
-            && !url::Url::parse(&custom_doh)
-                .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
-        {
-            return Err(UiError::new("DOH_INVALID", "custom DoH requires an HTTPS URL with a host"));
-        }
+        let custom_doh = if doh_provider == 6 {
+            crate::net::doh::canonicalize_custom_doh_url(custom_doh_url)?
+        } else {
+            let trimmed = custom_doh_url.trim();
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                crate::net::doh::canonicalize_custom_doh_url(trimmed).unwrap_or_else(|_| trimmed.to_owned())
+            }
+        };
         let mut cached = self.lock();
         let mut current = self.ensure_loaded_locked(&mut cached);
         current.doh_provider = doh_provider;
@@ -679,13 +717,18 @@ impl Settings {
         sub: crate::net::subscription::ProxySubscription,
     ) -> Result<AppSettings, UiError> {
         let normalized = sub.normalized()?;
+        let norm_url = url::Url::parse(&normalized.url)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| normalized.url.clone());
         let mut cached = self.lock();
         let mut current = self.ensure_loaded_locked(&mut cached);
-        if let Some(slot) = current
-            .proxy_subscriptions
-            .iter_mut()
-            .find(|s| s.id == normalized.id)
-        {
+        if let Some(slot) = current.proxy_subscriptions.iter_mut().find(|s| {
+            s.id == normalized.id
+                || url::Url::parse(&s.url)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| s.url.clone())
+                    == norm_url
+        }) {
             slot.name = normalized.name;
             slot.url = normalized.url;
             slot.user_agent = normalized.user_agent;
@@ -723,18 +766,51 @@ impl Settings {
         sub_id: &str,
         result: Result<crate::net::subscription::SubscriptionFetchResult, String>,
     ) -> Result<AppSettings, UiError> {
+        self.apply_subscription_refresh_checked(sub_id, None, result)
+    }
+
+    /// Applies a subscription refresh result, verifying the subscription URL has not been
+    /// edited since fetch started, namespacing entry IDs per subscription to prevent duplicate
+    /// keys across sources (#062), and enforcing the active-proxy / proxy_enabled invariant.
+    pub fn apply_subscription_refresh_checked(
+        &self,
+        sub_id: &str,
+        expected_url: Option<&str>,
+        result: Result<crate::net::subscription::SubscriptionFetchResult, String>,
+    ) -> Result<AppSettings, UiError> {
         let mut cached = self.lock();
         let mut current = self.ensure_loaded_locked(&mut cached);
-        if !current.proxy_subscriptions.iter().any(|sub| sub.id == sub_id) {
+        let Some(existing_sub) = current.proxy_subscriptions.iter().find(|sub| sub.id == sub_id) else {
             return Ok(current);
+        };
+        if let Some(url) = expected_url {
+            if existing_sub.url != url {
+                // Subscription URL changed while this fetch was in flight; discard stale result.
+                return Ok(current);
+            }
         }
         match result {
             Ok(res) => {
                 current
                     .proxies
                     .retain(|p| p.subscription_id.as_deref() != Some(sub_id));
-                let count = res.entries.len() as u32;
-                current.proxies.extend(res.entries);
+                // Namespace each subscription entry's ID by `sub_id` and deduplicate within the
+                // subscription so identical nodes from two subscriptions never share a key (#062).
+                let mut seen_ids: std::collections::HashSet<String> =
+                    current.proxies.iter().map(|p| p.id.clone()).collect();
+                let mut unique_entries = Vec::with_capacity(res.entries.len());
+                let prefix = format!("{sub_id}:");
+                for mut entry in res.entries {
+                    entry.subscription_id = Some(sub_id.to_owned());
+                    if !entry.id.starts_with(&prefix) {
+                        entry.id = format!("{prefix}{}", entry.id);
+                    }
+                    if seen_ids.insert(entry.id.clone()) {
+                        unique_entries.push(entry);
+                    }
+                }
+                let count = unique_entries.len() as u32;
+                current.proxies.extend(unique_entries);
                 if let Some(sub) = current
                     .proxy_subscriptions
                     .iter_mut()
@@ -759,6 +835,9 @@ impl Settings {
                     }
                 } else {
                     current.active_proxy_id = current.proxies.first().map(|p| p.id.clone());
+                }
+                if current.active_proxy_id.is_none() {
+                    current.proxy_enabled = false;
                 }
                 Self::reconcile_media_proxy(&mut current);
             }
@@ -1891,6 +1970,130 @@ mod tests {
         assert!(crate::net::NetManager::new()
             .prepare_connection_sync(&deleted)
             .is_ok());
+
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_subscription_namespacing_url_guard_canonical_dedup_and_ping_monotonic() {
+        let dir = dir("wave2-net");
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+
+        // #065: Canonical URL dedup in save_subscription.
+        let sub_a = crate::net::subscription::ProxySubscription {
+            id: String::new(),
+            name: "Alpha".into(),
+            url: "HTTPS://SUB.EXAMPLE.TEST/list".into(),
+            user_agent: String::new(),
+            send_hwid: false,
+            auto_update_hours: 12,
+            last_updated_at: None,
+            last_error: String::new(),
+            upload_bytes: None,
+            download_bytes: None,
+            total_bytes: None,
+            expire_at: None,
+            node_count: 0,
+        };
+        let s1 = settings.save_subscription(sub_a.clone()).unwrap();
+        assert_eq!(s1.proxy_subscriptions.len(), 1);
+        let id_a = s1.proxy_subscriptions[0].id.clone();
+
+        let mut sub_a_dup = sub_a.clone();
+        sub_a_dup.url = "https://sub.example.test/list".into();
+        sub_a_dup.name = "Alpha Updated".into();
+        let s2 = settings.save_subscription(sub_a_dup).unwrap();
+        assert_eq!(s2.proxy_subscriptions.len(), 1);
+        assert_eq!(s2.proxy_subscriptions[0].id, id_a);
+        assert_eq!(s2.proxy_subscriptions[0].name, "Alpha Updated");
+
+        let mut sub_b = sub_a;
+        sub_b.name = "Beta".into();
+        sub_b.url = "https://other.example.test/list".into();
+        let s3 = settings.save_subscription(sub_b).unwrap();
+        assert_eq!(s3.proxy_subscriptions.len(), 2);
+        let id_b = s3.proxy_subscriptions[1].id.clone();
+
+        // #062: Identical proxy nodes across two subscriptions must not collide in ID.
+        let shared = crate::net::proxy_store::ProxyEntry {
+            id: "same-raw-id".into(),
+            kind: crate::net::proxy_store::ProxyKind::Socks5,
+            host: "10.0.0.5".into(),
+            port: 1080,
+            ..Default::default()
+        };
+        let fetch_ok = || {
+            Ok(crate::net::subscription::SubscriptionFetchResult {
+                entries: vec![shared.clone()],
+                profile_title: None,
+                upload_bytes: None,
+                download_bytes: None,
+                total_bytes: None,
+                expire_at: None,
+                fetched_at: 1_750_000_000,
+            })
+        };
+        settings
+            .apply_subscription_refresh_checked(&id_a, Some("https://sub.example.test/list"), fetch_ok())
+            .unwrap();
+        let after_both = settings
+            .apply_subscription_refresh_checked(&id_b, Some("https://other.example.test/list"), fetch_ok())
+            .unwrap();
+        assert_eq!(after_both.proxies.len(), 2);
+        assert_ne!(after_both.proxies[0].id, after_both.proxies[1].id);
+        let p0_id = after_both.proxies[0].id.clone();
+
+        // #092: Stale ping timestamp cannot overwrite a fresher check.
+        settings.update_proxy_pings(&[(p0_id.clone(), Some(40), 2000)]).unwrap();
+        let after_stale = settings
+            .update_proxy_pings(&[(p0_id.clone(), None, 1999)])
+            .unwrap();
+        let p0 = after_stale.proxies.iter().find(|p| p.id == p0_id).unwrap();
+        assert_eq!(p0.last_ping_ms, Some(40));
+        assert_eq!(p0.last_checked_at, Some(2000));
+
+        // #064: URL mismatch is ignored cleanly.
+        let mismatch = settings
+            .apply_subscription_refresh_checked(
+                &id_a,
+                Some("https://stale.example.test/old"),
+                Ok(crate::net::subscription::SubscriptionFetchResult {
+                    entries: vec![],
+                    profile_title: None,
+                    upload_bytes: None,
+                    download_bytes: None,
+                    total_bytes: None,
+                    expire_at: None,
+                    fetched_at: 1_750_000_100,
+                }),
+            )
+            .unwrap();
+        assert_eq!(mismatch.proxies.len(), 2);
+
+        // #064: Clearing the last remaining proxy turns proxy_enabled off to preserve invariant.
+        settings.select_proxy(Some(&p0_id)).unwrap();
+        settings.set_proxy_enabled(true).unwrap();
+        settings.delete_subscription(&id_b).unwrap();
+        let emptied = settings
+            .apply_subscription_refresh_checked(
+                &id_a,
+                Some("https://sub.example.test/list"),
+                Ok(crate::net::subscription::SubscriptionFetchResult {
+                    entries: vec![],
+                    profile_title: None,
+                    upload_bytes: None,
+                    download_bytes: None,
+                    total_bytes: None,
+                    expire_at: None,
+                    fetched_at: 1_750_000_200,
+                }),
+            )
+            .unwrap();
+        assert!(emptied.proxies.is_empty());
+        assert_eq!(emptied.active_proxy_id, None);
+        assert!(!emptied.proxy_enabled);
 
         drop(settings);
         let _ = std::fs::remove_dir_all(&dir);

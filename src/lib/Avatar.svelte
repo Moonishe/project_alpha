@@ -27,7 +27,8 @@
     slot?: string;
   } = $props();
 
-  const COLORS = ["#e17076", "#7bc862", "#e5ca77", "#65aadd", "#a695e7", "#ee7aae", "#6ec9cb"];
+  // AA-readable avatar fills (>= 4.5:1 against white initials)
+  const COLORS = ["#c74a51", "#2f7d2c", "#946d0d", "#2f78b3", "#6f5cc7", "#bf437c", "#1d757a"];
 
   let rootEl = $state<HTMLSpanElement>();
   let src = $state<string | null>(null);

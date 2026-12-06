@@ -59,12 +59,18 @@ export function spamSignature(m: Message): string | null {
   }
 
   if (m.kind === "sticker") {
-    if (!normalizedText && m.fileSize <= 0 && m.imageW <= 0 && m.imageH <= 0) return null;
-    return `${senderKey}|sticker|${normalizedText}|${m.fileName}|${m.fileSize}|${m.imageW}x${m.imageH}`;
+    if (!m.stripped && !normalizedText && m.fileSize <= 0 && m.imageW <= 0 && m.imageH <= 0) {
+      return null;
+    }
+    // Require exact thumbnail payload when present so distinct stickers of the
+    // same pixel size do not collide.
+    const thumbKey = m.stripped ? `|thumb:${m.stripped}` : "";
+    return `${senderKey}|sticker|${normalizedText}|${m.fileName}|${m.fileSize}|${m.imageW}x${m.imageH}${thumbKey}`;
   }
 
-  if (!normalizedText && !m.fileName && m.fileSize <= 0) return null;
-  return `${senderKey}|${m.kind}|${normalizedText}|${m.fileName}|${m.fileSize}`;
+  // Generic media/documents do not carry a server document ID on MessageRow;
+  // collapsing by filename + byte size would merge distinct files (e.g. report.pdf).
+  return null;
 }
 
 const FLOOD_MEDIA_KINDS = new Set(["sticker", "round", "gif"]);
@@ -191,7 +197,7 @@ export function collapseSpamItems<T extends CollapsibleTimelineItem>(
       if (!isFloodEligible(next.first)) break;
       if (senderSignature(next.first) !== headSender) break;
       if (localDayKey(next.first.date) !== headDay) break;
-      if (Math.abs(next.first.date - working[j - 1].first.date) > FLOOD_WINDOW_SECS) break;
+      if (Math.abs(next.first.date - head.first.date) > FLOOD_WINDOW_SECS) break;
       if (expandedKeys.has(next.key)) runExpanded = true;
       j += 1;
     }

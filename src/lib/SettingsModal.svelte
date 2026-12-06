@@ -37,7 +37,7 @@
   import { buildSettingsDeeplink } from "./settingsDeeplink";
   import NeuralTypingPreview from "./NeuralTypingPreview.svelte";
   import { CUSTOM_NEURAL_PRESET_ID, NEURAL_PRESETS, applyNeuralPreset } from "./neuralTyping";
-  import { formatMaskedPhone, type HidePhoneMode } from "./phoneMask";
+  import { formatMaskedPhone, isPhoneBlurred, needsPhoneReveal, type HidePhoneMode } from "./phoneMask";
   import {
     ATMOSPHERE_OPTIONS,
     CURRENCY_LENS_TARGETS,
@@ -502,6 +502,25 @@
   let searchQuery = $state("");
   const normalizedQuery = $derived(searchQuery.trim().toLowerCase());
   const isSearching = $derived(normalizedQuery.length > 0);
+  function readShowNotes(): boolean {
+    if (typeof localStorage === "undefined") return false;
+    try {
+      const v = localStorage.getItem("kyus.settings.showNotes");
+      return v === "1" || v === "true";
+    } catch {
+      return false;
+    }
+  }
+  let showNotes = $state(readShowNotes());
+  let searchOpenKeys = $state<Record<string, boolean>>({});
+  function toggleNotes() {
+    showNotes = !showNotes;
+    if (typeof localStorage !== "undefined") {
+      try {
+        localStorage.setItem("kyus.settings.showNotes", showNotes ? "1" : "0");
+      } catch {}
+    }
+  }
   let hubStageEl = $state<HTMLDivElement>();
   let searchMatchCount = $state(0);
   let showGroqKey = $state(false);
@@ -936,7 +955,7 @@
     savedBackupBusy = true;
     try {
       const payload = buildSavedMessagesBackupPayload(presetNameDraft || "Kyus", includeBackupTheme, theme);
-      await api.sendMessage(targetMeId, payload, null, targetSlot);
+      await api.sendMessage(targetMeId, payload, null, targetSlot, { plain: true });
       if (!modalAlive || me.id !== targetMeId || (accountSlot && accountSlot !== targetSlot)) return;
       backupStatus = "Пресет отправлен в «Избранное» (без секретных ключей)";
       showToast("Пресет сохранён в «Избранное»", "ok");
@@ -1116,9 +1135,23 @@
     if (!q) {
       for (const section of sections) section.style.display = "";
       searchMatchCount = sections.length;
+      searchOpenKeys = {};
+      for (const details of container.querySelectorAll<HTMLDetailsElement>(
+        'details[data-search-opened="1"]',
+      )) {
+        details.open = false;
+        delete details.dataset.searchOpened;
+      }
       return;
     }
+    for (const details of container.querySelectorAll<HTMLDetailsElement>(
+      'details[data-search-opened="1"]',
+    )) {
+      details.open = false;
+      delete details.dataset.searchOpened;
+    }
     let count = 0;
+    const nextOpen: Record<string, boolean> = {};
     for (const section of sections) {
       const notesText = [...section.querySelectorAll<HTMLElement>("[data-search-notes]")]
         .map((el) => el.dataset.searchNotes ?? "")
@@ -1126,8 +1159,26 @@
       const text = `${section.textContent ?? ""} ${notesText}`.toLowerCase();
       const match = text.includes(q);
       section.style.display = match ? "" : "none";
-      if (match) count++;
+      if (!match) continue;
+      count++;
+      for (const block of section.querySelectorAll<HTMLElement>("[data-search-key]")) {
+        const blockNotes = [
+          block.dataset.searchNotes ?? "",
+          ...[...block.querySelectorAll<HTMLElement>("[data-search-notes]")].map(
+            (el) => el.dataset.searchNotes ?? "",
+          ),
+        ].join(" ");
+        const blockText = `${block.textContent ?? ""} ${blockNotes}`.toLowerCase();
+        if (blockText.includes(q)) {
+          nextOpen[block.dataset.searchKey!] = true;
+          if (block instanceof HTMLDetailsElement && !block.open) {
+            block.open = true;
+            block.dataset.searchOpened = "1";
+          }
+        }
+      }
     }
+    searchOpenKeys = nextOpen;
     searchMatchCount = count;
   });
 
@@ -1260,6 +1311,8 @@
   <div class="backdrop modal-backdrop" onclick={onclose} role="presentation"></div>
   <div
     class="modal glass-panel-static settings-hub"
+    class:show-notes={showNotes}
+    class:searching={isSearching}
     role="dialog"
     aria-modal="true"
     aria-label={mode === "saver" ? "Экономия памяти" : "Настройки"}
@@ -1294,6 +1347,22 @@
           </button>
         {/if}
       </div>
+      <button
+        type="button"
+        class="hub-notes-btn"
+        class:on={showNotes || isSearching}
+        disabled={isSearching}
+        aria-pressed={showNotes || isSearching}
+        aria-label="Показывать подписи под настройками"
+        title={isSearching
+          ? "Во время поиска подписи показываются автоматически"
+          : "Показывать подписи под настройками"}
+        use:squish={{ dragPull: true, scale: 0.94 }}
+        onclick={toggleNotes}
+      >
+        <span class="hub-notes-aa" aria-hidden="true">Aa</span>
+        <span class="hub-notes-label">Подписи</span>
+      </button>
       <button
         type="button"
         class="hub-deeplink-btn"
@@ -1373,6 +1442,11 @@
           class:compact={compactLayout}
           style:--dir={tabDir}
         >
+          {#if isSearching}
+            <div class="search-status" role="status" aria-live="polite">
+              Найдено: {searchMatchCount}
+            </div>
+          {/if}
           {#if isSearching || activeTab === "privacy"}
             <div class="stage-section">
               <div class="card-group">
@@ -1433,7 +1507,7 @@
                   </div>
                 </div>
 
-                <div class="smooth-collapse" class:open={ghostOpen || isSearching}>
+                <div class="smooth-collapse" class:open={ghostOpen || Boolean(searchOpenKeys["ghost"])} data-search-key="ghost">
                   <div class="smooth-collapse-inner">
                     <div class="scope-bar-row">
                       <div class="scope-bar" role="tablist" aria-label="Область Ghost Мода">
@@ -1740,7 +1814,7 @@
                   </div>
                 </div>
 
-                <div class="smooth-collapse" class:open={accessOpen || isSearching}>
+                <div class="smooth-collapse" class:open={accessOpen || Boolean(searchOpenKeys["access"])} data-search-key="access">
                   <div class="smooth-collapse-inner">
                 <div class="scope-bar-row">
                   <div class="scope-bar" role="tablist" aria-label="Режим защиты доступа">
@@ -2027,7 +2101,7 @@
                   </div>
                 </div>
 
-                <div class="smooth-collapse" class:open={protectionOpen || isSearching}>
+                <div class="smooth-collapse" class:open={protectionOpen || Boolean(searchOpenKeys["protection"])} data-search-key="protection">
                   <div class="smooth-collapse-inner">
                 <div class="shield-subhead">Ссылки и трекинг</div>
                 <div class="pref-grid-2">
@@ -2144,15 +2218,15 @@
                   <button
                     type="button"
                     class="pref-details-summary"
-                    aria-expanded={allowlistOpen || isSearching}
+                    aria-expanded={allowlistOpen || Boolean(searchOpenKeys["allowlist"])}
                     onclick={() => (allowlistOpen = !allowlistOpen)}
                   >
                     <span>Разрешённые домены ({prefs.linkGuardAllowlist.length})</span>
-                    <span class="pref-details-chevron" class:open={allowlistOpen || isSearching} aria-hidden="true">
+                    <span class="pref-details-chevron" class:open={allowlistOpen || Boolean(searchOpenKeys["allowlist"])} aria-hidden="true">
                       <Icon name="arrow-down" size={14} />
                     </span>
                   </button>
-                  <div class="smooth-collapse" class:open={allowlistOpen || isSearching}>
+                  <div class="smooth-collapse" class:open={allowlistOpen || Boolean(searchOpenKeys["allowlist"])} data-search-key="allowlist">
                     <div class="smooth-collapse-inner">
                       <div class="pref-stack compact-stack">
                         {#if prefs.linkGuardAllowlist.length > 0}
@@ -2207,15 +2281,15 @@
                   <button
                     type="button"
                     class="pref-details-summary"
-                    aria-expanded={adblockDetailsOpen || isSearching}
+                    aria-expanded={adblockDetailsOpen || Boolean(searchOpenKeys["adblock"])}
                     onclick={() => (adblockDetailsOpen = !adblockDetailsOpen)}
                   >
                     <span>Ключевые слова и белый список ({prefs.adBlockWhitelist.length})</span>
-                    <span class="pref-details-chevron" class:open={adblockDetailsOpen || isSearching} aria-hidden="true">
+                    <span class="pref-details-chevron" class:open={adblockDetailsOpen || Boolean(searchOpenKeys["adblock"])} aria-hidden="true">
                       <Icon name="arrow-down" size={14} />
                     </span>
                   </button>
-                  <div class="smooth-collapse" class:open={adblockDetailsOpen || isSearching}>
+                  <div class="smooth-collapse" class:open={adblockDetailsOpen || Boolean(searchOpenKeys["adblock"])} data-search-key="adblock">
                     <div class="smooth-collapse-inner">
                       <div class="pref-stack compact-stack">
                         <label for="adblock-keywords" class="pref-title">Ключевые слова фильтра</label>
@@ -3406,7 +3480,7 @@
                   </div>
                 </div>
 
-                <details class="pref-details" open={isSearching}>
+                <details class="pref-details" data-search-key="appearance-details">
                   <summary class="pref-details-summary">
                     <span>Тонкая настройка</span>
                     <span class="pref-details-chevron" aria-hidden="true">
@@ -4617,10 +4691,10 @@
                   <span class="os-switch" class:on={prefs.autoArchiveEnabled} aria-hidden="true"></span>
                 </label>
 
-                <div class="smooth-collapse" class:open={prefs.autoArchiveEnabled || isSearching}>
+                <div class="smooth-collapse" class:open={prefs.autoArchiveEnabled || Boolean(searchOpenKeys["auto-archive"])} data-search-key="auto-archive">
                   <div
                     class="smooth-collapse-inner"
-                    class:dimmed={!prefs.autoArchiveEnabled && !isSearching}
+                    class:dimmed={!prefs.autoArchiveEnabled && !searchOpenKeys["auto-archive"]}
                     class:muted-switches={!prefs.autoArchiveEnabled}
                   >
                     <div class="pref-grid-2">
@@ -5170,14 +5244,15 @@
                         <span class="pref-note" aria-hidden="true">·</span>
                       {/if}
                       {#if me.phone}
+                        {@const phoneNeedsReveal = needsPhoneReveal(prefs.hidePhoneMode, phoneRevealed)}
                         <button
                           type="button"
                           class="account-copy-btn account-phone-btn"
-                          class:blurred={prefs.hidePhoneMode !== "hidden" && !phoneRevealed}
-                          aria-label={phoneRevealed ? "Скопировать номер телефона" : "Показать номер телефона"}
-                          title={phoneRevealed ? "Нажмите ещё раз, чтобы скопировать номер" : "Нажмите, чтобы показать номер"}
+                          class:blurred={isPhoneBlurred(prefs.hidePhoneMode, phoneRevealed)}
+                          aria-label={phoneNeedsReveal ? "Показать номер телефона" : "Скопировать номер телефона"}
+                          title={phoneNeedsReveal ? "Нажмите, чтобы показать номер" : "Нажмите, чтобы скопировать номер"}
                           onclick={(e) => {
-                            if (!phoneRevealed) {
+                            if (needsPhoneReveal(prefs.hidePhoneMode, phoneRevealed)) {
                               phoneRevealed = true;
                               return;
                             }
@@ -5286,7 +5361,7 @@
                 {#if sessionDeviceReport || sessionDeviceError}
                   <div class="pref-stack">
                     {#if sessionDeviceReport}
-                      <span class="pref-title">Фактические данные сессии в Telegram</span>
+                      <span class="pref-title">Данные сессии в Telegram</span>
                       <span class="device-report">
                         {sessionDeviceReport.deviceModel}, {sessionDeviceReport.systemVersion}, {sessionDeviceReport.appVersion} ({sessionDeviceReport.platform})
                       </span>
@@ -5300,19 +5375,20 @@
             </div>
 
             <div class="stage-section">
-              <h3 class="group-title">Резервная копия настроек</h3>
+              <h3 class="group-title">Резервная копия</h3>
               <div class="card-group">
                 <label class="pref-row compact">
-                  <span class="pref-copy"><span class="pref-title">Включать оформление в копию</span></span>
+                  <span class="pref-copy"><span class="pref-title">Оформление в копии</span></span>
                   <input type="checkbox" class="sr-only-input" bind:checked={includeBackupTheme} />
                   <span class="os-switch" class:on={includeBackupTheme} aria-hidden="true"></span>
                 </label>
                 <div class="pref-stack">
-                  <span class="pref-note">Экспорт и импорт настроек интерфейса в JSON (API-ключи не включаются).</span>
+                  <span class="pref-note">Экспорт и импорт интерфейса в JSON. Ключи API не входят.</span>
                   <div class="pref-actions">
                     <input
                       type="file"
                       accept=".json"
+                      tabindex="-1"
                       class="sr-only-input"
                       bind:this={backupFileInput}
                       onchange={handleImportSettingsFile}
@@ -5331,6 +5407,7 @@
                     class="os-input"
                     rows="3"
                     placeholder="JSON настроек…"
+                    aria-label="JSON настроек"
                     bind:value={backupDraft}
                   ></textarea>
                   {#if backupStatus}
@@ -5358,12 +5435,13 @@
                   </div>
                 </div>
                 <div class="pref-stack">
-                  <span class="pref-title">Именованные пресеты настроек</span>
+                  <span class="pref-title">Пресеты</span>
                   <div class="pref-actions">
                     <input
                       type="text"
                       class="os-input"
-                      placeholder="Название пресета (напр. Работа / Ночь)"
+                      placeholder="Название пресета"
+                      aria-label="Название пресета"
                       bind:value={presetNameDraft}
                     />
                     <button
@@ -5437,7 +5515,7 @@
           aria-label="Закрыть описание"
           onclick={() => (heldDesc = null)}
         >
-          ×
+          <Icon name="close" size={14} />
         </button>
       </div>
       <p class="hold-desc-body">{heldDesc.text}</p>
@@ -5470,6 +5548,7 @@
   .settings-hub {
     position: relative;
     z-index: 1;
+    isolation: isolate;
     width: min(calc(840px * var(--ui-scale, 1)), 94vw);
     height: min(calc(640px * var(--ui-scale, 1)), 86vh);
     max-width: 94vw;
@@ -5477,10 +5556,16 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    border-radius: 18px;
+    border-radius: var(--radius-sheet);
+    border: 1px solid var(--hairline);
+    background: color-mix(in srgb, var(--glass-panel-solid) 94%, transparent);
     color: var(--text);
-    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-md);
     animation: settings-hub-in 220ms var(--ease-out-expo) both;
+  }
+
+  :global(:root[data-theme="light"]) .settings-hub {
+    background: color-mix(in srgb, var(--glass-panel-solid) 96%, transparent);
   }
 
   @keyframes settings-backdrop-in {
@@ -5504,14 +5589,14 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 8px 14px;
-    border-bottom: 1px solid rgb(255 255 255 / 9%);
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--hairline);
     flex: none;
   }
 
   .hub-head h2 {
     margin: 0;
-    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-md);
     font-weight: 600;
     flex: none;
   }
@@ -5540,14 +5625,12 @@
     width: 100%;
     padding: 5px 26px 5px 28px;
     border-radius: var(--radius-pill);
-    border: 1px solid rgb(255 255 255 / 12%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    border: 1px solid var(--field-border);
+    background: var(--field-bg);
+    box-shadow: var(--field-inset);
     color: var(--text);
     font: inherit;
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-sm);
     min-width: 0;
   }
 
@@ -5574,6 +5657,61 @@
   .hub-deeplink-btn:hover {
     color: var(--text);
     background: var(--bg-hover);
+  }
+
+  .hub-notes-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: 0 0 auto;
+    min-height: 30px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-dim);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .hub-notes-btn:hover {
+    background: var(--hover-quiet, var(--bg-hover));
+    color: var(--text);
+  }
+
+  .hub-notes-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .hub-notes-btn.on {
+    color: var(--text);
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 16%, var(--bg-input));
+    font-weight: 600;
+  }
+
+  .hub-notes-aa {
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+
+  .hub-notes-label {
+    white-space: nowrap;
+  }
+
+  .search-status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 2px;
+    padding: 0 2px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
   }
 
   .hub-search-clear {
@@ -5703,7 +5841,7 @@
   .stage-panel {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 18px;
     min-width: 0;
     animation: stage-enter-y 180ms var(--ease-out-expo) both;
   }
@@ -5737,7 +5875,7 @@
   .stage-section {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 8px;
     min-width: 0;
   }
 
@@ -5759,23 +5897,19 @@
     flex-direction: column;
     gap: 0;
     min-width: 0;
-    border-radius: 14px;
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
-    border: 1px solid rgb(255 255 255 / 11%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 9%),
-      0 4px 14px rgb(0 0 0 / 16%);
+    border-radius: var(--radius-md, 14px);
+    background: var(--bg-raised);
+    border: 1px solid var(--border);
+    box-shadow: none;
     overflow: hidden;
   }
 
   .card-group > * + * {
-    border-top: 1px solid rgb(255 255 255 / 8%);
+    border-top: 1px solid var(--border);
   }
 
   .card-group > .pref-actions {
-    padding: 8px 12px;
+    padding: 10px 14px;
   }
 
   .pref-row {
@@ -5783,9 +5917,9 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 6px 10px;
-    min-height: 36px;
+    gap: 12px;
+    padding: 10px 14px;
+    min-height: 44px;
     border-radius: 0;
     background: transparent;
     cursor: pointer;
@@ -5793,9 +5927,9 @@
   }
 
   .pref-row.compact {
-    padding: 5px 10px;
-    gap: 8px;
-    min-height: 32px;
+    padding: 8px 14px;
+    gap: 10px;
+    min-height: 44px;
   }
 
   .pref-row.wrap {
@@ -5853,30 +5987,15 @@
     border-bottom-right-radius: var(--bubble-inner-radius, 6px);
   }
 
-  .pref-grid-2 {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .pref-grid-2 > :nth-child(2n + 1):not(:last-child) {
-    border-right: 1px solid rgb(255 255 255 / 9%);
-  }
-
-  .pref-grid-2 > :nth-child(n + 3) {
-    border-top: 1px solid rgb(255 255 255 / 9%);
-  }
-
+  .pref-grid-2,
   .pref-grid-3 {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    display: flex;
+    flex-direction: column;
   }
 
-  .pref-grid-3 > :not(:nth-child(3n)):not(:last-child) {
-    border-right: 1px solid rgb(255 255 255 / 9%);
-  }
-
-  .pref-grid-3 > :nth-child(n + 4) {
-    border-top: 1px solid rgb(255 255 255 / 9%);
+  .pref-grid-2 > * + *,
+  .pref-grid-3 > * + * {
+    border-top: 1px solid var(--border);
   }
 
   .pref-grid-2 .os-select {
@@ -5972,7 +6091,7 @@
 
   .compact-stack {
     padding-top: 2px;
-    border-top: 1px solid rgb(255 255 255 / 9%);
+    border-top: 1px solid var(--border);
   }
 
   .archive-inline-hours {
@@ -6023,6 +6142,11 @@
     color: var(--text-dim);
     line-height: 1.25;
     overflow-wrap: anywhere;
+  }
+
+  .settings-hub:not(.show-notes):not(.searching) .pref-copy > .pref-note,
+  .settings-hub:not(.show-notes):not(.searching) :global(.pref-copy > .pref-note) {
+    display: none;
   }
 
   .sr-only-input {
@@ -6077,8 +6201,21 @@
   }
 
   @media (max-width: 520px) {
+    .hub-notes-label {
+      display: none;
+    }
+
+    .hub-notes-btn {
+      padding: 4px 8px;
+    }
+
     .pref-row {
       flex-wrap: wrap;
+    }
+
+    .compact-select {
+      max-width: 100%;
+      min-width: 0;
     }
 
     .pref-row > .pref-actions,
@@ -6090,25 +6227,6 @@
   .flex-input {
     flex: 1;
     min-width: 0;
-  }
-
-  .os-select {
-    padding: 6px 10px;
-    border: 1px solid rgb(255 255 255 / 12%);
-    border-radius: var(--radius-control, 12px);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 70%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
-    color: var(--text);
-    font: inherit;
-    max-width: 210px;
-    min-width: 0;
-  }
-
-  .os-select:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
   }
 
   .link-setting-row {
@@ -6682,7 +6800,7 @@
 
   .tier-list {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
     gap: 8px;
   }
 
@@ -6863,12 +6981,12 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 24px;
-    height: 24px;
-    border-radius: 8px;
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-xs, 6px);
     overflow: hidden;
     cursor: pointer;
-    border: 1px solid rgb(255 255 255 / 14%);
+    border: 1px solid var(--field-border);
   }
 
   .custom-color-pick input[type="color"] {
@@ -6912,8 +7030,8 @@
   }
 
   .custom-quick-dot {
-    width: 16px;
-    height: 16px;
+    width: 22px;
+    height: 22px;
     padding: 0;
     border-radius: 999px;
     border: 2px solid transparent;
@@ -6954,10 +7072,22 @@
     .atm-pill:focus-visible,
     .palette-swatch:focus-visible,
     .segmented button:focus-visible,
-    .custom-quick-dot:focus-visible {
+    .custom-quick-dot:focus-visible,
+    .preset-chip:focus-visible,
+    .mini-chip:focus-visible,
+    .tier-row:focus-visible,
+    .layout-card:focus-visible {
       outline: 2px solid CanvasText;
       outline-offset: 2px;
     }
+  }
+
+  .preset-chip:focus-visible,
+  .mini-chip:focus-visible,
+  .tier-row:focus-visible,
+  .layout-card:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   /* 2-card Liquid Glass Folder Layout Picker */
@@ -7321,8 +7451,7 @@
   }
 
   .account-phone-btn.blurred:hover {
-    filter: blur(3px);
-    opacity: 0.9;
+    opacity: 0.85;
   }
 
   .version-pill {
@@ -7330,14 +7459,12 @@
     align-items: center;
     gap: 6px;
     flex: none;
-    padding: 4px 10px;
-    border-radius: var(--radius-pill);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 6%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 68%));
-    border: 1px solid rgb(255 255 255 / 12%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    padding: 0;
+    border: 0;
+    background: none;
+    box-shadow: none;
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
     color: var(--text-dim);
   }
 
@@ -7347,13 +7474,11 @@
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
-    padding: 8px 10px;
-    border-radius: 14px;
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
-    border: 1px solid rgb(255 255 255 / 11%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    padding: 6px var(--row-pad-x, 12px);
+    border-radius: var(--radius-card);
+    background: none;
+    border: 1px solid var(--hairline);
+    box-shadow: none;
   }
 
   .danger {
@@ -7372,154 +7497,18 @@
     gap: 8px;
   }
 
-  .os-range {
-    -webkit-appearance: none;
-    appearance: none;
-    width: 100%;
-    height: 6px;
-    margin: 3px 0;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--text) 14%, transparent);
-    border: 0.5px solid var(--contour-edge);
-    box-shadow: inset 0 1px 2px rgb(0 0 0 / 22%);
-    outline: none;
-    cursor: pointer;
-  }
-
-  :global(:root[data-theme="light"]) .os-range {
-    background: color-mix(in srgb, var(--text) 11%, transparent);
-    box-shadow: inset 0 1px 2px rgb(15 23 42 / 10%);
-  }
-
-  .os-range::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    appearance: none;
-    width: 20px;
-    height: 14px;
-    border-radius: 999px;
-    background: linear-gradient(160deg, rgb(255 255 255 / 96%), rgb(232 240 252 / 86%));
-    border: 1px solid rgb(255 255 255 / 92%);
-    box-shadow:
-      0 2px 8px rgb(0 0 0 / 28%),
-      0 0 0 0.5px rgb(0 0 0 / 14%),
-      inset 0 1px 0.5px #ffffff;
-    cursor: grab;
-    transition:
-      transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      background 180ms ease,
-      box-shadow 180ms ease;
-  }
-
-  .os-range:hover:not(:disabled)::-webkit-slider-thumb {
-    transform: scale(1.06);
-    box-shadow:
-      0 3px 10px rgb(0 0 0 / 32%),
-      0 0 0 0.5px rgb(0 0 0 / 14%),
-      inset 0 1px 0.5px #ffffff;
-  }
-
-  .os-range:active:not(:disabled)::-webkit-slider-thumb {
-    cursor: grabbing;
-    transform: scale(1.12, 1.07);
-    background: linear-gradient(160deg, rgb(255 255 255 / 88%), rgb(230 242 255 / 70%));
-    box-shadow:
-      0 6px 16px rgb(0 0 0 / 32%),
-      inset 0 1.5px 1px #ffffff,
-      inset 1px 0 1.5px var(--irid-cyan),
-      inset -1px 0 1.5px var(--irid-violet);
-  }
-
-  .os-range::-moz-range-thumb {
-    width: 20px;
-    height: 14px;
-    border-radius: 999px;
-    background: linear-gradient(160deg, rgb(255 255 255 / 96%), rgb(232 240 252 / 86%));
-    border: 1px solid rgb(255 255 255 / 92%);
-    box-shadow:
-      0 2px 8px rgb(0 0 0 / 28%),
-      inset 0 1px 0.5px #ffffff;
-    cursor: grab;
-    transition:
-      transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      background 180ms ease,
-      box-shadow 180ms ease;
-  }
-
-  .os-range:hover:not(:disabled)::-moz-range-thumb {
-    transform: scale(1.06);
-  }
-
-  .os-range:active:not(:disabled)::-moz-range-thumb {
-    cursor: grabbing;
-    transform: scale(1.12, 1.07);
-  }
-
-  .os-range:focus-visible::-webkit-slider-thumb {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-
-  .os-range:focus-visible::-moz-range-thumb {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-
-  .os-range:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-
-  .os-range:disabled::-webkit-slider-thumb,
-  .os-range:disabled::-moz-range-thumb {
-    cursor: not-allowed;
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .os-range::-webkit-slider-thumb,
-    .os-range::-moz-range-thumb {
-      transition: none;
-    }
-    .os-range:hover:not(:disabled)::-webkit-slider-thumb,
-    .os-range:active:not(:disabled)::-webkit-slider-thumb,
-    .os-range:hover:not(:disabled)::-moz-range-thumb,
-    .os-range:active:not(:disabled)::-moz-range-thumb {
-      transform: none;
-    }
-  }
-
-  .os-input {
-    width: 100%;
-    padding: 6px 9px;
-    border: 1px solid rgb(255 255 255 / 12%);
-    border-radius: var(--radius-control, 12px);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 78%, rgb(var(--glass-rgb, 16 22 34) / 70%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
-    color: var(--text);
-    font: inherit;
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
-    min-width: 0;
-  }
-
-  .os-input:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
-  }
-
   .os-number {
     width: 70px;
     padding: 4px 8px;
-    border-radius: var(--radius-control, 12px);
-    border: 1px solid rgb(255 255 255 / 12%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 70%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    border-radius: var(--radius-control);
+    border: 1px solid var(--field-border);
+    background: var(--field-bg);
+    box-shadow: var(--field-inset);
     color: var(--text);
     text-align: right;
     font: inherit;
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-sm);
+    font-variant-numeric: tabular-nums;
   }
 
   .flex-textarea {
@@ -7527,15 +7516,13 @@
     min-height: 46px;
     resize: vertical;
     padding: 6px 9px;
-    border-radius: var(--radius-control, 12px);
-    border: 1px solid rgb(255 255 255 / 12%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 4.5%) 0%, rgb(255 255 255 / 1%) 100%),
-      color-mix(in srgb, var(--bg-input) 78%, rgb(10 14 22 / 70%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 7%);
+    border-radius: var(--radius-control);
+    border: 1px solid var(--field-border);
+    background: var(--field-bg);
+    box-shadow: var(--field-inset);
     color: var(--text);
     font: inherit;
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-sm);
     line-height: 1.35;
   }
 
@@ -7551,14 +7538,12 @@
     gap: 6px;
     padding: 3px 8px;
     border-radius: 999px;
-    border: 1px solid rgb(255 255 255 / 12%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    border: 1px solid var(--field-border);
+    background: var(--field-bg);
+    box-shadow: var(--field-inset);
     color: var(--text);
     font: inherit;
-    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-xs);
     cursor: pointer;
     transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
@@ -7599,12 +7584,10 @@
     gap: 2px;
     min-width: 0;
     padding: 7px 9px;
-    border-radius: 12px;
-    border: 1px solid rgb(255 255 255 / 11%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    border-radius: var(--radius-control);
+    border: 1px solid var(--field-border);
+    background: var(--field-bg);
+    box-shadow: var(--field-inset);
     color: var(--text);
     text-align: left;
     cursor: pointer;
@@ -7656,7 +7639,6 @@
       0 2px 8px rgb(15 23 42 / 8%);
   }
 
-  :global(:root[data-theme="light"]) .card-group,
   :global(:root[data-theme="light"]) .action-card,
   :global(:root[data-theme="light"]) .account-badge,
   :global(:root[data-theme="light"]) .signout-box,
@@ -7673,20 +7655,12 @@
     border-color: rgb(15 23 42 / 24%);
   }
 
-  :global(:root[data-theme="light"]) .card-group > * + * {
-    border-top-color: rgb(15 23 42 / 8%);
-  }
-
   :global(:root[data-theme="light"]) .hub-head,
-  :global(:root[data-theme="light"]) .compact-stack,
-  :global(:root[data-theme="light"]) .pref-grid-2 > :nth-child(n + 3),
-  :global(:root[data-theme="light"]) .pref-grid-3 > :nth-child(n + 4) {
+  :global(:root[data-theme="light"]) .compact-stack {
     border-color: rgb(15 23 42 / 9%);
   }
 
-  :global(:root[data-theme="light"]) .hub-rail,
-  :global(:root[data-theme="light"]) .pref-grid-2 > :nth-child(2n + 1),
-  :global(:root[data-theme="light"]) .pref-grid-3 > :not(:nth-child(3n)) {
+  :global(:root[data-theme="light"]) .hub-rail {
     border-right-color: rgb(15 23 42 / 9%);
   }
 
@@ -7712,11 +7686,9 @@
 
   :global(:root[data-theme="light"]) .hub-search-input,
   :global(:root[data-theme="light"]) .os-input,
-  :global(:root[data-theme="light"]) .os-select,
   :global(:root[data-theme="light"]) .os-number,
   :global(:root[data-theme="light"]) .flex-textarea,
   :global(:root[data-theme="light"]) .custom-hex-input,
-  :global(:root[data-theme="light"]) .version-pill,
   :global(:root[data-theme="light"]) .atm-pill,
   :global(:root[data-theme="light"]) .palette-swatch,
   :global(:root[data-theme="light"]) .preset-chip,
@@ -8058,15 +8030,37 @@
   .settings-hub :global([data-has-hold-desc="true"] .action-title::after),
   .settings-hub :global([data-has-hold-desc="true"] .tr-title::after),
   .settings-hub :global([data-has-hold-desc="true"] .sec-title::after) {
-    content: "";
-    display: inline-block;
-    width: 4px;
-    height: 4px;
+    content: "?";
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
     margin-left: 6px;
     border-radius: 50%;
-    vertical-align: middle;
-    background: color-mix(in srgb, var(--text-dim) 70%, transparent);
-    opacity: 0.75;
+    border: 1px solid var(--hairline);
+    background: color-mix(in srgb, var(--text-dim) 10%, transparent);
+    color: var(--text-dim);
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1;
+    vertical-align: 1px;
+    opacity: 0.72;
+    transition: opacity 140ms ease, color 140ms ease, border-color 140ms ease, background 140ms ease;
+  }
+
+  .settings-hub :global([data-has-hold-desc="true"]:hover .pref-title::after),
+  .settings-hub :global([data-has-hold-desc="true"]:hover .action-title::after),
+  .settings-hub :global([data-has-hold-desc="true"]:hover .tr-title::after),
+  .settings-hub :global([data-has-hold-desc="true"]:hover .sec-title::after),
+  .settings-hub :global([data-has-hold-desc="true"][data-holding="true"] .pref-title::after),
+  .settings-hub :global([data-has-hold-desc="true"][data-holding="true"] .action-title::after),
+  .settings-hub :global([data-has-hold-desc="true"][data-holding="true"] .tr-title::after),
+  .settings-hub :global([data-has-hold-desc="true"][data-holding="true"] .sec-title::after) {
+    border-color: color-mix(in srgb, var(--accent) 46%, transparent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent);
+    opacity: 1;
   }
 
   .settings-hub :global([data-has-hold-desc="true"]::after) {
@@ -8092,17 +8086,18 @@
 
   .hold-desc-popover {
     position: fixed;
-    z-index: 25;
+    z-index: var(--z-menu, 70);
+    isolation: isolate;
     max-width: min(340px, calc(100vw - 24px));
     display: flex;
     flex-direction: column;
     gap: 5px;
     padding: 10px 12px;
-    border-radius: 16px;
+    border-radius: var(--radius-md, 14px);
     color: var(--text);
     box-shadow:
-      0 12px 32px rgb(0 0 0 / 34%),
-      inset 0 1px 0 rgb(255 255 255 / 24%);
+      var(--glass-shadow),
+      inset 0 1px 0 rgb(255 255 255 / 16%);
     animation: settings-hub-in 160ms var(--ease-out-expo) both;
   }
 
@@ -8216,29 +8211,12 @@
 
     .layout-picker,
     .tier-list,
-    .action-grid,
-    .pref-grid-2,
-    .pref-grid-3 {
+    .action-grid {
       grid-template-columns: 1fr;
-    }
-
-    .pref-grid-2 > :nth-child(2n + 1):not(:last-child),
-    .pref-grid-3 > :not(:nth-child(3n)):not(:last-child) {
-      border-right: none;
-    }
-
-    .pref-grid-2 > * + *,
-    .pref-grid-3 > * + * {
-      border-top: 1px solid rgb(255 255 255 / 9%);
     }
 
     :global(:root[data-theme="light"]) .hub-rail {
       border-bottom-color: rgb(15 23 42 / 9%);
-    }
-
-    :global(:root[data-theme="light"]) .pref-grid-2 > * + *,
-    :global(:root[data-theme="light"]) .pref-grid-3 > * + * {
-      border-top-color: rgb(15 23 42 / 9%);
     }
   }
 

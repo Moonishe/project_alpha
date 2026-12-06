@@ -17,7 +17,7 @@
   }: {
     accountSlot: string;
     dialogs?: Dialog[];
-    onmarkread?: (peerId: number) => void;
+    onmarkread?: (peerId: number, slot: string) => void;
     onopenpost: (post: FeedPost) => void;
     onclose: () => void;
   } = $props();
@@ -47,17 +47,25 @@
   let invokerEl: HTMLElement | null = null;
   let alive = true;
 
+  const joinedChannelIds = $derived(
+    new Set(dialogs.filter((d) => d.kind === "channel").map((d) => d.id)),
+  );
+
   function mergeKnownChannels(items: FeedPost[]) {
     const map = new Map<number, { peerId: number; title: string; isLocal: boolean }>();
     for (const c of knownChannels) map.set(c.peerId, c);
     for (const d of dialogs) {
-      if (d.kind === "channel" && (settings.feedIncludeArchived || !d.archived) && !map.has(d.id)) {
+      if (d.kind === "channel" && (settings.feedIncludeArchived || !d.archived)) {
         map.set(d.id, { peerId: d.id, title: d.title, isLocal: false });
       }
     }
     for (const p of items) {
+      const joined = joinedChannelIds.has(p.peerId);
       if (!map.has(p.peerId)) {
-        map.set(p.peerId, { peerId: p.peerId, title: p.peerTitle, isLocal: p.isLocal });
+        map.set(p.peerId, { peerId: p.peerId, title: p.peerTitle, isLocal: p.isLocal && !joined });
+      } else if (joined) {
+        const cur = map.get(p.peerId)!;
+        if (cur.isLocal) map.set(p.peerId, { ...cur, isLocal: false });
       }
     }
     knownChannels = Array.from(map.values());
@@ -88,6 +96,7 @@
     const catPeers = activeCategory ? new Set(activeCategory.peerIds) : null;
     return localChannels.filter((lc) => {
       if (lc.unreadCount <= 0) return false;
+      if (joinedChannelIds.has(lc.peerId)) return false;
       if (hiddenSet.has(lc.peerId)) return false;
       if (catPeers && !catPeers.has(lc.peerId)) return false;
       if (selectedPeerId !== null && lc.peerId !== selectedPeerId) return false;
@@ -168,15 +177,17 @@
   async function markAllFeedRead() {
     if (markingAllRead || (unreadFeedChannels.length === 0 && unreadLocalChannels.length === 0)) return;
     markingAllRead = true;
+    const slotSnap = accountSlot;
+    const reqGen = generation;
     let marked = 0;
     try {
-      const slotSnap = accountSlot;
       const targets = [...unreadFeedChannels];
       for (const ch of targets) {
-        if (!alive || accountSlot !== slotSnap) return;
+        if (!alive || accountSlot !== slotSnap || reqGen !== generation) return;
         try {
           await api.markRead(ch.id, slotSnap);
-          onmarkread?.(ch.id);
+          if (!alive || accountSlot !== slotSnap || reqGen !== generation) return;
+          onmarkread?.(ch.id, slotSnap);
           marked += 1;
         } catch {
           // Continue marking remaining channels.
@@ -184,9 +195,10 @@
       }
       const localTargets = [...unreadLocalChannels];
       for (const lc of localTargets) {
-        if (!alive || accountSlot !== slotSnap) return;
+        if (!alive || accountSlot !== slotSnap || reqGen !== generation) return;
         try {
           await api.markLocalChannelRead(lc.peerId, slotSnap);
+          if (!alive || accountSlot !== slotSnap || reqGen !== generation) return;
           localChannels = localChannels.map((item) =>
             item.peerId === lc.peerId ? { ...item, unreadCount: 0 } : item,
           );
@@ -195,9 +207,11 @@
           // Continue marking remaining local channels.
         }
       }
-      if (alive && marked > 0) showToast(`Прочитано каналов: ${marked}`, "ok");
+      if (alive && accountSlot === slotSnap && reqGen === generation && marked > 0) {
+        showToast(`Прочитано каналов: ${marked}`, "ok");
+      }
     } finally {
-      if (alive) markingAllRead = false;
+      if (alive && accountSlot === slotSnap && reqGen === generation) markingAllRead = false;
     }
   }
 
@@ -310,6 +324,7 @@
   $effect(() => {
     if (accountSlot !== loadedSlot) {
       loadedSlot = accountSlot;
+      markingAllRead = false;
       knownChannels = [];
       localChannels = [];
       selectedPeerId = null;
@@ -659,8 +674,8 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-    padding: 18px;
-    border-radius: var(--radius-card, 22px);
+    padding: var(--space-5, 20px);
+    border-radius: var(--radius-sheet, 20px);
     border: 1px solid var(--contour-edge, var(--border));
     color: var(--text);
     overflow: hidden;
@@ -683,7 +698,7 @@
 
   .feed-title-wrap h2 {
     margin: 0;
-    font-size: 16px;
+    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
     font-weight: 650;
   }
 
@@ -691,19 +706,6 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-  }
-
-  .sheet-close-btn {
-    width: 30px;
-    height: 30px;
-    border-radius: 50%;
-    border: 1px solid var(--contour-edge, var(--border));
-    background: transparent;
-    color: var(--text);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
   }
 
   .feed-controls {
@@ -930,9 +932,15 @@
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
-    padding: 2px 4px;
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
     border-radius: 6px;
   }
   .feed-chip-x:hover {

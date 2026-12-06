@@ -23,6 +23,9 @@
     Boolean(eff && (eff.ghostRead || eff.ghostTyping || eff.ghostOnline)),
   );
   const pluginsOn = $derived(!pluginEngine.safeMode ? pluginEngine.activeCount : 0);
+  const hasPills = $derived(
+    ghostOn || pluginEngine.safeMode || pluginsOn > 0 || cacheBytes !== null,
+  );
 
   onMount(() => {
     let alive = true;
@@ -49,7 +52,7 @@
   });
 </script>
 
-{#if prefs.showPillStack}
+{#if prefs.showPillStack && hasPills}
   <div class="pill-stack" role="group" aria-label="Статус">
     {#if ghostOn}
       <span class="ps-pill glass-surface accent" use:liquidGlass={{ radius: 14, tier: "capsule" }}>
@@ -109,6 +112,7 @@
   }
 
   button.ps-pill {
+    min-height: 24px;
     cursor: pointer;
   }
 

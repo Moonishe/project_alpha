@@ -254,7 +254,8 @@
     {/if}
 
     <svg class="ring" viewBox="0 0 100 100" aria-hidden="true">
-      <circle cx="50" cy="50" r="48" style:stroke-dashoffset={CIRC * (1 - progress)} />
+      <circle class="ring-track" cx="50" cy="50" r="48" />
+      <circle class="ring-progress" cx="50" cy="50" r="48" style:stroke-dashoffset={CIRC * (1 - progress)} />
     </svg>
 
     <div class="edge-rim" aria-hidden="true"></div>
@@ -315,6 +316,7 @@
 
   .floating-round {
     position: relative;
+    isolation: isolate;
     width: 100%;
     height: 100%;
     aspect-ratio: 1;
@@ -371,10 +373,18 @@
 
   .ring circle {
     fill: none;
-    stroke: var(--accent);
     stroke-width: 3;
-    stroke-dasharray: 301.6;
     stroke-linecap: round;
+  }
+
+  .ring .ring-track {
+    stroke: rgb(255 255 255 / 30%);
+    filter: drop-shadow(0 0 1px rgb(0 0 0 / 55%));
+  }
+
+  .ring .ring-progress {
+    stroke: var(--accent);
+    stroke-dasharray: 301.6;
   }
 
   .edge-rim {
@@ -384,16 +394,20 @@
     pointer-events: none;
     z-index: 3;
     box-shadow:
-      inset 0 1.5px 1.5px rgb(255 255 255 / 0.5),
-      inset 0 -1px 1.5px rgb(255 255 255 / 0.16);
+      inset 0 1px 1.5px rgb(255 255 255 / 0.34),
+      inset 0 -1px 1.5px rgb(0 0 0 / 0.2);
+  }
+
+  :global(:root[data-theme="light"]) .edge-rim {
+    box-shadow:
+      inset 0 0 0 1px rgb(15 23 42 / 0.14),
+      inset 0 1px 1.5px rgb(255 255 255 / 0.65);
   }
 
   :global(:root[data-hq="true"]:not([data-eco="true"])) .edge-rim {
     box-shadow:
-      inset 0 1.5px 1.5px rgb(255 255 255 / 0.5),
-      inset 0 -1px 1.5px rgb(255 255 255 / 0.16),
-      inset 1px 0 1.5px rgb(110 220 255 / 0.28),
-      inset -1px 0 1.5px rgb(186 142 255 / 0.24);
+      inset 0 1px 1.5px rgb(255 255 255 / 0.38),
+      inset 0 -1px 1.5px rgb(0 0 0 / 0.22);
   }
 
   .controls {

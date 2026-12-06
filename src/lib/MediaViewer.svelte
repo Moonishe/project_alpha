@@ -750,6 +750,14 @@
     background: rgb(255 255 255 / 20%);
   }
 
+  .viewer-tool:focus-visible,
+  .viewer-save:focus-visible,
+  .viewer-close:focus-visible,
+  .viewer-nav:focus-visible {
+    outline: 2px solid var(--accent, #5ea5e8);
+    outline-offset: 2px;
+  }
+
   .viewer-tool.active {
     background: var(--accent, #5ea5e8);
     color: var(--accent-text, #fff);
@@ -836,7 +844,7 @@
     width: auto;
     height: auto;
     max-width: 100%;
-    max-height: calc(100vh - 56px);
+    max-height: calc(100vh - var(--viewer-toolbar-h, 48px) - 88px);
     min-height: 0;
     object-fit: contain;
     border-radius: 6px;

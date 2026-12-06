@@ -489,6 +489,7 @@ pub fn run() {
             moderation::moderation_set_peer_blocked,
             moderation::moderation_restrictions,
             currency::currency_rates,
+            commands::supported_voice_mime_types,
             stickers::sticker_sets_list,
             stickers::sticker_set_items,
             stickers::saved_gifs_list,

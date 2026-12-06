@@ -94,6 +94,9 @@
   import { blockedPeersFor } from "../lib/moderation.svelte";
   import { sanitizeDisplayLabel } from "../lib/textSanitize";
   import EphemeralChatOverlay from "../lib/EphemeralChatOverlay.svelte";
+  import ChatPinsDrawer from "../lib/ChatPinsDrawer.svelte";
+  import ChatComposerBanner from "../lib/ChatComposerBanner.svelte";
+  import MessageInfoModal, { type MessageInfoViewState } from "../lib/MessageInfoModal.svelte";
   import { forumApi, forumDraftKey, GENERAL_TOPIC_ID, type ForumTopic } from "../lib/forum";
   import { tick, flushSync, onDestroy, untrack } from "svelte";
   import { allowedLinkHref } from "../lib/richText";
@@ -225,6 +228,7 @@
     encryptInvisibleInk,
     encryptTimeCapsule,
     hasPeerKey,
+    markOwnKeyOfferSent,
     parseP2pEnvelope,
   } from "../lib/p2pCrypto";
   import { formatChatDay } from "../lib/chatDay";
@@ -232,7 +236,6 @@
   import {
     DELETED_AT_LABEL,
     formatMessageDetailsJson,
-    formatTechnicalDetailRows,
     sanitizeDetailsExport,
   } from "../lib/messageDetails";
   import {
@@ -623,16 +626,38 @@
     if (!msg.text?.trim() || translatingIds[msg.id]) return;
     const reqPeer = peerId;
     const reqSlot = accountSlot;
+    const reqEditVer = editVersions.get(msg.id) ?? 0;
+    const reqText = msg.text;
     const ver = (translateReqVersions.get(msg.id) ?? 0) + 1;
     translateReqVersions.set(msg.id, ver);
     translatingIds = { ...translatingIds, [msg.id]: true };
     try {
       const res = await api.translateMessage(reqPeer, msg.id, { slot: reqSlot, force });
-      if (peerId === reqPeer && accountSlot === reqSlot && translateReqVersions.get(msg.id) === ver) {
+      const liveMsg = messages.find((m) => m.id === msg.id);
+      const stillMatches =
+        (editVersions.get(msg.id) ?? 0) === reqEditVer &&
+        (!liveMsg || liveMsg.text === reqText);
+      if (
+        peerId === reqPeer &&
+        accountSlot === reqSlot &&
+        translateReqVersions.get(msg.id) === ver &&
+        stillMatches
+      ) {
         translations = { ...translations, [msg.id]: res };
       }
     } catch (err) {
-      if (peerId === reqPeer && accountSlot === reqSlot) showToast(describeError(err));
+      const liveMsg = messages.find((m) => m.id === msg.id);
+      const stillMatches =
+        (editVersions.get(msg.id) ?? 0) === reqEditVer &&
+        (!liveMsg || liveMsg.text === reqText);
+      if (
+        peerId === reqPeer &&
+        accountSlot === reqSlot &&
+        translateReqVersions.get(msg.id) === ver &&
+        stillMatches
+      ) {
+        showToast(describeError(err));
+      }
     } finally {
       if (translateReqVersions.get(msg.id) === ver) {
         const next = { ...translatingIds };
@@ -702,16 +727,23 @@
         continue;
       }
       const ver = (translateReqVersions.get(job.msg.id) ?? 0) + 1;
+      const reqEditVer = editVersions.get(job.msg.id) ?? 0;
+      const reqText = job.msg.text;
       translateReqVersions.set(job.msg.id, ver);
       autoTranslateActive += 1;
       void api
         .translateMessage(job.reqPeer, job.msg.id, { slot: job.reqSlot })
         .then((res) => {
+          const liveMsg = messages.find((m) => m.id === job.msg.id);
+          const stillMatches =
+            (editVersions.get(job.msg.id) ?? 0) === reqEditVer &&
+            (!liveMsg || liveMsg.text === reqText);
           if (
             job.gen !== autoTranslateGen ||
             peerId !== job.reqPeer ||
             accountSlot !== job.reqSlot ||
-            translateReqVersions.get(job.msg.id) !== ver
+            translateReqVersions.get(job.msg.id) !== ver ||
+            !stillMatches
           ) {
             return;
           }
@@ -1055,20 +1087,8 @@
     loading: boolean;
     error: string;
   } | null>(null);
-  /** Local message-info card opened from the context menu. */
-  type MessageInfoState = {
-    message: Message;
-    readAt: number | null;
-    lastSeen: LastSeen | null;
-    participants: ReadParticipant[];
-    reactions: MessageReactionEntry[];
-    loadingExtra: boolean;
-    techOpen: boolean;
-    techLoading: boolean;
-    techError: string;
-    techDetails: MessageTechnicalDetails | null;
-    exportBusy: boolean;
-  };
+  /** Local message-info card opened from the context menu (Screen 1 + #044). */
+  type MessageInfoState = MessageInfoViewState;
   let messageInfo = $state.raw<MessageInfoState | null>(null);
   let infoSeq = 0;
   function closeMessageInfo() {
@@ -1368,13 +1388,14 @@
     viewer?.message ? viewerMedia.findIndex((m) => m.id === viewer!.message.id) : -1,
   );
 
+  const chatFilterExcluded = $derived(isChatFilterExcluded(dialog.kind, prefs));
   const items = $derived(
     collapseSpamItems(
       grouped,
-      prefs.antiSpamCollapse && !isChatFilterExcluded(dialog.kind, prefs),
+      prefs.antiSpamCollapse && !chatFilterExcluded,
       expandedSpamKeys,
       {
-        smartFlood: prefs.smartFloodCollapse,
+        smartFlood: prefs.smartFloodCollapse && !chatFilterExcluded,
         isGroup: dialog.kind === "group" || dialog.kind === "channel",
       },
     ),
@@ -2122,16 +2143,42 @@
     return { title: `Пользователь ${id}`, photoId: null };
   }
 
-  /** Opens the extended message-info card and lazily fetches read/reaction details. */
+  function mergeReactionEntries(
+    existing: MessageReactionEntry[],
+    incoming: MessageReactionEntry[],
+  ): MessageReactionEntry[] {
+    const map = new Map<string, MessageReactionEntry>();
+    for (const r of existing) map.set(`${r.peerId}\0${r.emoji}`, r);
+    for (const r of incoming) map.set(`${r.peerId}\0${r.emoji}`, r);
+    return [...map.values()];
+  }
+
+  /** Opens the extended message-info card and lazily fetches read/reaction details (Screen 1 + #044). */
   async function openMessageInfo(msg: Message) {
     const job = startAccountJob(accountSlot);
+    const capturedSlot = accountSlot;
+    const capturedPeer = peerId;
+    const capturedTopic = topicId;
     const seq = ++infoSeq;
+    const stillCurrent = () =>
+      jobLive(job) &&
+      infoSeq === seq &&
+      accountSlot === capturedSlot &&
+      peerId === capturedPeer &&
+      topicId === capturedTopic &&
+      messageInfo?.message.id === msg.id;
+
     messageInfo = {
       message: msg,
       readAt: null,
       lastSeen: null,
       participants: [],
       reactions: [],
+      reactionsTotal: msg.reactions.reduce((sum, r) => sum + (r.count ?? 0), 0),
+      reactionsNextOffset: null,
+      reactionsLoadingMore: false,
+      reactionsError: "",
+      reactionsPartial: false,
       loadingExtra: true,
       techOpen: false,
       techLoading: false,
@@ -2145,12 +2192,15 @@
     let lastSeen: LastSeen | null = null;
     let participants: ReadParticipant[] = [];
     let reactions: MessageReactionEntry[] = [];
+    let reactionsTotal = msg.reactions.reduce((sum, r) => sum + (r.count ?? 0), 0);
+    let reactionsNextOffset: string | null = null;
+    let reactionsPartial = false;
 
     if (msg.outgoing && dialog.kind === "user") {
       if (msg.id <= Math.max(dialog.readOutbox, readBox)) {
         tasks.push(
           api
-            .messageReadAt(peerId, msg.id, accountSlot)
+            .messageReadAt(capturedPeer, msg.id, capturedSlot)
             .then((at) => {
               readAt = at;
             })
@@ -2163,7 +2213,7 @@
       } else {
         tasks.push(
           api
-            .contactLastSeen(peerId, accountSlot)
+            .contactLastSeen(capturedPeer, capturedSlot)
             .then((seen) => {
               lastSeen = seen;
             })
@@ -2173,7 +2223,7 @@
     } else if (msg.outgoing && dialog.kind === "group") {
       tasks.push(
         api
-          .messageReadParticipants(peerId, msg.id, accountSlot)
+          .messageReadParticipants(capturedPeer, msg.id, capturedSlot)
           .then((list) => {
             participants = list;
           })
@@ -2184,37 +2234,88 @@
     if (msg.reactions.length > 0) {
       tasks.push(
         api
-          .messageReactionsList(peerId, msg.id, accountSlot)
-          .then((list) => {
-            reactions = list;
+          .messageReactionsList(capturedPeer, msg.id, capturedSlot, null)
+          .then((page) => {
+            reactions = mergeReactionEntries([], page.entries);
+            reactionsTotal = Math.max(page.total, reactions.length);
+            reactionsNextOffset = page.nextOffset;
+            reactionsPartial = false;
           })
           .catch(() => {
-            reactions = msg.reactions.flatMap((r) =>
-              (r.recent ?? []).map((p) => {
-                const prof = peerProfile(p.peerId);
-                return {
-                  peerId: p.peerId,
-                  name: prof.title,
-                  photoId: prof.photoId,
-                  emoji: r.emoji,
-                  date: p.date,
-                };
-              }),
+            reactions = mergeReactionEntries(
+              [],
+              msg.reactions.flatMap((r) =>
+                (r.recent ?? []).map((p) => {
+                  const prof = peerProfile(p.peerId);
+                  return {
+                    peerId: p.peerId,
+                    name: prof.title,
+                    photoId: prof.photoId,
+                    emoji: r.emoji,
+                    date: p.date,
+                  };
+                }),
+              ),
             );
+            reactionsPartial = true;
           }),
       );
     }
 
     await Promise.all(tasks);
-    if (!jobLive(job) || infoSeq !== seq || !messageInfo || messageInfo.message.id !== msg.id) return;
+    if (!stillCurrent() || !messageInfo) return;
     messageInfo = {
       ...messageInfo,
       readAt,
       lastSeen,
       participants,
       reactions,
+      reactionsTotal,
+      reactionsNextOffset,
+      reactionsPartial,
       loadingExtra: false,
     };
+  }
+
+  async function loadMoreMessageReactions() {
+    const info = messageInfo;
+    if (!info || info.reactionsLoadingMore || !info.reactionsNextOffset) return;
+    const job = startAccountJob(accountSlot);
+    const capturedSlot = accountSlot;
+    const capturedPeer = peerId;
+    const capturedTopic = topicId;
+    const msgId = info.message.id;
+    const offset = info.reactionsNextOffset;
+    const seq = infoSeq;
+    const stillCurrent = () =>
+      jobLive(job) &&
+      infoSeq === seq &&
+      accountSlot === capturedSlot &&
+      peerId === capturedPeer &&
+      topicId === capturedTopic &&
+      messageInfo?.message.id === msgId;
+
+    messageInfo = { ...info, reactionsLoadingMore: true, reactionsError: "" };
+    try {
+      const page = await api.messageReactionsList(capturedPeer, msgId, capturedSlot, offset);
+      if (!stillCurrent() || !messageInfo) return;
+      const merged = mergeReactionEntries(messageInfo.reactions, page.entries);
+      const next = page.nextOffset && page.nextOffset !== offset ? page.nextOffset : null;
+      messageInfo = {
+        ...messageInfo,
+        reactions: merged,
+        reactionsTotal: Math.max(page.total, merged.length),
+        reactionsNextOffset: next,
+        reactionsLoadingMore: false,
+      };
+    } catch (err) {
+      if (!stillCurrent() || !messageInfo) return;
+      messageInfo = {
+        ...messageInfo,
+        reactionsLoadingMore: false,
+        reactionsError: describeError(err),
+      };
+    }
   }
 
   async function toggleTechDetails() {
@@ -3030,8 +3131,9 @@
           : forumApi.history(accountSlot, peerId, topicId, PAGE, null, id).then((page) => page.messages));
         if (!isCurrent()) return;
         if (Array.isArray(aroundRaw) && aroundRaw.length > 0) {
-          aroundLoaded = true;
           const around = [...aroundRaw].reverse();
+          // #059: Only skip older-history fallback when the target ID is actually present!
+          aroundLoaded = around.some((m) => m.id === id);
           const prevOldestId = messages.length > 0 ? messages[0].id : null;
           const aroundMaxId = around[around.length - 1]?.id ?? null;
           if (
@@ -3292,11 +3394,23 @@
   let searchOpen = $state(false);
   let searchQuery = $state("");
   type ChatSearchHit = { message: Message; topicId: number | null };
-  let searchResults = $state.raw<ChatSearchHit[]>([]);
+  let searchRawResults = $state.raw<ChatSearchHit[]>([]);
+  let searchTotal = $state(0);
+  let searchNextBeforeId = $state<number | null>(null);
+  let searchLoadingMore = $state(false);
+  let searchGen = 0;
   let searchHitIndex = $state(0);
   let searchResultsHidden = $state(false);
   let searchBusy = $state(false);
   let searchEveryTopic = $state(false);
+  // #082: Apply shared block-list projection to BOTH ordinary chat search AND forum search.
+  const searchResults = $derived(
+    appSettings?.hideBlockedMessages
+      ? searchRawResults.filter(
+          ({ message }) => !hiddenByBlockList(message, blockedPeersFor(accountSlot), false),
+        )
+      : searchRawResults,
+  );
   const searchLabel = $derived(topicId !== null && !searchEveryTopic ? "Поиск в теме" :
     topicId !== null || onforumresult ? "Поиск по форуму" : "Поиск в чате");
   let searchInput = $state<HTMLInputElement>();
@@ -3305,25 +3419,40 @@
     const needle = searchQuery.trim();
     const forumSearch = topicId !== null || onforumresult !== undefined;
     const inTopic = searchEveryTopic ? null : topicId;
-    searchResults = [];
+    const gen = ++searchGen;
+    searchRawResults = [];
+    searchTotal = 0;
+    searchNextBeforeId = null;
+    searchLoadingMore = false;
     searchHitIndex = 0;
     searchResultsHidden = false;
     if (!searchOpen || needle.length < 1) return;
     searchBusy = true;
     const job = startAccountJob(accountSlot);
+    const capturedPeer = peerId;
+    const capturedTopic = topicId;
     let live = true;
-    const current = () => live && jobLive(job) && dialog.id === peerId && (forumTopic?.id ?? null) === topicId;
+    const current = () =>
+      live &&
+      searchGen === gen &&
+      jobLive(job) &&
+      dialog.id === capturedPeer &&
+      (forumTopic?.id ?? null) === capturedTopic;
     const timer = setTimeout(() => {
       if (!current()) return;
-      const request: Promise<ChatSearchHit[]> = forumSearch
-        ? api.searchForum(accountSlot, peerId, inTopic, needle)
-        : api.searchChat(peerId, needle, accountSlot).then((list) => list.map((message) => ({ message, topicId: null })));
+      const request = forumSearch
+        ? api.searchForum(accountSlot, capturedPeer, inTopic, needle, null)
+        : api.searchChat(capturedPeer, needle, accountSlot).then((list) => ({
+            hits: list.map((message) => ({ message, topicId: null as number | null })),
+            total: list.length,
+            nextBeforeId: null as number | null,
+          }));
       void request.then(
-        (list) => {
+        (page) => {
           if (!current()) return;
-          searchResults = forumSearch && appSettings?.hideBlockedMessages
-            ? list.filter(({ message }) => !hiddenByBlockList(message, blockedPeersFor(accountSlot), false))
-            : list;
+          searchRawResults = page.hits;
+          searchTotal = Math.max(page.total, page.hits.length);
+          searchNextBeforeId = page.nextBeforeId;
           searchHitIndex = 0;
         },
         (err) => { if (current()) error = describeError(err); },
@@ -3335,6 +3464,44 @@
       searchBusy = false;
     };
   });
+
+  async function loadMoreSearchResults() {
+    const forumSearch = topicId !== null || onforumresult !== undefined;
+    if (!forumSearch || searchLoadingMore || searchNextBeforeId === null) return;
+    const needle = searchQuery.trim();
+    if (!needle) return;
+    const inTopic = searchEveryTopic ? null : topicId;
+    const beforeId = searchNextBeforeId;
+    const gen = searchGen;
+    const job = startAccountJob(accountSlot);
+    const capturedPeer = peerId;
+    const capturedTopic = topicId;
+    const current = () =>
+      searchGen === gen &&
+      jobLive(job) &&
+      dialog.id === capturedPeer &&
+      (forumTopic?.id ?? null) === capturedTopic;
+    searchLoadingMore = true;
+    try {
+      const page = await api.searchForum(accountSlot, capturedPeer, inTopic, needle, beforeId);
+      if (!current()) return;
+      const seen = new Set(searchRawResults.map((h) => `${h.message.peerId}:${h.message.id}`));
+      const appended = page.hits.filter((h) => {
+        const key = `${h.message.peerId}:${h.message.id}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      searchRawResults = [...searchRawResults, ...appended];
+      searchTotal = Math.max(page.total, searchRawResults.length);
+      searchNextBeforeId =
+        page.nextBeforeId !== null && page.nextBeforeId < beforeId ? page.nextBeforeId : null;
+    } catch (err) {
+      if (current()) error = describeError(err);
+    } finally {
+      if (current()) searchLoadingMore = false;
+    }
+  }
 
   function jumpToSearchHit(delta: number) {
     const len = searchResults.length;
@@ -3354,9 +3521,31 @@
   }
 
   async function openSearch() {
+    if (selecting) clearSelection();
     searchOpen = true;
     await tick();
     searchInput?.focus();
+  }
+
+  function openHeaderMenu(event: MouseEvent) {
+    const items: MenuItem[] = [
+      ...(onforum ? [{ label: "Темы форума", icon: "chat", action: () => onforum?.() }] : []),
+      {
+        label: autoTranslateEnabled ? "Выключить автоперевод чата" : "Включить автоперевод чата",
+        icon: "sparkle",
+        action: () => void toggleChatAutoTranslate(),
+      },
+      {
+        label: topicId === null ? "В начало чата" : "В начало темы",
+        icon: "chevron-up",
+        action: () => void revealMessage(topicId ?? 1),
+      },
+      ...(onclean && topicId === null
+        ? [{ label: "Очистка сообщений", icon: "trash-chat", action: () => onclean?.() }]
+        : []),
+      { label: "Информация о чате", icon: "info", action: () => oninfo() },
+    ];
+    openMenu(event, items, null, menuOwner);
   }
 
   function closeSearch(restoreFocus = false) {
@@ -3840,9 +4029,18 @@
     }
     return count;
   });
-  const totalPinBadgeCount = $derived.by(() => {
-    const best = Math.max(mergedPins.length, serverPinnedTotal + localOnlyPinCount);
-    return best > 0 ? best : pinned ? 1 : 0;
+  // #053: Never inflate "Все (N)" when unloaded server pages might overlap local pins.
+  const totalPinBadgeCount = $derived.by((): number | null => {
+    if (serverPinnedComplete) {
+      return mergedPins.length;
+    }
+    // Every local pin is already confirmed to be on the loaded server page (or there are none):
+    // serverPinnedTotal is exact!
+    if (localOnlyPinCount === 0) {
+      return serverPinnedTotal;
+    }
+    // Unloaded server pins may overlap some local pins — omit ambiguous number ("Все").
+    return null;
   });
 
   function pickNewestPinned(
@@ -3927,27 +4125,45 @@
   async function loadPinsDrawer(reset: boolean) {
     const job = startAccountJob(accountSlot);
     if (!pinScopeLive(job)) return;
+    const capturedPeerId = peerId;
+    const capturedTopicId = topicId;
+    const capturedCacheKey = pinCacheKey;
     if (reset) {
-      if (topicId !== null) pinSummaryGeneration++;
+      // #052: Always invalidate in-flight loadPinned() for EVERY chat scope on drawer reset.
+      pinSummaryGeneration++;
       pinsDrawerLoading = true;
     } else {
       if (pinsDrawerLoadingMore || serverPinnedComplete) return;
       pinsDrawerLoadingMore = true;
     }
     const generation = ++pinDrawerGeneration;
-    const current = () => pinScopeLive(job) && pinDrawerGeneration === generation;
+    const current = () =>
+      pinScopeLive(job) &&
+      peerId === capturedPeerId &&
+      topicId === capturedTopicId &&
+      pinDrawerGeneration === generation;
     try {
-      const beforeId = reset ? null : topicId === null ? serverPins.at(-1)?.id ?? null : topicPinNextBeforeId;
-      const [page, localList] = await revocablePromise(
+      const beforeId = reset ? null : capturedTopicId === null ? serverPins.at(-1)?.id ?? null : topicPinNextBeforeId;
+      const [page, summary, localList] = await revocablePromise(
         Promise.all([
-          topicId === null
-            ? api.sharedMedia(peerId, "pinned", beforeId, 20, accountSlot).then((rows) => ({ rows, total: null, nextBeforeId: null }))
-            : api.forumTopicPins(accountSlot, peerId, topicId, beforeId, 20),
-          reset && topicId === null ? api.listLocalMessagePins(peerId, accountSlot) : Promise.resolve(localPins),
+          capturedTopicId === null
+            ? api
+                .sharedMedia(capturedPeerId, "pinned", beforeId, 20, accountSlot)
+                .then((rows) => ({ rows, total: null as number | null, nextBeforeId: null as number | null }))
+            : api.forumTopicPins(accountSlot, capturedPeerId, capturedTopicId, beforeId, 20),
+          reset && capturedTopicId === null ? fetchServerPinnedSummary() : Promise.resolve(null),
+          reset && capturedTopicId === null
+            ? api.listLocalMessagePins(capturedPeerId, accountSlot)
+            : Promise.resolve(localPins),
         ]),
       );
       if (!current()) return;
-      const serverPage = page.rows;
+      const seenPage = new Set<number>();
+      const serverPage = page.rows.filter((m) => {
+        if (seenPage.has(m.id)) return false;
+        seenPage.add(m.id);
+        return true;
+      });
       if (reset) {
         localPins = localList;
         serverPins = serverPage;
@@ -3956,13 +4172,24 @@
         serverPins = [...serverPins, ...serverPage.filter((m) => !existing.has(m.id))];
       }
       topicPinNextBeforeId = page.nextBeforeId;
-      serverPinnedComplete = topicId === null ? serverPage.length < 20 : page.nextBeforeId === null;
-      serverPinnedTotal = page.total ?? (serverPinnedComplete
-        ? serverPins.length
-        : Math.max(serverPinnedTotal, serverPins.length));
-      const nextPinned = pickNewestPinned(serverPins[0] ?? null, localPins);
+      const resolvedTotal =
+        page.total ??
+        (summary !== null ? Math.max(0, summary.total ?? 0) : null);
+      if (capturedTopicId === null) {
+        serverPinnedTotal =
+          resolvedTotal !== null
+            ? Math.max(resolvedTotal, serverPins.length)
+            : Math.max(serverPinnedTotal, serverPins.length);
+        serverPinnedComplete =
+          page.rows.length < 20 || (resolvedTotal !== null && serverPins.length >= resolvedTotal);
+      } else {
+        serverPinnedComplete = page.nextBeforeId === null;
+        serverPinnedTotal =
+          resolvedTotal ?? (serverPinnedComplete ? serverPins.length : Math.max(serverPinnedTotal, serverPins.length));
+      }
+      const nextPinned = pickNewestPinned(serverPins[0] ?? summary?.latest ?? null, localPins);
       pinned = nextPinned;
-      setPinnedCache(pinCacheKey, nextPinned);
+      setPinnedCache(capturedCacheKey, nextPinned);
     } catch {
       // Keep existing state on transient error.
     } finally {
@@ -4089,7 +4316,7 @@
       }
       pinnedHidden = false;
       showToast(pin ? "Сообщение закреплено" : "Сообщение откреплено");
-      if (pinsDrawerOpen && topicId !== null) void loadPinsDrawer(true);
+      if (pinsDrawerOpen) void loadPinsDrawer(true);
       else if (!pin) loadPinned(job);
     } catch (err) {
       if (pinScopeLive(job)) error = describeError(err);
@@ -4135,7 +4362,18 @@
 
   function messageMenu(event: MouseEvent, item: Item) {
     const first = item.first;
-    if (first.kind === "service") return;
+    // #043: Resolve the specific album item under cursor via data-cache-message-id
+    // for per-message actions (info, copy photo, pin, revisions, round report).
+    const targetEl =
+      event.target instanceof Element
+        ? event.target
+        : event.target instanceof Node
+          ? event.target.parentElement
+          : null;
+    const rawCellId = targetEl?.closest<HTMLElement>("[data-cache-message-id]")?.dataset.cacheMessageId;
+    const cellId = rawCellId === undefined ? NaN : Number(rawCellId);
+    const targetPart = (Number.isInteger(cellId) ? item.parts.find((p) => p.id === cellId) : undefined) ?? first;
+    if (targetPart.kind === "service") return;
     const items: MenuItem[] = [];
     const pushGroup = (group: MenuItem[]) => {
       if (group.length === 0) return;
@@ -4190,28 +4428,28 @@
         },
       });
     }
-    if (first.kind === "photo" && !first.deleted) {
+    if (targetPart.kind === "photo" && !targetPart.deleted && !targetPart.exportProtected) {
       coreGroup.push({
         label: "Копировать фото",
         icon: "image",
-        action: () => void copyPhotoToClipboard(first),
+        action: () => void copyPhotoToClipboard(targetPart),
       });
     }
     if (first.outgoing && !first.deleted && item.parts.length === 1 && (first.kind === "text" || Boolean(first.text))) {
       coreGroup.push({ label: "Изменить", icon: "edit", action: () => startEdit(first) });
     }
-    const firstPinned = pinned?.id === first.id || serverPinById.has(first.id);
-    const canLocalPin = topicId === null && !first.deleted && !first.ephemeral;
-    const isLocallyPinned = localPinnedIds.has(first.id);
+    const targetPinned = pinned?.id === targetPart.id || serverPinById.has(targetPart.id);
+    const canLocalPin = topicId === null && !targetPart.deleted && !targetPart.ephemeral;
+    const isLocallyPinned = localPinnedIds.has(targetPart.id);
     coreGroup.push({
-      label: firstPinned ? "Открепить" : "Закрепить",
-      icon: firstPinned ? "unpin" : "pin",
-      action: () => pinMessage(first, !firstPinned),
+      label: targetPinned ? "Открепить" : "Закрепить",
+      icon: targetPinned ? "unpin" : "pin",
+      action: () => pinMessage(targetPart, !targetPinned),
       holdVariant: canLocalPin
         ? {
             label: isLocallyPinned ? "Открепить у себя" : "Закрепить у себя",
             icon: isLocallyPinned ? "unpin" : "pin",
-            action: () => void toggleLocalPin(first, !isLocallyPinned),
+            action: () => void toggleLocalPin(targetPart, !isLocallyPinned),
             delayMs: 450,
           }
         : undefined,
@@ -4365,58 +4603,20 @@
     }
     pushGroup(toolsGroup);
 
-    // Group 3: Selection and inspection
+    // Group 3: Selection and inspection (Screen 1 + #043)
     const inspectGroup: MenuItem[] = [
       { label: "Выделить", icon: "select", action: () => toggleSelect(item) },
     ];
-    if (first.edited || item.parts.some((part) => part.edited)) {
-      const editedPart = item.parts.find((part) => part.edited) ?? first;
+    if (targetPart.edited || item.parts.some((part) => part.edited)) {
+      const editedPart = targetPart.edited ? targetPart : (item.parts.find((part) => part.edited) ?? targetPart);
       inspectGroup.push({ label: "История правок", icon: "edit", action: () => openRevisions(editedPart) });
     }
-    inspectGroup.push({ label: "Информация", icon: "info", action: () => void openMessageInfo(first) });
-    const detailRows: MenuItem[] = [
-      {
-        label: `ID: ${first.id}`,
-        action: () => void copyToClipboard(String(first.id), "ID сообщения скопирован"),
-      },
-      {
-        label: `Чат ID: ${peerId}`,
-        action: () => void copyToClipboard(String(peerId), "ID чата скопирован"),
-      },
-      {
-        label: `Дата: ${formatDay(first.date)} ${formatTime(first.date)} (${first.date})`,
-        action: () =>
-          void copyToClipboard(
-            `${formatDay(first.date)} ${formatTime(first.date)} (${first.date})`,
-            "Дата скопирована",
-          ),
-      },
-    ];
-    if (first.senderId) {
-      detailRows.push({
-        label: `Автор ID: ${first.senderId}`,
-        action: () => void copyToClipboard(String(first.senderId), "ID автора скопирован"),
-      });
-    }
-    if (first.fileName) {
-      detailRows.push({
-        label: `Файл: ${first.fileName}`,
-        action: () => void copyToClipboard(first.fileName, "Имя файла скопировано"),
-      });
-    }
-    if (first.fileSize > 0) {
-      detailRows.push({
-        label: `Размер: ${formatFileSize(first.fileSize)}`,
-        action: () => void copyToClipboard(formatFileSize(first.fileSize), "Размер скопирован"),
-      });
-    }
     inspectGroup.push({
-      label: "Детали сообщения",
+      label: "Информация о сообщении",
       icon: "info",
-      submenu: detailRows,
-      action: () => {},
+      action: () => void openMessageInfo(targetPart),
     });
-    const roundPart = item.parts.find((p) => p.kind === "round");
+    const roundPart = targetPart.kind === "round" ? targetPart : null;
     if (roundPart && prefs.roundClientDetails) {
       inspectGroup.push({
         label: "Откуда записан кружок",
@@ -4557,9 +4757,9 @@
       } else if (actionId === "pin") {
         quickActions.push({
           id: "pin",
-          label: firstPinned ? "Открепить" : "Закрепить",
-          icon: firstPinned ? "unpin" : "pin",
-          action: () => pinMessage(first, !firstPinned),
+          label: targetPinned ? "Открепить" : "Закрепить",
+          icon: targetPinned ? "unpin" : "pin",
+          action: () => pinMessage(targetPart, !targetPinned),
         });
       } else if (actionId === "delete") {
         quickActions.push({
@@ -4934,7 +5134,9 @@
     serverPins = [];
     serverPinnedTotal = 0;
     localPins = [];
-    searchResults = [];
+    searchRawResults = [];
+    searchTotal = 0;
+    searchNextBeforeId = null;
     saves = {};
     richDocumentSaves.clear();
     failedOutgoing = [];
@@ -5691,11 +5893,19 @@
           }),
         );
         if (!jobLive(job) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) return;
-        const visual = entries.filter((entry) => entry.asPhoto || entry.video);
-        const plain = entries.filter((entry) => !entry.asPhoto && !entry.video);
         groups = [];
-        for (const list of [visual, plain]) {
-          for (let at = 0; at < list.length; at += ALBUM_MAX) groups.push(list.slice(at, at + ALBUM_MAX));
+        for (const entry of entries) {
+          const entryIsVisual = Boolean(entry.asPhoto || entry.video);
+          const lastGroup = groups[groups.length - 1];
+          const lastIsVisual =
+            lastGroup && lastGroup.length > 0
+              ? Boolean(lastGroup[0].asPhoto || lastGroup[0].video)
+              : null;
+          if (lastGroup && lastGroup.length < ALBUM_MAX && lastIsVisual === entryIsVisual) {
+            lastGroup.push(entry);
+          } else {
+            groups.push([entry]);
+          }
         }
       }
     } catch (err) {
@@ -5849,6 +6059,8 @@
           copy[at] = { ...copy[at], forwards: event.forwards };
           changed = true;
         }
+      } else if (event.type === "resyncRequired") {
+        open();
       } else if (topicId === null && event.type === "readInbox" && event.peerId === peerId) {
         unseen = event.stillUnread;
       } else if (event.type === "upload") {
@@ -5868,7 +6080,8 @@
         }
       } else if (event.type === "pinned") {
         if (event.peerId === peerId) {
-          if (pinsDrawerOpen && topicId !== null) void loadPinsDrawer(true);
+          // #052: Refresh open pins drawer for ALL chat types, not just forum topics.
+          if (pinsDrawerOpen) void loadPinsDrawer(true);
           else loadPinned();
         }
       } else if (event.type === "message" && event.message.peerId === peerId &&
@@ -5923,6 +6136,18 @@
       } else if (event.type === "edited" && event.message.peerId === peerId) {
         const edited = event.message;
         editVersions.set(edited.id, (editVersions.get(edited.id) ?? 0) + 1);
+        translateReqVersions.set(edited.id, (translateReqVersions.get(edited.id) ?? 0) + 1);
+        autoTranslateTried.delete(edited.id);
+        if (translations[edited.id]) {
+          const nextTr = { ...translations };
+          delete nextTr[edited.id];
+          translations = nextTr;
+        }
+        if (translatingIds[edited.id]) {
+          const nextBusy = { ...translatingIds };
+          delete nextBusy[edited.id];
+          translatingIds = nextBusy;
+        }
         if (headRefreshPending) liveEditedIds.add(edited.id);
         forgetQuoteRows([edited.id]);
         const source = next ?? messages;
@@ -6287,9 +6512,10 @@
     const job = startAccountJob(scope.slot);
     p2pBusy = true;
     try {
-      const offer = await createKeyOffer(scope.slot, scope.peerId);
+      const offer = await createKeyOffer(scope.slot, scope.peerId, false, false);
       if (!jobLive(job) || peerId !== scope.peerId || accountSlot !== scope.slot) return;
       await sendTextPayload(offer, null, null, undefined, { raw: true }, scope);
+      markOwnKeyOfferSent(scope.slot, scope.peerId);
       p2pMenuOpen = false;
       showToast("P2P-ключ отправлен собеседнику");
     } catch (err) {
@@ -7367,13 +7593,122 @@
           <button class="ghost sb-action danger-text" use:squish={{ dragPull: true, scale: 0.93 }} onclick={deleteSelected}><Icon name="delete" size={14} />Удалить</button>
         </div>
       {/if}
+      {#if searchOpen && !selecting}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+          class="chat-search-wrap"
+          onkeydown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              closeSearch(true);
+            }
+          }}
+        >
+          <div class="chat-search glass-surface" use:liquidGlass={{ radius: 20, tier: "bar" }}>
+            <span class="cs-lead" aria-hidden="true"><Icon name="search" size={15} /></span>
+            <input
+              bind:this={searchInput}
+              bind:value={searchQuery}
+              type="search"
+              placeholder={searchLabel}
+              aria-label={searchLabel}
+              spellcheck="false"
+              onfocus={() => {
+                if (searchResults.length > 0) searchResultsHidden = false;
+              }}
+              onkeydown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  closeSearch(true);
+                } else if (e.key === "Enter" && searchResults.length > 0) {
+                  e.preventDefault();
+                  jumpToSearchHit(e.shiftKey ? -1 : 1);
+                }
+              }}
+            />
+            <span class="cs-count">
+              {searchBusy
+                ? "…"
+                : searchResults.length > 0
+                  ? `${searchHitIndex + 1}/${searchResults.length}${searchTotal > searchResults.length ? ` (${searchTotal})` : ""}`
+                  : searchNextBeforeId !== null
+                    ? `0/${searchTotal}`
+                    : searchQuery.trim()
+                      ? "0"
+                      : ""}
+            </span>
+            <button
+              type="button"
+              class="cs-nav"
+              use:squish={{ dragPull: true, scale: 0.92 }}
+              onclick={() => jumpToSearchHit(-1)}
+              disabled={searchResults.length === 0}
+              aria-label="Предыдущее совпадение"
+              title="Предыдущее совпадение"
+            >
+              <Icon name="chevron-up" size={14} />
+            </button>
+            <button
+              type="button"
+              class="cs-nav"
+              use:squish={{ dragPull: true, scale: 0.92 }}
+              onclick={() => jumpToSearchHit(1)}
+              disabled={searchResults.length === 0}
+              aria-label="Следующее совпадение"
+              title="Следующее совпадение"
+            >
+              <Icon name="chevron-down" size={14} />
+            </button>
+            <button class="cs-x" onclick={() => closeSearch(true)} aria-label="Закрыть поиск"><Icon name="close" size={14} /></button>
+          </div>
+          {#if topicId !== null && onforumresult}
+            <button type="button" class="cs-scope glass-surface" aria-pressed={searchEveryTopic} onclick={() => (searchEveryTopic = !searchEveryTopic)}>
+              По всему форуму
+            </button>
+          {/if}
+          {#if (searchResults.length > 0 || searchNextBeforeId !== null) && !searchResultsHidden}
+            <div class="cs-results glass-panel" use:liquidGlass={{ radius: 18, tier: "panel" }}>
+              {#each searchResults as hit, idx (`${hit.message.peerId}:${hit.message.id}`)}
+                <button
+                  class="cs-hit"
+                  class:active={idx === searchHitIndex}
+                  onclick={() => {
+                    searchHitIndex = idx;
+                    searchInput?.focus();
+                    searchResultsHidden = true;
+                    revealSearchHit(hit);
+                  }}
+                >
+                  <span class="cs-who">{hit.message.outgoing ? "Вы" : sanitizeDisplayLabel(hit.message.senderName) || dialogTitle(dialog)}</span>
+                  <span class="cs-text">{snippet(hit.message)}</span>
+                  <span class="cs-date">{formatDay(hit.message.date)}</span>
+                </button>
+              {/each}
+              {#if searchNextBeforeId !== null}
+                <button
+                  type="button"
+                  class="cs-hit cs-load-more"
+                  disabled={searchLoadingMore}
+                  onclick={() => void loadMoreSearchResults()}
+                >
+                  {searchLoadingMore ? "Загрузка…" : "Загрузить ещё"}
+                </button>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
       <header
         class:glass-surface={prefs.chatHeaderStyle !== "capsule"}
         class:ios-capsule={prefs.chatHeaderStyle === "capsule"}
         class:header-scrolled={headerScrolled}
         class:header-collapsed={headerCollapsed}
         class:chat-enter={prefs.chatEnterAnim}
-        class:hidden={selecting}
+        class:hidden={selecting || searchOpen}
+        class:search-replacing={searchOpen && !selecting}
+        inert={selecting || searchOpen}
         use:liquidGlass={{ radius: 22, tier: "bar", disabled: prefs.chatHeaderStyle === "capsule" }}
       >
         {#if prefs.chatHeaderUnreadBadge && otherUnreadCount > 0}
@@ -7481,14 +7816,14 @@
           use:liquidGlass={{ radius: 22, tier: "capsule", disabled: prefs.chatHeaderStyle !== "capsule" }}
         >
           {#if onforum}
-            <button type="button" class="header-icon-btn" onclick={onforum} aria-label="Темы форума" title="Темы форума">
+            <button type="button" class="header-icon-btn header-secondary-action" onclick={onforum} aria-label="Темы форума" title="Темы форума">
               <Icon name="chat" size={18} />
             </button>
           {/if}
           {#if onclean && topicId === null}
             <button
               type="button"
-              class="header-icon-btn cleaner-icon-btn"
+              class="header-icon-btn cleaner-icon-btn header-secondary-action"
               use:squish={{ dragPull: true, scale: 0.9 }}
               onclick={() => onclean?.()}
               aria-label="Очистка сообщений"
@@ -7500,6 +7835,7 @@
           <button
             type="button"
             class="header-icon-btn"
+            class:header-secondary-action={!autoTranslateEnabled}
             class:active={autoTranslateEnabled}
             aria-pressed={autoTranslateEnabled}
             use:squish={{ dragPull: true, scale: 0.9 }}
@@ -7511,7 +7847,7 @@
           </button>
           <button
             type="button"
-            class="header-icon-btn"
+            class="header-icon-btn header-secondary-action"
             use:squish={{ dragPull: true, scale: 0.9 }}
             onclick={() => void revealMessage(topicId ?? 1)}
             aria-label={topicId === null ? "В начало чата" : "В начало темы"}
@@ -7522,86 +7858,20 @@
           <button class="header-icon-btn search-btn" bind:this={searchBtnEl} use:squish={{ dragPull: true, scale: 0.93 }} onclick={openSearch} aria-label={searchLabel}>
             <Icon name="search" size={20} strokeWidth={2} />
           </button>
+          <button
+            type="button"
+            class="header-more-btn"
+            use:squish={{ dragPull: true, scale: 0.93 }}
+            onclick={openHeaderMenu}
+            aria-haspopup="menu"
+            aria-label="Действия чата"
+            title="Действия чата"
+          >
+            <span class="more-glyph" aria-hidden="true">⋯</span>
+          </button>
         </div>
       </header>
     </div>
-
-    {#if searchOpen}
-      <div class="chat-search-wrap">
-        <div class="chat-search glass-surface" use:liquidGlass={{ radius: 20, tier: "bar" }}>
-          <span class="cs-lead" aria-hidden="true"><Icon name="search" size={15} /></span>
-          <input
-            bind:this={searchInput}
-            bind:value={searchQuery}
-            type="search"
-            placeholder={searchLabel}
-            aria-label={searchLabel}
-            spellcheck="false"
-            onfocus={() => {
-              if (searchResults.length > 0) searchResultsHidden = false;
-            }}
-            onkeydown={(e) => {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
-                closeSearch(true);
-              } else if (e.key === "Enter" && searchResults.length > 0) {
-                e.preventDefault();
-                jumpToSearchHit(e.shiftKey ? -1 : 1);
-              }
-            }}
-          />
-          <span class="cs-count">{searchBusy ? "…" : searchResults.length > 0 ? `${searchHitIndex + 1}/${searchResults.length}` : searchQuery.trim() ? "0" : ""}</span>
-          <button
-            type="button"
-            class="cs-nav"
-            use:squish={{ dragPull: true, scale: 0.92 }}
-            onclick={() => jumpToSearchHit(-1)}
-            disabled={searchResults.length === 0}
-            aria-label="Предыдущее совпадение"
-            title="Предыдущее совпадение"
-          >
-            <Icon name="chevron-up" size={14} />
-          </button>
-          <button
-            type="button"
-            class="cs-nav"
-            use:squish={{ dragPull: true, scale: 0.92 }}
-            onclick={() => jumpToSearchHit(1)}
-            disabled={searchResults.length === 0}
-            aria-label="Следующее совпадение"
-            title="Следующее совпадение"
-          >
-            <Icon name="chevron-down" size={14} />
-          </button>
-          <button class="cs-x" onclick={() => closeSearch(true)} aria-label="Закрыть поиск"><Icon name="close" size={14} /></button>
-        </div>
-        {#if topicId !== null && onforumresult}
-          <button type="button" class="cs-scope glass-surface" aria-pressed={searchEveryTopic} onclick={() => (searchEveryTopic = !searchEveryTopic)}>
-            По всему форуму
-          </button>
-        {/if}
-        {#if searchResults.length > 0 && !searchResultsHidden}
-          <div class="cs-results glass-panel" use:liquidGlass={{ radius: 18, tier: "panel" }}>
-            {#each searchResults as hit, idx (hit.message.id)}
-              <button
-                class="cs-hit"
-                class:active={idx === searchHitIndex}
-                onclick={() => {
-                  searchHitIndex = idx;
-                  searchResultsHidden = true;
-                  revealSearchHit(hit);
-                }}
-              >
-                <span class="cs-who">{hit.message.outgoing ? "Вы" : sanitizeDisplayLabel(hit.message.senderName) || dialogTitle(dialog)}</span>
-                <span class="cs-text">{snippet(hit.message)}</span>
-                <span class="cs-date">{formatDay(hit.message.date)}</span>
-              </button>
-            {/each}
-          </div>
-        {/if}
-      </div>
-    {/if}
 
     {#if (pinned || localPins.length > 0) && !pinnedHidden}
       <div class="pinned glass-surface" use:liquidGlass={{ radius: 18, tier: "bar" }}>
@@ -7623,7 +7893,7 @@
           use:squish={{ dragPull: true, scale: 0.93 }}
           onclick={() => void togglePinsDrawer()}
         >
-          Все{#if totalPinBadgeCount > 1}{` (${totalPinBadgeCount})`}{/if}
+          Все{#if totalPinBadgeCount !== null && totalPinBadgeCount > 1}{` (${totalPinBadgeCount})`}{/if}
         </button>
         <button
           class="pin-x"
@@ -7636,81 +7906,25 @@
         ><Icon name="close" size={14} /></button>
       </div>
       {#if pinsDrawerOpen}
-        <div class="pins-drawer glass-panel-static" role="region" aria-label="Закреплённые сообщения">
-          <div class="pins-drawer-head">
-            <span class="pins-drawer-title">Закреплённые сообщения ({mergedPins.length})</span>
-            {#if localPins.length > 0}
-              <button
-                type="button"
-                class="pins-clear-btn"
-                onclick={() => (confirmClearLocalPins = true)}
-              >
-                Очистить мои закрепы в этом чате
-              </button>
-            {/if}
-          </div>
-          {#if pinsDrawerLoading && mergedPins.length === 0}
-            <p class="pins-drawer-empty">Загрузка…</p>
-          {:else if mergedPins.length === 0}
-            <p class="pins-drawer-empty">Нет закреплённых сообщений</p>
-          {:else}
-            <div class="pins-drawer-list">
-              {#each mergedPins as entry (entry.messageId)}
-                {@const localPin = localPinById.get(entry.messageId)}
-                {@const serverMsg = serverPinById.get(entry.messageId)}
-                {@const msg = serverMsg ?? localPin?.message ?? byId.get(entry.messageId) ?? null}
-                <div class="pins-drawer-row">
-                  <button
-                    type="button"
-                    class="pins-drawer-jump"
-                    onclick={() => {
-                      pinsDrawerOpen = false;
-                      void revealMessage(entry.messageId, true);
-                    }}
-                  >
-                    <span class="pins-drawer-badges">
-                      {#if entry.local}<span class="pin-badge local">У себя</span>{/if}
-                      {#if entry.server === true}<span class="pin-badge server">Сервер</span>{/if}
-                    </span>
-                    <span class="pins-drawer-text">
-                      {msg ? snippet(msg) : "Сообщение недоступно"}
-                    </span>
-                  </button>
-                  <div class="pins-drawer-actions">
-                    {#if entry.local}
-                      <button
-                        type="button"
-                        class="pins-row-btn"
-                        onclick={() => void removeLocalPinById(entry.messageId)}
-                      >
-                        Открепить у себя
-                      </button>
-                    {/if}
-                    {#if entry.server === true && serverMsg}
-                      <button
-                        type="button"
-                        class="pins-row-btn"
-                        onclick={() => void pinMessage(serverMsg, false)}
-                      >
-                        Открепить у всех
-                      </button>
-                    {/if}
-                  </div>
-                </div>
-              {/each}
-            </div>
-            {#if !serverPinnedComplete}
-              <button
-                type="button"
-                class="pins-more-btn"
-                disabled={pinsDrawerLoadingMore}
-                onclick={() => void loadPinsDrawer(false)}
-              >
-                {pinsDrawerLoadingMore ? "Загрузка…" : "Загрузить ещё"}
-              </button>
-            {/if}
-          {/if}
-        </div>
+        <ChatPinsDrawer
+          {mergedPins}
+          localPinsCount={localPins.length}
+          {localPinById}
+          {serverPinById}
+          {byId}
+          loading={pinsDrawerLoading}
+          loadingMore={pinsDrawerLoadingMore}
+          {serverPinnedComplete}
+          snippetOf={snippet}
+          onclearlocal={() => (confirmClearLocalPins = true)}
+          onjump={(messageId) => {
+            pinsDrawerOpen = false;
+            void revealMessage(messageId, true);
+          }}
+          onunpinlocal={(messageId) => void removeLocalPinById(messageId)}
+          onunpinserver={(serverMsg) => void pinMessage(serverMsg, false)}
+          onloadmore={() => void loadPinsDrawer(false)}
+        />
       {/if}
     {/if}
 
@@ -8435,6 +8649,9 @@
                   messageId={file.id}
                   slot={accountSlot}
                   fileName={file.fileName}
+                  fileSize={file.fileSize}
+                  edited={file.edited}
+                  mediaPath={file.mediaPath}
                 />
               {/if}
               {/if}
@@ -8623,6 +8840,8 @@
       visible={timelineVisible}
       pinnedId={pinned?.id ?? null}
       localPinIds={localPinnedIds}
+      cumHeights={layout.cum}
+      totalHeight={layout.total}
       onscrub={scrubToItemIndex}
       onbottom={() => void scrollToBottom()}
     />
@@ -8634,57 +8853,21 @@
       <p class="error" role="alert">{error}</p>
     {/if}
 
-    {#if editing || replyTo}
-      {@const target = (editing ?? replyTo)!}
-      <div class="compose-bar glass-surface">
-        <span class="cb-accent" aria-hidden="true"></span>
-        <div class="cb-body">
-          <span class="cb-title">{editing ? "Редактирование" : `Ответ: ${senderOf(target)}`}</span>
-          <span class="cb-text">{snippet(target)}</span>
-        </div>
-        <button class="cb-x" onclick={cancelCompose} aria-label="Отменить"><Icon name="close" size={14} /></button>
-      </div>
-    {/if}
-
-    {#if outgoingQueue.length > 0}
-      <section class="outgoing-queue" aria-label="Очередь отправки">
-        {#each outgoingQueue as entry (entry.id)}
-          {@const status = entry.sending ? "Отправляется" : entry.error
-            ? describeError({ code: entry.error, message: entry.error }) : "Ожидает отправки"}
-          <div class="failed-job glass-surface" class:queue-error={entry.error !== null}>
-            <span class="failed-name" title={entry.label}>{entry.label}</span>
-            <span class="failed-error" role="status" title={status}>{status}</span>
-            <span class="outgoing-actions">
-              {#if entry.error}
-                <button class="ghost" disabled={queueAction !== null || entry.sending}
-                  onclick={() => void changeOutgoingQueue(entry, false)}>Повторить</button>
-              {/if}
-              <button class="ghost" aria-label="Отменить отправку" title="Отменить отправку"
-                disabled={queueAction !== null || entry.sending}
-                onclick={() => void changeOutgoingQueue(entry, true)}><Icon name="close" size={14} /></button>
-            </span>
-          </div>
-        {/each}
-      </section>
-    {/if}
-
-    {#each failedOutgoing as failure (failure.id)}
-      <div class="failed-job glass-surface" role="alert">
-        <span class="failed-name">Не отправлено: {outgoingLabel(failure.payload)}</span>
-        <span class="failed-error">{failure.error}</span>
-        <button class="ghost" disabled={retrying[failure.id]} onclick={() => retryOutgoing(failure)}>
-          {retrying[failure.id] ? "Повтор…" : "Повторить"}
-        </button>
-      </div>
-    {/each}
-
-    {#each uploads as upload (upload.token)}
-      <div class="upload glass-surface">
-        <span class="up-name">Отправка: {upload.name}</span>
-        <span class="up-bar"><span style:transform="scaleX({upload.size > 0 ? Math.min(1, upload.done / upload.size) : 0})"></span></span>
-        <span class="up-pct">{upload.size > 0 ? Math.min(100, Math.floor((upload.done / upload.size) * 100)) : 0}%</span>
-      </div>
-    {/each}
+    <ChatComposerBanner
+      {editing}
+      {replyTo}
+      {senderOf}
+      snippetOf={snippet}
+      oncancelcompose={cancelCompose}
+      {outgoingQueue}
+      {queueAction}
+      onqueueaction={(entry, cancel) => void changeOutgoingQueue(entry, cancel)}
+      {failedOutgoing}
+      {retrying}
+      {outgoingLabel}
+      onretryoutgoing={retryOutgoing}
+      {uploads}
+    />
 
     {#if undoSendJob}
       <UndoSendBar
@@ -8989,7 +9172,7 @@
           placeholder="Сообщение"
           maxlength="4096"
         ></textarea>
-        {#if draft.length > 0}
+        {#if draft.length >= 3500}
           <span
             class="composer-counter"
             class:near={draft.length >= 3500}
@@ -9265,218 +9448,28 @@
 {/if}
 
 {#if messageInfo}
-  {@const infoMsg = messageInfo.message}
-  <div
-    class="revisions"
-    role="dialog"
-    aria-modal="true"
-    aria-label="Информация о сообщении"
-    tabindex="-1"
-    onkeydown={(e) => trapChatModalTab(e, messageInfoBoxEl)}
-  >
-    <button
-      class="revisions-backdrop"
-      tabindex="-1"
-      aria-label="Закрыть"
-      onclick={() => {
-        closeMessageInfo();
-        const ret = chatModalInvoker;
-        chatModalInvoker = null;
-        if (ret?.isConnected) void tick().then(() => ret.focus());
-      }}
-    ></button>
-    <div
-      class="revisions-box glass-panel-static"
-      tabindex="-1"
-      bind:this={messageInfoBoxEl}
-      use:floatingWindow={{ key: "message-info", minWidth: 340, minHeight: 280 }}
-    >
-      <header class="revisions-head" data-window-drag>
-        <h2>Информация</h2>
-        <button
-          type="button"
-          class="sheet-close-btn"
-          aria-label="Закрыть"
-          onclick={() => {
-            closeMessageInfo();
-            const ret = chatModalInvoker;
-            chatModalInvoker = null;
-            if (ret?.isConnected) void tick().then(() => ret.focus());
-          }}
-        >
-          <Icon name="close" size={16} />
-        </button>
-      </header>
-      <div class="msg-info">
-        <div class="msg-info-row">
-          <span>Отправитель</span>
-          <button
-            type="button"
-            class="msg-info-copy"
-            title="Нажмите, чтобы скопировать"
-            onclick={(e) => void copyToClipboard(infoMsg.senderName || (infoMsg.outgoing ? "Вы" : "—"), "Отправитель скопирован", { x: e.clientX, y: e.clientY })}
-          ><b>{sanitizeDisplayLabel(infoMsg.senderName) || (infoMsg.outgoing ? "Вы" : "—")}</b></button>
-        </div>
-        <div class="msg-info-row"><span>Отправлено</span><b>{formatDay(infoMsg.date)} · {formatTime(infoMsg.date)}</b></div>
-        <div class="msg-info-row"><span>Изменено</span><b>{infoMsg.edited ? "да" : "нет"}</b></div>
-        <div class="msg-info-row">
-          <span>ID</span>
-          <button
-            type="button"
-            class="msg-info-copy"
-            title="Нажмите, чтобы скопировать ID"
-            onclick={(e) => void copyToClipboard(String(infoMsg.id), "ID скопирован", { x: e.clientX, y: e.clientY })}
-          ><b>{infoMsg.id}</b></button>
-        </div>
-        <div class="msg-info-row"><span>Тип</span><b>{kindLabel(infoMsg.kind) ?? "Текст"}</b></div>
-        {#if infoMsg.fwdName}
-          <div class="msg-info-row"><span>Переслано от</span><b>{sanitizeDisplayLabel(infoMsg.fwdName)}</b></div>
-        {/if}
-        {#if infoMsg.fwdDate && infoMsg.fwdDate > 0}
-          <div class="msg-info-row"><span>Дата оригинала</span><b>{formatDay(infoMsg.fwdDate)} · {formatTime(infoMsg.fwdDate)}</b></div>
-        {/if}
-        {#if infoMsg.forwards && infoMsg.forwards > 0}
-          <div class="msg-info-row"><span>Пересылки</span><b>{formatCount(infoMsg.forwards)}</b></div>
-        {/if}
-        {#if infoMsg.deletedAt && infoMsg.deletedAt > 0}
-          <div class="msg-info-row"><span>{DELETED_AT_LABEL}</span><b>{formatDay(infoMsg.deletedAt)} · {formatTime(infoMsg.deletedAt)}</b></div>
-        {/if}
-        {#if infoMsg.poll}
-          <div class="msg-info-row">
-            <span>Опрос</span>
-            <b>{infoMsg.poll.quiz ? "Викторина" : "Опрос"}{infoMsg.poll.closed ? " · завершён" : ""} · вариантов: {infoMsg.poll.answers.length} · голосов: {formatCount(infoMsg.poll.totalVoters)}</b>
-          </div>
-        {/if}
-        {#if infoMsg.outgoing && dialog.kind === "user"}
-          <div class="msg-info-row">
-            <span>Статус прочтения</span>
-            <b>
-              {#if messageInfo.readAt != null}
-                Прочитано {formatDay(messageInfo.readAt)} · {formatTime(messageInfo.readAt)}
-              {:else if infoMsg.id <= Math.max(dialog.readOutbox, readBox)}
-                Прочитано
-              {:else if messageInfo.lastSeen?.kind === "online"}
-                Не прочитано (сейчас в сети)
-              {:else if messageInfo.lastSeen && messageInfo.lastSeen.at > infoMsg.date}
-                Не прочитано (хотя был(а) в сети в {formatTime(messageInfo.lastSeen.at)})
-              {:else}
-                Не прочитано
-              {/if}
-            </b>
-          </div>
-        {/if}
-        {#if messageInfo.loadingExtra}
-          <div class="msg-info-loading">Загрузка сведений…</div>
-        {/if}
-        {#if infoMsg.fileName || infoMsg.imageW > 0 || infoMsg.fileSize > 0 || infoMsg.duration > 0 || infoMsg.mediaPath}
-          <div class="msg-info-section">
-            <div class="msg-info-title">Медиа</div>
-            {#if infoMsg.fileName}
-              <div class="msg-info-row">
-                <span>Файл</span>
-                <button
-                  type="button"
-                  class="msg-info-copy"
-                  title="Нажмите, чтобы скопировать имя файла"
-                  onclick={(e) => void copyToClipboard(infoMsg.fileName, "Имя файла скопировано", { x: e.clientX, y: e.clientY })}
-                ><b>{infoMsg.fileName}</b></button>
-              </div>
-            {/if}
-            {#if infoMsg.imageW > 0 && infoMsg.imageH > 0}
-              <div class="msg-info-row"><span>Разрешение</span><b>{infoMsg.imageW} × {infoMsg.imageH}</b></div>
-            {/if}
-            {#if infoMsg.fileSize > 0}
-              <div class="msg-info-row"><span>Размер</span><b>{formatFileSize(infoMsg.fileSize)}</b></div>
-            {/if}
-            {#if infoMsg.duration > 0}
-              <div class="msg-info-row"><span>Длительность</span><b>{formatDuration(infoMsg.duration)}</b></div>
-            {/if}
-            {#if infoMsg.mediaPath}
-              <div class="msg-info-row">
-                <span>Сохранено локально</span>
-                <button
-                  type="button"
-                  class="msg-info-copy"
-                  title="Нажмите, чтобы скопировать путь"
-                  onclick={(e) => {
-                    if (infoMsg.mediaPath) {
-                      void copyToClipboard(infoMsg.mediaPath, "Путь скопирован", { x: e.clientX, y: e.clientY });
-                    }
-                  }}
-                ><b>{infoMsg.mediaPath}</b></button>
-              </div>
-            {/if}
-          </div>
-        {/if}
-        {#if infoMsg.outgoing && dialog.kind === "group" && messageInfo.participants.length > 0}
-          <div class="msg-info-section">
-            <div class="msg-info-title">Прочитали ({messageInfo.participants.length})</div>
-            {#each messageInfo.participants as p (p.userId)}
-              <div class="msg-info-item">
-                <span class="msg-info-item-main">
-                  <Avatar peerId={p.userId} photoId={p.photoId} title={p.name} size={20} />
-                  <span>{p.name}</span>
-                </span>
-                <span class="msg-info-item-time">{formatDay(p.date)} · {formatTime(p.date)}</span>
-              </div>
-            {/each}
-          </div>
-        {/if}
-        {#if messageInfo.reactions.length > 0}
-          <div class="msg-info-section">
-            <div class="msg-info-title">Реакции ({messageInfo.reactions.length})</div>
-            {#each messageInfo.reactions as r (`${r.peerId}:${r.emoji}:${r.date}`)}
-              <div class="msg-info-item">
-                <span class="msg-info-item-main">
-                  <span>{#if r.emoji}{r.emoji}{:else}<Icon name="sparkle" size={14} />{/if}</span>
-                  <span>{r.name || peerProfile(r.peerId).title}</span>
-                </span>
-                <span class="msg-info-item-time">{formatTime(r.date)}</span>
-              </div>
-            {/each}
-          </div>
-        {/if}
-        <div class="msg-info-section">
-          <div class="msg-info-actions">
-            <button
-              type="button"
-              class="ghost"
-              aria-expanded={messageInfo.techOpen}
-              onclick={() => void toggleTechDetails()}
-            >
-              Технические данные
-            </button>
-            <button
-              type="button"
-              class="ghost"
-              disabled={messageInfo.exportBusy}
-              onclick={(e) => void copyMessageInfoJson(e)}
-            >
-              {messageInfo.exportBusy ? "Экспорт…" : "Скопировать JSON"}
-            </button>
-          </div>
-          {#if messageInfo.techOpen}
-            <div class="tech-details-box">
-              {#if messageInfo.techLoading}
-                <p class="revisions-note">Загрузка…</p>
-              {:else if messageInfo.techError}
-                <p class="revisions-note">{messageInfo.techError}</p>
-              {:else if messageInfo.techDetails}
-                {@const techRows = formatTechnicalDetailRows(messageInfo.techDetails)}
-                {#if techRows.length === 0}
-                  <p class="revisions-note">Нет дополнительных технических данных</p>
-                {:else}
-                  {#each techRows as row (row.label)}
-                    <div class="msg-info-row"><span>{row.label}</span><b>{row.value}</b></div>
-                  {/each}
-                {/if}
-              {/if}
-            </div>
-          {/if}
-        </div>
-      </div>
-    </div>
-  </div>
+  <MessageInfoModal
+    info={messageInfo}
+    {peerId}
+    dialogKind={dialog.kind}
+    readOutboxMax={Math.max(dialog.readOutbox, readBox)}
+    deletedAtLabel={DELETED_AT_LABEL}
+    resolvePeerTitle={(id) => peerProfile(id).title}
+    bind:boxEl={messageInfoBoxEl}
+    onclose={() => {
+      closeMessageInfo();
+      const ret = chatModalInvoker;
+      chatModalInvoker = null;
+      if (ret?.isConnected) void tick().then(() => ret.focus());
+    }}
+    oncopy={(text, toast, event) => {
+      const anchor = event && (event.clientX > 0 || event.clientY > 0) ? { x: event.clientX, y: event.clientY } : undefined;
+      void copyToClipboard(text, toast, anchor);
+    }}
+    onloadmorereactions={() => void loadMoreMessageReactions()}
+    ontoggletech={() => void toggleTechDetails()}
+    oncopyjson={(e) => void copyMessageInfoJson(e)}
+  />
 {/if}
 
 {#if linkModal}
@@ -9629,21 +9622,34 @@
   {@const CommentsPanel = CommentsPanelLazy.current}
   <CommentsPanel
     {post}
+    hideBlockedMessages={Boolean(appSettings?.hideBlockedMessages)}
+    hideBlockedReplies={Boolean(appSettings?.hideBlockedReplies)}
+    blockedPeers={blockedPeersFor(threadSlot)}
     loadThread={async () => {
       const info = await api.getDiscussionMessage(threadPeer, post.id, threadSlot);
       if (destroyed || accountSlot !== threadSlot || peerId !== threadPeer) {
         throw new Error("Чат переключён");
       }
-      const replies = await api.getReplies(info.discussionPeerId, info.topMsgId, null, 30, threadSlot);
+      const page = await api.getReplies(info.discussionPeerId, info.topMsgId, null, 30, threadSlot);
+      if (destroyed || accountSlot !== threadSlot || peerId !== threadPeer) {
+        throw new Error("Чат переключён");
+      }
       return {
         discussionPeerId: info.discussionPeerId,
         topMsgId: info.topMsgId,
-        replies,
-        hasMore: replies.length >= 30,
+        rows: page.rows,
+        total: page.total,
+        nextOffsetId: page.nextOffsetId,
+        hasMore: page.hasMore,
       };
     }}
-    loadMore={(discussionPeerId, topMsgId, beforeId) =>
-      api.getReplies(discussionPeerId, topMsgId, beforeId, 30, threadSlot)}
+    loadMore={async (discussionPeerId, topMsgId, beforeId) => {
+      const page = await api.getReplies(discussionPeerId, topMsgId, beforeId, 30, threadSlot);
+      if (destroyed || accountSlot !== threadSlot || peerId !== threadPeer) {
+        throw new Error("Чат переключён");
+      }
+      return page;
+    }}
     sendComment={async (discussionPeerId, topMsgId, text, replyToId) => {
       const cleaned = cleanOutgoingText(text);
       const sent = await api.sendMessage(discussionPeerId, cleaned, replyToId ?? topMsgId, threadSlot);
@@ -9948,10 +9954,9 @@
 
   .chat-top-chrome > .chat-header-slot,
   .chat-top-chrome > .pinned,
-  .chat-top-chrome > .pins-drawer,
+  .chat-top-chrome > :global(.pins-drawer),
   .chat-top-chrome > .reveal-state,
-  .chat-top-chrome > .audio-mini-player,
-  .chat-search-wrap {
+  .chat-top-chrome > .audio-mini-player {
     pointer-events: auto;
     width: 100%;
     max-width: 820px;
@@ -9959,6 +9964,25 @@
 
   .chat-header-slot {
     position: relative;
+  }
+
+  .chat-header-slot > .chat-search-wrap {
+    position: relative;
+    pointer-events: auto;
+    width: 100%;
+    max-width: 820px;
+    margin-inline: auto;
+  }
+
+  .chat-header-slot > header {
+    container-type: inline-size;
+    container-name: chat-header;
+  }
+
+  @container chat-header (max-width: 820px) {
+    .header-secondary-action {
+      display: none;
+    }
   }
 
   .audio-mini-player {
@@ -10121,6 +10145,13 @@
     cursor: pointer;
   }
 
+  .amp-seek:focus-visible {
+    opacity: 1;
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 999px;
+  }
+
   .amp-speed {
     flex: none;
     padding: 2px 7px;
@@ -10152,6 +10183,10 @@
     transform: translateY(-4px) scale(0.985);
     pointer-events: none;
     visibility: hidden;
+  }
+
+  header.hidden.search-replacing {
+    display: none;
   }
 
   .select-bar {
@@ -10196,19 +10231,7 @@
   }
 
   .sb-x:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
-    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-    color: var(--accent);
-  }
-
-  :global(:root[data-theme="light"]) .sb-x:hover {
-    background: rgb(255 255 255 / 86%);
-    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
-    color: var(--accent);
+    background: var(--hover-quiet, color-mix(in srgb, var(--text) 7%, transparent));
   }
 
   .sb-count {
@@ -10232,27 +10255,30 @@
     color: var(--danger);
   }
 
-  .message.deleted,
+  .message.deleted {
+    box-shadow: inset 3px 0 0 color-mix(in srgb, var(--danger) 70%, transparent);
+  }
+
   .sticker.deleted,
   .service.deleted {
-    opacity: 0.5;
+    opacity: 0.72;
   }
 
   .deleted-chip {
     display: inline-flex;
     align-items: center;
     margin-right: 5px;
-    color: var(--text-dim);
+    color: var(--danger);
     vertical-align: -2px;
   }
 
   /* TTL chip: tinted accent so it reads differently from the grey "удалено". */
   .ephemeral-chip {
     margin-right: 5px;
-    padding: 1px 4px;
+    padding: 1px 5px;
     border-radius: 4px;
-    font-size: calc(10px * var(--text-scale, var(--scale, 1)));
-    line-height: 1;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.1;
     background: var(--accent);
     color: var(--accent-text);
   }
@@ -10328,8 +10354,8 @@
   .chat.peer-tinted .audio-mini-player.glass-surface {
     background-color: color-mix(
       in srgb,
-      var(--peer-tint) 11%,
-      rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.30))
+      var(--peer-tint, var(--accent)) 11%,
+      rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.36))
     );
   }
 
@@ -10340,7 +10366,7 @@
   :global(:root[data-theme="light"]) .chat.peer-tinted .audio-mini-player.glass-surface {
     background-color: color-mix(
       in srgb,
-      var(--peer-tint) 14%,
+      var(--peer-tint, var(--accent)) 14%,
       rgb(var(--glass-rgb, 255 255 255) / var(--glass-surface-alpha, 0.62))
     );
   }
@@ -10456,18 +10482,7 @@
   header.ios-capsule.header-scrolled .header-peer-slot,
   header.ios-capsule.header-scrolled .header-actions-slot,
   header.ios-capsule.header-scrolled .header-unread-pill {
-    box-shadow:
-      0 8px 20px -10px rgb(0 0 0 / 28%),
-      inset 0 1px 0 rgb(255 255 255 / 16%);
-  }
-
-  :global(:root[data-theme="light"]) header:not(.ios-capsule).header-scrolled,
-  :global(:root[data-theme="light"]) header.ios-capsule.header-scrolled .header-peer-slot,
-  :global(:root[data-theme="light"]) header.ios-capsule.header-scrolled .header-actions-slot,
-  :global(:root[data-theme="light"]) header.ios-capsule.header-scrolled .header-unread-pill {
-    box-shadow:
-      0 6px 18px -10px rgb(15 23 42 / 14%),
-      inset 0 1px 0 rgb(255 255 255 / 92%);
+    border-color: color-mix(in srgb, var(--text) 12%, transparent);
   }
 
   .peer-heading {
@@ -10665,7 +10680,7 @@
 
   @keyframes date-pop-in {
     from {
-      opacity: 1;
+      opacity: 0;
       transform: translateX(-50%) translateY(-4px) scale(0.97);
     }
     to {
@@ -11301,42 +11316,83 @@
     align-items: center;
     gap: 8px;
     padding: 6px 10px;
-    border: 1px solid rgb(255 255 255 / 12%);
-    border-radius: 10px;
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 74%, rgb(10 14 22 / 66%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    border: none;
+    border-left: 3px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    border-radius: 6px 10px 10px 6px;
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    box-shadow: none;
     color: var(--text);
     font-weight: 500;
     text-align: left;
     overflow-wrap: anywhere;
-    transition: background 140ms ease, border-color 140ms ease;
+    transition: background-color 140ms ease, border-left-color 140ms ease;
+  }
+
+  .poll-answer:not(.static):hover {
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    border-left-color: color-mix(in srgb, var(--accent) 65%, transparent);
   }
 
   :global(:root[data-theme="light"]) .poll-answer:not(.static) {
-    background: rgb(255 255 255 / 76%);
-    border-color: rgb(15 23 42 / 12%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+    background: color-mix(in srgb, var(--text) 6%, transparent);
+    border-left-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+
+  :global(:root[data-theme="light"]) .poll-answer:not(.static):hover {
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    border-left-color: color-mix(in srgb, var(--accent) 72%, transparent);
+  }
+
+  .message.out .poll-answer:not(.static) {
+    border-left-color: color-mix(in srgb, var(--bubble-out-text, #fff) 55%, transparent);
+    background: color-mix(in srgb, var(--bubble-out-text, #fff) 10%, transparent);
+    color: var(--bubble-out-text, #fff);
+  }
+
+  .message.out .poll-answer:not(.static):hover {
+    background: color-mix(in srgb, var(--bubble-out-text, #fff) 16%, transparent);
+    border-left-color: var(--bubble-out-text, #fff);
+  }
+
+  :global(:root[data-theme="light"]) .message.out .poll-answer:not(.static) {
+    border-left-color: rgb(7 28 48 / 65%);
+    background: rgb(255 255 255 / 22%);
+    color: #071c30;
+  }
+
+  :global(:root[data-theme="light"]) .message.out .poll-answer:not(.static):hover {
+    background: rgb(255 255 255 / 32%);
+    border-left-color: #071c30;
   }
 
   .poll-answer.picked {
     outline: 2px solid var(--accent);
+    border-left-color: var(--accent);
+  }
+
+  .message.out .poll-answer.picked {
+    outline-color: var(--bubble-out-text, #fff);
+    border-left-color: var(--bubble-out-text, #fff);
+  }
+
+  :global(:root[data-theme="light"]) .message.out .poll-answer.picked {
+    outline-color: #071c30;
+    border-left-color: #071c30;
   }
 
   .poll-answer.static {
     padding: 0;
-    border-color: transparent;
+    border: none;
     background: transparent;
     box-shadow: none;
     font-weight: 400;
   }
 
   .poll-answer.static.picked {
-    padding: 5px 9px;
+    padding: 5px 9px 5px 7px;
     color: var(--accent);
     background: color-mix(in srgb, var(--accent) 14%, transparent);
-    border-color: color-mix(in srgb, var(--accent) 44%, transparent);
+    border-left: 3px solid color-mix(in srgb, var(--accent) 55%, transparent);
     font-weight: 600;
   }
 
@@ -11660,6 +11716,12 @@
     opacity: 0;
     cursor: pointer;
   }
+  .voice-seek:focus-visible {
+    opacity: 1;
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
   .voice-time {
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
@@ -11707,12 +11769,37 @@
     overflow: hidden;
     margin: 6px 0 2px;
     padding: 6px 10px;
-    border: 1px solid color-mix(in srgb, var(--link) 32%, var(--border));
-    border-radius: 10px;
+    border: none;
+    border-left: 3px solid var(--link);
+    border-radius: 6px 10px 10px 6px;
     background: color-mix(in srgb, var(--link) 7%, transparent);
     color: var(--text);
     font-weight: 400;
     text-align: left;
+  }
+
+  .message.out .web {
+    border-left-color: color-mix(in srgb, var(--bubble-out-text, #fff) 65%, transparent);
+    background: color-mix(in srgb, var(--bubble-out-text, #fff) 10%, transparent);
+    color: var(--bubble-out-text, #fff);
+  }
+
+  .message.out .web-site,
+  .message.out .web-title,
+  .message.out .web-desc {
+    color: var(--bubble-out-text, #fff);
+  }
+
+  :global(:root[data-theme="light"]) .message.out .web {
+    border-left-color: rgb(7 28 48 / 72%);
+    background: rgb(255 255 255 / 22%);
+    color: #071c30;
+  }
+
+  :global(:root[data-theme="light"]) .message.out .web-site,
+  :global(:root[data-theme="light"]) .message.out .web-title,
+  :global(:root[data-theme="light"]) .message.out .web-desc {
+    color: #071c30;
   }
 
   .web-site {
@@ -11843,7 +11930,7 @@
 
   .reaction {
     position: relative;
-    border: none;
+    border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
     color: inherit;
     font-family: inherit;
     cursor: pointer;
@@ -11858,6 +11945,16 @@
     line-height: 1;
     user-select: none;
     transition: transform 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)), background-color 150ms ease;
+  }
+
+  :global(:root[data-theme="light"]) .reaction {
+    background: rgb(15 23 42 / 7%);
+    border-color: rgb(15 23 42 / 12%);
+  }
+
+  :global(:root[data-theme="light"]) .message.out .reaction:not(.mine) {
+    background: rgb(255 255 255 / 22%);
+    border-color: rgb(255 255 255 / 34%);
   }
 
   .reaction:not(:disabled):hover {
@@ -12156,8 +12253,8 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    font-size: calc(9.5px * var(--text-scale, var(--scale, 1)));
-    opacity: 0.82;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    opacity: 0.9;
     color: inherit;
   }
 
@@ -12247,7 +12344,7 @@
 
   .to-reactions {
     position: absolute;
-    right: 20px;
+    right: 18px;
     bottom: calc(14px + var(--chat-bottom-inset, 0px));
     width: 44px;
     height: 44px;
@@ -12260,21 +12357,21 @@
     background: var(--glass-bg-elevated);
     color: var(--text);
     overflow: visible;
-    z-index: 6;
+    z-index: 9;
     cursor: pointer;
     animation: orb-pop-in 240ms cubic-bezier(0.22, 1.38, 0.36, 1) both;
   }
 
   .to-reactions.with-bottom {
-    bottom: calc(72px + var(--chat-bottom-inset, 0px));
+    bottom: calc(66px + var(--chat-bottom-inset, 0px));
   }
 
   .to-bottom {
     position: absolute;
     right: 18px;
     bottom: calc(14px + var(--chat-bottom-inset, 0px));
-    width: 48px;
-    height: 48px;
+    width: 44px;
+    height: 44px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -12284,7 +12381,7 @@
     background: transparent;
     color: var(--text);
     overflow: visible;
-    z-index: 6;
+    z-index: 9;
     animation: orb-pop-in 240ms cubic-bezier(0.22, 1.38, 0.36, 1) both;
   }
 
@@ -12366,8 +12463,9 @@
     min-width: 0;
     overflow: hidden;
     padding: 5px 10px;
-    border: 1px solid rgb(255 255 255 / 10%);
-    border-radius: 10px;
+    border: none;
+    border-left: 3px solid var(--accent);
+    border-radius: 6px 10px 10px 6px;
     background: rgb(255 255 255 / 6%);
     color: inherit;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
@@ -12377,18 +12475,18 @@
   }
 
   .message.out .quote {
-    border-color: rgb(255 255 255 / 18%);
+    border-left-color: rgb(255 255 255 / 65%);
     background: rgb(255 255 255 / 10%);
   }
 
   :global(:root[data-theme="light"]) .quote {
-    border-color: rgb(0 0 0 / 8%);
+    border-left-color: var(--accent);
     background: rgb(0 0 0 / 4%);
   }
 
   :global(:root[data-theme="light"]) .message.out .quote {
-    border-color: rgb(255 255 255 / 26%);
-    background: rgb(255 255 255 / 16%);
+    border-left-color: rgb(7 28 48 / 72%);
+    background: rgb(255 255 255 / 18%);
   }
 
   .q-name {
@@ -12489,10 +12587,10 @@
   }
 
   .chat-bottom-chrome > .error,
-  .chat-bottom-chrome > .compose-bar,
-  .chat-bottom-chrome > .failed-job,
-  .chat-bottom-chrome > .outgoing-queue,
-  .chat-bottom-chrome > .upload,
+  .chat-bottom-chrome > :global(.compose-bar),
+  .chat-bottom-chrome > :global(.failed-job),
+  .chat-bottom-chrome > :global(.outgoing-queue),
+  .chat-bottom-chrome > :global(.upload),
   .chat-bottom-chrome > .mention-suggest,
   .chat-bottom-chrome > .local-channel-bar,
   .chat-bottom-chrome > :global(.private-overlays),
@@ -12508,7 +12606,7 @@
     pointer-events: auto;
     display: inline-flex;
     align-items: center;
-    gap: 2px;
+    gap: 4px;
     padding: 4px 6px;
     border-radius: 14px;
     background: var(--glass-bg-elevated);
@@ -12523,8 +12621,8 @@
   }
 
   .fb-btn {
-    width: 30px;
-    height: 28px;
+    width: 32px;
+    height: 32px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -12538,19 +12636,7 @@
   }
 
   .fb-btn:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
-    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-    color: var(--accent);
-  }
-
-  :global(:root[data-theme="light"]) .fb-btn:hover {
-    background: rgb(255 255 255 / 86%);
-    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
-    color: var(--accent);
+    background: var(--hover-quiet, color-mix(in srgb, var(--text) 7%, transparent));
   }
 
   .mention-suggest {
@@ -12580,100 +12666,6 @@
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
-  .compose-bar {
-    flex: none;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 10px 8px 12px;
-    border-radius: 18px;
-    animation: bar-slide-up 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
-  }
-
-  @keyframes bar-slide-up {
-    from {
-      opacity: 0;
-      transform: translateY(8px) scale(0.98);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
-  }
-
-  .cb-accent {
-    width: 3px;
-    align-self: stretch;
-    min-height: 28px;
-    border-radius: 999px;
-    background: var(--accent);
-    flex: none;
-  }
-
-  .cb-body {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    padding: 1px 0;
-    border: none;
-    border-radius: 0;
-    background: transparent;
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    line-height: 1.35;
-  }
-
-  .cb-title {
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    unicode-bidi: isolate;
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .cb-text {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    unicode-bidi: isolate;
-    color: var(--text-dim);
-  }
-
-  .cb-x {
-    flex: none;
-    width: 32px;
-    height: 32px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0;
-    border: 1px solid transparent;
-    border-radius: 50%;
-    background: transparent;
-    color: var(--text-dim);
-    font-weight: 400;
-    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
-  }
-
-  .cb-x:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
-    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-    color: var(--accent);
-  }
-
-  :global(:root[data-theme="light"]) .cb-x:hover {
-    background: rgb(255 255 255 / 86%);
-    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
-    color: var(--accent);
-  }
-
   footer.has-bar {
     border-top: none;
   }
@@ -12701,7 +12693,8 @@
 
   .header-icon-btn,
   .cleaner-icon-btn,
-  .search-btn {
+  .search-btn,
+  .header-more-btn {
     flex: none;
     width: 34px;
     height: 34px;
@@ -12723,22 +12716,29 @@
 
   .header-icon-btn:hover,
   .cleaner-icon-btn:hover,
-  .search-btn:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
-    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-    color: var(--accent);
+  .search-btn:hover,
+  .header-more-btn:hover {
+    background: var(--hover-quiet, color-mix(in srgb, var(--text) 7%, transparent));
   }
 
-  :global(:root[data-theme="light"]) .header-icon-btn:hover,
-  :global(:root[data-theme="light"]) .cleaner-icon-btn:hover,
-  :global(:root[data-theme="light"]) .search-btn:hover {
-    background: rgb(255 255 255 / 86%);
-    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
-    color: var(--accent);
+  .more-glyph {
+    font-size: 19px;
+    line-height: 1;
+    transform: translateY(-1px);
+  }
+
+  .sb-x:focus-visible,
+  .fb-btn:focus-visible,
+  .header-icon-btn:focus-visible,
+  .cleaner-icon-btn:focus-visible,
+  .search-btn:focus-visible,
+  .header-more-btn:focus-visible,
+  .cs-nav:focus-visible,
+  .cs-x:focus-visible,
+  .pin-x:focus-visible,
+  .attach:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .chat-search-wrap {
@@ -12796,9 +12796,9 @@
   }
 
   .cs-scope {
-    align-self: flex-start;
+    align-self: center;
     padding: 5px 10px;
-    border-radius: var(--radius-control, 12px);
+    border-radius: var(--radius-control, 10px);
     color: var(--text-dim);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
@@ -12838,20 +12838,7 @@
 
   .cs-nav:not(:disabled):hover,
   .cs-x:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
-    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-    color: var(--accent);
-  }
-
-  :global(:root[data-theme="light"]) .cs-nav:not(:disabled):hover,
-  :global(:root[data-theme="light"]) .cs-x:hover {
-    background: rgb(255 255 255 / 86%);
-    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
-    color: var(--accent);
+    background: var(--hover-quiet, color-mix(in srgb, var(--text) 7%, transparent));
   }
 
   .cs-results {
@@ -13057,173 +13044,16 @@
     color: var(--accent);
   }
 
-  .pins-drawer {
-    position: relative;
-    z-index: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    max-height: min(320px, calc(100dvh - 190px));
-    overflow-y: auto;
-    padding: 10px 12px;
-    border-radius: 16px;
-    animation: modal-sheet-in 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
-  }
-
-  .pins-drawer-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .pins-drawer-title {
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
-    color: var(--text-dim);
-  }
-
-  .pins-clear-btn {
-    padding: 3px 9px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--danger, #e5484d) 14%, transparent);
-    color: var(--danger, #e5484d);
-    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 500;
-  }
-
-  .pins-drawer-empty {
-    margin: 4px 0;
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    color: var(--text-dim);
-  }
-
-  .pins-drawer-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .pins-drawer-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 8px;
-    border: 1px solid rgb(255 255 255 / 10%);
-    border-radius: 10px;
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-raised) 76%, rgb(12 16 24 / 68%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
-  }
-
-  :global(:root[data-theme="light"]) .pins-drawer-row {
-    background: rgb(255 255 255 / 72%);
-    border-color: rgb(15 23 42 / 10%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
-  }
-
-  .pins-drawer-jump {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 3px;
-    padding: 0;
-    background: transparent;
-    color: var(--text);
-    text-align: left;
-  }
-
-  .pins-drawer-badges {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .pin-badge {
-    padding: 1px 6px;
-    border-radius: 999px;
-    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
-  }
-
-  .pin-badge.local {
-    background: color-mix(in srgb, var(--accent) 20%, transparent);
-    color: var(--accent);
-  }
-
-  .pin-badge.server {
-    background: color-mix(in srgb, currentColor 10%, transparent);
-    color: var(--text-dim);
-  }
-
-  .pins-drawer-text {
-    width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    unicode-bidi: isolate;
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-  }
-
-  .pins-drawer-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex: none;
-  }
-
-  .pins-row-btn,
-  .pins-more-btn {
-    padding: 4px 9px;
-    border: 1px solid rgb(255 255 255 / 12%);
-    border-radius: var(--radius-control, 12px);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
-    color: var(--text-dim);
-    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
-    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
-  }
-
-  .pins-row-btn:hover,
-  .pins-more-btn:hover:not(:disabled) {
-    color: var(--text);
-    border-color: rgb(255 255 255 / 20%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
-  }
-
-  :global(:root[data-theme="light"]) .pins-row-btn,
-  :global(:root[data-theme="light"]) .pins-more-btn {
-    background: rgb(255 255 255 / 76%);
-    border-color: rgb(15 23 42 / 12%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
-  }
-
-  :global(:root[data-theme="light"]) .pins-row-btn:hover,
-  :global(:root[data-theme="light"]) .pins-more-btn:hover:not(:disabled) {
-    color: var(--text);
-    background: rgb(255 255 255 / 94%);
-    border-color: rgb(15 23 42 / 18%);
-  }
-
   .spam-confirm-backdrop {
     position: fixed;
     inset: 0;
-    z-index: var(--z-confirm, 55);
+    z-index: var(--z-confirm, 79);
     background: transparent;
   }
 
   .spam-confirm-pop {
     position: fixed;
-    z-index: calc(var(--z-confirm, 55) + 1);
+    z-index: calc(var(--z-confirm, 79) + 1);
     width: 248px;
     padding: 12px 14px;
     border-radius: 16px;
@@ -13310,25 +13140,13 @@
   }
 
   .pin-x:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
-    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-    color: var(--accent);
-  }
-
-  :global(:root[data-theme="light"]) .pin-x:hover {
-    background: rgb(255 255 255 / 86%);
-    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
-    color: var(--accent);
+    background: var(--hover-quiet, color-mix(in srgb, var(--text) 7%, transparent));
   }
 
   .dropzone {
     position: absolute;
     inset: 8px;
-    z-index: 20;
+    z-index: calc(var(--z-popover, 20) + 2);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -13346,126 +13164,10 @@
     font-weight: 600;
   }
 
-  .failed-job {
-    flex: none;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 12px;
-    border-radius: 16px;
-    color: var(--danger);
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
-  }
-
-  .failed-name {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    unicode-bidi: isolate;
-    color: var(--text);
-  }
-
-  .failed-error {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .failed-job .ghost {
-    flex: none;
-    color: var(--text);
-  }
-
-  .outgoing-queue {
-    container-type: inline-size;
-    display: grid;
-    gap: 4px;
-    max-height: min(172px, 30vh);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-  }
-
-  .outgoing-queue .failed-job {
-    display: grid;
-    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto;
-    gap: 8px;
-    color: var(--muted);
-  }
-
-  .outgoing-queue .failed-error {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .outgoing-queue .queue-error .failed-error {
-    color: var(--danger);
-  }
-
-  .outgoing-actions {
-    display: flex;
-    gap: 4px;
-  }
-
-  @container (max-width: 390px) {
-    .outgoing-queue .failed-job {
-      grid-template-columns: minmax(0, 1fr) auto;
-      grid-template-areas: "label actions" "status actions";
-      gap: 2px 8px;
-    }
-
-    .outgoing-queue .failed-name { grid-area: label; }
-    .outgoing-queue .failed-error { grid-area: status; }
-    .outgoing-actions { grid-area: actions; align-self: center; }
-  }
-
-  .upload {
-    flex: none;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 12px;
-    border-radius: 16px;
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-  }
-
-  .up-name {
-    min-width: 0;
-    max-width: 40%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    unicode-bidi: isolate;
-  }
-
-  .up-bar {
-    flex: 1;
-    height: 4px;
-    border-radius: 2px;
-    background: var(--bg-input);
-    overflow: hidden;
-  }
-
-  .up-bar span {
-    display: block;
-    width: 100%;
-    height: 100%;
-    transform-origin: left;
-    background: var(--accent);
-    transition: transform 0.2s ease-out;
-  }
-
-  .up-pct {
-    width: 38px;
-    color: var(--text-dim);
-    text-align: right;
-    font-variant-numeric: tabular-nums;
-  }
-
   .attach {
     flex: none;
-    width: 40px;
-    height: 40px;
+    width: 42px;
+    height: 42px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -13478,19 +13180,7 @@
   }
 
   .attach:hover:not(:disabled) {
-    color: var(--accent);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
-    border-color: color-mix(in srgb, var(--accent) 36%, rgb(255 255 255 / 18%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-  }
-
-  :global(:root[data-theme="light"]) .attach:hover:not(:disabled) {
-    background: rgb(255 255 255 / 86%);
-    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), 0 2px 8px rgb(15 23 42 / 8%);
-    color: var(--accent);
+    background: var(--hover-quiet, color-mix(in srgb, var(--text) 7%, transparent));
   }
 
   .file-input {
@@ -13530,7 +13220,8 @@
   }
 
   .composer-pill:focus-within {
-    box-shadow: var(--glass-shadow), 0 0 0 1.5px var(--accent);
+    outline: 1.5px solid color-mix(in srgb, var(--accent) 72%, transparent);
+    outline-offset: -1px;
   }
 
   textarea {
@@ -13554,8 +13245,8 @@
   .send {
     position: relative;
     flex: none;
-    width: 48px;
-    height: 48px;
+    width: 46px;
+    height: 46px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -13636,7 +13327,7 @@
   }
 
   .revisions.link-guard-layer {
-    z-index: var(--z-confirm, 55);
+    z-index: var(--z-confirm, 79);
   }
 
   .revisions-backdrop {
@@ -13691,112 +13382,6 @@
     flex-direction: column;
     gap: 12px;
     user-select: text;
-  }
-
-  .msg-info {
-    flex: 1 1 auto;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    overflow-y: auto;
-    user-select: text;
-  }
-  .msg-info-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 16px;
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-  }
-  .msg-info-row span {
-    color: var(--text-dim);
-    flex: none;
-  }
-  .msg-info-row b {
-    font-weight: 600;
-    text-align: right;
-    word-break: break-word;
-    user-select: text;
-  }
-  .msg-info-copy {
-    padding: 1px 6px;
-    margin: -1px -6px;
-    border: none;
-    border-radius: 6px;
-    background: transparent;
-    color: inherit;
-    font: inherit;
-    text-align: right;
-    cursor: pointer;
-    user-select: text;
-    transition: background-color 140ms ease, color 140ms ease;
-  }
-  .msg-info-copy:hover {
-    background: color-mix(in srgb, var(--accent) 14%, transparent);
-    color: var(--accent);
-  }
-  .msg-info-loading {
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
-    color: var(--text-dim);
-    opacity: 0.85;
-  }
-  .msg-info-section {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    margin-top: 4px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border);
-  }
-  .msg-info-title {
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
-    color: var(--text-dim);
-  }
-  .msg-info-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-  }
-  .msg-info-item-main {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-  .msg-info-item-time {
-    color: var(--text-dim);
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
-    white-space: nowrap;
-  }
-
-  .msg-info-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  .tech-details-box {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 8px 10px;
-    border: 1px solid rgb(255 255 255 / 11%);
-    border-radius: 12px;
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
-    animation: modal-sheet-in 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
-  }
-
-  :global(:root[data-theme="light"]) .tech-details-box {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
-    border-color: rgb(15 23 42 / 11%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 8px rgb(15 23 42 / 6%);
   }
 
   @keyframes modal-backdrop-in {
@@ -14213,7 +13798,7 @@
   .round-report-backdrop {
     position: fixed;
     inset: 0;
-    z-index: var(--z-confirm, 55);
+    z-index: var(--z-confirm, 79);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -14306,14 +13891,11 @@
     .row-check,
     .row-check.on,
     .row .message,
-    .pins-drawer,
     .revisions-backdrop,
     .revisions-box,
-    .tech-details-box,
     .date-jump-popover,
     .chat-search-wrap,
     .cs-results,
-    .compose-bar,
     .format-bar,
     footer,
     .send,
@@ -14330,17 +13912,14 @@
     :global(.message.flash)::after {
       animation-duration: 0.01s;
     }
-
-    .up-bar span {
-      transition: none;
-    }
   }
 
   .translation-box {
     margin-top: 6px;
     padding: 6px 9px;
-    border-radius: 10px;
-    border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+    border: none;
+    border-left: 3px solid var(--accent);
+    border-radius: 6px 10px 10px 6px;
     background: color-mix(in srgb, var(--accent) 8%, transparent);
     display: flex;
     flex-direction: column;
@@ -14372,7 +13951,7 @@
   }
 
   .message.out .translation-box {
-    border-color: rgb(255 255 255 / 22%);
+    border-left-color: rgb(255 255 255 / 65%);
     background: rgb(255 255 255 / 10%);
   }
 
@@ -14390,7 +13969,7 @@
   }
 
   :global(:root[data-theme="light"]) .message.out .translation-box {
-    border-color: rgb(7 28 48 / 22%);
+    border-left-color: rgb(7 28 48 / 72%);
     background: rgb(255 255 255 / 24%);
   }
 
@@ -14471,15 +14050,12 @@
   :global(:root[data-eco="true"]) .to-reactions,
   :global(:root[data-eco="true"]) .badge,
   :global(:root[data-eco="true"]) .pinned,
-  :global(:root[data-eco="true"]) .pins-drawer,
-  :global(:root[data-eco="true"]) .compose-bar,
   :global(:root[data-eco="true"]) .format-bar,
   :global(:root[data-eco="true"]) footer,
   :global(:root[data-eco="true"]) .send,
   :global(:root[data-eco="true"]) .floating-day,
   :global(:root[data-eco="true"]) .revisions-backdrop,
   :global(:root[data-eco="true"]) .revisions-box,
-  :global(:root[data-eco="true"]) .tech-details-box,
   :global(:root[data-eco="true"]) .chat-search-wrap,
   :global(:root[data-eco="true"]) .reaction.burst,
   :global(:root[data-eco="true"]) .reaction.burst .react-glyph {
@@ -14490,9 +14066,5 @@
   :global(:root[data-eco="true"]) .reaction.burst::after,
   :global(:root[data-eco="true"]) .react-float {
     display: none;
-  }
-
-  :global(:root[data-eco="true"]) .up-bar span {
-    transition: none;
   }
 </style>

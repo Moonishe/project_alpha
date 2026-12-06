@@ -12,6 +12,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::num::NonZeroU32;
 use std::ops::{ControlFlow, Deref};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{fmt, panic};
 
@@ -23,7 +24,7 @@ use grammers_session::updates::UpdatesLike;
 use grammers_tl_types::{self as tl, Deserializable, enums};
 use tokio::task::AbortHandle;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     task::JoinSet,
     time::sleep,
 };
@@ -129,11 +130,18 @@ pub struct SenderPoolRunner {
     connection_params: Arc<ConnectionParams>,
     request_rx: mpsc::UnboundedReceiver<Request>,
     updates_tx: mpsc::Sender<UpdatesLike>,
+    resync_pending: Arc<AtomicBool>,
+    resync_notify: Arc<Notify>,
     connections: Vec<ConnectionInfo>,
     connection_pool: JoinSet<Result<(), ReadError>>,
     pending_connects: HashMap<i32, PendingConnect>,
     connect_tasks: JoinSet<(i32, u64, Result<OpenedConnection, InvocationError>)>,
     next_connect_gen: u64,
+}
+
+fn request_resync(resync_pending: &AtomicBool, resync_notify: &Notify) {
+    resync_pending.store(true, Ordering::Release);
+    resync_notify.notify_one();
 }
 
 impl Deref for SenderPoolFatHandle {
@@ -294,6 +302,8 @@ impl SenderPool {
                 connection_params: Arc::new(connection_params),
                 request_rx,
                 updates_tx,
+                resync_pending: Arc::new(AtomicBool::new(false)),
+                resync_notify: Arc::new(Notify::new()),
                 connections: Vec::new(),
                 connection_pool: JoinSet::new(),
                 pending_connects: HashMap::new(),
@@ -315,6 +325,37 @@ impl SenderPoolRunner {
     ///
     /// Connections will be initiated on-demand whenever the first request to a datacenter is made.
     pub async fn run(mut self) {
+        // Dedicated pool-owned task retains its FIFO waiter position on `updates_tx.reserve()`
+        // across RPC/connection iterations so active traffic can never starve ConnectionClosed.
+        // Wrapped in AbortOnDrop so aborting/dropping SenderPoolRunner::run immediately tears down
+        // the helper and releases its clone of `updates_tx` (closing the updates receiver).
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let resync_tx = self.updates_tx.clone();
+        let resync_pending = Arc::clone(&self.resync_pending);
+        let resync_notify = Arc::clone(&self.resync_notify);
+        let resync_task = AbortOnDrop(tokio::spawn(async move {
+            loop {
+                while !resync_pending.load(Ordering::Acquire) {
+                    tokio::select! {
+                        _ = resync_notify.notified() => {}
+                        _ = resync_tx.closed() => return,
+                    }
+                }
+                let Ok(permit) = resync_tx.reserve().await else {
+                    resync_pending.store(false, Ordering::Release);
+                    break;
+                };
+                if resync_pending.swap(false, Ordering::AcqRel) {
+                    permit.send(UpdatesLike::ConnectionClosed);
+                }
+            }
+        }));
+
         loop {
             tokio::select! {
                 biased;
@@ -374,6 +415,7 @@ impl SenderPoolRunner {
             }
         }
 
+        drop(resync_task);
         self.request_rx.close();
         self.connect_tasks.abort_all();
         for (_, pending) in self.pending_connects.drain() {
@@ -532,6 +574,8 @@ impl SenderPoolRunner {
             sender,
             rpc_rx,
             self.updates_tx.clone(),
+            Arc::clone(&self.resync_pending),
+            Arc::clone(&self.resync_notify),
             home_sender,
             salt_store,
             dc_id,
@@ -730,6 +774,8 @@ async fn run_sender(
     mut sender: Sender<Box<dyn transport::Transport + Send>, grammers_mtproto::mtp::Encrypted>,
     mut rpc_rx: mpsc::UnboundedReceiver<Rpc>,
     updates: mpsc::Sender<UpdatesLike>,
+    resync_pending: Arc<AtomicBool>,
+    resync_notify: Arc<Notify>,
     home_sender: bool,
     salt_store: Option<Arc<dyn SaltStore>>,
     dc_id: i32,
@@ -765,7 +811,9 @@ async fn run_sender(
                         continue;
                     }
                     for new_updates in all_new_updates {
-                        let update = if pending_updates.is_empty() {
+                        let update = if pending_updates.is_empty()
+                            && !(home_sender && resync_pending.load(Ordering::Acquire))
+                        {
                             match updates.try_send(new_updates) {
                                 Ok(()) => continue,
                                 Err(mpsc::error::TrySendError::Full(u)) => u,
@@ -788,7 +836,15 @@ async fn run_sender(
                             );
                             pending_updates.clear();
                             if home_sender {
-                                pending_updates.push_back(UpdatesLike::ConnectionClosed);
+                                match updates.try_send(UpdatesLike::ConnectionClosed) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        request_resync(&resync_pending, &resync_notify);
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        updates_closed = true;
+                                    }
+                                }
                             }
                             break;
                         }
@@ -797,12 +853,18 @@ async fn run_sender(
                 },
                 Err(err) => {
                     if home_sender && !updates_closed {
-                        let _ = updates.try_send(UpdatesLike::ConnectionClosed);
+                        match updates.try_send(UpdatesLike::ConnectionClosed) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                request_resync(&resync_pending, &resync_notify);
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {}
+                        }
                     }
                     break Err(err)
                 },
             },
-            permit = updates.reserve(), if !updates_closed && !pending_updates.is_empty() => {
+            permit = updates.reserve(), if !updates_closed && !pending_updates.is_empty() && !(home_sender && resync_pending.load(Ordering::Acquire)) => {
                 match permit {
                     Ok(permit) => {
                         if let Some(update) = pending_updates.pop_front() {
@@ -864,5 +926,65 @@ impl fmt::Debug for Request {
             }
             Self::Quit => write!(f, "Quit"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sticky_resync_delivers_connection_closed_after_full_updates_channel_drains() {
+        let (updates_tx, mut updates_rx) = mpsc::channel::<UpdatesLike>(2);
+        updates_tx.send(UpdatesLike::ConnectionClosed).await.unwrap();
+        updates_tx
+            .send(UpdatesLike::Updates(enums::Updates::TooLong))
+            .await
+            .unwrap();
+
+        let resync_pending = Arc::new(AtomicBool::new(false));
+        let resync_notify = Arc::new(Notify::new());
+
+        // Channel is full: disconnect falls back to the pool-owned sticky signal without blocking.
+        assert!(updates_tx.try_send(UpdatesLike::ConnectionClosed).is_err());
+        request_resync(&resync_pending, &resync_notify);
+        request_resync(&resync_pending, &resync_notify);
+
+        let tx_bg = updates_tx.clone();
+        let pending_bg = Arc::clone(&resync_pending);
+        let notify_bg = Arc::clone(&resync_notify);
+        let deliver = tokio::spawn(async move {
+            while !pending_bg.load(Ordering::Acquire) {
+                notify_bg.notified().await;
+            }
+            if let Ok(permit) = tx_bg.reserve().await {
+                if pending_bg.swap(false, Ordering::AcqRel) {
+                    permit.send(UpdatesLike::ConnectionClosed);
+                }
+            }
+        });
+
+        // Drain the two already-queued items; the third must be the coalesced ConnectionClosed.
+        assert!(matches!(updates_rx.recv().await, Some(UpdatesLike::ConnectionClosed)));
+        assert!(matches!(
+            updates_rx.recv().await,
+            Some(UpdatesLike::Updates(enums::Updates::TooLong))
+        ));
+        let resync = tokio::time::timeout(Duration::from_secs(1), updates_rx.recv())
+            .await
+            .expect("resync signal should be delivered once space opens");
+        assert!(matches!(resync, Some(UpdatesLike::ConnectionClosed)));
+        deliver.await.unwrap();
+        assert!(!resync_pending.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn sticky_resync_does_not_hang_when_receiver_is_dropped() {
+        let (updates_tx, updates_rx) = mpsc::channel::<UpdatesLike>(1);
+        drop(updates_rx);
+        let resync_pending = Arc::new(AtomicBool::new(false));
+        let resync_notify = Arc::new(Notify::new());
+        request_resync(&resync_pending, &resync_notify);
+        assert!(updates_tx.reserve().await.is_err());
     }
 }

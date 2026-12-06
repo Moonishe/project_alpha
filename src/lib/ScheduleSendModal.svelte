@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import Icon from "./Icon.svelte";
-  import { tomorrowMorningUnix, validateScheduleInput } from "./chatSchedule";
+  import { MIN_SCHEDULE_LEAD_SEC, tomorrowMorningUnix, validateScheduleInput } from "./chatSchedule";
   import { trapFocusInContainer } from "./overlay";
 
   let {
@@ -18,19 +18,26 @@
 
   // svelte-ignore state_referenced_locally
   let scheduleInput = $state(initialValue);
+  let errorMsg = $state("");
   let modalEl = $state<HTMLDivElement | null>(null);
 
   onMount(() => {
+    const invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     modalEl?.focus();
+    return () => {
+      if (invoker?.isConnected) invoker.focus();
+    };
   });
 
   function submitCustom(event: Event) {
     event.preventDefault();
     const ts = validateScheduleInput(scheduleInput);
     if (ts === null) {
-      oninvalid("Выберите время в будущем");
+      errorMsg = `Выберите время минимум на ${MIN_SCHEDULE_LEAD_SEC} секунд позже текущего`;
+      oninvalid(errorMsg);
       return;
     }
+    errorMsg = "";
     onschedule(ts);
   }
 
@@ -94,8 +101,11 @@
     <form class="link-modal-form" onsubmit={submitCustom}>
       <label class="link-modal-field">
         <span>Дата и время</span>
-        <input type="datetime-local" bind:value={scheduleInput} />
+        <input type="datetime-local" bind:value={scheduleInput} oninput={() => { if (errorMsg) errorMsg = ""; }} />
       </label>
+      {#if errorMsg}
+        <p class="schedule-err" role="alert">{errorMsg}</p>
+      {/if}
       <div class="link-modal-actions">
         <button type="button" class="ghost" onclick={onclose}>Отмена</button>
         <button type="submit" class="link-modal-submit">Запланировать</button>
@@ -135,8 +145,8 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
-    padding: 18px 20px;
-    border-radius: var(--radius-card, 20px);
+    padding: var(--space-5, 20px);
+    border-radius: var(--radius-sheet, 20px);
     color: var(--text);
   }
 
@@ -149,21 +159,8 @@
 
   .revisions-head h2 {
     margin: 0;
-    font-size: 16px;
+    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
-  }
-
-  .sheet-close-btn {
-    width: 28px;
-    height: 28px;
-    border-radius: 50%;
-    border: 1px solid var(--contour-edge, var(--border));
-    background: transparent;
-    color: var(--text);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
   }
 
   .dj-presets {
@@ -234,6 +231,12 @@
     outline-offset: -1px;
   }
 
+  .schedule-err {
+    margin: 0;
+    font-size: var(--fs-sm, 12px);
+    color: var(--danger, #e5534b);
+  }
+
   .link-modal-actions {
     display: flex;
     flex-wrap: wrap;
@@ -250,5 +253,14 @@
     color: var(--accent-text);
     font-weight: 500;
     cursor: pointer;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .revisions-backdrop,
+    .link-modal-box,
+    button {
+      animation: none !important;
+      transition: none !important;
+    }
   }
 </style>

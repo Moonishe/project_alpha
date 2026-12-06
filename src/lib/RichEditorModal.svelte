@@ -17,7 +17,13 @@
   let busy = $state(false);
   let error = $state("");
 
-  onMount(() => field?.focus());
+  onMount(() => {
+    const invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    field?.focus();
+    return () => {
+      if (invoker?.isConnected) invoker.focus();
+    };
+  });
 
   async function insert(before: string, after = "") {
     const start = field?.selectionStart ?? markdown.length;
@@ -96,4 +102,12 @@
   footer span { color: var(--text-dim); font-size: calc(12px * var(--text-scale, var(--scale, 1))); }
   footer button:not(:disabled) { background: var(--accent); color: var(--accent-text, #111); }
   .editor-error { color: var(--danger, #f49898); }
+  @media (prefers-reduced-motion: reduce) {
+    .rich-editor,
+    .editor-backdrop,
+    form {
+      animation: none !important;
+      transition: none !important;
+    }
+  }
 </style>

@@ -3,12 +3,23 @@
   import Avatar from "./Avatar.svelte";
   import Icon from "./Icon.svelte";
   import RichText from "./RichText.svelte";
-  import { formatTime, kindLabel, type Message } from "./ipc";
+  import { formatTime, kindLabel, type Message, type RepliesPage } from "./ipc";
+  import { hiddenByBlockList } from "./moderation";
   import { sanitizeDisplayLabel } from "./textSanitize";
   import type { LinkOpenRequest } from "./linkGuard";
 
   const NAME_COLORS = ["#ff7a7a", "#ffa94d", "#b794f6", "#6fd388", "#4fd1d9", "#6ab3f3", "#ff85b8"];
   const NAME_COLORS_LIGHT = ["#c92a2a", "#a84e00", "#6741d9", "#1b7238", "#0b7285", "#1864ab", "#b82362"];
+
+  type ThreadLoadResult = {
+    discussionPeerId: number;
+    topMsgId: number;
+    rows?: Message[];
+    replies?: Message[];
+    total?: number;
+    nextOffsetId?: number | null;
+    hasMore: boolean;
+  };
 
   let {
     post,
@@ -19,15 +30,21 @@
     onlink,
     onmention,
     onmentionid,
+    hideBlockedMessages = false,
+    hideBlockedReplies = false,
+    blockedPeers = new Set<number>(),
   }: {
     post: Message;
-    loadThread: () => Promise<{ discussionPeerId: number; topMsgId: number; replies: Message[]; hasMore: boolean }>;
-    loadMore: (discussionPeerId: number, topMsgId: number, beforeId: number) => Promise<Message[]>;
+    loadThread: () => Promise<ThreadLoadResult>;
+    loadMore: (discussionPeerId: number, topMsgId: number, beforeId: number) => Promise<RepliesPage | Message[]>;
     sendComment: (discussionPeerId: number, topMsgId: number, text: string, replyToId: number | null) => Promise<Message>;
     onclose: () => void;
     onlink: (request: string | LinkOpenRequest) => void;
     onmention: (username: string) => void;
     onmentionid: (id: number) => void;
+    hideBlockedMessages?: boolean;
+    hideBlockedReplies?: boolean;
+    blockedPeers?: ReadonlySet<number>;
   } = $props();
 
   let loading = $state(true);
@@ -37,6 +54,8 @@
   let discussionPeerId = $state(0);
   let topMsgId = $state(0);
   let replies = $state<Message[]>([]);
+  let serverTotal = $state<number | null>(null);
+  let nextOffsetId = $state<number | null>(null);
   let hasMore = $state(false);
   let loadingMore = $state(false);
   let draft = $state("");
@@ -46,6 +65,7 @@
   let inputEl = $state<HTMLTextAreaElement>();
   let boxEl = $state<HTMLDivElement>();
   let invoker: HTMLElement | null = null;
+  let threadGen = 0;
 
   let alive = true;
   let scrollRaf: number | null = null;
@@ -59,19 +79,38 @@
   });
 
   const postSnippet = $derived(post.text || kindLabel(post.kind) || "");
-  const badgeCount = $derived(
-    loaded ? replies.length : ((post as Message & { repliesCount?: number }).repliesCount ?? 0),
+  // #070: Apply shared block-list filter to visible comments ONLY, keeping raw `replies` & `nextOffsetId` intact.
+  const visibleReplies = $derived.by(() => {
+    if (!hideBlockedMessages || blockedPeers.size === 0) return replies;
+    const rawById = new Map(replies.map((r) => [r.id, r]));
+    return replies.filter((reply) => {
+      const parent = reply.replyToId ? rawById.get(reply.replyToId) : undefined;
+      return !hiddenByBlockList(reply, blockedPeers, hideBlockedReplies, parent ?? null);
+    });
+  });
+  // #068: Keep authoritative server total separate from loaded/visible count.
+  const totalCount = $derived(
+    serverTotal !== null
+      ? Math.max(serverTotal, replies.length)
+      : loaded
+        ? Math.max(post.repliesCount ?? 0, replies.length)
+        : (post.repliesCount ?? 0),
   );
-  const replyById = $derived(new Map(replies.map((r) => [r.id, r])));
+  const replyById = $derived(new Map(visibleReplies.map((r) => [r.id, r])));
 
-  function commentCountLabel(n: number): string {
-    if (n <= 0) return "Комментарии";
-    const tens = n % 100;
-    const ones = n % 10;
-    if (tens >= 11 && tens <= 14) return `${n} комментариев`;
-    if (ones === 1) return `${n} комментарий`;
-    if (ones >= 2 && ones <= 4) return `${n} комментария`;
-    return `${n} комментариев`;
+  function commentCountLabel(total: number, shown: number, isLoaded: boolean): string {
+    if (total <= 0) return "Комментарии";
+    const tens = total % 100;
+    const ones = total % 10;
+    let base: string;
+    if (tens >= 11 && tens <= 14) base = `${total} комментариев`;
+    else if (ones === 1) base = `${total} комментарий`;
+    else if (ones >= 2 && ones <= 4) base = `${total} комментария`;
+    else base = `${total} комментариев`;
+    if (isLoaded && shown < total) {
+      return `${base} · показано ${shown}`;
+    }
+    return base;
   }
 
   function sameSender(a: Message | undefined, b: Message | undefined): boolean {
@@ -112,28 +151,43 @@
     listEl.scrollTop = listEl.scrollHeight;
   }
 
-  async function loadInitial(currentPostId: number) {
+  function normalizeMorePage(res: RepliesPage | Message[], beforeId: number): RepliesPage {
+    if (Array.isArray(res)) {
+      const oldest = res.reduce((min, m) => (m.id > 0 && m.id < min ? m.id : min), Number.MAX_SAFE_INTEGER);
+      const next = oldest < beforeId ? oldest : null;
+      return { rows: res, total: Math.max(serverTotal ?? 0, replies.length + res.length), nextOffsetId: next, hasMore: res.length > 0 && next !== null };
+    }
+    return res;
+  }
+
+  async function loadInitial(currentPeerId: number, currentPostId: number, gen: number) {
     try {
       const res = await loadThread();
-      if (!alive || post.id !== currentPostId) return;
+      if (!alive || threadGen !== gen || post.peerId !== currentPeerId || post.id !== currentPostId) return;
+      const incoming = res.rows ?? res.replies ?? [];
       discussionPeerId = res.discussionPeerId;
       topMsgId = res.topMsgId;
-      replies = mergeChronological([], [...res.replies].reverse());
-      hasMore = res.hasMore;
+      replies = mergeChronological([], [...incoming].reverse());
+      serverTotal = typeof res.total === "number" ? res.total : (post.repliesCount ?? incoming.length);
+      const fallbackOldest = replies[0]?.id ?? null;
+      nextOffsetId = res.nextOffsetId !== undefined ? res.nextOffsetId : (res.hasMore ? fallbackOldest : null);
+      hasMore = res.hasMore && nextOffsetId !== null;
       loaded = true;
       loading = false;
       await tick();
-      if (!alive || post.id !== currentPostId) return;
+      if (!alive || threadGen !== gen || post.peerId !== currentPeerId || post.id !== currentPostId) return;
       scrollToBottom();
     } catch (err) {
-      if (!alive || post.id !== currentPostId) return;
+      if (!alive || threadGen !== gen || post.peerId !== currentPeerId || post.id !== currentPostId) return;
       error = describeError(err);
       loading = false;
     }
   }
 
   $effect(() => {
+    const currentPeerId = post.peerId;
     const currentPostId = post.id;
+    const gen = ++threadGen;
     loading = true;
     loaded = false;
     loadingMore = false;
@@ -141,13 +195,16 @@
     error = null;
     sendError = null;
     replies = [];
+    serverTotal = null;
+    nextOffsetId = null;
     hasMore = false;
     replyTarget = null;
-    void loadInitial(currentPostId);
+    void loadInitial(currentPeerId, currentPostId, gen);
   });
 
   onDestroy(() => {
     alive = false;
+    threadGen += 1;
     if (scrollRaf !== null) {
       cancelAnimationFrame(scrollRaf);
       scrollRaf = null;
@@ -156,35 +213,43 @@
   });
 
   async function handleLoadMore() {
-    if (loadingMore || !hasMore || !loaded || replies.length === 0) return;
+    if (loadingMore || !hasMore || !loaded || nextOffsetId === null) return;
+    const currentPeerId = post.peerId;
     const currentPostId = post.id;
-    const oldestId = replies[0].id;
+    const gen = threadGen;
+    const beforeId = nextOffsetId;
     const prevHeight = listEl?.scrollHeight ?? 0;
     const prevTop = listEl?.scrollTop ?? 0;
     loadingMore = true;
     error = null;
     try {
-      const older = await loadMore(discussionPeerId, topMsgId, oldestId);
-      if (!alive || post.id !== currentPostId) return;
-      if (older.length === 0) {
-        hasMore = false;
-      } else {
-        const prevCount = replies.length;
-        replies = mergeChronological(replies, [...older].reverse());
-        if (replies.length === prevCount) {
-          hasMore = false;
-        }
+      const raw = await loadMore(discussionPeerId, topMsgId, beforeId);
+      if (!alive || threadGen !== gen || post.peerId !== currentPeerId || post.id !== currentPostId) return;
+      const page = normalizeMorePage(raw, beforeId);
+      if (page.rows.length > 0) {
+        replies = mergeChronological(replies, [...page.rows].reverse());
+      }
+      if (typeof page.total === "number" && page.total >= 0) {
+        serverTotal = Math.max(page.total, replies.length);
+      }
+      // #069: Advance strictly by raw server cursor (independent of visible/filtered row count).
+      const nextCursor = page.nextOffsetId !== null && page.nextOffsetId < beforeId ? page.nextOffsetId : null;
+      nextOffsetId = nextCursor;
+      hasMore = page.hasMore && nextCursor !== null;
+      if (page.rows.length > 0) {
         await tick();
-        if (alive && listEl) {
+        if (alive && threadGen === gen && listEl) {
           const delta = listEl.scrollHeight - prevHeight;
           if (delta > 0) listEl.scrollTop = prevTop + delta;
         }
       }
     } catch (err) {
-      if (!alive || post.id !== currentPostId) return;
+      if (!alive || threadGen !== gen || post.peerId !== currentPeerId || post.id !== currentPostId) return;
       error = describeError(err);
     } finally {
-      if (alive && post.id === currentPostId) loadingMore = false;
+      if (alive && threadGen === gen && post.peerId === currentPeerId && post.id === currentPostId) {
+        loadingMore = false;
+      }
     }
   }
 
@@ -202,24 +267,32 @@
   async function handleSend() {
     const text = draft.trim();
     if (!text || sending || !loaded) return;
+    const currentPeerId = post.peerId;
     const currentPostId = post.id;
+    const gen = threadGen;
     const targetId = replyTarget?.id ?? null;
     sending = true;
     sendError = null;
     try {
       const created = await sendComment(discussionPeerId, topMsgId, text, targetId);
-      if (!alive || post.id !== currentPostId) return;
+      if (!alive || threadGen !== gen || post.peerId !== currentPeerId || post.id !== currentPostId) return;
+      const alreadyHad = replies.some((r) => r.id === created.id);
       replies = mergeChronological(replies, [created]);
+      if (!alreadyHad) {
+        serverTotal = (serverTotal ?? totalCount) + 1;
+      }
       draft = "";
       replyTarget = null;
       await tick();
-      if (!alive || post.id !== currentPostId) return;
+      if (!alive || threadGen !== gen || post.peerId !== currentPeerId || post.id !== currentPostId) return;
       scrollToBottom();
     } catch (err) {
-      if (!alive || post.id !== currentPostId) return;
+      if (!alive || threadGen !== gen || post.peerId !== currentPeerId || post.id !== currentPostId) return;
       sendError = describeError(err);
     } finally {
-      if (alive && post.id === currentPostId) sending = false;
+      if (alive && threadGen === gen && post.peerId === currentPeerId && post.id === currentPostId) {
+        sending = false;
+      }
     }
   }
 
@@ -298,7 +371,7 @@
       </button>
       <div class="comments-title">
         <h2>Комментарии</h2>
-        <span class="comments-count">{commentCountLabel(badgeCount)}</span>
+        <span class="comments-count">{commentCountLabel(totalCount, visibleReplies.length, loaded)}</span>
       </div>
     </header>
 
@@ -317,10 +390,10 @@
     <div class="comments-list" bind:this={listEl} onscroll={onListScroll}>
       {#if loading}
         <p class="comments-note">Загрузка…</p>
-      {:else if error && replies.length === 0}
+      {:else if error && visibleReplies.length === 0 && !hasMore}
         <p class="comments-note error" role="alert">{error}</p>
-      {:else if replies.length === 0}
-        <p class="comments-note">Комментариев пока нет</p>
+      {:else if visibleReplies.length === 0 && !hasMore}
+        <p class="comments-note">{replies.length > 0 ? "Комментарии скрыты чёрным списком" : "Комментариев пока нет"}</p>
       {:else}
         {#if hasMore}
           <button
@@ -337,10 +410,14 @@
           <p class="comments-note error" role="alert">{error}</p>
         {/if}
 
-        {#each replies as reply, index (reply.id)}
+        {#if visibleReplies.length === 0}
+          <p class="comments-note">Комментарии на этой странице скрыты чёрным списком</p>
+        {/if}
+
+        {#each visibleReplies as reply, index (reply.id)}
           {@const parent = reply.replyToId ? replyById.get(reply.replyToId) : undefined}
-          {@const isFirstInGroup = !sameSender(replies[index - 1], reply)}
-          {@const isLastInGroup = !sameSender(reply, replies[index + 1])}
+          {@const isFirstInGroup = !sameSender(visibleReplies[index - 1], reply)}
+          {@const isLastInGroup = !sameSender(reply, visibleReplies[index + 1])}
           <article
             class="comment-row"
             class:group-start={isFirstInGroup}
@@ -491,7 +568,7 @@
     position: fixed;
     inset: 10px 10px 10px auto;
     width: min(460px, calc(100% - 20px));
-    border-radius: var(--radius-card, 22px);
+    border-radius: var(--radius-sheet, 20px);
     display: flex;
     flex-direction: column;
     overflow: hidden;

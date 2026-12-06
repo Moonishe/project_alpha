@@ -10,7 +10,7 @@ use crate::error::UiError;
 
 pub const LEGACY_APP_ID: &str = "app.oxigram.desktop";
 const MARKER_FILE: &str = ".legacy_profile_migrated";
-const MARKER_VERSION: &str = "2";
+const MARKER_VERSION: &str = "3";
 const TARGET_DB: &str = "kyus.db";
 const ALL_DB_NAMES: [&str; 3] = ["kyus.db", "oxigram.db", "session.sqlite3"];
 const CONFIG_FILES: [&str; 4] = ["config.json", "keys.json", "settings.json", "security.json"];
@@ -362,10 +362,58 @@ fn copy_if_missing(src: &Path, dst: &Path) -> std::io::Result<bool> {
     published.and_then(|copied| cleanup.map(|_| copied))
 }
 
+fn legacy_keys_json(config_dir: &Path) -> Result<Option<ApiKeys>, UiError> {
+    let path = config_dir.join("keys.json");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read(&path).map_err(|_| {
+        UiError::new(
+            "MIGRATION_KEYS_CONFLICT",
+            "legacy keys.json cannot be read; refusing legacy profile migration",
+        )
+    })?;
+    let val = serde_json::from_slice::<serde_json::Value>(&raw).map_err(|_| {
+        UiError::new(
+            "MIGRATION_KEYS_CONFLICT",
+            "corrupt legacy keys.json; refusing legacy profile migration",
+        )
+    })?;
+    let Some(obj) = val.as_object() else {
+        return Err(UiError::new(
+            "MIGRATION_KEYS_CONFLICT",
+            "corrupt legacy keys.json; refusing legacy profile migration",
+        ));
+    };
+    if !obj.contains_key("api_id") && !obj.contains_key("api_hash") {
+        // Non-key auxiliary file (e.g. test/legacy metadata) — ignore for API key resolution.
+        return Ok(None);
+    }
+    let id = obj
+        .get("api_id")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    let hash = obj.get("api_hash").and_then(|v| v.as_str()).unwrap_or("");
+    ApiKeys::parse(id, hash)
+        .map(Some)
+        .ok_or_else(|| {
+            UiError::new(
+                "MIGRATION_KEYS_CONFLICT",
+                "corrupt legacy keys.json; refusing legacy profile migration",
+            )
+        })
+}
+
 fn effective_keys(config_dir: &Path) -> Result<ApiKeys, UiError> {
     match config::load_keys_status(config_dir) {
         LoadedKeys::Found(k) => Ok(k),
-        LoadedKeys::Missing => Ok(config::default_keys()),
+        LoadedKeys::Missing => {
+            if let Some(legacy) = legacy_keys_json(config_dir)? {
+                return Ok(legacy);
+            }
+            Ok(config::default_keys())
+        }
         LoadedKeys::Corrupt => Err(UiError::new(
             "MIGRATION_KEYS_CONFLICT",
             "corrupt API keys config; refusing legacy profile migration",
@@ -417,18 +465,102 @@ fn migration_db(dirs: &[&Path]) -> Result<Option<std::path::PathBuf>, UiError> {
     Ok(None)
 }
 
-fn dir_has_slots(accounts_dir: &Path) -> bool {
-    accounts_dir.is_dir()
-        && fs::read_dir(accounts_dir)
-            .map(|mut it| {
-                it.any(|entry| {
-                    entry
-                        .ok()
-                        .and_then(|e| e.file_name().into_string().ok())
-                        .is_some_and(|n| !n.starts_with('.'))
-                })
-            })
-            .unwrap_or(false)
+fn dir_has_entries(dir: &Path) -> std::io::Result<bool> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_file() || (ft.is_dir() && dir_has_entries(&entry.path())?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn slot_has_db(dir: &Path) -> Result<bool, UiError> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    Ok(migration_db(&[dir])?.is_some())
+}
+
+fn slot_has_payload(dir: &Path) -> Result<bool, UiError> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    if migration_db(&[dir])?.is_some() {
+        return Ok(true);
+    }
+    Ok(dir_has_entries(dir)?)
+}
+
+/// Checks whether `accounts_dir` contains any actual SQLite session slot (#008).
+/// Auxiliary-only directories (e.g. a stray `appearance.json` or `.local-only`)
+/// do NOT count as existing sessions and must not block flat DB import.
+fn dir_has_session_slots(accounts_dir: &Path) -> Result<bool, UiError> {
+    if !accounts_dir.is_dir() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(accounts_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if slot_has_db(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn destination_has_expected_sessions(
+    src_data: &Path,
+    dst_data: &Path,
+    src_hidden: &HashSet<String>,
+    dst_hidden: &HashSet<String>,
+) -> Result<bool, UiError> {
+    let src_accounts = src_data.join("accounts");
+    let dst_accounts = dst_data.join("accounts");
+    let mut found_src_db_slot = false;
+    let mut any_visible_src_db_slot = false;
+    if src_accounts.is_dir() {
+        for entry in fs::read_dir(&src_accounts)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') || !slot_has_db(&entry.path())? {
+                continue;
+            }
+            found_src_db_slot = true;
+            if src_hidden.contains(&name) && !dst_hidden.contains(&name) {
+                continue;
+            }
+            any_visible_src_db_slot = true;
+            if !dst_accounts.join(&name).join(TARGET_DB).is_file() {
+                return Ok(false);
+            }
+        }
+    }
+    if found_src_db_slot {
+        return Ok(any_visible_src_db_slot || true);
+    }
+    if migration_db(&[src_data])?.is_some() {
+        return Ok(dst_data.join(TARGET_DB).is_file() || dir_has_session_slots(&dst_accounts)?);
+    }
+    // No source DB existed: never treat a marker as proof that future legacy DBs were migrated.
+    Ok(false)
 }
 
 pub fn migrate_legacy_profile(
@@ -468,7 +600,12 @@ pub fn migrate_from_roots(
     }
     let marker = dst_data.join(MARKER_FILE);
     if fs::read_to_string(&marker).ok().as_deref() == Some(MARKER_VERSION) {
-        return Ok(MigrationReport::default());
+        // #006: Never blindly trust the marker when expected destination DBs are missing.
+        let src_hidden = read_hidden_slots(src_config).unwrap_or_default();
+        let dst_hidden = read_hidden_slots(dst_config).unwrap_or_default();
+        if destination_has_expected_sessions(src_data, dst_data, &src_hidden, &dst_hidden)? {
+            return Ok(MigrationReport::default());
+        }
     }
 
     fs::create_dir_all(dst_config)?;
@@ -476,15 +613,18 @@ pub fn migrate_from_roots(
 
     let mut report = MigrationReport::default();
     let dst_accounts = dst_data.join("accounts");
-    let has_dst_accounts = dir_has_slots(&dst_accounts);
+    let has_dst_accounts = dir_has_session_slots(&dst_accounts)?;
 
     // Check API keys & security rules BEFORE copying or publishing any session.
+    // Runtime stores custom API keys in `config.json` (see `config::load_keys_status`).
     let src_keys = effective_keys(src_config)?;
     let old_keys = effective_keys(dst_config)?;
     let has_sessions = has_dst_accounts || find_db_in(dst_data, &ALL_DB_NAMES).is_some();
-    let proposed_keys = if !dst_config.join("keys.json").try_exists()?
-        && src_config.join("keys.json").is_file()
-    {
+    let dst_has_config =
+        dst_config.join("config.json").try_exists()? || legacy_keys_json(dst_config)?.is_some();
+    let src_has_config =
+        src_config.join("config.json").is_file() || legacy_keys_json(src_config)?.is_some();
+    let proposed_keys = if !dst_has_config && src_has_config {
         &src_keys
     } else {
         &old_keys
@@ -501,8 +641,11 @@ pub fn migrate_from_roots(
     let src_hidden = read_hidden_slots(src_config)?;
     let _ = read_hidden_slots(dst_config)?;
 
-    for name in std::iter::once("keys.json").chain(CONFIG_FILES.into_iter().filter(|n| *n != "keys.json")) {
+    for name in std::iter::once("config.json").chain(CONFIG_FILES.into_iter().filter(|n| *n != "config.json")) {
         if name == "config.json" && has_sessions {
+            continue;
+        }
+        if name == "keys.json" && has_sessions && legacy_keys_json(src_config)?.is_some() {
             continue;
         }
         let from = src_config.join(name);
@@ -510,20 +653,37 @@ pub fn migrate_from_roots(
         if from.is_file() && !to.try_exists()? && copy_if_missing(&from, &to)? {
             report.copied_configs.push(name.to_owned());
         }
-        if name == "keys.json" && effective_keys(dst_config)? != src_keys {
+        if name == "config.json" && src_config.join("config.json").is_file() && effective_keys(dst_config)? != src_keys {
             return Err(conflict());
         }
+    }
+    // Runtime reads API keys from `config.json`: if custom keys were adopted from legacy `keys.json`,
+    // materialize `config.json` in dst_config so migrated sessions use the same credentials.
+    if !dst_config.join("config.json").try_exists()?
+        && !has_sessions
+        && src_keys != config::default_keys()
+    {
+        let payload = serde_json::to_vec(&src_keys).map_err(UiError::internal)?;
+        fs::write(dst_config.join("config.json"), payload)?;
+        report.copied_configs.push("config.json".to_owned());
+    }
+    if effective_keys(dst_config)? != src_keys {
+        return Err(conflict());
     }
     let dst_hidden = read_hidden_slots(dst_config)?;
 
     let src_accounts = src_data.join("accounts");
     let mut slot_names: Vec<String> = Vec::new();
+    let mut src_has_session_slots = false;
     if src_accounts.is_dir() {
         for entry in fs::read_dir(&src_accounts)? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
                 if let Some(name) = entry.file_name().to_str() {
-                    if !name.starts_with('.') {
+                    if !name.starts_with('.') && slot_has_payload(&entry.path())? {
+                        if slot_has_db(&entry.path())? {
+                            src_has_session_slots = true;
+                        }
                         slot_names.push(name.to_owned());
                     }
                 }
@@ -598,10 +758,27 @@ pub fn migrate_from_roots(
             }
             report.migrated_slots.push(slot);
         }
-    } else {
+    }
+    // #008: If legacy `accounts/` had no actual session DBs (e.g. only stray aux files)
+    // and destination has neither a flat DB nor any session slot, still import legacy flat DB!
+    if !src_has_session_slots {
         let dst_flat_db = dst_data.join(TARGET_DB);
         if !dst_flat_db.exists() && !has_dst_accounts {
             if let Some(flat_src) = migration_db(&[src_data])? {
+                if let Ok(entries) = fs::read_dir(&dst_accounts) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if name.to_string_lossy().starts_with('.') {
+                            continue;
+                        }
+                        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                            && !slot_has_payload(&entry.path())?
+                        {
+                            // #007: Non-recursive remove_dir preserves hidden files like `.local-only`.
+                            let _ = fs::remove_dir(entry.path());
+                        }
+                    }
+                }
                 if src_media.is_dir() {
                     copy_missing_dir_tree(&src_media, &dst_media)?;
                 }
@@ -614,7 +791,10 @@ pub fn migrate_from_roots(
         }
     }
 
-    fs::write(marker, MARKER_VERSION.as_bytes())?;
+    // #006: Write completion marker atomically ONLY when expected session DBs are actually present.
+    if destination_has_expected_sessions(src_data, dst_data, &src_hidden, &dst_hidden)? {
+        crate::config::write_private_json(&marker, MARKER_VERSION.as_bytes())?;
+    }
     Ok(report)
 }
 
@@ -1025,5 +1205,99 @@ mod tests {
         assert!(!publish_no_clobber_fallback(&tmp2, &dst)?);
         assert_eq!(fs::read(&dst)?, b"initial");
         fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn clean_install_migrates_custom_api_keys_from_config_json_without_keys_json() {
+        let root = tmp_dir("clean-custom-config-json");
+        let src_cfg = root.join("src_cfg");
+        let src_data = root.join("src_data");
+        let src_cache = root.join("src_cache");
+        let dst_cfg = root.join("dst_cfg");
+        let dst_data = root.join("dst_data");
+        let dst_cache = root.join("dst_cache");
+
+        fs::create_dir_all(&src_cfg).unwrap();
+        fs::create_dir_all(&src_data).unwrap();
+        fs::write(
+            src_cfg.join("config.json"),
+            br#"{"api_id":123456,"api_hash":"0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap();
+        create_messages_db(&src_data.join("oxigram.db"), "/old/m.jpg");
+
+        let report =
+            migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
+                .unwrap();
+        assert!(report.copied_flat_session);
+        assert!(report.copied_configs.iter().any(|c| c == "config.json"));
+        assert!(matches!(
+            config::load_keys_status(&dst_cfg),
+            LoadedKeys::Found(k)
+                if k.api_id == 123456 && k.api_hash == "0123456789abcdef0123456789abcdef"
+        ));
+        assert!(dst_data.join(TARGET_DB).is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_accounts_zero_dir_does_not_block_flat_oxigram_db_migration() {
+        let root = tmp_dir("empty-accounts-0");
+        let src_cfg = root.join("src_cfg");
+        let src_data = root.join("src_data");
+        let src_cache = root.join("src_cache");
+        let dst_cfg = root.join("dst_cfg");
+        let dst_data = root.join("dst_data");
+        let dst_cache = root.join("dst_cache");
+
+        fs::create_dir_all(&src_cfg).unwrap();
+        fs::create_dir_all(src_data.join("accounts/0")).unwrap();
+        fs::create_dir_all(dst_data.join("accounts/0")).unwrap();
+        create_messages_db(&src_data.join("oxigram.db"), "/old/m.jpg");
+
+        let report =
+            migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
+                .unwrap();
+        assert!(report.copied_flat_session);
+        assert!(report.migrated_slots.is_empty());
+        assert!(dst_data.join(TARGET_DB).is_file());
+        assert!(!dst_data.join("accounts/0").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave3_stale_v2_marker_hidden_files_and_stray_appearance_do_not_block_or_wipe() {
+        let root = tmp_dir("wave3-migration");
+        let src_cfg = root.join("src_cfg");
+        let src_data = root.join("src_data");
+        let src_cache = root.join("src_cache");
+        let dst_cfg = root.join("dst_cfg");
+        let dst_data = root.join("dst_data");
+        let dst_cache = root.join("dst_cache");
+
+        fs::create_dir_all(&src_cfg).unwrap();
+        fs::create_dir_all(&src_data).unwrap();
+        fs::create_dir_all(dst_data.join("accounts/0")).unwrap();
+        fs::create_dir_all(dst_data.join("accounts/1")).unwrap();
+        // #006: Stale v2 marker written before destination DB existed.
+        fs::write(dst_data.join(MARKER_FILE), b"2").unwrap();
+        // #007: Hidden file in empty slot 0 must survive flat import.
+        fs::write(dst_data.join("accounts/0/.local-only"), b"keep-me").unwrap();
+        // #008: Stray appearance.json in slot 1 must not block flat DB import.
+        fs::write(dst_data.join("accounts/1/appearance.json"), b"{}").unwrap();
+        create_messages_db(&src_data.join("oxigram.db"), "/old/m.jpg");
+
+        let report =
+            migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
+                .unwrap();
+        assert!(report.copied_flat_session, "flat DB must import despite v2 marker and stray appearance.json");
+        assert!(dst_data.join(TARGET_DB).is_file());
+        assert!(dst_data.join("accounts/0/.local-only").is_file(), "hidden file must not be wiped");
+        assert!(dst_data.join("accounts/1/appearance.json").is_file(), "stray appearance.json must survive");
+        assert_eq!(
+            fs::read_to_string(dst_data.join(MARKER_FILE)).unwrap(),
+            MARKER_VERSION
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

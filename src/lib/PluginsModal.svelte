@@ -4,6 +4,7 @@
   import { floatingWindow } from "./floatingWindow";
   import { liquidGlass, squish } from "./liquidGlass";
   import { showToast } from "./notify.svelte";
+  import { contextMenu, openMenu } from "./menu.svelte";
   import { trapFocusInContainer } from "./overlay";
   import { tokenizeCodeBlock } from "./codeHighlight";
   import { isBuiltinAyuFilter } from "./plugins/builtins";
@@ -154,7 +155,7 @@
     const cap = showAllSourceLines ? lines.length : Math.min(lines.length, 1500);
     const out: { num: number; tokens: ReturnType<typeof tokenizeCodeBlock> }[] = [];
     for (let i = 0; i < cap; i++) {
-      out.push({ num: i + 1, tokens: tokenizeCodeBlock(lines[i] ?? "") });
+      out.push({ num: i + 1, tokens: tokenizeCodeBlock(lines[i] ?? "", "js") });
     }
     return out;
   });
@@ -195,6 +196,7 @@
     // Yield keyboard handling when a higher-priority alertdialog (e.g. PluginDlpModal) is active.
     if (document.querySelector('[role="alertdialog"]')) return;
     if (event.key === "Escape") {
+      if (event.defaultPrevented || contextMenu.items.length > 0) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
@@ -462,7 +464,7 @@
         <span class="pm-safe-label">Безопасный режим</span>
         <span class="os-switch" class:on={pluginEngine.safeMode} aria-hidden="true"></span>
       </label>
-      <button type="button" class="close-btn" aria-label="Закрыть" onclick={onclose}>
+      <button type="button" class="sheet-close-btn" aria-label="Закрыть" onclick={onclose}>
         <Icon name="close" size={16} />
       </button>
     </div>
@@ -775,6 +777,8 @@
       <div class="pm-list">
         {#each filteredPlugins as plugin (plugin.id)}
           {@const stat = pluginEngine.stats[plugin.id]}
+          {@const activityCount = pluginEngine.getActivity(plugin.id).length}
+          {@const grantedPerms = plugin.permissions.filter((perm) => plugin.grantedPermissions.includes(perm)).length}
           <div class="pm-card" class:enabled={plugin.enabled && !pluginEngine.safeMode}>
             <div class="pm-card-top">
               <div class="pm-card-info">
@@ -799,13 +803,6 @@
                 {#if plugin.lastError}
                   <p class="pm-err-note">{plugin.lastError}</p>
                 {/if}
-                <div class="pm-chips">
-                  {#each plugin.permissions as perm (perm)}
-                    <span class="pm-chip" class:revoked={!plugin.grantedPermissions.includes(perm)}>
-                      {permTitle(perm)}
-                    </span>
-                  {/each}
-                </div>
               </div>
               <label class="pm-switch-wrap">
                 <input
@@ -821,24 +818,61 @@
             </div>
             <div class="pm-card-actions">
               <button type="button" class="mini-btn" onclick={() => void openSettings(plugin.id)}>Настройки</button>
-              <button type="button" class="mini-btn" onclick={() => (permsPluginId = plugin.id)}>Права</button>
-              <button type="button" class="mini-btn" onclick={() => (sourcePluginId = plugin.id)}>Код</button>
-              <button type="button" class="mini-btn" onclick={() => (activityPluginId = plugin.id)}>
-                Журнал{#if pluginEngine.getActivity(plugin.id).length > 0} ({pluginEngine.getActivity(plugin.id).length}){/if}
+              <button
+                type="button"
+                class="mini-btn pm-perm-summary"
+                class:partial={grantedPerms < plugin.permissions.length}
+                onclick={() => (permsPluginId = plugin.id)}
+                title={plugin.permissions.length
+                  ? plugin.permissions
+                      .map((perm) => `${permTitle(perm)}${plugin.grantedPermissions.includes(perm) ? "" : " (нет)"}`)
+                      .join(", ")
+                  : "Плагин не запрашивает прав"}
+              >
+                {plugin.permissions.length === 0 ? "Без прав" : `Права: ${grantedPerms}/${plugin.permissions.length}`}
               </button>
-              <button type="button" class="mini-btn" onclick={() => void togglePin(plugin.id, !plugin.pinned)}>
-                {plugin.pinned ? "Открепить" : "Закрепить"}
+              <button
+                type="button"
+                class="mini-btn pm-more-btn"
+                aria-haspopup="menu"
+                aria-label={`Ещё действия для ${plugin.name}`}
+                title="Ещё действия"
+                onclick={(event) =>
+                  openMenu(
+                    event,
+                    [
+                      {
+                        label: "Код",
+                        icon: "code",
+                        action: () => (sourcePluginId = plugin.id),
+                      },
+                      {
+                        label: activityCount > 0 ? `Журнал (${activityCount})` : "Журнал",
+                        icon: "info",
+                        action: () => (activityPluginId = plugin.id),
+                      },
+                      {
+                        label: plugin.pinned ? "Открепить" : "Закрепить",
+                        icon: plugin.pinned ? "unpin" : "pin",
+                        action: () => void togglePin(plugin.id, !plugin.pinned),
+                      },
+                      ...(!plugin.builtin
+                        ? [
+                            {
+                              label: "Удалить",
+                              icon: "delete",
+                              danger: true,
+                              disabled: busyId === plugin.id,
+                              action: () => void removePlugin(plugin.id),
+                            },
+                          ]
+                        : []),
+                    ],
+                    null,
+                  )}
+              >
+                ⋯
               </button>
-              {#if !plugin.builtin}
-                <button
-                  type="button"
-                  class="mini-btn danger"
-                  disabled={busyId === plugin.id}
-                  onclick={() => void removePlugin(plugin.id)}
-                >
-                  Удалить
-                </button>
-              {/if}
             </div>
           </div>
         {/each}
@@ -1026,9 +1060,10 @@
     left: 50%;
     transform: translate(-50%, -50%);
     z-index: calc(var(--z-modal, 50) + 1);
+    isolation: isolate;
     width: min(720px, calc(100vw - 32px));
     height: min(640px, calc(100vh - 40px));
-    border-radius: 22px;
+    border-radius: var(--radius-sheet, 20px);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -1040,7 +1075,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 14px 18px;
+    padding: 14px var(--space-5, 20px);
     border-bottom: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
   }
   .pm-title-wrap {
@@ -1050,11 +1085,11 @@
   }
   .pm-title-wrap h2 {
     margin: 0;
-    font-size: 16px;
+    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
   .pm-pill {
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     padding: 2px 8px;
     border-radius: 999px;
     background: color-mix(in srgb, var(--accent) 18%, transparent);
@@ -1074,24 +1109,13 @@
     align-items: center;
     gap: 8px;
     cursor: pointer;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
-  }
-  .close-btn {
-    border: 0;
-    background: color-mix(in srgb, var(--text) 8%, transparent);
-    color: var(--text);
-    width: 30px;
-    height: 30px;
-    border-radius: 999px;
-    display: grid;
-    place-items: center;
-    cursor: pointer;
   }
   .pm-tabs {
     display: flex;
     gap: 6px;
-    padding: 10px 18px 8px;
+    padding: 10px var(--space-5, 20px) 8px;
     border-bottom: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
   }
   .pm-tab {
@@ -1100,7 +1124,7 @@
     color: var(--text-dim);
     padding: 6px 12px;
     border-radius: 10px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
   }
@@ -1112,7 +1136,7 @@
     flex: 1;
     overflow: auto;
     overscroll-behavior: contain;
-    padding: 14px 18px 18px;
+    padding: 16px var(--space-5, 20px) var(--space-5, 20px);
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -1130,7 +1154,7 @@
     padding: 8px 12px;
     border-radius: 10px;
     background: color-mix(in srgb, #f59e0b 16%, transparent);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
   .pm-list {
     display: flex;
@@ -1169,15 +1193,15 @@
   }
   .pm-card-name {
     font-weight: 600;
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
   }
   .pm-ver {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
   .pm-tag {
-    font-size: 10.5px;
-    padding: 1px 7px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    padding: 2px 8px;
     border-radius: 999px;
     background: color-mix(in srgb, var(--text) 10%, transparent);
   }
@@ -1191,11 +1215,11 @@
   }
   .pm-card-desc {
     margin: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
   .pm-meta-row {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     display: flex;
     gap: 6px;
     flex-wrap: wrap;
@@ -1207,7 +1231,7 @@
     margin-top: 2px;
   }
   .pm-chip {
-    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     padding: 2px 7px;
     border: 1px solid transparent;
     border-radius: 6px;
@@ -1228,31 +1252,49 @@
     border-radius: 8px;
     background: color-mix(in srgb, var(--text) 9%, transparent);
     color: var(--text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
   }
   .mini-btn.danger {
     color: var(--danger, #ff7b7b);
+  }
+  .pm-perm-summary {
+    font-variant-numeric: tabular-nums;
+  }
+  .pm-perm-summary.partial {
+    color: var(--warning-fg, var(--text));
+  }
+  :global(:root[data-theme="light"]) .pm-perm-summary.partial {
+    color: #8a5a00;
+  }
+  .pm-more-btn {
+    min-width: 32px;
+    padding-inline: 8px;
+    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
+    line-height: 1;
+  }
+  .mini-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .pm-switch-wrap {
     cursor: pointer;
     align-self: flex-start;
   }
   .os-input,
-  .os-textarea,
-  .os-select {
+  .os-textarea {
     background: color-mix(in srgb, var(--text) 7%, transparent);
     border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
     border-radius: 10px;
     padding: 7px 10px;
     color: var(--text);
     font: inherit;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
   .pm-code-input,
   .pm-code-view {
     font-family: "Cascadia Mono", Consolas, monospace;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     line-height: 1.45;
   }
   .pm-code-view {
@@ -1312,7 +1354,7 @@
   }
   .pm-set-header {
     margin: 6px 0 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--text-dim);
@@ -1325,18 +1367,18 @@
   .pm-set-title,
   .pm-perm-title {
     display: block;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
   }
   .pm-set-sub,
   .pm-perm-sub {
     display: block;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
   .pm-set-text {
     margin: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -1350,7 +1392,7 @@
     gap: 8px;
   }
   .pm-risk {
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     padding: 2px 8px;
     border-radius: 999px;
   }
@@ -1366,7 +1408,7 @@
   .pm-findings {
     margin: 0;
     padding-left: 18px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
   .pm-grant-checks {
     display: flex;
@@ -1377,16 +1419,16 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
   .pm-err-note {
     margin: 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--danger, #ff7b7b);
   }
   .pm-ok-note {
     margin: 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--ok);
   }
   .pm-logs-list {
@@ -1394,7 +1436,7 @@
     flex-direction: column;
     gap: 4px;
     font-family: "Cascadia Mono", Consolas, monospace;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
   }
   .pm-log-row {
     display: flex;
@@ -1420,7 +1462,7 @@
     border: 0;
     border-radius: 10px;
     padding: 7px 14px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
   }
@@ -1454,7 +1496,7 @@
     border: 0;
     background: transparent;
     color: var(--text-dim);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     padding: 4px 8px;
     border-radius: 8px;
     cursor: pointer;
@@ -1468,11 +1510,11 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
   }
   .pm-hash-val {
     font-family: "Cascadia Mono", Consolas, monospace;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1480,7 +1522,7 @@
   }
   .pm-code-lines {
     font-family: "Cascadia Mono", Consolas, monospace;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     line-height: 1.5;
     overflow: auto;
     padding: 8px 0;
@@ -1494,7 +1536,7 @@
     white-space: pre;
   }
   .pm-line-no {
-    min-width: 34px;
+    min-width: 4ch;
     text-align: right;
     color: var(--text-dim);
     opacity: 0.55;
@@ -1540,6 +1582,55 @@
   .pm-chip.warn-chip {
     border-color: color-mix(in srgb, var(--warning-border, #f59e0b) 65%, transparent);
     color: var(--warning-fg, #fbbf24);
+  }
+  .pm-head,
+  .pm-title-wrap,
+  .pm-head-actions,
+  .pm-tabs,
+  .pm-toolbar,
+  .pm-card-top,
+  .pm-set-row,
+  .pm-perm-row,
+  .pm-sub-head,
+  .pm-install-head,
+  .pm-logs-head,
+  .pm-backup-actions,
+  .pm-scan-head {
+    flex-wrap: wrap;
+  }
+  .pm-title-wrap,
+  .pm-head-actions,
+  .pm-card-info,
+  .pm-set-col,
+  .pm-hash-row,
+  .pm-log-row {
+    min-width: 0;
+  }
+  .pm-log-id {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .mini-btn,
+  .pm-guard-btn {
+    min-height: 28px;
+  }
+  .pm-set-row-head {
+    gap: 8px;
+  }
+  .pm-set-title,
+  .pm-perm-title,
+  .pm-set-sub,
+  .pm-perm-sub,
+  .pm-set-text {
+    overflow-wrap: anywhere;
+  }
+  .pm-hash-val {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .pm-guard-seg {
+    max-width: 100%;
+    flex-wrap: wrap;
   }
   @media (prefers-reduced-motion: reduce) {
     .os-switch,

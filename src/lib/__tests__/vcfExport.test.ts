@@ -17,4 +17,14 @@ describe("vcfExport", () => {
     expect(vcf).toContain("FN:Contact 202\r\n");
     expect(vcf.endsWith("END:VCARD")).toBe(true);
   });
+
+  it("normalizes phone numbers with spaces/multiple pluses and skips empty phones (#023)", () => {
+    const vcf = buildContactsVcf([
+      { id: 303, title: "Bob", photoId: null, presence: null, phone: "++7 (999) 111-22-33", username: "@bob_dev" },
+      { id: 404, title: "Hidden", photoId: null, presence: null, phone: null, username: null },
+    ]);
+    expect(vcf).toContain("TEL;TYPE=CELL:+79991112233\r\n");
+    expect(vcf).toContain("NOTE:Telegram ID: 303 · @bob_dev\r\n");
+    expect(vcf).not.toContain("TEL;TYPE=CELL:++");
+  });
 });

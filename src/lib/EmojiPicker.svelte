@@ -658,9 +658,13 @@
   function tabStops(): HTMLElement[] {
     if (!panel) return [];
     const stops: HTMLElement[] = [];
-    stops.push(...visiblePanelControls(".picker-mode-bar button[role='tab']:not(:disabled)"));
     if (pickerTab === "emoji") {
       if (isStopAvailable(searchInput)) stops.push(searchInput);
+      const pinBtn = panel.querySelector<HTMLButtonElement>("button.emoji-pin-btn");
+      if (isStopAvailable(pinBtn)) stops.push(pinBtn);
+    }
+    stops.push(...visiblePanelControls(".picker-mode-bar button[role='tab']:not(:disabled)"));
+    if (pickerTab === "emoji") {
       const activeTab = catsEl?.querySelector<HTMLButtonElement>('button[role="tab"][tabindex="0"]:not(:disabled)');
       if (isStopAvailable(activeTab)) stops.push(activeTab);
       const activeEmoji = emojiButtons().find((button) => button.tabIndex === 0 && isStopAvailable(button));
@@ -701,6 +705,11 @@
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
+      if (pickerTab === "emoji" && query) {
+        query = "";
+        searchInput?.focus({ preventScroll: true });
+        return;
+      }
       onclose();
     } else if (event.key === "Tab") {
       trapTab(event);
@@ -866,8 +875,34 @@
   onkeydown={navigate}
 >
   <div class="emoji-head">
+    {#if pickerTab === "emoji"}
+      <div class="emoji-search-row">
+        <input
+          class="emoji-search"
+          type="search"
+          placeholder="Поиск эмодзи"
+          aria-label="Поиск эмодзи"
+          bind:value={query}
+          bind:this={searchInput}
+        />
+        <button
+          type="button"
+          class="emoji-pin-btn"
+          class:on={settings.emojiKeepOpen}
+          aria-pressed={settings.emojiKeepOpen}
+          aria-label="Не закрывать панель после выбора эмодзи"
+          title="Не закрывать панель после выбора эмодзи"
+          onclick={() => {
+            settings.emojiKeepOpen = !settings.emojiKeepOpen;
+            saveSettings();
+          }}
+        >
+          📌
+        </button>
+      </div>
+    {/if}
     {#if hasMediaTabs}
-      <div class="picker-mode-bar" role="tablist" aria-label="Режим панели">
+      <div class="picker-mode-bar" class:solo={pickerTab !== "emoji"} role="tablist" aria-label="Режим панели">
         <button
           type="button"
           role="tab"
@@ -902,35 +937,12 @@
       </div>
     {/if}
     {#if pickerTab === "emoji"}
-      <div class="emoji-search-row">
-      <input
-        class="emoji-search"
-        type="search"
-        placeholder="Поиск эмодзи"
-        aria-label="Поиск эмодзи"
-        bind:value={query}
-        bind:this={searchInput}
-      />
-      <button
-        type="button"
-        class="emoji-pin-btn"
-        class:on={settings.emojiKeepOpen}
-        aria-pressed={settings.emojiKeepOpen}
-        title="Не закрывать панель после выбора эмодзи"
-        onclick={() => {
-          settings.emojiKeepOpen = !settings.emojiKeepOpen;
-          saveSettings();
-        }}
+      <div
+        class="emoji-cats"
+        role="tablist"
+        aria-label="Категории эмодзи"
+        bind:this={catsEl}
       >
-        📌
-      </button>
-    </div>
-    <div
-      class="emoji-cats"
-      role="tablist"
-      aria-label="Категории эмодзи"
-      bind:this={catsEl}
-    >
       <div class="cats-pill" bind:this={pillEl} aria-hidden="true"></div>
       {#each categories as cat (cat.id)}
         <button
@@ -1142,13 +1154,15 @@
   .emoji-head {
     flex: none;
     display: flex;
-    flex-direction: column;
+    flex-wrap: wrap;
+    align-items: center;
     gap: 6px;
     padding-bottom: 6px;
     border-bottom: 1px solid var(--contour-edge);
   }
 
   .emoji-search-row {
+    flex: 1 0 100%;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -1157,15 +1171,15 @@
   .emoji-search {
     flex: 1;
     min-width: 0;
-    height: 32px;
+    min-height: 30px;
+    height: auto;
     padding: 4px 12px;
     border-radius: var(--radius-pill, 9999px);
-    border: 1px solid rgb(255 255 255 / 12%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 76%, rgb(10 14 22 / 68%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    box-shadow: none;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.25;
   }
 
   .emoji-pin-btn {
@@ -1191,6 +1205,8 @@
 
   .emoji-cats {
     position: relative;
+    flex: 1 1 0;
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 2px;
@@ -1212,13 +1228,9 @@
     pointer-events: none;
     opacity: 0;
     border-radius: var(--radius-pill, 9999px);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 14%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
-      color-mix(in srgb, var(--accent) 22%, rgb(18 23 34 / 78%));
-    border: 1px solid color-mix(in srgb, var(--accent) 50%, rgb(255 255 255 / 26%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 22%),
-      inset 0 -1px 0 rgb(0 0 0 / 24%);
+    background: color-mix(in srgb, var(--accent) 20%, rgb(18 23 34 / 72%));
+    border: 1px solid color-mix(in srgb, var(--accent) 44%, var(--contour-edge));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
   }
 
   :global(:root[data-theme="light"]) .emoji-search {
@@ -1228,25 +1240,22 @@
   }
 
   :global(:root[data-theme="light"]) .cats-pill {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 68%) 100%),
-      color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 92%));
-    border-color: color-mix(in srgb, var(--accent) 52%, rgb(15 23 42 / 18%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 96%),
-      0 1px 3px rgb(15 23 42 / 8%);
+    background: color-mix(in srgb, var(--accent) 16%, rgb(255 255 255 / 92%));
+    border-color: color-mix(in srgb, var(--accent) 42%, rgb(15 23 42 / 16%));
+    box-shadow: 0 1px 2px rgb(15 23 42 / 6%);
   }
 
   .emoji-cats button[role="tab"] {
     position: relative;
     z-index: 1;
     flex: 1 0 auto;
-    min-width: 30px;
-    height: 28px;
+    min-width: 32px;
+    min-height: 30px;
+    height: auto;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    padding: 0 6px;
+    padding: 2px 6px;
     border: none;
     border-radius: var(--radius-pill, 9999px);
     background: transparent;
@@ -1337,34 +1346,51 @@
   }
 
   .picker-mode-bar {
-    display: grid;
-    grid-auto-flow: column;
-    grid-auto-columns: minmax(0, 1fr);
-    gap: 4px;
-    padding: 3px;
-    border-radius: 12px;
-    background: color-mix(in srgb, var(--bg-input) 72%, transparent);
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 55%;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-pill, 9999px);
+    overflow-x: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: none;
+    background: color-mix(in srgb, var(--bg-input) 78%, transparent);
+  }
+
+  .picker-mode-bar::-webkit-scrollbar {
+    display: none;
   }
 
   .picker-mode-bar button {
-    height: max(26px, calc(22px * var(--text-scale, var(--scale, 1))));
-    min-width: 0;
-    padding: 0 4px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    flex: 0 0 auto;
+    min-height: 30px;
+    padding: 3px 10px;
     border: none;
-    border-radius: 9px;
+    border-radius: var(--radius-pill, 9999px);
     background: transparent;
     color: var(--text-dim);
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-xs);
     font-weight: 600;
+    line-height: 1.2;
+    white-space: nowrap;
     cursor: pointer;
   }
 
   .picker-mode-bar button.on {
     background: color-mix(in srgb, var(--accent) 22%, transparent);
     color: var(--text);
+  }
+
+  .picker-mode-bar.solo {
+    flex: 1 1 100%;
+    max-width: none;
+  }
+
+  .picker-mode-bar.solo button {
+    flex: 1 1 0;
   }
 
   .sticker-packs {

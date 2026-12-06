@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use grammers_client::update::Update;
 use grammers_client::{Client, InvocationError, tl};
-use grammers_client::sender::UpdatesConfiguration;
-use grammers_session::types::{PeerId, UpdateState};
+use grammers_client::sender::{UpdatesBatchMeta, UpdatesConfiguration, UpdatesSyncEvent};
+use grammers_session::types::{PeerId, UpdateState, UpdatesState};
 use grammers_session::updates::{MessageBox, State, UpdatesLike};
 use rusqlite::OptionalExtension;
 use serde::Serialize;
@@ -74,6 +74,10 @@ pub enum UiEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         hidden_by_block_list: Option<bool>,
+        /// True when Telegram marked the incoming message as silent (#042).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        silent: Option<bool>,
     },
     Edited {
         message: MessageRow,
@@ -174,12 +178,57 @@ pub enum UiEvent {
         id: i32,
         forwards: i32,
     },
+    /// Server reported `updates.differenceTooLong`: the window should reload dialogs
+    /// and the active chat's head history (#013).
+    ResyncRequired,
+    /// A dialog's manual "mark as unread" badge changed remotely (#017).
+    UnreadMark {
+        peer_id: i64,
+        unread_mark: bool,
+    },
+    /// A dialog was moved into or out of the Archive folder on another client (#021).
+    DialogArchived {
+        peer_id: i64,
+        archived: bool,
+    },
+    /// A dialog's notification mute state changed on another client (#022).
+    DialogMuted {
+        peer_id: i64,
+        muted: bool,
+    },
+    /// Server dialog filters (folders) were added, edited, deleted, or reordered (#046).
+    FoldersChanged,
 }
 
 /// The window's end of the event stream. One channel is attached by
 /// `subscribe` and every account's sink writes its tagged batches into it;
 /// with no window attached, events are simply not sent and the cache alone
 /// keeps up.
+/// Currently focused chat + optional forum topic in the main window (#041).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActiveView {
+    pub(crate) peer_id: Option<i64>,
+    pub(crate) topic_id: Option<i32>,
+}
+
+impl ActiveView {
+    pub(crate) fn new(peer_id: Option<i64>, topic_id: Option<i32>) -> Self {
+        match peer_id {
+            Some(pid) if pid != 0 => Self {
+                peer_id: Some(pid),
+                topic_id,
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
+/// Returns true iff `view` is actively viewing the chat (and topic, when a
+/// specific forum topic is open) of an incoming message (#041).
+pub(crate) fn view_covers_message(view: ActiveView, peer_id: i64, topic_id: Option<i32>) -> bool {
+    view.peer_id == Some(peer_id) && (view.topic_id.is_none() || view.topic_id == topic_id)
+}
+
 pub struct UiSink {
     /// Which account this sink speaks for (slot and display name).
     account: String,
@@ -187,9 +236,9 @@ pub struct UiSink {
     channel: Mutex<Option<Channel<Vec<UiEventEnvelope>>>>,
     /// The app, for system notifications; set once at start-up.
     app: std::sync::OnceLock<tauri::AppHandle>,
-    /// The chat open in the window, or 0: its messages need no notification
-    /// while the window has focus.
-    active_chat: std::sync::atomic::AtomicI64,
+    /// The chat + optional forum topic open in the window: its messages need
+    /// no notification while the window has focus (#041).
+    active_view: Mutex<ActiveView>,
     /// Whether the window currently shows this account. Foreign accounts'
     /// events are dropped at SEND time (the window discards them anyway);
     /// the cache and the backend notifications still process everything.
@@ -219,7 +268,7 @@ impl UiSink {
             name: name.to_owned(),
             channel: Mutex::new(None),
             app: std::sync::OnceLock::new(),
-            active_chat: std::sync::atomic::AtomicI64::new(0),
+            active_view: Mutex::new(ActiveView::default()),
             window_active: std::sync::atomic::AtomicBool::new(true),
             security: std::sync::OnceLock::new(),
             settings: std::sync::OnceLock::new(),
@@ -246,15 +295,28 @@ impl UiSink {
         let _ = self.app.set(app);
     }
 
+    pub(crate) fn set_active_view(&self, view: ActiveView) {
+        if let Ok(mut guard) = self.active_view.lock() {
+            *guard = view;
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn set_active_chat(&self, peer_id: Option<i64>) {
-        self.active_chat
-            .store(peer_id.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+        self.set_active_view(ActiveView::new(peer_id, None));
     }
 
     /// Shows a system notification for an incoming message unless the chat
     /// is muted or the user is looking at it right now. Works with the window
     /// closed to the tray too.
-    fn notify(&self, db: &Db, message: &MessageRow, peer: &PeerSummary, sender: &str) {
+    fn notify(
+        &self,
+        db: &Db,
+        message: &MessageRow,
+        peer: &PeerSummary,
+        topic_id: Option<i32>,
+        sender: &str,
+    ) {
         use tauri::Manager;
         use tauri_plugin_notification::NotificationExt;
 
@@ -270,9 +332,13 @@ impl UiSink {
         let looking = app.get_webview_window("main").is_some_and(|window| {
             window.is_focused().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
         });
-        let active = self.active_chat.load(std::sync::atomic::Ordering::Relaxed);
+        let active = self
+            .active_view
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_default();
         if looking
-            && active == message.peer_id
+            && view_covers_message(active, message.peer_id, topic_id)
             && self.window_active.load(std::sync::atomic::Ordering::Relaxed)
         {
             return;
@@ -398,7 +464,13 @@ pub async fn run(
     // stored update state and replays the difference, so the cache (and the
     // tray counters) stay honest without opening every chat. The batched
     // writes below absorb the replay flood in one transaction per window.
-    let configuration = UpdatesConfiguration { catch_up: true };
+    let (sync_tx, mut sync_rx) = mpsc::unbounded_channel::<UpdatesSyncEvent>();
+    let (meta_tx, mut meta_rx) = mpsc::unbounded_channel::<UpdatesBatchMeta>();
+    let configuration = UpdatesConfiguration {
+        catch_up: true,
+        sync_events: Some(sync_tx),
+        batch_meta: Some(meta_tx),
+    };
     let mut stream = match client.stream_updates(receiver, configuration).await {
         Ok(stream) => stream,
         Err(_) => {
@@ -416,7 +488,11 @@ pub async fn run(
     }
 
     enum ForwardedRaw<T> {
-        Item(T),
+        Batch {
+            items: Vec<T>,
+            atomic: bool,
+            final_state: Option<UpdatesState>,
+        },
         Disconnected,
         Dropped,
     }
@@ -428,26 +504,80 @@ pub async fn run(
         let mut in_error = false;
         loop {
             match stream.next_raw().await {
-                Ok(item) => {
+                Ok(first_item) => {
                     in_error = false;
                     backoff = initial_backoff;
-                    if raw_tx.send(ForwardedRaw::Item(item)).await.is_err() {
-                        break;
+                    let meta = meta_rx.try_recv().ok();
+                    let expected_count = meta.as_ref().map_or(1, |m| m.count.max(1));
+                    let atomic = meta.as_ref().is_some_and(|m| m.atomic);
+                    let final_state = meta.map(|m| m.state);
+                    let mut items = Vec::with_capacity(expected_count);
+                    items.push(first_item);
+                    let mut stream_err = None;
+                    for _ in 1..expected_count {
+                        match stream.next_raw().await {
+                            Ok(next_item) => items.push(next_item),
+                            Err(err) => {
+                                stream_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    let incomplete = stream_err.is_some() && items.len() < expected_count;
+                    // Never commit a truncated atomic GetDifference batch or its final PTS cursor;
+                    // discard incomplete atomic batches and strip final_state on partial non-atomic
+                    // batches so reconnect resyncs the gap instead of silently skipping updates.
+                    if !(incomplete && atomic) {
+                        let safe_final_state = if incomplete { None } else { final_state };
+                        if raw_tx
+                            .send(ForwardedRaw::Batch {
+                                items,
+                                atomic,
+                                final_state: safe_final_state,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    if let Some(err) = stream_err {
+                        match err {
+                            InvocationError::Dropped(_) => {
+                                let _ = raw_tx.send(ForwardedRaw::Dropped).await;
+                                break;
+                            }
+                            other => {
+                                if !in_error {
+                                    if raw_tx.send(ForwardedRaw::Disconnected).await.is_err() {
+                                        break;
+                                    }
+                                    in_error = true;
+                                }
+                                let wait = flood_wait_delay(&other).unwrap_or(backoff);
+                                tokio::select! {
+                                    _ = sleep(wait) => {}
+                                    _ = raw_tx.closed() => break,
+                                }
+                                backoff = (backoff * 2).min(MAX_BACKOFF);
+                            }
+                        }
                     }
                 }
                 Err(InvocationError::Dropped(_)) => {
                     let _ = raw_tx.send(ForwardedRaw::Dropped).await;
                     break;
                 }
-                Err(_) => {
+                Err(err) => {
                     if !in_error {
                         if raw_tx.send(ForwardedRaw::Disconnected).await.is_err() {
                             break;
                         }
                         in_error = true;
                     }
+                    let wait = flood_wait_delay(&err).unwrap_or(backoff);
                     tokio::select! {
-                        _ = sleep(backoff) => {}
+                        _ = sleep(wait) => {}
                         _ = raw_tx.closed() => break,
                     }
                     backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -461,16 +591,88 @@ pub async fn run(
     let mut stashed = None;
     let mut refresh_block_list = true;
     let mut next_block_refresh = tokio::time::Instant::now();
+    let mut raw_streak: usize = 0;
+    const MAX_RAW_STREAK: usize = 32;
     loop {
-        let next_item = match stashed.take() {
-            Some(item) => Some(item),
-            None => raw_rx.recv().await,
+        enum NextStep<T> {
+            Raw(Option<ForwardedRaw<T>>),
+            Sync(UpdatesSyncEvent),
+        }
+        let next_step = if let Some(item) = stashed.take() {
+            NextStep::Raw(Some(item))
+        } else if raw_streak < MAX_RAW_STREAK {
+            tokio::select! {
+                biased;
+                maybe_raw = raw_rx.recv() => {
+                    raw_streak += 1;
+                    NextStep::Raw(maybe_raw)
+                }
+                maybe_sync = sync_rx.recv() => {
+                    raw_streak = 0;
+                    match maybe_sync {
+                        Some(ev) => NextStep::Sync(ev),
+                        None => NextStep::Raw(raw_rx.recv().await),
+                    }
+                }
+            }
+        } else {
+            raw_streak = 0;
+            tokio::select! {
+                maybe_sync = sync_rx.recv() => match maybe_sync {
+                    Some(ev) => NextStep::Sync(ev),
+                    None => NextStep::Raw(raw_rx.recv().await),
+                },
+                maybe_raw = raw_rx.recv() => NextStep::Raw(maybe_raw),
+            }
         };
-        let (first, mut watermark) = match next_item {
-            Some(ForwardedRaw::Item((raw, state, peers))) => {
-                let mut watermark = BatchWatermark::default();
-                watermark.observe(&state);
-                (Update::from_raw(&client, raw, state, peers), watermark)
+
+        if let NextStep::Sync(sync_ev) = next_step {
+            let (state, needs_resync) = match sync_ev {
+                UpdatesSyncEvent::SyncAlive { state } => (state, false),
+                UpdatesSyncEvent::DifferenceTooLong { state } => (state, true),
+            };
+            // Persist empty-difference / GetState cursor advances (#026) and
+            // restore online status on silent reconnects (#028) without waiting for
+            // a non-empty user message.
+            let db_bg = db.clone();
+            let state_bg = UpdateState::All(state);
+            let durable = tokio::task::spawn_blocking(move || match db_bg.lock() {
+                Ok(mut conn) => {
+                    let mut empty_events = Vec::new();
+                    commit_batch(&mut conn, Vec::new(), &[state_bg], &mut empty_events)
+                }
+                Err(err) => {
+                    tracing::warn!("sync state persist could not lock db: {err}");
+                    false
+                }
+            })
+            .await
+            .unwrap_or(false);
+            if !durable {
+                return;
+            }
+            let mut evs = Vec::new();
+            if first_batch || !online_state {
+                first_batch = false;
+                online_state = true;
+                online.store(true, Ordering::Relaxed);
+                refresh_block_list = true;
+                next_block_refresh = tokio::time::Instant::now();
+                evs.push(UiEvent::Connection { online: true });
+            }
+            if needs_resync {
+                evs.push(UiEvent::ResyncRequired);
+            }
+            if !evs.is_empty() {
+                ui.send(evs);
+            }
+            continue;
+        }
+
+        let NextStep::Raw(next_item) = next_step else { unreachable!() };
+        let (first_items, first_atomic, first_final_state) = match next_item {
+            Some(ForwardedRaw::Batch { items, atomic, final_state }) => {
+                (items, atomic, final_state)
             }
             // The network task is gone (sign-out or shutdown): nothing to read.
             Some(ForwardedRaw::Dropped) | None => {
@@ -487,11 +689,12 @@ pub async fn run(
             }
         };
 
+        let mut watermark = BatchWatermark::default();
         let mut events = Vec::new();
         let mut ops = Vec::new();
         let mut media = Vec::new();
         let mut block_changes = Vec::new();
-        let mut batch_updates = 1usize;
+        let mut batch_updates = first_items.len();
         if first_batch || !online_state {
             first_batch = false;
             online_state = true;
@@ -500,23 +703,56 @@ pub async fn run(
             next_block_refresh = tokio::time::Instant::now();
             events.push(UiEvent::Connection { online: true });
         }
-        events.extend(apply(&mut ops, &mut media, &mut block_changes, first, &settings, &ui.account, self_id));
-        // Gather whatever else arrives within one anchored BATCH_WINDOW without
-        // ever cancelling `stream.next_raw()` mid-RPC.
-        let deadline = tokio::time::Instant::now() + BATCH_WINDOW;
-        while batch_updates < MAX_BATCH {
-            match tokio::time::timeout_at(deadline, raw_rx.recv()).await {
-                Ok(Some(ForwardedRaw::Item((raw, state, peers)))) => {
-                    batch_updates += 1;
-                    watermark.observe(&state);
-                    let update = Update::from_raw(&client, raw, state, peers);
-                    events.extend(apply(&mut ops, &mut media, &mut block_changes, update, &settings, &ui.account, self_id));
+        for (raw, state, peers) in first_items {
+            watermark.observe(&state);
+            let update = Update::from_raw(&client, raw, state, peers);
+            apply(
+                &mut ops,
+                &mut media,
+                &mut block_changes,
+                &mut events,
+                update,
+                &settings,
+                &ui.account,
+                self_id,
+            );
+        }
+        // An atomic difference response (`GetDifference` / `GetChannelDifference`) commits
+        // ALL of its rows together with its exact final state in ONE transaction (#025),
+        // never splitting mid-response across `MAX_BATCH`. Non-atomic live socket packets
+        // still coalesce within `BATCH_WINDOW` up to `MAX_BATCH`.
+        let mut final_full_state = if first_atomic { first_final_state } else { None };
+        if !first_atomic {
+            let deadline = tokio::time::Instant::now() + BATCH_WINDOW;
+            while batch_updates < MAX_BATCH {
+                match tokio::time::timeout_at(deadline, raw_rx.recv()).await {
+                    Ok(Some(ForwardedRaw::Batch {
+                        items,
+                        atomic: false,
+                        ..
+                    })) => {
+                        batch_updates += items.len();
+                        for (raw, state, peers) in items {
+                            watermark.observe(&state);
+                            let update = Update::from_raw(&client, raw, state, peers);
+                            apply(
+                                &mut ops,
+                                &mut media,
+                                &mut block_changes,
+                                &mut events,
+                                update,
+                                &settings,
+                                &ui.account,
+                                self_id,
+                            );
+                        }
+                    }
+                    Ok(Some(edge)) => {
+                        stashed = Some(edge);
+                        break;
+                    }
+                    Ok(None) | Err(_) => break,
                 }
-                Ok(Some(edge)) => {
-                    stashed = Some(edge);
-                    break;
-                }
-                Ok(None) | Err(_) => break,
             }
         }
         // Coalesce/dedup the batch's cache ops, preserving arrival order for
@@ -524,9 +760,14 @@ pub async fn run(
         // safety rules: adjacent bumps/disjoint Saves, last Read* per peer).
         let merged = coalesce_ops(ops);
         // The watermark of EVERY message box the batch touched (F-1: a mixed
-        // private+channel batch must not leave a box behind). Computed BEFORE
-        // the transaction so it can commit atomically with the cache ops.
-        let states = watermark.into_states();
+        // private+channel batch must not leave a box behind). For an atomic
+        // difference response, persist its exact post-response `UpdatesState`
+        // so all rows commit atomically with the final cursor (#025).
+        let states = if let Some(full) = final_full_state.take() {
+            vec![UpdateState::All(full)]
+        } else {
+            watermark.into_states()
+        };
         // One transaction for the whole batch, operations in arrival order: a
         // burst costs one commit, not one per message. The watermark writes
         // ride the SAME transaction, so a rollback rewinds the state too and
@@ -637,16 +878,36 @@ fn commit_batch(
             return false;
         }
     };
+    let mut ctx = ReplayContext::default();
     for op in merged {
         // Poll updates produce their refresh HERE, after the merge is written:
         // the event is the re-read row.
-        match replay(&tx, op) {
+        match replay_with_ctx(&tx, op, &mut ctx) {
             Ok(mut replayed) => events.append(&mut replayed),
             Err(err) => {
                 tracing::warn!("update replay failed; batch rolled back: {err}");
                 return false;
             }
         }
+    }
+    // Drop UI events for rows that the transaction rejected (tombstoned or stale edits) (#002).
+    // When a key had both an accepted save and a rejected stale edit in the same batch,
+    // keep only the event whose edit_date matches the accepted row so stale edits cannot
+    // overwrite newer UI state.
+    if !ctx.rejected.is_empty() {
+        events.retain(|ev| match ev {
+            UiEvent::Message { message, .. } | UiEvent::Edited { message } => {
+                let key = (message.peer_id, message.id);
+                if !ctx.rejected.contains(&key) {
+                    true
+                } else {
+                    ctx.accepted
+                        .get(&key)
+                        .is_some_and(|(ed, text)| *ed == message.edit_date && *text == message.text)
+                }
+            }
+            _ => true,
+        });
     }
     // The watermark rides the same transaction: a failure here rolls back the
     // ops above too (dropping `tx` without a commit rolls back).
@@ -688,12 +949,14 @@ fn commit_batch(
 /// and `Archive` are never merged (order/identity sensitive).
 fn coalesce_ops(ops: Vec<CacheOp>) -> Vec<CacheOp> {
     // Pass 1 — per-peer Read* dedup, last occurrence wins (in place).
-    let mut last_inbox: HashMap<i64, usize> = HashMap::new();
+    let mut last_inbox: HashMap<i64, (usize, i32)> = HashMap::new();
     let mut last_outbox: HashMap<i64, (usize, i32)> = HashMap::new();
     for (index, op) in ops.iter().enumerate() {
         match op {
-            CacheOp::ReadInbox { peer_id, .. } => {
-                last_inbox.insert(*peer_id, index);
+            CacheOp::ReadInbox { peer_id, max_id, .. } => {
+                let slot = last_inbox.entry(*peer_id).or_insert((index, *max_id));
+                slot.0 = index;
+                slot.1 = slot.1.max(*max_id);
             }
             CacheOp::ReadOutbox { peer_id, max_id } => {
                 let slot = last_outbox.entry(*peer_id).or_insert((index, *max_id));
@@ -706,8 +969,16 @@ fn coalesce_ops(ops: Vec<CacheOp>) -> Vec<CacheOp> {
     let mut deduped: Vec<CacheOp> = Vec::with_capacity(ops.len());
     for (index, op) in ops.into_iter().enumerate() {
         match &op {
-            CacheOp::ReadInbox { peer_id, .. } => {
-                if last_inbox.get(peer_id) != Some(&index) {
+            CacheOp::ReadInbox { peer_id, still_unread, .. } => {
+                if let Some(&(last, max_id)) = last_inbox.get(peer_id) {
+                    if last != index {
+                        continue;
+                    }
+                    deduped.push(CacheOp::ReadInbox {
+                        peer_id: *peer_id,
+                        still_unread: *still_unread,
+                        max_id,
+                    });
                     continue;
                 }
             }
@@ -741,15 +1012,23 @@ fn coalesce_ops(ops: Vec<CacheOp>) -> Vec<CacheOp> {
     let mut bump_indices: HashMap<i64, usize> = HashMap::new();
     for op in deduped {
         match op {
-            CacheOp::BumpUnread { peer_id, delta } => {
+            CacheOp::BumpUnread { peer_id, delta, msg_ids } => {
                 if let Some(&idx) = bump_indices.get(&peer_id) {
-                    if let CacheOp::BumpUnread { delta: sum, .. } = &mut merged[idx] {
-                        *sum += delta;
-                        continue;
+                    if let CacheOp::BumpUnread {
+                        delta: sum,
+                        msg_ids: prev_ids,
+                        ..
+                    } = &mut merged[idx]
+                    {
+                        if prev_ids.is_empty() == msg_ids.is_empty() {
+                            *sum += delta;
+                            prev_ids.extend(msg_ids);
+                            continue;
+                        }
                     }
                 }
                 bump_indices.insert(peer_id, merged.len());
-                merged.push(CacheOp::BumpUnread { peer_id, delta });
+                merged.push(CacheOp::BumpUnread { peer_id, delta, msg_ids });
             }
             CacheOp::Save(rows) => {
                 let merge_idx = active_save_idx.filter(|_| {
@@ -882,6 +1161,9 @@ fn changed_unread(event: &UiEvent) -> bool {
             | UiEvent::Deleted { .. }
             | UiEvent::ReadOutbox { .. }
             | UiEvent::ReadInbox { .. }
+            | UiEvent::UnreadMark { .. }
+            | UiEvent::DialogArchived { .. }
+            | UiEvent::DialogMuted { .. }
     )
 }
 
@@ -898,13 +1180,24 @@ fn message_is_fresh(date: i64, now: i64) -> bool {
 /// through the SAME stream as live updates (no phase marker), so freshness by
 /// `message.date` is what separates a stale replay from live news. Non-message
 /// events are ignored here (only new messages ring).
-fn fresh_message_notifications(events: &[UiEvent], now: i64) -> Vec<(&MessageRow, &PeerSummary)> {
+fn fresh_message_notifications(
+    events: &[UiEvent],
+    now: i64,
+) -> Vec<(&MessageRow, &PeerSummary, Option<i32>)> {
     events
         .iter()
         .filter_map(|event| match event {
-            UiEvent::Message { message, peer, hidden_by_block_list, .. }
-                if hidden_by_block_list != &Some(true) && message_is_fresh(message.date, now) => {
-                Some((message, peer))
+            UiEvent::Message {
+                message,
+                peer,
+                topic_id,
+                hidden_by_block_list,
+                silent,
+            } if silent != &Some(true)
+                && hidden_by_block_list != &Some(true)
+                && message_is_fresh(message.date, now) =>
+            {
+                Some((message, peer, *topic_id))
             }
             _ => None,
         })
@@ -916,9 +1209,10 @@ fn notify_new(ui: &UiSink, db: &Db, events: &[UiEvent]) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    // Skip stale catch-up replays; live fresh messages ring exactly as before.
-    for (message, peer) in fresh_message_notifications(events, now) {
-        ui.notify(db, message, peer, &message.sender_name);
+    // Skip stale catch-up replays and silent messages (#042); live fresh
+    // messages ring with topic awareness (#041).
+    for (message, peer, topic_id) in fresh_message_notifications(events, now) {
+        ui.notify(db, message, peer, topic_id, &message.sender_name);
     }
 }
 
@@ -1118,11 +1412,12 @@ fn apply(
     ops: &mut Vec<CacheOp>,
     media: &mut Vec<(Option<i64>, Vec<i32>)>,
     block_changes: &mut Vec<(i64, bool)>,
+    events: &mut Vec<UiEvent>,
     update: Update,
     settings: &Settings,
     account: &str,
     self_id: i64,
-) -> Option<UiEvent> {
+) {
     match update {
         Update::NewMessage(message) => {
             let message = message.into_inner();
@@ -1130,15 +1425,34 @@ fn apply(
             let row = chats::message_row(&message, peer_id);
             let peer = chats::peer_summary(message.peer());
             let outgoing = message.outgoing();
+            ops.push(CacheOp::EnsureDialog {
+                peer_id,
+                peer: peer.clone(),
+                row: Box::new(row.clone()),
+            });
             ops.push(CacheOp::Save(vec![row.clone()]));
             // The tray reads the cached counter while the window is
             // closed; an incoming message makes the chat unread again
             // (and ends any ghost-read state). Own sends do not count.
             if !outgoing {
-                ops.push(CacheOp::BumpUnread { peer_id, delta: 1 });
+                ops.push(CacheOp::BumpUnread {
+                    peer_id,
+                    delta: 1,
+                    msg_ids: vec![row.id],
+                });
             }
             let topic_id = crate::forum::message_topic_id(&message.raw);
-            Some(UiEvent::Message { message: row, peer, topic_id, hidden_by_block_list: None })
+            let silent = match &message.raw {
+                tl::enums::Message::Message(raw) if raw.silent => Some(true),
+                _ => None,
+            };
+            events.push(UiEvent::Message {
+                message: row,
+                peer,
+                topic_id,
+                hidden_by_block_list: None,
+                silent,
+            });
         }
         Update::MessageEdited(message) => {
             let peer_id = chats::dialog_id(message.peer_id());
@@ -1157,7 +1471,7 @@ fn apply(
                 new_entities: row.entities.clone(),
             });
             ops.push(CacheOp::Save(vec![row.clone()]));
-            Some(UiEvent::Edited { message: row })
+            events.push(UiEvent::Edited { message: row });
         }
         Update::MessageDeleted(deletion) => {
             let peer_id = deletion
@@ -1171,17 +1485,25 @@ fn apply(
             } else {
                 ops.push(CacheOp::Delete { peer_id, ids: ids.clone() });
             }
-            Some(UiEvent::Deleted { peer_id, ids })
+            events.push(UiEvent::Deleted { peer_id, ids });
         }
-        Update::Raw(raw) => raw_event(ops, block_changes, raw.raw, settings, account, self_id),
-        _ => None,
+        Update::Raw(raw) => raw_event(ops, block_changes, events, raw.raw, settings, account, self_id),
+        _ => {}
     }
 }
 
 /// Updates grammers has no wrapper for yet.
-fn raw_event(ops: &mut Vec<CacheOp>, block_changes: &mut Vec<(i64, bool)>, update: tl::enums::Update, settings: &Settings, account: &str, self_id: i64) -> Option<UiEvent> {
+fn raw_event(
+    ops: &mut Vec<CacheOp>,
+    block_changes: &mut Vec<(i64, bool)>,
+    events: &mut Vec<UiEvent>,
+    update: tl::enums::Update,
+    settings: &Settings,
+    account: &str,
+    self_id: i64,
+) {
     use tl::enums::Update as U;
-    match update {
+    let single: Option<UiEvent> = (|| match update {
         U::PeerBlocked(change) => {
             block_changes.push(moderation::main_block_delta(&change));
             None
@@ -1189,6 +1511,51 @@ fn raw_event(ops: &mut Vec<CacheOp>, block_changes: &mut Vec<(i64, bool)>, updat
         U::NewEphemeralMessage(update) => welcome::received(update.message, self_id, false),
         U::EditEphemeralMessage(update) => welcome::received(update.message, self_id, true),
         U::DeleteEphemeralMessages(update) => welcome::removed(update),
+        U::DialogUnreadMark(mark) => {
+            if let tl::enums::DialogPeer::Peer(dp) = mark.peer {
+                let peer_id = chats::dialog_id(PeerId::from(dp.peer));
+                ops.push(CacheOp::UnreadMark {
+                    peer_id,
+                    marked: mark.unread,
+                });
+                Some(UiEvent::UnreadMark {
+                    peer_id,
+                    unread_mark: mark.unread,
+                })
+            } else {
+                None
+            }
+        }
+        U::FolderPeers(update) => {
+            for fp in update.folder_peers {
+                let tl::enums::FolderPeer::Peer(fp) = fp;
+                let peer_id = chats::dialog_id(PeerId::from(fp.peer));
+                let archived = fp.folder_id == 1;
+                ops.push(CacheOp::SetArchived { peer_id, archived });
+                events.push(UiEvent::DialogArchived { peer_id, archived });
+            }
+            None
+        }
+        U::NotifySettings(update) => {
+            if let tl::enums::NotifyPeer::Peer(np) = update.peer {
+                let peer_id = chats::dialog_id(PeerId::from(np.peer));
+                let mute_until = chats::mute_until_ts(&update.notify_settings);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                ops.push(CacheOp::SetMuteUntil { peer_id, mute_until });
+                Some(UiEvent::DialogMuted {
+                    peer_id,
+                    muted: mute_until > now,
+                })
+            } else {
+                None
+            }
+        }
+        U::DialogFilter(_) | U::DialogFilterOrder(_) | U::DialogFilters => {
+            Some(UiEvent::FoldersChanged)
+        }
         U::ReadHistoryOutbox(read) => {
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
             ops.push(CacheOp::ReadOutbox { peer_id, max_id: read.max_id });
@@ -1210,14 +1577,22 @@ fn raw_event(ops: &mut Vec<CacheOp>, block_changes: &mut Vec<(i64, bool)>, updat
             // window's badge clears right away.
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
             let still_unread = read.still_unread_count;
-            ops.push(CacheOp::ReadInbox { peer_id, still_unread });
+            ops.push(CacheOp::ReadInbox {
+                peer_id,
+                still_unread,
+                max_id: read.max_id,
+            });
             Some(UiEvent::ReadInbox { peer_id, still_unread })
         }
         U::ReadChannelInbox(read) => {
             // Same for channels read on another device.
             let peer_id = chats::dialog_id(PeerId::channel(read.channel_id)?);
             let still_unread = read.still_unread_count;
-            ops.push(CacheOp::ReadInbox { peer_id, still_unread });
+            ops.push(CacheOp::ReadInbox {
+                peer_id,
+                still_unread,
+                max_id: read.max_id,
+            });
             Some(UiEvent::ReadInbox { peer_id, still_unread })
         }
         U::ReadChannelOutbox(read) => {
@@ -1309,18 +1684,21 @@ fn raw_event(ops: &mut Vec<CacheOp>, block_changes: &mut Vec<(i64, bool)>, updat
             peer_id: chats::dialog_id(PeerId::channel(read.channel_id)?),
             topic_ids: vec![read.top_msg_id],
         }),
-        U::DialogPinned(upd) if upd.folder_id.unwrap_or(0) == 0 && !settings.get().unlimited_pins => {
+        // #011: Always keep server_pinned / server_pin_order updated even in unlimited_pins mode.
+        U::DialogPinned(upd) if upd.folder_id.unwrap_or(0) == 0 => {
             if let tl::enums::DialogPeer::Peer(dp) = upd.peer {
                 let peer_id = chats::dialog_id(PeerId::from(dp.peer));
-                ops.push(CacheOp::ServerPin { peer_id, pinned: upd.pinned });
+                let unlimited = settings.get().unlimited_pins;
+                ops.push(CacheOp::ServerPin { peer_id, pinned: upd.pinned, unlimited });
                 Some(UiEvent::DialogPinned { peer_id, pinned: upd.pinned })
             } else {
                 None
             }
         }
-        U::PinnedDialogs(upd) if upd.folder_id.unwrap_or(0) == 0 && !settings.get().unlimited_pins => {
+        U::PinnedDialogs(upd) if upd.folder_id.unwrap_or(0) == 0 => {
             let order = pinned_dialog_order(upd.order)?;
-            ops.push(CacheOp::ServerPinnedOrder { order: order.clone() });
+            let unlimited = settings.get().unlimited_pins;
+            ops.push(CacheOp::ServerPinnedOrder { order: order.clone(), unlimited });
             Some(UiEvent::PinnedDialogs { order })
         }
         U::UserStatus(status) => {
@@ -1430,6 +1808,9 @@ fn raw_event(ops: &mut Vec<CacheOp>, block_changes: &mut Vec<(i64, bool)>, updat
             None
         }
         _ => None,
+    })();
+    if let Some(ev) = single {
+        events.push(ev);
     }
 }
 /// What the other side is doing, as the window words it.
@@ -1452,17 +1833,25 @@ fn typing_action(action: &tl::enums::SendMessageAction) -> &'static str {
 /// ARRIVAL ORDER inside one transaction: a save replayed after its deletion
 /// mark would resurrect the row unflagged, so the order is the invariant.
 enum CacheOp {
+    EnsureDialog {
+        peer_id: i64,
+        peer: PeerSummary,
+        row: Box<MessageRow>,
+    },
     Save(Vec<MessageRow>),
     MarkDeleted { peer_id: Option<i64>, ids: Vec<i32> },
     Delete { peer_id: Option<i64>, ids: Vec<i32> },
     Reactions { peer_id: i64, id: i32, reactions: Vec<cache::Reaction> },
     Forwards { peer_id: i64, id: i32, forwards: i32 },
     ReadOutbox { peer_id: i64, max_id: i32 },
-    BumpUnread { peer_id: i64, delta: i32 },
-    ReadInbox { peer_id: i64, still_unread: i32 },
+    BumpUnread { peer_id: i64, delta: i32, msg_ids: Vec<i32> },
+    ReadInbox { peer_id: i64, still_unread: i32, max_id: i32 },
+    UnreadMark { peer_id: i64, marked: bool },
+    SetArchived { peer_id: i64, archived: bool },
+    SetMuteUntil { peer_id: i64, mute_until: i64 },
     Archive { peer_id: i64 },
-    ServerPin { peer_id: i64, pinned: bool },
-    ServerPinnedOrder { order: Vec<i64> },
+    ServerPin { peer_id: i64, pinned: bool, unlimited: bool },
+    ServerPinnedOrder { order: Vec<i64>, unlimited: bool },
     Receipt { peer_id: i64, max_id: i64, at: i64 },
     LastSeen { peer_id: i64, kind: String, at: i64 },
     /// Captures the previous version of an edited message at replay time
@@ -1483,17 +1872,33 @@ enum CacheOp {
     },
 }
 
+#[derive(Default)]
+struct ReplayContext {
+    accepted: HashMap<(i64, i32), (Option<i64>, String)>,
+    rejected: HashSet<(i64, i32)>,
+    already_cached_before_save: HashSet<(i64, i32)>,
+}
+
 /// Replays one buffered operation inside the batch transaction. Any error
 /// aborts the whole surrounding batch. Poll updates return one re-read Edited
 /// event per affected cached copy; every other op's event was produced at
 /// apply time.
 fn replay(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<Vec<UiEvent>> {
+    let mut ctx = ReplayContext::default();
+    replay_with_ctx(conn, op, &mut ctx)
+}
+
+fn replay_with_ctx(
+    conn: &rusqlite::Connection,
+    op: CacheOp,
+    ctx: &mut ReplayContext,
+) -> rusqlite::Result<Vec<UiEvent>> {
     match op {
         CacheOp::PollUpdate { peer_id, msg_id, poll_id, poll, results, vote } => {
             poll_update(conn, peer_id, msg_id, poll_id, poll, results, vote)
         }
         op => {
-            replay_cache_op(conn, op)?;
+            replay_cache_op(conn, op, ctx)?;
             Ok(Vec::new())
         }
     }
@@ -1690,7 +2095,7 @@ pub(crate) fn apply_raw_updates(
     let mut events = Vec::new();
     let mut block_changes = Vec::new();
     for update in updates {
-        events.extend(raw_event(&mut ops, &mut block_changes, update, settings, &ui.account, self_id));
+        raw_event(&mut ops, &mut block_changes, &mut events, update, settings, &ui.account, self_id);
     }
     // The same durability rule as the live stream: if any op or the commit
     // fails, the transaction rolls back and no event is published as saved.
@@ -1735,27 +2140,50 @@ pub(crate) fn apply_raw_updates(
     }
 }
 
-fn replay_cache_op(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<()> {
+fn replay_cache_op(
+    conn: &rusqlite::Connection,
+    op: CacheOp,
+    ctx: &mut ReplayContext,
+) -> rusqlite::Result<()> {
     match op {
         // The replay wrapper routes poll updates to poll_update instead.
         CacheOp::PollUpdate { .. } => unreachable!("poll updates replay through poll_update"),
+        CacheOp::EnsureDialog { peer_id, peer, row } => cache::ensure_live_dialog_inner(
+            conn,
+            peer_id,
+            &peer.kind,
+            &peer.title,
+            peer.photo_id.as_deref(),
+            &row,
+        ),
         CacheOp::Save(rows) => {
             // Whether this is a NEW row or an edit of a known one changes the
             // preview guard: a delayed same-id arrival must not move it, but
             // editing the current last message must refresh its text.
-            let known: std::collections::HashSet<(i64, i32)> = rows
-                .iter()
-                .filter_map(|row| {
-                    conn.prepare_cached("SELECT 1 FROM messages WHERE peer_id = ?1 AND id = ?2")
-                        .ok()?
-                        .query_row(rusqlite::params![row.peer_id, row.id], |_| Ok(()))
-                        .optional()
-                        .ok()?
-                        .map(|_| (row.peer_id, row.id))
-                })
-                .collect();
-            cache::save_messages_inner(conn, &rows)?;
-            update_dialog_previews(conn, &rows, &known)
+            // Propagate DB errors (`?`) instead of silently treating them as unknown.
+            let mut known = std::collections::HashSet::with_capacity(rows.len());
+            let mut exists_stmt =
+                conn.prepare_cached("SELECT 1 FROM messages WHERE peer_id = ?1 AND id = ?2")?;
+            for row in &rows {
+                let found = exists_stmt
+                    .query_row(rusqlite::params![row.peer_id, row.id], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if found {
+                    known.insert((row.peer_id, row.id));
+                    ctx.already_cached_before_save.insert((row.peer_id, row.id));
+                }
+            }
+            let outcome = cache::save_messages_live_inner(conn, &rows)?;
+            for accepted in &outcome.accepted {
+                let key = (accepted.peer_id, accepted.id);
+                ctx.accepted
+                    .insert(key, (accepted.edit_date, accepted.text.clone()));
+                ctx.rejected.remove(&key);
+            }
+            ctx.rejected.extend(outcome.rejected);
+            // Update dialog previews ONLY from rows actually accepted by SQLite (#002).
+            update_dialog_previews(conn, &outcome.accepted, &known)
         }
         CacheOp::MarkDeleted { peer_id, ids } => {
             cache::mark_messages_deleted_inner(conn, peer_id, &ids)?;
@@ -1772,11 +2200,36 @@ fn replay_cache_op(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result
             cache::update_message_forwards(conn, peer_id, id, forwards)
         }
         CacheOp::ReadOutbox { peer_id, max_id } => cache::set_read_outbox(conn, peer_id, max_id),
-        CacheOp::BumpUnread { peer_id, delta } => cache::bump_unread(conn, peer_id, delta),
-        CacheOp::ReadInbox { peer_id, still_unread } => cache::note_read_inbox(conn, peer_id, still_unread),
+        CacheOp::BumpUnread { peer_id, delta, msg_ids } => {
+            if msg_ids.is_empty() {
+                cache::bump_unread(conn, peer_id, delta)
+            } else {
+                let eligible: Vec<i32> = msg_ids
+                    .into_iter()
+                    .filter(|&id| {
+                        !ctx.rejected.contains(&(peer_id, id))
+                            && !ctx.already_cached_before_save.contains(&(peer_id, id))
+                    })
+                    .collect();
+                let _ = cache::bump_unread_above_read_inbox(conn, peer_id, &eligible)?;
+                Ok(())
+            }
+        }
+        CacheOp::ReadInbox { peer_id, still_unread, max_id } => {
+            cache::note_read_inbox_with_max_id(conn, peer_id, still_unread, max_id)
+        }
+        CacheOp::UnreadMark { peer_id, marked } => cache::set_unread_mark(conn, peer_id, marked),
+        CacheOp::SetArchived { peer_id, archived } => cache::set_dialog_archived(conn, peer_id, archived),
+        CacheOp::SetMuteUntil { peer_id, mute_until } => {
+            cache::set_dialog_mute_until(conn, peer_id, mute_until)
+        }
         CacheOp::Archive { peer_id } => cache::mark_dialog_removed(conn, peer_id),
-        CacheOp::ServerPin { peer_id, pinned } => cache::set_server_pin(conn, peer_id, pinned),
-        CacheOp::ServerPinnedOrder { order } => cache::sync_server_pinned_order(conn, &order),
+        CacheOp::ServerPin { peer_id, pinned, unlimited } => {
+            cache::set_server_pin_with_mode(conn, peer_id, pinned, unlimited)
+        }
+        CacheOp::ServerPinnedOrder { order, unlimited } => {
+            cache::sync_server_pinned_order_with_mode(conn, &order, unlimited)
+        }
         CacheOp::Receipt { peer_id, max_id, at } => cache::log_read_receipt(conn, peer_id, max_id, at),
         CacheOp::LastSeen { peer_id, kind, at } => cache::note_last_seen(conn, peer_id, &kind, at),
         CacheOp::CaptureRevision { peer_id, message_id, new_text, new_entities } => {
@@ -1829,12 +2282,12 @@ fn update_dialog_previews(
 ) -> rusqlite::Result<()> {
     let mut newer = conn.prepare_cached(
         "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5,
-                            last_sender_id = ?6, last_reply_to_id = ?7
+                            last_sender_id = ?6, last_reply_to_id = ?7, live_rev = live_rev + 1
          WHERE peer_id = ?1 AND last_id < ?5",
     )?;
     let mut edit = conn.prepare_cached(
         "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5,
-                            last_sender_id = ?6, last_reply_to_id = ?7
+                            last_sender_id = ?6, last_reply_to_id = ?7, live_rev = live_rev + 1
          WHERE peer_id = ?1 AND last_id <= ?5",
     )?;
     for row in rows {
@@ -1893,7 +2346,7 @@ pub(crate) fn refresh_deleted_previews(
         let latest = conn
             .prepare_cached(
                 "SELECT id, text, kind, file_name, date, outgoing, sender_id, reply_to_id FROM messages
-                 WHERE peer_id = ?1 AND deleted = 0 AND media_path IS NULL
+                 WHERE peer_id = ?1 AND deleted = 0
                  ORDER BY id DESC LIMIT 1",
             )?
             .query_row([peer_id], |row| {
@@ -1920,7 +2373,7 @@ pub(crate) fn refresh_deleted_previews(
             latest.unwrap_or((0, String::new(), 0, false, None, None));
         conn.prepare_cached(
             "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5,
-                                last_sender_id = ?6, last_reply_to_id = ?7
+                                last_sender_id = ?6, last_reply_to_id = ?7, live_rev = live_rev + 1
              WHERE peer_id = ?1",
         )?
         .execute(rusqlite::params![peer_id, last_text, last_date, last_outgoing, last_id, last_sender, last_reply])?;
@@ -2021,14 +2474,29 @@ fn claim_media_copy_ids(
     }
 }
 
-static MEDIA_COPY_TASKS: std::sync::OnceLock<
-    Mutex<HashMap<String, (u64, HashMap<u64, tauri::async_runtime::JoinHandle<()>>)>>,
-> = std::sync::OnceLock::new();
+type MediaCopyTaskMap =
+    HashMap<String, (u64, HashMap<u64, tauri::async_runtime::JoinHandle<()>>)>;
+
+static MEDIA_COPY_TASKS: std::sync::OnceLock<Mutex<MediaCopyTaskMap>> = std::sync::OnceLock::new();
 static NEXT_MEDIA_COPY_TASK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn media_copy_tasks(
-) -> &'static Mutex<HashMap<String, (u64, HashMap<u64, tauri::async_runtime::JoinHandle<()>>)>> {
+fn media_copy_tasks() -> &'static Mutex<MediaCopyTaskMap> {
     MEDIA_COPY_TASKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn flood_wait_delay(err: &InvocationError) -> Option<Duration> {
+    match err {
+        InvocationError::Rpc(rpc)
+            if matches!(
+                rpc.name.as_str(),
+                "FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT" | "SLOWMODE_WAIT"
+            ) =>
+        {
+            let secs = u64::from(rpc.value.unwrap_or(1).max(1)).min(3600);
+            Some(Duration::from_secs(secs))
+        }
+        _ => None,
+    }
 }
 
 struct MediaCopyTaskGuard {
@@ -2110,6 +2578,16 @@ fn spawn_media_copies(
             let slot_for_task = ui.account.clone();
             let slot_key = ui.account.clone();
             let task_id = NEXT_MEDIA_COPY_TASK_ID.fetch_add(1, Ordering::Relaxed);
+            // Spawn and register the JoinHandle under the registry mutex so neither
+            // cancellation nor a fast-finishing MediaCopyTaskGuard::drop can race
+            // with handle registration.
+            let mut guard = media_copy_tasks().lock().unwrap_or_else(|p| p.into_inner());
+            let entry = guard
+                .entry(slot_key)
+                .or_insert_with(|| (slot_epoch, HashMap::new()));
+            if entry.0 != slot_epoch {
+                continue;
+            }
             let handle = crate::tg::spawn_logged("media-copy", async move {
                 let _in_flight = in_flight_guard;
                 let _task_guard = MediaCopyTaskGuard {
@@ -2160,13 +2638,8 @@ fn spawn_media_copies(
                     );
                 }
             });
-            let mut guard = media_copy_tasks().lock().unwrap_or_else(|p| p.into_inner());
-            let entry = guard.entry(slot_key).or_insert_with(|| (slot_epoch, HashMap::new()));
-            if entry.0 == slot_epoch {
-                entry.1.insert(task_id, handle);
-            } else {
-                handle.abort();
-            }
+            entry.1.insert(task_id, handle);
+            drop(guard);
         }
     }
 }
@@ -2200,6 +2673,7 @@ mod tests {
             kind: "text".into(),
             outgoing: false,
             edited: false,
+            edit_date: None,
             image_w: 0,
             image_h: 0,
             file_name: String::new(),
@@ -2617,13 +3091,18 @@ mod tests {
             last_reply_to_id: None,
             last_reply_sender_id: None,
             unread: 0,
+            unread_mark: false,
             pinned: false,
+            server_pinned: false,
+            server_pin_order: 0,
             local_pin_order: 0,
             archived: false,
             photo_id: None,
             read_outbox: 0,
+            read_inbox_max_id: 0,
             unread_reactions: 0,
             muted: false,
+            mute_until: 0,
             contact: false,
             bot: false,
             presence: None,
@@ -2789,6 +3268,7 @@ mod tests {
             peer: peer.clone(),
             topic_id: None,
             hidden_by_block_list: None,
+            silent: None,
         };
         let events = vec![
             msg(1, now - 120),                      // stale catch-up: skip
@@ -2800,7 +3280,7 @@ mod tests {
         ];
         let ids: Vec<i32> = fresh_message_notifications(&events, now)
             .iter()
-            .map(|(message, _)| message.id)
+            .map(|(message, _, _)| message.id)
             .collect();
         assert_eq!(ids, vec![2, 3, 5], "only fresh messages ring; stale catch-up is skipped");
     }
@@ -2956,7 +3436,7 @@ mod tests {
         let mut conn = db.lock().unwrap();
         let ops = vec![
             CacheOp::ReadOutbox { peer_id: 7, max_id: 5 },
-            CacheOp::BumpUnread { peer_id: 7, delta: 3 },
+            CacheOp::BumpUnread { peer_id: 7, delta: 3, msg_ids: vec![] },
         ];
         let states = vec![UpdateState::Primary { pts: 99, date: 99, seq: 99 }];
         let mut events = Vec::new();
@@ -3082,10 +3562,10 @@ mod tests {
         let mut conn = db.lock().unwrap();
         cache::save_dialogs(&mut conn, 0, &[dialog(7, 0)], false).unwrap();
         let ops = vec![
-            CacheOp::BumpUnread { peer_id: 7, delta: 1 },
-            CacheOp::ReadInbox { peer_id: 7, still_unread: 5 },
-            CacheOp::BumpUnread { peer_id: 7, delta: 1 },
-            CacheOp::ReadInbox { peer_id: 7, still_unread: 2 },
+            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![] },
+            CacheOp::ReadInbox { peer_id: 7, still_unread: 5, max_id: 0 },
+            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![] },
+            CacheOp::ReadInbox { peer_id: 7, still_unread: 2, max_id: 0 },
             CacheOp::ReadOutbox { peer_id: 7, max_id: 9 },
             CacheOp::ReadOutbox { peer_id: 7, max_id: 4 },
         ];
@@ -3131,19 +3611,19 @@ mod tests {
     fn alternating_save_and_bump_unread_coalesce() {
         let ops = vec![
             CacheOp::Save(vec![row(1, "m1")]),
-            CacheOp::BumpUnread { peer_id: 7, delta: 1 },
+            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![] },
             CacheOp::Save(vec![row(2, "m2")]),
-            CacheOp::BumpUnread { peer_id: 7, delta: 1 },
+            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![] },
             CacheOp::Save(vec![MessageRow { peer_id: 8, ..row(3, "m3") }]),
-            CacheOp::BumpUnread { peer_id: 8, delta: 1 },
+            CacheOp::BumpUnread { peer_id: 8, delta: 1, msg_ids: vec![] },
             CacheOp::Save(vec![row(4, "m4")]),
-            CacheOp::BumpUnread { peer_id: 7, delta: 1 },
+            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![] },
         ];
         let merged = coalesce_ops(ops);
         assert_eq!(merged.len(), 3);
         assert!(matches!(&merged[0], CacheOp::Save(rows) if rows.len() == 4));
-        assert!(matches!(&merged[1], CacheOp::BumpUnread { peer_id: 7, delta: 3 }));
-        assert!(matches!(&merged[2], CacheOp::BumpUnread { peer_id: 8, delta: 1 }));
+        assert!(matches!(&merged[1], CacheOp::BumpUnread { peer_id: 7, delta: 3, .. }));
+        assert!(matches!(&merged[2], CacheOp::BumpUnread { peer_id: 8, delta: 1, .. }));
     }
 
     #[test]
@@ -3205,16 +3685,18 @@ mod tests {
                 top_reactors: None,
             }),
         };
-        let event = super::raw_event(
+        let mut events = Vec::new();
+        super::raw_event(
             &mut ops,
             &mut block_changes,
+            &mut events,
             tl::enums::Update::MessageReactions(update),
             &settings,
             "42",
             0,
         );
         assert!(matches!(
-            event,
+            events.first(),
             Some(UiEvent::Reactions { id: 42, .. })
         ));
         assert!(matches!(
@@ -3233,5 +3715,266 @@ mod tests {
     fn missing_pin_order_is_not_an_explicit_clear() {
         assert_eq!(pinned_dialog_order(None), None);
         assert_eq!(pinned_dialog_order(Some(vec![])), Some(vec![]));
+    }
+
+    #[test]
+    fn wave1_rejected_updates_do_not_leak_preview_or_events_and_read_inbox_blocks_false_unread() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        cache::save_dialogs(&mut conn, 0, &[dialog(7, 10)], false).unwrap();
+        // #002: tombstone msg 11, then replay Save(11) + UiEvent::Message(11)
+        cache::delete_messages(&mut conn, false, Some(7), &[11]).unwrap();
+        let mut events = vec![UiEvent::Message {
+            message: row(11, "ghost deleted"),
+            peer: PeerSummary { kind: "user".into(), title: "Ann".into(), photo_id: None },
+            topic_id: None,
+            hidden_by_block_list: None,
+            silent: None,
+        }];
+        let ops = vec![
+            CacheOp::Save(vec![row(11, "ghost deleted")]),
+            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![11] },
+        ];
+        assert!(commit_batch(&mut conn, ops, &[], &mut events));
+        assert!(events.is_empty(), "rejected tombstoned row must drop its UI event");
+        let d = &cache::load_dialogs(&conn).unwrap()[0];
+        assert_eq!(d.last_id, 10, "rejected row must not move dialog preview");
+        assert_eq!(d.unread, 0, "rejected row must not bump unread");
+
+        // #027: ReadHistoryInbox(max_id=50, still_unread=0) before replayed already-read msg 40
+        let ops2 = vec![
+            CacheOp::ReadInbox { peer_id: 7, still_unread: 0, max_id: 50 },
+            CacheOp::Save(vec![row(40, "already read")]),
+            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![40] },
+        ];
+        let mut ev2 = Vec::new();
+        assert!(commit_batch(&mut conn, ops2, &[], &mut ev2));
+        assert_eq!(cache::load_dialogs(&conn).unwrap()[0].unread, 0);
+
+        // Newer message above read_inbox_max_id (51 > 50) DOES bump unread
+        let ops3 = vec![
+            CacheOp::Save(vec![row(51, "truly unread")]),
+            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![51] },
+        ];
+        assert!(commit_batch(&mut conn, ops3, &[], &mut ev2));
+        assert_eq!(cache::load_dialogs(&conn).unwrap()[0].unread, 1);
+
+        // #029: first message of a brand-new conversation creates a dialog row in the same tx
+        let new_row = MessageRow { peer_id: 99, id: 1, text: "hello new".into(), ..row(1, "hello new") };
+        let ops4 = vec![
+            CacheOp::EnsureDialog {
+                peer_id: 99,
+                peer: PeerSummary { kind: "user".into(), title: "New User".into(), photo_id: None },
+                row: Box::new(new_row.clone()),
+            },
+            CacheOp::Save(vec![new_row]),
+            CacheOp::BumpUnread { peer_id: 99, delta: 1, msg_ids: vec![1] },
+        ];
+        assert!(commit_batch(&mut conn, ops4, &[], &mut ev2));
+        let all_dialogs = cache::load_dialogs(&conn).unwrap();
+        let created = all_dialogs.iter().find(|d| d.id == 99).expect("new dialog row created");
+        assert_eq!(created.title, "New User");
+        assert_eq!(created.last_text, "hello new");
+        assert_eq!(created.unread, 1);
+    }
+
+    #[tokio::test]
+    async fn wave1_sender_pool_abort_closes_updates_channel() {
+        // #005 + Section 3 integration regression inside kyus cargo test --lib
+        let session = Arc::new(grammers_session::storages::MemorySession::default());
+        let pool = grammers_client::sender::SenderPool::new(session, 12345);
+        let mut updates = pool.updates;
+        let runner_handle = tokio::spawn(pool.runner.run());
+        tokio::task::yield_now().await;
+        runner_handle.abort();
+        let _ = runner_handle.await;
+        let closed = tokio::time::timeout(Duration::from_secs(1), updates.recv())
+            .await
+            .expect("updates receiver must close promptly when SenderPoolRunner is aborted");
+        assert!(closed.is_none(), "aborted SenderPool must not leak resync_task keeping updates open");
+    }
+
+    #[test]
+    fn wave3_forum_topic_view_and_silent_message_notification_filters() {
+        // #041: Viewing topic 12 suppresses ONLY topic 12, not topic 13 or unknown topic.
+        let view_t12 = ActiveView::new(Some(-100123), Some(12));
+        assert!(view_covers_message(view_t12, -100123, Some(12)));
+        assert!(!view_covers_message(view_t12, -100123, Some(13)));
+        assert!(!view_covers_message(view_t12, -100123, None));
+        assert!(!view_covers_message(view_t12, -100999, Some(12)));
+
+        // Viewing forum "All topics" (topic_id = None) suppresses any topic in that forum.
+        let view_all = ActiveView::new(Some(-100123), None);
+        assert!(view_covers_message(view_all, -100123, Some(12)));
+        assert!(view_covers_message(view_all, -100123, Some(13)));
+        assert!(!view_covers_message(view_all, -100999, Some(12)));
+
+        // #042: Fresh silent message must not notify; non-silent fresh message notifies with topic.
+        let now = 1_700_000_000i64;
+        let peer = PeerSummary { kind: "channel".into(), title: "News".into(), photo_id: None };
+        let events = vec![
+            UiEvent::Message {
+                message: MessageRow { date: now - 2, ..row(1, "quiet") },
+                peer: peer.clone(),
+                topic_id: Some(12),
+                hidden_by_block_list: None,
+                silent: Some(true),
+            },
+            UiEvent::Message {
+                message: MessageRow { date: now - 2, ..row(2, "loud") },
+                peer,
+                topic_id: Some(13),
+                hidden_by_block_list: None,
+                silent: None,
+            },
+        ];
+        let notifies = fresh_message_notifications(&events, now);
+        assert_eq!(notifies.len(), 1);
+        assert_eq!(notifies[0].0.id, 2);
+        assert_eq!(notifies[0].2, Some(13));
+    }
+
+    #[test]
+    fn flood_wait_delay_parses_rpc_seconds_and_caps() {
+        let flood = InvocationError::Rpc(grammers_client::sender::RpcError {
+            code: 420,
+            name: "FLOOD_WAIT".to_owned(),
+            value: Some(42),
+            caused_by: None,
+        });
+        assert_eq!(flood_wait_delay(&flood), Some(Duration::from_secs(42)));
+
+        let huge = InvocationError::Rpc(grammers_client::sender::RpcError {
+            code: 420,
+            name: "FLOOD_PREMIUM_WAIT".to_owned(),
+            value: Some(9_999),
+            caused_by: None,
+        });
+        assert_eq!(flood_wait_delay(&huge), Some(Duration::from_secs(3600)));
+
+        let other = InvocationError::Rpc(grammers_client::sender::RpcError {
+            code: 400,
+            name: "PEER_ID_INVALID".to_owned(),
+            value: None,
+            caused_by: None,
+        });
+        assert_eq!(flood_wait_delay(&other), None);
+    }
+
+    #[test]
+    fn refresh_deleted_previews_keeps_downloaded_non_deleted_media() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let peer_id = 777i64;
+        cache::save_dialogs(&mut conn, 0, &[dialog(peer_id, 2)], false).unwrap();
+        let mut photo_msg = row(1, "vacation photo");
+        photo_msg.peer_id = peer_id;
+        photo_msg.kind = "photo".into();
+        photo_msg.date = 100;
+        let mut latest_msg = row(2, "bye");
+        latest_msg.peer_id = peer_id;
+        latest_msg.date = 200;
+        cache::save_messages_live_inner(&conn, &[photo_msg, latest_msg]).unwrap();
+        conn.execute(
+            "UPDATE messages SET media_path = 'cached/photo.jpg' WHERE peer_id = ?1 AND id = 1",
+            rusqlite::params![peer_id],
+        )
+        .unwrap();
+
+        cache::mark_messages_deleted_inner(&conn, Some(peer_id), &[2]).unwrap();
+        refresh_deleted_previews(&conn, Some(peer_id), &[2]).unwrap();
+
+        let (last_id, last_text): (i32, String) = conn
+            .query_row(
+                "SELECT last_id, last_text FROM dialogs WHERE peer_id = ?1",
+                rusqlite::params![peer_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(last_id, 1);
+        assert_eq!(last_text, "vacation photo");
+    }
+
+    #[tokio::test]
+    async fn media_copy_task_guard_does_not_leak_fast_finishing_tasks() {
+        let slot = format!("test-media-copy-race-{}", std::process::id());
+        let epoch = current_media_copy_epoch(&slot);
+        let task_id = NEXT_MEDIA_COPY_TASK_ID.fetch_add(1, Ordering::Relaxed);
+        let slot_for_task = slot.clone();
+        {
+            let mut guard = media_copy_tasks().lock().unwrap_or_else(|p| p.into_inner());
+            let entry = guard
+                .entry(slot.clone())
+                .or_insert_with(|| (epoch, HashMap::new()));
+            let handle = tauri::async_runtime::spawn(async move {
+                let _task_guard = MediaCopyTaskGuard {
+                    slot: slot_for_task,
+                    task_id,
+                };
+            });
+            entry.1.insert(task_id, handle);
+        }
+        // Wait briefly for the spawned task's Drop to remove its own entry.
+        for _ in 0..50 {
+            let present = media_copy_tasks()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&slot)
+                .is_some_and(|(_, tasks)| tasks.contains_key(&task_id));
+            if !present {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        {
+            let guard = media_copy_tasks().lock().unwrap_or_else(|p| p.into_inner());
+            let entry = guard.get(&slot).unwrap();
+            assert!(
+                !entry.1.contains_key(&task_id),
+                "fast-finishing task must remove its JoinHandle without leaking"
+            );
+        }
+        cancel_media_copies(&slot);
+    }
+
+    #[test]
+    fn stale_rejected_edit_after_accepted_save_in_same_batch_is_dropped() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let peer_id = 778i64;
+        cache::save_dialogs(&mut conn, 0, &[dialog(peer_id, 0)], false).unwrap();
+
+        let mut newer = row(10, "v2 text");
+        newer.peer_id = peer_id;
+        newer.edit_date = Some(200);
+
+        let mut stale = row(10, "v1 stale text");
+        stale.peer_id = peer_id;
+        stale.edit_date = Some(100);
+
+        let peer = PeerSummary {
+            kind: "user".into(),
+            title: "Bob".into(),
+            photo_id: None,
+        };
+        let mut events = vec![
+            UiEvent::Message {
+                message: newer.clone(),
+                peer,
+                topic_id: None,
+                hidden_by_block_list: None,
+                silent: None,
+            },
+            UiEvent::Edited {
+                message: stale.clone(),
+            },
+        ];
+        let ops = vec![CacheOp::Save(vec![newer]), CacheOp::Save(vec![stale])];
+        assert!(commit_batch(&mut conn, ops, &[], &mut events));
+        assert_eq!(events.len(), 1, "stale rejected Edited must be dropped");
+        match &events[0] {
+            UiEvent::Message { message, .. } => assert_eq!(message.text, "v2 text"),
+            _ => panic!("expected accepted v2 Message event"),
+        }
     }
 }

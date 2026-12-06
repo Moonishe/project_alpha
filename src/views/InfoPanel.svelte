@@ -1671,6 +1671,7 @@
     position: sticky;
     top: 0;
     z-index: 4;
+    isolation: isolate;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -1678,8 +1679,13 @@
     padding: 8px 8px 8px 16px;
     font-weight: 600;
     background: var(--glass-bg-elevated, var(--bg-raised));
-    backdrop-filter: blur(var(--glass-blur, 16px));
-    -webkit-backdrop-filter: blur(var(--glass-blur, 16px));
+    border-bottom: 1px solid var(--hairline);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+  }
+
+  :global(:root[data-theme="light"]) header {
+    background: color-mix(in srgb, var(--glass-panel-solid, #f6f8fb) 92%, transparent);
   }
 
   .panel.docked header,
@@ -1713,7 +1719,7 @@
     padding: 14px 12px 16px;
     border-radius: var(--radius-card, 22px);
     background:
-      radial-gradient(190px 120px at 50% 28%, color-mix(in srgb, var(--hero-tint, var(--accent)) 20%, transparent), transparent 72%),
+      radial-gradient(190px 120px at 50% 28%, color-mix(in srgb, var(--profile-tint, var(--hero-tint, var(--accent))) 18%, transparent), transparent 72%),
       var(--bg-input);
     border: 1px solid var(--contour-edge);
     text-align: center;
@@ -1744,6 +1750,7 @@
 
   .profile-name {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: center;
     gap: 6px;
@@ -1782,26 +1789,28 @@
   }
 
   .retry {
-    margin-top: 8px;
+    margin-top: var(--space-2);
     padding: 6px 14px;
-    border: 1px solid var(--contour-edge);
+    border: 1px solid var(--field-border);
     border-radius: var(--radius-control, 12px);
-    background: var(--bg-input);
+    background: var(--field-bg);
+    box-shadow: var(--field-inset);
     color: var(--accent);
+    font-size: var(--fs-sm);
     transition: background 150ms ease, border-color 150ms ease;
   }
 
   .retry:hover {
     background: var(--bg-hover);
-    border-color: color-mix(in srgb, var(--accent) 42%, var(--contour-edge));
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--field-border));
   }
 
   .error.small .retry {
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-xs);
   }
 
   .center {
-    padding: 12px 16px;
+    padding: var(--space-3) var(--space-4);
     text-align: center;
   }
 
@@ -1809,8 +1818,8 @@
     display: flex;
     flex-wrap: wrap;
     justify-content: center;
-    gap: 8px;
-    padding: 0 16px 16px;
+    gap: var(--space-2);
+    padding: 0 var(--space-4) var(--space-4);
   }
 
   .tile {
@@ -1819,19 +1828,20 @@
     flex-direction: column;
     align-items: center;
     gap: 6px;
-    padding: 10px 8px;
+    padding: 10px var(--space-2);
     border-radius: var(--radius-control, 12px);
-    border: 1px solid var(--contour-edge);
-    background: var(--bg-input);
+    border: 1px solid var(--field-border);
+    background: var(--field-bg);
+    box-shadow: var(--field-inset);
     color: var(--accent);
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-xs);
     font-weight: 500;
     transition: background 150ms ease, border-color 150ms ease;
   }
 
   .tile:hover {
     background: var(--bg-hover);
-    border-color: color-mix(in srgb, var(--accent) 42%, var(--contour-edge));
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--field-border));
   }
 
   .tile span {
@@ -1884,21 +1894,21 @@
     flex: none;
     width: 32px;
     height: 32px;
+    box-sizing: border-box;
     display: flex;
     align-items: center;
     justify-content: center;
-    border-radius: 10px;
-    background: var(--icon-tile-bg);
-    border: 1px solid var(--icon-tile-border);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    border-radius: var(--radius-sm, 10px);
+    background: transparent;
+    border: none;
+    box-shadow: none;
     color: var(--text-dim);
-    transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
+    transition: background-color 150ms ease, color 150ms ease;
   }
 
   .row:hover .ico,
   .item:hover .ico {
-    background: var(--icon-tile-hover-bg);
-    border-color: var(--icon-tile-hover-border);
+    background: var(--hover-quiet, color-mix(in srgb, var(--text) 7%, transparent));
     color: var(--accent);
   }
 
@@ -2051,11 +2061,13 @@
   .tabs {
     position: relative;
     display: flex;
-    gap: 4px;
-    padding: 6px 12px;
+    gap: var(--space-1);
+    padding: 6px 20px 6px var(--space-3);
     overflow-x: auto;
-    border-bottom: 1px solid var(--contour-edge);
+    border-bottom: 1px solid var(--hairline);
     scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
   }
 
   .tabs::-webkit-scrollbar {
@@ -2280,7 +2292,7 @@
   .confirm {
     position: fixed;
     inset: 0;
-    z-index: var(--z-confirm, 55);
+    z-index: var(--z-confirm, 79);
     display: flex;
     align-items: center;
     justify-content: center;

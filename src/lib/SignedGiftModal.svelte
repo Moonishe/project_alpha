@@ -26,7 +26,14 @@
   let field = $state<HTMLInputElement>();
   let changed = false;
 
-  onMount(() => { field?.focus(); return () => { changed = true; }; });
+  onMount(() => {
+    const invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    field?.focus();
+    return () => {
+      changed = true;
+      if (invoker?.isConnected) invoker.focus();
+    };
+  });
 
   async function getQuote(event: SubmitEvent) {
     event.preventDefault();
@@ -66,7 +73,10 @@
       quote = null;
       if (!changed && accountJobIsCurrent(job)) {
         const code = errorCode(err);
-        uncertain = code === "GIFT_PAYMENT_UNCERTAIN" || code === "GIFT_PAYMENT_VERIFICATION";
+        uncertain =
+          code === "GIFT_PAYMENT_UNCERTAIN" ||
+          code === "GIFT_PAYMENT_VERIFICATION" ||
+          code === "GIFT_PAYMENT_VERIFICATION_NEEDED";
         error = describeError(err);
       }
     } finally { busy = false; }
@@ -130,4 +140,12 @@
   button.primary:not(:disabled) { background: var(--accent); color: var(--accent-text, #111); }
   .comment { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   .error { color: var(--danger, #f49898); }
+  @media (prefers-reduced-motion: reduce) {
+    .gift-checkout,
+    .gift-backdrop,
+    form {
+      animation: none !important;
+      transition: none !important;
+    }
+  }
 </style>

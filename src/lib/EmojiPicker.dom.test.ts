@@ -128,7 +128,7 @@ describe("EmojiPicker keyboard, search, and focus management", () => {
     expect(document.activeElement).toBe(buttons[0]);
   });
 
-  it("traps Tab across search -> category tab -> active emoji and returns focus to invoker", async () => {
+  it("traps Tab across search -> pin -> category tab -> active emoji and returns focus to invoker", async () => {
     const invoker = document.createElement("button");
     document.body.append(invoker);
     invoker.focus();
@@ -136,12 +136,18 @@ describe("EmojiPicker keyboard, search, and focus management", () => {
     await settle();
 
     const input = searchInput(view.target);
+    const pin = view.target.querySelector<HTMLButtonElement>("button.emoji-pin-btn")!;
     const tab = activeCatTab(view.target);
     const buttons = emojiButtons(view.target);
 
+    expect(pin).toBeTruthy();
+    expect(pin.getAttribute("aria-label")).toBe("Не закрывать панель после выбора эмодзи");
     expect(document.activeElement).toBe(input);
 
     press(input, "Tab");
+    expect(document.activeElement).toBe(pin);
+
+    press(pin, "Tab");
     expect(document.activeElement).toBe(tab);
 
     press(tab, "Tab");
@@ -156,8 +162,30 @@ describe("EmojiPicker keyboard, search, and focus management", () => {
     press(buttons[0], "Tab", true);
     expect(document.activeElement).toBe(tab);
 
+    press(tab, "Tab", true);
+    expect(document.activeElement).toBe(pin);
+
+    press(pin, "Tab", true);
+    expect(document.activeElement).toBe(input);
+
     view.unmount();
     expect(document.activeElement).toBe(invoker);
+  });
+
+  it("clears non-empty search on first Escape before closing on second Escape", async () => {
+    const view = mountPicker();
+    await settle();
+    const input = searchInput(view.target);
+    input.value = "ракета";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+
+    press(input, "Escape");
+    expect(input.value).toBe("");
+    expect(view.onclose).not.toHaveBeenCalled();
+
+    press(input, "Escape");
+    expect(view.onclose).toHaveBeenCalledTimes(1);
   });
 
   it("closes on Escape without reaching another window layer", async () => {

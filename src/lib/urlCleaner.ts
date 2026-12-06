@@ -659,11 +659,60 @@ function validatedFilter(text: string): UrlCleanerImpl {
   return parsed;
 }
 
-/** `! TimeUpdated: <iso>` header, date part only (LinkCleaner.parseTimeUpdated). */
+/** `! TimeUpdated: <iso>` header, short date part only for display. */
 export function parseTimeUpdated(text: string): string | null {
   const match = /^!\s*TimeUpdated:\s*(\S+)/m.exec(text);
   if (match === null) return null;
   return match[1].split("T")[0];
+}
+
+/** Full `! TimeUpdated: <iso>` timestamp (including time) for update version checks. */
+export function parseTimeUpdatedFull(text: string): string | null {
+  const match = /^!\s*TimeUpdated:\s*(\S+)/m.exec(text);
+  return match === null ? null : match[1];
+}
+
+function activeFilterSourceText(): string {
+  return readOverride() ?? bundledText;
+}
+
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+  controller: AbortController,
+): Promise<string> {
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    const text = await response.text();
+    if (text.length > maxBytes) throw new Error("filter too large");
+    return text;
+  }
+  const decoder = new TextDecoder("utf-8");
+  let totalBytes = 0;
+  let out = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          controller.abort();
+          await reader.cancel().catch(() => {});
+          throw new Error("filter too large");
+        }
+        out += decoder.decode(value, { stream: true });
+      }
+    }
+    out += decoder.decode();
+    return out;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Already released/cancelled.
+    }
+  }
 }
 
 /** Replace every URL substring, keep all other bytes identical. Trailing
@@ -761,7 +810,8 @@ export function cleanUrlForOpen(url: string): string {
 }
 
 export async function updateTrackingFilter(): Promise<{ updated: boolean; date: string | null }> {
-  const current = trackingFilterDate();
+  const currentSource = activeFilterSourceText();
+  const currentFull = parseTimeUpdatedFull(currentSource);
   // A dead CDN used to leave the request open forever; abort it instead.
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FILTER_FETCH_TIMEOUT_MS);
@@ -777,19 +827,20 @@ export async function updateTrackingFilter(): Promise<{ updated: boolean; date: 
     if (Number.isFinite(declaredLength) && declaredLength > MAX_FILTER_LENGTH) {
       throw new Error("filter too large");
     }
-    // The timer must cover the BODY too: plugin-http resolves on headers and
-    // streams the body afterwards, so clearing it early left a hung body
-    // spinning `filterBusy` forever (review finding 1).
-    downloaded = await response.text();
+    // Stream with a hard running byte cap so chunked responses without
+    // Content-Length abort before buffering unbounded payloads into RAM.
+    downloaded = await readBoundedResponseText(response, MAX_FILTER_LENGTH, controller);
   } finally {
     clearTimeout(timer);
   }
-  // Chunked responses carry no content-length; cap the parsed body too.
   if (downloaded.length > MAX_FILTER_LENGTH) throw new Error("filter too large");
   const next = validatedFilter(downloaded);
-  const downloadedTime = parseTimeUpdated(downloaded);
-  if (downloadedTime === null) throw new Error("not a filter list");
-  if (downloadedTime === current) return { updated: false, date: downloadedTime };
+  const downloadedDate = parseTimeUpdated(downloaded);
+  const downloadedFull = parseTimeUpdatedFull(downloaded);
+  if (downloadedDate === null || downloadedFull === null) throw new Error("not a filter list");
+  if (downloadedFull === currentFull && downloaded === currentSource) {
+    return { updated: false, date: downloadedDate };
+  }
   try {
     localStorage.setItem(OVERRIDE_KEY, downloaded);
   } catch (err) {
@@ -803,8 +854,8 @@ export async function updateTrackingFilter(): Promise<{ updated: boolean; date: 
   }
   cleaner = next;
   loaded = true;
-  activeDate = downloadedTime;
-  return { updated: true, date: downloadedTime };
+  activeDate = downloadedDate;
+  return { updated: true, date: downloadedDate };
 }
 
 export function resetTrackingFilter(): void {

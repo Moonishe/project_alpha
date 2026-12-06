@@ -45,9 +45,9 @@
     type PluginDlpDecision,
     type PluginDlpPrompt,
   } from "../lib/plugins/dlp";
-  import { applyFolderOrder, saveFolderOrder } from "../lib/folderOrder";
+  import { applyFolderOrder, loadFolderOrder, saveFolderOrder } from "../lib/folderOrder";
   import { sanitizeDisplayLabel, stripZalgo } from "../lib/textSanitize";
-  import { formatMaskedPhone } from "../lib/phoneMask";
+  import { formatMaskedPhone, isPhoneBlurred, needsPhoneReveal } from "../lib/phoneMask";
   import { getCompiledKeywordRadar, matchKeywordRadar } from "../lib/keywordRadar";
   import { playCustomNotifySound } from "../lib/notifySound";
   import { hiddenByBlockList } from "../lib/moderation";
@@ -137,12 +137,30 @@
   /** unlimitedPins mode: the pinned block sorts by the device-only order. */
   let unlimitedPins = $state(false);
 
+  function effectivePinned(d: Dialog): boolean {
+    const isServer = d.serverPinned !== undefined ? Boolean(d.serverPinned) : (d.pinned && (d.localPinOrder ?? 0) === 0);
+    return isServer || (unlimitedPins && (d.localPinOrder ?? 0) > 0);
+  }
+
   function pinOrder(list: Dialog[]): Dialog[] {
-    const pinned = list.filter((d) => d.pinned);
-    if (unlimitedPins) {
-      pinned.sort((a, b) => (b.localPinOrder ?? 0) - (a.localPinOrder ?? 0));
-    }
-    return [...pinned, ...list.filter((d) => !d.pinned)];
+    const projected = list.map((d) => {
+      const nextPinned = effectivePinned(d);
+      return nextPinned === d.pinned ? d : { ...d, pinned: nextPinned };
+    });
+    const isServer = (d: Dialog) =>
+      d.serverPinned !== undefined ? Boolean(d.serverPinned) : (d.pinned && (d.localPinOrder ?? 0) === 0);
+    // #011: In unlimited mode show server pins FIRST in Telegram order, then
+    // local-only pins newest-first, without duplicates.
+    const serverPinned = projected
+      .filter((d) => isServer(d))
+      .sort((a, b) => (a.serverPinOrder ?? 0) - (b.serverPinOrder ?? 0));
+    const localOnly = unlimitedPins
+      ? projected
+          .filter((d) => !isServer(d) && d.pinned)
+          .sort((a, b) => (b.localPinOrder ?? 0) - (a.localPinOrder ?? 0))
+      : [];
+    const unpinned = projected.filter((d) => !d.pinned);
+    return [...serverPinned, ...localOnly, ...unpinned];
   }
 
   function insertUnpinnedByDate(list: Dialog[], updated: Dialog): Dialog[] {
@@ -190,6 +208,9 @@
     unsubscribeEvents?.();
     unsubscribeEvents = null;
     closeMenu();
+    for (const ctrl of autoArchiveControllersBySlot.values()) ctrl.abort();
+    autoArchiveControllersBySlot.clear();
+    autoArchiveBusySlots.clear();
     syncLocalChannelsInFlight.clear();
     // The typing expiries must not fire into a dead view's state.
     for (const timer of typingTimers.values()) clearTimeout(timer);
@@ -291,8 +312,18 @@
   }
 
   let drawer = $state(false);
+  let drawerMoreOpen = $state(false);
   let drawerPhoneRevealed = $state(false);
   let drawerNavEl = $state<HTMLDivElement>();
+  let pillDockH = $state(0);
+
+  $effect(() => {
+    if (!drawer) {
+      drawerMoreOpen = false;
+      hoveredNavEl = null;
+      drawerNavSpring?.sync(null);
+    }
+  });
   let drawerNavPillEl = $state<HTMLSpanElement>();
   let drawerNavSpring: ReturnType<typeof createPillSpring> | null = null;
   let hoveredNavEl = $state<HTMLElement | null>(null);
@@ -302,7 +333,7 @@
 
   async function copyDrawerPhone(e: MouseEvent) {
     if (!me.phone) return;
-    if (!drawerPhoneRevealed) {
+    if (needsPhoneReveal(prefs.hidePhoneMode, drawerPhoneRevealed)) {
       drawerPhoneRevealed = true;
       return;
     }
@@ -977,8 +1008,8 @@
       setShowSeconds(privacy.showSeconds);
       unlimitedPins = privacy.unlimitedPins;
       dialogs = pinOrder(dialogs);
-      // Leaving local-pin mode must restore the server's pin order.
-      if (key === "unlimitedPins" && !value) loadPage(true);
+      // #011: Switching unlimitedPins ON or OFF must re-hydrate authoritative server + local pins.
+      if (key === "unlimitedPins") loadPage(true);
       if (key === "hideBlockedMessages" || key === "hideBlockedReplies") loadPage(true);
     } catch (err) {
       if (destroyed || !accountJobIsCurrent(job)) return;
@@ -2134,19 +2165,91 @@
       await api.pinDialog(dialog.id, nextPinned, activeSlot);
       if (destroyed || !accountJobIsCurrent(job)) return;
       const current = dialogs.find((d) => d.id === dialog.id) ?? dialog;
-      const updated = { ...current, pinned: nextPinned };
+      const updated: Dialog = { ...current, pinned: nextPinned };
       if (updated.pinned) {
         if (unlimitedPins) {
-          updated.localPinOrder =
-            dialogs.reduce((max, d) => Math.max(max, d.localPinOrder), 0) + 1;
+          if (!current.serverPinned) {
+            updated.localPinOrder =
+              dialogs.reduce((max, d) => Math.max(max, d.localPinOrder), 0) + 1;
+          }
+        } else {
+          updated.serverPinned = true;
+          updated.serverPinOrder =
+            dialogs.reduce((min, d) => (d.serverPinned ? Math.min(min, d.serverPinOrder ?? 1) : min), 1) - 1;
         }
         dialogs = pinOrder([updated, ...dialogs.filter((d) => d.id !== dialog.id)]);
       } else {
+        if (unlimitedPins) {
+          updated.serverPinned = false;
+          updated.serverPinOrder = 0;
+          updated.localPinOrder = 0;
+        } else {
+          updated.serverPinned = false;
+          updated.serverPinOrder = 0;
+        }
         dialogs = insertUnpinnedByDate(dialogs, updated);
       }
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
     }
+  }
+
+  let folderPinQueue: Promise<void> = Promise.resolve();
+
+  function toggleFolderPin(folderId: number, dialog: Dialog, nextPinned: boolean) {
+    // #015: Serialize read-modify-save per click against the LATEST folder state
+    // and preserve membership in `include` when unpinning from a folder.
+    const job = startAccountJob(activeSlot);
+    const capturedSlot = activeSlot;
+    folderPinQueue = folderPinQueue
+      .catch(() => {})
+      .then(async () => {
+        if (destroyed || !accountJobIsCurrent(job)) return;
+        const latest = folders.find((f) => f.id === folderId);
+        if (!latest) return;
+        const currentPinned = latest.pinnedPeers ?? [];
+        const currentInclude = latest.include ?? [];
+        const currentExclude = latest.exclude ?? [];
+        let pinnedPeers: number[];
+        let include: number[];
+        const exclude = currentExclude.filter((id) => id !== dialog.id);
+        if (nextPinned) {
+          pinnedPeers = [dialog.id, ...currentPinned.filter((id) => id !== dialog.id)];
+          include = currentInclude.filter((id) => id !== dialog.id);
+        } else {
+          pinnedPeers = currentPinned.filter((id) => id !== dialog.id);
+          // Preserve membership: in Telegram DialogFilter a pinned peer might not be in `include`.
+          include = currentInclude.includes(dialog.id)
+            ? currentInclude
+            : [...currentInclude, dialog.id];
+        }
+        try {
+          const saved = await api.saveFolder(
+            me.id,
+            {
+              id: latest.id,
+              title: latest.title,
+              emoticon: latest.emoticon,
+              contacts: latest.contacts,
+              nonContacts: latest.nonContacts,
+              groups: latest.groups,
+              channels: latest.channels,
+              bots: latest.bots,
+              excludeMuted: latest.excludeMuted,
+              excludeRead: latest.excludeRead,
+              excludeArchived: latest.excludeArchived,
+              include,
+              pinnedPeers,
+              exclude,
+            },
+            capturedSlot,
+          );
+          if (destroyed || !accountJobIsCurrent(job)) return;
+          folders = applyFolderOrder(saved, loadFolderOrder(capturedSlot));
+        } catch (err) {
+          if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
+        }
+      });
   }
 
   async function markUnread(dialog: Dialog) {
@@ -2172,10 +2275,10 @@
     }
   }
 
-  // The backend rings for new messages; it needs to know which chat is open
-  // and how many unread messages wait (title bar and tray tooltip).
+  // The backend rings for new messages; it needs to know which chat (+ forum topic)
+  // is open (#041) and how many unread messages wait (title bar and tray tooltip).
   $effect(() => {
-    api.setActiveChat(activeId, activeSlot).catch(() => {});
+    api.setActiveChat(activeId, activeSlot, forumTopicId).catch(() => {});
   });
   const unreadTotal = $derived(
     dialogs.reduce((sum, dialog) => (dialog.muted || dialog.archived ? sum : sum + dialog.unread), 0),
@@ -2203,27 +2306,49 @@
   }
 
   const autoArchiveFloodUntilBySlot = new Map<string, number>();
-  let autoArchiveBusy = false;
+  const autoArchiveBusySlots = new Set<string>();
+  const autoArchiveControllersBySlot = new Map<string, AbortController>();
+
+  $effect(() => {
+    const current = activeSlot;
+    for (const [slot, ctrl] of autoArchiveControllersBySlot) {
+      if (slot !== current) ctrl.abort();
+    }
+  });
 
   async function runAutoArchiveNow(manual = false): Promise<number> {
     if (!manual && !prefs.autoArchiveEnabled) return 0;
-    if (autoArchiveBusy) return 0;
     const targetSlot = activeSlot;
+    if (autoArchiveBusySlots.has(targetSlot)) return 0;
     const floodUntil = autoArchiveFloodUntilBySlot.get(targetSlot) ?? 0;
     if (!manual && Date.now() < floodUntil) return 0;
-    autoArchiveBusy = true;
+    const controller = new AbortController();
+    autoArchiveBusySlots.add(targetSlot);
+    autoArchiveControllersBySlot.set(targetSlot, controller);
     const job = startAccountJob(targetSlot);
     try {
-      const cfg = manual ? { ...prefs, autoArchiveEnabled: true } : prefs;
-      const res = await runAutoArchiveSweep(dialogs, cfg, async (dialogId) => {
-        if (destroyed || activeSlot !== targetSlot || !accountJobIsCurrent(job)) {
-          throw new Error("Account switched");
-        }
-        await api.archiveDialog(dialogId, true, targetSlot);
-        if (!destroyed && activeSlot === targetSlot && accountJobIsCurrent(job)) {
-          patch(dialogId, { archived: true });
-        }
-      });
+      const getLiveCfg = () => (manual ? { ...prefs, autoArchiveEnabled: true } : prefs);
+      const res = await runAutoArchiveSweep(
+        dialogs,
+        getLiveCfg(),
+        async (dialogId) => {
+          if (destroyed || activeSlot !== targetSlot || !accountJobIsCurrent(job)) {
+            controller.abort();
+            return;
+          }
+          await api.archiveDialog(dialogId, true, targetSlot);
+          if (!destroyed && activeSlot === targetSlot && accountJobIsCurrent(job)) {
+            patch(dialogId, { archived: true });
+          }
+        },
+        {
+          signal: controller.signal,
+          getLiveState: () =>
+            destroyed || activeSlot !== targetSlot || !accountJobIsCurrent(job)
+              ? { dialogs: [], cfg: { ...getLiveCfg(), autoArchiveEnabled: false } }
+              : { dialogs, cfg: getLiveCfg() },
+        },
+      );
       if (res.floodWaitSec !== null) {
         autoArchiveFloodUntilBySlot.set(targetSlot, Date.now() + res.floodWaitSec * 1000);
       }
@@ -2231,7 +2356,10 @@
     } catch {
       return 0;
     } finally {
-      autoArchiveBusy = false;
+      autoArchiveBusySlots.delete(targetSlot);
+      if (autoArchiveControllersBySlot.get(targetSlot) === controller) {
+        autoArchiveControllersBySlot.delete(targetSlot);
+      }
     }
   }
 
@@ -2268,7 +2396,10 @@
         }
         const list = await api.listLocalChannels(slot);
         if (destroyed || !accountJobIsCurrent(job)) return;
-        localChannelsUnread = list.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount), 0);
+        const joinedChannels = new Set(dialogs.filter((d) => d.kind === "channel").map((d) => d.id));
+        localChannelsUnread = list
+          .filter((ch) => !joinedChannels.has(ch.peerId))
+          .reduce((sum, ch) => sum + Math.max(0, ch.unreadCount), 0);
       } catch {
         // Optional local channels store: ignore when offline or unstubbed.
       } finally {
@@ -2552,6 +2683,28 @@
         loadPage(true);
         if (privacy?.hideBlockedMessages) void refreshBlockedPeers(activeSlot);
       }
+    } else if (event.type === "resyncRequired") {
+      // Server reported DifferenceTooLong (#013): reload dialogs and open chat head.
+      loadPage(true);
+      void loadFolders(me.id, activeSlot);
+      chatEvents.push(event);
+    } else if (event.type === "unreadMark") {
+      const dialog = readList().find((d) => d.id === event.peerId);
+      if (dialog && Boolean(dialog.unreadMark) !== event.unreadMark) {
+        listDirty = patchIn(ensureList(), event.peerId, { unreadMark: event.unreadMark }) || listDirty;
+      }
+    } else if (event.type === "dialogArchived") {
+      const dialog = readList().find((d) => d.id === event.peerId);
+      if (dialog && dialog.archived !== event.archived) {
+        listDirty = patchIn(ensureList(), event.peerId, { archived: event.archived }) || listDirty;
+      }
+    } else if (event.type === "dialogMuted") {
+      const dialog = readList().find((d) => d.id === event.peerId);
+      if (dialog && dialog.muted !== event.muted) {
+        listDirty = patchIn(ensureList(), event.peerId, { muted: event.muted }) || listDirty;
+      }
+    } else if (event.type === "foldersChanged") {
+      void loadFolders(me.id, activeSlot);
     } else if (event.type === "readOutbox") {
       const dialog = readList().find((d) => d.id === event.peerId);
       if (dialog && event.maxId > dialog.readOutbox) {
@@ -2563,8 +2716,12 @@
     } else if (event.type === "readInbox") {
       // Read on another device: the badge drops to the server's remaining count.
       const dialog = readList().find((d) => d.id === event.peerId);
-      if (dialog && dialog.unread !== event.stillUnread) {
-        listDirty = patchIn(ensureList(), event.peerId, { unread: event.stillUnread }) || listDirty;
+      if (dialog && (dialog.unread !== event.stillUnread || (event.stillUnread === 0 && dialog.unreadMark))) {
+        listDirty =
+          patchIn(ensureList(), event.peerId, {
+            unread: event.stillUnread,
+            ...(event.stillUnread === 0 ? { unreadMark: false } : {}),
+          }) || listDirty;
       }
       // Same for the open chat's "new messages below" counter.
       chatEvents.push(event);
@@ -2599,10 +2756,19 @@
       }
     } else if (event.type === "dialogPinned") {
       const target = readList().find((d) => d.id === event.peerId);
-      if (target && target.pinned !== event.pinned) {
+      if (target) {
         const next = ensureList();
-        const updated = { ...target, pinned: event.pinned };
-        const sorted = event.pinned
+        const nextServerOrder = event.pinned
+          ? next.reduce((min, d) => (d.serverPinned ? Math.min(min, d.serverPinOrder ?? 1) : min), 1) - 1
+          : 0;
+        const nextEffPinned = event.pinned || (unlimitedPins && (target.localPinOrder ?? 0) > 0);
+        const updated: Dialog = {
+          ...target,
+          serverPinned: event.pinned,
+          serverPinOrder: nextServerOrder,
+          pinned: nextEffPinned,
+        };
+        const sorted = nextEffPinned
           ? pinOrder([updated, ...next.filter((d) => d.id !== event.peerId)])
           : insertUnpinnedByDate(next, updated);
         next.splice(0, next.length, ...sorted);
@@ -2610,23 +2776,23 @@
       }
     } else if (event.type === "pinnedDialogs") {
       const next = ensureList();
-      const orderMap = new Map(event.order.map((id, i) => [id, i]));
-      const pinnedSet = new Set(event.order);
-      const updated = next.map((d) =>
-        pinnedSet.has(d.id) !== d.pinned ? { ...d, pinned: pinnedSet.has(d.id) } : d,
-      );
-      if (!unlimitedPins) {
-        const pinned = updated
-          .filter((d) => d.pinned)
-          .sort((a, b) => (orderMap.get(a.id) ?? 9999) - (orderMap.get(b.id) ?? 9999));
-        const unpinned = updated
-          .filter((d) => !d.pinned)
-          .sort((a, b) => b.lastDate - a.lastDate);
-        next.splice(0, next.length, ...pinned, ...unpinned);
-      } else {
-        const sorted = pinOrder(updated);
-        next.splice(0, next.length, ...sorted);
-      }
+      const orderMap = new Map(event.order.map((id, i) => [id, i + 1]));
+      const updated = next.map((d) => {
+        if (d.archived) return d;
+        const serverPinned = orderMap.has(d.id);
+        const serverPinOrder = orderMap.get(d.id) ?? 0;
+        const pinned = serverPinned || (unlimitedPins && (d.localPinOrder ?? 0) > 0);
+        if (
+          d.serverPinned === serverPinned &&
+          (d.serverPinOrder ?? 0) === serverPinOrder &&
+          d.pinned === pinned
+        ) {
+          return d;
+        }
+        return { ...d, serverPinned, serverPinOrder, pinned };
+      });
+      const sorted = pinOrder(updated);
+      next.splice(0, next.length, ...sorted);
       listDirty = true;
     } else {
       if (event.type === "message") {
@@ -2684,18 +2850,21 @@
                 });
             }
           }
-          if (prefs.customNotifySound !== "default" && prefs.customNotifySound !== "mute") {
+          const viewingThisMessage =
+            document.hasFocus() &&
+            event.message.peerId === activeId &&
+            (forumTopicId === null || forumTopicId === (event.topicId ?? null));
+          if (!event.silent && !hiddenByModeration && prefs.customNotifySound !== "default" && prefs.customNotifySound !== "mute") {
             const ageSec = Math.abs(Date.now() / 1000 - event.message.date);
             if (ageSec <= 120) {
               const chatRow = readList().find((d) => d.id === event.message.peerId);
               const isMuted = chatRow ? chatRow.muted : event.message.peerId < 0;
-              const unfocused = event.message.peerId !== activeId || !document.hasFocus();
-              if (!isMuted && unfocused) {
+              if (!isMuted && !viewingThisMessage) {
                 playCustomNotifySound(prefs.customNotifySound);
               }
             }
           }
-          if (prefs.keywordRadarEnabled && event.message.text) {
+          if (!event.silent && !hiddenByModeration && prefs.keywordRadarEnabled && event.message.text) {
             const compiled = getCompiledKeywordRadar(
               prefs.keywordRadarWords,
               prefs.keywordRadarAutoSelf ? me.name : "",
@@ -2705,8 +2874,7 @@
             if (matched) {
               const chatRow = readList().find((d) => d.id === event.message.peerId);
               const title = chatRow ? dialogTitle(chatRow) : sanitizeDisplayLabel(event.peer.title) || "Чат";
-              const unfocused = event.message.peerId !== activeId || !document.hasFocus();
-              if (unfocused) {
+              if (!viewingThisMessage) {
                 const isMuted = chatRow ? chatRow.muted : event.message.peerId < 0;
                 const isSpoilerChat = Boolean(
                   effectivePrivacy(privacy, activeSlot)?.spoilerChatIds?.includes(event.message.peerId),
@@ -3079,6 +3247,7 @@
   use:holdDescriptionScope
   inert={appLocked || securityCurtain}
   aria-hidden={appLocked || securityCurtain ? "true" : undefined}
+  style:--pill-dock-h={prefs.showPillStack && pillDockH > 0 ? `${pillDockH + 20}px` : "0px"}
   style:grid-template-columns="{forumSidebarOpen && activeForum?.mode === 'ready' ? Math.max(sidebarW, Math.min(230, Math.round(winW * 0.34))) : sidebarW}px 1fr{dockId !== null ? ` ${DOCK_W}px` : ''}"
 >
   <aside class="glass-panel-static">
@@ -3126,6 +3295,7 @@
       onmarkread={markRead}
       oninfo={(dialog) => ((infoId = dialog.id), (infoProfile = false))}
       onpin={togglePin}
+      onpinfolder={toggleFolderPin}
       onunread={markUnread}
       onarchive={toggleArchive}
       onmute={toggleMute}
@@ -3151,6 +3321,7 @@
       role="separator"
       aria-orientation="vertical"
       aria-label="Ширина списка чатов"
+      title="Двойной клик — сбросить ширину"
       aria-valuenow={sidebarW}
       aria-valuemin={COMPACT_W}
       aria-valuemax={MAX_W}
@@ -3351,7 +3522,7 @@
 <CurrencyPopover />
 
 {#if prefs.showPillStack}
-  <div class="pill-stack-dock">
+  <div class="pill-stack-dock" bind:clientHeight={pillDockH}>
     <PillStack {privacy} slot={activeSlot} onopenplugins={() => (pluginsOpen = true)} />
   </div>
 {/if}
@@ -3364,12 +3535,13 @@
         <Avatar peerId={me.id} photoId={me.photoId} title={me.name} size={52} slot={activeSlot} />
         <span class="name">{sanitizeDisplayLabel(me.name)}</span>
         {#if me.phone}
+          {@const drawerNeedsReveal = needsPhoneReveal(prefs.hidePhoneMode, drawerPhoneRevealed)}
           <button
             type="button"
             class="drawer-phone-btn"
-            class:blurred={prefs.hidePhoneMode !== "hidden" && !drawerPhoneRevealed}
-            title={drawerPhoneRevealed ? "Нажмите ещё раз, чтобы скопировать номер" : "Нажмите, чтобы показать номер"}
-            aria-label={drawerPhoneRevealed ? "Скопировать номер телефона" : "Показать номер телефона"}
+            class:blurred={isPhoneBlurred(prefs.hidePhoneMode, drawerPhoneRevealed)}
+            title={drawerNeedsReveal ? "Нажмите, чтобы показать номер" : "Нажмите, чтобы скопировать номер"}
+            aria-label={drawerNeedsReveal ? "Показать номер телефона" : "Скопировать номер телефона"}
             onclick={(e) => void copyDrawerPhone(e)}
           >{formatMaskedPhone(me.phone, prefs.hidePhoneMode, drawerPhoneRevealed)}</button>
         {/if}
@@ -3394,12 +3566,6 @@
     </div>
 
     <div class="accounts" role="group" aria-label="Аккаунты">
-      <div class="accounts-head">
-        <span class="accounts-title dim">Аккаунты</span>
-        {#if accounts.length > 1}
-          <span class="accounts-count">{accounts.length}</span>
-        {/if}
-      </div>
       <div class="accounts-list">
         {#each accounts as account (account.slot)}
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -3409,6 +3575,7 @@
             class:offline={!account.online}
             role="button"
             tabindex="0"
+            title={sanitizeDisplayLabel(account.name)}
             use:squish={{ dragPull: true, scale: 0.96 }}
             onclick={() => switchAccount(account)}
             onkeydown={(event) => {
@@ -3433,7 +3600,6 @@
               )}
           >
             <Avatar peerId={account.userId} photoId={account.photoId} title={account.name} size={32} slot={account.slot} />
-            <span class="account-name">{sanitizeDisplayLabel(account.name)}</span>
             {#if account.unread > 0}
               <span class="account-unread">{account.unread > 999 ? "999+" : account.unread}</span>
             {/if}
@@ -3450,13 +3616,21 @@
                 askLogout(account);
               }}><Icon name="close" size={13} tone="solid" /></button
             >
+            <span class="account-name">{sanitizeDisplayLabel(account.name)}</span>
           </div>
         {/each}
+        <button
+          type="button"
+          class="add-account"
+          use:squish={{ dragPull: true, scale: 0.96 }}
+          aria-label="Добавить аккаунт"
+          title="Добавить аккаунт"
+          onclick={addAccount}
+        >
+          <span class="add-ico"><Icon name="plus" size={15} strokeWidth={2.1} /></span>
+          <span class="add-account-label">Добавить</span>
+        </button>
       </div>
-      <button class="add-account" use:squish={{ dragPull: true, scale: 0.96 }} onclick={addAccount}>
-        <span class="add-ico"><Icon name="plus" size={15} strokeWidth={2.1} /></span>
-        <span>Добавить аккаунт</span>
-      </button>
     </div>
 
     <div
@@ -3536,6 +3710,28 @@
         <Icon name="users" size={18} strokeWidth={1.8} class="menu-ico" />
         <span>Контакты</span>
       </button>
+      <button
+        type="button"
+        class="drawer-nav-item drawer-more-toggle"
+        aria-expanded={drawerMoreOpen}
+        aria-controls="drawer-more-group"
+        use:squish={{ dragPull: true, scale: 0.95 }}
+        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
+        onfocusin={(e) => hoverNavItem(e.currentTarget)}
+        onclick={(e) => {
+          drawerMoreOpen = !drawerMoreOpen;
+          hoverNavItem(e.currentTarget);
+        }}
+      >
+        <span class="menu-ico drawer-more-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>Ещё</span>
+        {#if pluginEngine.activeCount > 0 && !pluginEngine.safeMode}
+          <span class="drawer-more-badge">{pluginEngine.activeCount}</span>
+        {/if}
+        <span class="drawer-more-chevron" class:open={drawerMoreOpen} aria-hidden="true"></span>
+      </button>
+      {#if drawerMoreOpen}
+      <div id="drawer-more-group" class="drawer-more-group" role="group" aria-label="Дополнительные разделы">
       <button
         type="button"
         class="drawer-nav-item"
@@ -3629,6 +3825,8 @@
           <span>{pItem.label}</span>
         </button>
       {/each}
+      </div>
+      {/if}
     </div>
 
     <div class="drawer-footer">
@@ -3827,6 +4025,7 @@
     {accounts}
     {activeSlot}
     {theme}
+    spoilerChatIds={effectivePrivacy(privacy, activeSlot)?.spoilerChatIds ?? []}
     onclose={() => (quickSwitcherOpen = false)}
     onopenchat={(peerId) => {
       quickSwitcherOpen = false;
@@ -3878,7 +4077,9 @@
   <ChannelFeedModal
     accountSlot={activeSlot}
     {dialogs}
-    onmarkread={(pid) => patch(pid, { unread: 0 })}
+    onmarkread={(pid, slot) => {
+      if (slot === activeSlot) patch(pid, { unread: 0 });
+    }}
     onopenpost={(post: FeedPost) => {
       channelFeedOpen = false;
       openFound({
@@ -4024,7 +4225,7 @@
     position: fixed;
     left: 10px;
     bottom: 10px;
-    z-index: 25;
+    z-index: var(--z-pill-dock, 15);
     pointer-events: none;
   }
 
@@ -4054,8 +4255,19 @@
   }
 
   .layout.floating aside {
-    border-radius: 18px;
+    border-radius: var(--radius-lg, 20px);
     border: 1px solid var(--contour-edge);
+  }
+
+  /* Rule of one frame: docked sidebar stays flat with a single hairline divider */
+  .layout:not(.floating) aside {
+    background-image: none;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 0;
+    border-inline-end: 1px solid var(--border);
+    border-radius: 0;
   }
 
   .layout.floating aside > :global(:first-child) {
@@ -4075,16 +4287,27 @@
     position: absolute;
     top: 0;
     bottom: 0;
-    right: -3px;
+    right: -6px;
     z-index: 6;
-    width: 6px;
+    width: 12px;
     cursor: col-resize;
     touch-action: none;
     background: transparent;
   }
 
+  @media (pointer: coarse) {
+    .grip {
+      width: 24px;
+      right: -12px;
+    }
+
+    .layout.floating .grip {
+      right: -16px;
+    }
+  }
+
   .layout.floating .grip {
-    right: -7px;
+    right: -10px;
   }
 
   .grip::after {
@@ -4140,8 +4363,30 @@
   }
 
   .forum-discovery button {
-    color: var(--accent);
-    padding: 4px 8px;
+    padding: 6px 14px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-pill, 999px);
+    background: var(--accent);
+    color: var(--accent-text);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .forum-discovery button:hover {
+    background: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+
+  .forum-discovery button:focus-visible {
+    outline: 2px solid var(--text);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .forum-discovery button {
+      transition: none;
+    }
   }
 
   .layout.floating section {
@@ -4163,6 +4408,8 @@
     position: relative;
     z-index: 1;
     height: 100%;
+    min-height: 0;
+    overflow-y: auto;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -4433,57 +4680,35 @@
     min-height: 0;
   }
 
-  .accounts-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 8px 16px 4px;
-  }
-
-  .accounts-title {
-    color: var(--text-dim-glass, var(--text-dim));
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
-  }
-
-  .accounts-count {
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
-    padding: 1px 7px;
-    border-radius: 999px;
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 6%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 74%, rgb(var(--glass-rgb, 16 22 34) / 68%));
-    border: 1px solid rgb(255 255 255 / 12%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
-    color: var(--text-dim-glass, var(--text-dim));
-  }
-
-  :global(:root[data-theme="light"]) .accounts-count {
-    background: rgb(255 255 255 / 78%);
-    border-color: rgb(15 23 42 / 12%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
-  }
-
   .accounts-list {
     display: flex;
-    flex-direction: column;
-    gap: 4px;
-    max-height: 210px;
-    overflow-y: auto;
-    overscroll-behavior: contain;
+    flex-direction: row;
+    align-items: stretch;
+    gap: 6px;
+    max-height: none;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 6px 12px 8px;
+    scroll-padding-inline: 12px;
+    overscroll-behavior-x: contain;
     scrollbar-width: thin;
+    scroll-snap-type: x proximity;
   }
 
   .account {
     position: relative;
     display: flex;
+    flex: none;
+    width: 64px;
+    flex-direction: column;
     align-items: center;
-    gap: 10px;
-    margin: 0 8px;
-    padding: 8px 10px;
+    gap: 4px;
+    margin: 0;
+    padding: 6px 4px;
+    border: 1px solid transparent;
     border-radius: var(--radius-control, 12px);
     cursor: pointer;
+    scroll-snap-align: start;
     transition: background-color 160ms ease, box-shadow 180ms ease;
   }
 
@@ -4529,15 +4754,17 @@
   }
 
   .account-name {
-    flex: 1;
-    min-width: 0;
+    flex: none;
+    width: 100%;
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    text-align: center;
     unicode-bidi: isolate;
-    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
+    line-height: 1.15;
   }
 
   .account.active .account-name {
@@ -4545,60 +4772,81 @@
   }
 
   .account-unread {
-    flex: none;
-    min-width: 20px;
-    padding: 1px 7px;
+    position: absolute;
+    top: 26px;
+    right: 6px;
+    z-index: 1;
+    min-width: 16px;
+    max-width: calc(100% - 8px);
+    padding: 1px 4px;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--accent) 20%, rgb(var(--glass-rgb, 16 22 34) / 36%));
-    border: 1px solid color-mix(in srgb, var(--accent) 38%, transparent);
-    color: var(--text);
-    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
+    background: var(--accent);
+    color: var(--accent-text);
+    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 700;
+    line-height: 1.25;
     text-align: center;
-  }
-
-  .account.active .account-unread {
-    background: color-mix(in srgb, var(--accent) 26%, rgb(255 255 255 / 10%));
-    border-color: color-mix(in srgb, var(--accent) 52%, transparent);
-    color: var(--text);
-  }
-
-  :global(:root[data-theme="light"]) .account-unread,
-  :global(:root[data-theme="light"]) .account.active .account-unread {
-    background: color-mix(in srgb, var(--accent) 14%, #ffffff);
-    color: var(--accent);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+    box-shadow: 0 1px 3px rgb(0 0 0 / 30%);
   }
 
   .account-dot {
-    flex: none;
+    position: absolute;
+    top: 7px;
+    left: 12px;
     width: 7px;
     height: 7px;
     border-radius: 50%;
     background: var(--accent);
-  }
-
-  .account.active .account-dot {
-    background: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--bg) 55%, transparent);
+    pointer-events: none;
   }
 
   /* Scoped under `.drawer` so these beat the generic `.drawer button` rule. */
   .drawer .account-leave {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    z-index: 2;
     flex: none;
-    display: none;
-    padding: 3px;
-    border: none;
-    border-radius: 6px;
-    background: transparent;
-    color: inherit;
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    line-height: 1;
-  }
-
-  .account:hover .account-leave,
-  .account:focus-visible .account-leave {
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px;
+    border: none;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg-input) 88%, transparent);
+    color: inherit;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    line-height: 1;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .account:hover .account-leave,
+  .account:focus-within .account-leave,
+  .account-leave:focus-visible {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  @media (hover: none) {
+    .account.active .account-leave {
+      opacity: 1;
+      pointer-events: auto;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .drawer .account-leave {
+      transition: none;
+    }
   }
 
   .drawer .account-leave:hover {
@@ -4607,33 +4855,45 @@
   }
 
   .drawer .add-account {
-    margin: 6px 8px 2px;
-    padding: 8px 10px;
-    gap: 10px;
-    border: 1px solid color-mix(in srgb, var(--contour-top) 24%, var(--contour-edge));
+    flex: none;
+    width: 64px;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 4px;
+    margin: 0;
+    padding: 6px 4px;
+    border: 1px dashed var(--border);
     border-radius: var(--radius-control, 12px);
-    background: rgb(var(--glass-rgb, 16 22 34) / 28%);
+    background: transparent;
     color: var(--text-dim);
-    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
-    text-align: left;
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-    transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease, box-shadow 160ms ease;
+    line-height: 1.15;
+    text-align: center;
+    box-shadow: none;
+    transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+  }
+
+  .add-account-label {
+    width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .add-ico {
-    width: 24px;
-    height: 24px;
+    width: 32px;
+    height: 32px;
     border-radius: 999px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: var(--icon-tile-bg);
-    border: 1px solid var(--icon-tile-border);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    background: var(--bg-input);
+    border: 1px solid var(--border);
     color: var(--accent);
     flex: none;
-    transition: background 150ms ease, border-color 150ms ease;
+    transition: background-color 150ms ease, border-color 150ms ease;
   }
 
   .drawer .add-account:hover .add-ico {
@@ -4723,6 +4983,68 @@
   .drawer .drawer-nav-item:hover {
     background: transparent;
     outline: none;
+  }
+
+  .drawer-more-dots {
+    width: 18px;
+    height: 18px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+  }
+
+  .drawer-more-dots i {
+    width: 3.5px;
+    height: 3.5px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0.78;
+  }
+
+  .drawer-more-badge {
+    margin-left: auto;
+    min-width: 18px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+    color: var(--text);
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    text-align: center;
+  }
+
+  .drawer-more-chevron {
+    width: 7px;
+    height: 7px;
+    margin-left: auto;
+    margin-right: 6px;
+    border-right: 1.6px solid currentColor;
+    border-bottom: 1.6px solid currentColor;
+    transform: rotate(-45deg);
+    opacity: 0.7;
+    transition: transform 160ms ease;
+  }
+
+  .drawer-more-badge + .drawer-more-chevron {
+    margin-left: 6px;
+  }
+
+  .drawer-more-chevron.open {
+    transform: rotate(45deg);
+  }
+
+  .drawer-more-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .drawer-more-chevron {
+      transition: none;
+    }
   }
 
   .drawer .drawer-nav-item:focus-visible {
@@ -4833,13 +5155,20 @@
   .hidden-pin-backdrop {
     position: fixed;
     inset: 0;
-    z-index: var(--z-confirm, 55);
+    z-index: var(--z-confirm, 79);
+    isolation: isolate;
     display: flex;
     align-items: center;
     justify-content: center;
     background: var(--scrim, rgb(5 10 18 / 55%));
     backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
+  }
+
+  :global(:root[data-eco="true"]) .hidden-pin-backdrop,
+  :global(:root[data-hq="false"]) .hidden-pin-backdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
 
   @media (prefers-reduced-transparency: reduce) {

@@ -133,6 +133,8 @@ export type Contact = {
   title: string;
   photoId: string | null;
   presence: Presence | null;
+  phone: string | null;
+  username: string | null;
 };
 
 /** Mirrors `UiState` in src-tauri/src/tg.rs. */
@@ -201,6 +203,8 @@ export type TgWsProxyStats = {
   bytesDown: number;
   lastDc: number;
   lastError: string;
+  lastRoute?: string;
+  probeSummary?: string;
 };
 
 export type NetStatus = {
@@ -305,7 +309,13 @@ export type Dialog = {
   lastSenderId?: number;
   lastReplySenderId?: number;
   unread: number;
+  /** Manual "mark as unread" badge synced from Telegram (`Dialog.unread_mark`). */
+  unreadMark?: boolean;
   pinned: boolean;
+  /** True when pinned on Telegram's server (separate from `localPinOrder`). */
+  serverPinned?: boolean;
+  /** Telegram server pin rank (ascending; lower = closer to top) (#011). */
+  serverPinOrder?: number;
   /** Device-only pin order (unlimitedPins mode); 0 on server rows. */
   localPinOrder: number;
   archived: boolean;
@@ -704,6 +714,19 @@ export type MessageReactionEntry = {
   date: number;
 };
 
+export type MessageReactionsPage = {
+  entries: MessageReactionEntry[];
+  total: number;
+  nextOffset: string | null;
+};
+
+export type RepliesPage = {
+  rows: Message[];
+  total: number;
+  nextOffsetId: number | null;
+  hasMore: boolean;
+};
+
 export type ReadParticipant = {
   userId: number;
   name: string;
@@ -1053,7 +1076,7 @@ export type ReadOutboxSource = "snapshot" | "live";
 /** Mirrors `UiEvent` in src-tauri/src/updates.rs. */
 export type UiEvent =
   | EphemeralEvent
-  | { type: "message"; message: Message; peer: PeerSummary; hiddenByBlockList?: boolean; topicId?: number }
+  | { type: "message"; message: Message; peer: PeerSummary; hiddenByBlockList?: boolean; topicId?: number; silent?: boolean }
   | { type: "edited"; message: Message }
   | { type: "blockedPeers"; peers: number[]; revision: number; ready: boolean }
   | { type: "forumTopicsChanged"; peerId: number; topicIds: number[] }
@@ -1070,7 +1093,12 @@ export type UiEvent =
   | { type: "dialogPinned"; peerId: number; pinned: boolean }
   | { type: "pinnedDialogs"; order: number[] }
   | { type: "mediaPreserved"; peerId: number; id: number; path: string }
-  | { type: "forwards"; peerId: number; id: number; forwards: number };
+  | { type: "forwards"; peerId: number; id: number; forwards: number }
+  | { type: "resyncRequired" }
+  | { type: "unreadMark"; peerId: number; unreadMark: boolean }
+  | { type: "dialogArchived"; peerId: number; archived: boolean }
+  | { type: "dialogMuted"; peerId: number; muted: boolean }
+  | { type: "foldersChanged" };
 
 /** Kept as an alias for callers that imported the extension type. */
 export type MediaPreservedUiEvent = { type: "mediaPreserved"; peerId: number; id: number; path: string };
@@ -1140,10 +1168,11 @@ export async function stageFile(file: Blob, token: string, slot: string): Promis
  * a normal forward may return an empty/short echo without skipping anything). */
 export type EditedText = { text: string; entities: Entity[] };
 
-export type ForwardResult = { rows: Message[]; skipped: number };
+export type ForwardResult = { rows: Message[]; skipped: number; forwardedSourceIds: number[] };
 
 export type PinnedSummary = { total: number; latest: Message | null };
 export type ForumSearchHit = { message: Message; topicId: number };
+export type ForumSearchPage = { hits: ForumSearchHit[]; total: number; nextBeforeId: number | null };
 export type ForumPinsPage = { rows: Message[]; total: number; nextBeforeId: number | null };
 
 export interface QuotePreview {
@@ -1285,13 +1314,15 @@ export const api = {
     text: string,
     replyTo: number | null,
     slot: string,
-    options?: { silent?: boolean; scheduleDate?: number | null },
+    options?: { silent?: boolean; scheduleDate?: number | null; plain?: boolean },
   ) => {
     const payload: Record<string, unknown> = { slot, peerId, text, replyTo };
     if (options?.silent) payload.silent = true;
     if (options?.scheduleDate != null) payload.scheduleDate = options.scheduleDate;
+    if (options?.plain) payload.plain = true;
     return invoke<Message>("send_message", payload);
   },
+  supportedVoiceMimeTypes: () => invoke<string[]>("supported_voice_mime_types"),
   pinDialog: (peerId: number, pinned: boolean, slot: string) =>
     invoke<void>("pin_dialog", { slot, peerId, pinned }),
   markUnread: (peerId: number, unread: boolean, slot: string) =>
@@ -1398,8 +1429,13 @@ export const api = {
   reorderFolders: (selfId: number, order: number[], slot = currentAccountSlot) =>
     invoke<Folder[]>("reorder_folders", { slot, selfId, order }),
   searchChat: (peerId: number, query: string, slot = currentAccountSlot) => invoke<Message[]>("search_chat", { slot, peerId, query }),
-  searchForum: (slot: string, peerId: number, topicId: number | null, query: string) =>
-    invoke<ForumSearchHit[]>("forum_search", { slot, peerId, topicId, query }),
+  searchForum: (
+    slot: string,
+    peerId: number,
+    topicId: number | null,
+    query: string,
+    beforeId: number | null = null,
+  ) => invoke<ForumSearchPage>("forum_search", { slot, peerId, topicId, query, beforeId }),
   forumTopicPins: (slot: string, peerId: number, topicId: number, beforeId: number | null, limit: number) =>
     invoke<ForumPinsPage>("forum_topic_pins", { slot, peerId, topicId, beforeId, limit }),
   searchGlobal: (query: string, slot = currentAccountSlot) => invoke<FoundMessage[]>("search_global", { slot, query }),
@@ -1475,9 +1511,13 @@ export const api = {
       peerId: opts?.peerId ?? null,
       includeArchived: opts?.includeArchived ?? false,
     }),
-  setActiveChat: (peerId: number | null, expectedSlot?: string) => {
+  setActiveChat: (peerId: number | null, expectedSlot?: string, topicId: number | null = null) => {
     if (expectedSlot !== undefined && expectedSlot !== currentAccountSlot) return Promise.resolve();
-    return invoke<void>("set_active_chat", { peerId });
+    return invoke<void>("set_active_chat", {
+      peerId,
+      topicId,
+      expectedSlot: expectedSlot ?? currentAccountSlot,
+    });
   },
   setUnread: (unread: number, expectedSlot?: string) => {
     if (expectedSlot !== undefined && expectedSlot !== currentAccountSlot) return Promise.resolve();
@@ -1726,8 +1766,12 @@ export const api = {
     invoke<void>("kick_member", { slot, peerId, userId }),
   deleteUserMessages: (peerId: number, userId: number, slot = currentAccountSlot) =>
     invoke<void>("delete_user_messages", { slot, peerId, userId }),
-  messageReactionsList: (peerId: number, messageId: number, slot = currentAccountSlot) =>
-    invoke<MessageReactionEntry[]>("message_reactions_list", { slot, peerId, messageId }),
+  messageReactionsList: (
+    peerId: number,
+    messageId: number,
+    slot = currentAccountSlot,
+    offset: string | null = null,
+  ) => invoke<MessageReactionsPage>("message_reactions_list", { slot, peerId, messageId, offset }),
   messageReadAt: (peerId: number, messageId: number, slot = currentAccountSlot) =>
     invoke<number | null>("message_read_at", { slot, peerId, messageId }),
   messageReadParticipants: (peerId: number, messageId: number, slot = currentAccountSlot) =>
@@ -1735,7 +1779,7 @@ export const api = {
   getDiscussionMessage: (peerId: number, messageId: number, slot = currentAccountSlot) =>
     invoke<DiscussionInfo>("get_discussion_message", { slot, peerId, messageId }),
   getReplies: (peerId: number, msgId: number, offsetId: number | null, limit = 30, slot = currentAccountSlot) =>
-    invoke<Message[]>("get_replies", { slot, peerId, msgId, offsetId, limit }),
+    invoke<RepliesPage>("get_replies", { slot, peerId, msgId, offsetId, limit }),
   inspectRoundVideo: (peerId: number, messageId: number, slot = currentAccountSlot) =>
     invoke<RoundVideoReport>("inspect_round_video", { slot, peerId, messageId }),
   listLocalChannels: (slot = currentAccountSlot) =>
@@ -2000,12 +2044,17 @@ export function kindLabel(kind: string): string | null {
   return kind === "text" ? null : (KIND_LABELS[kind] ?? KIND_LABELS.media);
 }
 
-/** Dialog previews arrive as "[kind]" when the message has no text. */
+/** Dialog previews arrive as "[kind]" when the message has no text.
+ * Only known Telegram media/service tokens are translated so literal user text
+ * such as `[hello]` stays untouched. */
 export function previewText(text: string): string {
   const trimmed = text.trim();
   if (trimmed === "[text]") return "Сообщение";
   const match = /^\[(\w+)\]$/.exec(trimmed);
-  return sanitizeDisplayLabel(match ? (kindLabel(match[1]) ?? text) : text);
+  if (match && Object.prototype.hasOwnProperty.call(KIND_LABELS, match[1])) {
+    return sanitizeDisplayLabel(KIND_LABELS[match[1]]);
+  }
+  return sanitizeDisplayLabel(text);
 }
 
 // Two prebuilt formatters: `formatTime` picks one per call (no allocation).
