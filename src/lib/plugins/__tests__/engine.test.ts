@@ -12,7 +12,7 @@ vi.mock("../ayuFilterBrowser", async () => {
 import { pluginEngine } from "../engine.svelte";
 import { registerPluginDlpHandler } from "../dlp";
 import { makeMessage } from "../../test-setup/fixtures";
-import { resetTauriMock } from "../../test-setup/tauri";
+import { deferredInvoke, resetTauriMock } from "../../test-setup/tauri";
 import { settings } from "../../settings.svelte";
 
 describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
@@ -445,5 +445,151 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
     expect(rec?.grantedPermissions).toContain("messages.read");
     expect(rec?.grantedPermissions).not.toContain("messages.send");
     expect(rec?.grantedPermissions).not.toContain("contacts.write");
+  });
+
+  it("ignores stale init() completion after reset() so old snapshot never clobbers fresh state", async () => {
+    const pending = deferredInvoke("plugins_snapshot");
+    const initPromise = pluginEngine.init();
+    pluginEngine.reset();
+
+    pending.resolve({
+      safeMode: false,
+      plugins: [
+        {
+          id: "stale-plugin",
+          name: "Stale",
+          version: "1.0.0",
+          description: "",
+          author: "",
+          source: "// @id stale-plugin\n// @permissions ui\nreturn {};",
+          enabled: true,
+          grantedPermissions: ["ui"],
+          declaredPermissions: ["ui"],
+          requires: [],
+          sha256: "0".repeat(64),
+          installedAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    await initPromise;
+
+    expect(pluginEngine.initialized).toBe(false);
+    expect(pluginEngine.plugins.some((p) => p.id === "stale-plugin")).toBe(false);
+  });
+
+  it("fails closed on malformed importBackup JSON and coerces non-boolean enabled strings to false", async () => {
+    await pluginEngine.init();
+    await expect(pluginEngine.importBackup("{not-valid-json")).rejects.toThrow();
+
+    const sneakyBackup = JSON.stringify({
+      safeMode: false,
+      plugins: [
+        {
+          id: "coerced-plugin",
+          name: "Coerced",
+          source: "// @id coerced-plugin\n// @permissions ui\nreturn {};",
+          enabled: "true",
+          grantedPermissions: ["ui"],
+        },
+      ],
+    });
+    await pluginEngine.importBackup(sneakyBackup);
+    const rec = pluginEngine.plugins.find((p) => p.id === "coerced-plugin");
+    expect(rec).toBeTruthy();
+    expect(rec?.enabled).toBe(false);
+  });
+
+  it("revoking/disabling a plugin while a DLP prompt is awaiting prevents the plugin from completing its action", async () => {
+    await pluginEngine.init();
+    const src = `
+      // @id dlp-race-plugin
+      // @name DLP Race Plugin
+      // @permissions ui, messages.read, messages.send
+      return {
+        onSendMessage(ctx) {
+          return { action: "modify", text: ctx.text + " [mutated]" };
+        }
+      };
+    `;
+    await pluginEngine.installFromSource(src, ["ui", "messages.read", "messages.send"], true);
+
+    let dlpCalls = 0;
+    let resolveDlp = (_decision: "once" | "deny" | "disable") => {};
+    let notifyDlpEntered = () => {};
+    const waitForDlp = () =>
+      new Promise<void>((resolve) => {
+        notifyDlpEntered = resolve;
+      });
+    registerPluginDlpHandler(
+      () =>
+        new Promise<"once" | "deny" | "disable">((resolve) => {
+          dlpCalls += 1;
+          resolveDlp = resolve;
+          notifyDlpEntered();
+        }),
+    );
+
+    // Positive control: when plugin remains enabled and user approves DLP ("once"), mutation applies.
+    const firstEntered = waitForDlp();
+    const allowedPromise = pluginEngine.runSendMessage({
+      peerId: 7,
+      chatKind: "user",
+      text: "call me +79991234567",
+      slot: "1",
+    });
+    await firstEntered;
+    expect(dlpCalls).toBe(1);
+    resolveDlp("once");
+    const allowedRes = await allowedPromise;
+    expect(allowedRes.action).toBe("modify");
+    expect(allowedRes.text).toBe("call me +79991234567 [mutated]");
+
+    // Race test: disable the plugin mid-await while DLP prompt is still open, then approve "once".
+    const secondEntered = waitForDlp();
+    const sendPromise = pluginEngine.runSendMessage({
+      peerId: 7,
+      chatKind: "user",
+      text: "call me +79991234567",
+      slot: "1",
+    });
+    await secondEntered;
+    expect(dlpCalls).toBe(2);
+
+    await pluginEngine.toggle("dlp-race-plugin", false);
+    // Even if re-enabled before DLP resolves, the stale in-flight prompt must NOT revive.
+    await pluginEngine.toggle("dlp-race-plugin", true);
+    resolveDlp("once");
+
+    const res = await sendPromise;
+    expect(res.action).toBe("default");
+    expect(res.text).toBeUndefined();
+  });
+
+  it("discards an in-flight hook result when the plugin is disabled before sandbox.callHook resolves", async () => {
+    await pluginEngine.init();
+    const src = `
+      // @id async-hook-race
+      // @name Async Hook Race
+      // @permissions ui, messages.read, messages.send
+      return {
+        async onSendMessage(ctx) {
+          await new Promise((r) => setTimeout(r, 40));
+          return { action: "modify", text: ctx.text + " [late]" };
+        }
+      };
+    `;
+    await pluginEngine.installFromSource(src, ["ui", "messages.read", "messages.send"], true);
+
+    const sendPromise = pluginEngine.runSendMessage({
+      peerId: 9,
+      chatKind: "user",
+      text: "hello",
+      slot: "1",
+    });
+    await pluginEngine.toggle("async-hook-race", false);
+    const res = await sendPromise;
+    expect(res.action).toBe("default");
+    expect(res.text).toBeUndefined();
   });
 });

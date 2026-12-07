@@ -92,4 +92,13 @@ describe("local PBKDF2 passcode and panic code", () => {
       removeSpy.mockRestore();
     }
   });
+
+  it("does not resurrect passcode state if clearPasscode runs while setPasscode with a new panic code is deriving", async () => {
+    await setPasscode("1234", "9110", 5);
+    const pending = setPasscode("5678", "8220", 5);
+    clearPasscode();
+    await expect(pending).rejects.toThrow();
+    expect(getPasscodeState().enabled).toBe(false);
+    expect(getPasscodeState().hasPanicCode).toBe(false);
+  });
 });
