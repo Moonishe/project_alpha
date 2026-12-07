@@ -795,7 +795,12 @@
       (idx) => isPictureFile(files[idx]) && ((rotations[idx] ?? 0) !== 0 || Boolean(flipped[idx])),
     );
     if (!sendAsPhoto && !hasImageTransform) {
-      onsend(orderedFiles, caption, false);
+      encoding = true;
+      try {
+        await Promise.resolve(onsend(orderedFiles, caption, false));
+      } finally {
+        encoding = false;
+      }
       return;
     }
     encoding = true;

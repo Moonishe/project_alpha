@@ -86,8 +86,13 @@ struct GeometrySave {
 impl GeometrySave {
     fn write(self) {
         let mut written = self.written.lock().unwrap_or_else(|p| p.into_inner());
-        if self.revision > *written && save_geometry(&self.path, &self.geometry).is_ok() {
+        if self.revision > *written {
+            // Advance watermark before attempting I/O so an older queued save
+            // cannot overwrite a newer revision if the newer write fails.
             *written = self.revision;
+            if let Err(err) = save_geometry(&self.path, &self.geometry) {
+                tracing::warn!(error = %err, "round_window geometry save failed");
+            }
         }
     }
 }
@@ -398,7 +403,12 @@ fn open_or_update_in_memory(
 /// stealing keyboard focus from `"main"`, persisting geometry on the blocking
 /// pool so the UI thread never blocks on disk I/O.
 pub fn open_or_update(app: &tauri::AppHandle, scale: u32) -> Result<(), UiError> {
-    if let Some(save) = open_or_update_in_memory(app, scale)? {
+    let save = {
+        let state = app.try_state::<RoundWindowState>();
+        let _guard = state.as_deref().map(|s| s.lock_lifecycle());
+        open_or_update_in_memory(app, scale)?
+    };
+    if let Some(save) = save {
         spawn_save_geometry(save);
     }
     Ok(())
@@ -407,7 +417,12 @@ pub fn open_or_update(app: &tauri::AppHandle, scale: u32) -> Result<(), UiError>
 /// Async variant of [`open_or_update`] for async Tauri commands: awaits
 /// `save_geometry` on `tokio::task::spawn_blocking` off the Win32 UI thread.
 pub async fn open_or_update_async(app: &tauri::AppHandle, scale: u32) -> Result<(), UiError> {
-    if let Some(save) = open_or_update_in_memory(app, scale)? {
+    let save = {
+        let state = app.try_state::<RoundWindowState>();
+        let _guard = state.as_deref().map(|s| s.lock_lifecycle());
+        open_or_update_in_memory(app, scale)?
+    };
+    if let Some(save) = save {
         persist_geometry_blocking(save).await;
     }
     Ok(())
@@ -448,7 +463,12 @@ fn close_in_memory(app: &tauri::AppHandle) -> Result<Option<GeometrySave>, UiErr
 /// Closes `"round-pip"` if open, persisting its clamped physical position off
 /// the UI thread.
 pub fn close(app: &tauri::AppHandle) -> Result<(), UiError> {
-    if let Some(save) = close_in_memory(app)? {
+    let save = {
+        let state = app.try_state::<RoundWindowState>();
+        let _guard = state.as_deref().map(|s| s.lock_lifecycle());
+        close_in_memory(app)?
+    };
+    if let Some(save) = save {
         spawn_save_geometry(save);
     }
     Ok(())
@@ -473,7 +493,12 @@ pub fn close_sync(app: &tauri::AppHandle) {
 /// Async variant of [`close`] for async Tauri commands: awaits `save_geometry`
 /// on `tokio::task::spawn_blocking` off the Win32 UI thread.
 pub async fn close_async(app: &tauri::AppHandle) -> Result<(), UiError> {
-    if let Some(save) = close_in_memory(app)? {
+    let save = {
+        let state = app.try_state::<RoundWindowState>();
+        let _guard = state.as_deref().map(|s| s.lock_lifecycle());
+        close_in_memory(app)?
+    };
+    if let Some(save) = save {
         persist_geometry_blocking(save).await;
     }
     Ok(())
@@ -481,7 +506,9 @@ pub async fn close_async(app: &tauri::AppHandle) -> Result<(), UiError> {
 
 /// Relays playback session state from `"main"` to `"round-pip"`.
 pub fn emit_session(app: &tauri::AppHandle, session: &RoundWindowSession) -> Result<(), UiError> {
-    if let Some(state) = app.try_state::<RoundWindowState>() {
+    let state = app.try_state::<RoundWindowState>();
+    let _guard = state.as_deref().map(|s| s.lock_lifecycle());
+    if let Some(state) = state.as_deref() {
         state.set_latest_session(Some(session.clone()));
     }
     app.emit_to(ROUND_WINDOW_LABEL, EVENT_ROUND_SESSION, session)
@@ -490,6 +517,18 @@ pub fn emit_session(app: &tauri::AppHandle, session: &RoundWindowSession) -> Res
 
 /// Relays playback control commands from `"round-pip"` to `"main"`.
 pub fn emit_command(app: &tauri::AppHandle, command: &RoundWindowCommand) -> Result<(), UiError> {
+    const ALLOWED: &[&str] = &[
+        "ready", "play", "pause", "progress", "ended", "return", "close", "error", "seek", "rate",
+        "mute", "unmute", "toggle",
+    ];
+    if !ALLOWED.contains(&command.command.as_str()) {
+        return Err(UiError::new("INVALID_ROUND_COMMAND", "unsupported round command"));
+    }
+    if let Some(v) = command.value {
+        if !v.is_finite() {
+            return Err(UiError::new("INVALID_ROUND_COMMAND", "non-finite command value"));
+        }
+    }
     app.emit_to("main", EVENT_ROUND_COMMAND, command)
         .map_err(|e| UiError::new("ROUND_WINDOW_EMIT_FAILED", e.to_string()))
 }
@@ -504,8 +543,8 @@ fn monitor_to_work_area(monitor: &tauri::Monitor) -> MonitorWorkArea {
     MonitorWorkArea {
         x: wa.position.x,
         y: wa.position.y,
-        width: (wa.size.width as i32).max(1),
-        height: (wa.size.height as i32).max(1),
+        width: i32::try_from(wa.size.width).unwrap_or(i32::MAX).max(1),
+        height: i32::try_from(wa.size.height).unwrap_or(i32::MAX).max(1),
     }
 }
 
@@ -519,9 +558,9 @@ fn resolve_work_area(
             for monitor in monitors {
                 let area = monitor_to_work_area(&monitor);
                 if x >= area.x
-                    && x < area.x + area.width
+                    && x < area.x.saturating_add(area.width)
                     && y >= area.y
-                    && y < area.y + area.height
+                    && y < area.y.saturating_add(area.height)
                 {
                     return (area, monitor_scale_factor(&monitor));
                 }

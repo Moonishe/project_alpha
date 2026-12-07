@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,11 +20,12 @@ use crate::net_log::NetLog;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HY2_TCP_REQ_ID: u64 = 0x401;
 
-type PoolKey = (String, String, u16, String, bool, [u8; 32], String);
+type PoolKey = (String, String, u16, String, bool, [u8; 32], String, u8, String, u8);
 
 struct PooledConnection {
     conn: quinn::Connection,
     _ctrl: quinn::SendStream,
+    _endpoint: quinn::Endpoint,
 }
 
 impl std::ops::Deref for PooledConnection {
@@ -35,6 +37,7 @@ impl std::ops::Deref for PooledConnection {
 }
 
 static HY2_POOL: OnceLock<Mutex<HashMap<PoolKey, Arc<PooledConnection>>>> = OnceLock::new();
+static HY2_POOL_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn pool() -> &'static Mutex<HashMap<PoolKey, Arc<PooledConnection>>> {
     HY2_POOL.get_or_init(|| Mutex::new(HashMap::new()))
@@ -52,6 +55,7 @@ pub fn prune_closed_connections() {
 
 pub fn clear_connection_pool() {
     let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+    HY2_POOL_GEN.fetch_add(1, Ordering::SeqCst);
     for (_, conn) in guard.drain() {
         conn.close(0u32.into(), b"reset");
     }
@@ -310,14 +314,18 @@ async fn get_or_connect(
         entry.insecure,
         secret_hash,
         entry.alpn.clone(),
+        doh_provider,
+        custom_doh_url.to_owned(),
+        ip_strategy,
     );
-    {
+    let pool_gen = {
         let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
         guard.retain(|_, conn| conn.close_reason().is_none());
         if let Some(conn) = guard.get(&key) {
             return Ok(conn.clone());
         }
-    }
+        HY2_POOL_GEN.load(Ordering::SeqCst)
+    };
 
     let ips = doh::resolve_host_prefer_doh(&entry.host, doh_provider, custom_doh_url, ip_strategy)
         .await
@@ -357,12 +365,13 @@ async fn get_or_connect(
         .map_err(|e| format!("Hysteria2 QUIC handshake failed: {e}"))?;
 
     // Send HTTP/3 control stream (type 0x00 + empty SETTINGS frame 0x04 0x00) and keep it open.
-    let mut ctrl = conn
-        .open_uni()
+    let mut ctrl = tokio::time::timeout(CONNECT_TIMEOUT, conn.open_uni())
         .await
+        .map_err(|_| "Hysteria2 control stream timeout".to_owned())?
         .map_err(|e| format!("Hysteria2 control stream open failed: {e}"))?;
-    ctrl.write_all(&[0x00, 0x04, 0x00])
+    tokio::time::timeout(CONNECT_TIMEOUT, ctrl.write_all(&[0x00, 0x04, 0x00]))
         .await
+        .map_err(|_| "Hysteria2 SETTINGS write timeout".to_owned())?
         .map_err(|e| format!("Hysteria2 SETTINGS write failed: {e}"))?;
 
     // Perform Hysteria2 `/auth` check over HTTP/3 request stream.
@@ -372,9 +381,9 @@ async fn get_or_connect(
         .map_err(|e| format!("Hysteria2 auth open failed: {e}"))?;
 
     let frame = build_h3_auth_headers_frame(&entry.secret);
-    auth_send
-        .write_all(&frame)
+    tokio::time::timeout(CONNECT_TIMEOUT, auth_send.write_all(&frame))
         .await
+        .map_err(|_| "Hysteria2 auth write timeout".to_owned())?
         .map_err(|e| format!("Hysteria2 auth write failed: {e}"))?;
     let _ = auth_send.finish();
 
@@ -389,10 +398,18 @@ async fn get_or_connect(
         ));
     }
 
+    let session = Arc::new(PooledConnection {
+        conn,
+        _ctrl: ctrl,
+        _endpoint: endpoint,
+    });
     let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+    if HY2_POOL_GEN.load(Ordering::SeqCst) != pool_gen {
+        return Ok(session);
+    }
     guard.retain(|_, conn| conn.close_reason().is_none());
     if let Some(existing) = guard.get(&key) {
-        conn.close(0u32.into(), b"duplicate");
+        session.conn.close(0u32.into(), b"duplicate");
         return Ok(Arc::clone(existing));
     }
     if guard.len() >= 16 {
@@ -400,7 +417,6 @@ async fn get_or_connect(
             guard.remove(&victim);
         }
     }
-    let session = Arc::new(PooledConnection { conn, _ctrl: ctrl });
     guard.insert(key, Arc::clone(&session));
     Ok(session)
 }
@@ -452,8 +468,12 @@ pub async fn handle_tunnel(
     // Read Hysteria2 TCP response prefix: [status:1][msg_len:varint][msg][pad_len:varint][pad]
     let mut hdr_buf = Vec::with_capacity(64);
     let mut scratch = [0u8; 512];
+    let dial_deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
     let consumed = loop {
-        let Ok(Ok(Some(n))) = tokio::time::timeout(CONNECT_TIMEOUT, remote_recv.read(&mut scratch)).await else {
+        let Some(remaining) = dial_deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            return;
+        };
+        let Ok(Ok(Some(n))) = tokio::time::timeout(remaining, remote_recv.read(&mut scratch)).await else {
             return;
         };
         if n == 0 {
@@ -463,10 +483,26 @@ pub async fn handle_tunnel(
         if !hdr_buf.is_empty() {
             let status = hdr_buf[0];
             if let Some((msg_len, l1)) = decode_quic_varint(&hdr_buf[1..]) {
-                let after_msg = 1 + l1 + (msg_len as usize);
+                let Ok(msg_len_u) = usize::try_from(msg_len) else {
+                    return;
+                };
+                let Some(after_msg) = 1usize.checked_add(l1).and_then(|v| v.checked_add(msg_len_u)) else {
+                    return;
+                };
+                if after_msg > 8192 {
+                    return;
+                }
                 if hdr_buf.len() >= after_msg {
                     if let Some((pad_len, l2)) = decode_quic_varint(&hdr_buf[after_msg..]) {
-                        let total = after_msg + l2 + (pad_len as usize);
+                        let Ok(pad_len_u) = usize::try_from(pad_len) else {
+                            return;
+                        };
+                        let Some(total) = after_msg.checked_add(l2).and_then(|v| v.checked_add(pad_len_u)) else {
+                            return;
+                        };
+                        if total > 8192 {
+                            return;
+                        }
                         if hdr_buf.len() >= total {
                             if status != 0 {
                                 NetLog::global().record("proxy", "HY2", &target_label, None, 0, false, "Hysteria2 remote dial rejected");

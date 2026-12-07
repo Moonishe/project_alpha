@@ -208,7 +208,7 @@ pub async fn open_session(
     let status = html_resp.status().as_u16();
     let html_bytes = read_bounded_body(html_resp, MAX_WEBPROXY_BODY_BYTES).await?;
     let html = String::from_utf8_lossy(&html_bytes);
-    if status >= 400 {
+    if !(200..=299).contains(&status) {
         return Err(format!("WebProxy bootstrap HTTP {status}"));
     }
     let bootstrap = extract_bootstrap_token(&html)
@@ -224,7 +224,7 @@ pub async fn open_session(
         .await
         .map_err(|e| format!("WebProxy session init failed: {e}"))?;
     let sess_status = sess_resp.status().as_u16();
-    if sess_status >= 400 {
+    if !(200..=299).contains(&sess_status) {
         return Err(format!("WebProxy session HTTP {sess_status}"));
     }
     let headers = sess_resp.headers();
@@ -364,14 +364,14 @@ async fn bridge_websocket(client: TcpStream, sess: &WebProxySession) {
             let Ok(frames) = decode_frames(&mut rx_buf) else {
                 break;
             };
-            for (ftype, _sid, payload) in frames {
+            for (ftype, sid, payload) in frames {
                 match ftype {
-                    FRAME_DATA => {
+                    FRAME_DATA if sid == STREAM_ID => {
                         if !payload.is_empty() && c_write.write_all(&payload).await.is_err() {
                             return;
                         }
                     }
-                    FRAME_CLOSE => return,
+                    FRAME_CLOSE if sid == STREAM_ID => return,
                     FRAME_PING => {
                         let _ = ws.send_binary(&encode_frame(FRAME_PONG, 0, &payload)).await;
                     }
@@ -497,14 +497,14 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
             let Ok(frames) = decode_frames(&mut rx_buf) else {
                 return Err(());
             };
-            for (ftype, _sid, payload) in frames {
+            for (ftype, sid, payload) in frames {
                 match ftype {
-                    FRAME_DATA => {
+                    FRAME_DATA if sid == STREAM_ID => {
                         if !payload.is_empty() && c_write.write_all(&payload).await.is_err() {
                             return Err(());
                         }
                     }
-                    FRAME_CLOSE => return Ok(()),
+                    FRAME_CLOSE if sid == STREAM_ID => return Ok(()),
                     _ => {}
                 }
             }

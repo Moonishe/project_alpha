@@ -940,7 +940,7 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
     for (const h of raw.pluginBlockedHashes) {
       if (typeof h === "string") {
         const norm = h.trim().toLowerCase();
-        if (/^[0-9a-f]{16,64}$/.test(norm)) {
+        if (/^[0-9a-f]{64}$/.test(norm)) {
           uniq.add(norm);
           if (uniq.size >= 200) break;
         }
@@ -1336,7 +1336,10 @@ export function exportSettingsJson(includeTheme = true, theme?: "dark" | "light"
   return JSON.stringify({ schemaVersion: 1, themeIncluded: includeTheme, theme: includeTheme ? theme : undefined, settings: snapshot }, null, 2);
 }
 
-export function importSettingsJson(rawJson: string): "dark" | "light" | undefined {
+export function importSettingsJson(
+  rawJson: string,
+  options?: { includeSecurity?: boolean },
+): "dark" | "light" | undefined {
   if (!rawJson.trim() || rawJson.length > 512 * 1024) {
     throw new Error("Некорректный размер файла настроек");
   }
@@ -1369,8 +1372,8 @@ export function importSettingsJson(rawJson: string): "dark" | "light" | undefine
   const next = parseFromRaw(input);
   // Never import a foreign Groq API key from an external settings backup.
   next.groqApiKey = preservedGroqKey;
-  // Preserve active security posture unless backup explicitly opts into importing security settings.
-  if (!(wrapped && (parsed as Record<string, unknown>).includeSecurity === true)) {
+  // Preserve active security posture unless the caller explicitly opted into importing security settings.
+  if (!options?.includeSecurity) {
     next.pluginProtectionLevel = settings.pluginProtectionLevel;
     next.pluginBlockedHashes = [...settings.pluginBlockedHashes];
     next.adBlockEnabled = settings.adBlockEnabled;
@@ -1379,6 +1382,7 @@ export function importSettingsJson(rawJson: string): "dark" | "light" | undefine
     next.linkGuardAllowlist = [...settings.linkGuardAllowlist];
     next.scamRegistryEnabled = settings.scamRegistryEnabled;
     next.hidePhoneMode = settings.hidePhoneMode;
+    next.zalgoFilter = settings.zalgoFilter;
   }
   const importedTheme =
     wrapped && parsed.themeIncluded !== false && (parsed.theme === "light" || parsed.theme === "dark")

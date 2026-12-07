@@ -262,6 +262,7 @@ export function floatingWindow(
   }
 
   function onNodePointerDown(e: PointerEvent): void {
+    if (activeMode !== null) return;
     if (e.button !== 0 && e.pointerType === "mouse") return;
     const target = e.target as HTMLElement | null;
     if (!target) return;
@@ -403,12 +404,14 @@ export function floatingWindow(
   syncHandlesScroll();
 
   const onLostPointerCapture = () => finishPointerInteraction();
+  const onWindowBlur = () => finishPointerInteraction();
   node.addEventListener("pointerdown", onNodePointerDown);
   node.addEventListener("dblclick", onNodeDblClick);
   node.addEventListener("scroll", syncHandlesScroll, { passive: true });
   window.addEventListener("pointermove", onWindowPointerMove);
   window.addEventListener("pointerup", finishPointerInteraction);
   window.addEventListener("pointercancel", finishPointerInteraction);
+  window.addEventListener("blur", onWindowBlur);
   node.addEventListener("lostpointercapture", onLostPointerCapture);
   window.addEventListener("resize", onWindowResize);
 
@@ -416,6 +419,9 @@ export function floatingWindow(
     update(next?: FloatingWindowOptions) {
       if (!next) return;
       const prevKey = options.key;
+      if (next.key !== prevKey && activeMode !== null) {
+        finishPointerInteraction();
+      }
       options = { ...next };
 
       const nextHead = findDragHead();
@@ -441,6 +447,7 @@ export function floatingWindow(
       window.removeEventListener("pointermove", onWindowPointerMove);
       window.removeEventListener("pointerup", finishPointerInteraction);
       window.removeEventListener("pointercancel", finishPointerInteraction);
+      window.removeEventListener("blur", onWindowBlur);
       node.removeEventListener("lostpointercapture", onLostPointerCapture);
       window.removeEventListener("resize", onWindowResize);
 

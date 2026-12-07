@@ -13,7 +13,7 @@ use crate::net::proxy_store::ProxyKind;
 use crate::net_log::NetLog;
 use crate::settings::{AppSettings, Settings};
 
-type ClientCacheKey = (Option<String>, Option<(String, SocketAddr)>, u64);
+type ClientCacheKey = (Option<String>, Option<(String, SocketAddr)>, Duration);
 
 static CLIENT_CACHE: OnceLock<Mutex<HashMap<ClientCacheKey, reqwest::Client>>> = OnceLock::new();
 
@@ -59,6 +59,20 @@ fn resolve_active_socks(
         ));
     }
     Ok(socks)
+}
+
+/// Returns whether HTTP requests will be routed through an active SOCKS5 proxy
+/// (honoring VPN bypass and fail-closed corrupt-settings checks).
+pub fn has_active_http_proxy(settings: &Settings) -> Result<bool, UiError> {
+    if !settings.network_allowed() {
+        return Err(UiError::new(
+            "NETWORK_BLOCKED",
+            "settings.json has a corrupt or invalid proxy configuration",
+        ));
+    }
+    let app = settings.get();
+    let vpn_bypass = app.bypass_proxy_on_vpn && vpn::is_vpn_active();
+    Ok(resolve_active_socks(&app, settings.proxy_url(), vpn_bypass)?.is_some())
 }
 
 /// Builds a pooled `reqwest::Client` configured for `target_url`, honoring SOCKS5 proxy
@@ -125,8 +139,33 @@ async fn client_for_url_inner(
         }
     }
 
-    let timeout_secs = timeout.as_secs().max(1);
-    let cache_key: ClientCacheKey = (remote_proxy.clone(), resolved_override.clone(), timeout_secs);
+    if let Some((pin_host, addrs)) = pin {
+        if addrs.is_empty() {
+            return Err(UiError::new("INVALID_URL", "pinned address list is empty"));
+        }
+        let parsed = Url::parse(target_url)
+            .map_err(|_| UiError::new("INVALID_URL", "invalid target URL for pinned client"))?;
+        let url_host = parsed
+            .host_str()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let expected_host = pin_host.trim_start_matches('[').trim_end_matches(']');
+        if !url_host.eq_ignore_ascii_case(expected_host) {
+            return Err(UiError::new(
+                "INVALID_URL",
+                "target URL host does not match pinned host",
+            ));
+        }
+        if remote_proxy.is_some() {
+            return Err(UiError::new(
+                "PROXY_UNSUPPORTED",
+                "pinned direct SSRF check cannot be bypassed by a remote proxy",
+            ));
+        }
+    }
+
+    let cache_key: ClientCacheKey = (remote_proxy.clone(), resolved_override.clone(), timeout);
     if pin.is_none() {
         let guard = client_cache().lock().unwrap_or_else(|p| p.into_inner());
         if let Some(client) = guard.get(&cache_key) {
@@ -231,5 +270,39 @@ mod tests {
             ..AppSettings::default()
         };
         assert!(resolve_active_socks(&missing, String::new(), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn pinned_client_rejects_mismatched_host_and_empty_addrs() {
+        let dir = std::env::temp_dir().join(format!("kyus-http-pin-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+        let addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+
+        let err_empty = client_for_url_pinned(
+            &settings,
+            "https://example.com/v1",
+            Duration::from_secs(5),
+            "example.com",
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_empty.code, "INVALID_URL");
+
+        let err_mismatch = client_for_url_pinned(
+            &settings,
+            "https://evil.example/v1",
+            Duration::from_secs(5),
+            "example.com",
+            &[addr],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_mismatch.code, "INVALID_URL");
+
+        // tg_ws_proxy_enabled alone must NOT report an active HTTP proxy.
+        assert_eq!(has_active_http_proxy(&settings).unwrap(), false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

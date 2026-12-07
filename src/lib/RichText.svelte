@@ -196,6 +196,7 @@
     <a
       href={hrefFor(piece)}
       class={classes(piece)}
+      draggable="false"
       data-mention-username={piece.link.kind === "mention" ? piece.link.value : undefined}
       data-mention-id={piece.link.kind === "mentionId" ? piece.link.value : undefined}
       onclick={(event) => follow(event, piece)}

@@ -408,11 +408,14 @@ export class PluginSandboxHost {
       // When concurrent calls queue behind callChain, grant queue headroom until worker posts `started`.
       const queuedDepth = payload.type === "call" ? Math.min(slot.pending.size + 1, 6) : 1;
       const initialTimeoutMs = HOOK_TIMEOUT_MS * queuedDepth;
+      let startedOnce = false;
       const pendingReq: PendingReq = {
         resolve,
         reject,
         timer: setTimeout(onTimeout, initialTimeoutMs),
         armExecutionTimer() {
+          if (startedOnce) return;
+          startedOnce = true;
           clearTimeout(pendingReq.timer);
           pendingReq.timer = setTimeout(onTimeout, HOOK_TIMEOUT_MS);
         },
@@ -502,8 +505,26 @@ export class PluginSandboxHost {
               return;
             }
             slot.loaded = true;
-            if (Array.isArray(res?.menus)) {
-              for (const m of res.menus) menus.push(m);
+            if (Array.isArray(res?.menus) && p.grantedPermissions.includes("menus")) {
+              let count = 0;
+              const maxInspect = Math.min(res.menus.length, 64);
+              for (let idx = 0; idx < maxInspect && count < 32; idx += 1) {
+                const rawMenu = res.menus[idx];
+                if (!rawMenu || typeof rawMenu !== "object") continue;
+                const m = rawMenu as Record<string, unknown>;
+                if (typeof m.id !== "string" || !m.id || typeof m.label !== "string" || !m.label) continue;
+                const loc =
+                  m.location === "chat_header" || m.location === "drawer" ? m.location : "message";
+                menus.push({
+                  pluginId: p.id,
+                  id: m.id.slice(0, 64),
+                  location: loc,
+                  label: m.label.slice(0, 64),
+                  icon: typeof m.icon === "string" ? m.icon.slice(0, 32) : undefined,
+                  danger: Boolean(m.danger),
+                });
+                count += 1;
+              }
             }
             if (res?.error) {
               errors.push({ id: p.id, error: res.error });
@@ -602,6 +623,9 @@ export class PluginSandboxHost {
         method,
         args,
       });
+      if (this.disposed || this.workers.get(pluginId) !== slot || !slot.loaded) {
+        return null;
+      }
       return (res as T | null) ?? null;
     }
 

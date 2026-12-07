@@ -112,7 +112,11 @@
     try {
       const res = await api.securityVerifyPin(hiddenPinDraft.trim());
       if (res.outcome === "panic") {
-        clearWipedSlotsFromStorage(res.wipedSlots ?? []);
+        try {
+          clearWipedSlotsFromStorage(res.wipedSlots ?? []);
+        } catch {
+          // Still resync state after backend panic wipe even if local storage throws.
+        }
         if (!alive || gen !== uiGen) return;
         securityStatus = res.status;
         if (pinSeq === hiddenPinSeq && hiddenUnlockOpen) closeHiddenUnlockModal();
@@ -127,9 +131,11 @@
         hiddenPinDraft = "";
         return;
       }
-      closeHiddenUnlockModal();
+      hiddenPinDraft = "";
       const next = await api.getState();
-      if (alive && gen === uiGen) applyState(next);
+      if (!alive || gen !== uiGen) return;
+      if (pinSeq === hiddenPinSeq && hiddenUnlockOpen) closeHiddenUnlockModal();
+      applyState(next);
     } catch (err) {
       if (alive && pinSeq === hiddenPinSeq && hiddenUnlockOpen) {
         hiddenPinError = describeError(err);
@@ -206,6 +212,7 @@
       applyState(next);
     } catch (err) {
       if (!alive || gen !== uiGen || rGen !== reqGen) return;
+      password = "";
       error = describeError(err);
       const failure = errorCode(err);
       keysRejected = failure === "API_ID_INVALID" || failure === "API_ID_PUBLISHED_FLOOD";

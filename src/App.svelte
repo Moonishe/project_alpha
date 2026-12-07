@@ -122,9 +122,13 @@
     if (cancelBusy) return;
     cancelBusy = true;
     cancelError = null;
+    const gen = ++startupGen;
     try {
-      ui = await api.accountsCancelAdd();
+      const next = await api.accountsCancelAdd();
+      if (gen !== startupGen) return;
+      ui = next;
     } catch (err) {
+      if (gen !== startupGen) return;
       cancelError = describeError(err);
     } finally {
       cancelBusy = false;
@@ -150,7 +154,13 @@
   // opened our menu already or gets none.
   function oncontextmenu(event: MouseEvent) {
     const target = event.target;
-    if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return;
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      (target instanceof HTMLElement && target.isContentEditable)
+    ) {
+      return;
+    }
     if (event.defaultPrevented) return;
     event.preventDefault();
     closeMenu();

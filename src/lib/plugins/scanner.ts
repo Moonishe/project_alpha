@@ -257,6 +257,21 @@ export function scanPluginSource(
   options: ScanPluginOptions = {},
 ): PluginScanReport {
   const level = options.level ?? "standard";
+  const byteLen =
+    typeof TextEncoder !== "undefined"
+      ? new TextEncoder().encode(source).byteLength
+      : source.length;
+  if (byteLen > MAX_PLUGIN_BYTES) {
+    const manifest = parsePluginManifest(source.slice(0, 4096));
+    return {
+      risk: "high",
+      manifest,
+      findings: [],
+      detectedCapabilities: manifest.permissions,
+      valid: false,
+      validationError: `Размер плагина превышает лимит ${Math.round(MAX_PLUGIN_BYTES / 1024)} КБ.`,
+    };
+  }
   const manifest = parsePluginManifest(source);
   const findings: PluginScanFinding[] = [];
 

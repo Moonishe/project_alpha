@@ -133,6 +133,7 @@ export function getPasscodeState(): PasscodeState {
 
 let passcodeSetEpoch = 0;
 let passcodeClearEpoch = 0;
+let panicClearEpoch = 0;
 
 export async function setPasscode(
   pin: string,
@@ -156,6 +157,7 @@ export async function setPasscode(
 
   const mySetEpoch = ++passcodeSetEpoch;
   const myClearEpoch = passcodeClearEpoch;
+  const myPanicClearEpoch = panicClearEpoch;
   const saltHex = randomSaltHex();
   const pinHashHex = await deriveHashHex(cleanPin, saltHex);
 
@@ -186,6 +188,10 @@ export async function setPasscode(
 
   if (mySetEpoch !== passcodeSetEpoch || myClearEpoch !== passcodeClearEpoch) {
     throw new Error("Код-пароль был изменён во время сохранения, повторите попытку");
+  }
+  if (myPanicClearEpoch !== panicClearEpoch) {
+    panicSaltHex = null;
+    panicHashHex = null;
   }
 
   const payload: StoredPasscode = {
@@ -227,6 +233,7 @@ export function clearPasscode(): PasscodeState {
 }
 
 export function clearPanicCode(): PasscodeState {
+  panicClearEpoch += 1;
   const stored = readStored();
   if (!stored) return { enabled: false, hasPanicCode: false, autoLockMinutes: 0 };
   stored.panicSaltHex = null;

@@ -52,12 +52,17 @@ pub async fn inspect_round_video(
     {
         let local_name = cached_name.clone();
         let existing = tokio::task::spawn_blocking(move || {
-            let path = Path::new(&local_path);
-            if path.is_file() {
-                Some(inspect_cached_file_sync(path, local_name))
-            } else {
-                None
+            if is_unc_or_device_path(&local_path) {
+                return None;
             }
+            let path = Path::new(&local_path);
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return None;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            Some(inspect_cached_file_sync(path, local_name))
         })
         .await
         .map_err(|e| format!("inspect task failed: {e}"))?;
@@ -233,12 +238,16 @@ pub fn inspect_bytes(head: &[u8], tail: &[u8], file_name: String, file_size: i64
     }
 }
 
+fn is_unc_or_device_path(raw: &str) -> bool {
+    raw.starts_with(r"\\") || raw.starts_with("//")
+}
+
 fn extract_major_brand(head: &[u8]) -> Option<String> {
-    if head.len() < 12 || &head[4..8] != b"ftyp" {
+    if head.len() < 16 || &head[4..8] != b"ftyp" {
         return None;
     }
     let box_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
-    if box_size < 16 {
+    if box_size < 16 || (box_size as usize) > head.len() {
         return None;
     }
     let brand_bytes = head.get(8..12)?;
