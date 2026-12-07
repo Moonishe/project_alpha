@@ -34,8 +34,8 @@ use crate::updates::UiEventEnvelope;
 
 type Reply = Result<UiState, UiError>;
 
-pub(crate) fn ensure_main_window(window: &tauri::Window) -> Result<(), UiError> {
-    if window.label() == "main" {
+fn ensure_main_window_label(label: &str) -> Result<(), UiError> {
+    if label == "main" {
         Ok(())
     } else {
         Err(UiError::new(
@@ -43,6 +43,10 @@ pub(crate) fn ensure_main_window(window: &tauri::Window) -> Result<(), UiError> 
             "command not allowed from this window",
         ))
     }
+}
+
+pub(crate) fn ensure_main_window(window: &tauri::Window) -> Result<(), UiError> {
+    ensure_main_window_label(window.label())
 }
 
 /// The accounts on disk with per-account unread; the drawer's list.
@@ -610,6 +614,73 @@ mod tests {
             let err = super::validate_external_url_scheme(bad).expect_err(bad);
             assert_eq!(err.code, "LINK_REJECTED", "unexpected code for {bad}");
         }
+    }
+
+    #[test]
+    fn ensure_main_window_label_allows_only_main() {
+        assert!(super::ensure_main_window_label("main").is_ok());
+        for other in ["round-pip", "MAIN", "", "main2", "settings"] {
+            let err = super::ensure_main_window_label(other).expect_err(other);
+            assert_eq!(err.code, "FORBIDDEN_WINDOW");
+        }
+    }
+
+    #[test]
+    fn redact_settings_hides_masked_and_corrupt_slots_and_preserves_public() {
+        use crate::security::SecurityStore;
+        use crate::settings::{AccountPrivacyProfile, AppSettings};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kyus-cmd-redact-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let security = SecurityStore::new(dir.clone());
+        security.set_pin(None, "2468").unwrap();
+        security
+            .set_hidden_config(vec!["secret-slot".into()], None, 60, true, false)
+            .unwrap();
+        security.lock_hidden();
+
+        let mut base = AppSettings::default();
+        base.account_privacy
+            .insert("secret-slot".into(), AccountPrivacyProfile::default());
+        base.account_privacy
+            .insert("public-slot".into(), AccountPrivacyProfile::default());
+        base.auto_translate_chats_by_slot
+            .insert("secret-slot".into(), vec![100]);
+        base.auto_translate_chats_by_slot
+            .insert("public-slot".into(), vec![200]);
+        base.spoiler_chats_by_slot
+            .insert("secret-slot".into(), vec![300]);
+        base.spoiler_chats_by_slot
+            .insert("public-slot".into(), vec![400]);
+
+        // Masked: secret-slot stripped, public-slot preserved.
+        let masked = super::redact_settings_with_security(&security, base.clone());
+        assert!(!masked.account_privacy.contains_key("secret-slot"));
+        assert!(masked.account_privacy.contains_key("public-slot"));
+        assert!(!masked.auto_translate_chats_by_slot.contains_key("secret-slot"));
+        assert!(masked.auto_translate_chats_by_slot.contains_key("public-slot"));
+        assert!(!masked.spoiler_chats_by_slot.contains_key("secret-slot"));
+        assert!(masked.spoiler_chats_by_slot.contains_key("public-slot"));
+
+        // Unlocked: both slots visible.
+        security.verify_pin("2468").unwrap();
+        let revealed = super::redact_settings_with_security(&security, base.clone());
+        assert!(revealed.account_privacy.contains_key("secret-slot"));
+        assert!(revealed.auto_translate_chats_by_slot.contains_key("secret-slot"));
+        assert!(revealed.spoiler_chats_by_slot.contains_key("secret-slot"));
+
+        // Corrupt security.json fails closed: all per-slot entries stripped.
+        std::fs::write(dir.join("security.json"), b"{not-json").unwrap();
+        let corrupt_store = SecurityStore::new(dir.clone());
+        let fail_closed = super::redact_settings_with_security(&corrupt_store, base);
+        assert!(fail_closed.account_privacy.is_empty());
+        assert!(fail_closed.auto_translate_chats_by_slot.is_empty());
+        assert!(fail_closed.spoiler_chats_by_slot.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1385,19 +1456,34 @@ pub async fn subscribe(
 
 // `async` keeps the process snapshot off the main (UI) thread.
 
-fn redact_settings_for_ui(tg: &Telegram, mut settings: AppSettings) -> AppSettings {
-    if !tg.security.is_revealed() {
-        settings
-            .account_privacy
-            .retain(|slot, _| !tg.security.is_slot_hidden_now(slot));
-        settings
-            .auto_translate_chats_by_slot
-            .retain(|slot, _| !tg.security.is_slot_hidden_now(slot));
-        settings
-            .spoiler_chats_by_slot
-            .retain(|slot, _| !tg.security.is_slot_hidden_now(slot));
+fn redact_settings_with_security(
+    security: &crate::security::SecurityStore,
+    mut settings: AppSettings,
+) -> AppSettings {
+    match security.slot_visibility() {
+        crate::security::SlotVisibility::AllVisible => {}
+        crate::security::SlotVisibility::MaskAll => {
+            settings.account_privacy.clear();
+            settings.auto_translate_chats_by_slot.clear();
+            settings.spoiler_chats_by_slot.clear();
+        }
+        crate::security::SlotVisibility::MaskSpecific(hidden) => {
+            settings
+                .account_privacy
+                .retain(|slot, _| !hidden.contains(slot));
+            settings
+                .auto_translate_chats_by_slot
+                .retain(|slot, _| !hidden.contains(slot));
+            settings
+                .spoiler_chats_by_slot
+                .retain(|slot, _| !hidden.contains(slot));
+        }
     }
     settings
+}
+
+fn redact_settings_for_ui(tg: &Telegram, settings: AppSettings) -> AppSettings {
+    redact_settings_with_security(&tg.security, settings)
 }
 
 /// Privacy switches (ghost mode, anti-delete); all off until the user opts in.

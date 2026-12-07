@@ -102,6 +102,15 @@ pub struct SecurityStore {
     attempt_gate: Mutex<Option<Instant>>,
 }
 
+/// Atomic snapshot of per-slot visibility for redacting UI responses without
+/// TOCTOU between checking `is_revealed()` and individual `is_slot_hidden_now()` calls.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SlotVisibility {
+    AllVisible,
+    MaskSpecific(std::collections::HashSet<String>),
+    MaskAll,
+}
+
 impl SecurityStore {
     pub fn new(config_dir: PathBuf) -> Self {
         Self {
@@ -355,6 +364,19 @@ impl SecurityStore {
 
     pub fn is_revealed(&self) -> bool {
         self.revealed.load(Ordering::Acquire)
+    }
+
+    /// Captures lock/corrupt/hidden-slot state atomically under one mutex acquire.
+    pub fn slot_visibility(&self) -> SlotVisibility {
+        let mut guard = self.lock();
+        let file = self.ensure_loaded_locked(&mut guard);
+        if self.corrupt.load(Ordering::Acquire) {
+            return SlotVisibility::MaskAll;
+        }
+        if self.revealed.load(Ordering::Acquire) || file.pin_hash.is_none() {
+            return SlotVisibility::AllVisible;
+        }
+        SlotVisibility::MaskSpecific(file.hidden_slots.into_iter().collect())
     }
 
     pub fn is_slot_hidden_now(&self, slot: &str) -> bool {
@@ -1043,6 +1065,102 @@ mod tests {
             store.verify_pin("1234").unwrap_err().code,
             "SECURITY_CORRUPT"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_slots_stay_masked_across_restart_and_lock_cycles() {
+        let dir = test_dir("masked-restart-cycle");
+        let _ = fs::remove_dir_all(&dir);
+        let store = SecurityStore::new(dir.clone());
+        store.set_pin(None, "2468").unwrap();
+        store
+            .set_hidden_config(
+                vec!["hidden-a".into(), "hidden-b".into()],
+                Some("safe-1".into()),
+                120,
+                true,
+                true,
+            )
+            .unwrap();
+
+        let locked = store.lock_hidden();
+        assert!(locked.has_pin);
+        assert!(!locked.revealed);
+        assert!(locked.hidden_slots.is_empty());
+        assert_eq!(locked.safe_slot, None);
+        assert!(store.is_slot_hidden_now("hidden-a"));
+        assert!(!store.is_slot_hidden_now("safe-1"));
+        assert!(store.should_hide_notifications("hidden-a"));
+        assert!(!store.should_hide_notifications("safe-1"));
+
+        // Reloading from disk must start masked and reject hidden-config mutation until unlocked.
+        let reloaded = SecurityStore::new(dir.clone());
+        let st = reloaded.status();
+        assert!(st.has_pin);
+        assert!(!st.revealed);
+        assert!(st.hidden_slots.is_empty());
+        assert_eq!(st.safe_slot, None);
+        assert!(reloaded.is_slot_hidden_now("hidden-b"));
+        assert!(
+            reloaded
+                .set_hidden_config(vec![], None, 0, false, false)
+                .is_err(),
+            "mutating hidden config while masked must fail closed"
+        );
+
+        // Unlocking reveals hidden slots; locking again masks them immediately.
+        let unlocked = reloaded.verify_pin("2468").unwrap();
+        assert_eq!(unlocked.outcome, PinOutcome::Ok);
+        assert!(unlocked.status.revealed);
+        assert_eq!(unlocked.status.hidden_slots, vec!["hidden-a", "hidden-b"]);
+        assert_eq!(unlocked.status.safe_slot.as_deref(), Some("safe-1"));
+        assert!(!reloaded.is_slot_hidden_now("hidden-a"));
+
+        let relocked = reloaded.lock_hidden();
+        assert!(!relocked.revealed);
+        assert!(relocked.hidden_slots.is_empty());
+        assert!(reloaded.is_slot_hidden_now("hidden-a"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panic_pin_stays_masked_and_partial_wipe_keeps_failed_slots() {
+        let dir = test_dir("panic-partial-wipe");
+        let _ = fs::remove_dir_all(&dir);
+        let store = SecurityStore::new(dir.clone());
+        store.set_pin(None, "1234").unwrap();
+        store.set_panic_pin(Some("1234"), Some("9999")).unwrap();
+        store
+            .set_hidden_config(
+                vec!["hidden-a".into(), "hidden-b".into()],
+                Some("safe-1".into()),
+                60,
+                true,
+                false,
+            )
+            .unwrap();
+        store.lock_hidden();
+
+        let res = store.verify_pin("9999").unwrap();
+        assert_eq!(res.outcome, PinOutcome::Panic);
+        assert!(!res.status.revealed, "panic PIN must never reveal hidden slots");
+        assert!(res.status.hidden_slots.is_empty());
+
+        // Simulate partial wipe where only hidden-a succeeded and hidden-b failed.
+        store
+            .remove_wiped_hidden_slots(&["hidden-a".to_string()])
+            .unwrap();
+
+        let reloaded = SecurityStore::new(dir.clone());
+        assert!(!reloaded.is_slot_hidden_now("hidden-a"));
+        assert!(
+            reloaded.is_slot_hidden_now("hidden-b"),
+            "failed slot must stay hidden and protected across reload"
+        );
+        let (hidden, safe) = reloaded.hidden_and_safe_slots();
+        assert_eq!(hidden, vec!["hidden-b"]);
+        assert_eq!(safe.as_deref(), Some("safe-1"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

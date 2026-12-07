@@ -756,12 +756,29 @@ function createPluginEngine() {
     await applySnapshot(snap);
   }
 
+  function isPluginActiveWithPermission(
+    pluginId: string,
+    requiredPermission: string | undefined,
+    expectedSyncGen: number,
+  ): boolean {
+    if (safeMode || syncGen !== expectedSyncGen) return false;
+    const cur = activePlugins.find((item) => item.id === pluginId);
+    if (!cur || !cur.enabled) return false;
+    if (requiredPermission && !cur.grantedPermissions.includes(requiredPermission)) return false;
+    return true;
+  }
+
   async function guardPluginDlp(
     p: PluginRecord,
     action: PluginDlpAction,
     text: string,
+    requiredPermission?: string,
+    expectedSyncGen: number = syncGen,
   ): Promise<boolean> {
     const { decision, findings } = await checkPluginOutboundDlp(p.id, p.name, action, text);
+    if (!isPluginActiveWithPermission(p.id, requiredPermission, expectedSyncGen)) {
+      return false;
+    }
     if (findings.length === 0) return true;
     const labels = findings.map((f) => f.label).join(", ");
     if (decision === "once") {
@@ -795,20 +812,21 @@ function createPluginEngine() {
         continue;
       }
       const t0 = performance.now();
+      const genAtStart = syncGen;
       try {
         const res = await sandbox.callHook<SendMessageHookResult>(p.id, "onSendMessage", {
           ...ctx,
           text: currentText,
         });
         recordStat(p.id, performance.now() - t0, null);
-        if (!res) continue;
+        if (!res || !isPluginActiveWithPermission(p.id, "messages.send", genAtStart)) continue;
         if (res.toast) lastToast = String(res.toast).slice(0, 240);
         if (res.action === "cancel") {
           pushActivity(p.id, "hook", "Отправка отменена плагином", "onSendMessage");
           return { action: "cancel", toast: lastToast };
         }
         if (res.action === "modify" && typeof res.text === "string" && res.text !== currentText) {
-          const allowed = await guardPluginDlp(p, "sendMessage", res.text);
+          const allowed = await guardPluginDlp(p, "sendMessage", res.text, "messages.send", genAtStart);
           if (!allowed) continue;
           currentText = res.text;
           pushActivity(p.id, "hook", "Изменён текст исходящего сообщения", "onSendMessage");
@@ -838,16 +856,17 @@ function createPluginEngine() {
         continue;
       }
       const t0 = performance.now();
+      const genAtStart = syncGen;
       try {
         const res = await sandbox.callHook<ComposerChangeHookResult>(p.id, "onComposerChange", {
           ...ctx,
           draft: currentDraft,
         });
         recordStat(p.id, performance.now() - t0, null);
-        if (!res) continue;
+        if (!res || !isPluginActiveWithPermission(p.id, "messages.send", genAtStart)) continue;
         if (res.toast) toast = String(res.toast).slice(0, 240);
         if (typeof res.setDraft === "string" && res.setDraft !== currentDraft) {
-          const allowed = await guardPluginDlp(p, "insertDraft", res.setDraft);
+          const allowed = await guardPluginDlp(p, "insertDraft", res.setDraft, "messages.send", genAtStart);
           if (!allowed) continue;
           currentDraft = res.setDraft;
           changed = true;
@@ -973,13 +992,14 @@ function createPluginEngine() {
         continue;
       }
       const t0 = performance.now();
+      const genAtStart = syncGen;
       try {
         const res = await sandbox.callHook<LinkClickHookResult>(p.id, "onLinkClick", {
           ...ctx,
           href: currentHref,
         });
         recordStat(p.id, performance.now() - t0, null);
-        if (!res) continue;
+        if (!res || !isPluginActiveWithPermission(p.id, "ui", genAtStart)) continue;
         if (res.toast) lastToast = String(res.toast).slice(0, 240);
         if (res.action === "block") {
           pushActivity(p.id, "hook", "Переход по ссылке заблокирован", "onLinkClick");
@@ -1003,7 +1023,7 @@ function createPluginEngine() {
             }
           }
           const dlpSample = decodedHref === nextHref ? nextHref : `${nextHref}\n${decodedHref}`;
-          const allowed = await guardPluginDlp(p, "sendMessage", dlpSample);
+          const allowed = await guardPluginDlp(p, "sendMessage", dlpSample, "ui", genAtStart);
           if (!allowed) continue;
           currentHref = nextHref;
           pushActivity(p.id, "hook", "Ссылка переписана плагином", "onLinkClick");
@@ -1032,20 +1052,21 @@ function createPluginEngine() {
         continue;
       }
       const t0 = performance.now();
+      const genAtStart = syncGen;
       try {
         const res = await sandbox.callHook<CopyTextHookResult>(p.id, "onCopyText", {
           ...ctx,
           text: currentText,
         });
         recordStat(p.id, performance.now() - t0, null);
-        if (!res) continue;
+        if (!res || !isPluginActiveWithPermission(p.id, "ui", genAtStart)) continue;
         if (res.toast) lastToast = res.toast;
         if (res.action === "block") {
           pushActivity(p.id, "hook", "Копирование отменено плагином", "onCopyText");
           return { action: "block", toast: lastToast };
         }
         if (res.action === "modify" && typeof res.text === "string" && res.text !== currentText) {
-          const allowed = await guardPluginDlp(p, "copyToClipboard", res.text);
+          const allowed = await guardPluginDlp(p, "copyToClipboard", res.text, "ui", genAtStart);
           if (!allowed) continue;
           currentText = res.text;
           pushActivity(p.id, "hook", "Изменён копируемый текст", "onCopyText");
@@ -1221,7 +1242,7 @@ function createPluginEngine() {
         delete out.insertDraft;
         pushActivity(p.id, "sandbox", "insertDraft требует разрешения messages.send", "onMenuAction");
       } else {
-        const ok = await guardPluginDlp(p, "insertDraft", out.insertDraft);
+        const ok = await guardPluginDlp(p, "insertDraft", out.insertDraft, "messages.send");
         if (!ok) delete out.insertDraft;
       }
     }
@@ -1230,7 +1251,7 @@ function createPluginEngine() {
         delete out.copyText;
         pushActivity(p.id, "sandbox", "copyText требует разрешения ui", "onMenuAction");
       } else {
-        const ok = await guardPluginDlp(p, "copyToClipboard", out.copyText);
+        const ok = await guardPluginDlp(p, "copyToClipboard", out.copyText, "ui");
         if (!ok) delete out.copyText;
       }
     }

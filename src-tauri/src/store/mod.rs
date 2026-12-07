@@ -2241,4 +2241,281 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn two_slot_real_files_remain_isolated_through_session_cache_and_slot_wipe() {
+        use grammers_session::Session;
+        use grammers_session::types::{PeerAuth, PeerId, PeerInfo};
+
+        let root = std::env::temp_dir().join(format!(
+            "kyus-two-slot-isolation-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("slot-1");
+        let dir_b = root.join("slot-10");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let path_a = dir_a.join("kyus.db");
+        let path_b = dir_b.join("kyus.db");
+        let db_a = open(&path_a).unwrap();
+        let db_b = open(&path_b).unwrap();
+        let sess_a = crate::store::session::SqliteSession::load(Arc::clone(&db_a)).unwrap();
+        let sess_b = crate::store::session::SqliteSession::load(Arc::clone(&db_b)).unwrap();
+
+        // Seed distinct sentinels in each slot (same peer_id=77 to verify strict slot isolation).
+        sess_a
+            .cache_peer(PeerInfo::User {
+                id: 77,
+                auth: Some(PeerAuth::from_hash(111_111)),
+                bot: Some(false),
+                is_self: Some(false),
+            })
+            .await
+            .unwrap();
+        sess_b
+            .cache_peer(PeerInfo::User {
+                id: 77,
+                auth: Some(PeerAuth::from_hash(222_222)),
+                bot: Some(false),
+                is_self: Some(false),
+            })
+            .await
+            .unwrap();
+        {
+            let conn_a = db_a.lock().unwrap();
+            conn_a
+                .execute(
+                    "INSERT INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing, unread, pinned, archived, read_outbox, unread_reactions, last_id, muted, contact, bot)
+                     VALUES (0, 77, 'user', 'SENTINEL_A', 'secret-a', 100, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0)",
+                    [],
+                )
+                .unwrap();
+            conn_a
+                .execute(
+                    "INSERT INTO messages (peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited, image_w, image_h, file_name, file_size, playable, reactions, entities, duration, ephemeral, deleted)
+                     VALUES (77, 1, 77, 'AliceA', 100, 'BODY_SENTINEL_A', 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0, 0, 0)",
+                    [],
+                )
+                .unwrap();
+        }
+        {
+            let conn_b = db_b.lock().unwrap();
+            conn_b
+                .execute(
+                    "INSERT INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing, unread, pinned, archived, read_outbox, unread_reactions, last_id, muted, contact, bot)
+                     VALUES (0, 77, 'user', 'SENTINEL_B', 'keep-b', 200, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0)",
+                    [],
+                )
+                .unwrap();
+            conn_b
+                .execute(
+                    "INSERT INTO messages (peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited, image_w, image_h, file_name, file_size, playable, reactions, entities, duration, ephemeral, deleted)
+                     VALUES (77, 1, 77, 'BobB', 200, 'BODY_SENTINEL_B', 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0, 0, 0)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // Verify distinct session caches before wipe.
+        assert_eq!(
+            sess_a
+                .peer(PeerId::user(77).unwrap())
+                .await
+                .unwrap()
+                .and_then(|p| p.auth()),
+            Some(PeerAuth::from_hash(111_111))
+        );
+        assert_eq!(
+            sess_b
+                .peer(PeerId::user(77).unwrap())
+                .await
+                .unwrap()
+                .and_then(|p| p.auth()),
+            Some(PeerAuth::from_hash(222_222))
+        );
+
+        // Tear down and wipe slot-1 completely (DB + WAL/SHM sidecars).
+        drop(sess_a);
+        drop(db_a);
+        std::fs::remove_dir_all(&dir_a).unwrap();
+        assert!(!dir_a.exists());
+
+        // Reopen slot-10 fresh and prove 100% of slot-10 data survived untouched.
+        drop(sess_b);
+        drop(db_b);
+        let db_b_reopened = open(&path_b).unwrap();
+        let sess_b_reopened =
+            crate::store::session::SqliteSession::load(Arc::clone(&db_b_reopened)).unwrap();
+        assert_eq!(
+            sess_b_reopened
+                .peer(PeerId::user(77).unwrap())
+                .await
+                .unwrap()
+                .and_then(|p| p.auth()),
+            Some(PeerAuth::from_hash(222_222))
+        );
+        let (title, body): (String, String) = {
+            let conn = db_b_reopened.lock().unwrap();
+            assert!(is_healthy(&conn));
+            conn.query_row(
+                "SELECT d.title, m.text FROM dialogs d JOIN messages m ON m.peer_id = d.peer_id WHERE d.peer_id = 77",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(title, "SENTINEL_B");
+        assert_eq!(body, "BODY_SENTINEL_B");
+
+        drop(sess_b_reopened);
+        drop(db_b_reopened);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wal_multi_connection_contention_and_open_light_reader_do_not_corrupt() {
+        let dir = std::env::temp_dir().join(format!(
+            "kyus-wal-contention-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kyus.db");
+
+        let writer_db = open(&path).unwrap();
+        {
+            let conn = writer_db.lock().unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+        }
+
+        let tx_open = Arc::new(std::sync::Barrier::new(2));
+        let reader_checked_mid_tx = Arc::new(std::sync::Barrier::new(2));
+        let tx_committed = Arc::new(std::sync::Barrier::new(2));
+
+        let reader_path = path.clone();
+        let r_open = Arc::clone(&tx_open);
+        let r_mid = Arc::clone(&reader_checked_mid_tx);
+        let r_done = Arc::clone(&tx_committed);
+        let reader_handle = std::thread::spawn(move || {
+            let light = open_light(&reader_path).unwrap();
+            // Wait until the writer has an uncommitted WAL transaction open.
+            r_open.wait();
+            let mid_count: i64 = light
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM dialogs", [], |r| r.get(0))
+                .unwrap();
+            // Uncommitted rows must NOT be visible to the concurrent WAL reader.
+            assert_eq!(mid_count, 10);
+            r_mid.wait();
+
+            // Wait until the writer commits the second batch, then read committed state.
+            r_done.wait();
+            let final_count: i64 = light
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM dialogs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(final_count, 50);
+            final_count
+        });
+
+        // Commit initial 10 rows before opening the held WAL transaction.
+        {
+            let mut conn = writer_db.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 1..=10i64 {
+                tx.execute(
+                    "INSERT INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing, unread, pinned, archived, read_outbox, unread_reactions, last_id, muted, contact, bot)
+                     VALUES (?1, ?1, 'user', ?2, 'wal', ?1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0)",
+                    rusqlite::params![i, format!("Peer {i}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // Hold an open write transaction while open_light queries concurrently.
+        {
+            let mut conn = writer_db.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 11..=50i64 {
+                tx.execute(
+                    "INSERT INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing, unread, pinned, archived, read_outbox, unread_reactions, last_id, muted, contact, bot)
+                     VALUES (?1, ?1, 'user', ?2, 'wal', ?1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0)",
+                    rusqlite::params![i, format!("Peer {i}")],
+                )
+                .unwrap();
+            }
+            tx_open.wait();
+            reader_checked_mid_tx.wait();
+            tx.commit().unwrap();
+            tx_committed.wait();
+        }
+
+        let observed = reader_handle.join().expect("open_light reader panicked");
+        assert_eq!(observed, 50);
+        {
+            let conn = writer_db.lock().unwrap();
+            assert!(is_healthy(&conn));
+            let total: i64 = conn
+                .query_row("SELECT COUNT(*) FROM dialogs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(total, 50);
+        }
+        drop(writer_db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rolled_back_transaction_leaves_no_partial_state_after_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "kyus-tx-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kyus.db");
+
+        {
+            let db = open(&path).unwrap();
+            let mut conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing, unread, pinned, archived, read_outbox, unread_reactions, last_id, muted, contact, bot)
+                 VALUES (1, 1, 'user', 'Committed', 'ok', 10, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+            {
+                let tx = conn.transaction().unwrap();
+                tx.execute(
+                    "INSERT INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing, unread, pinned, archived, read_outbox, unread_reactions, last_id, muted, contact, bot)
+                     VALUES (2, 2, 'user', 'Aborted', 'bad', 20, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0)",
+                    [],
+                )
+                .unwrap();
+                // Drop tx without commit -> automatic rollback.
+            }
+        }
+
+        let reopened = open(&path).unwrap();
+        let conn = reopened.lock().unwrap();
+        assert!(is_healthy(&conn));
+        let ids: Vec<i64> = conn
+            .prepare("SELECT peer_id FROM dialogs ORDER BY peer_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(ids, vec![1]);
+        drop(conn);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
