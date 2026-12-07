@@ -730,4 +730,137 @@ mod tests {
                 assert!(ws.is_closed());
             });
     }
+
+    #[tokio::test]
+    async fn loopback_ws_handshake_binary_roundtrip_and_ping_pong() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "EOF before end of WS handshake headers");
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
+            let req = std::str::from_utf8(&req_buf).unwrap();
+            let ws_key = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:").map(str::trim))
+                .expect("Sec-WebSocket-Key header");
+            let accept = compute_accept_key(ws_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // Read masked binary frame from client ("hello").
+            let mut hdr = [0u8; 2];
+            sock.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], 0x80 | OP_BINARY);
+            assert_ne!(hdr[1] & 0x80, 0, "client frames must be masked");
+            let len = (hdr[1] & 0x7f) as usize;
+            let mut mask = [0u8; 4];
+            sock.read_exact(&mut mask).await.unwrap();
+            let mut body = vec![0u8; len];
+            sock.read_exact(&mut body).await.unwrap();
+            for i in 0..len {
+                body[i] ^= mask[i % 4];
+            }
+            assert_eq!(body, b"hello");
+
+            // Send server Ping ("ok") followed by unmasked binary reply ("world").
+            sock.write_all(&[0x80 | OP_PING, 2, b'o', b'k']).await.unwrap();
+            sock.write_all(&[0x80 | OP_BINARY, 5, b'w', b'o', b'r', b'l', b'd'])
+                .await
+                .unwrap();
+
+            // Verify client sent a valid masked Pong frame echoing exact "ok" payload.
+            let mut pong_hdr = [0u8; 2];
+            sock.read_exact(&mut pong_hdr).await.unwrap();
+            assert_eq!(pong_hdr[0], 0x80 | OP_PONG);
+            assert_ne!(pong_hdr[1] & 0x80, 0, "client Pong must be masked");
+            assert_eq!(pong_hdr[1] & 0x7f, 2, "Pong payload length must match Ping");
+            let mut pong_mask = [0u8; 4];
+            sock.read_exact(&mut pong_mask).await.unwrap();
+            let mut pong_body = [0u8; 2];
+            sock.read_exact(&mut pong_body).await.unwrap();
+            for i in 0..2 {
+                pong_body[i] ^= pong_mask[i % 4];
+            }
+            assert_eq!(&pong_body, b"ok");
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let ws = RawWebSocket::connect_plain(
+            tcp,
+            "127.0.0.1",
+            "/apiws",
+            None,
+            Some("binary"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+
+        ws.send_binary(b"hello").await.unwrap();
+        let got = ws.recv(Duration::from_secs(3)).await.unwrap();
+        assert_eq!(got, b"world");
+        ws.close().await;
+        assert!(ws.is_closed());
+        assert!(ws.send_batch_binary(&[b"after-close".to_vec()]).await.is_err());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_ws_rejects_bad_upgrade_headers_masked_and_rsv_server_frames() {
+        // 1. Missing Upgrade/Connection header must fail handshake even with 101 + valid accept key.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 512];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                let req = std::str::from_utf8(&req_buf).unwrap();
+                let key = req
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:").map(str::trim))
+                    .unwrap();
+                let accept = compute_accept_key(key);
+                let resp = format!("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            assert!(
+                RawWebSocket::connect_plain(tcp, "127.0.0.1", "/ws", None, None, Duration::from_secs(2))
+                    .await
+                    .is_err()
+            );
+            srv.await.unwrap();
+        }
+
+        // 2. Masked server frame and non-zero RSV frame must fail and close the socket.
+        for bad_wire in [
+            vec![0x82, 0x82, 1, 2, 3, 4, b'a', b'b'], // MASK bit set by server
+            vec![0xC2, 0x02, b'a', b'b'],              // RSV1 bit set
+        ] {
+            let ws = RawWebSocket {
+                reader: Mutex::new(BufReader::new(Box::new(std::io::Cursor::new(bad_wire)))),
+                writer: Mutex::new(Box::new(tokio::io::sink())),
+                closed: std::sync::atomic::AtomicBool::new(false),
+            };
+            assert!(ws.recv(Duration::from_secs(2)).await.is_err());
+            assert!(ws.is_closed());
+        }
+    }
 }

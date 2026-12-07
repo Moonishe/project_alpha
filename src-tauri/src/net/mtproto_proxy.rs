@@ -671,4 +671,12 @@ mod tests {
             Err(MtError::BadLen { got }) if got == len
         ));
     }
+
+    #[test]
+    fn checked_mtproto_len_handles_i32_min_without_panic() {
+        assert!(matches!(
+            checked_mtproto_len(&i32::MIN.to_le_bytes()),
+            Err(MtError::BadLen { got }) if got == i32::MIN
+        ));
+    }
 }

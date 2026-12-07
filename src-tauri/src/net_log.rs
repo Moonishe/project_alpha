@@ -263,4 +263,28 @@ mod tests {
         log.clear();
         assert!(log.list(50, None).is_empty());
     }
+
+    #[test]
+    fn redacts_expanded_query_and_json_secrets() {
+        let raw = r#"api_hash=abc12345&phone=+79991234567&phone_code_hash=pch999&access_token=at_live_1&client_secret=cs_1 {"token":"tok1","secret":"sec2","password":"pw3","api_key":"ak4","access_token":"at5","authorization":"Bearer auth6"}"#;
+        let clean = redact_secrets(raw);
+        for leaked in [
+            "abc12345",
+            "79991234567",
+            "pch999",
+            "at_live_1",
+            "cs_1",
+            "tok1",
+            "sec2",
+            "pw3",
+            "ak4",
+            "at5",
+            "auth6",
+        ] {
+            assert!(
+                !clean.contains(leaked),
+                "secret {leaked} leaked into redacted output: {clean}"
+            );
+        }
+    }
 }
