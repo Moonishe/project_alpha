@@ -81,10 +81,12 @@
 
   let statusFollowupTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function applyUpdated(next: AppSettings) {
+  function applyUpdated(next: AppSettings, resetDcMap = false) {
     local = next;
-    dcMapDirty = false;
-    dcMapDraft = next.tgWsProxyDcMap ?? "";
+    if (resetDcMap || !dcMapDirty) {
+      dcMapDirty = false;
+      dcMapDraft = next.tgWsProxyDcMap ?? "";
+    }
     errorMsg = "";
     onupdated?.(next);
     void refreshStatus();
@@ -147,7 +149,7 @@
     void runAction(async () => {
       try {
         wsPingMs = undefined;
-        applyUpdated(await api.netSetTgWsProxy(enabled, dcMapDraft));
+        applyUpdated(await api.netSetTgWsProxy(enabled, dcMapDraft), true);
       } catch (err) {
         local = prevLocal;
         throw err;
@@ -158,7 +160,7 @@
   function saveDcMap() {
     void runAction(async () => {
       wsPingMs = undefined;
-      applyUpdated(await api.netSetTgWsProxy(Boolean(effective?.tgWsProxyEnabled), dcMapDraft));
+      applyUpdated(await api.netSetTgWsProxy(Boolean(effective?.tgWsProxyEnabled), dcMapDraft), true);
     });
   }
 
@@ -227,8 +229,8 @@
       kind: newKind,
       host: newHost.trim(),
       port: parsedPort,
-      username: newUser.trim(),
-      password: newPass.trim(),
+      username: newKind === "vless" ? newUser.trim() : newUser,
+      password: newPass,
       secret: newSecret.trim(),
       sni: newSni.trim(),
       transport: newKind === "vless" ? newTransport : "",
@@ -513,9 +515,10 @@
             class="os-select"
             bind:value={newKind}
             aria-label="Тип прокси"
-            onchange={() => {
-              if (newKind === "vless" || newKind === "hysteria2" || newKind === "webProxy") newPort = "443";
-              else if (newKind === "socks5") newPort = "1080";
+            onchange={(e) => {
+              const kind = e.currentTarget.value as ProxyKind;
+              if (kind === "vless" || kind === "hysteria2" || kind === "webProxy") newPort = "443";
+              else if (kind === "socks5") newPort = "1080";
             }}
           >
             <option value="socks5">SOCKS5</option>
@@ -851,6 +854,7 @@
           value={effective.customDohUrl}
           placeholder="https://dns.example.com/dns-query"
           aria-label="Свой DoH URL"
+          disabled={busy || !effective}
           onchange={(e) => updateAdvanced({ customDohUrl: e.currentTarget.value })}
         />
       {/if}

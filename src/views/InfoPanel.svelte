@@ -298,7 +298,7 @@
     scamMatch = null;
     error = "";
     active = null;
-    allowMore = false;
+    mediaLimit = MEDIA_GRID_CAP;
     pages = {};
     saved = {};
     viewer = null;
@@ -507,22 +507,22 @@
   // strip itself comes from the profile summary and costs no media request.
   function select(kind: SharedKind) {
     active = kind;
-    allowMore = false;
+    mediaLimit = MEDIA_GRID_CAP;
     if (!pages[kind]) void loadMore(kind);
   }
 
   /** Bound the media grid so a huge channel cannot mount thousands of cells.
    * Only the media grid is capped (it mounts a MessageImage per cell); the
    * link/file/voice/audio lists stay unbounded. When the cap is hit an explicit
-   * "load more" button continues, so older items stay reachable. */
+   * "load more" button continues in bounded increments, so older items stay reachable. */
   const MEDIA_GRID_CAP = 240;
-  let allowMore = $state(false);
+  let mediaLimit = $state(MEDIA_GRID_CAP);
 
   async function loadMore(kind: SharedKind) {
     if (document.visibilityState !== "visible") return;
     const page = pages[kind] ?? EMPTY;
     if (page.loading || page.done) return;
-    if (kind === "media" && !allowMore && page.items.length >= MEDIA_GRID_CAP) return;
+    if (kind === "media" && page.items.length >= mediaLimit) return;
     const gen = generation;
     const id = peerId;
     pages = { ...pages, [kind]: { ...page, loading: true, error: "" } };
@@ -898,7 +898,7 @@
       }
       return;
     }
-    if (event.key !== "Escape") return;
+    if (event.key !== "Escape" || event.repeat) return;
     // Capture + stopImmediate: a VoiceRecorder underneath also listens on the
     // window bubble phase; closing the panel must peel ONE layer, not also
     // cancel the recording (review finding 9). The docked panel owns no layer
@@ -1295,8 +1295,19 @@
                     type="button"
                     class="link"
                     onclick={async () => {
+                      const gen = generation;
+                      const targetPeer = peerId;
+                      const job = startAccountJob(accountSlot);
                       const ok = await pluginEngine.verifyPluginCopy(row.pluginId, row.copyValue!);
-                      if (!ok) return;
+                      if (
+                        !ok ||
+                        !panelEl?.isConnected ||
+                        gen !== generation ||
+                        peerId !== targetPeer ||
+                        !accountJobIsCurrent(job)
+                      ) {
+                        return;
+                      }
                       await copyInfoValue(row.copyValue!, `plugin-${idx}`);
                     }}
                   >{row.value}{copiedField === `plugin-${idx}` ? " ✓" : ""}</button>
@@ -1489,8 +1500,8 @@
         {#if !current.items.length && current.done && !current.error}
           <p class="dim center">Пусто</p>
         {/if}
-        {#if active === "media" && !allowMore && current.items.length >= MEDIA_GRID_CAP && !current.done}
-          <button class="retry" onclick={() => { allowMore = true; void loadMore("media"); }}>Показать ещё</button>
+        {#if active === "media" && current.items.length >= mediaLimit && !current.done}
+          <button class="retry" onclick={() => { mediaLimit += MEDIA_GRID_CAP; void loadMore("media"); }}>Показать ещё</button>
         {:else if !current.done && !current.error}
           <div class="sentinel" bind:this={sentinel}></div>
         {/if}

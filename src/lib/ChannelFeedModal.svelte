@@ -174,19 +174,21 @@
     if (selectedCategoryId === id) selectedCategoryId = null;
   }
 
+  let markAllGen = 0;
+
   async function markAllFeedRead() {
     if (markingAllRead || (unreadFeedChannels.length === 0 && unreadLocalChannels.length === 0)) return;
     markingAllRead = true;
     const slotSnap = accountSlot;
-    const reqGen = generation;
+    const opGen = ++markAllGen;
     let marked = 0;
     try {
       const targets = [...unreadFeedChannels];
       for (const ch of targets) {
-        if (!alive || accountSlot !== slotSnap || reqGen !== generation) return;
+        if (!alive || accountSlot !== slotSnap || opGen !== markAllGen) return;
         try {
           await api.markRead(ch.id, slotSnap);
-          if (!alive || accountSlot !== slotSnap || reqGen !== generation) return;
+          if (!alive || accountSlot !== slotSnap || opGen !== markAllGen) return;
           onmarkread?.(ch.id, slotSnap);
           marked += 1;
         } catch {
@@ -195,10 +197,10 @@
       }
       const localTargets = [...unreadLocalChannels];
       for (const lc of localTargets) {
-        if (!alive || accountSlot !== slotSnap || reqGen !== generation) return;
+        if (!alive || accountSlot !== slotSnap || opGen !== markAllGen) return;
         try {
           await api.markLocalChannelRead(lc.peerId, slotSnap);
-          if (!alive || accountSlot !== slotSnap || reqGen !== generation) return;
+          if (!alive || accountSlot !== slotSnap || opGen !== markAllGen) return;
           localChannels = localChannels.map((item) =>
             item.peerId === lc.peerId ? { ...item, unreadCount: 0 } : item,
           );
@@ -207,11 +209,11 @@
           // Continue marking remaining local channels.
         }
       }
-      if (alive && accountSlot === slotSnap && reqGen === generation && marked > 0) {
+      if (alive && accountSlot === slotSnap && opGen === markAllGen && marked > 0) {
         showToast(`Прочитано каналов: ${marked}`, "ok");
       }
     } finally {
-      if (alive && accountSlot === slotSnap && reqGen === generation) markingAllRead = false;
+      if (alive && opGen === markAllGen) markingAllRead = false;
     }
   }
 
@@ -250,12 +252,13 @@
   async function loadMore() {
     if (loading || loadingMore || !hasMore || posts.length === 0) return;
     const reqGen = ++generation;
+    const slotSnap = accountSlot;
     const last = posts[posts.length - 1];
     loadingMore = true;
     errorText = "";
     try {
       const page = await api.channelFeed({
-        slot: accountSlot,
+        slot: slotSnap,
         limit: PAGE_SIZE,
         beforeDate: last.message.date,
         beforeId: last.message.id,
@@ -263,7 +266,7 @@
         peerId: selectedPeerId,
         includeArchived: settings.feedIncludeArchived,
       });
-      if (!alive || reqGen !== generation) return;
+      if (!alive || reqGen !== generation || accountSlot !== slotSnap) return;
       const existingKeys = new Set(posts.map((p) => `${p.peerId}:${p.message.id}`));
       const fresh = page
         .filter((p) => !existingKeys.has(`${p.peerId}:${p.message.id}`))
@@ -272,26 +275,27 @@
       mergeKnownChannels(fresh);
       hasMore = page.length === PAGE_SIZE;
     } catch (err) {
-      if (!alive || reqGen !== generation) return;
+      if (!alive || reqGen !== generation || accountSlot !== slotSnap) return;
       errorText = err instanceof Error ? err.message : String(err);
     } finally {
-      if (alive && reqGen === generation) loadingMore = false;
+      if (alive && reqGen === generation && accountSlot === slotSnap) loadingMore = false;
     }
   }
 
   async function handleRefreshLocal() {
     if (refreshing) return;
+    const slotSnap = accountSlot;
     refreshing = true;
     errorText = "";
     try {
-      await api.refreshLocalChannels(accountSlot);
-      if (!alive) return;
+      await api.refreshLocalChannels(slotSnap);
+      if (!alive || accountSlot !== slotSnap) return;
       await loadInitial();
     } catch (err) {
-      if (!alive) return;
+      if (!alive || accountSlot !== slotSnap) return;
       errorText = err instanceof Error ? err.message : String(err);
     } finally {
-      if (alive) refreshing = false;
+      if (alive && accountSlot === slotSnap) refreshing = false;
     }
   }
 
@@ -324,7 +328,12 @@
   $effect(() => {
     if (accountSlot !== loadedSlot) {
       loadedSlot = accountSlot;
+      markAllGen += 1;
       markingAllRead = false;
+      refreshing = false;
+      loadingMore = false;
+      posts = [];
+      hasMore = false;
       knownChannels = [];
       localChannels = [];
       selectedPeerId = null;
@@ -604,7 +613,9 @@
           <button
             type="button"
             class="feed-card"
-            onclick={() => onopenpost(post)}
+            onclick={() => {
+              if (accountSlot === loadedSlot) onopenpost(post);
+            }}
           >
             <div class="feed-card-top">
               <div class="feed-card-source">

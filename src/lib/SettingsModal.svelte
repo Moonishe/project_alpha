@@ -1002,6 +1002,8 @@
     }
   }
 
+  let settingsImportSeq = 0;
+
   async function handleImportSettingsFile(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
@@ -1011,7 +1013,9 @@
       showToast("Файл настроек слишком большой (максимум 5 МБ)", "error");
       return;
     }
+    const seq = ++settingsImportSeq;
     const raw = await file.text();
+    if (!modalAlive || seq !== settingsImportSeq) return;
     backupDraft = raw;
     handleImportSettingsBackup(raw);
   }
@@ -1191,6 +1195,8 @@
 
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape" && !event.repeat) {
+      // Yield Escape to top-priority security/DLP dialogs mounted above SettingsModal.
+      if (document.querySelector(".lock-overlay, .hidden-pin-backdrop, .dlp-overlay, .dlp-box")) return;
       if (heldDesc) {
         event.preventDefault();
         event.stopPropagation();

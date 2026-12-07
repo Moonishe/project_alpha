@@ -287,18 +287,21 @@
       if (topicId === undefined) typing = next;
       else topicTyping = next;
     }
-    clearTimeout(typingTimers.get(key));
-    typingTimers.delete(key);
     if (action === "cancel") {
       // Only a real entry needs the copy: cancels arrive for every message,
-      // most of them from chats that never reported typing.
+      // most of them from chats that never reported typing. Check ownership
+      // before clearing the timer so another user's cancel never freezes typing.
       const current = get();
       if (!(key in current)) return;
       if (userId > 0 && (current as TopicTyping)[key]?.userId !== userId) return;
+      clearTimeout(typingTimers.get(key));
+      typingTimers.delete(key);
       const { [key]: _, ...rest } = current as TopicTyping;
       publish(rest);
       return;
     }
+    clearTimeout(typingTimers.get(key));
+    typingTimers.delete(key);
     publish({ ...get(), [key]: { userId, action } });
     // Telegram repeats the status every few seconds while it lasts.
     typingTimers.set(
@@ -475,8 +478,10 @@
   let securityCurtain = $state(false);
   let securityCurtainError = $state("");
   let securityLockPending = $state(false);
+  let securityMaskGen = 0;
 
   function beginSecurityMask() {
+    securityMaskGen += 1;
     securityCurtain = true;
     securityCurtainError = "";
     activateAccount("");
@@ -506,30 +511,31 @@
     }
     if (destroyed) return { ok: false, failedStorage };
     beginSecurityMask();
+    const maskGen = securityMaskGen;
     try {
       const nextState = await api.getState();
-      if (destroyed) return { ok: false, failedStorage };
+      if (destroyed || maskGen !== securityMaskGen) return { ok: false, failedStorage };
       if (nextState.stage === "ready") {
         const nextSlot = String(nextState.me.id);
         activateAccount(nextSlot);
         activeSlot = nextSlot;
         await loadAccounts();
-        if (destroyed) return { ok: false, failedStorage };
+        if (destroyed || maskGen !== securityMaskGen) return { ok: false, failedStorage };
         onstate(nextState);
         await tick();
-        if (destroyed) return { ok: false, failedStorage };
+        if (destroyed || maskGen !== securityMaskGen) return { ok: false, failedStorage };
         loadPage(true);
         void loadFolders(nextState.me.id, nextSlot);
         securityCurtain = false;
       } else {
         await loadAccounts();
-        if (destroyed) return { ok: false, failedStorage };
+        if (destroyed || maskGen !== securityMaskGen) return { ok: false, failedStorage };
         securityCurtain = false;
         onstate(nextState);
       }
       return { ok: true, failedStorage };
     } catch (err) {
-      if (!destroyed) {
+      if (!destroyed && maskGen === securityMaskGen) {
         securityCurtainError = describeError(err);
       }
       return { ok: false, failedStorage };
@@ -1983,10 +1989,11 @@
         }
       });
 
+    const initSettingsSeq = settingsSeq;
     const settingsPromise = api
       .getSettings()
       .then((s) => {
-        if (destroyed) return;
+        if (destroyed || settingsSeq !== initSettingsSeq) return;
         privacy = s;
         unlimitedPins = s.unlimitedPins;
         setShowSeconds(s.showSeconds);
@@ -1999,13 +2006,18 @@
         // The module defaults already match the shipping settings.
       });
 
+    const initMaskGen = securityMaskGen;
     api
       .securityStatus()
       .then((status) => {
-        if (!destroyed) securityStatus = status;
+        if (!destroyed && securityStatus === null && securityMaskGen === initMaskGen) {
+          securityStatus = status;
+        }
       })
       .catch(() => {
-        if (!destroyed) securityStatus = null;
+        if (!destroyed && securityStatus === null && securityMaskGen === initMaskGen) {
+          securityStatus = null;
+        }
       });
     void loadAccounts();
 
@@ -2135,8 +2147,12 @@
   let pendingDelete = $state<{ kind: "clear" | "delete"; dialog: Dialog } | null>(null);
   let forwarding = $state<{ from: number; ids: number[]; dropAuthor?: boolean } | null>(null);
 
+  /** Bounded dedup set so replayed older incoming events never double-bump unread. */
+  const recentUnreadMsgKeys = new Set<string>();
+
   /** Drops every account-owned overlay/job target along with the list. */
   function resetForAccountChange() {
+    recentUnreadMsgKeys.clear();
     navGen++;
     forumRefreshRetries = 0;
     cancelPrefetchWait();
@@ -2588,12 +2604,21 @@
     // duplicate of the current last message (same id/date) must not bump the
     // unread badge a second time.
     if (current && message.id === current.lastId) return;
+    const msgKey = `${activeSlot}:${message.peerId}:${message.id}`;
+    const alreadyCounted = recentUnreadMsgKeys.has(msgKey);
+    if (!alreadyCounted) {
+      recentUnreadMsgKeys.add(msgKey);
+      if (recentUnreadMsgKeys.size > 500) {
+        const oldest = recentUnreadMsgKeys.values().next().value;
+        if (oldest !== undefined) recentUnreadMsgKeys.delete(oldest);
+      }
+    }
     const isOlder =
       current !== undefined &&
       (message.date < current.lastDate ||
         (message.date === current.lastDate && message.id < current.lastId));
     if (isOlder) {
-      if (!seen && current && !message.outgoing) {
+      if (!seen && !alreadyCounted && current && !message.outgoing) {
         patchIn(ensureList(), message.peerId, { unread: current.unread + 1 });
         listDirty = true;
       }
@@ -2913,8 +2938,14 @@
                     .then((res) => {
                       if (destroyed || activeSlot !== eventSlot || res.suppress) return;
                       if (eventPeerId === activeId && document.hasFocus()) return;
-                      const finalTitle = isSpoilerChat ? baseTitle : (res.title ?? baseTitle);
-                      const finalBody = isSpoilerChat ? baseBody : (res.body ?? baseBody);
+                      // Re-check spoiler-chat status right before notifying in case the user marked it while hooks ran.
+                      const spoilerNow =
+                        isSpoilerChat ||
+                        Boolean(effectivePrivacy(privacy, eventSlot)?.spoilerChatIds?.includes(eventPeerId));
+                      const maskedTitle = `Радар · ${title}`;
+                      const maskedBody = "Новое сообщение";
+                      const finalTitle = spoilerNow ? maskedTitle : (res.title ?? baseTitle);
+                      const finalBody = spoilerNow ? maskedBody : (res.body ?? baseBody);
                       showToast(finalTitle, "ok", 3500);
                       if (isMuted && prefs.keywordRadarBreakMute) {
                         void api.showLocalNotification(finalTitle, finalBody);
@@ -2922,9 +2953,14 @@
                     })
                     .catch(() => {
                       if (!destroyed && activeSlot === eventSlot) {
-                        showToast(baseTitle, "ok", 3500);
+                        const spoilerNow =
+                          isSpoilerChat ||
+                          Boolean(effectivePrivacy(privacy, eventSlot)?.spoilerChatIds?.includes(eventPeerId));
+                        const finalTitle = spoilerNow ? `Радар · ${title}` : baseTitle;
+                        const finalBody = spoilerNow ? "Новое сообщение" : baseBody;
+                        showToast(finalTitle, "ok", 3500);
                         if (isMuted && prefs.keywordRadarBreakMute) {
-                          void api.showLocalNotification(baseTitle, baseBody);
+                          void api.showLocalNotification(finalTitle, finalBody);
                         }
                       }
                     });
