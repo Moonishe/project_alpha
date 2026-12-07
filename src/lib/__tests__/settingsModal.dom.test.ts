@@ -9,6 +9,7 @@ import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import { flushSync, tick } from "svelte";
 import SettingsModal from "../SettingsModal.svelte";
 import { settings } from "../settings.svelte";
+import { toastState } from "../notify.svelte";
 import { makeSettings } from "../test-setup/fixtures";
 
 async function settle(): Promise<void> {
@@ -831,5 +832,77 @@ describe("SettingsModal", () => {
 
     expect(evt.defaultPrevented).toBe(false);
     expect(protectionHeader.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("displays account ID pill in SettingsModal, copies it, handles clipboard failure, and ignores stale completion after account switch", async () => {
+    const prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    let resolveCopy = () => {};
+    const writeText = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCopy = resolve;
+        }),
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      const view = mountSettingsModal("settings", {
+        me: {
+          id: 1930060042,
+          name: "Alex",
+          username: "alex",
+          phone: null,
+          photoId: null,
+        },
+      });
+      await settle();
+      await fireEvent.click(findTab("Аккаунт и устройство"));
+      await settle();
+
+      const pill = document.querySelector<HTMLButtonElement>(".account-id-pill");
+      expect(pill).not.toBeNull();
+      expect(pill?.textContent?.trim()).toBe("1930060042");
+      expect(pill?.getAttribute("aria-label")).toBe("Скопировать ID 1930060042");
+
+      const seqBeforeStale = toastState.seq;
+      await fireEvent.click(pill!);
+      expect(writeText).toHaveBeenCalledWith("1930060042");
+
+      // Switch account while clipboard write is still pending: stale toast must be suppressed.
+      await view.rerender({
+        me: {
+          id: 777000,
+          name: "Other",
+          username: null,
+          phone: null,
+          photoId: null,
+        },
+      });
+      await settle();
+      resolveCopy();
+      await settle();
+      expect(toastState.seq).toBe(seqBeforeStale);
+
+      const pillAfter = document.querySelector<HTMLButtonElement>(".account-id-pill");
+      expect(pillAfter?.textContent?.trim()).toBe("777000");
+
+      // Clipboard rejection surfaces error toast cleanly.
+      writeText.mockRejectedValueOnce(new Error("denied"));
+      await fireEvent.click(pillAfter!);
+      await settle();
+      expect(writeText).toHaveBeenLastCalledWith("777000");
+      expect(toastState.seq).toBeGreaterThan(seqBeforeStale);
+      expect(toastState.kind).toBe("error");
+      expect(toastState.text).toContain("Не удалось скопировать");
+    } finally {
+      if (prevClipboard) {
+        Object.defineProperty(navigator, "clipboard", prevClipboard);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).clipboard;
+      }
+    }
   });
 });

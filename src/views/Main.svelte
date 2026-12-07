@@ -337,7 +337,7 @@
       drawerPhoneRevealed = true;
       return;
     }
-    const anchor = { x: e.clientX, y: e.clientY };
+    const anchor = e.clientX > 0 || e.clientY > 0 ? { x: e.clientX, y: e.clientY } : null;
     if (!navigator.clipboard?.writeText) {
       showToast("Буфер обмена недоступен", "error", 2400, anchor);
       return;
@@ -347,6 +347,24 @@
       showToast("Номер скопирован", "ok", 1450, anchor);
     } catch {
       showToast("Не удалось скопировать номер", "error", 2400, anchor);
+    }
+  }
+
+  async function copyDrawerId(e: MouseEvent) {
+    if (!Number.isSafeInteger(me.id) || me.id <= 0) return;
+    const copiedId = me.id;
+    const anchor = e.clientX > 0 || e.clientY > 0 ? { x: e.clientX, y: e.clientY } : null;
+    if (!navigator.clipboard?.writeText) {
+      showToast("Буфер обмена недоступен", "error", 2400, anchor);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(String(copiedId));
+      if (destroyed || me.id !== copiedId) return;
+      showToast("ID скопирован", "ok", 1450, anchor);
+    } catch {
+      if (destroyed || me.id !== copiedId) return;
+      showToast("Не удалось скопировать ID", "error", 2400, anchor);
     }
   }
 
@@ -3533,7 +3551,18 @@
     <div class="profile-head">
       <div class="profile">
         <Avatar peerId={me.id} photoId={me.photoId} title={me.name} size={52} slot={activeSlot} />
-        <span class="name">{sanitizeDisplayLabel(me.name)}</span>
+        <div class="drawer-name-row">
+          <span class="name">{sanitizeDisplayLabel(me.name)}</span>
+          {#if Number.isSafeInteger(me.id) && me.id > 0}
+            <button
+              type="button"
+              class="drawer-id-pill"
+              title="Нажмите, чтобы скопировать ID"
+              aria-label={`Скопировать ID ${me.id}`}
+              onclick={(e) => void copyDrawerId(e)}
+            >{me.id}</button>
+          {/if}
+        </div>
         {#if me.phone}
           {@const drawerNeedsReveal = needsPhoneReveal(prefs.hidePhoneMode, drawerPhoneRevealed)}
           <button
@@ -4634,9 +4663,18 @@
       inset 0 1px 0 rgb(255 255 255 / 45%);
   }
 
-  .name {
+  .drawer-name-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
     max-width: 100%;
     margin-top: 8px;
+  }
+
+  .name {
+    max-width: 100%;
+    min-width: 0;
     font-size: calc(15px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     letter-spacing: -0.01em;
@@ -4644,6 +4682,35 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     unicode-bidi: isolate;
+  }
+
+  .drawer .profile .drawer-id-pill {
+    flex-shrink: 0;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--contour-edge) 75%, transparent);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    color: var(--text-dim-glass, var(--text-dim));
+    font: inherit;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.01em;
+    line-height: 1.3;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .drawer .profile .drawer-id-pill:hover {
+    color: var(--text);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+  }
+
+  .drawer .profile .drawer-id-pill:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+    outline-offset: 2px;
   }
 
   .drawer .profile .drawer-phone-btn {

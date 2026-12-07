@@ -1017,12 +1017,19 @@
   }
 
   async function copyAccountText(text: string, label: string, event?: MouseEvent) {
+    const copiedAccountId = me?.id;
     const anchor =
       event && (event.clientX > 0 || event.clientY > 0) ? { x: event.clientX, y: event.clientY } : null;
+    if (!navigator.clipboard?.writeText) {
+      showToast("Буфер обмена недоступен", "error", anchor ? 1450 : 2400, anchor);
+      return;
+    }
     try {
       await navigator.clipboard.writeText(text);
+      if (!modalAlive || me?.id !== copiedAccountId) return;
       showToast(label, "ok", anchor ? 1450 : 2400, anchor);
     } catch {
+      if (!modalAlive || me?.id !== copiedAccountId) return;
       showToast("Не удалось скопировать", "error", anchor ? 1450 : 2400, anchor);
     }
   }
@@ -5227,7 +5234,18 @@
               <div class="account-badge">
                 <Avatar peerId={me.id} photoId={me.photoId} title={me.name} size={40} />
                 <div class="account-meta">
-                  <span class="account-title">{sanitizeDisplayLabel(me.name)}</span>
+                  <div class="account-title-row">
+                    <span class="account-title">{sanitizeDisplayLabel(me.name)}</span>
+                    {#if Number.isSafeInteger(me.id) && me.id > 0}
+                      <button
+                        type="button"
+                        class="account-id-pill"
+                        title="Нажмите, чтобы скопировать ID"
+                        aria-label={`Скопировать ID ${me.id}`}
+                        onclick={(e) => void copyAccountText(String(me.id), "ID скопирован", e)}
+                      >{me.id}</button>
+                    {/if}
+                  </div>
                   {#if me.username || me.phone}
                     <div class="account-contact-row">
                       {#if me.username}
@@ -7400,13 +7418,51 @@
     min-width: 0;
   }
 
+  .account-title-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+  }
+
   .account-title {
+    min-width: 0;
     font-size: calc(15px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     unicode-bidi: isolate;
+  }
+
+  .account-id-pill {
+    flex-shrink: 0;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--contour-edge) 75%, transparent);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    color: var(--text-dim);
+    font: inherit;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.01em;
+    line-height: 1.3;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .account-id-pill:hover {
+    color: var(--text);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+  }
+
+  .account-id-pill:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+    outline-offset: 2px;
   }
 
   .account-contact-row {

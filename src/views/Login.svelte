@@ -24,6 +24,7 @@
   let showPassword = $state(false);
   let busy = $state(false);
   let error = $state("");
+  let panicWarning = $state("");
   /** Connection hint from the QR poller. Kept apart from run()'s errors so a
    * recovered poll can clear it without touching a command's message. */
   let pollError = $state("");
@@ -51,11 +52,17 @@
     hiddenPinBusy = false;
   }
 
-  function clearWipedSlotsFromStorage(wipedSlots: string[]) {
-    if (!wipedSlots.length) return;
+  function clearWipedSlotsFromStorage(wipedSlots: string[]): number {
+    if (!wipedSlots.length) return 0;
+    let failed = 0;
     for (const slot of wipedSlots) {
-      clearSlotWebData(slot);
+      try {
+        if (!clearSlotWebData(slot)) failed += 1;
+      } catch {
+        failed += 1;
+      }
     }
+    return failed;
   }
 
   $effect(() => {
@@ -107,19 +114,27 @@
     if (hiddenPinBusy || !hiddenPinDraft.trim()) return;
     hiddenPinBusy = true;
     hiddenPinError = "";
+    panicWarning = "";
     const pinSeq = ++hiddenPinSeq;
     const gen = uiGen;
     try {
       const res = await api.securityVerifyPin(hiddenPinDraft.trim());
       if (res.outcome === "panic") {
-        try {
-          clearWipedSlotsFromStorage(res.wipedSlots ?? []);
-        } catch {
-          // Still resync state after backend panic wipe even if local storage throws.
-        }
+        const failedStorage = clearWipedSlotsFromStorage(res.wipedSlots ?? []);
+        const backendFailed = res.failedSlots ?? [];
         if (!alive || gen !== uiGen) return;
         securityStatus = res.status;
         if (pinSeq === hiddenPinSeq && hiddenUnlockOpen) closeHiddenUnlockModal();
+        const warningParts: string[] = [];
+        if (backendFailed.length > 0) {
+          warningParts.push(`аккаунты: ${backendFailed.join(", ")}`);
+        }
+        if (failedStorage > 0) {
+          warningParts.push(`локальные данные (${failedStorage})`);
+        }
+        if (warningParts.length > 0) {
+          panicWarning = `Panic PIN: не удалось полностью очистить — ${warningParts.join("; ")}`;
+        }
         const next = await api.getState();
         if (alive && gen === uiGen) applyState(next);
         return;
@@ -622,6 +637,10 @@
 
   {#if error}
     <div class="alert-banner error" role="alert"><Icon name="alert-triangle" size={16} tone="solid" /><span>{error}</span></div>
+  {/if}
+
+  {#if panicWarning}
+    <div class="alert-banner error" role="alert"><Icon name="alert-triangle" size={16} tone="solid" /><span>{panicWarning}</span></div>
   {/if}
 
   {#if pollError}

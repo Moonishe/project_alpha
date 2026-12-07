@@ -1185,21 +1185,37 @@ async fn translate_deepl(
     }
 }
 
-fn is_blocked_ip(ip: IpAddr) -> bool {
+fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
-            o[0] == 0 || (o[0] == 169 && o[1] == 254)
+            o[0] == 0
+                || v4.is_private()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
+                || v4.is_link_local()
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments 192.0.0.0/24
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1 192.0.2.0/24
+                || (o[0] == 198 && (o[1] & 0xfe) == 18) // Benchmarking 198.18.0.0/15
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2 198.51.100.0/24
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3 203.0.113.0/24
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || o[0] >= 240
+                || (!allow_loopback && v4.is_loopback())
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                let o = v4.octets();
-                if o[0] == 0 || (o[0] == 169 && o[1] == 254) {
-                    return true;
-                }
+                return is_blocked_ip(IpAddr::V4(v4), allow_loopback);
             }
             let s = v6.segments();
-            v6.is_unspecified() || (s[0] & 0xffc0) == 0xfe80
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (s[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // discard 100::/64
+                || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 64:ff9b::/96 & 64:ff9b:1::/48
+                || (!allow_loopback && v6.is_loopback())
         }
     }
 }
@@ -1254,9 +1270,10 @@ pub fn validate_llm_config(provider: &str, base_url: &str, model: &str) -> Resul
             ));
         }
     }
+    let allow_loopback = is_custom && is_loopback;
     let blocked = match host {
-        Host::Ipv4(v4) => is_blocked_ip(IpAddr::V4(v4)),
-        Host::Ipv6(v6) => is_blocked_ip(IpAddr::V6(v6)),
+        Host::Ipv4(v4) => is_blocked_ip(IpAddr::V4(v4), allow_loopback),
+        Host::Ipv6(v6) => is_blocked_ip(IpAddr::V6(v6), allow_loopback),
         Host::Domain(d) => d == "0.0.0.0",
     };
     if blocked {
@@ -1441,7 +1458,18 @@ async fn translate_llm(
         .map_err(|_| UiError::new("INVALID_LLM_URL", "тайм-аут DNS для LLM"))?
         .map_err(|_| UiError::new("INVALID_LLM_URL", "не удалось разрешить имя хоста LLM"))?
         .collect();
-        if checked.is_empty() || checked.iter().any(|addr| is_blocked_ip(addr.ip())) {
+        let is_custom_localhost = settings.llm_provider.trim().eq_ignore_ascii_case("custom")
+            && host.eq_ignore_ascii_case("localhost");
+        let dns_ok = if is_custom_localhost {
+            // Custom `localhost` must resolve strictly to loopback addresses.
+            !checked.is_empty() && checked.iter().all(|addr| addr.ip().is_loopback())
+        } else {
+            !checked.is_empty()
+                && !checked
+                    .iter()
+                    .any(|addr| is_blocked_ip(addr.ip(), false))
+        };
+        if !dns_ok {
             return Err(UiError::new("INVALID_LLM_URL", "недопустимый DNS-адрес LLM"));
         }
         pinned = Some((host.to_owned(), checked));
@@ -1595,9 +1623,19 @@ mod tests {
     fn llm_config_blocks_ssrf_and_bad_models_and_allows_custom_localhost() {
         assert!(validate_llm_config("openai", "http://example.com/v1", "gpt-4o").is_err());
         assert!(validate_llm_config("custom", "https://169.254.169.254/latest", "m").is_err());
+        assert!(validate_llm_config("custom", "https://192.168.1.1/v1", "m").is_err());
+        assert!(validate_llm_config("custom", "https://10.0.0.1/v1", "m").is_err());
+        assert!(validate_llm_config("custom", "https://100.64.0.1/v1", "m").is_err());
+        assert!(validate_llm_config("custom", "https://198.18.0.1/v1", "m").is_err());
+        assert!(validate_llm_config("custom", "https://192.0.0.1/v1", "m").is_err());
+        assert!(validate_llm_config("custom", "https://[fd00::1]/v1", "m").is_err());
+        assert!(validate_llm_config("custom", "https://[2001:db8::1]/v1", "m").is_err());
+        assert!(validate_llm_config("gemini", "https://127.0.0.1/v1", "m").is_err());
         assert!(validate_llm_config("custom", "https://user:pass@localhost/v1", "m").is_err());
         assert!(validate_llm_config("openai", "", "../etc/passwd").is_err());
         assert!(validate_llm_config("custom", "http://127.0.0.1:11434/v1", "qwen2.5:7b").is_ok());
+        assert!(validate_llm_config("custom", "http://localhost:11434/v1", "qwen2.5:7b").is_ok());
+        assert!(validate_llm_config("custom", "http://[::1]:11434/v1", "qwen2.5:7b").is_ok());
     }
 
     #[test]
