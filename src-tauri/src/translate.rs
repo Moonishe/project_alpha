@@ -1664,4 +1664,118 @@ mod tests {
         let err = resolve_source_and_cached(&conn, 7, 99, "ru", "google", false).unwrap_err();
         assert_eq!(err.code, "MESSAGE_NOT_FOUND");
     }
+
+    #[tokio::test]
+    async fn loopback_llm_rotates_keys_on_401_429_and_rejects_incomplete_finish() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_auth);
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                ("401 Unauthorized", r#"{"error":"bad key"}"#),
+                ("429 Too Many Requests", r#"{"error":"rate limit"}"#),
+                (
+                    "200 OK",
+                    r#"{"choices":[{"finish_reason":"stop","message":{"content":"Привет мир"}}]}"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"choices":[{"finish_reason":"length","message":{"content":"обрезано"}}]}"#,
+                ),
+            ];
+            for (status, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "EOF before HTTP headers completed");
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                let header_end = req_buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .unwrap()
+                    + 4;
+                let head = String::from_utf8_lossy(&req_buf[..header_end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while req_buf.len() < header_end + content_len {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                let auth = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                seen_srv.lock().unwrap().push(auth);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("kyus-translate-loopback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings_store = Settings::new(dir.clone());
+        let mut app = AppSettings::default();
+        app.llm_provider = "custom".into();
+        app.llm_base_url = format!("http://127.0.0.1:{port}/v1");
+        app.llm_model = "local-test".into();
+        app.llm_api_keys = "keyA, keyB, keyC".into();
+
+        let translated = translate_llm(&settings_store, &app, "Hello world", "ru", false, &[])
+            .await
+            .unwrap();
+        assert_eq!(translated, "Привет мир");
+
+        // Second call gets finish_reason="length" -> must fail with TRANSLATE_INCOMPLETE.
+        let incomplete_err = translate_llm(&settings_store, &app, "Hello again", "ru", false, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(incomplete_err.code, "TRANSLATE_INCOMPLETE");
+
+        server.await.unwrap();
+        let headers = seen_auth.lock().unwrap();
+        assert_eq!(headers.len(), 4);
+        // First 3 attempts rotated through all 3 distinct keys.
+        let unique_first_three: std::collections::HashSet<&str> =
+            headers[..3].iter().map(String::as_str).collect();
+        assert_eq!(unique_first_three.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn html_to_entities_strips_unsafe_link_schemes_and_keeps_safe_schemes() {
+        let html = r#"<a href="javascript:alert(1)">js</a> <a href="data:text/html,hi">data</a> <a href="file:///C:/a">file</a> <a href="https://example.org/ok">ok</a> <a href="tg://resolve?domain=kyus">tg</a>"#;
+        let (plain, ents) = html_to_entities(html);
+        assert_eq!(plain, "js data file ok tg");
+        let urls: Vec<&str> = ents
+            .iter()
+            .filter(|e| e.kind == "textUrl")
+            .filter_map(|e| e.target.as_deref())
+            .collect();
+        assert_eq!(urls, vec!["https://example.org/ok", "tg://resolve?domain=kyus"]);
+    }
 }

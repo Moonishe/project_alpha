@@ -633,4 +633,77 @@ mod tests {
         let chosen_media = select_effective_route(main, Some(media), non_media_dc, true);
         assert_eq!(chosen_media.label(), "direct");
     }
+
+    #[tokio::test]
+    async fn loopback_bridge_enforces_socks5_auth_and_relays_direct_tcp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        let echo_srv = tokio::spawn(async move {
+            let (mut sock, _) = echo_listener.accept().await.unwrap();
+            let mut buf = [0u8; 12];
+            sock.read_exact(&mut buf).await.unwrap();
+            sock.write_all(&buf).await.unwrap();
+        });
+
+        let bridge = LoopbackBridge::new(ActiveRoute::Direct {
+            doh_provider: 0,
+            custom_doh_url: String::new(),
+            ip_strategy: 0,
+        });
+        let bridge_port = bridge.ensure_started().await.unwrap();
+        let (user, pass) = bridge.auth_credentials();
+
+        // 1. Wrong SOCKS5 credentials must be rejected (status != 0x00).
+        {
+            let mut c = TcpStream::connect(("127.0.0.1", bridge_port)).await.unwrap();
+            c.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+            let mut m = [0u8; 2];
+            c.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [0x05, 0x02]);
+            let mut auth = vec![0x01, 3];
+            auth.extend_from_slice(b"bad");
+            auth.push(4);
+            auth.extend_from_slice(b"nope");
+            c.write_all(&auth).await.unwrap();
+            let mut r = [0u8; 2];
+            c.read_exact(&mut r).await.unwrap();
+            assert_eq!(r[0], 0x01);
+            assert_ne!(r[1], 0x00, "wrong SOCKS5 credentials must be rejected");
+        }
+
+        // 2. Valid credentials connect through bridge to echo server and relay payload.
+        {
+            let mut c = TcpStream::connect(("127.0.0.1", bridge_port)).await.unwrap();
+            c.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+            let mut m = [0u8; 2];
+            c.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [0x05, 0x02]);
+
+            let mut auth = vec![0x01, user.len() as u8];
+            auth.extend_from_slice(user.as_bytes());
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass.as_bytes());
+            c.write_all(&auth).await.unwrap();
+            let mut ar = [0u8; 2];
+            c.read_exact(&mut ar).await.unwrap();
+            assert_eq!(ar, [0x01, 0x00]);
+
+            // CONNECT 127.0.0.1:echo_port
+            let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+            req.extend_from_slice(&echo_port.to_be_bytes());
+            c.write_all(&req).await.unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0x00);
+
+            c.write_all(b"hello-bridge").await.unwrap();
+            let mut echoed = [0u8; 12];
+            c.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(&echoed, b"hello-bridge");
+        }
+
+        echo_srv.await.unwrap();
+    }
 }

@@ -543,4 +543,15 @@ mod tests {
         settings.proxies[0].port = 1081;
         assert_ne!(route_signature(&route, vpn_bypassed, &settings), baseline);
     }
+
+    #[test]
+    fn unknown_media_route_mode_fails_closed() {
+        let mut s = AppSettings::default();
+        s.media_route_mode = "".into();
+        assert!(matches!(try_compute_media_route(&s, false), Ok(None)));
+        s.media_route_mode = "same".into();
+        assert!(matches!(try_compute_media_route(&s, false), Ok(None)));
+        s.media_route_mode = "bogus_unknown_mode".into();
+        assert!(try_compute_media_route(&s, false).is_err());
+    }
 }

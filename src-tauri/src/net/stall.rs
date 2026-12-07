@@ -214,4 +214,33 @@ mod tests {
         w.record_up(64, t0 + Duration::from_secs(18));
         assert!(!w.is_stalled(t0 + Duration::from_secs(30)));
     }
+
+    #[tokio::test]
+    async fn relay_with_stall_guard_forwards_bidirectional_bytes_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client_end, bridge_a) = tokio::io::duplex(1024);
+        let (bridge_b, mut upstream_end) = tokio::io::duplex(1024);
+
+        let relay = tokio::spawn(async move {
+            relay_with_stall_guard(bridge_a, bridge_b, "test", "loopback").await
+        });
+
+        let upstream = tokio::spawn(async move {
+            let mut buf = [0u8; 9];
+            upstream_end.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping-data");
+            upstream_end.write_all(b"pong-reply").await.unwrap();
+            upstream_end.shutdown().await.unwrap();
+        });
+
+        client_end.write_all(b"ping-data").await.unwrap();
+        client_end.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        client_end.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"pong-reply");
+
+        upstream.await.unwrap();
+        let _ = relay.await.unwrap();
+    }
 }

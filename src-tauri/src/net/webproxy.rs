@@ -587,4 +587,21 @@ mod tests {
         assert_eq!(format_http_host(bare, 8443), "[2001:4860:4860::8888]:8443");
         assert_eq!(format_base_url("[2001:4860:4860::8888]", 443), "https://[2001:4860:4860::8888]");
     }
+
+    #[test]
+    fn decode_frames_preserves_stream_id_and_rejects_oversized_frame_header() {
+        let mut buf = encode_frame(FRAME_DATA, STREAM_ID, b"ok");
+        buf.extend_from_slice(&encode_frame(FRAME_DATA, STREAM_ID + 99, b"wrong-sid"));
+        let frames = decode_frames(&mut buf).unwrap();
+        assert!(buf.is_empty());
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], (FRAME_DATA, STREAM_ID, b"ok".to_vec()));
+        assert_eq!(frames[1], (FRAME_DATA, STREAM_ID + 99, b"wrong-sid".to_vec()));
+
+        // Oversized payload header must fail immediately without buffering gigabytes.
+        let mut bad = vec![FRAME_DATA];
+        bad.extend_from_slice(&STREAM_ID.to_be_bytes());
+        bad.extend_from_slice(&((MAX_FRAME_PAYLOAD as u32) + 1).to_be_bytes());
+        assert!(decode_frames(&mut bad).is_err());
+    }
 }

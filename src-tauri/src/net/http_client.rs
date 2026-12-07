@@ -305,4 +305,82 @@ mod tests {
         assert_eq!(has_active_http_proxy(&settings).unwrap(), false);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn loopback_pinned_client_routes_to_pinned_addr_and_never_follows_redirects() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Second loopback listener as a safe redirect target (never touches real metadata IPs).
+        let forbidden_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let forbidden_port = forbidden_listener.local_addr().unwrap().port();
+        let forbidden_hits = Arc::new(AtomicUsize::new(0));
+        let forbidden_hits_srv = Arc::clone(&forbidden_hits);
+        let forbidden_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = forbidden_listener.accept().await {
+                forbidden_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 512];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "EOF before end of HTTP headers");
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                let req = std::str::from_utf8(&req_buf).unwrap_or("");
+                if req.starts_with("GET /redirect ") {
+                    let resp = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{forbidden_port}/secret\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("kyus-http-loopback-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+
+        let url_redirect = format!("http://pinned.example.test:{}/redirect", addr.port());
+        let client = client_for_url_pinned(
+            &settings,
+            &url_redirect,
+            Duration::from_secs(3),
+            "pinned.example.test",
+            &[addr],
+        )
+        .await
+        .unwrap();
+        let r1 = client.get(&url_redirect).send().await.unwrap();
+        assert_eq!(r1.status().as_u16(), 307, "redirects must stay disabled to block SSRF");
+        assert_eq!(
+            forbidden_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target listener must never be contacted"
+        );
+
+        let url_ok = format!("http://pinned.example.test:{}/ok", addr.port());
+        let r2 = client.get(&url_ok).send().await.unwrap();
+        assert_eq!(r2.status().as_u16(), 200);
+        assert_eq!(r2.text().await.unwrap(), "ok");
+
+        server.await.unwrap();
+        forbidden_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
