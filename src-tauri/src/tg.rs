@@ -3716,28 +3716,42 @@ impl Accounts {
 
     pub async fn panic_wipe_hidden(&self) -> (Vec<String>, Vec<String>) {
         let (hidden_slots, safe_slot) = self.security.hidden_and_safe_slots();
-        let known = self.known_slots();
         let mut wiped = Vec::new();
         let mut failed_slots = Vec::new();
         for slot in &hidden_slots {
-            if !known.iter().any(|k| k == slot) {
-                let _ = self.settings.clear_account_privacy(slot);
+            // Check under `inner` whether the slot is already absent so a concurrent
+            // login cannot race between the check and clearing privacy/hidden metadata.
+            let already_absent = {
+                let inner = self.inner.lock().await;
+                if !inner.accounts.contains_key(slot)
+                    && !self.known_slots().iter().any(|k| k == slot)
+                {
+                    let _ = self.settings.clear_account_privacy(slot);
+                    let _ = self.security.remove_wiped_hidden_slots(&[slot.clone()]);
+                    true
+                } else {
+                    false
+                }
+            };
+            if already_absent {
                 wiped.push(slot.clone());
-            } else {
-                match self.logout_slot(slot).await {
-                    Ok(_) => {
-                        let _ = self.settings.clear_account_privacy(slot);
-                        wiped.push(slot.clone());
-                    }
-                    Err(err) => {
-                        tracing::error!("panic wipe failed for slot {slot}: {}", err.message);
-                        failed_slots.push(slot.clone());
-                    }
+                continue;
+            }
+            match self.logout_slot_checked(slot, true).await {
+                Ok((_, true)) => {
+                    wiped.push(slot.clone());
+                }
+                Ok((_, false)) => {
+                    tracing::error!(
+                        "panic wipe superseded or slot {slot} still exists; keeping hidden protection"
+                    );
+                    failed_slots.push(slot.clone());
+                }
+                Err(err) => {
+                    tracing::error!("panic wipe failed for slot {slot}: {}", err.message);
+                    failed_slots.push(slot.clone());
                 }
             }
-        }
-        if !wiped.is_empty() {
-            let _ = self.security.remove_wiped_hidden_slots(&wiped);
         }
         if let Some(safe) = safe_slot {
             if self.known_slots().iter().any(|k| k == &safe) {
@@ -3753,6 +3767,21 @@ impl Accounts {
     /// Coalesced logout coordinator for `slot`: concurrent calls for the same
     /// `(slot, generation)` share a single remote revoke + local erase.
     async fn logout_slot(&self, slot: &str) -> Result<UiState, UiError> {
+        self.logout_slot_checked(slot, false)
+            .await
+            .map(|(state, _)| state)
+    }
+
+    /// Returns `(next_state, actually_erased)`. `actually_erased` is `false` when
+    /// `slot` was recycled into a newer incarnation while remote revocation ran.
+    /// When `clear_hidden_on_erase` is true, privacy settings and hidden-slot
+    /// protection are cleared atomically while still holding `self.inner`, so a
+    /// concurrent login reusing `slot` cannot have its metadata wiped.
+    async fn logout_slot_checked(
+        &self,
+        slot: &str,
+        clear_hidden_on_erase: bool,
+    ) -> Result<(UiState, bool), UiError> {
         loop {
             let (expected_gen, role) = {
                 let _inner = self.inner.lock().await;
@@ -3786,7 +3815,18 @@ impl Accounts {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .clone();
                     match result {
-                        Some(Ok(())) => return self.state().await,
+                        Some(Ok(())) => {
+                            let mut inner = self.inner.lock().await;
+                            let erased = !inner.accounts.contains_key(slot)
+                                && !self.known_slots().iter().any(|k| k == slot);
+                            if erased && clear_hidden_on_erase {
+                                let _ = self.settings.clear_account_privacy(slot);
+                                let _ = self
+                                    .security
+                                    .remove_wiped_hidden_slots(&[slot.to_string()]);
+                            }
+                            return Ok((self.state_locked(&mut inner).await?, erased));
+                        }
                         Some(Err(err)) => return Err(err),
                         None => continue,
                     }
@@ -3806,7 +3846,7 @@ impl Accounts {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Ok(()));
                         drop(guard);
-                        return self.state_locked(&mut inner).await;
+                        return Ok((self.state_locked(&mut inner).await?, false));
                     }
                     let res = self.logout_locked(&mut inner, slot).await;
                     *outcome
@@ -3814,7 +3854,13 @@ impl Accounts {
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(res.clone());
                     drop(guard);
                     res?;
-                    return self.state_locked(&mut inner).await;
+                    if clear_hidden_on_erase {
+                        let _ = self.settings.clear_account_privacy(slot);
+                        let _ = self
+                            .security
+                            .remove_wiped_hidden_slots(&[slot.to_string()]);
+                    }
+                    return Ok((self.state_locked(&mut inner).await?, true));
                 }
             }
         }

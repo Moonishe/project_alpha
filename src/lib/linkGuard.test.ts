@@ -356,4 +356,35 @@ describe("isPrivateOrLocalHost and parseDomainListSnapshot", () => {
       ),
     ).toThrow();
   });
+
+  it("distinguishes multi-label ccTLDs, enforces exact allowlist boundaries, and scans trailing parens linearly", () => {
+    expect(registrableDomain("bank.com.co")).toBe("bank.com.co");
+    expect(registrableDomain("evil.com.co")).toBe("evil.com.co");
+    expect(
+      assessWebLink(
+        { href: "https://evil.com.co/login", label: "https://bank.com.co" },
+        { mode: "strict", allowlist: ["bank.com.co"] },
+      ).kind,
+    ).toBe("confirm");
+    expect(
+      assessWebLink(
+        { href: "https://sub.bank.com.co/login" },
+        { mode: "strict", listedDomains: new Set(["bank.com.co"]), allowlist: ["bank.com.co"] },
+      ).kind,
+    ).toBe("allow");
+    // Allowlisting a subdomain must NOT silently allow the parent or sibling domains.
+    expect(
+      assessWebLink(
+        { href: "https://other.example.com/phish" },
+        { mode: "strict", listedDomains: new Set(["other.example.com"]), allowlist: ["sub.example.com"] },
+      ).kind,
+    ).toBe("confirm");
+
+    const cleaner = parseFilter("||example.com^$removeparam=utm_source");
+    const text = `https://example.com/a?utm_source=1${")".repeat(20_000)}`;
+    const t0 = performance.now();
+    const cleaned = cleanTextWithEntities(text, [], (u) => cleaner.clean(u));
+    expect(performance.now() - t0).toBeLessThan(250);
+    expect(cleaned.text).toBe(`https://example.com/a${")".repeat(20_000)}`);
+  });
 });

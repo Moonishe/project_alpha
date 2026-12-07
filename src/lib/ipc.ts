@@ -110,7 +110,12 @@ export function startAccountJob(slot = currentAccountSlot): AccountJob {
 
 /** Whether a job may still apply results to the currently visible account. */
 export function accountJobIsCurrent(job: AccountJob): boolean {
-  return job.slot === currentAccountSlot && job.epoch === accountEpoch;
+  return (
+    !slotInvalidated &&
+    currentAccountSlot !== "" &&
+    job.slot === currentAccountSlot &&
+    job.epoch === accountEpoch
+  );
 }
 
 /** Returns the currently active account slot (empty string if none yet). */
@@ -1250,12 +1255,17 @@ export type SavedGifItem = {
   height: number;
 };
 
+const PICKER_THUMB_LIMIT = 256;
 const pickerThumbUrls = new Map<string, Promise<string | null>>();
 
 export function pickerMediaThumbUrl(docId: string, slot = currentAccountSlot): Promise<string | null> {
   const key = `${slot}:${docId}`;
   const cached = pickerThumbUrls.get(key);
-  if (cached) return cached;
+  if (cached) {
+    pickerThumbUrls.delete(key);
+    pickerThumbUrls.set(key, cached);
+    return cached;
+  }
   const req = invoke<string | null>("picker_media_thumb", { slot, docId })
     .then((path) => {
       if (!path) {
@@ -1269,6 +1279,11 @@ export function pickerMediaThumbUrl(docId: string, slot = currentAccountSlot): P
       return null;
     });
   pickerThumbUrls.set(key, req);
+  while (pickerThumbUrls.size > PICKER_THUMB_LIMIT) {
+    const oldest = pickerThumbUrls.keys().next().value;
+    if (oldest === undefined) break;
+    pickerThumbUrls.delete(oldest);
+  }
   return req;
 }
 
@@ -2346,8 +2361,11 @@ function invalidateCachedMessageUrls(peerId: number, messageId: number, slot: st
       );
     }
   }
-  inFlightFiles.delete(`${slot}:f:${peerId}:${messageId}`);
-  fileProgress.delete(`${slot}:f:${peerId}:${messageId}`);
+  const baseFlightKey = `${slot}:f:${peerId}:${messageId}`;
+  for (const fk of [baseFlightKey, `${baseFlightKey}:auto`]) {
+    inFlightFiles.delete(fk);
+    fileProgress.delete(fk);
+  }
 }
 
 /** Invalidates a single avatar URL and any cached sized blob for it (used for controlled img retry). */

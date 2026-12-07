@@ -16,7 +16,13 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
 }));
 
-import { avatarUrl, forgetMediaUrls, messageFileUrl, pickerMediaThumbUrl } from "./ipc";
+import {
+  avatarUrl,
+  forgetMediaUrls,
+  invalidateEvictedMessageMedia,
+  messageFileUrl,
+  pickerMediaThumbUrl,
+} from "./ipc";
 import {
   beginMessageCacheEviction,
   clearEvictedMediaCache,
@@ -116,5 +122,21 @@ describe("media cache generations", () => {
     expect(messageCacheState("slot-a", 10, 100)).toBeNull();
     expect(messageCacheState("slot-b", 20, 200)).toBe("evicted");
     clearEvictedMediaCache();
+  });
+
+  it("invalidateEvictedMessageMedia prevents an in-flight auto download from repopulating imageUrls", async () => {
+    const autoDeferred = deferred<string>();
+    tauri.invoke
+      .mockImplementationOnce(() => autoDeferred.promise)
+      .mockResolvedValueOnce("fresh-manual.mp4");
+
+    const autoReq = messageFileUrl(7, 42, undefined, "111", true);
+    invalidateEvictedMessageMedia(7, 42, "111");
+    autoDeferred.resolve("stale-auto.mp4");
+    await expect(autoReq).resolves.toBe("stale-auto.mp4");
+
+    // Because `:auto` flight was invalidated, a subsequent manual request must fetch fresh media.
+    await expect(messageFileUrl(7, 42, undefined, "111", false)).resolves.toBe("fresh-manual.mp4");
+    expect(tauri.invoke).toHaveBeenCalledTimes(2);
   });
 });

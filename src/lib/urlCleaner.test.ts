@@ -358,4 +358,32 @@ describe("Main tracking filter reset", () => {
   it("guards resetFilter against a click that lands while the refresh is busy", () => {
     expect(mainSource).toMatch(/function resetFilter\(\)\s*\{\s*if \(filterBusy\)\s+return;/);
   });
+
+  it("anchors host+path rules and handles adversarial globs and trailing parens in linear time", () => {
+    const pathCleaner = parseFilter("||example.com/checkout$removeparam=token");
+    expect(pathCleaner.clean("https://example.com/checkout?token=1&keep=2")).toBe(
+      "https://example.com/checkout?keep=2",
+    );
+    expect(pathCleaner.clean("https://example.com/other/checkout?token=1&keep=2")).toBe(
+      "https://example.com/other/checkout?token=1&keep=2",
+    );
+
+    const evilGlob = parseFilter("||example.com/*a*a*a*a*a*a*a*a*a*b$removeparam=utm_source");
+    const longUrl = `https://example.com/${"a".repeat(2000)}c?utm_source=x`;
+    const t0 = performance.now();
+    expect(evilGlob.clean(longUrl)).toBe(longUrl);
+    expect(performance.now() - t0).toBeLessThan(250);
+
+    // Long repeated literal after `*` must also stay linear (no O(k^2) fallback rescan).
+    const longLiteralGlob = parseFilter(`||example.com/*${"a".repeat(2000)}b$removeparam=utm_source`);
+    const longLiteralUrl = `https://example.com/${"a".repeat(4000)}c?utm_source=x`;
+    const tLit = performance.now();
+    expect(longLiteralGlob.clean(longLiteralUrl)).toBe(longLiteralUrl);
+    expect(performance.now() - tLit).toBeLessThan(250);
+
+    const trailingParens = `https://example.com/path${")".repeat(20_000)}`;
+    const t1 = performance.now();
+    expect(cleanTextUrls(trailingParens, (u) => pathCleaner.clean(u))).toBe(trailingParens);
+    expect(performance.now() - t1).toBeLessThan(250);
+  });
 });

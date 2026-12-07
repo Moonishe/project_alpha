@@ -643,15 +643,23 @@ pub(crate) async fn delete_chat_with_outbox(
 pub async fn set_typing(tg: &Telegram, slot: Option<&str>, peer_id: i64, topic_id: Option<i32>) -> Result<(), UiError> {
     crate::forum::validate_optional_topic(peer_id, topic_id)?;
     let handles = handles_for_action(tg, slot).await?;
-    // The exception lookup only matters when ghost typing is on; the
-    // default path must not pay a DB read on every typing call.
-    if tg.settings.privacy_for(&handles.slot).ghost_typing {
-        let exception = with_db(&handles.db, |conn| cache::ghost_typing_exception(conn, peer_id))?;
-        if !exception {
-            return Ok(());
+    let ghost_blocked = |handles: &crate::tg::Handles| -> Result<bool, UiError> {
+        if tg.settings.privacy_for(&handles.slot).ghost_typing {
+            let exception = with_db(&handles.db, |conn| cache::ghost_typing_exception(conn, peer_id))?;
+            Ok(!exception)
+        } else {
+            Ok(false)
         }
+    };
+    // Early gate avoids peer resolution when Ghost Mode is already active.
+    if ghost_blocked(&handles)? {
+        return Ok(());
     }
     let peer = resolve_peer(&handles, peer_id).await?;
+    // Re-check immediately before invoking SetTyping in case Ghost Mode was toggled during peer resolution.
+    if ghost_blocked(&handles)? {
+        return Ok(());
+    }
     let request = tl::functions::messages::SetTyping {
         peer: (&peer).into(),
         top_msg_id: topic_id,
@@ -1065,6 +1073,38 @@ pub(crate) fn refresh_deleted_dialog_preview(
 
 /// Deletes messages, for everyone or only for the user. In channels and
 /// supergroups deletion is always for everyone.
+/// Returns `Ok(true)` if any non-channel message ID in `ids` is known in local cache
+/// to belong to a different non-channel chat (`messages.DeleteMessages` is account-wide).
+fn has_cross_chat_non_channel_id(
+    conn: &rusqlite::Connection,
+    expected_peer_id: i64,
+    ids: &[i32],
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.peer_id
+         FROM messages m
+         LEFT JOIN dialogs d ON d.peer_id = m.peer_id
+         WHERE m.id = ?1
+           AND m.peer_id != ?2
+           AND COALESCE(d.kind, '') != 'channel'
+           AND m.peer_id > -1000000000000
+         LIMIT 1",
+    )?;
+    for &id in ids {
+        let foreign: Option<i64> = stmt
+            .query_row(rusqlite::params![id, expected_peer_id], |r| r.get(0))
+            .optional()?;
+        if foreign.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub async fn delete_messages(
     tg: &Telegram,
     slot: Option<&str>,
@@ -1075,6 +1115,14 @@ pub async fn delete_messages(
 ) -> Result<(), UiError> {
     let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
+    if peer.id.kind() != PeerKind::Channel
+        && with_db(&handles.db, |conn| has_cross_chat_non_channel_id(conn, peer_id, ids))?
+    {
+        return Err(UiError::new(
+            "INVALID_MESSAGE_PEER",
+            "message does not belong to this chat",
+        ));
+    }
     let snapshot = tg.settings.get();
     let slot_privacy = tg.settings.privacy_for(&handles.slot);
     if snapshot.shred_before_delete
@@ -5469,5 +5517,26 @@ mod tests {
             "STAGING_OFFSET"
         );
         super::discard_staged(&slot, token);
+    }
+
+    #[test]
+    fn reject_cross_chat_non_channel_ids_blocks_foreign_user_message_and_allows_same_chat() {
+        let db = crate::store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO messages (peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited, image_w, image_h, file_name, file_size, playable, reactions, entities, duration, ephemeral, deleted)
+             VALUES (100, 42, 100, 'Alice', 10, 'mine', 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited, image_w, image_h, file_name, file_size, playable, reactions, entities, duration, ephemeral, deleted)
+             VALUES (200, 99, 200, 'Bob', 20, 'other', 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+
+        assert!(!super::has_cross_chat_non_channel_id(&conn, 100, &[42, 777]).unwrap());
+        assert!(super::has_cross_chat_non_channel_id(&conn, 100, &[42, 99]).unwrap());
     }
 }

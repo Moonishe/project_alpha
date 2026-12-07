@@ -37,7 +37,7 @@ type ParamMatcher =
 
 type UrlMatcher =
   | { kind: "any" }
-  | { kind: "host"; host: string; hostRegex: RegExp | null; pathRegex: RegExp | null }
+  | { kind: "host"; host: string; hostRegex: RegExp | null; pathGlob: string | null }
   | { kind: "fullRegex"; regex: RegExp };
 
 interface AdGuardRule {
@@ -299,23 +299,101 @@ function buildHostRegex(host: string): RegExp {
   return new RegExp(out + "$");
 }
 
-function wildcardToRegex(glob: string): RegExp {
-  let out = "";
-  let prevStar = false;
-  for (const c of glob) {
-    if (c === "*") {
-      // Collapse runs of `*` to one .* — `**` would otherwise emit adjacent
-      // unbounded quantifiers (.*.*), a polynomial backtracking shape.
-      if (!prevStar) out += ".*";
-      prevStar = true;
+function isAdGuardSeparator(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  const isAlphaNum =
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+  return !(isAlphaNum || ch === "." || ch === "_" || ch === "%" || ch === "~" || ch === "-");
+}
+
+const MAX_GLOB_SEP_STEPS = 4096;
+
+/** Match a `*`-free AdGuard segment (literals + `^` separators) anchored at `start`.
+ * Returns the ending input index on match, or `-1` on mismatch. */
+function matchSegmentAt(seg: string, input: string, start: number): number {
+  let si = start;
+  for (let pi = 0; pi < seg.length; pi++) {
+    const pc = seg[pi];
+    if (pc === "^") {
+      if (si === input.length) continue;
+      if (!isAdGuardSeparator(input[si])) return -1;
+      si++;
     } else {
-      if (c === "^") out += "(?:[^A-Za-z0-9._%~-]|$)";
-      else if (WILDCARD_META.has(c)) out += "\\" + c;
-      else out += c;
-      prevStar = false;
+      if (si >= input.length || input[si] !== pc) return -1;
+      si++;
     }
   }
-  return new RegExp(out);
+  return si;
+}
+
+/** Find the earliest occurrence of a `*`-free segment at or after `from`.
+ * Uses native linear-time `indexOf` for literal segments (and longest literal anchor
+ * when `^` is present), with an explicit work cap for degenerate all-`^` patterns. */
+function findSegment(seg: string, input: string, from: number): number {
+  if (seg === "") return from;
+  if (!seg.includes("^")) {
+    const idx = input.indexOf(seg, from);
+    return idx === -1 ? -1 : idx + seg.length;
+  }
+
+  // Pick the longest literal sub-run inside `seg` as a fast `indexOf` anchor.
+  let bestLit = "";
+  let bestOffset = 0;
+  let runStart = 0;
+  for (let i = 0; i <= seg.length; i++) {
+    if (i === seg.length || seg[i] === "^") {
+      const len = i - runStart;
+      if (len > bestLit.length) {
+        bestLit = seg.slice(runStart, i);
+        bestOffset = runStart;
+      }
+      runStart = i + 1;
+    }
+  }
+
+  let steps = 0;
+  if (bestLit.length > 0) {
+    let searchFrom = from + bestOffset;
+    while (searchFrom <= input.length) {
+      if (++steps > MAX_GLOB_SEP_STEPS) return -1;
+      const hit = input.indexOf(bestLit, searchFrom);
+      if (hit === -1) return -1;
+      const cand = hit - bestOffset;
+      if (cand >= from) {
+        const end = matchSegmentAt(seg, input, cand);
+        if (end !== -1) return end;
+      }
+      searchFrom = hit + 1;
+    }
+    return -1;
+  }
+
+  // Segment consists solely of `^` separators.
+  for (let cand = from; cand <= input.length; cand++) {
+    if (++steps > MAX_GLOB_SEP_STEPS) return -1;
+    const end = matchSegmentAt(seg, input, cand);
+    if (end !== -1) return end;
+  }
+  return -1;
+}
+
+/**
+ * Anchored, bounded-work AdGuard path glob matcher (`*` and `^`).
+ * Anchors at index 0 of `pathAndQuery` (after authority) and supports trailing prefix match
+ * so `||example.com/checkout` matches `/checkout?a=1` but NOT `/other/checkout?a=1`,
+ * while both `*a*a*a*a*b` and `/*aaaa...b` run in linear time without backtracking.
+ */
+function matchPathGlob(glob: string, input: string): boolean {
+  const segments = glob.split("*");
+  let pos = matchSegmentAt(segments[0], input, 0);
+  if (pos === -1) return false;
+  for (let i = 1; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg === "") continue;
+    pos = findSegment(seg, input, pos);
+    if (pos === -1) return false;
+  }
+  return true;
 }
 
 function parseUrlPattern(pattern: string): UrlMatcher | null {
@@ -343,7 +421,7 @@ function parseUrlPattern(pattern: string): UrlMatcher | null {
     kind: "host",
     host: host.toLowerCase(),
     hostRegex: host.includes("*") ? buildHostRegex(host) : null,
-    pathRegex: rest === "" ? null : wildcardToRegex(rest),
+    pathGlob: rest === "" ? null : rest,
   };
 }
 
@@ -539,7 +617,7 @@ function ruleMatchesUrl(rule: AdGuardRule, host: string, pathAndQuery: string, f
     case "host": {
       // Kotlin Regex.matches is a full match; the built host regex is anchored.
       const hostOk = m.hostRegex ? m.hostRegex.test(host) : hostMatches(host, m.host);
-      return hostOk && (m.pathRegex === null || m.pathRegex.test(pathAndQuery));
+      return hostOk && (m.pathGlob === null || matchPathGlob(m.pathGlob, pathAndQuery));
     }
   }
 }
@@ -721,17 +799,20 @@ async function readBoundedResponseText(
  * punctuation when the URL has no opening one — wiki-style links). */
 export function cleanTextUrls(text: string, clean: (url: string) => string): string {
   return text.replace(/https?:\/\/[^\s<>"']+/g, (match) => {
+    // O(N) single-pass parenthesis balance so pathological trailing `)))...` cannot stall the UI.
+    let balance = 0;
+    for (let i = 0; i < match.length; i++) {
+      const ch = match[i];
+      if (ch === "(") balance++;
+      else if (ch === ")") balance--;
+    }
     let end = match.length;
     while (end > 0 && ".,;:!?)".includes(match[end - 1])) {
       if (match[end - 1] === ")") {
-        let balance = 0;
-        for (const char of match.slice(0, end)) {
-          if (char === "(") balance++;
-          else if (char === ")") balance--;
-        }
         // Balanced nested parentheses belong to the URL; only an unmatched
         // final closer is sentence punctuation.
         if (balance >= 0) break;
+        balance++;
       }
       end--;
     }

@@ -132,4 +132,16 @@ describe("Zalgo 2.0 stripZalgo & sanitizeTextWithEntities", () => {
     }
     expect(sanitizeDisplayLabel("𒐫𒐫")).toBe("□□");
   });
+
+  it("caps supplementary-plane combining mark floods (e.g. U+1E000 Glagolitic combining letters)", () => {
+    const supMark = String.fromCodePoint(0x1e000);
+    const flood = `A${supMark.repeat(8)}B`;
+    const stripped = stripZalgo(flood);
+    expect(stripped).toBe(`A${supMark.repeat(2)}B`);
+
+    const entities = [{ kind: "bold", offset: flood.length - 1, length: 1 }];
+    const res = sanitizeTextWithEntities(flood, entities);
+    expect(res.text).toBe(`A${supMark.repeat(2)}B`);
+    expect(res.entities).toEqual([{ kind: "bold", offset: res.text.length - 1, length: 1 }]);
+  });
 });

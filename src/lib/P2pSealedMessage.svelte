@@ -51,8 +51,11 @@
   );
 
   let envGen = 0;
+  let alive = true;
 
   $effect(() => {
+    void slot;
+    void peerId;
     void envelope;
     envGen += 1;
     busy = false;
@@ -87,6 +90,8 @@
   });
 
   onDestroy(() => {
+    alive = false;
+    envGen += 1;
     if (tickTimer !== null) {
       clearInterval(tickTimer);
       tickTimer = null;
@@ -106,25 +111,28 @@
   async function handleAcceptKey() {
     if (envelope.kind !== "key" || busy) return;
     const gen = envGen;
+    const reqSlot = slot;
+    const reqPeerId = peerId;
+    const reqPubKey = envelope.pubKey;
     busy = true;
     errMsg = "";
     try {
-      const { replyOffer } = await acceptKeyOffer(slot, peerId, envelope.pubKey);
-      if (gen !== envGen) return;
+      const { replyOffer } = await acceptKeyOffer(reqSlot, reqPeerId, reqPubKey);
+      if (!alive || gen !== envGen) return;
       if (replyOffer && onreplykey) {
         pendingReplyRetry = true;
         await onreplykey(replyOffer);
-        if (gen !== envGen) return;
-        markKeyOfferReplySent(slot, peerId, envelope.pubKey);
+        if (!alive || gen !== envGen) return;
+        markKeyOfferReplySent(reqSlot, reqPeerId, reqPubKey);
         pendingReplyRetry = false;
       } else if (!replyOffer) {
         pendingReplyRetry = false;
       }
       keyAccepted = true;
     } catch (err) {
-      if (gen === envGen) errMsg = describeError(err);
+      if (alive && gen === envGen) errMsg = describeError(err);
     } finally {
-      if (gen === envGen) busy = false;
+      if (alive && gen === envGen) busy = false;
     }
   }
 
@@ -139,11 +147,11 @@
     errMsg = "";
     try {
       const decrypted = await decryptInvisibleInk(slot, peerId, envelope);
-      if (gen === envGen) revealedText = decrypted;
+      if (alive && gen === envGen) revealedText = decrypted;
     } catch (err) {
-      if (gen === envGen) errMsg = describeError(err);
+      if (alive && gen === envGen) errMsg = describeError(err);
     } finally {
-      if (gen === envGen) busy = false;
+      if (alive && gen === envGen) busy = false;
     }
   }
 
@@ -158,14 +166,14 @@
     errMsg = "";
     try {
       const res = await decryptTimeCapsule(slot, peerId, envelope, Date.now());
-      if (gen !== envGen) return;
+      if (!alive || gen !== envGen) return;
       if (res.locked) {
         nowMs = Date.now();
       } else {
         revealedText = res.text;
       }
     } catch (err) {
-      if (gen === envGen) errMsg = describeError(err);
+      if (alive && gen === envGen) errMsg = describeError(err);
     } finally {
       if (gen === envGen) busy = false;
     }
