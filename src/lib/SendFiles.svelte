@@ -798,6 +798,11 @@
       encoding = true;
       try {
         await Promise.resolve(onsend(orderedFiles, caption, false));
+      } catch (err) {
+        console.warn("SendFiles send failed:", err);
+        if (!unmounted) {
+          encodeFallbackWarning = "Не удалось отправить файлы.";
+        }
       } finally {
         encoding = false;
       }

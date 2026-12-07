@@ -515,8 +515,7 @@ pub fn emit_session(app: &tauri::AppHandle, session: &RoundWindowSession) -> Res
         .map_err(|e| UiError::new("ROUND_WINDOW_EMIT_FAILED", e.to_string()))
 }
 
-/// Relays playback control commands from `"round-pip"` to `"main"`.
-pub fn emit_command(app: &tauri::AppHandle, command: &RoundWindowCommand) -> Result<(), UiError> {
+fn validate_round_command(command: &RoundWindowCommand) -> Result<(), UiError> {
     const ALLOWED: &[&str] = &[
         "ready", "play", "pause", "progress", "ended", "return", "close", "error", "seek", "rate",
         "mute", "unmute", "toggle",
@@ -529,6 +528,12 @@ pub fn emit_command(app: &tauri::AppHandle, command: &RoundWindowCommand) -> Res
             return Err(UiError::new("INVALID_ROUND_COMMAND", "non-finite command value"));
         }
     }
+    Ok(())
+}
+
+/// Relays playback control commands from `"round-pip"` to `"main"`.
+pub fn emit_command(app: &tauri::AppHandle, command: &RoundWindowCommand) -> Result<(), UiError> {
+    validate_round_command(command)?;
     app.emit_to("main", EVENT_ROUND_COMMAND, command)
         .map_err(|e| UiError::new("ROUND_WINDOW_EMIT_FAILED", e.to_string()))
 }
@@ -717,5 +722,80 @@ mod tests {
             clamp_to_work_area(6000, 3000, phys_size, secondary_phys),
             (1920 + 3840 - 440, 2160 - 440)
         );
+    }
+
+    #[test]
+    fn geometry_save_watermark_blocks_stale_write_after_failed_io_and_allows_newer_retry() {
+        let dir = std::env::temp_dir().join(format!("kyus-round-watermark-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let state = RoundWindowState::new(dir.clone());
+        state.set_geometry(Some(10), Some(20), 100);
+
+        state.set_geometry_in_memory(Some(111), Some(222), 110);
+        let stale_rev1 = state.geometry_save();
+
+        state.set_geometry_in_memory(Some(333), Some(444), 125);
+        let mut failing_rev2 = state.geometry_save();
+        // Force I/O failure on rev2 by pointing at a non-writable directory path.
+        let blocker = dir.join("blocked-file");
+        fs::create_dir_all(&blocker).unwrap();
+        failing_rev2.path = blocker.clone();
+        failing_rev2.write();
+        assert!(blocker.is_dir(), "simulated failing save must leave directory intact");
+        let after_failed_rev2 = RoundWindowState::new(dir.clone()).geometry();
+        assert_eq!(after_failed_rev2.x, Some(10));
+        assert_eq!(after_failed_rev2.y, Some(20));
+
+        // Now older rev1 runs out-of-order: must NOT overwrite disk with stale (111, 222).
+        stale_rev1.write();
+        let after_stale = RoundWindowState::new(dir.clone()).geometry();
+        assert_eq!(after_stale.x, Some(10));
+        assert_eq!(after_stale.y, Some(20));
+
+        // Subsequent fresh save (rev3 > rev2) must succeed and persist (333, 444).
+        let retry_rev3 = state.geometry_save();
+        retry_rev3.write();
+        let after_retry = RoundWindowState::new(dir.clone()).geometry();
+        assert_eq!(after_retry.x, Some(333));
+        assert_eq!(after_retry.y, Some(444));
+        assert_eq!(after_retry.scale, 125);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_round_command_enforces_allowlist_and_finite_values() {
+        assert!(validate_round_command(&RoundWindowCommand {
+            command: "seek".into(),
+            value: Some(12.5),
+        })
+        .is_ok());
+        assert!(validate_round_command(&RoundWindowCommand {
+            command: "ready".into(),
+            value: None,
+        })
+        .is_ok());
+        assert_eq!(
+            validate_round_command(&RoundWindowCommand {
+                command: "eval_arbitrary".into(),
+                value: None,
+            })
+            .unwrap_err()
+            .code,
+            "INVALID_ROUND_COMMAND"
+        );
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                validate_round_command(&RoundWindowCommand {
+                    command: "seek".into(),
+                    value: Some(bad),
+                })
+                .unwrap_err()
+                .code,
+                "INVALID_ROUND_COMMAND"
+            );
+        }
     }
 }
