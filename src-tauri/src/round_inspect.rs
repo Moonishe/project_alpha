@@ -101,15 +101,62 @@ fn read_up_to(file: &mut std::fs::File, max_bytes: usize) -> Result<Vec<u8>, Str
     Ok(buf)
 }
 
-fn inspect_file(path: &Path, cached_name: String) -> Result<RoundVideoReport, String> {
-    if path.to_string_lossy().starts_with(r"\\") || path.to_string_lossy().starts_with("//") {
+fn open_regular_no_follow(path: &Path) -> Result<std::fs::File, String> {
+    let raw = path.to_string_lossy();
+    if is_unc_or_device_path(&raw) {
         return Err("network/device paths are not allowed".to_owned());
     }
     let sym_meta = std::fs::symlink_metadata(path).map_err(|e| format!("metadata failed: {e}"))?;
     if !sym_meta.file_type().is_file() {
         return Err("symlinks and non-regular files are not allowed".to_owned());
     }
-    let mut file = std::fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    // Reject parent directory junctions/symlinks that resolve to UNC network shares.
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        let canon_str = canon.to_string_lossy();
+        if canon_str.starts_with(r"\\?\UNC\") || canon_str.starts_with("//") {
+            return Err("network/device paths are not allowed".to_owned());
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x20000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+
+    let file = opts.open(path).map_err(|e| format!("open failed: {e}"))?;
+    let opened_meta = file.metadata().map_err(|e| format!("metadata failed: {e}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if opened_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("symlinks and non-regular files are not allowed".to_owned());
+        }
+    }
+    if !opened_meta.file_type().is_file() {
+        return Err("symlinks and non-regular files are not allowed".to_owned());
+    }
+    Ok(file)
+}
+
+fn inspect_file(path: &Path, cached_name: String) -> Result<RoundVideoReport, String> {
+    let mut file = open_regular_no_follow(path)?;
     let file_size_u64 = file
         .metadata()
         .map_err(|e| format!("metadata failed: {e}"))?
