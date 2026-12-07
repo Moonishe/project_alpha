@@ -102,6 +102,13 @@ fn read_up_to(file: &mut std::fs::File, max_bytes: usize) -> Result<Vec<u8>, Str
 }
 
 fn inspect_file(path: &Path, cached_name: String) -> Result<RoundVideoReport, String> {
+    if path.to_string_lossy().starts_with(r"\\") || path.to_string_lossy().starts_with("//") {
+        return Err("network/device paths are not allowed".to_owned());
+    }
+    let sym_meta = std::fs::symlink_metadata(path).map_err(|e| format!("metadata failed: {e}"))?;
+    if !sym_meta.file_type().is_file() {
+        return Err("symlinks and non-regular files are not allowed".to_owned());
+    }
     let mut file = std::fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
     let file_size_u64 = file
         .metadata()
@@ -376,5 +383,31 @@ mod tests {
         let report = inspect_bytes(&head, &[], "spoof.mp4".into(), head.len() as i64);
         assert_eq!(report.major_brand, None);
         assert_ne!(report.platform, "iOS / Apple");
+    }
+
+    #[test]
+    fn rejects_unc_paths_and_truncated_or_oversized_ftyp_boxes() {
+        for unc in [r"\\192.0.2.1\share\round.mp4", "//192.0.2.1/share/round.mp4"] {
+            assert!(is_unc_or_device_path(unc));
+            let err = inspect_cached_file_sync(std::path::Path::new(unc), "round.mp4".into())
+                .unwrap_err();
+            assert_eq!(
+                err, "network/device paths are not allowed",
+                "UNC path must be rejected before fs open: {unc}"
+            );
+        }
+        assert!(!is_unc_or_device_path(r"C:\Users\local\round.mp4"));
+
+        // Truncated (<16 bytes) and oversized ftyp box (> head.len()) must never panic or report brand.
+        let truncated = b"\x00\x00\x00\x14ftypisom";
+        assert_eq!(
+            inspect_bytes(truncated, &[], "trunc.mp4".into(), truncated.len() as i64).major_brand,
+            None
+        );
+        let oversized = b"\x00\x00\x04\x00ftypisom\x00\x00\x00\x01isom";
+        assert_eq!(
+            inspect_bytes(oversized, &[], "over.mp4".into(), oversized.len() as i64).major_brand,
+            None
+        );
     }
 }

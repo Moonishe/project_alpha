@@ -560,4 +560,88 @@ mod tests {
         );
         assert_eq!(actual["blocks"][0]["content"][1]["button"]["data"], "AP8=");
     }
+
+    #[test]
+    fn filters_unsafe_url_schemes_caps_deep_nesting_and_validates_markdown_limits() {
+        // 1. TextUrl & URL button scheme filtering
+        let make_url = |url: &str, label: &str| {
+            tl::enums::RichText::TextUrl(Box::new(tl::types::TextUrl {
+                text: plain(label),
+                url: url.to_owned(),
+                webpage_id: 0,
+            }))
+        };
+        let make_btn = |url: &str, label: &str| {
+            tl::enums::RichText::TextButton(Box::new(tl::types::TextButton {
+                text: plain(label),
+                style: None,
+                r#type: tl::enums::InlineButtonType::Url(tl::types::InlineButtonTypeUrl {
+                    url: url.to_owned(),
+                }),
+            }))
+        };
+        let raw = tl::enums::RichMessage::Message(tl::types::RichMessage {
+            rtl: false,
+            part: false,
+            photos: vec![],
+            documents: vec![],
+            blocks: vec![tl::enums::PageBlock::Paragraph(
+                tl::types::PageBlockParagraph {
+                    text: tl::enums::RichText::TextConcat(tl::types::TextConcat {
+                        texts: vec![
+                            make_url("javascript:alert(1)", "badjs"),
+                            make_url("file:///C:/Windows/win.ini", "badfile"),
+                            make_url("https://safe.example/path", "goodhttps"),
+                            make_btn("javascript:alert(2)", "badbtn"),
+                            make_btn("https://btn.example/ok", "goodbtn"),
+                        ],
+                    }),
+                },
+            )],
+        });
+        let decoded = serde_json::to_value(decode(&raw)).unwrap();
+        let serialized = decoded.to_string();
+        assert!(!serialized.contains("javascript:"));
+        assert!(!serialized.contains("file:///"));
+        assert!(serialized.contains("https://safe.example/path"));
+        assert!(serialized.contains("https://btn.example/ok"));
+
+        // 2. Deep nesting (40 levels > MAX_DEPTH=12) truncates before reaching the leaf.
+        let mut deep = plain("leaf");
+        for _ in 0..40 {
+            deep = tl::enums::RichText::TextBold(Box::new(tl::types::TextBold { text: deep }));
+        }
+        let deep_msg = tl::enums::RichMessage::Message(tl::types::RichMessage {
+            rtl: false,
+            part: false,
+            photos: vec![],
+            documents: vec![],
+            blocks: vec![tl::enums::PageBlock::Paragraph(
+                tl::types::PageBlockParagraph { text: deep },
+            )],
+        });
+        let deep_out = decode(&deep_msg);
+        assert_eq!(deep_out.blocks.len(), 1);
+        assert!(
+            !serde_json::to_value(&deep_out)
+                .unwrap()
+                .to_string()
+                .contains("leaf"),
+            "nesting past MAX_DEPTH must truncate deep leaf nodes"
+        );
+
+        // 3. prepare_markdown enforces UTF-16 code-unit limits (non-BMP emoji = 2 UTF-16 units, 4 UTF-8 bytes).
+        assert_eq!(prepare_markdown("   ").unwrap_err().code, "MESSAGE_EMPTY");
+        let exact_utf16_limit = "🚀".repeat(MAX_TEXT / 2);
+        assert_eq!(exact_utf16_limit.encode_utf16().count(), MAX_TEXT);
+        assert!(exact_utf16_limit.len() > MAX_TEXT);
+        assert!(prepare_markdown(&exact_utf16_limit).is_ok());
+
+        let over_utf16_limit = format!("{exact_utf16_limit}a");
+        assert_eq!(over_utf16_limit.encode_utf16().count(), MAX_TEXT + 1);
+        assert_eq!(
+            prepare_markdown(&over_utf16_limit).unwrap_err().code,
+            "MESSAGE_TOO_LONG"
+        );
+    }
 }
