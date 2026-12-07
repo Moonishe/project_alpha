@@ -139,4 +139,15 @@ describe("plugin manifest parser & static security scanner", () => {
     expect(r2.valid).toBe(false);
     expect(r2.risk).toBe("high");
   });
+
+  it("enforces the 256 KiB source limit in UTF-8 bytes even when UTF-16 length is below 256k", () => {
+    // 140,000 Cyrillic chars = 140,000 UTF-16 code units (< 262,144), but 280,000 UTF-8 bytes (> 262,144).
+    const multibyte = `// @id utf8-heavy\nconst s = "${"Я".repeat(140_000)}";\nreturn {};`;
+    expect(multibyte.length).toBeLessThan(256 * 1024);
+    expect(new TextEncoder().encode(multibyte).byteLength).toBeGreaterThan(256 * 1024);
+
+    const rep = scanPluginSource(multibyte);
+    expect(rep.valid).toBe(false);
+    expect(rep.risk).toBe("high");
+  });
 });

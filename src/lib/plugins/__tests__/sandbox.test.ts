@@ -1,7 +1,76 @@
-import { describe, expect, it } from "vitest";
-import { buildWorkerScript, PluginSandboxHost } from "../sandbox";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildWorkerScript, isSandboxDisposedError, PluginSandboxHost } from "../sandbox";
+
+class FakeWorker {
+  static instances: FakeWorker[] = [];
+  readonly url: string;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  onerror: ((ev: ErrorEvent) => void) | null = null;
+  posted: Array<Record<string, unknown>> = [];
+  terminated = false;
+
+  constructor(url: string | URL) {
+    this.url = String(url);
+    FakeWorker.instances.push(this);
+  }
+
+  postMessage(data: Record<string, unknown>): void {
+    this.posted.push(data);
+  }
+
+  terminate(): void {
+    this.terminated = true;
+  }
+
+  emitMessage(data: Record<string, unknown>): void {
+    this.onmessage?.({ data } as MessageEvent);
+  }
+
+  emitError(message: string): void {
+    this.onerror?.({ message } as ErrorEvent);
+  }
+}
+
+function installFakeWorkerEnv() {
+  FakeWorker.instances = [];
+  const prevWorker = (globalThis as Record<string, unknown>).Worker;
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  let seq = 0;
+  const createdUrls: string[] = [];
+  const revokedUrls: string[] = [];
+
+  (globalThis as Record<string, unknown>).Worker = FakeWorker;
+  URL.createObjectURL = vi.fn(() => {
+    const u = `blob:test-worker-${++seq}`;
+    createdUrls.push(u);
+    return u;
+  });
+  URL.revokeObjectURL = vi.fn((u: string) => {
+    revokedUrls.push(u);
+  });
+
+  return {
+    createdUrls,
+    revokedUrls,
+    restore() {
+      if (prevWorker === undefined) {
+        delete (globalThis as Record<string, unknown>).Worker;
+      } else {
+        (globalThis as Record<string, unknown>).Worker = prevWorker;
+      }
+      URL.createObjectURL = prevCreate;
+      URL.revokeObjectURL = prevRevoke;
+    },
+  };
+}
 
 describe("PluginSandboxHost & isolated worker script", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
   it("builds a CSP-safe isolated worker script locking self and prototype globals", () => {
     const script = buildWorkerScript({
       id: "demo-plugin",
@@ -26,5 +95,181 @@ describe("PluginSandboxHost & isolated worker script", () => {
     expect(res).toEqual({ menus: [], errors: [] });
     expect(host.isWorkerAlive).toBe(false);
     host.dispose();
+  });
+
+  it("enforces host-side menu caps (inspect <=64, accept <=32), binds pluginId, and requires menus permission", async () => {
+    const env = installFakeWorkerEnv();
+    const host = new PluginSandboxHost();
+    try {
+      const syncPromise = host.syncPlugins([
+        {
+          id: "menu-plug",
+          source: "return {};",
+          grantedPermissions: ["ui", "menus"],
+          settings: {},
+        },
+        {
+          id: "no-menu-perm",
+          source: "return {};",
+          grantedPermissions: ["ui"],
+          settings: {},
+        },
+      ]);
+
+      await Promise.resolve();
+      expect(FakeWorker.instances).toHaveLength(2);
+      const [wMenu, wNoPerm] = FakeWorker.instances;
+      const reqMenu = wMenu.posted[0].reqId as number;
+      const reqNoPerm = wNoPerm.posted[0].reqId as number;
+
+      // Return 80 menus: first 5 invalid, next 75 valid with spoofed pluginId and oversized fields.
+      const noisyMenus = [
+        null,
+        { id: "", label: "empty-id" },
+        { id: "missing-label" },
+        { id: "a", label: "" },
+        "not-an-object",
+        ...Array.from({ length: 75 }, (_, i) => ({
+          pluginId: "victim-plugin",
+          id: `m-${i}-${"x".repeat(80)}`,
+          label: `L-${i}-${"y".repeat(80)}`,
+          location: i === 0 ? "drawer" : i === 1 ? "chat_header" : "evil_loc",
+          icon: "z".repeat(60),
+          danger: i === 0,
+        })),
+      ];
+      wMenu.emitMessage({ reqId: reqMenu, ok: true, result: { menus: noisyMenus, error: null } });
+      wNoPerm.emitMessage({
+        reqId: reqNoPerm,
+        ok: true,
+        result: { menus: [{ pluginId: "no-menu-perm", id: "sneaky", label: "Sneaky" }], error: null },
+      });
+
+      const res = await syncPromise;
+      expect(res.errors).toEqual([]);
+      expect(res.menus).toHaveLength(32);
+      for (const m of res.menus) {
+        expect(m.pluginId).toBe("menu-plug");
+        expect(m.id.length).toBeLessThanOrEqual(64);
+        expect(m.label.length).toBeLessThanOrEqual(64);
+        expect((m.icon ?? "").length).toBeLessThanOrEqual(32);
+      }
+      expect(res.menus[0].location).toBe("drawer");
+      expect(res.menus[1].location).toBe("chat_header");
+      expect(res.menus[2].location).toBe("message");
+      // Plugin without "menus" grant must have 0 menus accepted.
+      expect(res.menus.some((m) => m.pluginId === "no-menu-perm")).toBe(false);
+
+      // Separate check proving the 64-entry inspection cap: 64 invalid entries followed by valid entries -> 0 accepted.
+      const capHost = new PluginSandboxHost();
+      try {
+        const capSync = capHost.syncPlugins([
+          { id: "cap-plug", source: "return {};", grantedPermissions: ["ui", "menus"], settings: {} },
+        ]);
+        await Promise.resolve();
+        const wCap = FakeWorker.instances[FakeWorker.instances.length - 1];
+        const pastCapMenus = [
+          ...Array.from({ length: 64 }, () => null),
+          { pluginId: "cap-plug", id: "past-64-a", label: "Past 64 A" },
+          { pluginId: "cap-plug", id: "past-64-b", label: "Past 64 B" },
+        ];
+        wCap.emitMessage({
+          reqId: wCap.posted[0].reqId as number,
+          ok: true,
+          result: { menus: pastCapMenus, error: null },
+        });
+        const capRes = await capSync;
+        expect(capRes.menus).toEqual([]);
+      } finally {
+        capHost.dispose();
+      }
+    } finally {
+      host.dispose();
+      env.restore();
+    }
+  });
+
+  it("ignores repeated started messages (startedOnce), terminates hung worker, and preserves healthy sibling", async () => {
+    vi.useFakeTimers();
+    const env = installFakeWorkerEnv();
+    const strikes: Array<{ id: string; reason: string }> = [];
+    const host = new PluginSandboxHost((id, reason) => strikes.push({ id, reason }));
+    try {
+      const syncPromise = host.syncPlugins([
+        { id: "good", source: "return {};", grantedPermissions: ["ui"], settings: {} },
+        { id: "hung", source: "return {};", grantedPermissions: ["ui"], settings: {} },
+      ]);
+      await Promise.resolve();
+      const [wGood, wHung] = FakeWorker.instances;
+      wGood.emitMessage({ reqId: wGood.posted[0].reqId as number, ok: true, result: { menus: [], error: null } });
+      wHung.emitMessage({ reqId: wHung.posted[0].reqId as number, ok: true, result: { menus: [], error: null } });
+      await syncPromise;
+
+      const hungCall = host.callHook("hung", "onSendMessage", { text: "hi" });
+      const hungReqId = wHung.posted[1].reqId as number;
+
+      // Worker posts `started: true` once, then keeps spamming `started: true` every 200ms.
+      wHung.emitMessage({ reqId: hungReqId, started: true });
+      await vi.advanceTimersByTimeAsync(200);
+      wHung.emitMessage({ reqId: hungReqId, started: true });
+      await vi.advanceTimersByTimeAsync(200);
+      wHung.emitMessage({ reqId: hungReqId, started: true });
+
+      // Crossing the 450ms execution budget must STILL kill the worker despite repeated `started`.
+      const caught = hungCall.catch((err) => err);
+      await vi.advanceTimersByTimeAsync(60);
+      const err = await caught;
+      expect(isSandboxDisposedError(err)).toBe(true);
+      expect(wHung.terminated).toBe(true);
+      expect(strikes).toHaveLength(1);
+      expect(strikes[0].id).toBe("hung");
+      expect(env.revokedUrls).toContain(wHung.url);
+
+      // Healthy sibling worker must remain alive and responsive.
+      expect(wGood.terminated).toBe(false);
+      const goodCall = host.callHook("good", "onSendMessage", { text: "ok" });
+      const goodReqId = wGood.posted[1].reqId as number;
+      wGood.emitMessage({ reqId: goodReqId, ok: true, result: { action: "default" } });
+      await expect(goodCall).resolves.toEqual({ action: "default" });
+    } finally {
+      host.dispose();
+      env.restore();
+    }
+  });
+
+  it("isolates worker crashes (onerror) and rejects in-flight calls on disposePlugin", async () => {
+    const env = installFakeWorkerEnv();
+    const strikes: Array<{ id: string; reason: string }> = [];
+    const host = new PluginSandboxHost((id, reason) => strikes.push({ id, reason }));
+    try {
+      const syncPromise = host.syncPlugins([
+        { id: "crashy", source: "return {};", grantedPermissions: ["ui"], settings: {} },
+        { id: "steady", source: "return {};", grantedPermissions: ["ui"], settings: {} },
+      ]);
+      await Promise.resolve();
+      const [wCrash, wSteady] = FakeWorker.instances;
+      wCrash.emitMessage({ reqId: wCrash.posted[0].reqId as number, ok: true, result: { menus: [], error: null } });
+      wSteady.emitMessage({ reqId: wSteady.posted[0].reqId as number, ok: true, result: { menus: [], error: null } });
+      await syncPromise;
+
+      const crashCall = host.callHook("crashy", "onSendMessage", { text: "boom" });
+      wCrash.emitError("Uncaught ReferenceError: boom");
+      const crashErr = await crashCall.catch((e) => e);
+      expect(isSandboxDisposedError(crashErr)).toBe(true);
+      expect(wCrash.terminated).toBe(true);
+      expect(strikes).toEqual([{ id: "crashy", reason: "Uncaught ReferenceError: boom" }]);
+      expect(wSteady.terminated).toBe(false);
+
+      // Disposing steady mid-call rejects with SandboxDisposedError and revokes its Blob URL.
+      const steadyCall = host.callHook("steady", "onSendMessage", { text: "wait" });
+      host.disposePlugin("steady", "manual dispose");
+      const disposeErr = await steadyCall.catch((e) => e);
+      expect(isSandboxDisposedError(disposeErr)).toBe(true);
+      expect(wSteady.terminated).toBe(true);
+      expect(env.revokedUrls).toContain(wSteady.url);
+    } finally {
+      host.dispose();
+      env.restore();
+    }
   });
 });
