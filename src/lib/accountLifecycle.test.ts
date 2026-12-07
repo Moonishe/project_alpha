@@ -41,6 +41,11 @@ describe("account operation registry", () => {
 
     expect(accountJobIsCurrent(job)).toBe(false);
     expect(accountJobIsCurrent(startAccountJob())).toBe(true);
+
+    activateAccount("");
+    expect(accountJobIsCurrent(startAccountJob())).toBe(false);
+    activateAccount("222");
+    expect(accountJobIsCurrent(startAccountJob())).toBe(true);
   });
 
   it("does not revive the first job after switching back", () => {

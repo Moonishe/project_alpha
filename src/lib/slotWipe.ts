@@ -74,7 +74,7 @@ export function clearSlotWebData(slot: string): boolean {
     storageOk = false;
   }
 
-  const cleanupSteps: Array<() => void> = [
+  const cleanupSteps: Array<() => boolean | void> = [
     () => clearLookerSlot(slot),
     () => clearRecentChats(slot),
     () => clearSettingsPresetsSlot(slot),
@@ -85,7 +85,7 @@ export function clearSlotWebData(slot: string): boolean {
   ];
   for (const step of cleanupSteps) {
     try {
-      step();
+      if (step() === false) storageOk = false;
     } catch {
       storageOk = false;
     }

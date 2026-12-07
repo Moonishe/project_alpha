@@ -7,6 +7,7 @@ import {
   decryptTimeCapsule,
   encryptInvisibleInk,
   encryptTimeCapsule,
+  hasPeerKey,
   parseP2pEnvelope,
 } from "../p2pCrypto";
 
@@ -131,6 +132,90 @@ describe("p2pCrypto ECDH + AES-GCM invisible ink & time capsule", () => {
       const e3 = parseP2pEnvelope(o3);
       expect(e3?.kind).toBe("key");
     } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("tombstones wiped slots when localStorage.setItem fails so stale keys cannot resurrect", async () => {
+    const backing = new Map<string, string>();
+    let failWrites = false;
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        if (failWrites) throw new Error("quota exceeded");
+        backing.set(k, v);
+      },
+      removeItem: (k: string) => {
+        backing.delete(k);
+      },
+      clear: () => backing.clear(),
+      key: () => null,
+      length: 0,
+    });
+    try {
+      const a = parseP2pEnvelope(await createKeyOffer("alice", 400));
+      const b = parseP2pEnvelope(await createKeyOffer("bob", 401));
+      if (!a || a.kind !== "key" || !b || b.kind !== "key") return;
+      await acceptKeyOffer("alice", 400, b.pubKey);
+      expect(hasPeerKey("alice", 400)).toBe(true);
+
+      failWrites = true;
+      expect(clearP2pKeysForSlot("alice")).toBe(false);
+      // Stale localStorage still contains alice's old key, but readStore must not resurrect it.
+      expect(hasPeerKey("alice", 400)).toBe(false);
+      // Retrying while storage is still failing continues to report false.
+      expect(clearP2pKeysForSlot("alice")).toBe(false);
+
+      // Once storage recovers, retrying persists the wipe cleanly.
+      failWrites = false;
+      expect(clearP2pKeysForSlot("alice")).toBe(true);
+      expect(hasPeerKey("alice", 400)).toBe(false);
+    } finally {
+      failWrites = false;
+      clearP2pKeysForSlot("alice");
+      clearP2pKeysForSlot("bob");
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reports false and tombstones slot when localStorage.getItem throws during wipe", async () => {
+    const backing = new Map<string, string>();
+    let failReads = false;
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => {
+        if (failReads) throw new Error("storage read denied");
+        return backing.get(k) ?? null;
+      },
+      setItem: (k: string, v: string) => {
+        backing.set(k, v);
+      },
+      removeItem: (k: string) => {
+        backing.delete(k);
+      },
+      clear: () => backing.clear(),
+      key: () => null,
+      length: 0,
+    });
+    try {
+      const a = parseP2pEnvelope(await createKeyOffer("alice", 410));
+      const b = parseP2pEnvelope(await createKeyOffer("bob", 411));
+      if (!a || a.kind !== "key" || !b || b.kind !== "key") return;
+      await acceptKeyOffer("alice", 410, b.pubKey);
+      await acceptKeyOffer("bob", 411, a.pubKey);
+
+      failReads = true;
+      expect(clearP2pKeysForSlot("alice")).toBe(false);
+
+      // Once reads recover, alice stays tombstoned while bob's keys remain intact.
+      failReads = false;
+      expect(hasPeerKey("alice", 410)).toBe(false);
+      expect(hasPeerKey("bob", 411)).toBe(true);
+      expect(clearP2pKeysForSlot("alice")).toBe(true);
+      expect(hasPeerKey("bob", 411)).toBe(true);
+    } finally {
+      failReads = false;
+      clearP2pKeysForSlot("alice");
+      clearP2pKeysForSlot("bob");
       vi.unstubAllGlobals();
     }
   });

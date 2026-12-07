@@ -100,6 +100,8 @@ function isFastSuspectBmp(cu: number): boolean {
   );
 }
 
+const SUPPLEMENTARY_COMBINING_RE = /\p{M}/u;
+
 /** O(N) zero-allocation check for combining marks, Zalgo, bidi overrides, oversized glyphs, or invisible filler floods. */
 export function hasZalgoOrControl(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
@@ -112,7 +114,8 @@ export function hasZalgoOrControl(text: string): boolean {
       if (
         (cp >= 0x12000 && cp <= 0x1467f) ||
         (cp >= 0x1d165 && cp <= 0x1d1ad) ||
-        (cp >= 0xe0000 && cp <= 0xe01ef)
+        (cp >= 0xe0000 && cp <= 0xe01ef) ||
+        SUPPLEMENTARY_COMBINING_RE.test(text.slice(i, i + 2))
       ) {
         return true;
       }

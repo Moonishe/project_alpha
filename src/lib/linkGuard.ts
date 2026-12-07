@@ -242,6 +242,34 @@ const PUBLIC_SUFFIXES = new Set([
   "deno.dev",
   "duckdns.org",
   "ddns.net",
+  "com.co",
+  "net.co",
+  "org.co",
+  "edu.co",
+  "gov.co",
+  "co.za",
+  "com.ua",
+  "org.ua",
+  "net.ua",
+  "com.sg",
+  "com.hk",
+  "com.tw",
+  "com.my",
+  "com.ph",
+  "com.vn",
+  "co.id",
+  "com.tr",
+  "com.ar",
+  "com.mx",
+  "com.pe",
+  "com.ve",
+  "com.eg",
+  "com.sa",
+  "com.ng",
+  "co.ke",
+  "co.th",
+  "com.pk",
+  "com.bd",
 ]);
 
 const SHORT_LINK_DOMAINS = new Set([
@@ -703,7 +731,8 @@ function isHostInList(host: string, list: readonly string[] | ReadonlySet<string
   for (const entry of list) {
     const normalized = normalizeHost(entry);
     if (!normalized) continue;
-    if (normalized === host || (reg !== "" && normalized === reg)) return true;
+    // Match exact host or subdomain boundary (never collapse unrelated registrable sites via partial PSL).
+    if (host === normalized || host.endsWith("." + normalized)) return true;
   }
   return false;
 }
@@ -825,15 +854,17 @@ function findCleanUrlMatches(text: string): TextEdit[] {
   for (const match of text.matchAll(regex)) {
     const start = match.index ?? 0;
     const raw = match[0];
+    let balance = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (ch === "(") balance++;
+      else if (ch === ")") balance--;
+    }
     let endOffset = raw.length;
     while (endOffset > 0 && ".,;:!?)".includes(raw[endOffset - 1])) {
       if (raw[endOffset - 1] === ")") {
-        let balance = 0;
-        for (const ch of raw.slice(0, endOffset)) {
-          if (ch === "(") balance++;
-          else if (ch === ")") balance--;
-        }
         if (balance >= 0) break;
+        balance++;
       }
       endOffset--;
     }

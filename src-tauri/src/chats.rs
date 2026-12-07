@@ -1246,6 +1246,8 @@ pub async fn message_file_with_mode(
         };
         let sink = &sink;
         let expected_ext = ext;
+        let block_dangerous_auto = settings_snap.block_dangerous_auto_download;
+        let block_archive_auto = settings_snap.block_archive_auto_download;
         let boost = tg.settings.get().download_boost;
         let download_cancel = std::sync::Arc::clone(&shared_cancel);
         let download_lease = lease.clone();
@@ -1263,20 +1265,30 @@ pub async fn message_file_with_mode(
             move |_| {
                 let client = refresh_client.clone();
                 async move {
-                    let Some((media, fresh_ext, ephemeral)) =
+                    let Some(fresh) =
                         refetched_media(&client, peer, message_id, false).await?
                     else {
                         return Ok(None);
                     };
-                    // TTL policy and the cache path's extension are fixed at the
-                    // first fetch; a changed message must not bypass them (C-5).
-                    if ephemeral && !allow_ttl {
+                    // TTL policy, auto-download safety policy, and cache path extension
+                    // are fixed at first fetch; an edited message must not bypass them (C-5).
+                    if fresh.ephemeral && !allow_ttl {
                         return Ok(None);
                     }
-                    if fresh_ext != Some(expected_ext) {
+                    if fresh.file_ext != Some(expected_ext) {
                         return Ok(None);
                     }
-                    Ok(Some(media))
+                    if auto
+                        && crate::download::is_auto_download_blocked_with_mime(
+                            &fresh.file_name,
+                            fresh.mime.as_deref(),
+                            block_dangerous_auto,
+                            block_archive_auto,
+                        )
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(fresh.media))
                 }
             },
         )
@@ -1388,11 +1400,12 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
                     let client = refresh_client.clone();
                     let expected_ext = expected_ext.clone();
                     async move {
-                        let Some((media, fresh_ext, _)) =
+                        let Some(fresh) =
                             refetched_media(&client, peer, message_id, false).await?
                         else {
                             return Ok(None);
                         };
+                        let (media, fresh_ext) = (fresh.media, fresh.file_ext);
                         // Burn preserves TTL by design, but a format change
                         // would write into the old path (C-5).
                         let fresh_resolved = fresh_ext
@@ -1982,17 +1995,26 @@ where
     }
 }
 
+struct RefetchedMedia {
+    media: grammers_client::media::Media,
+    file_ext: Option<&'static str>,
+    ephemeral: bool,
+    file_name: String,
+    mime: Option<String>,
+}
+
 /// Re-fetches a message's media so a download can retry with a fresh file
 /// reference (the `preserve_message` pattern). Returns the media, its current
-/// file extension and whether it became self-destructing — a retry must not
-/// write a changed format into the old path or bypass the TTL policy (C-5).
+/// file extension, auto-download metadata and whether it became self-destructing —
+/// a retry must not write a changed format into the old path or bypass the TTL /
+/// auto-download safety policy (C-5).
 /// `None` when the message is gone server-side or carries no media.
 async fn refetched_media(
     client: &grammers_client::Client,
     peer: PeerRef,
     message_id: i32,
     exporting: bool,
-) -> Result<Option<(grammers_client::media::Media, Option<&'static str>, bool)>, UiError> {
+) -> Result<Option<RefetchedMedia>, UiError> {
     let message = crate::download::timed("message metadata", crate::download::METADATA_TIMEOUT, async {
         Ok(client.get_messages_by_id(peer, &[message_id]).await?)
     })
@@ -2007,11 +2029,18 @@ async fn refetched_media(
         check_export_policy(Some(false), raw_message_export_protection(&message.raw))?;
     }
     let info = media::describe_with_opts(&message, true, false);
+    let mime = media::document_mime(&message);
     let Some(media) = message.media() else {
         return Ok(None);
     };
     let ephemeral = media::is_ephemeral(&media);
-    Ok(Some((media, info.file_ext, ephemeral)))
+    Ok(Some(RefetchedMedia {
+        media,
+        file_ext: info.file_ext,
+        ephemeral,
+        file_name: info.file_name,
+        mime,
+    }))
 }
 
 /// Finds a locally available attachment and its TTL flag, without asking
@@ -2306,11 +2335,12 @@ pub(crate) async fn save_file(
         move |_| {
             let client = refresh_client.clone();
             async move {
-                let Some((media, fresh_ext, ephemeral)) =
+                let Some(fresh) =
                     refetched_media(&client, peer, message_id, true).await?
                 else {
                     return Ok(None);
                 };
+                let (media, fresh_ext, ephemeral) = (fresh.media, fresh.file_ext, fresh.ephemeral);
                 // A message that became TTL or changed format between the
                 // first fetch and the retry must not bypass the policy or
                 // write into the old extension (C-5).
@@ -5661,11 +5691,12 @@ pub async fn read_text_preview(
             move |_| {
                 let c = rf_client.clone();
                 async move {
-                    let Some((m, fresh_ext, ephemeral)) =
+                    let Some(fresh) =
                         refetched_media(&c, peer, message_id, false).await?
                     else {
                         return Ok(None);
                     };
+                    let (m, fresh_ext, ephemeral) = (fresh.media, fresh.file_ext, fresh.ephemeral);
                     if (ephemeral && !allow_ttl) || fresh_ext != expected_ext {
                         return Ok(None);
                     }

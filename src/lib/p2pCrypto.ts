@@ -56,6 +56,9 @@ function peerStorageKey(slot: string, peerId: number): string {
 }
 
 let writeFailed = false;
+/** Tombstones for wiped slots whose deletion could not be persisted to localStorage,
+ * so `readStore()` never resurrects deleted P2P keys from stale storage. */
+const wipedSlotTombstones = new Set<string>();
 
 function parseStoreJson(raw: string | null): KeyStore {
   if (!raw) return {};
@@ -67,34 +70,57 @@ function parseStoreJson(raw: string | null): KeyStore {
   }
 }
 
-function readStore(): KeyStore {
+function readStoreWithStatus(): { store: KeyStore; storageReadFailed: boolean } {
   let base: KeyStore = {};
+  let storageReadFailed = false;
   if (typeof localStorage !== "undefined") {
     try {
       base = parseStoreJson(localStorage.getItem(STORAGE_KEY));
     } catch {
       base = {};
+      storageReadFailed = true;
+    }
+  }
+  // Only filter stale localStorage entries with tombstones; freshly written
+  // in-memory fallback entries after a failed wipe remain readable.
+  if (wipedSlotTombstones.size > 0) {
+    for (const k of Object.keys(base)) {
+      const sep = k.indexOf(":");
+      if (sep > 0 && wipedSlotTombstones.has(k.slice(0, sep))) {
+        delete base[k];
+      }
     }
   }
   const fallbackRaw = memoryFallback.get(STORAGE_KEY) ?? null;
-  if (!fallbackRaw) return base;
-  return { ...base, ...parseStoreJson(fallbackRaw) };
+  const store = fallbackRaw ? { ...base, ...parseStoreJson(fallbackRaw) } : base;
+  return { store, storageReadFailed };
 }
 
-function writeStore(store: KeyStore): void {
+function readStore(): KeyStore {
+  return readStoreWithStatus().store;
+}
+
+function writeStore(store: KeyStore): boolean {
   const raw = JSON.stringify(store);
+  if (typeof localStorage === "undefined") {
+    writeFailed = false;
+    memoryFallback.set(STORAGE_KEY, raw);
+    wipedSlotTombstones.clear();
+    return true;
+  }
   try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(STORAGE_KEY, raw);
-      writeFailed = false;
-      memoryFallback.delete(STORAGE_KEY);
-      return;
-    }
+    localStorage.setItem(STORAGE_KEY, raw);
+    writeFailed = false;
+    memoryFallback.delete(STORAGE_KEY);
+    // Persisted cleanly: tombstones are now reflected in localStorage.
+    wipedSlotTombstones.clear();
+    return true;
   } catch {
     // Fall through to memory fallback; subsequent writes retry localStorage.
   }
   writeFailed = true;
   memoryFallback.set(STORAGE_KEY, raw);
+  return false;
 }
 
 function clearMemoryFallbackSlot(slot: string): void {
@@ -116,9 +142,16 @@ function clearMemoryFallbackSlot(slot: string): void {
   }
 }
 
-export function clearP2pKeysForSlot(slot: string): void {
-  if (!slot) return;
-  const store = readStore();
+export function clearP2pKeysForSlot(slot: string): boolean {
+  if (!slot) return true;
+  const { store, storageReadFailed } = readStoreWithStatus();
+  if (storageReadFailed) {
+    // Do not overwrite localStorage with an empty snapshot (which could erase
+    // other slots), and do not report success while unreadable keys may remain.
+    wipedSlotTombstones.add(slot);
+    clearMemoryFallbackSlot(slot);
+    return false;
+  }
   const prefix = `${slot}:`;
   let changed = false;
   for (const k of Object.keys(store)) {
@@ -127,8 +160,15 @@ export function clearP2pKeysForSlot(slot: string): void {
       changed = true;
     }
   }
-  if (changed) writeStore(store);
+  let persisted = true;
+  if (changed || wipedSlotTombstones.has(slot)) {
+    persisted = writeStore(store);
+    if (!persisted) {
+      wipedSlotTombstones.add(slot);
+    }
+  }
   clearMemoryFallbackSlot(slot);
+  return persisted;
 }
 
 function toB64Url(bytes: Uint8Array): string {

@@ -45,11 +45,16 @@
     }, 250);
   }
 
+  let alive = true;
+  let submitSeq = 0;
+
   onMount(() => {
     inputEl?.focus();
   });
 
   onDestroy(() => {
+    alive = false;
+    submitSeq += 1;
     clearTicker();
   });
 
@@ -89,8 +94,10 @@
     }
     checking = true;
     error = "";
+    const seq = ++submitSeq;
     try {
       const result = await verifyPasscode(pin);
+      if (!alive || seq !== submitSeq) return;
       if (result === "ok") {
         pin = "";
         failures = 0;
@@ -117,6 +124,7 @@
       }
       inputEl?.focus();
     } catch (err) {
+      if (!alive || seq !== submitSeq) return;
       pin = "";
       error = err instanceof Error ? err.message : "Ошибка проверки код-пароля";
       inputEl?.focus();
