@@ -49,6 +49,8 @@
   let cancelling = $state(false);
   let deleting = $state(false);
   let destroyed = false;
+  let runningSlot: string | undefined = undefined;
+  let purgeGen = 0;
   let confirmPurge = $state(false);
   let pendingDeleteDialog = $state<Dialog | null>(null);
   let progress = $state<CleanerProgress | null>(null);
@@ -62,7 +64,17 @@
   let prevSlot = slot;
   $effect(() => {
     if (slot === prevSlot) return;
+    const oldSlot = prevSlot;
     prevSlot = slot;
+    if (running) {
+      void cleanerCancel(runningSlot ?? oldSlot);
+    }
+    purgeGen += 1;
+    running = false;
+    cancelling = false;
+    runningSlot = undefined;
+    scanning = false;
+    deleting = false;
     selectedIds = new Set();
     counts = {};
     statusText = "";
@@ -109,7 +121,7 @@
     box?.focus();
     return () => {
       destroyed = true;
-      if (running) void cleanerCancel(slot);
+      if (running) void cleanerCancel(runningSlot ?? slot);
       if (invoker?.isConnected) invoker.focus();
     };
   });
@@ -188,8 +200,11 @@
   async function startPurge() {
     confirmPurge = false;
     if (busy || selectedDialogs.length === 0) return;
-    const job = startAccountJob(slot ?? "");
+    const runSlot = slot;
+    const runGen = ++purgeGen;
+    const job = startAccountJob(runSlot ?? "");
     running = true;
+    runningSlot = runSlot;
     cancelling = false;
     errorText = "";
     statusText = "";
@@ -211,7 +226,7 @@
 
     try {
       for (let i = 0; i < targets.length; i++) {
-        if (destroyed || !accountJobIsCurrent(job)) return;
+        if (destroyed || runGen !== purgeGen || !accountJobIsCurrent(job)) return;
         currentIndex = i + 1;
         progress = null;
         const dialog = targets[i];
@@ -220,16 +235,16 @@
           dialog.id,
           revoke,
           (p) => {
-            if (destroyed || !accountJobIsCurrent(job)) return;
+            if (destroyed || runGen !== purgeGen || !accountJobIsCurrent(job)) return;
             progress = p;
             deletedByChat.set(p.peerId, Math.max(deletedByChat.get(p.peerId) ?? 0, p.deleted));
             if (p.cancelled) wasCancelled = true;
             if (p.error) errorText = p.error;
             if (outcome !== "running") updateOutcomeStatus();
           },
-          slot,
+          runSlot,
         );
-        if (destroyed || !accountJobIsCurrent(job)) return;
+        if (destroyed || runGen !== purgeGen || !accountJobIsCurrent(job)) return;
         if (wasCancelled || (cancelling && i < targets.length - 1)) {
           outcome = "cancelled";
           updateOutcomeStatus();
@@ -239,14 +254,15 @@
       outcome = "done";
       updateOutcomeStatus();
     } catch (err) {
-      if (destroyed || !accountJobIsCurrent(job)) return;
+      if (destroyed || runGen !== purgeGen || !accountJobIsCurrent(job)) return;
       outcome = "partial";
       updateOutcomeStatus();
       errorText = describeError(err);
     } finally {
-      if (!destroyed) {
+      if (!destroyed && runGen === purgeGen) {
         running = false;
         cancelling = false;
+        runningSlot = undefined;
       }
     }
   }
@@ -254,10 +270,12 @@
   async function stopPurge() {
     if (!running || cancelling) return;
     cancelling = true;
+    const cancelSlot = runningSlot ?? slot;
+    const runGen = purgeGen;
     try {
-      await cleanerCancel(slot);
+      await cleanerCancel(cancelSlot);
     } catch (err) {
-      errorText = describeError(err);
+      if (!destroyed && runGen === purgeGen) errorText = describeError(err);
     }
   }
 
@@ -265,15 +283,18 @@
     const target = pendingDeleteDialog;
     pendingDeleteDialog = null;
     if (!target || busy || !canDeleteOrLeaveDialog(target, counts[target.id])) return;
-    if (!slot) {
+    const delSlot = slot;
+    if (!delSlot) {
       errorText = "Аккаунт не выбран.";
       return;
     }
+    const job = startAccountJob(delSlot);
+    const runGen = purgeGen;
     deleting = true;
     errorText = "";
     try {
-      await api.deleteChat(target.id, slot);
-      if (destroyed) return;
+      await api.deleteChat(target.id, delSlot);
+      if (destroyed || runGen !== purgeGen || slot !== delSlot || !accountJobIsCurrent(job)) return;
       const next = new Set(selectedIds);
       next.delete(target.id);
       selectedIds = next;
@@ -285,9 +306,11 @@
           : `Чат «${dialogTitle(target)}» удалён.`;
       ondeleted?.(target.id);
     } catch (err) {
-      if (!destroyed) errorText = describeError(err);
+      if (!destroyed && runGen === purgeGen && slot === delSlot && accountJobIsCurrent(job)) {
+        errorText = describeError(err);
+      }
     } finally {
-      if (!destroyed) deleting = false;
+      if (!destroyed && runGen === purgeGen && slot === delSlot) deleting = false;
     }
   }
 </script>

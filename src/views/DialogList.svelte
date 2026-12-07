@@ -221,8 +221,11 @@
   // must not clobber the optimistic state.
   const ghostTouched = new Set<number>();
   const ghostTypingTouched = new Set<number>();
-  const ghostReqSeq = new Map<number, number>();
-  const ghostTypingReqSeq = new Map<number, number>();
+  const ghostInFlight = new Map<number, symbol>();
+  const ghostDesired = new Map<number, boolean>();
+  const ghostTypingInFlight = new Map<number, symbol>();
+  const ghostTypingDesired = new Map<number, boolean>();
+  let ghostSlotEpoch = 0;
   let ghostLoadFailed = $state(false);
   let ghostTypingLoadFailed = $state(false);
 
@@ -232,10 +235,15 @@
   $effect(() => {
     const currentSlot = slot;
     let live = true;
+    ghostSlotEpoch += 1;
     ghostExcepted = new Set();
     ghostTypingExcepted = new Set();
     ghostTouched.clear();
     ghostTypingTouched.clear();
+    ghostInFlight.clear();
+    ghostDesired.clear();
+    ghostTypingInFlight.clear();
+    ghostTypingDesired.clear();
     ghostLoadFailed = false;
     ghostTypingLoadFailed = false;
 
@@ -1226,6 +1234,16 @@
   let autoScrollRaf = 0;
   let activeScrollViewport: HTMLElement | null = null;
   let suppressResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let dragSuppressCleanup: (() => void) | null = null;
+
+  function clearDragSuppressionListeners() {
+    dragSuppressCleanup?.();
+    dragSuppressCleanup = null;
+    if (suppressResetTimer !== null) {
+      clearTimeout(suppressResetTimer);
+      suppressResetTimer = null;
+    }
+  }
 
   function getDragViewport(): HTMLElement | null {
     return listStageEl?.querySelector<HTMLElement>(".viewport") ?? null;
@@ -1330,7 +1348,7 @@
     window.removeEventListener("pointercancel", onDragPointerCancel);
   }
 
-  function finishChatDrag(suppressTrailing: boolean) {
+  function finishChatDrag(suppressTrailing: boolean, waitForPointerRelease = false) {
     cleanupChatDragResources();
     dragActive = false;
     dragDialog = null;
@@ -1340,19 +1358,35 @@
     dragScrollTop = 0;
     pendingDrag = null;
     if (suppressTrailing) {
+      clearDragSuppressionListeners();
       suppressDragClick = true;
       suppressDragContextMenu = true;
-      if (suppressResetTimer !== null) clearTimeout(suppressResetTimer);
-      suppressResetTimer = setTimeout(() => {
+      const clearSuppression = () => {
+        clearDragSuppressionListeners();
         suppressDragClick = false;
         suppressDragContextMenu = false;
-        suppressResetTimer = null;
-      }, 0);
+      };
+      if (waitForPointerRelease) {
+        const onRelease = () => {
+          clearDragSuppressionListeners();
+          suppressResetTimer = setTimeout(clearSuppression, 0);
+        };
+        window.addEventListener("pointerup", onRelease, true);
+        window.addEventListener("pointercancel", onRelease, true);
+        dragSuppressCleanup = () => {
+          window.removeEventListener("pointerup", onRelease, true);
+          window.removeEventListener("pointercancel", onRelease, true);
+        };
+        // Safety fallback if pointerup never arrives (e.g. window blur).
+        suppressResetTimer = setTimeout(clearSuppression, 4000);
+      } else {
+        suppressResetTimer = setTimeout(clearSuppression, 0);
+      }
     }
   }
 
   function cancelChatDrag() {
-    finishChatDrag(dragActive);
+    finishChatDrag(dragActive, dragActive);
   }
 
   function activateChatDrag() {
@@ -1608,21 +1642,25 @@
       : dialog.pinned;
     openMenu(event, [
       { label: "Открыть", icon: "open", action: () => onopen(dialog) },
-      {
-        // #015: Folder view pins/unpins inside that folder instead of mutating global account pins.
-        label: capturedFolder
-          ? pinnedInScope
-            ? "Открепить из папки"
-            : "Закрепить в папке"
-          : pinnedInScope
-            ? "Открепить"
-            : "Закрепить",
-        icon: pinnedInScope ? "unpin" : "pin",
-        action: () =>
-          capturedFolder && onpinfolder
-            ? onpinfolder(capturedFolder.id, dialog, !pinnedInScope)
-            : onpin(dialog),
-      },
+      ...(!capturedFolder || onpinfolder
+        ? [
+            {
+              // #015: Folder view pins/unpins inside that folder instead of mutating global account pins.
+              label: capturedFolder
+                ? pinnedInScope
+                  ? "Открепить из папки"
+                  : "Закрепить в папке"
+                : pinnedInScope
+                  ? "Открепить"
+                  : "Закрепить",
+              icon: pinnedInScope ? ("unpin" as const) : ("pin" as const),
+              action: () =>
+                capturedFolder && onpinfolder
+                  ? onpinfolder(capturedFolder.id, dialog, !pinnedInScope)
+                  : onpin(dialog),
+            },
+          ]
+        : []),
       dialog.unread > 0 || dialog.unreadMark
         ? { label: "Отметить как прочитанное", icon: "read", action: () => onmarkread(dialog) }
         : { label: "Отметить как непрочитанное", icon: "unread", action: () => onunread(dialog) },
@@ -1652,21 +1690,40 @@
         disabled: ghostLoadFailed,
         action: () => {
           if (ghostLoadFailed) return;
-          const next = !ghostExcepted.has(dialog.id);
-          const seq = (ghostReqSeq.get(dialog.id) ?? 0) + 1;
-          ghostReqSeq.set(dialog.id, seq);
-          const updated = new Set(ghostExcepted);
-          if (next) updated.add(dialog.id);
-          else updated.delete(dialog.id);
-          ghostExcepted = updated;
-          ghostTouched.add(dialog.id);
-          api.ghostException(dialog.id, next, capturedSlot).catch(() => {
-            if (ghostReqSeq.get(dialog.id) !== seq) return;
-            const reverted = new Set(ghostExcepted);
-            if (next) reverted.delete(dialog.id);
-            else reverted.add(dialog.id);
-            ghostExcepted = reverted;
-          });
+          const peerId = dialog.id;
+          const prev = ghostExcepted.has(peerId);
+          const next = !prev;
+          const setVisible = (enabled: boolean) => {
+            const updated = new Set(ghostExcepted);
+            if (enabled) updated.add(peerId);
+            else updated.delete(peerId);
+            ghostExcepted = updated;
+          };
+          setVisible(next);
+          ghostTouched.add(peerId);
+          ghostDesired.set(peerId, next);
+          if (ghostInFlight.has(peerId)) return;
+          const runEpoch = ghostSlotEpoch;
+          const runToken = Symbol("ghost");
+          ghostInFlight.set(peerId, runToken);
+          void (async () => {
+            let confirmed = prev;
+            try {
+              while (ghostSlotEpoch === runEpoch && slot === capturedSlot && ghostDesired.has(peerId)) {
+                const target = ghostDesired.get(peerId)!;
+                ghostDesired.delete(peerId);
+                try {
+                  await api.ghostException(peerId, target, capturedSlot);
+                  confirmed = target;
+                } catch {
+                  if (ghostSlotEpoch !== runEpoch || slot !== capturedSlot) return;
+                  if (!ghostDesired.has(peerId)) setVisible(confirmed);
+                }
+              }
+            } finally {
+              if (ghostInFlight.get(peerId) === runToken) ghostInFlight.delete(peerId);
+            }
+          })();
         },
       },
       {
@@ -1682,21 +1739,44 @@
         disabled: ghostTypingLoadFailed,
         action: () => {
           if (ghostTypingLoadFailed) return;
-          const next = !ghostTypingExcepted.has(dialog.id);
-          const seq = (ghostTypingReqSeq.get(dialog.id) ?? 0) + 1;
-          ghostTypingReqSeq.set(dialog.id, seq);
-          const updated = new Set(ghostTypingExcepted);
-          if (next) updated.add(dialog.id);
-          else updated.delete(dialog.id);
-          ghostTypingExcepted = updated;
-          ghostTypingTouched.add(dialog.id);
-          api.ghostTypingException(dialog.id, next, capturedSlot).catch(() => {
-            if (ghostTypingReqSeq.get(dialog.id) !== seq) return;
-            const reverted = new Set(ghostTypingExcepted);
-            if (next) reverted.delete(dialog.id);
-            else reverted.add(dialog.id);
-            ghostTypingExcepted = reverted;
-          });
+          const peerId = dialog.id;
+          const prev = ghostTypingExcepted.has(peerId);
+          const next = !prev;
+          const setVisible = (enabled: boolean) => {
+            const updated = new Set(ghostTypingExcepted);
+            if (enabled) updated.add(peerId);
+            else updated.delete(peerId);
+            ghostTypingExcepted = updated;
+          };
+          setVisible(next);
+          ghostTypingTouched.add(peerId);
+          ghostTypingDesired.set(peerId, next);
+          if (ghostTypingInFlight.has(peerId)) return;
+          const runEpoch = ghostSlotEpoch;
+          const runToken = Symbol("ghostTyping");
+          ghostTypingInFlight.set(peerId, runToken);
+          void (async () => {
+            let confirmed = prev;
+            try {
+              while (
+                ghostSlotEpoch === runEpoch &&
+                slot === capturedSlot &&
+                ghostTypingDesired.has(peerId)
+              ) {
+                const target = ghostTypingDesired.get(peerId)!;
+                ghostTypingDesired.delete(peerId);
+                try {
+                  await api.ghostTypingException(peerId, target, capturedSlot);
+                  confirmed = target;
+                } catch {
+                  if (ghostSlotEpoch !== runEpoch || slot !== capturedSlot) return;
+                  if (!ghostTypingDesired.has(peerId)) setVisible(confirmed);
+                }
+              }
+            } finally {
+              if (ghostTypingInFlight.get(peerId) === runToken) ghostTypingInFlight.delete(peerId);
+            }
+          })();
         },
       },
       {

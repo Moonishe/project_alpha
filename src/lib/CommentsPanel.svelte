@@ -199,6 +199,7 @@
     nextOffsetId = null;
     hasMore = false;
     replyTarget = null;
+    draft = "";
     void loadInitial(currentPeerId, currentPostId, gen);
   });
 

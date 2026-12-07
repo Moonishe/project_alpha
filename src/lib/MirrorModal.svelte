@@ -63,23 +63,25 @@
     scannedCount = 0;
   });
 
-  function dedupStorageKey(src: number, dst: number): string {
-    return `kyus:mirror:${slotKey}:${src}->${dst}`;
+  function dedupStorageKey(src: number, dst: number, slot = slotKey): string {
+    return `kyus:mirror:${slot}:${src}->${dst}`;
   }
 
-  function loadDedupStore(src: number, dst: number): MirrorDedupStore {
+  function loadDedupStore(src: number, dst: number, slot = slotKey): MirrorDedupStore {
     try {
-      const raw = localStorage.getItem(dedupStorageKey(src, dst));
+      const raw = localStorage.getItem(dedupStorageKey(src, dst, slot));
       return MirrorDedupStore.parse(raw);
     } catch {
       return new MirrorDedupStore();
     }
   }
 
-  function saveDedupStore(src: number, dst: number, store: MirrorDedupStore) {
+  function saveDedupStore(src: number, dst: number, store: MirrorDedupStore, slot = slotKey) {
     try {
-      localStorage.setItem(dedupStorageKey(src, dst), store.serialize());
-      dedupCount = store.size;
+      localStorage.setItem(dedupStorageKey(src, dst, slot), store.serialize());
+      if (slot === slotKey && src === sourcePeerId && dst === targetPeerId) {
+        dedupCount = store.size;
+      }
     } catch {
       // Ignore storage quota errors.
     }
@@ -137,11 +139,16 @@
     floodWaitLeft = 0;
     running = true;
 
+    const runSlot = slotKey;
+    const runSrc = sourcePeerId;
+    const runDst = targetPeerId;
+    const runDropAuthor = dropAuthor;
     const controller = new AbortController();
     abortController = controller;
     const { signal } = controller;
+    const isCurrentRun = () => abortController === controller && slotKey === runSlot;
 
-    const dedup = loadDedupStore(sourcePeerId, targetPeerId);
+    const dedup = loadDedupStore(runSrc, runDst, runSlot);
     const clampedBatch = Math.max(10, Math.min(100, Math.round(batchSize)));
     const clampedDelayMs = Math.max(1, Math.min(60, Math.round(delaySec))) * 1000;
 
@@ -150,7 +157,8 @@
       const toForward: number[] = [];
 
       while (!signal.aborted) {
-        const page = await api.history(sourcePeerId, beforeId, 100, slotKey);
+        const page = await api.history(runSrc, beforeId, 100, runSlot);
+        if (signal.aborted || !isCurrentRun()) break;
         if (page.length === 0) break;
         scannedCount += page.length;
         statusText = `Сканирование: ${scannedCount} сообщ. (к копированию: ${toForward.length})`;
@@ -174,24 +182,23 @@
       // Forward oldest -> newest to preserve chronological order in target chat.
       toForward.reverse();
 
-      if (toForward.length === 0 && !signal.aborted) {
+      if (toForward.length === 0 && !signal.aborted && isCurrentRun()) {
         statusText = "Новых сообщений для копирования не найдено";
-        running = false;
         return;
       }
 
-      for (let i = 0; i < toForward.length && !signal.aborted; i += clampedBatch) {
+      for (let i = 0; i < toForward.length && !signal.aborted && isCurrentRun(); i += clampedBatch) {
         const chunk = toForward.slice(i, i + clampedBatch);
         const chunkSet = new Set(chunk);
         let sent = false;
 
-        while (!sent && !signal.aborted) {
+        while (!sent && !signal.aborted && isCurrentRun()) {
           try {
             statusText =
               skippedCount > 0
                 ? `Копирование ${copiedCount} / ${toForward.length} (пропущено ${skippedCount})…`
                 : `Копирование ${copiedCount} / ${toForward.length}…`;
-            const res = await api.forwardMessages(sourcePeerId, chunk, targetPeerId, dropAuthor, slotKey);
+            const res = await api.forwardMessages(runSrc, chunk, runDst, runDropAuthor, runSlot);
             sent = true;
             let confirmedIds: number[];
             if (Array.isArray(res?.forwardedSourceIds)) {
@@ -207,50 +214,58 @@
             );
             if (confirmedIds.length > 0) {
               dedup.addMany(confirmedIds);
-              saveDedupStore(sourcePeerId, targetPeerId, dedup);
+              // Persist strictly under the captured runSlot/runSrc/runDst even if the user switched slots mid-flight.
+              saveDedupStore(runSrc, runDst, dedup, runSlot);
             }
+            if (!isCurrentRun()) break;
             copiedCount += confirmedIds.length;
             skippedCount += batchSkipped;
           } catch (err) {
             const flood = parseFloodWaitSec(err);
             if (flood !== null) {
-              for (let s = flood + 1; s > 0 && !signal.aborted; s -= 1) {
+              for (let s = flood + 1; s > 0 && !signal.aborted && isCurrentRun(); s -= 1) {
                 floodWaitLeft = s;
                 statusText = `FLOOD_WAIT: пауза ${s} с…`;
                 const ok = await sleepAbortable(1000, signal);
                 if (!ok) break;
               }
-              floodWaitLeft = 0;
+              if (isCurrentRun()) floodWaitLeft = 0;
             } else {
               throw err;
             }
           }
         }
 
-        if (i + clampedBatch < toForward.length && !signal.aborted) {
+        if (i + clampedBatch < toForward.length && !signal.aborted && isCurrentRun()) {
           const ok = await sleepAbortable(clampedDelayMs, signal);
           if (!ok) break;
         }
       }
 
-      if (!signal.aborted) {
-        statusText =
-          skippedCount > 0
-            ? `Готово: скопировано ${copiedCount} сообщ. (пропущено ${skippedCount})`
-            : `Готово: скопировано ${copiedCount} сообщ.`;
-      } else {
-        statusText =
-          skippedCount > 0
-            ? `Остановлено (скопировано ${copiedCount}, пропущено ${skippedCount})`
-            : `Остановлено (скопировано ${copiedCount})`;
+      if (isCurrentRun()) {
+        if (!signal.aborted) {
+          statusText =
+            skippedCount > 0
+              ? `Готово: скопировано ${copiedCount} сообщ. (пропущено ${skippedCount})`
+              : `Готово: скопировано ${copiedCount} сообщ.`;
+        } else {
+          statusText =
+            skippedCount > 0
+              ? `Остановлено (скопировано ${copiedCount}, пропущено ${skippedCount})`
+              : `Остановлено (скопировано ${copiedCount})`;
+        }
       }
     } catch (err) {
-      errorText = err instanceof Error ? err.message : String(err);
-      statusText = "Ошибка копирования";
+      if (isCurrentRun()) {
+        errorText = err instanceof Error ? err.message : String(err);
+        statusText = "Ошибка копирования";
+      }
     } finally {
-      running = false;
-      abortController = null;
-      floodWaitLeft = 0;
+      if (abortController === controller) {
+        running = false;
+        abortController = null;
+        floodWaitLeft = 0;
+      }
     }
   }
 

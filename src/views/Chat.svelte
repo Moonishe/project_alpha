@@ -1959,15 +1959,25 @@
       return;
     }
     if (allowedLinkHref(req.href) === null) return;
+    const job = startAccountJob(accountSlot);
+    const seq = ++openLinkSeq;
+    const targetPeer = peerId;
+    const targetSlot = accountSlot;
     if (pluginEngine.hasLinkHooks) {
-      const targetPeer = peerId;
-      const targetSlot = accountSlot;
       const hookRes = await pluginEngine.runLinkClick({
         href: req.href,
         label: req.label,
         peerId: targetPeer,
       });
-      if (destroyed || peerId !== targetPeer || accountSlot !== targetSlot) return;
+      if (
+        destroyed ||
+        peerId !== targetPeer ||
+        accountSlot !== targetSlot ||
+        !accountJobIsCurrent(job) ||
+        openLinkSeq !== seq
+      ) {
+        return;
+      }
       if (hookRes.toast) showToast(hookRes.toast);
       if (hookRes.action === "block") return;
       if (hookRes.action === "rewrite" && hookRes.href) {
@@ -1991,8 +2001,6 @@
       linkOpts,
     );
 
-    const job = startAccountJob(accountSlot);
-    const seq = ++openLinkSeq;
     await openCheckedLink(
       decision,
       confirmLinkGuard,
@@ -3131,26 +3139,30 @@
           : forumApi.history(accountSlot, peerId, topicId, PAGE, null, id).then((page) => page.messages));
         if (!isCurrent()) return;
         if (Array.isArray(aroundRaw) && aroundRaw.length > 0) {
-          const around = [...aroundRaw].reverse();
-          // #059: Only skip older-history fallback when the target ID is actually present!
-          aroundLoaded = around.some((m) => m.id === id);
-          const prevOldestId = messages.length > 0 ? messages[0].id : null;
-          const aroundMaxId = around[around.length - 1]?.id ?? null;
-          if (
-            prevOldestId !== null &&
-            aroundMaxId !== null &&
-            aroundMaxId < prevOldestId &&
-            !around.some((m) => m.id >= prevOldestId)
-          ) {
-            gapBeforeIds.add(prevOldestId);
+          const around = [...aroundRaw].reverse().filter((m) => !deletedDuringLoadIds.has(m.id));
+          if (around.length === 0) {
+            aroundLoaded = false;
+          } else {
+            // #059: Only skip older-history fallback when the target ID is actually present!
+            aroundLoaded = around.some((m) => m.id === id);
+            const prevOldestId = messages.length > 0 ? messages[0].id : null;
+            const aroundMaxId = around[around.length - 1]?.id ?? null;
+            if (
+              prevOldestId !== null &&
+              aroundMaxId !== null &&
+              aroundMaxId < prevOldestId &&
+              !around.some((m) => m.id >= prevOldestId)
+            ) {
+              gapBeforeIds.add(prevOldestId);
+            }
+            const mergedMap = new Map<number, Message>();
+            for (const m of messages) mergedMap.set(m.id, m);
+            for (const m of around) {
+              const prev = mergedMap.get(m.id);
+              mergedMap.set(m.id, prev ? mergeEditedMessage(prev, m) : m);
+            }
+            messages = [...mergedMap.values()].sort((a, b) => a.id - b.id);
           }
-          const mergedMap = new Map<number, Message>();
-          for (const m of messages) mergedMap.set(m.id, m);
-          for (const m of around) {
-            const prev = mergedMap.get(m.id);
-            mergedMap.set(m.id, prev ? mergeEditedMessage(prev, m) : m);
-          }
-          messages = [...mergedMap.values()].sort((a, b) => a.id - b.id);
         }
       } catch {
         // Fall back to paging older history when messages_around is unavailable or fails.
@@ -4397,8 +4409,21 @@
       },
     });
     const canExportItem = !item.parts.some((p) => p.exportProtected);
-    const selection = window.getSelection()?.toString() ?? "";
-    if (selection && canExportItem) {
+    const selObj = window.getSelection();
+    const selection = selObj?.toString() ?? "";
+    const rowEl =
+      targetEl?.closest<HTMLElement>("[data-mid]") ??
+      (event.currentTarget instanceof HTMLElement ? event.currentTarget : null);
+    const selectionInsideRow = Boolean(
+      rowEl &&
+        selObj &&
+        selObj.rangeCount > 0 &&
+        selObj.anchorNode &&
+        selObj.focusNode &&
+        rowEl.contains(selObj.anchorNode) &&
+        rowEl.contains(selObj.focusNode),
+    );
+    if (selection && canExportItem && selectionInsideRow) {
       coreGroup.push({
         label: "Копировать выделенное",
         icon: "copy",
@@ -5208,8 +5233,8 @@
   async function markRead() {
     const job = startAccountJob(accountSlot);
     // Check immediately before the RPC: an await earlier in open() must not
-    // send a receipt after the window was hidden or the account switched.
-    if (!jobLive(job) || document.visibilityState !== "visible" || !document.hasFocus()) return;
+    // send a receipt after the window was hidden, Ghost Read enabled, or the account switched.
+    if (ghostRead || !jobLive(job) || document.visibilityState !== "visible" || !document.hasFocus()) return;
     if (topicId !== null) {
       const maxId = messages.reduce((maxId, message) => Math.max(maxId, message.id), 0);
       if (maxId <= Math.max(topicReadSent, forumTopic?.readInboxMaxId ?? 0)) return;
@@ -6097,20 +6122,27 @@
               approxActivity = { at: actAt, source: "dm", chatTitle: null };
             }
           }
-          if (appSettings?.hideBlockedMessages && (event.hiddenByBlockList || hiddenByBlockList(
-            event.message,
-            blockedPeersFor(accountSlot),
-            appSettings.hideBlockedReplies,
-            event.message.replyToId !== null
-              ? quoteForBlockList(event.message.replyToId, source.find((message) => message.id === event.message.replyToId))
-              : undefined,
-          ))) {
-            if (!event.message.outgoing && atBottom && document.hasFocus()) read = true;
+          if (
+            event.hiddenByBlockList ||
+            (appSettings?.hideBlockedMessages &&
+              hiddenByBlockList(
+                event.message,
+                blockedPeersFor(accountSlot),
+                appSettings.hideBlockedReplies,
+                event.message.replyToId !== null
+                  ? quoteForBlockList(
+                      event.message.replyToId,
+                      source.find((message) => message.id === event.message.replyToId),
+                    )
+                  : undefined,
+              ))
+          ) {
+            if (!event.message.outgoing && atBottom && document.hasFocus() && !ghostRead) read = true;
             continue;
           }
           if (atBottom) scroll = true;
           else unseen += 1;
-          if (!event.message.outgoing && atBottom && document.hasFocus()) read = true;
+          if (!event.message.outgoing && atBottom && document.hasFocus() && !ghostRead) read = true;
           const nowSec = Math.floor(Date.now() / 1000);
           const msg = event.message;
           if (Math.abs(nowSec - msg.date) <= 15) {
@@ -6194,7 +6226,11 @@
         copy.length = 0;
         copy.push(...kept);
         const aliveAfter = new Set(copy.map((m) => m.id));
-        forgetQuoteRows(event.ids.filter((id) => !aliveAfter.has(id)));
+        const vanishedIds = event.ids.filter((id) => !aliveAfter.has(id));
+        if (!saveDeleted) {
+          for (const id of vanishedIds) deletedDuringLoadIds.add(id);
+        }
+        forgetQuoteRows(vanishedIds);
         changed = true;
         if (editing && gone.has(editing.id)) cancelCompose();
         if (replyTo && gone.has(replyTo.id)) {
@@ -6220,7 +6256,7 @@
       }
     }
     if (scroll) scrollToBottom();
-    if (read) markRead();
+    if (read && !ghostRead) markRead();
   }
 
   function clearUndoSendTimer() {
@@ -6596,9 +6632,9 @@
         return;
       }
       if (prefs.undoSendEnabled) {
-        const job = startAccountJob(accountSlot);
-        const reply = replyTo;
-        const revision = draftRevision;
+        const job = startAccountJob(scope.slot);
+        const reply = capturedReply;
+        const revision = capturedRevision;
         if (undoSendJob?.mode === "delayed") {
           await flushUndoSendNow();
           if (!jobLive(job)) return;
@@ -6619,7 +6655,7 @@
           });
           return;
         }
-        const sent = await sendTextPayload(expandedText, reply, { source, revision });
+        const sent = await sendTextPayload(expandedText, reply, { source, revision }, undefined, undefined, scope);
         if (sent && sent.id > 0 && jobLive(job)) {
           startUndoSendCountdown("revoke", {
             text: expandedText,
@@ -6630,7 +6666,7 @@
         }
         return;
       }
-      await sendTextPayload(expandedText, replyTo, { source, revision: draftRevision });
+      await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, undefined, scope);
       return;
     }
 
@@ -7010,17 +7046,22 @@
   }
 
   async function copyPhotoToClipboard(msg: Message) {
+    const job = startAccountJob(accountSlot);
+    const targetSlot = accountSlot;
     try {
       const url = msg.deleted && msg.mediaPath
-        ? await deletedMediaUrl(msg.peerId, msg.id, accountSlot)
-        : await messageFileUrl(msg.peerId, msg.id, undefined, accountSlot);
+        ? await deletedMediaUrl(msg.peerId, msg.id, targetSlot)
+        : await messageFileUrl(msg.peerId, msg.id, undefined, targetSlot);
+      if (destroyed || !jobLive(job)) return;
       if (!url) {
         showToast("Фото ещё не загружено");
         return;
       }
       await copyImage(url);
     } catch {
-      showToast("Не удалось скопировать фото", "error");
+      if (!destroyed && jobLive(job)) {
+        showToast("Не удалось скопировать фото", "error");
+      }
     }
   }
 
@@ -7079,7 +7120,7 @@
         }
       })();
     } else if (action === "repeat") {
-      if (item.text) {
+      if (item.text && !item.parts.some((p) => p.exportProtected)) {
         const scope = outgoingScope();
         const job = startAccountJob(scope.slot);
         void (async () => {

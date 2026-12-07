@@ -166,7 +166,8 @@
   });
 
   $effect(() => {
-    if (!settings.autoloadImages || cacheState || requested || !rootEl) return;
+    void previewCacheKey;
+    if (!settings.autoloadImages || cacheState || requested || preview || !rootEl) return;
     if (typeof IntersectionObserver === "undefined") {
       return;
     }

@@ -94,7 +94,9 @@
 
   $effect(() => {
     const rep = scanReport;
-    const scanKey = rep.manifest.id ? `${rep.manifest.id}:${rep.manifest.permissions.join(",")}` : "";
+    const scanKey = rep.manifest.id
+      ? `${rep.manifest.id}:${rep.manifest.permissions.join(",")}:${rep.manifest.requires.join(",")}`
+      : "";
     if (scanKey && scanKey !== lastScannedId) {
       lastScannedId = scanKey;
       selectedGrants = new Set(rep.manifest.permissions);
@@ -170,7 +172,11 @@
       settings.pluginBlockedHashes = settings.pluginBlockedHashes.filter((h) => h !== sourceSha256);
       showToast("SHA-256 хэш удалён из чёрного списка");
     } else {
-      settings.pluginBlockedHashes = [sourceSha256, ...settings.pluginBlockedHashes].slice(0, 200);
+      if (settings.pluginBlockedHashes.length >= 200) {
+        showToast("Лимит чёрного списка (200 хэшей) достигнут — удалите старую запись");
+        return;
+      }
+      settings.pluginBlockedHashes = [sourceSha256, ...settings.pluginBlockedHashes];
       showToast("SHA-256 хэш добавлен в чёрный список");
     }
     saveSettings();
@@ -325,40 +331,52 @@
     }
   }
 
+  let filePickSeq = 0;
+
   async function handleInstall() {
+    if (installBusy) return;
     installError = "";
-    let report = scanReport;
-    if (settings.pluginBlockedHashes.length > 0 && draftSource.trim()) {
-      const sha = draftSha256 || (await computePluginSha256(draftSource));
-      draftSha256 = sha;
-      report = scanPluginSource(draftSource, {
+    installBusy = true;
+    const src = draftSource;
+    const depConfirm = confirmInstallDeps;
+    const grants = Array.from(selectedGrants);
+    if (!grants.includes("ui")) grants.unshift("ui");
+    try {
+      let sha = src === draftSource ? draftSha256 : "";
+      if (settings.pluginBlockedHashes.length > 0 && src.trim()) {
+        sha = await computePluginSha256(src);
+        if (src === draftSource) draftSha256 = sha;
+      }
+      const report = scanPluginSource(src, {
         level: settings.pluginProtectionLevel,
         blockedHashes: settings.pluginBlockedHashes,
         sha256: sha || undefined,
       });
-    }
-    if (!report.valid) {
-      installError = report.validationError || "Проверьте код плагина";
-      return;
-    }
-    if (scanDepStatus.missing.length > 0) {
-      installError = `Отсутствуют зависимости: ${scanDepStatus.missing.join(", ")}`;
-      return;
-    }
-    if (scanDepStatus.disabled.length > 0 && !confirmInstallDeps) {
-      installError = `Подтвердите включение зависимостей: ${scanDepStatus.disabled.join(", ")}`;
-      return;
-    }
-    installBusy = true;
-    try {
-      const grants = Array.from(selectedGrants);
-      if (!grants.includes("ui")) grants.unshift("ui");
-      await pluginEngine.installFromSource(draftSource, grants, true, {
-        enableDependencies: confirmInstallDeps,
+      if (!report.valid) {
+        installError = report.validationError || "Проверьте код плагина";
+        return;
+      }
+      const deps =
+        report.manifest.requires.length > 0
+          ? pluginEngine.getDependencyStatus(report.manifest.requires, report.manifest.id)
+          : { missing: [], disabled: [], satisfied: [] };
+      if (deps.missing.length > 0) {
+        installError = `Отсутствуют зависимости: ${deps.missing.join(", ")}`;
+        return;
+      }
+      if (deps.disabled.length > 0 && !depConfirm) {
+        installError = `Подтвердите включение зависимостей: ${deps.disabled.join(", ")}`;
+        return;
+      }
+      filePickSeq += 1;
+      await pluginEngine.installFromSource(src, grants, true, {
+        enableDependencies: depConfirm,
       });
-      draftSource = "";
-      lastScannedId = "";
-      confirmInstallDeps = false;
+      if (draftSource === src) {
+        draftSource = "";
+        lastScannedId = "";
+        confirmInstallDeps = false;
+      }
       activeTab = "installed";
       showToast("Плагин установлен и включён");
     } catch (err) {
@@ -377,7 +395,10 @@
       installError = "Файл превышает лимит 256 КБ";
       return;
     }
-    draftSource = await file.text();
+    const seq = ++filePickSeq;
+    const text = await file.text();
+    if (seq !== filePickSeq || installBusy) return;
+    draftSource = text;
     installError = "";
   }
 
