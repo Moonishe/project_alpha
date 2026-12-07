@@ -60,7 +60,7 @@ impl Transport for PaddedIntermediate {
         let len = checked_mtproto_len(buffer)?;
         if len == 4 {
             let data = i32::from_le_bytes(buffer[4..8].try_into().unwrap());
-            return Err(MtError::BadStatus { status: (-data) as u32 });
+            return Err(MtError::BadStatus { status: data.unsigned_abs() });
         }
         let len_u = len as usize;
         if len_u < 20 {
@@ -275,12 +275,31 @@ pub async fn connect_and_handshake(
     let ips = doh::resolve_host(&entry.host, doh_provider, custom_doh_url, ip_strategy)
         .await
         .map_err(|e| e.message)?;
-    let ip = *ips.first().ok_or("no IP for MTProto proxy")?;
-    let addr = SocketAddr::new(ip, entry.port);
-    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| "MTProto proxy connect timeout".to_owned())?
-        .map_err(|e| e.to_string())?;
+    if ips.is_empty() {
+        return Err("no IP for MTProto proxy".to_owned());
+    }
+    let connect_deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    let mut last_err = "MTProto proxy connect failed".to_owned();
+    let mut stream_opt = None;
+    for &ip in ips.iter().take(4) {
+        let Some(remaining) = connect_deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            last_err = "MTProto proxy connect timeout".to_owned();
+            break;
+        };
+        let addr = SocketAddr::new(ip, entry.port);
+        match tokio::time::timeout(remaining, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => {
+                stream_opt = Some(s);
+                break;
+            }
+            Ok(Err(e)) => last_err = e.to_string(),
+            Err(_) => {
+                last_err = "MTProto proxy connect timeout".to_owned();
+                break;
+            }
+        }
+    }
+    let mut stream = stream_opt.ok_or(last_err)?;
     let _ = stream.set_nodelay(true);
 
     if let MtprotoSecretKind::FakeTlsEe { ref sni } = secret.kind {
@@ -301,8 +320,9 @@ pub async fn connect_and_handshake(
         let mut tmp = [0u8; 2048];
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         let mut saw_appdata = false;
-        while tokio::time::Instant::now() < deadline {
-            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+        while let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+            let read_timeout = Duration::from_secs(5).min(remaining);
+            let n = tokio::time::timeout(read_timeout, stream.read(&mut tmp))
                 .await
                 .map_err(|_| "ee ServerHello timeout".to_owned())?
                 .map_err(|e| e.to_string())?;

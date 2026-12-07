@@ -333,7 +333,13 @@ pub fn try_compute_media_route(
                 })?;
             Some(route_for_entry(entry.clone(), settings))
         }
-        _ => None,
+        "" | "same" => None,
+        other => {
+            return Err(UiError::new(
+                "MEDIA_PROXY_UNAVAILABLE",
+                format!("unsupported media route mode: {other}"),
+            ));
+        }
     })
 }
 

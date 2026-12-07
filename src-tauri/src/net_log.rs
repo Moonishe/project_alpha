@@ -132,6 +132,11 @@ pub fn redact_secrets(input: &str) -> String {
         "x-api-key=",
         "api_key=",
         "apikey=",
+        "api_hash=",
+        "phone=",
+        "phone_code_hash=",
+        "access_token=",
+        "client_secret=",
         "token=",
         "secret=",
         "password=",
@@ -139,6 +144,15 @@ pub fn redact_secrets(input: &str) -> String {
         "key=",
         "bootstrap=",
         "bridge=",
+        "\"access_token\":",
+        "\"client_secret\":",
+        "\"api_key\":",
+        "\"apikey\":",
+        "\"api_hash\":",
+        "\"token\":",
+        "\"secret\":",
+        "\"password\":",
+        "\"authorization\":",
     ] {
         out = redact_after_marker_ci(&out, prefix);
     }

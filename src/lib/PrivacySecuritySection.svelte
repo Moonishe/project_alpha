@@ -127,7 +127,10 @@
     profileDraft = existing ? { ...existing, spoilerChatIds: [...existing.spoilerChatIds] } : globalDefaults(privacy);
   });
 
+  let secVersion = 0;
+
   function applySecurityDrafts(next: SecurityStatus) {
+    secVersion += 1;
     secStatus = next;
     lastSyncedSecKey = securityStatusKey(next);
     hiddenDraft = [...next.hiddenSlots];
@@ -143,10 +146,13 @@
   }
 
   async function loadSecurity() {
+    const myVersion = secVersion;
     try {
       const next = await api.securityStatus();
+      if (myVersion !== secVersion) return;
       applySecurityDrafts(next);
     } catch (err) {
+      if (myVersion !== secVersion) return;
       secError = describeError(err);
     }
   }
@@ -236,6 +242,7 @@
       );
       commitSecurityStatus(next);
       panicPinInput = "";
+      currentPinInput = "";
       secNotice = clear ? "Panic PIN удалён" : "Panic PIN сохранён";
     } catch (err) {
       secError = describeError(err);

@@ -143,20 +143,27 @@
     oneToOneActive = false;
   }
 
-  // Reset transform and any previous decoder error when switching messages or source.
+  // Reset transform and any previous decoder error when switching messages, peers, or source.
+  let lastPeerId: number | null = null;
   $effect(() => {
+    const peerId = viewer.message.peerId;
     const id = viewer.message.id;
     const src = viewer.src ?? "";
     playbackError = "";
-    if (src !== lastSrc) {
+    const srcChanged = src !== lastSrc;
+    if (srcChanged) {
       naturalW = 0;
       naturalH = 0;
       oneToOneActive = false;
       lastSrc = src;
     }
-    if (lastMessageId !== null && id !== lastMessageId) {
+    if (
+      (lastMessageId !== null && (id !== lastMessageId || peerId !== lastPeerId)) ||
+      (lastMessageId !== null && srcChanged && src !== "")
+    ) {
       resetTransform();
     }
+    lastPeerId = peerId;
     lastMessageId = id;
   });
 
@@ -313,7 +320,7 @@
   }
 
   function handlePointerDown(event: PointerEvent) {
-    if (scale <= MIN_SCALE || event.button !== 0) return;
+    if (dragging || scale <= MIN_SCALE || event.button !== 0) return;
     if (isVideoControlsHit(event.target, event.clientY)) return;
     dragging = true;
     dragPointerId = event.pointerId;
@@ -568,16 +575,17 @@
         style:transform={stageTransform}
         ondblclick={handleDoubleClick}
         onpointerdown={handlePointerDown}
+        onlostpointercapture={finishDrag}
       >
         {#key `${viewer.message.peerId}:${viewer.message.id}:${viewer.src}:${resumeAt}`}
           {#if isRound}
             <div class="round-frame">
               <!-- svelte-ignore a11y_media_has_caption -->
-              <video use:videoLifecycle={resumeAt} bind:this={videoEl} src={viewer.src} controls autoplay={!resumeAt} onerror={handleVideoError}></video>
+              <video use:videoLifecycle={resumeAt} bind:this={videoEl} src={viewer.src} controls controlsList={!canSave ? "nodownload" : undefined} autoplay={!resumeAt} onerror={handleVideoError}></video>
             </div>
           {:else}
             <!-- svelte-ignore a11y_media_has_caption -->
-            <video use:videoLifecycle={resumeAt} bind:this={videoEl} src={viewer.src} controls autoplay={!resumeAt} onerror={handleVideoError}></video>
+            <video use:videoLifecycle={resumeAt} bind:this={videoEl} src={viewer.src} controls controlsList={!canSave ? "nodownload" : undefined} autoplay={!resumeAt} onerror={handleVideoError}></video>
           {/if}
         {/key}
       </div>
@@ -591,6 +599,7 @@
         style:transform={stageTransform}
         ondblclick={handleDoubleClick}
         onpointerdown={handlePointerDown}
+        onlostpointercapture={finishDrag}
       >
         {#key viewer.src}
           <img
@@ -603,6 +612,11 @@
             onload={() => {
               naturalW = imgEl?.naturalWidth ?? 0;
               naturalH = imgEl?.naturalHeight ?? 0;
+            }}
+            onerror={(event) => {
+              if (event.currentTarget === imgEl) {
+                playbackError = "Не удалось загрузить изображение";
+              }
             }}
           />
         {/key}

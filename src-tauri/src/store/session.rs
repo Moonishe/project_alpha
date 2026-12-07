@@ -578,7 +578,7 @@ fn read_peer(conn: &Connection, peer: PeerId) -> rusqlite::Result<Option<PeerInf
     };
 
     Ok(row.map(|(peer_id, hash, subtype)| {
-        let subtype = subtype.map(|s| s as u8);
+        let subtype = subtype.and_then(|s| u8::try_from(s).ok());
         let auth = hash.map(PeerAuth::from_hash);
         match peer.kind() {
             // For users the stored dialog ID is the bare ID.

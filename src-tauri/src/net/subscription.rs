@@ -203,6 +203,10 @@ pub async fn fetch_subscription(
     let mut resp_opt = None;
 
     for hop in 0..=MAX_REDIRECTS {
+        let remaining = FETCH_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(UiError::new("SUB_FETCH_FAILED", "таймаут загрузки подписки"));
+        }
         let hop_host = current_url
             .host_str()
             .ok_or_else(|| UiError::new("SUB_INVALID", "missing subscription host"))?
@@ -215,8 +219,8 @@ pub async fn fetch_subscription(
         }
         let hop_port = current_url.port_or_known_default().unwrap_or(443);
         let mut builder = reqwest::Client::builder()
-            .timeout(FETCH_TIMEOUT)
-            .connect_timeout(Duration::from_secs(10))
+            .timeout(remaining)
+            .connect_timeout(Duration::from_secs(10).min(remaining))
             .redirect(reqwest::redirect::Policy::none());
         let bare_host = hop_host.trim_start_matches('[').trim_end_matches(']');
         if bare_host.parse::<IpAddr>().is_err() {
@@ -340,8 +344,12 @@ pub async fn fetch_subscription(
         }
     }
 
+    const MAX_SUB_ENTRIES: usize = 500;
     let text = String::from_utf8_lossy(&bytes);
     let mut entries = proxy_store::parse_proxy_links(&text);
+    if entries.len() > MAX_SUB_ENTRIES {
+        entries.truncate(MAX_SUB_ENTRIES);
+    }
     for entry in &mut entries {
         entry.subscription_id = Some(sub.id.clone());
     }

@@ -41,6 +41,10 @@ static TRAY_ICON_DIRTY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
+static TASKBAR_BADGE_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(windows)]
 struct DesktopStatus {
     tray: Mutex<TrayStatus>,
     appearance_write: Mutex<()>,
@@ -159,10 +163,13 @@ pub fn refresh_unread<R: Runtime>(app: &AppHandle<R>) {
             if let Some(status) = change_status(&handle, |status| {
                 status.set_unread(unread)
                     || TRAY_ICON_DIRTY.load(std::sync::atomic::Ordering::Relaxed)
+                    || TASKBAR_BADGE_DIRTY.load(std::sync::atomic::Ordering::Relaxed)
             }) {
                 set_tray_pixels(&handle, status);
                 if let Some(window) = handle.get_webview_window(MAIN) {
                     apply_taskbar_badge(&window, status);
+                } else {
+                    TASKBAR_BADGE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             } else {
                 return;
@@ -207,9 +214,12 @@ fn set_tray_pixels<R: Runtime>(app: &AppHandle<R>, status: TrayStatus) {
 
 #[cfg(windows)]
 fn apply_taskbar_badge<R: Runtime>(window: &tauri::WebviewWindow<R>, status: TrayStatus) {
-    let _ = window.set_overlay_icon(
-        tray_badge::overlay_pixels(status.unread, status.appearance).map(native_image),
-    );
+    let applied = window
+        .set_overlay_icon(
+            tray_badge::overlay_pixels(status.unread, status.appearance).map(native_image),
+        )
+        .is_ok();
+    TASKBAR_BADGE_DIRTY.store(!applied, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(windows)]

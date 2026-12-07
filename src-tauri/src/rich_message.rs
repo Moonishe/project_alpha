@@ -395,7 +395,8 @@ impl Decoder<'_> {
             R::TextSpoiler(t) => (&t.text, Some(("spoiler", None))),
             R::TextUrl(t) => (
                 &t.text,
-                Self::fits_payload(&t.url).then(|| ("textUrl", Some(t.url.clone()))),
+                (Self::fits_payload(&t.url) && is_safe_rich_url(&t.url))
+                    .then(|| ("textUrl", Some(t.url.clone()))),
             ),
             R::TextAutoUrl(t) => (&t.text, Some(("url", None))),
             R::TextEmail(t) => (
@@ -474,7 +475,9 @@ impl Decoder<'_> {
             B::Callback(callback) if !callback.requires_password && callback.data.len() <= 256 => {
                 ("callback", Some(STANDARD.encode(&callback.data)))
             }
-            B::Url(url) if Self::fits_payload(&url.url) => ("url", Some(url.url.clone())),
+            B::Url(url) if Self::fits_payload(&url.url) && is_safe_rich_url(&url.url) => {
+                ("url", Some(url.url.clone()))
+            }
             B::Copy(copy) if Self::fits_payload(&copy.copy_text) => {
                 ("copy", Some(copy.copy_text.clone()))
             }
@@ -486,6 +489,16 @@ impl Decoder<'_> {
             text,
         })
     }
+}
+
+fn is_safe_rich_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("tg://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
 }
 
 pub(crate) fn find_document(

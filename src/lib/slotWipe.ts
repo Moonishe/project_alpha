@@ -27,27 +27,30 @@ export function clearSlotWebData(slot: string): boolean {
     if (typeof localStorage !== "undefined") {
       const raw = localStorage.getItem(DRAFTS_KEY);
       if (raw !== null) {
-        const parsed = JSON.parse(raw) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        let parsed: unknown = null;
+        let parseFailed = false;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          parseFailed = true;
+        }
+        if (parseFailed || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          // Corrupt/unexpected shape must not leave stale data behind on wipe.
+          if (parseFailed) storageOk = false;
+          localStorage.removeItem(DRAFTS_KEY);
+        } else {
           const next = Object.fromEntries(
             Object.entries(parsed as Record<string, unknown>).filter(
               ([key]) => !key.startsWith(draftPrefix),
             ),
           );
           localStorage.setItem(DRAFTS_KEY, JSON.stringify(next));
-        } else {
-          // Corrupt/unexpected shape must not leave stale data behind on wipe.
-          localStorage.removeItem(DRAFTS_KEY);
         }
       }
     }
   } catch {
+    // Never delete the shared DRAFTS_KEY on a storage/quota error (that would wipe other slots).
     storageOk = false;
-    try {
-      if (typeof localStorage !== "undefined") localStorage.removeItem(DRAFTS_KEY);
-    } catch {
-      // Already marked storageOk = false.
-    }
   }
 
   try {
@@ -71,13 +74,22 @@ export function clearSlotWebData(slot: string): boolean {
     storageOk = false;
   }
 
-  clearLookerSlot(slot);
-  clearRecentChats(slot);
-  clearSettingsPresetsSlot(slot);
-  clearP2pKeysForSlot(slot);
-  forgetMediaUrls(slot);
-  clearEvictedMediaCache(slot);
-  clearTextPreviewCache(slot);
+  const cleanupSteps: Array<() => void> = [
+    () => clearLookerSlot(slot),
+    () => clearRecentChats(slot),
+    () => clearSettingsPresetsSlot(slot),
+    () => clearP2pKeysForSlot(slot),
+    () => forgetMediaUrls(slot),
+    () => clearEvictedMediaCache(slot),
+    () => clearTextPreviewCache(slot),
+  ];
+  for (const step of cleanupSteps) {
+    try {
+      step();
+    } catch {
+      storageOk = false;
+    }
+  }
 
   return storageOk;
 }

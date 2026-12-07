@@ -92,6 +92,25 @@ impl ServerCertVerifier for FrontingVerifier {
     }
 }
 
+fn extract_authority_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[..end].trim().to_ascii_lowercase();
+        }
+        return String::new();
+    }
+    if trimmed.matches(':').count() > 1 {
+        return trimmed.to_ascii_lowercase();
+    }
+    trimmed
+        .split(':')
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase()
+}
+
 fn roots() -> Arc<RootCertStore> {
     static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     ROOTS
@@ -124,7 +143,7 @@ pub fn tls_client_config(check_hostname: bool, expected_domain: Option<&str>) ->
             })
             .clone()
     } else if let Some(host) = expected_domain
-        .map(|d| d.split(':').next().unwrap_or(d).trim().to_ascii_lowercase())
+        .map(extract_authority_host)
         .filter(|h| !h.is_empty())
     {
         let cache = FRONTING.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
@@ -338,6 +357,15 @@ impl RawWebSocket {
             if code != 101 {
                 return Err(format!("WS HTTP {code}"));
             }
+            let upgrade_ok = headers
+                .get("upgrade")
+                .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("websocket")));
+            let conn_ok = headers
+                .get("connection")
+                .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
+            if !upgrade_ok || !conn_ok {
+                return Err("WS missing Upgrade/Connection headers".to_owned());
+            }
             let accept = headers.get("sec-websocket-accept").map(String::as_str).unwrap_or("");
             if accept != expected_accept {
                 return Err("WS invalid Sec-WebSocket-Accept".to_owned());
@@ -387,14 +415,21 @@ impl RawWebSocket {
 
     pub async fn send_batch_binary(&self, parts: &[Vec<u8>]) -> Result<(), String> {
         let mut writer = self.writer.lock().await;
+        if self.is_closed() {
+            return Err("WS closed".to_owned());
+        }
         for part in parts {
             let frame = encode_client_frame(OP_BINARY, part);
-            writer
-                .write_all(&frame)
-                .await
-                .map_err(|e| e.to_string())?;
+            if let Err(e) = writer.write_all(&frame).await {
+                self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err(e.to_string());
+            }
         }
-        writer.flush().await.map_err(|e| e.to_string())
+        if let Err(e) = writer.flush().await {
+            self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(e.to_string());
+        }
+        Ok(())
     }
 
     pub async fn send_ping(&self) -> Result<(), String> {
@@ -404,8 +439,10 @@ impl RawWebSocket {
     pub async fn close(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
-            let _ = self.write_frame(OP_CLOSE, &[]).await;
+            let frame = encode_client_frame(OP_CLOSE, &[]);
             let mut writer = self.writer.lock().await;
+            let _ = writer.write_all(&frame).await;
+            let _ = writer.flush().await;
             let _ = writer.shutdown().await;
         })
         .await;
@@ -414,6 +451,9 @@ impl RawWebSocket {
     async fn write_frame(&self, opcode: u8, payload: &[u8]) -> Result<(), String> {
         let frame = encode_client_frame(opcode, payload);
         let mut writer = self.writer.lock().await;
+        if opcode != OP_CLOSE && self.is_closed() {
+            return Err("WS closed".to_owned());
+        }
         if let Err(e) = writer.write_all(&frame).await {
             self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(e.to_string());
@@ -429,7 +469,9 @@ impl RawWebSocket {
         if self.is_closed() {
             return Err("WS closed".to_owned());
         }
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| "WS timeout overflow".to_owned())?;
         let mut reader = tokio::time::timeout_at(deadline, self.reader.lock())
             .await
             .map_err(|_| "WS read timeout".to_owned())?;
@@ -526,8 +568,15 @@ impl RawWebSocket {
             .await
             .map_err(|e| e.to_string())?;
         let fin = (head[0] & 0x80) != 0;
+        let rsv = head[0] & 0x70;
         let opcode = head[0] & 0x0f;
         let masked = (head[1] & 0x80) != 0;
+        if rsv != 0 {
+            return Err("WS unexpected RSV bits".to_owned());
+        }
+        if masked {
+            return Err("WS server frame must not be masked".to_owned());
+        }
         let len_u64 = match head[1] & 0x7f {
             126 => {
                 let mut ext = [0u8; 2];

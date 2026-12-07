@@ -161,7 +161,14 @@ pub(crate) async fn quote_signed_gift(
             "Выберите пользователя",
         ));
     }
-    let (text, entities) = crate::markup::parse(comment.trim());
+    let trimmed_comment = comment.trim();
+    if trimmed_comment.len() > 2048 {
+        return Err(UiError::new(
+            "GIFT_COMMENT_LONG",
+            "Комментарий к подарку слишком длинный",
+        ));
+    }
+    let (text, entities) = crate::markup::parse(trimmed_comment);
     if text.encode_utf16().count() > MAX_COMMENT_UNITS {
         return Err(UiError::new(
             "GIFT_COMMENT_LONG",

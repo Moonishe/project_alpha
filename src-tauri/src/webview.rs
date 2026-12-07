@@ -34,6 +34,9 @@ fn advance_focus_generation() -> u64 {
 /// A destroyed window takes its WebView with it, and the next one starts at the
 /// normal level, so the flag must not stay set.
 pub fn on_destroyed<R: Runtime>(window: &Window<R>) {
+    if window.label() != "main" {
+        return;
+    }
     advance_focus_generation();
     BLUR_LOW.store(false, Ordering::SeqCst);
     LOW.store(false, Ordering::SeqCst);
@@ -43,7 +46,12 @@ pub fn on_destroyed<R: Runtime>(window: &Window<R>) {
 }
 
 pub fn on_resized<R: Runtime>(window: &Window<R>) {
-    let minimized = window.is_minimized().unwrap_or(false);
+    if window.label() != "main" {
+        return;
+    }
+    let Ok(minimized) = window.is_minimized() else {
+        return;
+    };
     if LOW.swap(minimized, Ordering::SeqCst) == minimized {
         return;
     }
@@ -63,6 +71,9 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
 }
 
 pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
+    if window.label() != "main" {
+        return;
+    }
     let generation = advance_focus_generation();
     if focused {
         if BLUR_LOW.swap(false, Ordering::SeqCst) {

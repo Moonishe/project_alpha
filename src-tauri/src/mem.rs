@@ -236,7 +236,9 @@ mod imp {
     use std::collections::HashSet;
     use std::mem::{size_of, zeroed};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
@@ -279,6 +281,11 @@ mod imp {
             unsafe {
                 let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                 if handle.is_null() {
+                    if GetLastError() == ERROR_ACCESS_DENIED {
+                        // Inaccessible descendant is still alive; don't force a full
+                        // system snapshot every title tick just because we can't inspect it.
+                        alive.insert(pid);
+                    }
                     continue;
                 }
                 let mut times: [FILETIME; 4] = zeroed();
@@ -316,6 +323,10 @@ mod imp {
 
             let mut processes = Vec::with_capacity(256);
             let mut more = Process32FirstW(handle, &mut entry);
+            if more == 0 {
+                CloseHandle(handle);
+                return None;
+            }
             while more != 0 {
                 processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
                 more = Process32NextW(handle, &mut entry);

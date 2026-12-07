@@ -207,21 +207,23 @@ function createPluginEngine() {
       hook,
       detail,
     };
-    const prev = activityByPlugin[pluginId] ?? [];
+    const prev = Object.hasOwn(activityByPlugin, pluginId) ? activityByPlugin[pluginId] : [];
     const next = [entry, ...prev];
     if (next.length > MAX_ACTIVITY_PER_PLUGIN) next.length = MAX_ACTIVITY_PER_PLUGIN;
     activityByPlugin = { ...activityByPlugin, [pluginId]: next };
   }
 
   function recordStat(pluginId: string, elapsedMs: number, error: string | null) {
-    const prev = stats[pluginId] ?? {
-      calls: 0,
-      errors: 0,
-      totalMs: 0,
-      avgMs: 0,
-      maxMs: 0,
-      lastError: null,
-    };
+    const prev = Object.hasOwn(stats, pluginId)
+      ? stats[pluginId]
+      : {
+          calls: 0,
+          errors: 0,
+          totalMs: 0,
+          avgMs: 0,
+          maxMs: 0,
+          lastError: null,
+        };
     const calls = prev.calls + 1;
     const totalMs = prev.totalMs + elapsedMs;
     stats = {
@@ -267,6 +269,9 @@ function createPluginEngine() {
       if (!p.enabled || (p.builtin && isCanonicalBuiltin(p))) continue;
       const violation = await checkPluginPolicy(p);
       if (!violation) continue;
+      // Re-check current plugin record so an in-flight edit/reload cannot be disabled by a stale scan.
+      const current = plugins.find((item) => item.id === p.id);
+      if (!current || !current.enabled || current.source !== p.source) continue;
       pushLog("warn", p.id, `Плагин отключён: ${violation}`);
       pushActivity(p.id, "sandbox", violation);
       try {
@@ -444,29 +449,37 @@ function createPluginEngine() {
       ),
   );
 
+  let resetGen = 0;
+
   async function init(): Promise<void> {
     if (initialized) return;
     if (initPromise) return initPromise;
+    const myResetGen = resetGen;
     initPromise = (async () => {
       busy = true;
       try {
         const snap = await api.pluginsList();
+        if (myResetGen !== resetGen) return;
         await applySnapshot(snap);
-        initialized = true;
+        if (myResetGen === resetGen) initialized = true;
       } catch (err) {
+        if (myResetGen !== resetGen) return;
         pushLog("warn", "core", `Не удалось загрузить плагины: ${err instanceof Error ? err.message : String(err)}`);
         plugins = mergeWithBuiltins([]);
-        initialized = true;
       } finally {
-        busy = false;
-        initPromise = null;
+        if (myResetGen === resetGen) {
+          busy = false;
+          initPromise = null;
+        }
       }
     })();
     return initPromise;
   }
 
   function reset(): void {
+    resetGen += 1;
     syncGen += 1;
+    busy = false;
     sandbox.dispose();
     ayuFilter.stop();
     ayuFilter.configure("", true);
@@ -699,42 +712,44 @@ function createPluginEngine() {
 
   async function importBackup(rawJson: string): Promise<void> {
     let payload = rawJson;
+    let parsed: { safeMode?: boolean; plugins?: Array<Record<string, unknown>> } | null = null;
     try {
-      const parsed = JSON.parse(rawJson) as {
-        safeMode?: boolean;
-        plugins?: Array<Record<string, unknown>>;
-      };
-      if (parsed && typeof parsed === "object" && Array.isArray(parsed.plugins)) {
-        const sanitized: Array<Record<string, unknown>> = [];
-        for (const raw of parsed.plugins) {
-          if (!raw || typeof raw !== "object") continue;
-          const id = typeof raw.id === "string" ? raw.id : "";
-          const source = typeof raw.source === "string" ? raw.source : "";
-          const canonical = isCanonicalBuiltin({ id, source });
-          let enabled = Boolean(raw.enabled);
-          if (!canonical && enabled) {
-            const violation = await checkPluginPolicy({ id, source, builtin: false });
-            if (violation) {
-              enabled = false;
-              pushLog("warn", id || "backup", `Импортирован отключённым: ${violation}`);
-            }
-          }
-          const manifest = parsePluginManifest(source);
-          const allowedPerms = new Set<string>([...manifest.permissions, "ui"]);
-          const grantedPermissions = Array.isArray(raw.grantedPermissions)
-            ? [...new Set(raw.grantedPermissions.filter((p): p is string => typeof p === "string" && allowedPerms.has(p)))]
-            : undefined;
-          sanitized.push({
-            ...raw,
-            ...(grantedPermissions ? { grantedPermissions } : {}),
-            builtin: canonical,
-            enabled,
-          });
-        }
-        payload = JSON.stringify({ ...parsed, plugins: sanitized });
+      const candidate = JSON.parse(rawJson);
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        parsed = candidate as { safeMode?: boolean; plugins?: Array<Record<string, unknown>> };
       }
     } catch {
-      // Let backend return the canonical parse error.
+      // Let backend return the canonical JSON parse error.
+      parsed = null;
+    }
+    if (parsed && Array.isArray(parsed.plugins)) {
+      const sanitized: Array<Record<string, unknown>> = [];
+      for (const raw of parsed.plugins) {
+        if (!raw || typeof raw !== "object") continue;
+        const id = typeof raw.id === "string" ? raw.id : "";
+        const source = typeof raw.source === "string" ? raw.source : "";
+        const canonical = isCanonicalBuiltin({ id, source });
+        let enabled = raw.enabled === true;
+        if (!canonical && enabled) {
+          const violation = await checkPluginPolicy({ id, source, builtin: false });
+          if (violation) {
+            enabled = false;
+            pushLog("warn", id || "backup", `Импортирован отключённым: ${violation}`);
+          }
+        }
+        const manifest = parsePluginManifest(source);
+        const allowedPerms = new Set<string>([...manifest.permissions, "ui"]);
+        const grantedPermissions = Array.isArray(raw.grantedPermissions)
+          ? [...new Set(raw.grantedPermissions.filter((p): p is string => typeof p === "string" && allowedPerms.has(p)))]
+          : undefined;
+        sanitized.push({
+          ...raw,
+          ...(grantedPermissions ? { grantedPermissions } : {}),
+          builtin: canonical,
+          enabled,
+        });
+      }
+      payload = JSON.stringify({ ...parsed, plugins: sanitized });
     }
     const snap = await api.pluginsImportBackup(payload);
     pushLog("info", "core", `Импортирован бэкап плагинов (${snap.plugins.length})`);
@@ -944,7 +959,7 @@ function createPluginEngine() {
   async function verifyPluginCopy(pluginId: string | undefined, text: string): Promise<boolean> {
     if (!pluginId) return true;
     const p = plugins.find((item) => item.id === pluginId);
-    if (!p) return true;
+    if (!p || !p.enabled) return false;
     return await guardPluginDlp(p, "copyToClipboard", text);
   }
 

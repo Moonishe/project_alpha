@@ -58,14 +58,25 @@ pub enum LoadedKeys {
 /// so a broken custom config does not silently swap the user's API keys for the
 /// built-in Telegram Desktop ones.
 pub fn load_keys_status(dir: &Path) -> LoadedKeys {
-    let raw = match fs::read(path(dir)) {
-        Ok(raw) => raw,
+    const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+    let file = match fs::File::open(path(dir)) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return LoadedKeys::Missing,
         Err(err) => {
             tracing::warn!("config.json cannot be read ({err}); refusing built-in key fallback");
             return LoadedKeys::Corrupt;
         }
     };
+    let mut raw = Vec::new();
+    let mut limited = std::io::Read::take(file, MAX_CONFIG_BYTES + 1);
+    if let Err(err) = std::io::Read::read_to_end(&mut limited, &mut raw) {
+        tracing::warn!("config.json cannot be read ({err}); refusing built-in key fallback");
+        return LoadedKeys::Corrupt;
+    }
+    if raw.len() as u64 > MAX_CONFIG_BYTES {
+        tracing::warn!("config.json exceeds {MAX_CONFIG_BYTES} bytes; refusing built-in key fallback");
+        return LoadedKeys::Corrupt;
+    }
     let value: serde_json::Value = match serde_json::from_slice(&raw) {
         Ok(value) => value,
         Err(err) => {

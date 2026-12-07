@@ -508,7 +508,7 @@ fn valid_url(url: &str) -> bool {
                         authority.is_some_and(|s| !s.is_empty())
                             && tauri::Url::parse(url).is_ok_and(|u| u.has_host())
                     }
-                    "tg" | "mailto" | "tel" => true,
+                    "tg" | "mailto" | "tel" => utf16_len(url) <= 2048,
                     _ => false,
                 }
         }

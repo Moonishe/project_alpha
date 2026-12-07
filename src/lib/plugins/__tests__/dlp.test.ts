@@ -80,4 +80,15 @@ describe("plugin DLP secret, phone & login-code protection", () => {
     const settled = await pending;
     expect(settled.decision).toBe("deny");
   });
+
+  it("detects a phone number even after an earlier >15-digit numeric ID and fails closed on sync throw", async () => {
+    const text = "Order 12345678901234567890 contact +7 (999) 123-45-67";
+    expect(scanPluginDlp(text).some((f) => f.kind === "phone")).toBe(true);
+
+    registerPluginDlpHandler(() => {
+      throw new Error("sync boom");
+    });
+    const res = await checkPluginOutboundDlp("p1", "P1", "sendMessage", text);
+    expect(res.decision).toBe("deny");
+  });
 });

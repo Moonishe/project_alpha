@@ -173,6 +173,9 @@ async fn fetch_blocked(client: &Client, block_list: &BlockList) -> Result<HashSe
         let mut offset = 0i32;
         let mut pages = 0usize;
         loop {
+            if pages >= 200 {
+                return Err(UiError::internal("block-list pagination exceeded safety limit"));
+            }
             let page = client
                 .invoke(&tl::functions::contacts::GetBlocked {
                     my_stories_from: false,
@@ -183,7 +186,12 @@ async fn fetch_blocked(client: &Client, block_list: &BlockList) -> Result<HashSe
             pages += 1;
             let (rows, count) = match page {
                 Blocked::Blocked(page) => (page.blocked, None),
-                Blocked::Slice(page) => (page.blocked, Some(page.count)),
+                Blocked::Slice(page) => {
+                    if page.count < 0 {
+                        return Err(UiError::internal("invalid negative block-list count"));
+                    }
+                    (page.blocked, Some(page.count))
+                }
             };
             let len = rows.len() as i32;
             peers.extend(

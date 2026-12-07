@@ -62,6 +62,7 @@
 
   function applySession(next: RoundWindowSession): void {
     if (!next || typeof next !== "object" || !isSafeMediaUrl(next.src)) {
+      video?.pause();
       error = true;
       playing = false;
       sendCommand("error", null);
@@ -72,11 +73,20 @@
     const sameMedia = mediaKey === lastSentMediaKey;
     lastSentMediaKey = mediaKey;
 
+    if (!sameMedia) {
+      video?.pause();
+    }
+
     session = next;
     error = false;
     duration = next.durationSec > 0 ? next.durationSec : sameMedia ? duration : 0;
     if (!sameMedia && Number.isFinite(next.positionSec) && next.positionSec >= 0) {
       position = next.positionSec;
+    }
+
+    if (!sameMedia) {
+      // Wait for the keyed <video> element to mount for the new media instead of playing the old one.
+      return;
     }
 
     const el = video;

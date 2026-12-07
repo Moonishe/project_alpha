@@ -126,11 +126,13 @@ export function scanPluginDlp(text: string): DlpFinding[] {
     }
 
     if (!seenKinds.has("phone")) {
-      const phone = PHONE_RE.exec(sample);
-      if (phone) {
+      const phoneRe = new RegExp(PHONE_RE.source, "g");
+      let phone: RegExpExecArray | null;
+      while ((phone = phoneRe.exec(sample)) !== null) {
         const digits = phone[0].replace(/\D/g, "");
         if (digits.length >= 10 && digits.length <= 15) {
           add("phone", "Номер телефона", phone[0]);
+          break;
         }
       }
     }
@@ -205,7 +207,8 @@ export async function checkPluginOutboundDlp(
       cancelPending = () => done("deny");
       pendingDlpCancels.add(cancelPending);
       timer = setTimeout(() => done("deny"), DLP_PROMPT_TIMEOUT_MS);
-      Promise.resolve(handler(prompt))
+      Promise.resolve()
+        .then(() => handler(prompt))
         .then((res) => done(res))
         .catch(() => done("deny"));
     });

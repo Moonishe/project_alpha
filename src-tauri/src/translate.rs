@@ -437,11 +437,26 @@ fn parse_tag(body: &str) -> Option<(bool, &'static str, Option<String>)> {
         "pre" => Some((false, "pre", None)),
         "tg-spoiler" | "spoiler" => Some((false, "spoiler", None)),
         "a" => {
-            let href = extract_href(trimmed).map(|v| unescape_html(&v));
+            let href = extract_href(trimmed)
+                .map(|v| unescape_html(&v))
+                .filter(|url| is_safe_link_url(url));
             Some((false, "textUrl", href))
         }
         _ => None,
     }
+}
+
+fn is_safe_link_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("tg://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
 }
 
 fn extract_href(tag: &str) -> Option<String> {
@@ -660,6 +675,9 @@ pub async fn translate_text(
     let provider = normalize_provider(provider_override, &settings)?;
     if text.trim().is_empty() {
         return Err(UiError::new("TRANSLATE_EMPTY", "текст пуст"));
+    }
+    if text.len() > 64 * 1024 {
+        return Err(UiError::new("TRANSLATE_TOO_LONG", "текст слишком длинный для перевода"));
     }
     let (out_text, out_entities) = if provider == "telegram" {
         let handles = crate::actions::handles_for_action(tg, slot).await?;
@@ -900,7 +918,7 @@ async fn translate_external(
         let allowed: std::collections::HashSet<&str> = entities.iter()
             .filter(|e| e.kind == "textUrl" && e.offset >= 0 && e.length > 0)
             .filter_map(|e| e.target.as_deref())
-            .filter(|url| !url.is_empty())
+            .filter(|url| is_safe_link_url(url))
             .collect();
         let (plain, mut translated) = html_to_entities(&cleaned);
         translated.retain(|e| e.kind != "textUrl"
@@ -1408,9 +1426,7 @@ async fn translate_llm(
     };
     let parsed = Url::parse(&url)
         .map_err(|_| UiError::new("INVALID_LLM_URL", "некорректный URL для LLM"))?;
-    let proxy_active = settings.proxy_enabled
-        || settings.tg_ws_proxy_enabled
-        || !settings.proxy_url.trim().is_empty();
+    let proxy_active = crate::net::http_client::has_active_http_proxy(settings_store)?;
     let mut pinned: Option<(String, Vec<std::net::SocketAddr>)> = None;
     if !proxy_active
         && let Some(Host::Domain(host)) = parsed.host()

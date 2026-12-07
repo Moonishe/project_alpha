@@ -46,6 +46,11 @@ fn current_allowed_roots() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+fn is_unc_or_device_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.starts_with(r"\\") || raw.starts_with("//")
+}
+
 fn is_path_within_roots(canon_file: &Path, roots: &[PathBuf]) -> bool {
     let clean_file = normalize_display_path(canon_file);
     #[cfg(windows)]
@@ -55,6 +60,9 @@ fn is_path_within_roots(canon_file: &Path, roots: &[PathBuf]) -> bool {
         #[cfg(windows)]
         {
             let root_str = clean_root.to_string_lossy().to_lowercase();
+            if file_str == root_str {
+                return true;
+            }
             let prefix = if root_str.ends_with('\\') || root_str.ends_with('/') {
                 root_str
             } else {
@@ -179,6 +187,9 @@ fn has_linked_ancestor(path: &Path) -> bool {
 }
 
 fn validate_real_dir(path: &Path) -> Option<PathBuf> {
+    if is_unc_or_device_path(path) {
+        return None;
+    }
     path.to_str()?;
     let meta = fs::symlink_metadata(path).ok()?;
     if is_link(&meta) || !meta.is_dir() {
@@ -407,6 +418,9 @@ pub(crate) fn scan_media_items(
             else {
                 continue;
             };
+            if !is_path_within_roots(&clean_item, std::slice::from_ref(&clean_dir)) {
+                continue;
+            }
             let Some(item_path_str) = clean_item.to_str() else {
                 continue;
             };
@@ -510,6 +524,12 @@ pub(crate) fn read_validated_media_file_in_roots(
     path: &Path,
     roots: &[PathBuf],
 ) -> Result<Vec<u8>, UiError> {
+    if is_unc_or_device_path(path) {
+        return Err(UiError::new(
+            "PATH_NOT_ALLOWED",
+            "network/UNC paths are not allowed",
+        ));
+    }
     let meta = fs::symlink_metadata(path)?;
     if is_link(&meta) {
         return Err(UiError::new(
@@ -754,7 +774,24 @@ mod local_thumb_cache {
         let mut candidates: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path == keep || path.extension().and_then(|s| s.to_str()) != Some("jpg") {
+            if path == keep {
+                continue;
+            }
+            let ext = path.extension().and_then(|s| s.to_str());
+            if ext == Some("tmp") {
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    let stale = meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| SystemTime::now().duration_since(m).ok())
+                        .is_some_and(|age| age > std::time::Duration::from_secs(300));
+                    if stale && meta.is_file() && !is_link(&meta) {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+                continue;
+            }
+            if ext != Some("jpg") {
                 continue;
             }
             if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -1394,6 +1431,21 @@ mod tests {
 
         let err_empty = read_validated_media_file_in_roots(&in_file, &[]).unwrap_err();
         assert_eq!(err_empty.code, "PATH_NOT_ALLOWED");
+
+        // Top-level registered folder itself must pass root containment (needed by list_local_media).
+        assert!(is_path_within_roots(&allowed_canon[0], &allowed_canon));
+        // Sibling prefix must still be rejected.
+        let sibling = allowed_canon[0].with_file_name("allowed2");
+        assert!(!is_path_within_roots(&sibling, &allowed_canon));
+
+        // Windows UNC / network paths must be rejected before any filesystem access.
+        assert!(validate_real_dir(Path::new(r"\\attacker\share")).is_none());
+        let unc_err = read_validated_media_file_in_roots(
+            Path::new(r"\\attacker\share\photo.jpg"),
+            &allowed_canon,
+        )
+        .unwrap_err();
+        assert_eq!(unc_err.code, "PATH_NOT_ALLOWED");
 
         let _ = fs::remove_dir_all(&root);
     }

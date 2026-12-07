@@ -395,4 +395,26 @@ describe("settings storage sanitization", () => {
       expect(JSON.parse(localStorage.getItem(KEY)!).atmosphere).toBe(atm);
     }
   });
+
+  it("ignores untrusted includeSecurity flag inside backup JSON and preserves zalgoFilter", async () => {
+    vi.resetModules();
+    const mod = await import("./settings.svelte");
+    mod.settings.pluginProtectionLevel = "maximum";
+    mod.settings.linkGuardMode = "strict";
+    mod.settings.zalgoFilter = true;
+
+    const crafted = JSON.stringify({
+      schemaVersion: 1,
+      includeSecurity: true,
+      settings: {
+        pluginProtectionLevel: "optimal",
+        linkGuardMode: "off",
+        zalgoFilter: false,
+      },
+    });
+    mod.importSettingsJson(crafted);
+    expect(mod.settings.pluginProtectionLevel).toBe("maximum");
+    expect(mod.settings.linkGuardMode).toBe("strict");
+    expect(mod.settings.zalgoFilter).toBe(true);
+  });
 });
