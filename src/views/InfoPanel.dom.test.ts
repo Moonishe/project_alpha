@@ -9,6 +9,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 
 import { activateAccount, type PeerInfo } from "../lib/ipc";
 import { settings } from "../lib/settings.svelte";
+import { toastState } from "../lib/notify.svelte";
 import { onTestCleanup } from "../lib/test-setup/cleanup";
 import { makeMessage } from "../lib/test-setup/fixtures";
 import { callsOf, deferredInvoke, stubCommand } from "../lib/test-setup/tauri";
@@ -449,5 +450,79 @@ describe("InfoPanel warnings, Scam Registry, and Link Guard", () => {
     expect(callsOf("open_checked_external_url")[0].args[0]).toEqual({
       url: "https://bit.ly/safe-invite",
     });
+  });
+
+  it("displays the numeric profile ID next to the profile name and copies it on click", async () => {
+    const prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      stubCommand("peer_info", makePeerInfo(1930060042, [], { kind: "user", title: "Alex" }));
+
+      const view = mountPanel(1930060042);
+      await settle();
+
+      const pill = view.container.querySelector(".profile-name .hero-id-pill") as HTMLButtonElement | null;
+      expect(pill).not.toBeNull();
+      expect(pill?.textContent?.trim()).toBe("1930060042");
+
+      pill?.click();
+      await settle();
+      expect(writeText).toHaveBeenCalledWith("1930060042");
+      expect(pill?.textContent?.trim()).toBe("1930060042 ✓");
+    } finally {
+      if (prevClipboard) {
+        Object.defineProperty(navigator, "clipboard", prevClipboard);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).clipboard;
+      }
+    }
+  });
+
+  it("falls back from malformed technical.rawId and stays clean when clipboard rejects", async () => {
+    const prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      stubCommand(
+        "peer_info",
+        makePeerInfo(1930060042, [], {
+          kind: "user",
+          title: "Alex",
+          technical: {
+            rawId: "not-a-number",
+            peerType: "user",
+            flags: [],
+          },
+        }),
+      );
+
+      const view = mountPanel(1930060042);
+      await settle();
+
+      const pill = view.container.querySelector(".profile-name .hero-id-pill") as HTMLButtonElement | null;
+      expect(pill?.textContent?.trim()).toBe("1930060042");
+
+      const seqBefore = toastState.seq;
+      pill?.click();
+      await settle();
+      expect(writeText).toHaveBeenCalledWith("1930060042");
+      expect(pill?.textContent?.trim()).toBe("1930060042");
+      expect(toastState.seq).toBeGreaterThan(seqBefore);
+      expect(toastState.kind).toBe("error");
+      expect(toastState.text).toContain("Не удалось скопировать");
+    } finally {
+      if (prevClipboard) {
+        Object.defineProperty(navigator, "clipboard", prevClipboard);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).clipboard;
+      }
+    }
   });
 });

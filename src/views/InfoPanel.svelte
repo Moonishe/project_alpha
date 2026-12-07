@@ -31,6 +31,7 @@
     type LinkOpenRequest,
   } from "../lib/linkGuard";
   import { settings } from "../lib/settings.svelte";
+  import { showToast } from "../lib/notify.svelte";
   import { formatMaskedPhone } from "../lib/phoneMask";
   import { sanitizeDisplayLabel, stripZalgo } from "../lib/textSanitize";
   import { fallbackPeerTint } from "../lib/peerTint";
@@ -621,9 +622,21 @@
     }
   }
 
+  const heroRawId = $derived.by(() => {
+    if (!info) return "";
+    const techRaw = info.technical?.rawId?.trim();
+    if (techRaw && /^[1-9]\d{0,19}$/.test(techRaw)) return techRaw;
+    if (!Number.isSafeInteger(info.id) || info.id === 0) return "";
+    return extractPeerIdPair(info.id, info.kind).rawId;
+  });
+
   async function copyInfoValue(value: string, label: string) {
     const gen = generation;
     const id = peerId;
+    if (!navigator.clipboard?.writeText) {
+      showToast("Буфер обмена недоступен", "error");
+      return;
+    }
     try {
       await navigator.clipboard.writeText(value);
       if (!infoAlive || gen !== generation || id !== peerId) return;
@@ -634,7 +647,8 @@
         copiedFieldTimer = null;
       }, 1400);
     } catch {
-      /* clipboard unavailable */
+      if (!infoAlive || gen !== generation || id !== peerId) return;
+      showToast("Не удалось скопировать", "error");
     }
   }
 
@@ -1035,6 +1049,15 @@
         <h2>{title}</h2>
         {#if info.kind === "user" || info.kind === "saved"}
           <ClientBadges peerId={info.id} localKyus={profile || info.kind === "saved"} />
+        {/if}
+        {#if heroRawId}
+          <button
+            type="button"
+            class="hero-id-pill"
+            title="Нажмите, чтобы скопировать ID"
+            aria-label={`Скопировать ID ${heroRawId}`}
+            onclick={() => void copyInfoValue(heroRawId, "heroId")}
+          >{heroRawId}{copiedField === "heroId" ? " ✓" : ""}</button>
         {/if}
       </div>
       <p class="dim">{subtitle}</p>
@@ -1756,6 +1779,35 @@
     gap: 6px;
     max-width: 100%;
     margin-top: 10px;
+  }
+
+  .hero-id-pill {
+    flex-shrink: 0;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--contour-edge) 75%, transparent);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    color: var(--text-dim);
+    font: inherit;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.01em;
+    line-height: 1.3;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .hero-id-pill:hover {
+    color: var(--text);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+  }
+
+  .hero-id-pill:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+    outline-offset: 2px;
   }
 
   h2 {
