@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
+  import { normalizeProgress, progressMotion } from "./progressMotion";
   import { describeError, type Message } from "./ipc";
   import type { QueueEntry } from "./outbox";
 
@@ -121,10 +122,25 @@
 {/each}
 
 {#each uploads as upload (upload.token)}
+  {@const ratio = normalizeProgress(upload.done, upload.size)}
+  {@const pct = upload.size > 0 ? Math.min(100, Math.floor(ratio * 100)) : 0}
+  {@const state = upload.size <= 0 ? "indeterminate" : ratio >= 1 ? "complete" : "running"}
   <div class="upload glass-surface">
     <span class="up-name">Отправка: {upload.name}</span>
-    <span class="up-bar"><span style:transform="scaleX({upload.size > 0 ? Math.min(1, upload.done / upload.size) : 0})"></span></span>
-    <span class="up-pct">{upload.size > 0 ? Math.min(100, Math.floor((upload.done / upload.size) * 100)) : 0}%</span>
+    <span
+      class="up-bar glass-progress-track"
+      role="progressbar"
+      aria-label={`Отправка ${upload.name}`}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={upload.size > 0 ? pct : undefined}
+      style:--progress={upload.size > 0 ? ratio : 0.3}
+      use:progressMotion={{ transferId: upload.token, state }}
+    >
+      <span class="glass-progress-fill" aria-hidden="true"></span>
+      <span class="glass-progress-sheen" aria-hidden="true"></span>
+    </span>
+    <span class="up-pct">{pct}%</span>
   </div>
 {/each}
 
@@ -387,18 +403,7 @@
   .up-bar {
     flex: 1;
     height: 4px;
-    border-radius: 2px;
-    background: var(--bg-input);
-    overflow: hidden;
-  }
-
-  .up-bar span {
-    display: block;
-    width: 100%;
-    height: 100%;
-    transform-origin: left;
-    background: var(--accent);
-    transition: transform 0.2s ease-out;
+    --glass-progress-track-color: var(--bg-input);
   }
 
   .up-pct {

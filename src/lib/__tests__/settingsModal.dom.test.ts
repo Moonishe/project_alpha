@@ -424,9 +424,14 @@ describe("SettingsModal", () => {
     await settle();
 
     expect(settings.accentPalette).toBe("custom");
-    const colorInput = panel.querySelector<HTMLInputElement>("#custom-accent-color")!;
-    expect(colorInput).not.toBeNull();
-    await fireEvent.input(colorInput, { target: { value: "#ff5e7e" } });
+    const colorTrigger = panel.querySelector<HTMLButtonElement>("#custom-accent-color")!;
+    expect(colorTrigger).not.toBeNull();
+    await fireEvent.click(colorTrigger);
+    await settle();
+
+    const hexInput = document.body.querySelector<HTMLInputElement>('[data-testid="glass-color-hex"]')!;
+    expect(hexInput).not.toBeNull();
+    await fireEvent.input(hexInput, { target: { value: "#ff5e7e" } });
     await settle();
 
     expect(settings.customAccentColor).toBe("#ff5e7e");

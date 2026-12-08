@@ -1,0 +1,161 @@
+/**
+ * Bundled offline-first changelog and Ellada Ancient Greek calendar version mapping.
+ *
+ * Machine SemVer (`0.0.1-alpha.1`) is preserved for Cargo/Tauri updater ordering,
+ * while the UI displays the Ellada four-segment alpha era (`0.0.0.1` · «Исток»).
+ */
+import releaseMeta from "../../release.json";
+
+export interface ChangelogHighlight {
+  readonly title: string;
+  readonly text: string;
+}
+
+export interface ChangelogEntry {
+  readonly version: string;
+  readonly semver: string;
+  readonly title: string;
+  readonly calendar?: {
+    readonly russian: string;
+    readonly ancientGreek: string;
+  };
+  readonly layout: "feature" | "compact";
+  readonly hero?: "adaptive-gradient";
+  readonly highlights: readonly ChangelogHighlight[];
+  readonly changes?: readonly string[];
+}
+
+export const CURRENT_RELEASE_META = releaseMeta;
+export const LAST_SEEN_VERSION_KEY = "project_alpha.lastSeenVersion";
+
+let sessionSeenVersion: string | null = null;
+
+export const CHANGELOG: Readonly<Record<string, ChangelogEntry>> = {
+  "0.0.0.1": {
+    version: "0.0.0.1",
+    semver: "0.0.1-alpha.1",
+    title: "Исток",
+    calendar: {
+      russian: "Олимпиада I · Гекатомбеон",
+      ancientGreek: "Ὀλυμπιὰς Αʹ · Ἑκατομβαιών",
+    },
+    layout: "feature",
+    hero: "adaptive-gradient",
+    highlights: [
+      {
+        title: "Живые градиенты и стеклянная палитра",
+        text: "Иконки, реакции, трей и стекло автоматически калибруются по контрасту OKLCH для тёмной и светлой тем.",
+      },
+      {
+        title: "Тихие обновления прямо в боковом меню",
+        text: "Загрузка идёт в фоне с заливкой логотипа α, сохраняет черновики и дожидается конца записи голосового.",
+      },
+    ],
+  },
+};
+
+/**
+ * Maps machine SemVer (`0.0.1-alpha.1`, `0.0.1-alpha.2`, `0.0.1`) to Ellada display version.
+ * Leaves already-formatted 4-segment display versions untouched.
+ */
+export function formatDisplayVersion(raw: string | null | undefined): string {
+  const clean = (raw ?? "").trim().replace(/^v/i, "");
+  if (!clean) return releaseMeta.displayVersion;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(clean)) return clean;
+  if (clean === releaseMeta.semver) return releaseMeta.displayVersion;
+  const alphaMatch = /^0\.0\.1-alpha\.(\d+)$/.exec(clean);
+  if (alphaMatch) return `0.0.0.${alphaMatch[1]}`;
+  return clean;
+}
+
+/**
+ * Compares 3- or 4-segment numeric display versions safely (`0.0.0.10 > 0.0.0.2`).
+ */
+export function compareDisplayVersions(a: string, b: string): number {
+  const parse = (v: string) =>
+    formatDisplayVersion(v)
+      .split("-")[0]
+      .split(".")
+      .map((seg) => {
+        const n = Number.parseInt(seg, 10);
+        return Number.isFinite(n) ? n : 0;
+      });
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length, 4);
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+export function getBundledChangelog(version?: string | null): ChangelogEntry {
+  const display = formatDisplayVersion(version);
+  return CHANGELOG[display] ?? CHANGELOG[releaseMeta.displayVersion];
+}
+
+export function buildPreviewChangelogEntry(
+  version: string,
+  notes: readonly string[],
+): ChangelogEntry {
+  const display = formatDisplayVersion(version);
+  if (CHANGELOG[display]) return CHANGELOG[display];
+  const safeNotes = notes.map((line) => line.trim()).filter(Boolean);
+  return {
+    version: display,
+    semver: version,
+    title: "Новое обновление",
+    calendar: {
+      russian: "Эллада · Новая сборка",
+      ancientGreek: "Ἑλλάς · Νέα ἔκδοσις",
+    },
+    layout: "compact",
+    highlights: [],
+    changes:
+      safeNotes.length > 0
+        ? safeNotes
+        : ["Улучшения стабильности, плавности интерфейса и исправления ошибок."],
+  };
+}
+
+export function readLastSeenVersion(): string | null {
+  let storedVal: string | null = null;
+  try {
+    const stored = typeof localStorage !== "undefined" ? localStorage.getItem(LAST_SEEN_VERSION_KEY) : null;
+    if (stored && stored.trim()) storedVal = formatDisplayVersion(stored);
+  } catch {
+    // Ignore storage failures in restricted environments.
+  }
+  if (sessionSeenVersion && storedVal) {
+    return compareDisplayVersions(sessionSeenVersion, storedVal) >= 0
+      ? sessionSeenVersion
+      : storedVal;
+  }
+  return sessionSeenVersion ?? storedVal;
+}
+
+export function markVersionSeen(version: string): void {
+  const normalized = formatDisplayVersion(version);
+  sessionSeenVersion = normalized;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(LAST_SEEN_VERSION_KEY, normalized);
+    }
+  } catch {
+    // Keep session-level seen marker even if localStorage throws.
+  }
+}
+
+export function shouldShowWhatsNew(installedVersion: string | null | undefined): boolean {
+  const current = formatDisplayVersion(installedVersion);
+  const seen = readLastSeenVersion();
+  if (!seen) return false;
+  return compareDisplayVersions(current, seen) > 0;
+}
+
+export function seedInitialSeenVersion(installedVersion: string | null | undefined): void {
+  if (!readLastSeenVersion()) {
+    markVersionSeen(formatDisplayVersion(installedVersion));
+  }
+}

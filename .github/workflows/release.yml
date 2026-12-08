@@ -1,9 +1,18 @@
 name: Release
 
-# Manual only: builds installers for Windows and Linux and attaches them to a
-# draft GitHub release, which is published by hand after a check.
+# Manual release pipeline for Moonishe/project_alpha (Ellada ecosystem):
+# prepare -> build (serialized single writer for latest.json) -> publish & alpha-latest promotion.
 on:
   workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel (alpha prerelease or stable)
+        type: choice
+        required: true
+        default: alpha
+        options:
+          - alpha
+          - stable
 
 permissions:
   contents: write
@@ -13,11 +22,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      release_id: ${{ steps.prep.outputs.release_id }}
+      version: ${{ steps.prep.outputs.version }}
+      display_version: ${{ steps.prep.outputs.display_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Validate release metadata & create draft
+        id: prep
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: node scripts/release.mjs prepare --channel ${{ inputs.channel }}
+
   build:
+    needs: prepare
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
-        os: [windows-latest, ubuntu-22.04]
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb,rpm
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +70,8 @@ jobs:
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -42,18 +79,30 @@ jobs:
 
       - run: npm ci
 
-      # Public Telegram Desktop keys are embedded; user overrides are optional.
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          releaseId: ${{ needs.prepare.outputs.release_id }}
           tagName: v__VERSION__
-          releaseName: project_alpha v__VERSION__
-          releaseBody: |
-            Windows: `project_alpha_*_x64-setup.exe` (installer) or the `.msi`.
-            Linux: `.AppImage`, `.deb` or `.rpm`.
-
-            Sign in by scanning the QR code (or use the phone flow). Built-in public keys mean no api_id/api_hash is required; custom keys are optional.
+          releaseName: project_alpha v__VERSION__ (Ellada α ${{ needs.prepare.outputs.display_version }})
           releaseDraft: true
-          prerelease: true
-          uploadPlainBinary: true
+          prerelease: ${{ inputs.channel == 'alpha' }}
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Validate updater manifest & publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release.mjs publish --channel ${{ inputs.channel }} --release-id ${{ needs.prepare.outputs.release_id }}

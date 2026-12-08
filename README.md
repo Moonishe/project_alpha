@@ -7,7 +7,9 @@
 **A Telegram desktop client that fits in 70 MB of RAM.**<br>
 Rust talks MTProto directly, the window is the system WebView. No TDLib, no Electron, no Qt.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-2a8cf0?style=flat-square)](LICENSE) [![Rust](https://img.shields.io/badge/Rust-grammers-dea584?style=flat-square&logo=rust&logoColor=white)](https://codeberg.org/Lonami/grammers) [![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app) [![Svelte 5](https://img.shields.io/badge/Svelte-5-ff3e00?style=flat-square&logo=svelte&logoColor=white)](https://svelte.dev) [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square)](#build-from-source)
+[![Ellada Ecosystem](https://img.shields.io/badge/Ellada-α_0.0.0.1_«Исток»-7ba7f0?style=flat-square)](https://github.com/Moonishe/Ellada) [![License: MIT](https://img.shields.io/badge/license-MIT-2a8cf0?style=flat-square)](LICENSE) [![Rust](https://img.shields.io/badge/Rust-grammers-dea584?style=flat-square&logo=rust&logoColor=white)](https://codeberg.org/Lonami/grammers) [![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app) [![Svelte 5](https://img.shields.io/badge/Svelte-5-ff3e00?style=flat-square&logo=svelte&logoColor=white)](https://svelte.dev) [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square)](#build-from-source)
+
+Part of the **[Ellada (Ἑλλάς)](https://github.com/Moonishe/Ellada)** Fluid Liquid Glass desktop ecosystem · *Olympiad I · Hecatombaeon (`Ὀλυμπιὰς Αʹ · Ἑκατομβαιών`)*
 
 **English** · [Русский](README.ru.md)
 

@@ -2479,6 +2479,101 @@ button.pref-row:active:not(:disabled),
   --icon-gradient-end: var(--icon-gradient-end-default);
 }
 
+/* === Unified Fluid Liquid Glass Progress & Single-Shot Completion Sheen === */
+.glass-progress-track {
+  position: relative;
+  height: 4px;
+  overflow: hidden;
+  isolation: isolate;
+  border-radius: 999px;
+  background: var(--glass-progress-track-color, rgb(127 127 127 / 20%));
+}
+
+.glass-progress-fill,
+.glass-progress-sheen {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.glass-progress-fill {
+  border-radius: inherit;
+  background: linear-gradient(
+    90deg,
+    var(--glass-progress-from, var(--icon-gradient-start, var(--accent))),
+    var(--glass-progress-to, var(--icon-gradient-end, var(--accent)))
+  );
+  transform-origin: left center;
+  transform: scaleX(var(--progress, 0));
+  transition: transform var(--glass-progress-duration, 160ms) cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.glass-progress-sheen {
+  opacity: 0;
+  transform: translateX(-110%);
+  background: linear-gradient(
+    110deg,
+    transparent 32%,
+    rgb(255 255 255 / 14%) 43%,
+    rgb(255 255 255 / 78%) 50%,
+    rgb(255 255 255 / 14%) 57%,
+    transparent 68%
+  );
+}
+
+[data-progress-state="indeterminate"] > .glass-progress-fill {
+  transform: scaleX(0.36);
+  animation: var(--glass-indeterminate-name, glass-progress-indeterminate) 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+[data-progress-state="complete"][data-progress-sheen="true"] > .glass-progress-sheen {
+  opacity: var(--glass-sheen-opacity, 1);
+  animation: var(--glass-sheen-name, glass-completion-sheen) 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes glass-progress-indeterminate {
+  from {
+    transform: translateX(-38%) scaleX(0.38);
+  }
+  to {
+    transform: translateX(100%) scaleX(0.38);
+  }
+}
+
+@keyframes glass-completion-sheen {
+  from {
+    transform: translateX(-110%);
+  }
+  to {
+    transform: translateX(110%);
+  }
+}
+
+:root:is(
+  [data-reduced-motion="true"],
+  [data-eco="true"],
+  [data-hq="false"],
+  [data-bg-idle="true"]
+) {
+  --glass-progress-duration: 0ms;
+  --glass-sheen-name: none;
+  --glass-sheen-opacity: 0;
+  --glass-spin-name: none;
+  --glass-indeterminate-name: none;
+  --glass-picker-duration: 0ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --glass-progress-duration: 0ms;
+    --glass-sheen-name: none;
+    --glass-sheen-opacity: 0;
+    --glass-spin-name: none;
+    --glass-indeterminate-name: none;
+    --glass-picker-duration: 0ms;
+  }
+}
+
 :root[data-reduced-motion="true"] .os-range::-webkit-slider-thumb {
   transition: none !important;
   transform: none !important;

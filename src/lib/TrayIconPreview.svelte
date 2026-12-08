@@ -6,14 +6,26 @@
   import Icon from "./Icon.svelte";
   import { currentTheme } from "./theme";
 
+  let {
+    variant = "settings",
+  }: {
+    variant?: "settings" | "whats-new";
+  } = $props();
+
   const SOURCE_SIDE = 32;
   const DISPLAY_CSS_PX = 16;
   const FRAME_BYTES = SOURCE_SIDE * SOURCE_SIDE * 4;
-  const samples = [
-    { label: "Без счётчика", accessible: "Значок без непрочитанных" },
-    { label: "9", accessible: "Значок с 9 непрочитанными" },
-    { label: "10+", accessible: "Значок со счётчиком 10+" },
+  const settingsSamples = [
+    { label: "Без счётчика", accessible: "Значок без непрочитанных", lightSlot: false, muted: false },
+    { label: "9", accessible: "Значок с 9 непрочитанными", lightSlot: false, muted: false },
+    { label: "10+", accessible: "Значок со счётчиком 10+", lightSlot: false, muted: false },
   ] as const;
+  const whatsNewSamples = [
+    { label: "Обычный", accessible: "Обычный значок в трее", lightSlot: false, muted: false },
+    { label: "Непрочитанные", accessible: "Значок в трее с непрочитанными", lightSlot: false, muted: false },
+    { label: "Светлый · тихий", accessible: "Тихий значок на светлой панели трея", lightSlot: true, muted: true },
+  ] as const;
+  const samples = $derived(variant === "whats-new" ? whatsNewSamples : settingsSamples);
 
   function readPhysicalSide(): number {
     const dpr = typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio)
@@ -26,6 +38,7 @@
   let dprGeneration = $state(0);
   let rendered = $state.raw<{
     pixels: Uint8ClampedArray<ArrayBuffer>;
+    lightPixels?: Uint8ClampedArray<ArrayBuffer>;
     appearance: DesktopAppearance;
   } | null>(null);
   let status = $state<"loading" | "ready" | "updating" | "error">("loading");
@@ -79,11 +92,27 @@
       const data = await invoke<ArrayBuffer | number[]>("render_tray_preview", target);
       if (!mounted) return;
       const nextPixels = new Uint8ClampedArray(data);
-      if (nextPixels.length !== FRAME_BYTES * samples.length) {
+      if (nextPixels.length !== FRAME_BYTES * 3) {
         throw new Error("Invalid tray preview payload");
       }
+      let lightPixels: Uint8ClampedArray<ArrayBuffer> | undefined;
+      if (variant === "whats-new") {
+        if (target.light) {
+          lightPixels = nextPixels;
+        } else {
+          const lightData = await invoke<ArrayBuffer | number[]>("render_tray_preview", {
+            ...target,
+            light: true,
+          });
+          if (!mounted) return;
+          const parsedLight = new Uint8ClampedArray(lightData);
+          if (parsedLight.length === FRAME_BYTES * 3) {
+            lightPixels = parsedLight;
+          }
+        }
+      }
       hasRendered = true;
-      rendered = { pixels: nextPixels, appearance: target };
+      rendered = { pixels: nextPixels, lightPixels, appearance: target };
       status = queued ? "updating" : "ready";
     } catch {
       if (!mounted) return;
@@ -195,16 +224,26 @@
       >
         <div class="tray-samples">
           {#each samples as sample, i (sample.label)}
+            {@const frameSource =
+              sample.lightSlot && rendered?.lightPixels
+                ? rendered.lightPixels.subarray(0, FRAME_BYTES)
+                : rendered?.pixels.subarray(i * FRAME_BYTES, (i + 1) * FRAME_BYTES)}
             <div class="tray-sample">
               {#if rendered}
-                <div class="tray-slot" role="img" aria-label={sample.accessible}>
+                <div
+                  class="tray-slot"
+                  class:tray-slot-light={sample.lightSlot}
+                  class:tray-slot-muted={sample.muted}
+                  role="img"
+                  aria-label={sample.accessible}
+                >
                   <canvas
                     width={physicalSide}
                     height={physicalSide}
                     class:pixelated={rendered.appearance.icon === "upixel"}
                     aria-hidden="true"
                     use:paint={{
-                      frame: rendered.pixels.subarray(i * FRAME_BYTES, (i + 1) * FRAME_BYTES),
+                      frame: frameSource,
                       side: physicalSide,
                       pixelated: rendered.appearance.icon === "upixel",
                     }}
@@ -380,5 +419,13 @@
     .tray-taskbar {
       transition: none;
     }
+  }
+  .tray-slot-light {
+    background: #f3f6fb;
+    border-color: rgb(15 23 42 / 14%);
+  }
+
+  .tray-slot-muted canvas {
+    opacity: 0.72;
   }
 </style>

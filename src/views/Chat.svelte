@@ -102,6 +102,8 @@
   import { allowedLinkHref } from "../lib/richText";
   import { EST_ROW_H, OVERSCAN_PX } from "../lib/windowing";
   import { pluginEngine } from "../lib/plugins/engine.svelte";
+  import { progressMotion } from "../lib/progressMotion";
+  import { updater } from "../lib/updater.svelte";
   import { revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
     api,
@@ -523,6 +525,21 @@
     return () => {
       live = false;
     };
+  });
+
+  $effect(() => {
+    updater.setVoiceRecordingActive(recording);
+    return () => {
+      updater.setVoiceRecordingActive(false);
+    };
+  });
+
+  $effect(() => {
+    return updater.registerDraftFlusher(() => {
+      if (draft.trim().length > 0) {
+        ondraft(draft);
+      }
+    });
   });
 
   $effect(() => {
@@ -9057,6 +9074,19 @@
                         : ""}{file.fileSize > 0 ? formatFileSize(file.fileSize) : ""}
                     {/if}
                   </span>
+                  {#if saveState === "saving" || saveState === "saved"}
+                    <span
+                      class="file-save-progress glass-progress-track"
+                      style:--progress={saveState === "saved" ? 1 : 0}
+                      use:progressMotion={{
+                        transferId: `file-save-${file.id}`,
+                        state: saveState === "saved" ? "complete" : "indeterminate",
+                      }}
+                    >
+                      <span class="glass-progress-fill" aria-hidden="true"></span>
+                      <span class="glass-progress-sheen" aria-hidden="true"></span>
+                    </span>
+                  {/if}
                 </span>
                 {/if}
                 {@render transcriptBtn(file)}
@@ -9588,6 +9618,7 @@
           bind:this={input}
           bind:value={draft}
           {onkeydown}
+          disabled={updater.editingPausedForInstall}
           rows="1"
           placeholder="Сообщение"
           maxlength="4096"
@@ -9609,7 +9640,7 @@
         disabled={sendMode && (sending || p2pBusy || draft.trim().length === 0)}
         onclick={() => {
           if (sendMode) void send();
-          else recording = true;
+          else if (updater.canStartVoiceRecording()) recording = true;
         }}
         oncontextmenu={(event) => {
           if (!sendMode || editing || p2pBusy || draft.trim().length === 0) return;
@@ -12155,6 +12186,14 @@
 
   .file-icon[data-save-state="saved"]:hover {
     border-color: color-mix(in srgb, var(--text) 40%, var(--contour-edge));
+  }
+
+  .file-save-progress {
+    display: block;
+    width: 100%;
+    max-width: 168px;
+    height: 3px;
+    margin-top: 4px;
   }
 
   .file-icon:focus-visible {
