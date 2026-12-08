@@ -68,7 +68,7 @@ export function groupPieces(pieces: Piece[]): PieceGroup[] {
  * match is trimmed of trailing sentence punctuation and unmatched closing
  * brackets, so `https://en.wikipedia.org/wiki/Foo_(bar)` keeps its balanced
  * `)` while `(https://x/a)` loses the wrapping one. */
-const URL_PATTERN = /(?:https?:\/\/|kyus:\/\/settings\/)[^\s<>"']+/g;
+const URL_PATTERN = /(?:https?:\/\/|(?:project-alpha|kyus):\/\/settings\/)[^\s<>"']+/g;
 
 function trimAutoUrl(raw: string): string {
   let url = raw;

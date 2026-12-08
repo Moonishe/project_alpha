@@ -8,6 +8,10 @@ fn main() {
     let windows = tauri_build::WindowsAttributes::new_without_app_manifest();
     let target_os = std::env::var("CARGO_CFG_TARGET_OS");
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV");
+    if target_os.as_deref() == Ok("windows") {
+        // tauri-build reads the ICO into the PE resource but only watches the config.
+        println!("cargo:rerun-if-changed=icons/system/icon.ico");
+    }
     if target_os.as_deref() == Ok("windows") && target_env.as_deref() == Ok("msvc") {
         let dir = std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo");
         let manifest = std::path::Path::new(&dir).join("app-manifest.xml");

@@ -12,7 +12,7 @@ mod tests {
             use std::sync::atomic::{AtomicU32, Ordering};
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let root = std::env::temp_dir().join(format!(
-                "kyus-message-cache-{}-{}",
+                "project_alpha-message-cache-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed),
             ));
@@ -126,6 +126,23 @@ mod tests {
         assert_eq!(result.failed_paths, 2);
         assert!(outside.exists());
         assert!(slot.join("messages/7_5.jpg").is_symlink());
+    }
+
+    #[test]
+    fn remove_evicts_owned_stream_chunks_without_touching_other_messages() {
+        let fixture = CacheFixture::new();
+        let chunks = fixture.0.join("media/111/stream_chunks");
+        fs::create_dir_all(&chunks).unwrap();
+        fs::write(chunks.join("-1007_5_999111_0.bin"), b"a").unwrap();
+        fs::write(chunks.join("-1007_5_999111_1.bin"), b"b").unwrap();
+        fs::write(chunks.join("-1007_5_0.bin"), b"legacy").unwrap();
+        fs::write(chunks.join("-1007_50_999111_0.bin"), b"other-msg").unwrap();
+        fs::write(chunks.join("-1007_5_999111_0.1.dead.tmp"), b"inflight").unwrap();
+
+        let res = remove(&fixture.0.join("media"), "111", -1007, vec![5]).unwrap();
+        assert_eq!(res.removed_files, 3);
+        assert!(chunks.join("-1007_50_999111_0.bin").exists());
+        assert!(chunks.join("-1007_5_999111_0.1.dead.tmp").exists());
     }
 }
 use crate::error::UiError;
@@ -400,6 +417,30 @@ fn owned_filename(name: &str, stems: &HashSet<String>, files: bool) -> bool {
     }
 }
 
+fn owned_stream_chunk(name: &str, stems: &HashSet<String>) -> bool {
+    let Some(base) = name.strip_suffix(".bin") else {
+        return false;
+    };
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let is_signed_id = |s: &str| {
+        let rest = s.strip_prefix('-').unwrap_or(s);
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+    };
+    // Current format: `<peer>_<msg>_<doc_id>_<chunk>.bin`; legacy: `<peer>_<msg>_<chunk>.bin`.
+    let Some((prefix, chunk_s)) = base.rsplit_once('_') else {
+        return false;
+    };
+    if !is_digits(chunk_s) {
+        return false;
+    }
+    if stems.contains(prefix) {
+        return true;
+    }
+    prefix
+        .rsplit_once('_')
+        .is_some_and(|(stem, doc_s)| is_signed_id(doc_s) && stems.contains(stem))
+}
+
 pub(crate) fn remove(
     root: &Path,
     slot: &str,
@@ -420,7 +461,7 @@ pub(crate) fn remove(
         return Ok(result);
     };
 
-    for (directory, files) in [("messages", false), ("files", true)] {
+    for (directory, mode) in [("messages", 0u8), ("files", 1u8), ("stream_chunks", 2u8)] {
         let dir = match open_directory(&slot.path.join(directory), Some(&slot)) {
             Ok(Some(dir)) => dir,
             Ok(None) => continue,
@@ -444,11 +485,11 @@ pub(crate) fn remove(
                     continue;
                 }
             };
-            if !entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| owned_filename(name, &stems, files))
-            {
+            if !entry.file_name().to_str().is_some_and(|name| match mode {
+                2 => owned_stream_chunk(name, &stems),
+                1 => owned_filename(name, &stems, true),
+                _ => owned_filename(name, &stems, false),
+            }) {
                 continue;
             }
             let removed = remove_checked(&root, &slot, &dir, &entry.file_name(), |_| true);

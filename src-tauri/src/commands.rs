@@ -77,6 +77,13 @@ pub async fn accounts_add(window: tauri::Window, tg: State<'_, Telegram>) -> Rep
     tg.accounts_add().await
 }
 
+/// Reports whether an `accounts_add` flow is active and cancellable.
+#[tauri::command]
+pub async fn accounts_adding(window: tauri::Window, tg: State<'_, Telegram>) -> Result<bool, UiError> {
+    ensure_main_window(&window)?;
+    Ok(tg.accounts_adding().await)
+}
+
 /// Abandons the pending login and returns to the active account.
 #[tauri::command]
 pub async fn accounts_cancel_add(window: tauri::Window, tg: State<'_, Telegram>) -> Reply {
@@ -576,7 +583,7 @@ mod tests {
             "  HTTPS://Example.COM/Case  ",
             "mailto:user@example.com",
             "tel:+15551234567",
-            "tg://resolve?domain=kyus",
+            "tg://resolve?domain=project_alpha",
         ] {
             assert!(
                 super::validate_external_url_scheme(ok).is_ok(),
@@ -631,7 +638,7 @@ mod tests {
         use crate::settings::{AccountPrivacyProfile, AppSettings};
 
         let dir = std::env::temp_dir().join(format!(
-            "kyus-cmd-redact-test-{}",
+            "project_alpha-cmd-redact-test-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -707,6 +714,51 @@ pub async fn set_unread(window: tauri::Window, app: tauri::AppHandle, unread: u3
     Ok(())
 }
 
+/// Returns the OS app theme preference (`"light"` or `"dark"`), independent of the
+/// forced-dark WebView2 window chrome in `tauri.conf.json`.
+#[tauri::command]
+pub fn get_system_theme(window: tauri::Window) -> Result<&'static str, UiError> {
+    ensure_main_window(&window)?;
+    #[cfg(windows)]
+    {
+        Ok(if crate::windows_shell::windows_apps_use_light_theme() == Some(true) {
+            "light"
+        } else {
+            "dark"
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        Ok("dark")
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemLocale {
+    pub languages: Vec<String>,
+    pub source: &'static str,
+}
+
+/// Returns the user's preferred OS UI language tags (BCP-47) in priority order,
+/// independent of WebView2's `navigator.language`.
+#[tauri::command]
+pub fn get_system_locale(window: tauri::Window) -> Result<SystemLocale, UiError> {
+    ensure_main_window(&window)?;
+    #[cfg(windows)]
+    {
+        let (languages, source) = crate::windows_shell::windows_system_locale();
+        Ok(SystemLocale { languages, source })
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(SystemLocale {
+            languages: Vec::new(),
+            source: "unavailable",
+        })
+    }
+}
+
 #[tauri::command]
 pub async fn set_desktop_appearance(
     window: tauri::Window,
@@ -714,19 +766,52 @@ pub async fn set_desktop_appearance(
     accent: String,
     light: bool,
     icon: String,
+    tint: Option<String>,
+    gradient: Option<[String; 2]>,
 ) -> Done {
     ensure_main_window(&window)?;
+    let appearance = parse_desktop_appearance(&accent, light, &icon, tint.as_deref(), gradient.as_ref())?;
     #[cfg(windows)]
     {
-        tauri::async_runtime::spawn_blocking(move || crate::tray::set_appearance(&app, &accent, light, &icon))
+        tauri::async_runtime::spawn_blocking(move || crate::tray::set_appearance(&app, appearance))
             .await
             .map_err(|error| UiError::internal(error.to_string()))?
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, accent, light, icon);
+        let _ = (app, appearance);
         Ok(())
     }
+}
+
+fn parse_desktop_appearance(
+    accent: &str,
+    light: bool,
+    icon: &str,
+    tint: Option<&str>,
+    gradient: Option<&[String; 2]>,
+) -> Result<crate::tray_badge::Appearance, UiError> {
+    crate::tray_badge::Appearance::parse(accent, light, icon)
+        .and_then(|appearance| appearance.with_tint(tint, gradient))
+        .ok_or_else(|| UiError::new("BAD_REQUEST", "invalid desktop appearance"))
+}
+
+#[tauri::command]
+pub fn render_tray_preview(
+    window: tauri::Window,
+    accent: String,
+    light: bool,
+    icon: String,
+    tint: Option<String>,
+    gradient: Option<[String; 2]>,
+) -> Result<tauri::ipc::Response, UiError> {
+    ensure_main_window(&window)?;
+    let appearance = parse_desktop_appearance(&accent, light, &icon, tint.as_deref(), gradient.as_ref())?;
+    let pixels: Vec<u8> = [0, 9, 11]
+        .into_iter()
+        .flat_map(|unread| crate::tray_badge::tray_pixels(unread, crate::tray_badge::PulseFrame::Idle, appearance))
+        .collect();
+    Ok(tauri::ipc::Response::new(pixels))
 }
 
 /// The chat (and optional forum topic) open in the window, so its messages do not ring (#041).
@@ -783,9 +868,10 @@ pub async fn search_global(
     tg: State<'_, Telegram>,
     slot: Option<String>,
     query: String,
+    filter: Option<String>,
 ) -> Result<Vec<actions::FoundMessage>, UiError> {
     ensure_main_window(&window)?;
-    actions::search_global(&tg, slot.as_deref(), &query, 30).await
+    actions::search_global(&tg, slot.as_deref(), &query, 30, filter.as_deref()).await
 }
 
 #[tauri::command]
@@ -814,9 +900,15 @@ pub async fn clear_cache(
     slot: Option<String>,
 ) -> Result<u64, UiError> {
     ensure_main_window(&window)?;
+    let tg = app.state::<Telegram>();
+    if let Some(target) = slot.as_deref() {
+        if tg.security.is_slot_hidden_now(target) {
+            return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+        }
+    }
     // Deleting thousands of cached files is slow disk IO; the method keeps
     // it on the blocking pool and returns the fresh size.
-    Ok(app.state::<Telegram>().clear_cache(slot.as_deref()).await)
+    Ok(tg.clear_cache(slot.as_deref()).await)
 }
 
 #[tauri::command]
@@ -1024,9 +1116,10 @@ pub async fn react(
     peer_id: i64,
     message_id: i32,
     emoji: String,
+    topic_id: Option<i32>,
 ) -> Done {
     ensure_main_window(&window)?;
-    actions::react(&tg, slot.as_deref(), peer_id, message_id, &emoji).await
+    actions::react(&tg, slot.as_deref(), peer_id, message_id, &emoji, topic_id).await
 }
 
 #[tauri::command]
@@ -1162,10 +1255,21 @@ pub async fn forward_messages(
     ids: Vec<i32>,
     to_peer_id: i64,
     drop_author: bool,
+    drop_caption: Option<bool>,
     topic_id: Option<i32>,
 ) -> Result<crate::actions::ForwardResult, UiError> {
     ensure_main_window(&window)?;
-    actions::forward(&tg, slot.as_deref(), from_peer_id, &ids, to_peer_id, drop_author, topic_id).await
+    actions::forward(
+        &tg,
+        slot.as_deref(),
+        from_peer_id,
+        &ids,
+        to_peer_id,
+        drop_author,
+        drop_caption.unwrap_or(false),
+        topic_id,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1330,7 +1434,7 @@ fn media_export_folders(app: &tauri::AppHandle, view_once: bool) -> chats::Expor
     }
 }
 
-/// Saves the attachment to Downloads or Documents/Kyus and returns its path.
+/// Saves the attachment to Downloads or Documents/project_alpha and returns its path.
 #[tauri::command]
 pub async fn save_file(
     window: tauri::Window,
@@ -1360,7 +1464,7 @@ pub async fn save_rich_document(
     chats::save_rich_document(&tg, slot.as_deref(), peer_id, message_id, id, media_export_folders(&app, false)).await
 }
 
-/// Saves a self-destructing (View-Once / TTL) attachment into `Downloads/Kyus/View Once`.
+/// Saves a self-destructing (View-Once / TTL) attachment into `Downloads/project_alpha/View Once`.
 /// Strictly gated on `save_ttl` being enabled.
 #[tauri::command]
 pub async fn save_ttl_to_downloads(
@@ -1499,18 +1603,32 @@ pub fn get_settings(
 #[tauri::command]
 pub async fn set_setting(
     window: tauri::Window,
+    app: tauri::AppHandle,
     tg: State<'_, Telegram>,
     key: String,
     value: bool,
 ) -> Result<AppSettings, UiError> {
     ensure_main_window(&window)?;
-    let is_lazy_accounts = key == "lazyAccounts";
+    let is_lazy_accounts = matches!(key.as_str(), "lazyAccounts" | "lazy_accounts");
+    let is_streamer_mode = matches!(key.as_str(), "streamerMode" | "streamer_mode");
     let settings = std::sync::Arc::clone(&tg.settings);
     let updated = tokio::task::spawn_blocking(move || settings.set(&key, value))
         .await
         .map_err(UiError::internal)??;
     if is_lazy_accounts {
         tg.apply_lazy_accounts_setting(value).await;
+    }
+    if is_streamer_mode {
+        crate::tray::set_streamer_mode(&app, value);
+        if value {
+            if let Some(state) = tauri::Manager::try_state::<round_window::RoundWindowState>(&app) {
+                state.bump_close_epoch();
+            }
+            let app_clone = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let _ = crate::round_window::close_and_clear_session(&app_clone);
+            });
+        }
     }
     Ok(redact_settings_for_ui(&tg, updated))
 }
@@ -2066,16 +2184,26 @@ pub async fn read_text_preview(
 #[tauri::command]
 pub fn show_local_notification(
     window: tauri::Window,
+    tg: State<'_, Telegram>,
     title: String,
     body: String,
 ) -> Result<(), UiError> {
     use tauri::Manager;
     use tauri_plugin_notification::NotificationExt;
     ensure_main_window(&window)?;
-    let clean_title = crate::updates::sanitize_notification_text(&title);
-    let clean_body = crate::updates::sanitize_notification_text(&body);
-    let short_title: String = clean_title.trim().chars().take(120).collect();
-    let short_body: String = clean_body.trim().chars().take(240).collect();
+    let (short_title, short_body) = if tg.settings.get().streamer_mode {
+        (
+            "project_alpha".to_owned(),
+            "Новое уведомление (режим стримера)".to_owned(),
+        )
+    } else {
+        let clean_title = crate::updates::sanitize_notification_text(&title);
+        let clean_body = crate::updates::sanitize_notification_text(&body);
+        (
+            clean_title.trim().chars().take(120).collect::<String>(),
+            clean_body.trim().chars().take(240).collect::<String>(),
+        )
+    };
     if short_title.is_empty() && short_body.is_empty() {
         return Ok(());
     }
@@ -2235,22 +2363,19 @@ pub async fn round_window_open(
     let open_epoch = app
         .try_state::<round_window::RoundWindowState>()
         .map(|s| s.current_lifecycle_epoch());
-    tokio::task::spawn_blocking(move || {
-        let state = app.try_state::<round_window::RoundWindowState>();
-        let _guard = state.as_ref().map(|s| s.lock_lifecycle());
-        if let (Some(state_ref), Some(epoch)) = (state.as_ref(), open_epoch) {
-            if state_ref.current_lifecycle_epoch() != epoch {
-                return Ok(());
-            }
-        }
-        round_window::open_or_update(&app, target_scale)?;
-        if let Some(session) = session.as_ref() {
-            round_window::emit_session(&app, session)?;
-        }
-        Ok(())
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), UiError>>();
+    let app_handle = app.clone();
+    app.run_on_main_thread(move || {
+        let res = round_window::open_or_update_for_epoch(
+            &app_handle,
+            open_epoch,
+            target_scale,
+            session.as_ref(),
+        );
+        let _ = tx.send(res);
     })
-    .await
-    .map_err(UiError::internal)?
+    .map_err(UiError::internal)?;
+    rx.await.map_err(UiError::internal)?
 }
 
 #[tauri::command]
@@ -2264,33 +2389,14 @@ pub async fn round_window_update(
     let epoch = app
         .try_state::<round_window::RoundWindowState>()
         .map(|s| s.current_lifecycle_epoch());
-    tokio::task::spawn_blocking(move || {
-        let state = app.try_state::<round_window::RoundWindowState>();
-        let _guard = state.as_ref().map(|s| s.lock_lifecycle());
-        if let (Some(state_ref), Some(ep)) = (state.as_ref(), epoch) {
-            if state_ref.current_lifecycle_epoch() != ep {
-                return Ok(());
-            }
-        }
-        if let Some(target_scale) = scale {
-            round_window::open_or_update(&app, target_scale)?;
-        } else if let Some(sess) = session.as_ref() {
-            let current_scale = state.as_ref().map(|s| s.geometry().scale);
-            if current_scale.is_some_and(|s| s != round_window::clamp_scale(sess.scale))
-                && app
-                    .get_webview_window(round_window::ROUND_WINDOW_LABEL)
-                    .is_some()
-            {
-                round_window::open_or_update(&app, sess.scale)?;
-            }
-        }
-        if let Some(session) = session.as_ref() {
-            round_window::emit_session(&app, session)?;
-        }
-        Ok(())
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), UiError>>();
+    let app_handle = app.clone();
+    app.run_on_main_thread(move || {
+        let res = round_window::update_for_epoch(&app_handle, epoch, scale, session.as_ref());
+        let _ = tx.send(res);
     })
-    .await
-    .map_err(UiError::internal)?
+    .map_err(UiError::internal)?;
+    rx.await.map_err(UiError::internal)?
 }
 
 #[tauri::command]
@@ -2299,16 +2405,14 @@ pub async fn round_window_close(window: tauri::Window, app: tauri::AppHandle) ->
     if let Some(state) = app.try_state::<round_window::RoundWindowState>() {
         state.bump_close_epoch();
     }
-    tokio::task::spawn_blocking(move || {
-        let state = app.try_state::<round_window::RoundWindowState>();
-        let _guard = state.as_ref().map(|s| s.lock_lifecycle());
-        if let Some(state_ref) = state.as_ref() {
-            state_ref.set_latest_session(None);
-        }
-        round_window::close(&app)
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), UiError>>();
+    let app_handle = app.clone();
+    app.run_on_main_thread(move || {
+        let res = round_window::close_and_clear_session(&app_handle);
+        let _ = tx.send(res);
     })
-    .await
-    .map_err(UiError::internal)?
+    .map_err(UiError::internal)?;
+    rx.await.map_err(UiError::internal)?
 }
 
 #[tauri::command]
@@ -2833,6 +2937,7 @@ pub async fn set_account_privacy(
     profile: crate::settings::AccountPrivacyProfile,
 ) -> Result<AppSettings, UiError> {
     ensure_main_window(&window)?;
+    crate::tg::validate_slot(&slot)?;
     if tg.security.is_slot_hidden_now(&slot) {
         return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
     }
@@ -2847,6 +2952,7 @@ pub async fn clear_account_privacy(
     slot: String,
 ) -> Result<AppSettings, UiError> {
     ensure_main_window(&window)?;
+    crate::tg::validate_slot(&slot)?;
     if tg.security.is_slot_hidden_now(&slot) {
         return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
     }
@@ -2863,6 +2969,7 @@ pub async fn toggle_spoiler_chat(
     enabled: bool,
 ) -> Result<AppSettings, UiError> {
     ensure_main_window(&window)?;
+    crate::tg::validate_slot(&slot)?;
     if tg.security.is_slot_hidden_now(&slot) {
         return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
     }
@@ -3187,4 +3294,445 @@ pub async fn set_recording_audio_mute(
     #[cfg(not(windows))]
     let _ = muted;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn secret_get(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    tg: State<'_, Telegram>,
+    key: String,
+) -> Result<Option<String>, UiError> {
+    ensure_main_window(&window)?;
+    if let Some(slot) = crate::vault::slot_from_key(&key) {
+        if tg.security.is_slot_hidden_now(slot) {
+            return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        if let Some(slot) = crate::vault::slot_from_key(&key) {
+            if app.state::<Telegram>().security.is_slot_hidden_now(slot) {
+                return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+            }
+        }
+        let val = app.state::<crate::vault::SecretVault>().get(&key)?;
+        if let Some(slot) = crate::vault::slot_from_key(&key) {
+            if app.state::<Telegram>().security.is_slot_hidden_now(slot) {
+                return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+            }
+        }
+        Ok(val)
+    })
+    .await
+    .map_err(UiError::internal)?
+}
+
+#[tauri::command]
+pub async fn secret_set(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    tg: State<'_, Telegram>,
+    key: String,
+    value: String,
+) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
+    if let Some(slot) = crate::vault::slot_from_key(&key) {
+        if tg.security.is_slot_hidden_now(slot) {
+            return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        if let Some(slot) = crate::vault::slot_from_key(&key) {
+            if app.state::<Telegram>().security.is_slot_hidden_now(slot) {
+                return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+            }
+        }
+        app.state::<crate::vault::SecretVault>().set(&key, &value)
+    })
+    .await
+    .map_err(UiError::internal)?
+}
+
+#[tauri::command]
+pub async fn secret_delete(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    tg: State<'_, Telegram>,
+    key: String,
+) -> Result<bool, UiError> {
+    ensure_main_window(&window)?;
+    if let Some(slot) = crate::vault::slot_from_key(&key) {
+        if tg.security.is_slot_hidden_now(slot) {
+            return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        if let Some(slot) = crate::vault::slot_from_key(&key) {
+            if app.state::<Telegram>().security.is_slot_hidden_now(slot) {
+                return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+            }
+        }
+        app.state::<crate::vault::SecretVault>().delete(&key)
+    })
+    .await
+    .map_err(UiError::internal)?
+}
+
+#[tauri::command]
+pub async fn secret_wipe_slot(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    tg: State<'_, Telegram>,
+    slot: String,
+) -> Result<usize, UiError> {
+    ensure_main_window(&window)?;
+    crate::tg::validate_slot(&slot)?;
+    if tg.security.is_slot_hidden_now(&slot) {
+        return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+    }
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        if app.state::<Telegram>().security.is_slot_hidden_now(&slot) {
+            return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+        }
+        app.state::<crate::vault::SecretVault>().wipe_slot(&slot)
+    })
+    .await
+    .map_err(UiError::internal)?
+}
+
+#[tauri::command]
+pub async fn app_passcode_status(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+) -> Result<crate::vault::AppPasscodeStatus, UiError> {
+    ensure_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        app.state::<crate::vault::AppPasscodeStore>().status()
+    })
+    .await
+    .map_err(UiError::internal)
+}
+
+#[tauri::command]
+pub async fn app_passcode_set(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    pin: String,
+    auto_lock_minutes: u16,
+    panic_pin: Option<String>,
+) -> Result<crate::vault::AppPasscodeStatus, UiError> {
+    ensure_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        app.state::<crate::vault::AppPasscodeStore>().set(
+            &pin,
+            auto_lock_minutes,
+            panic_pin.as_deref(),
+        )
+    })
+    .await
+    .map_err(UiError::internal)?
+}
+
+#[tauri::command]
+pub async fn app_passcode_migrate(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    salt_hex: String,
+    pin_hash_hex: String,
+    panic_salt_hex: Option<String>,
+    panic_hash_hex: Option<String>,
+    auto_lock_minutes: u16,
+) -> Result<crate::vault::AppPasscodeStatus, UiError> {
+    ensure_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        app.state::<crate::vault::AppPasscodeStore>().migrate_legacy(
+            &salt_hex,
+            &pin_hash_hex,
+            panic_salt_hex.as_deref(),
+            panic_hash_hex.as_deref(),
+            auto_lock_minutes,
+        )
+    })
+    .await
+    .map_err(UiError::internal)?
+}
+
+#[tauri::command]
+pub async fn app_passcode_set_autolock(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    minutes: u16,
+) -> Result<crate::vault::AppPasscodeStatus, UiError> {
+    ensure_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        app.state::<crate::vault::AppPasscodeStore>().set_autolock(minutes)
+    })
+    .await
+    .map_err(UiError::internal)?
+}
+
+#[tauri::command]
+pub async fn app_passcode_clear_panic(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+) -> Result<crate::vault::AppPasscodeStatus, UiError> {
+    ensure_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        app.state::<crate::vault::AppPasscodeStore>().clear_panic()
+    })
+    .await
+    .map_err(UiError::internal)?
+}
+
+#[tauri::command]
+pub async fn app_passcode_clear(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+) -> Result<crate::vault::AppPasscodeStatus, UiError> {
+    ensure_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        app.state::<crate::vault::AppPasscodeStore>().clear()
+    })
+    .await
+    .map_err(UiError::internal)?
+}
+
+#[tauri::command]
+pub async fn app_passcode_lock(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        app.state::<crate::vault::AppPasscodeStore>().lock();
+    })
+    .await
+    .map_err(UiError::internal)
+}
+
+#[tauri::command]
+pub async fn app_passcode_verify(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    input: String,
+) -> Result<crate::vault::AppPasscodeVerifyResult, UiError> {
+    ensure_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        app.state::<crate::vault::AppPasscodeStore>().verify(&input)
+    })
+    .await
+    .map_err(UiError::internal)
+}
+
+#[tauri::command]
+pub async fn mark_voice_read(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
+    chats::mark_voice_read(&tg, slot.as_deref(), peer_id, message_id).await
+}
+
+#[tauri::command]
+pub async fn save_cloud_draft(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    topic_id: Option<i32>,
+    text: String,
+    reply_to_id: Option<i32>,
+    no_webpage: Option<bool>,
+) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
+    actions::save_cloud_draft(
+        &tg,
+        slot.as_deref(),
+        peer_id,
+        topic_id,
+        &text,
+        reply_to_id,
+        no_webpage.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_cloud_drafts(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+) -> Result<Vec<actions::CloudDraft>, UiError> {
+    ensure_main_window(&window)?;
+    actions::get_cloud_drafts(&tg, slot.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn media_stream_url(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<String, UiError> {
+    ensure_main_window(&window)?;
+    let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
+    crate::media_stream::build_stream_url(&handles.slot, peer_id, message_id)
+}
+
+#[tauri::command]
+pub async fn repeat_as_copy(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    ids: Vec<i32>,
+    topic_id: Option<i32>,
+) -> Result<crate::actions::ForwardResult, UiError> {
+    ensure_main_window(&window)?;
+    actions::repeat_as_copy(&tg, slot.as_deref(), peer_id, &ids, topic_id).await
+}
+
+#[tauri::command]
+pub fn filter_preset_packs(
+    window: tauri::Window,
+) -> Result<Vec<crate::regex_filter::FilterPresetPack>, UiError> {
+    ensure_main_window(&window)?;
+    Ok(crate::regex_filter::builtin_preset_packs())
+}
+
+#[tauri::command]
+pub async fn filter_match_batch(
+    window: tauri::Window,
+    preset_ids: Vec<String>,
+    custom_rules: Vec<String>,
+    texts: Vec<String>,
+) -> Result<crate::regex_filter::FilterBatchResponse, UiError> {
+    ensure_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        crate::regex_filter::match_batch(&preset_ids, &custom_rules, &texts)
+    })
+    .await
+    .map_err(UiError::internal)?
+}
+
+#[tauri::command]
+pub async fn transcribe_audio_bytes(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    audio_b64: String,
+    mime_type: String,
+    api_key: String,
+    model: String,
+    language: Option<String>,
+) -> Result<String, UiError> {
+    ensure_main_window(&window)?;
+    crate::transcribe::transcribe_audio_bytes(&tg, audio_b64, mime_type, api_key, model, language)
+        .await
+}
+
+#[tauri::command]
+pub fn get_system_accent(window: tauri::Window) -> Result<Option<String>, UiError> {
+    ensure_main_window(&window)?;
+    #[cfg(windows)]
+    {
+        Ok(crate::windows_shell::windows_dwm_accent_hex())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub async fn load_instant_view(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    url: String,
+) -> Result<Option<crate::instant_view::InstantViewArticle>, UiError> {
+    ensure_main_window(&window)?;
+    crate::instant_view::load_instant_view(&tg, slot.as_deref(), &url).await
+}
+
+#[tauri::command]
+pub async fn stories_list(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+) -> Result<Vec<crate::stories::PeerStoryGroup>, UiError> {
+    ensure_main_window(&window)?;
+    crate::stories::list_stories(&tg, slot.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn stories_for_peer(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Result<Vec<crate::stories::StoryRow>, UiError> {
+    ensure_main_window(&window)?;
+    crate::stories::peer_stories(&tg, slot.as_deref(), peer_id).await
+}
+
+#[tauri::command]
+pub async fn story_media(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    story_id: i32,
+) -> Result<Option<String>, UiError> {
+    ensure_main_window(&window)?;
+    crate::stories::story_media_path(&tg, slot.as_deref(), peer_id, story_id).await
+}
+
+#[tauri::command]
+pub async fn stories_mark_read(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    max_id: i32,
+) -> Result<bool, UiError> {
+    ensure_main_window(&window)?;
+    crate::stories::mark_stories_read(&tg, slot.as_deref(), peer_id, max_id).await
+}
+
+#[tauri::command]
+pub fn render_username_qr(
+    window: tauri::Window,
+    username: String,
+    dark_hex: Option<String>,
+    light_hex: Option<String>,
+) -> Result<String, UiError> {
+    ensure_main_window(&window)?;
+    crate::tg::render_username_qr(&username, dark_hex.as_deref(), light_hex.as_deref())
+}
+
+#[tauri::command]
+pub async fn channel_recommendations(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: Option<i64>,
+) -> Result<Vec<actions::RecommendedChannel>, UiError> {
+    ensure_main_window(&window)?;
+    actions::channel_recommendations(&tg, slot.as_deref(), peer_id).await
 }

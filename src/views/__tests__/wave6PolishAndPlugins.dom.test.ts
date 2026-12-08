@@ -17,7 +17,7 @@ import {
 } from "../../lib/neuralTyping";
 import { detectRoundClientFromFilename, formatRoundReport } from "../../lib/roundDetector";
 import { saveSettings, settings } from "../../lib/settings.svelte";
-import { click, mountChat, settle } from "../../lib/test-setup/chat";
+import { click, mountChat, openContextMenu, settle } from "../../lib/test-setup/chat";
 import { makeDialog, makeMessage } from "../../lib/test-setup/fixtures";
 import { stubCommand } from "../../lib/test-setup/tauri";
 
@@ -88,12 +88,37 @@ describe("Wave 6 Chat polish, virtualization, and plugin helpers", () => {
     const roundEl = document.querySelector<HTMLElement>('.message[data-key="2"]');
     expect(roundEl?.classList.contains("round-bubble")).toBe(true);
     expect(roundEl?.querySelector(".foot .reaction")?.textContent).toContain("❤️");
-    expect(roundEl?.querySelector(".round-client-tag")?.textContent).toBe("iOS");
+    const roundTag = roundEl?.querySelector(".round-client-tag");
+    expect(roundTag?.querySelector("svg")).not.toBeNull();
+    expect(roundTag?.getAttribute("aria-label")).toContain("предположение");
 
     // Album reactions aggregated across parts (2 + 3 = 5)
     const albumEl = document.querySelector<HTMLElement>('.message[data-key="3"]');
     expect(albumEl?.querySelector(".foot .reaction")?.textContent).toContain("👍");
     expect(albumEl?.querySelector(".foot .reaction")?.textContent).toContain("5");
+  });
+
+  it("updates the round badge with a tablet after inspecting explicit device metadata", async () => {
+    settings.roundClientDetails = true;
+    stubCommand("inspect_round_video", {
+      platform: "iPad",
+      confidence: "high",
+      majorBrand: "mp42",
+      encoder: null,
+      fileName: "video.mp4",
+      fileSize: 4000,
+      note: "Модель из метаданных видео: iPad14,3",
+    });
+    const view = mountChat({
+      cached: [makeMessage(11, { kind: "round", fileName: "video.mp4", imageW: 360, imageH: 360 })],
+    });
+    await settle();
+    const round = view.target.querySelector<HTMLElement>('.message[data-key="11"]')!;
+    const action = openContextMenu(round).find((item) => item.label === "Откуда записан кружок")!;
+    await action.action();
+    await settle();
+    expect(round.querySelector(".round-client-tag")?.getAttribute("aria-label")).toContain("iPad");
+    expect(round.querySelector(".round-client-tag")?.getAttribute("data-device")).toBe("iPad");
   });
 
   it("opens Confirm modal before expanding a collapsed ×26 sticker run", async () => {
@@ -196,7 +221,7 @@ describe("Wave 6 Chat polish, virtualization, and plugin helpers", () => {
     const channel = makeDialog({ id: 500, kind: "channel" });
     const dm = makeDialog({ id: 501, kind: "user" });
     const adMsg = makeMessage(1, { text: "Скидка 50%! #реклама erid: abcd1234" });
-    const promoMsg = makeMessage(2, { text: "Промокод KYUS — переходи https://example.com" });
+    const promoMsg = makeMessage(2, { text: "Промокод ALPHA — переходи https://example.com" });
     const cleanMsg = makeMessage(3, { text: "Обычный пост в канале" });
 
     expect(isAdMessage(adMsg, channel, { adBlockEnabled: true, adBlockKeywords: "", adBlockWhitelist: [] }).isAd).toBe(true);
@@ -207,7 +232,7 @@ describe("Wave 6 Chat polish, virtualization, and plugin helpers", () => {
 
     // 2. roundDetector.ts
     expect(detectRoundClientFromFilename("video.mp4")?.badge).toBe("iOS");
-    expect(detectRoundClientFromFilename("round_2026.mp4")?.badge).toBe("Win");
+    expect(detectRoundClientFromFilename("round_2026.mp4")?.badge).toBe("Desktop");
     expect(detectRoundClientFromFilename("")?.badge).toBe("Android");
     expect(detectRoundClientFromFilename("custom_cam.mp4")?.badge).toBe("custom");
     const reportText = formatRoundReport({

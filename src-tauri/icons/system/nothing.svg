@@ -1,6 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-  <rect x="2" y="2" width="60" height="60" rx="13" fill="#16282d" stroke="#6cb6ad" stroke-width="2"/>
-  <path fill="none" stroke="#f4fffe" stroke-width="4.6" stroke-linecap="round"
-    d="M18 14v.1m0 6v.1m0 6v.1m0 6v.1m0 6v.1m0 6v.1m0 6v.1m6-18v.1m6-6v.1m6-6v.1m6-6v.1m-12 24v.1m6 6v.1m6 6v.1"/>
-  <path fill="none" stroke="#69c9b7" stroke-width="4.6" stroke-linecap="round" d="M24 14v.1m24 0v.1m0 36v.1m-24 0v.1"/>
+  <defs>
+    <linearGradient id="tile" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1b2330"/>
+      <stop offset="1" stop-color="#0b0f17"/>
+    </linearGradient>
+    <linearGradient id="stroke" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7c96b8" stop-opacity=".6"/>
+      <stop offset="1" stop-color="#2c3749" stop-opacity=".8"/>
+    </linearGradient>
+  </defs>
+  <rect x="2.5" y="2.5" width="59" height="59" rx="15" fill="url(#tile)" stroke="url(#stroke)" stroke-width="1.5"/>
+  <rect x="6" y="6" width="52" height="52" rx="12" fill="none" stroke="#b9d2f2" stroke-opacity=".14" stroke-width="1.2"/>
+  <path fill="none" stroke="#85a4cc" stroke-opacity=".65" stroke-width="2" stroke-linecap="round" stroke-dasharray=".1 4"
+    d="M11 20v-2q0-7 7-7h5m19 42h4q7 0 7-7v-2"/>
+  <path fill="none" stroke="#eef4fc" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="bevel"
+    d="m44 20-7 18-8 7h-6l-6-6v-6l6-10h9l7 10 4 9 5 1"/>
 </svg>

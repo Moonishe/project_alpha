@@ -11,7 +11,14 @@ export function glassShine(node: HTMLElement): { destroy(): void } {
   function enabled(): boolean {
     if (typeof document === "undefined") return false;
     const ds = document.documentElement.dataset;
-    if (ds.touchShine !== "on" || ds.eco === "true" || ds.bgIdle === "true") return false;
+    if (
+      ds.touchShine !== "on" ||
+      ds.eco === "true" ||
+      ds.bgIdle === "true" ||
+      ds.reducedMotion === "true"
+    ) {
+      return false;
+    }
     if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
       try {
         if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return false;

@@ -6,6 +6,7 @@ mod config;
 mod currency;
 mod download;
 mod forum;
+mod instant_view;
 mod error;
 pub mod local_channels;
 mod markup;
@@ -13,10 +14,12 @@ mod media;
 mod media_cache;
 mod media_copy;
 mod media_picker;
+pub mod media_stream;
 mod mem;
 mod moderation;
 pub mod net;
 pub mod net_log;
+pub mod regex_filter;
 mod rich_message;
 mod signed_gifts;
 mod outbox;
@@ -29,6 +32,7 @@ pub mod security;
 mod service;
 mod settings;
 mod stickers;
+pub mod stories;
 mod store;
 mod tg;
 mod transcribe;
@@ -37,6 +41,7 @@ mod tray;
 #[cfg(any(windows, test))]
 mod tray_badge;
 mod updates;
+pub mod vault;
 mod welcome;
 mod voice;
 mod webview;
@@ -65,7 +70,7 @@ pub fn run() {
     std::mem::forget(runtime);
     tauri::Builder::default()
         // A second copy would share the database and the session with the
-        // first; starting kyus again just brings the running one forward.
+        // first; starting project_alpha again just brings the running one forward.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // A duplicate autostart launch must not unexpectedly open the
             // already running tray instance. An ordinary second launch does.
@@ -82,6 +87,12 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![tray::MINIMIZED_ARG]),
         ))
+        .register_asynchronous_uri_scheme_protocol(media_stream::SCHEME, |ctx, req, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                responder.respond(media_stream::handle_request(app, req).await);
+            });
+        })
         .setup(|app| {
             // Structured logging: stderr for the dev console (debug builds
             // only — a release run has no console to print to) plus a
@@ -92,7 +103,7 @@ pub fn run() {
             let appender = std::fs::create_dir_all(&log_dir).ok().and_then(|()| {
                 RollingFileAppender::builder()
                     .rotation(Rotation::DAILY)
-                    .filename_prefix("kyus.log")
+                    .filename_prefix("project_alpha.log")
                     .max_log_files(14)
                     .build(&log_dir)
                     .ok()
@@ -182,6 +193,8 @@ pub fn run() {
             let plugin_store = plugins::PluginStore::new(config_dir.join("plugins"));
             app.manage(plugin_store);
             app.manage(currency::CurrencyCache::new(config_dir.join("currency-rates.json")));
+            app.manage(vault::SecretVault::new(config_dir.clone()));
+            app.manage(vault::AppPasscodeStore::new(config_dir.clone()));
             let round_window_state = round_window::RoundWindowState::new(config_dir);
             app.manage(round_window_state);
             // Connect the active account right away, not when the window first
@@ -278,6 +291,12 @@ pub fn run() {
                 }
             });
             mem::show_in_title(app.handle().clone());
+            // Sync persisted streamer_mode into tray BEFORE tray::init so cold starts
+            // (including `--minimized`) never flash real unread counts or sender info.
+            tray::set_streamer_mode(
+                app.handle(),
+                app.state::<tg::Telegram>().settings.get().streamer_mode,
+            );
             // A missing tray is not fatal: the app then quits when closed.
             let _ = tray::init(app.handle());
             // The main window has `create: false` in `tauri.conf.json` so
@@ -333,12 +352,8 @@ pub fn run() {
                     window.app_handle().try_state::<round_window::RoundWindowState>()
                 {
                     state.bump_close_epoch();
-                    let _guard = state.lock_lifecycle();
-                    state.set_latest_session(None);
-                    let _ = round_window::close(window.app_handle());
-                } else {
-                    let _ = round_window::close(window.app_handle());
                 }
+                let _ = round_window::close_and_clear_session(window.app_handle());
             }
             tauri::WindowEvent::Destroyed => {
                 if window.label() == "main" {
@@ -373,6 +388,7 @@ pub fn run() {
             commands::accounts_list,
             commands::accounts_switch,
             commands::accounts_add,
+            commands::accounts_adding,
             commands::accounts_cancel_add,
             commands::accounts_logout,
             commands::cached_dialogs,
@@ -409,7 +425,10 @@ pub fn run() {
             commands::contacts,
             commands::set_active_chat,
             commands::set_unread,
+            commands::get_system_theme,
+            commands::get_system_locale,
             commands::set_desktop_appearance,
+            commands::render_tray_preview,
             commands::send_file,
             commands::send_voice,
             commands::upload_file,
@@ -575,6 +594,34 @@ pub fn run() {
             commands::kick_member,
             commands::delete_user_messages,
             commands::set_recording_audio_mute,
+            commands::secret_get,
+            commands::secret_set,
+            commands::secret_delete,
+            commands::secret_wipe_slot,
+            commands::app_passcode_status,
+            commands::app_passcode_set,
+            commands::app_passcode_migrate,
+            commands::app_passcode_set_autolock,
+            commands::app_passcode_clear_panic,
+            commands::app_passcode_clear,
+            commands::app_passcode_lock,
+            commands::app_passcode_verify,
+            commands::mark_voice_read,
+            commands::save_cloud_draft,
+            commands::get_cloud_drafts,
+            commands::media_stream_url,
+            commands::repeat_as_copy,
+            commands::filter_preset_packs,
+            commands::filter_match_batch,
+            commands::transcribe_audio_bytes,
+            commands::get_system_accent,
+            commands::load_instant_view,
+            commands::stories_list,
+            commands::stories_for_peer,
+            commands::story_media,
+            commands::stories_mark_read,
+            commands::render_username_qr,
+            commands::channel_recommendations,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

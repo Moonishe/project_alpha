@@ -52,16 +52,20 @@
   let profileError = $state("");
 
   let secStatus = $state<SecurityStatus | null>(null);
+  let secLoading = $state(true);
+  let secDraftDirty = $state(false);
+  const uid = `sec-${Math.random().toString(36).slice(2, 7)}`;
   let lastSyncedSecKey = "";
   function securityStatusKey(s: SecurityStatus): string {
     return `${s.hasPin ? 1 : 0}:${s.hasPanicPin ? 1 : 0}:${s.revealed ? 1 : 0}:${s.safeSlot ?? ""}:${s.autoHideTimeoutSec}:${s.hideNotifications ? 1 : 0}:${s.hideSettingsWhenMasked ? 1 : 0}:${s.hiddenSlots.join(",")}`;
   }
   $effect(() => {
     if (!securityStatus) return;
+    secLoading = false;
     const key = securityStatusKey(securityStatus);
     if (key !== lastSyncedSecKey) {
       lastSyncedSecKey = key;
-      applySecurityDrafts(securityStatus);
+      applySecurityDrafts(securityStatus, false);
     }
   });
   let secBusy = $state(false);
@@ -113,8 +117,12 @@
   }
 
   $effect(() => {
-    if (!selectedSlot) {
-      selectedSlot = activeSlot || availableSlots[0]?.slot || "";
+    const valid = availableSlots.some((s) => s.slot === selectedSlot);
+    if (!selectedSlot || !valid) {
+      selectedSlot =
+        (activeSlot && availableSlots.some((s) => s.slot === activeSlot) ? activeSlot : "") ||
+        availableSlots[0]?.slot ||
+        "";
     }
   });
 
@@ -129,31 +137,40 @@
 
   let secVersion = 0;
 
-  function applySecurityDrafts(next: SecurityStatus) {
+  function applySecurityDrafts(next: SecurityStatus, forceDrafts = false) {
     secVersion += 1;
+    secLoading = false;
+    const prevWasNull = secStatus === null;
     secStatus = next;
     lastSyncedSecKey = securityStatusKey(next);
-    hiddenDraft = [...next.hiddenSlots];
-    safeSlotDraft = next.safeSlot ?? "";
-    autoHideDraft = next.autoHideTimeoutSec;
-    hideNotificationsDraft = next.hideNotifications;
-    hideSettingsDraft = next.hideSettingsWhenMasked;
+    const revokedAccess = next.hasPin && !next.revealed && next.hideSettingsWhenMasked;
+    if (forceDrafts || prevWasNull || !secDraftDirty || revokedAccess) {
+      hiddenDraft = [...next.hiddenSlots];
+      safeSlotDraft = next.safeSlot ?? "";
+      autoHideDraft = next.autoHideTimeoutSec;
+      hideNotificationsDraft = next.hideNotifications;
+      hideSettingsDraft = next.hideSettingsWhenMasked;
+      secDraftDirty = false;
+    }
   }
 
-  function commitSecurityStatus(next: SecurityStatus, meta?: { wipedSlots?: string[] }) {
-    applySecurityDrafts(next);
+  function commitSecurityStatus(next: SecurityStatus, meta?: { wipedSlots?: string[] }, forceDrafts = false) {
+    applySecurityDrafts(next, forceDrafts);
     onsecurityUpdated?.(next, meta);
   }
 
   async function loadSecurity() {
     const myVersion = secVersion;
+    secLoading = secStatus === null;
     try {
       const next = await api.securityStatus();
       if (myVersion !== secVersion) return;
-      applySecurityDrafts(next);
+      applySecurityDrafts(next, false);
     } catch (err) {
       if (myVersion !== secVersion) return;
       secError = describeError(err);
+    } finally {
+      if (myVersion === secVersion) secLoading = false;
     }
   }
 
@@ -171,7 +188,7 @@
     profileError = "";
     try {
       const updated = await api.setAccountPrivacy(reqSlot, nextProfile);
-      if (selectedSlot !== reqSlot || seq !== profileSeq) return;
+      if (seq !== profileSeq) return;
       onprivacyUpdated?.(updated);
     } catch (err) {
       if (selectedSlot === reqSlot && seq === profileSeq) {
@@ -193,26 +210,31 @@
 
   async function resetProfile() {
     if (!selectedSlot || profileBusy) return;
+    const reqSlot = selectedSlot;
+    const seq = ++profileSeq;
     profileBusy = true;
     profileError = "";
     try {
-      const updated = await api.clearAccountPrivacy(selectedSlot);
+      const updated = await api.clearAccountPrivacy(reqSlot);
+      if (seq !== profileSeq) return;
       onprivacyUpdated?.(updated);
     } catch (err) {
-      profileError = describeError(err);
+      if (selectedSlot === reqSlot && seq === profileSeq) {
+        profileError = describeError(err);
+      }
     } finally {
-      profileBusy = false;
+      if (seq === profileSeq) profileBusy = false;
     }
   }
 
   async function handleSetPin() {
-    if (secBusy || newPinInput.trim().length < 4) return;
+    if (secBusy || !secStatus || newPinInput.trim().length < 4) return;
     secBusy = true;
     secError = "";
     secNotice = "";
     try {
       const next = await api.securitySetPin(
-        secStatus?.hasPin ? currentPinInput : null,
+        secStatus.hasPin ? currentPinInput.trim() : null,
         newPinInput.trim(),
       );
       commitSecurityStatus(next);
@@ -303,6 +325,7 @@
     if (secBusy) return;
     secBusy = true;
     secError = "";
+    secNotice = "";
     try {
       const next = await api.securityLockHidden();
       commitSecurityStatus(next);
@@ -315,6 +338,7 @@
   }
 
   function toggleHiddenSlot(slot: string, checked: boolean) {
+    secDraftDirty = true;
     const next = checked
       ? [...new Set([...hiddenDraft, slot])]
       : hiddenDraft.filter((s) => s !== slot);
@@ -337,7 +361,7 @@
         hideNotifications: hideNotificationsDraft,
         hideSettingsWhenMasked: hideSettingsDraft,
       });
-      commitSecurityStatus(next);
+      commitSecurityStatus(next, undefined, true);
       secNotice = "Настройки скрытых аккаунтов сохранены";
     } catch (err) {
       secError = describeError(err);
@@ -363,7 +387,7 @@
     <div class="sec-row">
       <div class="sec-copy">
         <span class="sec-title">Аккаунт</span>
-        <span class="sec-note">
+        <span class="sec-note essential">
           {isOverridden
             ? `Индивидуальный профиль · Спойлер-чатов: ${spoilerCount}`
             : spoilerCount > 0
@@ -385,6 +409,7 @@
       </div>
     </div>
 
+    <div class="ghost-subhead">Режим невидимки</div>
     <div class="pref-grid-2">
       <label class="pref-row compact">
         <span class="pref-copy"><span class="pref-title">Не отправлять прочтения</span></span>
@@ -398,21 +423,7 @@
         <span class="os-switch" class:on={profileDraft.ghostRead} aria-hidden="true"></span>
       </label>
       <label class="pref-row compact">
-        <span class="pref-copy">
-          <span class="pref-title">Читать после отправки</span>
-          <span class="pref-note">Отправляет прочтение только после ответа в чат</span>
-        </span>
-        <input
-          type="checkbox"
-          class="sr-only-input"
-          checked={profileDraft.markReadAfterSend}
-          disabled={profileBusy}
-          onchange={(e) => updateField("markReadAfterSend", e.currentTarget.checked)}
-        />
-        <span class="os-switch" class:on={profileDraft.markReadAfterSend} aria-hidden="true"></span>
-      </label>
-      <label class="pref-row compact">
-        <span class="pref-copy"><span class="pref-title">Скрывать «печатает…»</span></span>
+        <span class="pref-copy"><span class="pref-title">Не показывать «печатает…»</span></span>
         <input
           type="checkbox"
           class="sr-only-input"
@@ -433,6 +444,24 @@
         />
         <span class="os-switch" class:on={profileDraft.ghostOnline} aria-hidden="true"></span>
       </label>
+      <label class="pref-row compact">
+        <span class="pref-copy">
+          <span class="pref-title">Читать после отправки</span>
+          <span class="pref-note">Отправляет прочтение только после ответа в чат</span>
+        </span>
+        <input
+          type="checkbox"
+          class="sr-only-input"
+          checked={profileDraft.markReadAfterSend}
+          disabled={profileBusy}
+          onchange={(e) => updateField("markReadAfterSend", e.currentTarget.checked)}
+        />
+        <span class="os-switch" class:on={profileDraft.markReadAfterSend} aria-hidden="true"></span>
+      </label>
+    </div>
+
+    <div class="ghost-subhead">Anti-Delete и сохранение</div>
+    <div class="pref-grid-2">
       <label class="pref-row compact">
         <span class="pref-copy"><span class="pref-title">Сохранять удалённые (Anti-Delete)</span></span>
         <input
@@ -455,7 +484,7 @@
         />
         <span class="os-switch" class:on={profileDraft.saveTtl} aria-hidden="true"></span>
       </label>
-      <label class="pref-row compact">
+      <label class="pref-row compact pref-span-full">
         <span class="pref-copy"><span class="pref-title">Кэшировать удалённые чаты</span></span>
         <input
           type="checkbox"
@@ -468,7 +497,7 @@
       </label>
     </div>
     {#if profileError}
-      <p class="sec-err">{profileError}</p>
+      <p class="sec-err" role="alert">{profileError}</p>
     {/if}
   {:else}
     <div class="sec-note">Нет доступных слотов аккаунтов.</div>
@@ -479,10 +508,20 @@
   <div class="sec-row">
     <div class="sec-copy">
       <span class="sec-title">
-        {secStatus?.hasPin ? "Rust PIN активен (PBKDF2-SHA256)" : "Rust PIN не задан"}
+        {#if secStatus === null}
+          {secLoading ? "Проверка статуса Rust PIN…" : "Статус Rust PIN недоступен"}
+        {:else if secStatus.hasPin}
+          Rust PIN активен (PBKDF2-SHA256)
+        {:else}
+          Rust PIN не задан
+        {/if}
       </span>
-      <span class="sec-note">
-        {#if secStatus?.hasPin}
+      <span class="sec-note essential">
+        {#if secStatus === null}
+          {secLoading
+            ? "Загружаем состояние защищённого хранилища…"
+            : "Не удалось получить статус защиты. Повторите попытку позже."}
+        {:else if secStatus.hasPin}
           {secStatus.revealed
             ? `Скрытые аккаунты раскрыты (${secStatus.hiddenSlots.length})`
             : "Удерживайте заголовок списка чатов 3 сек. для раскрытия или Panic PIN"}
@@ -498,106 +537,128 @@
     {/if}
   </div>
 
-  {#if secStatus?.hasPin && !secStatus.revealed}
-    <div class="sec-inline">
-      <input
-        class="os-input"
-        type="password"
-        bind:value={unlockPinInput}
-        placeholder="Введите PIN для управления скрытыми аккаунтами"
-        onkeydown={(e) => e.key === "Enter" && handleVerifyUnlock()}
-      />
-      <button type="button" class="ghost" disabled={secBusy || !unlockPinInput.trim()} onclick={handleVerifyUnlock}>
-        Открыть
-      </button>
-    </div>
-  {/if}
-
-  <div class="pref-grid-2">
-    {#if secStatus?.hasPin}
-      <label class="pref-stack">
-        <span class="sec-title">Текущий PIN</span>
-        <input
-          class="os-input"
-          type="password"
-          autocomplete="current-password"
-          bind:value={currentPinInput}
-          placeholder="••••"
-        />
-      </label>
-    {/if}
-    <label class="pref-stack">
-      <span class="sec-title">{secStatus?.hasPin ? "Новый PIN" : "Задать PIN"}</span>
+  {#if secStatus !== null}
+    {#if secStatus.hasPin && !secStatus.revealed}
       <div class="sec-inline">
         <input
           class="os-input"
           type="password"
-          autocomplete="new-password"
-          bind:value={newPinInput}
-          placeholder="4–32 символа"
+          aria-label="Введите PIN для управления скрытыми аккаунтами"
+          disabled={secBusy}
+          bind:value={unlockPinInput}
+          placeholder="Введите PIN для управления скрытыми аккаунтами"
+          onkeydown={(e) => e.key === "Enter" && handleVerifyUnlock()}
         />
-        <button type="button" class="ghost" disabled={secBusy || newPinInput.trim().length < 4} onclick={handleSetPin}>
-          {secStatus?.hasPin ? "Сменить" : "Сохранить"}
+        <button type="button" class="ghost" disabled={secBusy || !unlockPinInput.trim()} onclick={handleVerifyUnlock}>
+          Открыть
         </button>
       </div>
-    </label>
-    <label class="pref-stack">
-      <span class="sec-title">
-        Точечный Panic PIN {secStatus?.hasPanicPin ? "(настроен)" : "(опционально)"}
-      </span>
-      <div class="sec-inline">
-        <input
-          class="os-input"
-          type="password"
-          autocomplete="new-password"
-          bind:value={panicPinInput}
-          placeholder="Выйти из скрытых и перейти в safe слот"
-        />
-        <button type="button" class="ghost" disabled={secBusy || panicPinInput.trim().length < 4 || (Boolean(secStatus?.hasPin) && currentPinInput.trim().length < 4)} onclick={() => handleSetPanicPin(false)}>
-          Задать
-        </button>
-        {#if secStatus?.hasPanicPin}
-          <button type="button" class="ghost danger" disabled={secBusy || (Boolean(secStatus?.hasPin) && currentPinInput.trim().length < 4)} onclick={() => handleSetPanicPin(true)}>
-            Сброс
+    {/if}
+
+    <div class="pref-grid-2">
+      {#if secStatus.hasPin}
+        <div class="pref-stack">
+          <label class="sec-title" for={`${uid}-cur`}>Текущий PIN</label>
+          <input
+            id={`${uid}-cur`}
+            class="os-input"
+            type="password"
+            autocomplete="current-password"
+            disabled={secBusy}
+            bind:value={currentPinInput}
+            placeholder="••••"
+          />
+        </div>
+      {/if}
+      <div class="pref-stack" class:pref-span-full={!secStatus.hasPin}>
+        <label class="sec-title" for={`${uid}-new`}>{secStatus.hasPin ? "Новый PIN" : "Задать PIN"}</label>
+        <div class="sec-inline">
+          <input
+            id={`${uid}-new`}
+            class="os-input"
+            type="password"
+            autocomplete="new-password"
+            disabled={secBusy}
+            bind:value={newPinInput}
+            placeholder="4–32 символа"
+          />
+          <button type="button" class="ghost" disabled={secBusy || newPinInput.trim().length < 4} onclick={handleSetPin}>
+            {secStatus.hasPin ? "Сменить" : "Сохранить"}
           </button>
+        </div>
+      </div>
+      <div class="pref-stack pref-span-full">
+        <label class="sec-title" for={`${uid}-panic`}>
+          Точечный Panic PIN {secStatus.hasPanicPin ? "(настроен)" : "(опционально)"}
+        </label>
+        <div class="sec-inline">
+          <input
+            id={`${uid}-panic`}
+            class="os-input"
+            type="password"
+            autocomplete="new-password"
+            disabled={secBusy}
+            bind:value={panicPinInput}
+            placeholder="Выйти из скрытых и перейти в safe слот"
+          />
+          <button type="button" class="ghost" disabled={secBusy || panicPinInput.trim().length < 4 || (secStatus.hasPin && currentPinInput.trim().length < 4)} onclick={() => handleSetPanicPin(false)}>
+            Задать
+          </button>
+          {#if secStatus.hasPanicPin}
+            <button type="button" class="ghost danger" disabled={secBusy || (secStatus.hasPin && currentPinInput.trim().length < 4)} onclick={() => handleSetPanicPin(true)}>
+              Сброс
+            </button>
+          {/if}
+        </div>
+      </div>
+    </div>
+
+    {#if secStatus.hasPin}
+      <div class="sec-inline sec-danger-bar">
+        <button
+          type="button"
+          class="ghost danger"
+          disabled={secBusy || currentPinInput.trim().length < 4}
+          onclick={handleClearPin}
+        >
+          Удалить Rust PIN и Panic PIN
+        </button>
+        {#if currentPinInput.trim().length < 4}
+          <span class="sec-note essential">Введите текущий PIN выше, чтобы разблокировать удаление</span>
         {/if}
       </div>
-    </label>
-  </div>
-
-  {#if secStatus?.hasPin && currentPinInput.trim().length >= 4}
-    <div class="sec-inline">
-      <button type="button" class="ghost danger" disabled={secBusy} onclick={handleClearPin}>
-        Удалить Rust PIN и Panic PIN
-      </button>
-    </div>
+    {/if}
   {/if}
 
   {#if canManageHidden}
     <div class="sec-sub">
-      <div class="sec-title">Какие аккаунты скрывать</div>
+      <div class="ghost-subhead">Какие аккаунты скрывать</div>
       {#if accounts.length > 0}
-        <div class="sec-slots">
+        <div class="pref-grid-2 sec-acct-grid">
           {#each accounts as acc (acc.slot)}
             {@const label = formatAccountLabel(acc)}
-            <label class="sec-check" title={acc.name || acc.username || acc.slot}>
+            {@const hiddenOn = hiddenDraft.includes(acc.slot)}
+            <label class="pref-row compact sec-check" title={label}>
+              <span class="pref-copy"><span class="pref-title">{label}</span></span>
               <input
                 type="checkbox"
-                checked={hiddenDraft.includes(acc.slot)}
+                class="sr-only-input"
+                checked={hiddenOn}
+                disabled={secBusy}
                 onchange={(e) => toggleHiddenSlot(acc.slot, e.currentTarget.checked)}
               />
-              <span>{label}</span>
+              <span class="os-switch" class:on={hiddenOn} aria-hidden="true"></span>
             </label>
           {/each}
         </div>
       {:else}
-        <div class="sec-note">Раскройте аккаунты или войдите в слот, чтобы выбрать скрываемые.</div>
+        <div class="sec-note essential">Раскройте аккаунты или войдите в слот, чтобы выбрать скрываемые.</div>
       {/if}
 
       <div class="pref-grid-2">
         <label class="pref-stack">
           <span class="sec-title">Безопасный слот при Panic PIN</span>
-          <select class="os-select" bind:value={safeSlotDraft}>
+          <select class="os-select" bind:value={safeSlotDraft} disabled={secBusy} onchange={() => (secDraftDirty = true)}>
             <option value="">Первый доступный</option>
             {#each accounts.filter((a) => !hiddenDraft.includes(a.slot)) as acc (acc.slot)}
               <option value={acc.slot}>{formatAccountLabel(acc)}</option>
@@ -606,7 +667,7 @@
         </label>
         <label class="pref-stack">
           <span class="sec-title">Авто-скрытие после анлока</span>
-          <select class="os-select" value={String(autoHideDraft)} onchange={(e) => (autoHideDraft = Number(e.currentTarget.value))}>
+          <select class="os-select" value={String(autoHideDraft)} disabled={secBusy} onchange={(e) => { autoHideDraft = Number(e.currentTarget.value); secDraftDirty = true; }}>
             <option value="0">Выключено</option>
             <option value="60">1 минута</option>
             <option value="120">2 минуты</option>
@@ -616,18 +677,20 @@
         </label>
       </div>
 
-      <label class="pref-row compact">
-        <span class="pref-copy"><span class="pref-title">Глушить системные уведомления скрытых аккаунтов</span></span>
-        <input type="checkbox" class="sr-only-input" bind:checked={hideNotificationsDraft} />
-        <span class="os-switch" class:on={hideNotificationsDraft} aria-hidden="true"></span>
-      </label>
-      <label class="pref-row compact">
-        <span class="pref-copy"><span class="pref-title">Скрывать список слотов, пока не введён PIN</span></span>
-        <input type="checkbox" class="sr-only-input" bind:checked={hideSettingsDraft} />
-        <span class="os-switch" class:on={hideSettingsDraft} aria-hidden="true"></span>
-      </label>
+      <div class="pref-grid-2">
+        <label class="pref-row compact">
+          <span class="pref-copy"><span class="pref-title">Глушить системные уведомления скрытых аккаунтов</span></span>
+          <input type="checkbox" class="sr-only-input" bind:checked={hideNotificationsDraft} disabled={secBusy} onchange={() => (secDraftDirty = true)} />
+          <span class="os-switch" class:on={hideNotificationsDraft} aria-hidden="true"></span>
+        </label>
+        <label class="pref-row compact">
+          <span class="pref-copy"><span class="pref-title">Скрывать список слотов, пока не введён PIN</span></span>
+          <input type="checkbox" class="sr-only-input" bind:checked={hideSettingsDraft} disabled={secBusy} onchange={() => (secDraftDirty = true)} />
+          <span class="os-switch" class:on={hideSettingsDraft} aria-hidden="true"></span>
+        </label>
+      </div>
 
-      <div class="sec-inline">
+      <div class="sec-inline sec-footer">
         <button type="button" class="ghost" disabled={secBusy} onclick={saveHiddenConfig}>
           Сохранить конфигурацию скрытия
         </button>
@@ -636,10 +699,10 @@
   {/if}
 
   {#if secError}
-    <p class="sec-err">{secError}</p>
+    <p class="sec-err" role="alert">{secError}</p>
   {/if}
   {#if secNotice}
-    <p class="sec-ok">{secNotice}</p>
+    <p class="sec-ok" role="status">{secNotice}</p>
   {/if}
 {/snippet}
 
@@ -670,28 +733,29 @@
   .sec-embedded {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 12px 14px;
-  }
-  .sec-embedded {
+    gap: 0;
     padding: 0;
   }
   .sec-inline .os-select {
-    max-width: 240px;
+    max-width: min(240px, 100%);
+    min-width: 0;
   }
   .sec-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
+    padding: 10px var(--row-pad-x, 12px);
     flex-wrap: wrap;
   }
   .sec-copy {
     display: flex;
     flex-direction: column;
     gap: 2px;
+    flex: 1 1 180px;
+    min-width: 0;
   }
-  :global(.settings-hub:not(.show-notes):not(.searching)) .sec-copy > .sec-note {
+  :global(.settings-hub:not(.show-notes):not(.searching)) .sec-copy > .sec-note:not(.essential) {
     display: none;
   }
   .sec-title {
@@ -702,70 +766,55 @@
   .sec-note {
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
+    overflow-wrap: anywhere;
   }
   .sec-inline {
     display: flex;
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+    min-width: 0;
+  }
+  .sec-danger-bar,
+  .sec-footer {
+    padding: 8px var(--row-pad-x, 12px);
   }
   .sec-inline .os-input {
     flex: 1 1 160px;
     width: auto;
-    min-width: 120px;
+    min-width: 0;
   }
   .sec-sub {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding-top: 8px;
+    gap: 0;
     border-top: 1px solid var(--border);
   }
-  .sec-slots {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  .sec-check {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    max-width: min(240px, 100%);
-    min-width: 0;
-    padding: 5px 10px;
-    border-radius: 10px;
-    border: 1px solid var(--border);
-    background: var(--bg-input);
-    color: var(--text);
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
-    cursor: pointer;
-  }
-  .sec-check > span {
+  .sec-check .pref-title {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    min-width: 0;
+  }
+  .sec-acct-grid > .sec-check:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+    border-right: none;
+  }
+  .sec-err,
+  .sec-ok {
+    margin: 6px var(--row-pad-x, 12px) 10px;
+    padding: 7px 10px;
+    border-radius: 9px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    overflow-wrap: anywhere;
   }
   .sec-err {
-    margin: 0;
-    padding: 6px 10px;
-    border-radius: 8px;
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
-    border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+    border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
     background: color-mix(in srgb, var(--danger) 12%, transparent);
     color: var(--danger);
   }
   .sec-ok {
-    margin: 0;
-    padding: 6px 10px;
-    border-radius: 8px;
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
-    border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent);
+    border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent);
     background: color-mix(in srgb, var(--ok) 12%, transparent);
     color: var(--ok);
-  }
-  :global(:root[data-theme="light"]) .sec-check {
-    background: rgb(15 23 42 / 4%);
-    border-color: rgb(15 23 42 / 12%);
   }
 </style>

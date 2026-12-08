@@ -3,13 +3,21 @@
 
 import { refreshAllGlass } from "./liquidGlass/optics";
 import { ICON_PACKS, type IconPack } from "./iconPacks";
+import { readMigratedStorage } from "./storageMigration";
 import { resolveDesktopIcon, syncDesktopAppearance } from "./desktopAppearance";
+import {
+  TRAY_SURFACE_BACKGROUNDS,
+  buildAccentSurfaceBackgrounds,
+  resolveAdaptiveGradient,
+  resolveAdaptiveGradientForGlass,
+} from "./adaptiveGradient";
 import { HIDE_PHONE_MODES, type HidePhoneMode } from "./phoneMask";
 import { PLUGIN_PROTECTION_LEVELS, type PluginProtectionLevel } from "./plugins/types";
 import { NOTIFY_SOUND_PRESETS, type NotifySoundPreset } from "./notifySound";
 import { setUnicodeShieldEnabled } from "./textSanitize";
 
-const KEY = "kyus.settings";
+const KEY = "project_alpha.settings";
+const LEGACY_KEY = "kyus.settings";
 
 export type TextSize = "small" | "normal" | "large";
 export type GlassTier = "realistic" | "natural" | "soft";
@@ -29,7 +37,7 @@ export type Atmosphere =
   | "dusk";
 
 export const ATMOSPHERE_OPTIONS: readonly { id: Atmosphere; label: string; swatch: string }[] = [
-  { id: "aurora", label: "Аврора", swatch: "linear-gradient(135deg, #2a63ad, #29a38d)" },
+  { id: "aurora", label: "Перламутр", swatch: "linear-gradient(135deg, #fff, #aab8cb)" },
   { id: "classic", label: "Ночь", swatch: "linear-gradient(135deg, #1b2838, #0e1621)" },
   { id: "glacier", label: "Ледник", swatch: "linear-gradient(135deg, #9ad2ff, #567ec2)" },
   { id: "amber", label: "Янтарь", swatch: "linear-gradient(135deg, #e09c5a, #693822)" },
@@ -52,6 +60,28 @@ export const LIST_DENSITIES = ["comfortable", "compact"] as const;
 export type ListDensity = (typeof LIST_DENSITIES)[number];
 export const ICON_TINT_MODES = ["adaptive", "accent", "mono"] as const;
 export type IconTintMode = (typeof ICON_TINT_MODES)[number];
+export type IconGradient = [start: string, end: string];
+
+export type IconGradientPreset = {
+  id: "ice" | "lagoon" | "hellas" | "iris" | "rose";
+  label: string;
+  dark: IconGradient;
+  light: IconGradient;
+};
+
+export const ICON_GRADIENT_PRESETS: readonly IconGradientPreset[] = [
+  { id: "ice", label: "Лёд", dark: ["#dceeff", "#7ba7f0"], light: ["#365577", "#3268b2"] },
+  { id: "lagoon", label: "Лагуна", dark: ["#93e7dc", "#5ba4f5"], light: ["#176b66", "#2b62a8"] },
+  { id: "hellas", label: "Эллада", dark: ["#f4dfb0", "#7ea9e8"], light: ["#8f6524", "#2f5f9e"] },
+  { id: "iris", label: "Ирис", dark: ["#d4c4ff", "#8db5ff"], light: ["#6650a5", "#315f9b"] },
+  { id: "rose", label: "Роза", dark: ["#f4bbd7", "#b5abff"], light: ["#97506f", "#5c57a4"] },
+];
+
+export function resolveDefaultIconGradient(theme: "dark" | "light", accentHex: string): IconGradient {
+  const start = theme === "light" ? "#536884" : "#e7eefb";
+  const end = normalizeHexColor(accentHex, theme === "light" ? "#2f6bb0" : "#9bc8ff");
+  return [start, end];
+}
 export type UndoSendMode = "delayed" | "revoke";
 export const CHAT_WEEKDAY_MODES = ["off", "long", "short", "iso"] as const;
 export type ChatWeekdayMode = (typeof CHAT_WEEKDAY_MODES)[number];
@@ -62,8 +92,9 @@ export type OverscrollPreset = (typeof OVERSCROLL_PRESETS)[number];
 export const CHAT_HEADER_STYLES = ["capsule", "bar"] as const;
 export type ChatHeaderStyle = (typeof CHAT_HEADER_STYLES)[number];
 export type NeuralMoveDir = "up" | "down" | "left" | "right" | "none";
-export type NeuralGlowColor = "iridescent" | "accent" | "cyan" | "violet";
+export type NeuralGlowColor = "iridescent" | "accent" | "cyan" | "violet" | "marble";
 export type NeuralCursorStyle = "orb" | "bar" | "underline" | "dot" | "none";
+export type NeuralScrambleScript = "cyber" | "hellas";
 export const DOUBLE_TAP_ACTIONS = ["reply", "none", "react", "copy", "edit", "save", "repeat"] as const;
 export type DoubleTapAction = (typeof DOUBLE_TAP_ACTIONS)[number];
 export const DOUBLE_TAP_INCOMING_OPTIONS: readonly { id: DoubleTapAction; label: string }[] = [
@@ -97,6 +128,7 @@ export type NeuralTypingSettings = {
   scaleFrom: number;
   rotateDeg: number;
   scramble: boolean;
+  scrambleScript: NeuralScrambleScript;
   glow: number;
   glowColor: NeuralGlowColor;
   byWords: boolean;
@@ -141,6 +173,7 @@ type Stored = {
   customAccentColor: string;
   iconPack: IconPack;
   iconTint: IconTintMode;
+  iconGradients: Record<"dark" | "light", IconGradient | null>;
   bubbleRadius: BubbleRadius;
   bubbleRadiusPct: number;
   listDensity: ListDensity;
@@ -154,6 +187,18 @@ type Stored = {
   groqApiKey: string;
   groqModel: string;
   groqLanguage: string;
+  // Independent playback speeds for voice/round notes vs music/audio files.
+  voicePlaybackRate: number;
+  audioPlaybackRate: number;
+  // Instant privacy toggle masking phone, username, avatars, previews, tray, notifications, PiP.
+  streamerMode: boolean;
+  // Opt-in Windows DWM accent color sync (explicit palette always takes priority when false).
+  systemAccentSync: boolean;
+  // Prompt warning before opening a Telegram Story when Ghost Stories is off.
+  warnStoryWithoutGhost: boolean;
+  // Enabled Rust linear-time regex ad/spam preset packs & custom rules.
+  adRegexPresets: string[];
+  adRegexCustom: string[];
   // Wave 6: Plugins & Polish.
   showReadTimeUnderMessage: boolean;
   defaultJpegQuality: number;
@@ -310,6 +355,7 @@ const DEFAULT_NEURAL_TYPING: NeuralTypingSettings = {
   scaleFrom: 0.92,
   rotateDeg: 0,
   scramble: false,
+  scrambleScript: "cyber",
   glow: 0.78,
   glowColor: "iridescent",
   byWords: false,
@@ -337,9 +383,10 @@ const DEFAULTS: Stored = {
   atmosphere: "aurora",
   folderPosition: "side",
   accentPalette: "glacier",
-  customAccentColor: "#5ea5e8",
+  customAccentColor: "#e8edf7",
   iconPack: "default",
   iconTint: "adaptive",
+  iconGradients: { dark: null, light: null },
   bubbleRadius: "rounded",
   bubbleRadiusPct: 70,
   listDensity: "comfortable",
@@ -351,6 +398,13 @@ const DEFAULTS: Stored = {
   groqApiKey: "",
   groqModel: "whisper-large-v3-turbo",
   groqLanguage: "ru",
+  voicePlaybackRate: 1,
+  audioPlaybackRate: 1,
+  streamerMode: false,
+  systemAccentSync: false,
+  warnStoryWithoutGhost: false,
+  adRegexPresets: [],
+  adRegexCustom: [],
   showReadTimeUnderMessage: true,
   defaultJpegQuality: 88,
   undoSendEnabled: false,
@@ -443,8 +497,8 @@ const DEFAULTS: Stored = {
   filterExcludePrivate: false,
   filterExcludeGroups: false,
   filterExcludeChannels: false,
-  peerTintedGlass: true,
-  profileAccentBackground: true,
+  peerTintedGlass: false,
+  profileAccentBackground: false,
   collapseHeaderOnScroll: false,
   chatTimelineScrubber: true,
   muteSystemOnRecord: true,
@@ -470,8 +524,9 @@ const ATMOSPHERES: readonly Atmosphere[] = [
 const FOLDER_POSITIONS: readonly FolderPosition[] = ["top", "side"];
 const UNDO_MODES: readonly UndoSendMode[] = ["delayed", "revoke"];
 const NEURAL_MOVE_DIRS: readonly NeuralMoveDir[] = ["up", "down", "left", "right", "none"];
-const NEURAL_GLOW_COLORS: readonly NeuralGlowColor[] = ["iridescent", "accent", "cyan", "violet"];
+const NEURAL_GLOW_COLORS: readonly NeuralGlowColor[] = ["iridescent", "accent", "cyan", "violet", "marble"];
 const NEURAL_CURSOR_STYLES: readonly NeuralCursorStyle[] = ["orb", "bar", "underline", "dot", "none"];
+const NEURAL_SCRAMBLE_SCRIPTS: readonly NeuralScrambleScript[] = ["cyber", "hellas"];
 
 const BOOL_KEYS = [
   "autoplayGifs",
@@ -755,6 +810,8 @@ function loadNeuralTyping(raw: unknown): NeuralTypingSettings {
   out.glow = pickNum(r.glow, 0, 2, DEFAULT_NEURAL_TYPING.glow);
   out.glowColor = pickEnum(r.glowColor, NEURAL_GLOW_COLORS, DEFAULT_NEURAL_TYPING.glowColor);
   out.cursorStyle = pickEnum(r.cursorStyle, NEURAL_CURSOR_STYLES, DEFAULT_NEURAL_TYPING.cursorStyle);
+  const defaultScript: NeuralScrambleScript = out.preset === 11 ? "hellas" : DEFAULT_NEURAL_TYPING.scrambleScript;
+  out.scrambleScript = pickEnum(r.scrambleScript, NEURAL_SCRAMBLE_SCRIPTS, defaultScript);
   out.jitter = pickNum(r.jitter, 0, 1, DEFAULT_NEURAL_TYPING.jitter);
   out.maxActive = Math.round(pickNum(r.maxActive, 1, 12, DEFAULT_NEURAL_TYPING.maxActive));
   return out;
@@ -843,7 +900,7 @@ export function listDensityPctToMetrics(pct: number): {
 function load(): Stored {
   let rawStr: string | null = null;
   try {
-    rawStr = localStorage.getItem(KEY);
+    rawStr = readMigratedStorage(KEY, LEGACY_KEY);
     const parsed: unknown = JSON.parse(rawStr ?? "{}");
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error("Settings root is not an object");
@@ -891,6 +948,17 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
   out.customAccentColor = normalizeHexColor(raw.customAccentColor, DEFAULTS.customAccentColor);
   out.iconPack = pickEnum(raw.iconPack, ICON_PACKS, DEFAULTS.iconPack);
   out.iconTint = pickEnum(raw.iconTint, ICON_TINT_MODES, DEFAULTS.iconTint);
+  const savedGradients = raw.iconGradients as Partial<Record<"dark" | "light", unknown>> | undefined;
+  const parseGradient = (value: unknown): IconGradient | null => {
+    if (!Array.isArray(value) || value.length !== 2) return null;
+    const start = normalizeHexColor(value[0], "");
+    const end = normalizeHexColor(value[1], "");
+    return start && end ? [start, end] : null;
+  };
+  out.iconGradients = {
+    dark: parseGradient(savedGradients?.dark),
+    light: parseGradient(savedGradients?.light),
+  };
   out.bubbleRadius = pickEnum(raw.bubbleRadius, BUBBLE_RADII, DEFAULTS.bubbleRadius);
   if (typeof raw.bubbleRadiusPct === "number" && Number.isFinite(raw.bubbleRadiusPct)) {
     out.bubbleRadiusPct = Math.round(pickNum(raw.bubbleRadiusPct, 0, 100, DEFAULTS.bubbleRadiusPct));
@@ -1044,6 +1112,31 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
   if (typeof raw.groqApiKey === "string" && raw.groqApiKey.length <= 256) {
     out.groqApiKey = raw.groqApiKey.trim();
   }
+  if (typeof raw.voicePlaybackRate === "number" && [0.75, 1, 1.25, 1.5, 1.75, 2].includes(raw.voicePlaybackRate)) {
+    out.voicePlaybackRate = raw.voicePlaybackRate;
+  }
+  if (typeof raw.audioPlaybackRate === "number" && [0.75, 1, 1.25, 1.5, 1.75, 2].includes(raw.audioPlaybackRate)) {
+    out.audioPlaybackRate = raw.audioPlaybackRate;
+  }
+  if (typeof raw.streamerMode === "boolean") {
+    out.streamerMode = raw.streamerMode;
+  }
+  if (typeof raw.systemAccentSync === "boolean") {
+    out.systemAccentSync = raw.systemAccentSync;
+  }
+  if (typeof raw.warnStoryWithoutGhost === "boolean") {
+    out.warnStoryWithoutGhost = raw.warnStoryWithoutGhost;
+  }
+  if (Array.isArray(raw.adRegexPresets)) {
+    out.adRegexPresets = raw.adRegexPresets
+      .filter((s): s is string => typeof s === "string")
+      .slice(0, 32);
+  }
+  if (Array.isArray(raw.adRegexCustom)) {
+    out.adRegexCustom = raw.adRegexCustom
+      .filter((s): s is string => typeof s === "string" && s.length > 0 && s.length <= 512)
+      .slice(0, 128);
+  }
   if (
     typeof raw.groqModel === "string" &&
     raw.groqModel.trim().length > 0 &&
@@ -1178,7 +1271,8 @@ export function applyVisualSettings(themeOverride?: "dark" | "light") {
   ds.folders = pickEnum(settings.folderPosition, FOLDER_POSITIONS, DEFAULTS.folderPosition);
   const iconPack = pickEnum(settings.iconPack, ICON_PACKS, DEFAULTS.iconPack);
   ds.iconPack = iconPack;
-  ds.iconTint = pickEnum(settings.iconTint, ICON_TINT_MODES, DEFAULTS.iconTint);
+  const iconTint = pickEnum(settings.iconTint, ICON_TINT_MODES, DEFAULTS.iconTint);
+  ds.iconTint = iconTint;
   const accent = pickEnum(settings.accentPalette, ACCENT_PALETTES, DEFAULTS.accentPalette);
   ds.accent = accent;
   if (accent === "custom") {
@@ -1238,7 +1332,99 @@ export function applyVisualSettings(themeOverride?: "dark" | "light") {
   ds.touchShine = settings.glassTouchShine && settings.highQuality && ds.eco !== "true" ? "on" : "off";
   ds.glassSelection = settings.glassSelectionFrame ? "on" : "off";
   style.setProperty("--anim-speed-scale", animSpeed === "fast" ? "0.72" : animSpeed === "smooth" ? "1.35" : "1");
-  syncDesktopAppearance(document.documentElement, resolveDesktopIcon(iconPack));
+  const effectiveGradient = iconTint !== "mono" ? settings.iconGradients[currentTheme] : null;
+  if (effectiveGradient) {
+    const tintStrength = iconTint === "accent" ? "accent" : "adaptive";
+    const resolved = resolveAdaptiveGradientForGlass({
+      source: effectiveGradient,
+      theme: currentTheme,
+      tint: tintStrength,
+      surfaceAlpha,
+      elevatedAlpha,
+    });
+    const [iStart, iEnd] = resolved.icon;
+    const [gStart, gEnd] = resolved.glass;
+    const [pStart, pEnd] = resolved.prism;
+    const namedAccentHex: Record<AccentPalette, string> = isLight
+      ? {
+          glacier: "#2c558c",
+          emerald: "#12784e",
+          violet: "#6338c8",
+          amber: "#a35600",
+          rose: "#b82555",
+          graphite: "#434e5a",
+          custom: normalizeHexColor(settings.customAccentColor, DEFAULTS.customAccentColor),
+        }
+      : {
+          glacier: "#9bc8ff",
+          emerald: "#3ecf8e",
+          violet: "#a78bfa",
+          amber: "#f0a43c",
+          rose: "#f47296",
+          graphite: "#b6c2cf",
+          custom: normalizeHexColor(settings.customAccentColor, DEFAULTS.customAccentColor),
+        };
+    const activeAccentHex =
+      accent === "custom"
+        ? deriveCustomAccentTokens(namedAccentHex.custom, currentTheme).accent
+        : namedAccentHex[accent];
+    const accentResolved = resolveAdaptiveGradient({
+      source: effectiveGradient,
+      theme: currentTheme,
+      tint: tintStrength,
+      backgrounds: buildAccentSurfaceBackgrounds(activeAccentHex),
+    });
+    ds.iconGradientBacking = resolved.useBacking ? "true" : "false";
+    style.setProperty("--icon-gradient-start", iStart);
+    style.setProperty("--icon-gradient-end", iEnd);
+    style.setProperty("--icon-gradient-start-default", iStart);
+    style.setProperty("--icon-gradient-end-default", iEnd);
+    style.setProperty("--icon-gradient-start-on-accent", accentResolved.icon[0]);
+    style.setProperty("--icon-gradient-end-on-accent", accentResolved.icon[1]);
+    style.setProperty(
+      "--theme-glass-tint",
+      `linear-gradient(132deg, color-mix(in srgb, ${gStart} ${isLight ? "6%" : "8%"}, transparent), transparent 50%, color-mix(in srgb, ${gEnd} ${isLight ? "5%" : "7%"}, transparent))`,
+    );
+    style.setProperty(
+      "--theme-glass-tint-panel",
+      `linear-gradient(135deg, color-mix(in srgb, ${gStart} ${isLight ? "4%" : "5%"}, transparent), transparent 52%, color-mix(in srgb, ${gEnd} ${isLight ? "3.5%" : "4.5%"}, transparent))`,
+    );
+    style.setProperty(
+      "--theme-glass-tint-static",
+      `linear-gradient(140deg, color-mix(in srgb, ${gStart} ${isLight ? "2.5%" : "3.5%"}, transparent), transparent 56%, color-mix(in srgb, ${gEnd} ${isLight ? "2%" : "3%"}, transparent))`,
+    );
+    style.setProperty("--irid-cyan", `color-mix(in srgb, ${pStart} ${isLight ? "12%" : "18%"}, transparent)`);
+    style.setProperty("--irid-violet", `color-mix(in srgb, ${pEnd} ${isLight ? "10%" : "14%"}, transparent)`);
+  } else {
+    ds.iconGradientBacking = "false";
+    style.removeProperty("--icon-gradient-start");
+    style.removeProperty("--icon-gradient-end");
+    style.removeProperty("--icon-gradient-start-default");
+    style.removeProperty("--icon-gradient-end-default");
+    style.removeProperty("--icon-gradient-start-on-accent");
+    style.removeProperty("--icon-gradient-end-on-accent");
+    style.removeProperty("--theme-glass-tint");
+    style.removeProperty("--theme-glass-tint-panel");
+    style.removeProperty("--theme-glass-tint-static");
+  }
+  const desktopTheme = (ds.iconTheme ?? ds.theme) === "light" ? "light" : "dark";
+  const rawDesktopGradient = iconTint !== "mono" ? settings.iconGradients[desktopTheme] : null;
+  const calibratedDesktopGradient: IconGradient | null = rawDesktopGradient
+    ? (() => {
+        const res = resolveAdaptiveGradient({
+          source: rawDesktopGradient,
+          theme: desktopTheme,
+          tint: iconTint === "accent" ? "accent" : "adaptive",
+          backgrounds: TRAY_SURFACE_BACKGROUNDS[desktopTheme],
+        });
+        return [res.icon[0], res.icon[1]];
+      })()
+    : null;
+  syncDesktopAppearance(
+    document.documentElement,
+    resolveDesktopIcon(iconPack),
+    calibratedDesktopGradient,
+  );
   refreshAllGlass();
   if (typeof getComputedStyle === "function") {
     lastAppliedChatBg = getComputedStyle(document.documentElement)
@@ -1249,13 +1435,112 @@ export function applyVisualSettings(themeOverride?: "dark" | "light") {
 
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 
+let confirmedMirroredGroqKey: string | null = null;
+let pendingMirroredGroqKey: string | null = null;
+let secretsHydrated = false;
+let groqKeyGen = 0;
+let secretChain: Promise<void> = Promise.resolve();
+
+function mirrorGroqKeyToVault(keyVal: string) {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  const trimmed = keyVal.trim();
+  // Never delete a saved key from DPAPI vault because of an unrelated `saveSettings()`
+  // (e.g. `syncSystemAccentIfEnabled`) firing BEFORE `hydrateSettingsSecretsFromVault()`.
+  if (!secretsHydrated && trimmed === "") return;
+  if (trimmed === confirmedMirroredGroqKey && pendingMirroredGroqKey === null) return;
+  if (trimmed === pendingMirroredGroqKey) return;
+  pendingMirroredGroqKey = trimmed;
+  const myGen = ++groqKeyGen;
+  secretChain = secretChain
+    .then(async () => {
+      if (myGen !== groqKeyGen) return;
+      const { api } = await import("./ipc");
+      if (myGen !== groqKeyGen) return;
+      if (trimmed) await api.secretSet("groq_api_key", trimmed);
+      else await api.secretDelete("groq_api_key");
+      if (myGen === groqKeyGen) {
+        confirmedMirroredGroqKey = trimmed;
+        pendingMirroredGroqKey = null;
+      }
+    })
+    .catch(() => {
+      // Clear pending marker so the next `saveSettings()` can retry failed IPC.
+      if (myGen === groqKeyGen) {
+        pendingMirroredGroqKey = null;
+      }
+    });
+}
+
+/** Hydrates groqApiKey from the DPAPI-encrypted Rust vault and scrubs any legacy plaintext localStorage copy. */
+export async function hydrateSettingsSecretsFromVault(): Promise<void> {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  const startGen = groqKeyGen;
+  const run = secretChain
+    .then(async () => {
+      const { api } = await import("./ipc");
+      const vaulted = (await api.secretGet("groq_api_key"))?.trim() ?? "";
+      if (startGen !== groqKeyGen) {
+        // User explicitly entered a key while hydration was in flight.
+        secretsHydrated = true;
+        return;
+      }
+      const inMem = settings.groqApiKey.trim();
+      if (vaulted && !inMem) {
+        confirmedMirroredGroqKey = vaulted;
+        pendingMirroredGroqKey = null;
+        secretsHydrated = true;
+        settings.groqApiKey = vaulted;
+      } else if (!vaulted && inMem) {
+        await api.secretSet("groq_api_key", inMem);
+        confirmedMirroredGroqKey = inMem;
+        pendingMirroredGroqKey = null;
+        secretsHydrated = true;
+        persistSettingsNow();
+      } else if (vaulted) {
+        confirmedMirroredGroqKey = vaulted;
+        pendingMirroredGroqKey = null;
+        secretsHydrated = true;
+        persistSettingsNow();
+      } else {
+        confirmedMirroredGroqKey = "";
+        pendingMirroredGroqKey = null;
+        secretsHydrated = true;
+      }
+    })
+    .catch(() => {
+      // Vault unavailable: leave `secretsHydrated = false` so unrelated saves never wipe it.
+    });
+  secretChain = run;
+  await run;
+}
+
+/** Resets secret hydration tracking and returns the pending queue (tests only). */
+export function _resetSettingsSecretsForTest(): void {
+  confirmedMirroredGroqKey = null;
+  pendingMirroredGroqKey = null;
+  secretsHydrated = false;
+  groqKeyGen = 0;
+  secretChain = Promise.resolve();
+}
+
+export function _flushSettingsSecretsForTest(): Promise<void> {
+  return secretChain;
+}
+
 function persistSettingsNow() {
   if (persistTimer !== null) {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
   try {
-    localStorage.setItem(KEY, JSON.stringify(settings));
+    const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (inTauri) {
+      mirrorGroqKeyToVault(settings.groqApiKey);
+      const { groqApiKey: _redacted, ...safeCopy } = settings;
+      localStorage.setItem(KEY, JSON.stringify(safeCopy));
+    } else {
+      localStorage.setItem(KEY, JSON.stringify(settings));
+    }
   } catch {
     // Kept for this session only.
   }
@@ -1293,6 +1578,7 @@ function saveSettingsWithTheme(themeOverride?: "dark" | "light") {
 export function getSettingsDefaultsSnapshot(): Record<string, unknown> {
   return {
     ...DEFAULTS,
+    iconGradients: { ...DEFAULTS.iconGradients },
     adBlockWhitelist: [...DEFAULTS.adBlockWhitelist],
     keepLocallyPeers: [...DEFAULTS.keepLocallyPeers],
     contextQuickActions: [...DEFAULTS.contextQuickActions],
@@ -1309,7 +1595,7 @@ const BACKUP_APPEARANCE_KEYS = [
   "textSize", "textScalePct", "highQuality", "glassTier", "glassTransparency", "atmosphere",
   "glassGlareEnabled", "glassGlareIntensity", "pressStyle", "animSpeed", "glassTouchShine",
   "glassSelectionFrame", "peerTintedGlass", "profileAccentBackground", "pauseAnimationsOnScroll",
-  "folderPosition", "accentPalette", "customAccentColor", "iconPack", "iconTint",
+  "folderPosition", "accentPalette", "customAccentColor", "iconPack", "iconTint", "iconGradients",
   "bubbleRadius", "bubbleRadiusPct", "listDensity", "listDensityPct", "avatarRadiusPct",
   "hideBubbleTails", "chatHeaderStyle", "chatHeaderUnreadBadge", "chatEnterAnim",
   "overscrollPreset", "overscrollBounce", "overscrollZoom", "roundVideoSize", "stickerSizePx",
@@ -1318,6 +1604,10 @@ const BACKUP_APPEARANCE_KEYS = [
 export function exportSettingsJson(includeTheme = true, theme?: "dark" | "light"): string {
   const snapshot: Record<string, unknown> = {
     ...settings,
+    iconGradients: {
+      dark: settings.iconGradients.dark ? [...settings.iconGradients.dark] : null,
+      light: settings.iconGradients.light ? [...settings.iconGradients.light] : null,
+    },
     adBlockWhitelist: [...settings.adBlockWhitelist],
     keepLocallyPeers: [...settings.keepLocallyPeers],
     contextQuickActions: [...settings.contextQuickActions],
@@ -1361,7 +1651,7 @@ export function importSettingsJson(
   } else {
     payload = parsed as Record<string, unknown>;
     if (!Object.keys(payload).some((key) => Object.prototype.hasOwnProperty.call(DEFAULTS, key))) {
-      throw new Error("Файл не содержит известных настроек Kyus");
+      throw new Error("Файл не содержит известных настроек project_alpha");
     }
   }
   const preservedGroqKey = settings.groqApiKey;

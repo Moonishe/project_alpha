@@ -4,7 +4,7 @@ import { buildSettingsDeeplink, parseSettingsDeeplink } from "../settingsDeeplin
 describe("settingsDeeplink", () => {
   it("builds and parses valid settings deeplinks", () => {
     const link = buildSettingsDeeplink("appearance");
-    expect(link).toBe("kyus://settings/appearance");
+    expect(link).toBe("project-alpha://settings/appearance");
     expect(parseSettingsDeeplink(link)).toBe("appearance");
     expect(parseSettingsDeeplink("  KYUS://settings/Tools/ ")).toBe("tools");
   });

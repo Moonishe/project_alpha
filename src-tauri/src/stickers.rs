@@ -418,8 +418,8 @@ pub async fn picker_media_thumb(
     };
     let dir = tg.cache_dir_for(&handles.slot).join("picker");
     let mut final_path = dir.join(format!("{id}.{}", initial_thumb.ext));
-    if !final_path.exists() {
-        let _ = std::fs::create_dir_all(&dir);
+    if tokio::fs::symlink_metadata(&final_path).await.is_err() {
+        let _ = tokio::fs::create_dir_all(&dir).await;
         let source = cached.source.clone();
         let client = handles.client.clone();
         let dir_ref = &dir;
@@ -561,7 +561,15 @@ pub async fn send_saved_document(
     )
     .await?;
     // #018: Honor "Read after send" consistently with text/file/voice sends.
-    crate::chats::maybe_mark_read_after_send(&tg, &handles, peer_id, topic_id, sent_id).await;
+    crate::chats::maybe_mark_read_after_send(
+        &tg,
+        &handles,
+        peer_id,
+        topic_id,
+        sent_id,
+        reply_to.is_some(),
+    )
+    .await;
     crate::actions::schedule_send_offline(&tg, &handles);
     Ok(())
 }

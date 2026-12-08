@@ -67,7 +67,7 @@
         use:liquidGlass={{ radius: 14, tier: "capsule" }}
         onclick={() => onopenplugins?.()}
       >
-        <Icon name="command" size={12} />
+        <Icon name="puzzle" size={12} />
         <span>Safe Mode</span>
       </button>
     {:else if pluginsOn > 0}
@@ -77,7 +77,7 @@
         use:liquidGlass={{ radius: 14, tier: "capsule" }}
         onclick={() => onopenplugins?.()}
       >
-        <Icon name="command" size={12} />
+        <Icon name="puzzle" size={12} />
         <span>Плагины: {pluginsOn}</span>
       </button>
     {/if}
@@ -114,6 +114,32 @@
   button.ps-pill {
     min-height: 24px;
     cursor: pointer;
+    transition:
+      background-color calc(var(--dur-ui, 150ms) * var(--anim-speed-scale, 1)) var(--ease-ui, ease),
+      border-color calc(var(--dur-ui, 150ms) * var(--anim-speed-scale, 1)) var(--ease-ui, ease),
+      color calc(var(--dur-ui, 150ms) * var(--anim-speed-scale, 1)) var(--ease-ui, ease),
+      scale calc(var(--dur-press, 110ms) * var(--anim-speed-scale, 1)) var(--ease-ui, ease);
+  }
+
+  @media (hover: hover) {
+    button.ps-pill:hover:not(:disabled) {
+      border-color: color-mix(in srgb, var(--text) 24%, transparent);
+      background: color-mix(in srgb, var(--text) 10%, transparent);
+    }
+  }
+
+  button.ps-pill:active:not(:disabled) {
+    scale: var(--press-scale-sm, 0.96);
+  }
+
+  :global(:root[data-reduced-motion="true"]) button.ps-pill {
+    transition: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    button.ps-pill {
+      transition: none;
+    }
   }
 
   .ps-pill.accent {

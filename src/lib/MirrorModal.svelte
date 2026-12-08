@@ -64,7 +64,7 @@
   });
 
   function dedupStorageKey(src: number, dst: number, slot = slotKey): string {
-    return `kyus:mirror:${slot}:${src}->${dst}`;
+    return `project_alpha:mirror:${slot}:${src}->${dst}`;
   }
 
   function loadDedupStore(src: number, dst: number, slot = slotKey): MirrorDedupStore {
@@ -358,18 +358,19 @@
     </div>
 
     <label class="check">
-      <input type="checkbox" bind:checked={dropAuthor} disabled={running} />
-      Скрыть автора
+      <span class="check-copy">Скрыть автора</span>
+      <input type="checkbox" class="sr-only-input" bind:checked={dropAuthor} disabled={running} />
+      <span class="os-switch compact" class:on={dropAuthor} aria-hidden="true"></span>
     </label>
 
     <div class="grid">
       <label class="field">
         <span>Размер пакета ({batchSize})</span>
-        <input type="range" min="10" max="100" step="5" bind:value={batchSize} disabled={running} />
+        <input type="range" class="os-range" min="10" max="100" step="5" bind:value={batchSize} disabled={running} />
       </label>
       <label class="field">
         <span>Задержка ({delaySec} с)</span>
-        <input type="range" min="1" max="60" step="1" bind:value={delaySec} disabled={running} />
+        <input type="range" class="os-range" min="1" max="60" step="1" bind:value={delaySec} disabled={running} />
       </label>
     </div>
 
@@ -387,12 +388,12 @@
     <div class="filters">
       <span class="filters-title">Типы сообщений:</span>
       <div class="filter-chips">
-        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" bind:checked={filterText} disabled={running} /> Текст</label>
-        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" bind:checked={filterPhoto} disabled={running} /> Фото</label>
-        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" bind:checked={filterVideo} disabled={running} /> Видео</label>
-        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" bind:checked={filterVoiceRound} disabled={running} /> Голос/Кружки</label>
-        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" bind:checked={filterStickerGif} disabled={running} /> Стикеры/GIF</label>
-        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" bind:checked={filterDocument} disabled={running} /> Файлы</label>
+        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" class="sr-only-input" bind:checked={filterText} disabled={running} /> Текст</label>
+        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" class="sr-only-input" bind:checked={filterPhoto} disabled={running} /> Фото</label>
+        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" class="sr-only-input" bind:checked={filterVideo} disabled={running} /> Видео</label>
+        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" class="sr-only-input" bind:checked={filterVoiceRound} disabled={running} /> Голос/Кружки</label>
+        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" class="sr-only-input" bind:checked={filterStickerGif} disabled={running} /> Стикеры/GIF</label>
+        <label class="chip-check" use:squish={{ dragPull: true, scale: 0.94 }}><input type="checkbox" class="sr-only-input" bind:checked={filterDocument} disabled={running} /> Файлы</label>
       </div>
     </div>
 
@@ -523,11 +524,32 @@
   }
 
   .check {
+    position: relative;
     display: flex;
     align-items: center;
-    gap: 8px;
-    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 12px;
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid var(--contour-edge);
+    background: var(--bg-input);
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
+  }
+
+  .check-copy {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .check .os-switch {
+    flex: none;
+  }
+
+  @media (max-width: 480px) {
+    .grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 
   .filters {
@@ -548,10 +570,11 @@
   }
 
   .chip-check {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 10px;
+    padding: 5px 12px;
     border-radius: var(--radius-pill, 9999px);
     border: 1px solid rgb(255 255 255 / 12%);
     background:

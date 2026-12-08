@@ -15,7 +15,7 @@ type Rect = {
 
 type StoredWindowState = Partial<Rect>;
 
-const STORAGE_PREFIX = "kyus.win.";
+const STORAGE_PREFIX = "project_alpha.win.";
 const RESIZE_DIRS: readonly ResizeDir[] = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
 const DEFAULT_MIN_WIDTH = 280;
 const DEFAULT_MIN_HEIGHT = 180;

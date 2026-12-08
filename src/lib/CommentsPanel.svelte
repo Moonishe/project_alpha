@@ -330,6 +330,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -368,7 +369,7 @@
   <div class="comments-box glass-panel-static" tabindex="-1" bind:this={boxEl}>
     <header class="comments-head">
       <button type="button" class="sheet-close-btn" aria-label="Закрыть" onclick={onclose}>
-        <Icon name="chevron-left" size={18} />
+        <Icon name="chevron-left" size={16} />
       </button>
       <div class="comments-title">
         <h2>Комментарии</h2>
@@ -586,6 +587,10 @@
       opacity: 1;
       transform: translateX(0);
     }
+  }
+
+  :global(:root[data-reduced-motion="true"]) .comments-box {
+    animation: none;
   }
 
   .comments-head {

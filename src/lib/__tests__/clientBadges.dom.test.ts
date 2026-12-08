@@ -2,26 +2,27 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { fetchProfiles } = vi.hoisted(() => ({ fetchProfiles: vi.fn() }));
 vi.mock("@tauri-apps/plugin-http", () => ({ fetch: fetchProfiles }));
-vi.mock("../assets/kyus-roles.json", () => ({
+vi.mock("../assets/project-alpha-roles.json", () => ({
   default: { users: [101, 102, 103], supporters: [102, 103], admins: [103] },
 }));
 
-const CACHE_KEY = "kyus.extera-badges.v1";
+const CACHE_KEY = "project_alpha.extera-badges.v1";
 
 beforeEach(() => {
   vi.resetModules();
   localStorage.removeItem(CACHE_KEY);
+  localStorage.removeItem("kyus.extera-badges.v1");
   fetchProfiles.mockReset();
 });
 
 describe("Client badges", () => {
-  it("resolves the highest kyus role and reserves the basic badge for known users", async () => {
+  it("resolves the highest project_alpha role and reserves the basic badge for known users", async () => {
     const { badgesForPeer } = await import("../badgeDirectory.svelte");
-    expect(badgesForPeer(101)).toEqual(["kyus-user"]);
-    expect(badgesForPeer(102)).toEqual(["kyus-supporter"]);
-    expect(badgesForPeer(103)).toEqual(["kyus-admin"]);
+    expect(badgesForPeer(101)).toEqual(["project_alpha-user"]);
+    expect(badgesForPeer(102)).toEqual(["project_alpha-supporter"]);
+    expect(badgesForPeer(103)).toEqual(["project_alpha-admin"]);
     expect(badgesForPeer(900)).toEqual([]);
-    expect(badgesForPeer(900, true)).toEqual(["kyus-user"]);
+    expect(badgesForPeer(900, true)).toEqual(["project_alpha-user"]);
     expect(badgesForPeer(-103, true)).toEqual([]);
   });
 
@@ -39,7 +40,7 @@ describe("Client badges", () => {
     expect(fetchProfiles).toHaveBeenCalledExactlyOnceWith(
       "https://api.exteragram.app/api/v1/profiles", expect.objectContaining({ credentials: "omit" }),
     );
-    expect(badgesForPeer(102)).toEqual(["kyus-supporter", "extera-supporter"]);
+    expect(badgesForPeer(102)).toEqual(["project_alpha-supporter", "extera-supporter"]);
     expect(badgesForPeer(300)).toEqual(["extera-developer"]);
     expect(badgesForPeer(301)).toEqual([]);
     expect(badgesForPeer(302)).toEqual([]);
@@ -73,27 +74,29 @@ describe("Client badges", () => {
     expect(badgesForPeer(504)).toEqual([]);
   });
 
-  it("explains the meaning of K on click and stops propagation", async () => {
+  it("shows the project_alpha icon and explains the role on click without propagation", async () => {
     const { fireEvent, render } = await import("@testing-library/svelte");
     const { default: ClientBadges } = await import("../ClientBadges.svelte");
     const { toastState } = await import("../notify.svelte");
     const view = render(ClientBadges, { peerId: 103 });
-    const badge = view.getByRole("button", { name: "Администратор kyus" });
-    expect(badge.textContent?.trim()).toBe("K");
+    const badge = view.getByRole("button", { name: "Администратор project_alpha" });
+    expect(badge.textContent?.trim()).toBe("");
+    expect(badge.querySelector('img.alpha-logo[alt=""]')).not.toBeNull();
     const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true });
     await fireEvent(badge, clickEvent);
-    expect(toastState.text).toBe("Этот аккаунт принадлежит администратору проекта kyus.");
+    expect(toastState.text).toBe("Этот аккаунт принадлежит администратору проекта project_alpha.");
     expect(clickEvent.cancelBubble).toBe(true);
   });
 
-  it("shows K for an authenticated local account even outside its own profile", async () => {
+  it("shows the project_alpha badge for an authenticated local account outside its own profile", async () => {
     const { render } = await import("@testing-library/svelte");
     const { default: ClientBadges } = await import("../ClientBadges.svelte");
-    const { LOCAL_KYUS_ACCOUNTS } = await import("../badgeDirectory.svelte");
+    const { LOCAL_PROJECT_ALPHA_ACCOUNTS } = await import("../badgeDirectory.svelte");
     const view = render(ClientBadges, {
       props: { peerId: 900 },
-      context: new Map([[LOCAL_KYUS_ACCOUNTS, () => new Set([900])]]),
+      context: new Map([[LOCAL_PROJECT_ALPHA_ACCOUNTS, () => new Set([900])]]),
     });
-    expect(view.getByRole("button", { name: "Пользователь kyus" }).textContent?.trim()).toBe("K");
+    const badge = view.getByRole("button", { name: "Пользователь project_alpha" });
+    expect(badge.querySelector('img.alpha-logo[alt=""]')).not.toBeNull();
   });
 });

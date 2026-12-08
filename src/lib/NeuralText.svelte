@@ -6,7 +6,11 @@
     effectiveCps,
     glowPalette,
     groupTokensIntoWords,
+    hellasGlyphFor,
+    hellasMorphProgress,
+    isHellasScramble,
     isNeuralMotionReduced,
+    isTransliterableLetter,
     moveOffset,
     tokenDelayMs,
     tokenizeNeuralText,
@@ -24,18 +28,57 @@
     onComplete?: () => void;
   } = $props();
 
-  const reduced = $derived(!config.enabled || isNeuralMotionReduced() || text.length === 0);
+  let motionReduced = $state(isNeuralMotionReduced());
+
+  $effect(() => {
+    const syncMotion = () => {
+      motionReduced = isNeuralMotionReduced();
+    };
+    syncMotion();
+
+    let observer: MutationObserver | null = null;
+    if (typeof document !== "undefined" && typeof MutationObserver !== "undefined" && document.documentElement) {
+      observer = new MutationObserver(syncMotion);
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-reduced-motion", "data-eco"],
+      });
+    }
+
+    let mql: MediaQueryList | null = null;
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      try {
+        mql = window.matchMedia("(prefers-reduced-motion: reduce)");
+        mql.addEventListener?.("change", syncMotion);
+      } catch {
+        mql = null;
+      }
+    }
+
+    return () => {
+      observer?.disconnect();
+      mql?.removeEventListener?.("change", syncMotion);
+    };
+  });
+
+  const reduced = $derived(!config.enabled || motionReduced || text.length === 0);
   const tokens = $derived(tokenizeNeuralText(text, config.byWords));
   const palette = $derived(glowPalette(config.glowColor));
   const cursorText = $derived(cursorGlyph(config.cursorStyle));
+  const hellasMode = $derived(isHellasScramble(config));
+  const noBlur = $derived(config.blurLevel <= 0 || tokens.length > 40);
+  const hellasHoldMs = $derived(Math.max(190, Math.min(420, Math.round(config.glyphMs * 8.5))));
+  const hellasMorphMs = $derived(Math.max(210, Math.min(420, Math.round(config.glyphMs * 8.5))));
 
   let revealedCount = $state(0);
   let frameTick = $state(0);
+  let clockMs = $state(0);
   let finished = $state(false);
   let completed = $state(false);
   let completedNotified = false;
   let rafId = 0;
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  const revealTimes: number[] = [];
 
   function clearSettleTimer() {
     if (settleTimer !== null) {
@@ -52,6 +95,7 @@
   }
 
   $effect(() => {
+    let active = true;
     cancelAnimationFrame(rafId);
     clearSettleTimer();
     completedNotified = false;
@@ -61,27 +105,44 @@
     if (reduced || total === 0) {
       revealedCount = total;
       finished = true;
-      queueMicrotask(() => notifyComplete());
-      return;
+      queueMicrotask(() => {
+        if (active && (!config.enabled || isNeuralMotionReduced() || tokens.length === 0)) {
+          notifyComplete();
+        }
+      });
+      return () => {
+        active = false;
+      };
     }
 
     revealedCount = 0;
     finished = false;
     frameTick = 0;
+    clockMs = 0;
+    revealTimes.length = total;
+    revealTimes.fill(0);
 
     const cps = effectiveCps(total, config);
+    const isHellas = isHellasScramble(config);
+    const tailBudgetMs = isHellas ? hellasHoldMs + hellasMorphMs + 24 : 0;
     let lastTime = performance.now();
+    let elapsedMs = 0;
     let accMs = 0;
+    let allRevealedAtMs = -1;
     let nextDelay = tokenDelayMs(tokens[0] ?? "", cps, config, 0);
 
     const step = (now: number) => {
+      if (!active) return;
       const dt = Math.min(80, Math.max(0, now - lastTime));
       lastTime = now;
+      elapsedMs += dt;
+      clockMs = elapsedMs;
       accMs += dt;
-      if (config.scramble) frameTick += 1;
+      if (config.scramble && !isHellas) frameTick += 1;
 
       while (accMs >= nextDelay && revealedCount < total) {
         accMs -= nextDelay;
+        revealTimes[revealedCount] = Math.max(0, elapsedMs - accMs);
         revealedCount += 1;
         if (revealedCount < total) {
           nextDelay = tokenDelayMs(tokens[revealedCount] ?? "", cps, config, revealedCount);
@@ -89,15 +150,18 @@
       }
 
       if (revealedCount >= total) {
-        finished = true;
-        // Let the final ink-bloom settle before notifying parent.
-        const settleMs = Math.max(80, Math.min(350, config.glyphMs * 4));
-        clearSettleTimer();
-        settleTimer = setTimeout(() => {
-          settleTimer = null;
-          notifyComplete();
-        }, settleMs);
-        return;
+        if (allRevealedAtMs < 0) allRevealedAtMs = elapsedMs;
+        if (!isHellas || elapsedMs - allRevealedAtMs >= tailBudgetMs) {
+          finished = true;
+          // Let the final ink-bloom settle before notifying parent.
+          const settleMs = isHellas ? 90 : Math.max(80, Math.min(350, config.glyphMs * 4));
+          clearSettleTimer();
+          settleTimer = setTimeout(() => {
+            settleTimer = null;
+            if (active) notifyComplete();
+          }, settleMs);
+          return;
+        }
       }
 
       rafId = requestAnimationFrame(step);
@@ -105,6 +169,7 @@
 
     rafId = requestAnimationFrame(step);
     return () => {
+      active = false;
       cancelAnimationFrame(rafId);
       clearSettleTimer();
     };
@@ -151,7 +216,7 @@
   <span
     class="nt-root"
     class:nt-done={completed}
-    class:nt-no-blur={config.blurLevel <= 0 || tokens.length > 40}
+    class:nt-no-blur={noBlur}
     class:grow={config.growBubble}
     style:--nt-dur="{enterDurationMs}ms"
     style:--nt-ease={enterEasing}
@@ -169,14 +234,41 @@
             {@const age = revealedCount - 1 - item.index}
             {@const isFresh = age < 2}
             {@const offset = moveOffset(config.moveDir, config.movePx, item.index)}
-            {@const scrambled =
-              config.scramble && age === 0 && !finished && item.tok.trim().length > 0}
+            {@const hellasState =
+              hellasMode && !finished && isTransliterableLetter(item.tok)
+                ? hellasMorphProgress(clockMs - (revealTimes[item.index] ?? 0), hellasHoldMs, hellasMorphMs)
+                : null}
+            {@const hellasActive = hellasState !== null && hellasState.stage !== "done"}
+            {@const cyberScrambled =
+              config.scramble && !hellasMode && age === 0 && !finished && item.tok.trim().length > 0}
             <span
               class="nt-tok"
-              class:fresh={isFresh && config.glow > 0}
+              class:nt-hellas-cell={hellasActive}
+              class:fresh={(isFresh || hellasActive) && config.glow > 0}
               style:--nt-dx="{offset.x}px"
               style:--nt-dy="{offset.y}px"
-            >{scrambled ? cipherGlyphAt(item.index, frameTick) : item.tok}</span>
+            >
+              {#if hellasActive && hellasState}
+                <span
+                  class="nt-hellas-real"
+                  style:opacity={hellasState.progress.toFixed(3)}
+                  style:transform={hellasState.progress < 0.999
+                    ? `translate3d(0, ${((1 - hellasState.progress) * 2.4).toFixed(2)}px, 0) scale(${(0.94 + 0.06 * hellasState.progress).toFixed(3)})`
+                    : "none"}
+                >{item.tok}</span>
+                <span
+                  class="nt-hellas-greek"
+                  aria-hidden="true"
+                  style:opacity={(1 - hellasState.progress).toFixed(3)}
+                  style:transform={`translate3d(-50%, calc(-50% - ${(hellasState.progress * 2.8).toFixed(2)}px), 0) scale(${(1 + hellasState.progress * 0.045).toFixed(3)})`}
+                  style:filter={!noBlur && hellasState.progress > 0.04
+                    ? `blur(${(hellasState.progress * 2.1).toFixed(2)}px)`
+                    : "none"}
+                >{hellasGlyphFor(item.tok, item.index, hellasState.glyphStep)}</span>
+              {:else}
+                {cyberScrambled ? cipherGlyphAt(item.index, frameTick) : item.tok}
+              {/if}
+            </span>
           {/each}
         </span>
       {:else}
@@ -225,9 +317,28 @@
   }
 
   .nt-tok {
+    position: relative;
     display: inline-block;
     white-space: pre;
     animation: nt-ink-bloom var(--nt-dur, 200ms) var(--nt-ease, cubic-bezier(0.22, 1.4, 0.36, 1)) both;
+  }
+
+  .nt-hellas-real {
+    display: inline-block;
+    white-space: pre;
+  }
+
+  .nt-hellas-greek {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    display: inline-block;
+    white-space: pre;
+    pointer-events: none;
+    user-select: none;
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Open Sans", system-ui, sans-serif;
+    font-style: italic;
+    color: color-mix(in srgb, var(--nt-glow-a, var(--accent)) 68%, var(--text));
   }
 
   .nt-root.nt-no-blur .nt-tok {

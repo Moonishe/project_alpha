@@ -329,8 +329,14 @@ pub async fn refresh_local_channels(
     let mut flood_wait_sec = None;
 
     'channels: for (idx, row) in channels.iter().enumerate() {
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            break 'channels;
+        }
         if idx > 0 {
             tokio::time::sleep(Duration::from_millis(STAGGER_MS)).await;
+            if !tg.slot_is_current(&handles.slot, handles.generation) {
+                break 'channels;
+            }
         }
         let Some(bare) = PeerId::from_bot_api_dialog_id(row.peer_id).and_then(|p| p.bare_id()) else {
             continue;
@@ -552,6 +558,9 @@ pub async fn refresh_local_channels(
             None
         };
 
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            break 'channels;
+        }
         let save_deleted = tg.settings.privacy_for(&handles.slot).save_deleted;
         let reconcile_ts = now_unix();
         let unread_delta = chats::with_db(&handles.db, |conn| {

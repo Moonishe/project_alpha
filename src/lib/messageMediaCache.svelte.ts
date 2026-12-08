@@ -32,6 +32,7 @@ export function beginMessageCacheEviction(slot: string, peerId: number, expected
     if (pendingCleared) return;
     pendingCleared = true;
     for (const id of keys) pending.delete(id);
+    keys.length = 0;
   };
   const guardTimer = setTimeout(() => {
     cleanupPending();

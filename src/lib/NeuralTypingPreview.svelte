@@ -31,6 +31,7 @@
       config.scaleFrom,
       config.rotateDeg,
       config.scramble,
+      config.scrambleScript,
       config.glow,
       config.glowColor,
       config.byWords,

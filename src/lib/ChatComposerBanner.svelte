@@ -45,6 +45,8 @@
     onretryoutgoing: (failure: ComposerFailedEntry<any>) => void;
     uploads?: readonly ComposerUploadEntry[];
   } = $props();
+
+  const queueHasError = $derived(outgoingQueue.some((entry) => !entry.sending && entry.error !== null));
 </script>
 
 {#if editing || replyTo}
@@ -61,38 +63,58 @@
 
 {#if outgoingQueue.length > 0}
   <section class="outgoing-queue" aria-label="Очередь отправки">
-    {#each outgoingQueue as entry (entry.id)}
-      {@const status = entry.sending ? "Отправляется" : entry.error
-        ? describeError({ code: entry.error, message: entry.error }) : "Ожидает отправки"}
-      <div class="failed-job glass-surface" class:queue-error={entry.error !== null}>
-        <span class="failed-name" title={entry.label}>{entry.label}</span>
-        <span class="failed-error" role="status" title={status}>{status}</span>
-        <span class="outgoing-actions">
-          {#if entry.error}
-            <button
-              class="ghost"
-              disabled={queueAction !== null || entry.sending}
-              onclick={() => onqueueaction(entry, false)}
-            >Повторить</button>
-          {/if}
-          <button
-            class="ghost"
-            aria-label="Отменить отправку"
-            title="Отменить отправку"
-            disabled={queueAction !== null || entry.sending}
-            onclick={() => onqueueaction(entry, true)}
-          ><Icon name="close" size={14} /></button>
+    <details>
+      <summary class="queue-summary glass-surface" class:queue-error={queueHasError}>
+        <span class="queue-glyph">
+          <Icon name={queueHasError ? "alert-circle" : "clock"} size={17} tone="solid" />
         </span>
+        <span>В очереди: {outgoingQueue.length}</span>
+        {#if queueHasError}<span class="queue-error-label">Ошибка отправки</span>{/if}
+        <span class="queue-chevron"><Icon name="chevron-down" size={14} tone="solid" /></span>
+      </summary>
+      <div class="queue-entries">
+        {#each outgoingQueue as entry (entry.id)}
+          {@const failed = !entry.sending && entry.error !== null}
+          {@const status = entry.sending ? "Отправляется" : entry.error
+            ? describeError({ code: entry.error, message: entry.error }) : "Ожидает отправки"}
+          <div class="failed-job glass-surface" class:queue-error={failed}>
+            <span class="queue-glyph">
+              <Icon name={failed ? "alert-circle" : entry.sending ? "send" : "clock"} size={16} tone="solid" />
+            </span>
+            <span class="failed-name" title={entry.label}>{entry.label}</span>
+            <span class="failed-error" role="status" title={status}>{status}</span>
+            <span class="outgoing-actions">
+              {#if entry.error}
+                <button
+                  type="button"
+                  class="ghost queue-retry"
+                  disabled={queueAction !== null || entry.sending}
+                  onclick={() => onqueueaction(entry, false)}
+                ><Icon name="refresh" size={14} tone="solid" />Повторить</button>
+              {/if}
+              <button
+                type="button"
+                class="ghost queue-cancel"
+                aria-label="Отменить отправку"
+                title="Отменить отправку"
+                disabled={queueAction !== null || entry.sending}
+                onclick={() => onqueueaction(entry, true)}
+              ><Icon name="close" size={14} tone="solid" /></button>
+            </span>
+          </div>
+        {/each}
       </div>
-    {/each}
+    </details>
   </section>
 {/if}
 
 {#each failedOutgoing as failure (failure.id)}
   <div class="failed-job glass-surface" role="alert">
+    <Icon name={retrying[failure.id] ? "clock" : "alert-circle"} size={16} tone="solid" />
     <span class="failed-name">Не отправлено: {outgoingLabel(failure.payload)}</span>
     <span class="failed-error">{failure.error}</span>
-    <button class="ghost" disabled={Boolean(retrying[failure.id])} onclick={() => onretryoutgoing(failure)}>
+    <button class="ghost queue-retry" disabled={Boolean(retrying[failure.id])} onclick={() => onretryoutgoing(failure)}>
+      <Icon name="refresh" size={14} tone="solid" />
       {retrying[failure.id] ? "Повтор…" : "Повторить"}
     </button>
   </div>
@@ -192,6 +214,7 @@
   }
 
   .cb-x:focus-visible,
+  .queue-summary:focus-visible,
   .failed-job .ghost:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -221,6 +244,7 @@
   .failed-error {
     flex: 1;
     min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .failed-job .ghost {
@@ -229,17 +253,71 @@
   }
 
   .outgoing-queue {
+    flex: none;
     container-type: inline-size;
+  }
+
+  .queue-summary {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2, 8px);
+    min-height: 36px;
+    padding: 6px var(--space-3, 12px);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-md, 14px);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+    list-style: none;
+    cursor: pointer;
+  }
+
+  .queue-summary::-webkit-details-marker { display: none; }
+  .queue-summary:hover { border-color: var(--border); }
+  .queue-glyph { color: var(--warning-fg); }
+  .queue-error .queue-glyph,
+  .queue-error-label { color: var(--danger); }
+  .queue-chevron {
+    margin-inline-start: auto;
+    transition: transform calc(160ms * var(--anim-speed-scale, 1)) var(--ease-ui, ease);
+  }
+  details[open] .queue-chevron { transform: rotate(180deg); }
+
+  .queue-entries {
     display: grid;
     gap: var(--space-1, 4px);
+    margin-top: var(--space-1, 4px);
     max-height: min(172px, 30vh);
     overflow-y: auto;
     overscroll-behavior: contain;
   }
 
+  details[open] .queue-entries {
+    animation: ccb-reveal-in calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes ccb-reveal-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, -4px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  :global(:root[data-reduced-motion="true"]) .queue-chevron { transition: none; }
+  :global(:root[data-reduced-motion="true"]) details[open] .queue-entries { animation: none; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .queue-chevron { transition: none; }
+    details[open] .queue-entries { animation: none; }
+  }
+
   .outgoing-queue .failed-job {
     display: grid;
-    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(0, 1.3fr) minmax(0, 1fr) auto;
     gap: var(--space-2, 8px);
     color: var(--text-dim);
   }
@@ -259,13 +337,28 @@
     gap: var(--space-1, 4px);
   }
 
+  .queue-retry,
+  .queue-cancel {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-height: 28px;
+  }
+
+  .queue-cancel {
+    width: 28px;
+    padding: 0;
+  }
+
   @container (max-width: 390px) {
     .outgoing-queue .failed-job {
-      grid-template-columns: minmax(0, 1fr) auto;
-      grid-template-areas: "label actions" "status actions";
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      grid-template-areas: "icon label actions" "icon status actions";
       gap: 2px var(--space-2, 8px);
     }
 
+    .outgoing-queue .failed-job > .queue-glyph { grid-area: icon; align-self: center; }
     .outgoing-queue .failed-name { grid-area: label; }
     .outgoing-queue .failed-error { grid-area: status; }
     .outgoing-actions { grid-area: actions; align-self: center; }
@@ -313,6 +406,13 @@
     color: var(--text-dim);
     text-align: right;
     font-variant-numeric: tabular-nums;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .compose-bar,
+  :global(:root[data-reduced-motion="true"]) .cb-x,
+  :global(:root[data-reduced-motion="true"]) .up-bar span {
+    animation: none !important;
+    transition: none !important;
   }
 
   @media (prefers-reduced-motion: reduce) {

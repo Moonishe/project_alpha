@@ -41,13 +41,36 @@ static TRAY_ICON_DIRTY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
+static WINDOW_ICON_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
 static TASKBAR_BADGE_DIRTY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
 #[cfg(windows)]
 struct DesktopStatus {
     tray: Mutex<TrayStatus>,
+    persisted: Mutex<Option<Appearance>>,
     appearance_write: Mutex<()>,
+}
+
+#[cfg(windows)]
+fn needs_appearance_persist(persisted: Option<Appearance>, requested: Appearance) -> bool {
+    persisted != Some(requested)
+}
+
+#[cfg(windows)]
+fn should_report_appearance_applied(
+    tray_applied: bool,
+    tray_available: bool,
+    window_applied: bool,
+    badge_initial_ok: bool,
+    badge_retry_ok: Option<bool>,
+) -> bool {
+    let tray_ok = tray_applied || !tray_available;
+    let badge_ok = badge_initial_ok || badge_retry_ok.unwrap_or(false);
+    tray_ok && window_applied && badge_ok
 }
 
 #[cfg(windows)]
@@ -56,6 +79,8 @@ struct AppearanceFile {
     accent: String,
     light: bool,
     icon: String,
+    tint: Option<String>,
+    gradient: Option<[String; 2]>,
 }
 
 #[cfg(windows)]
@@ -63,7 +88,8 @@ fn restore_appearance<R: Runtime>(app: &AppHandle<R>) -> Option<Appearance> {
     let path = app.path().app_config_dir().ok()?.join(APPEARANCE_FILE);
     let bytes = std::fs::read(path).ok()?;
     let saved: AppearanceFile = serde_json::from_slice(&bytes).ok()?;
-    Appearance::parse(&saved.accent, saved.light, &saved.icon)
+    Appearance::parse(&saved.accent, saved.light, &saved.icon)?
+        .with_tint(saved.tint.as_deref(), saved.gradient.as_ref())
 }
 
 /// Creates the one and only tray icon. Called once from `setup`.
@@ -72,14 +98,21 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     #[cfg(windows)]
     let status = {
         let mut status = TrayStatus::new(unread);
-        status.appearance = restore_appearance(app).unwrap_or_default();
+        let restored = restore_appearance(app);
+        if let Some(appearance) = restored {
+            status.appearance = appearance;
+        } else {
+            status.appearance.light =
+                crate::windows_shell::windows_apps_use_light_theme().unwrap_or(false);
+        }
         app.manage(DesktopStatus {
             tray: Mutex::new(status),
+            persisted: Mutex::new(restored),
             appearance_write: Mutex::new(()),
         });
         status
     };
-    let open = MenuItem::with_id(app, "open", "Открыть kyus", true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "Открыть project_alpha", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
     let menu = MenuBuilder::new(app)
         .item(&open)
@@ -138,16 +171,29 @@ fn unread_tip(n: u32) -> String {
     } else {
         ("непрочитанных", "сообщений")
     };
-    format!("kyus — {n} {adj} {noun}")
+    format!("project_alpha — {n} {adj} {noun}")
+}
+
+static STREAMER_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Toggles tray unread-count masking when Streamer / Privacy Mode is active.
+pub fn set_streamer_mode<R: Runtime>(app: &AppHandle<R>, enabled: bool) {
+    let prev = STREAMER_MODE.swap(enabled, std::sync::atomic::Ordering::SeqCst);
+    if prev != enabled {
+        refresh_unread(app);
+    }
 }
 
 fn unread_total() -> u32 {
+    if STREAMER_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0;
+    }
     crate::mem::UNREAD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn tooltip(unread: u32) -> String {
-    if unread == 0 {
-        "kyus".to_owned()
+    if unread == 0 || STREAMER_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        "project_alpha".to_owned()
     } else {
         unread_tip(unread)
     }
@@ -163,11 +209,15 @@ pub fn refresh_unread<R: Runtime>(app: &AppHandle<R>) {
             if let Some(status) = change_status(&handle, |status| {
                 status.set_unread(unread)
                     || TRAY_ICON_DIRTY.load(std::sync::atomic::Ordering::Relaxed)
+                    || WINDOW_ICON_DIRTY.load(std::sync::atomic::Ordering::Relaxed)
                     || TASKBAR_BADGE_DIRTY.load(std::sync::atomic::Ordering::Relaxed)
             }) {
                 set_tray_pixels(&handle, status);
                 if let Some(window) = handle.get_webview_window(MAIN) {
-                    apply_taskbar_badge(&window, status);
+                    if WINDOW_ICON_DIRTY.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = set_window_pixels(&window, status);
+                    }
+                    let _ = apply_taskbar_badge(&window, status);
                 } else {
                     TASKBAR_BADGE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -200,31 +250,43 @@ fn native_image(pixels: Vec<u8>) -> Image<'static> {
 }
 
 #[cfg(windows)]
-fn set_tray_pixels<R: Runtime>(app: &AppHandle<R>, status: TrayStatus) {
+fn set_tray_pixels<R: Runtime>(app: &AppHandle<R>, status: TrayStatus) -> bool {
     let applied = app.tray_by_id(MAIN).is_some_and(|tray| {
         let image = native_image(tray_badge::tray_pixels(
             status.unread,
             status.frame,
             status.appearance,
         ));
-        tray.set_icon(Some(image)).is_ok()
+        match tray.set_icon(Some(image)) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::debug!(%error, "could not update the Windows tray icon");
+                false
+            }
+        }
     });
     TRAY_ICON_DIRTY.store(!applied, std::sync::atomic::Ordering::Relaxed);
+    applied
 }
 
 #[cfg(windows)]
-fn apply_taskbar_badge<R: Runtime>(window: &tauri::WebviewWindow<R>, status: TrayStatus) {
+fn apply_taskbar_badge<R: Runtime>(window: &tauri::WebviewWindow<R>, status: TrayStatus) -> bool {
     let applied = window
         .set_overlay_icon(
             tray_badge::overlay_pixels(status.unread, status.appearance).map(native_image),
         )
         .is_ok();
     TASKBAR_BADGE_DIRTY.store(!applied, std::sync::atomic::Ordering::Relaxed);
+    applied
 }
 
 #[cfg(windows)]
-fn set_window_pixels<R: Runtime>(window: &tauri::WebviewWindow<R>, status: TrayStatus) {
-    let _ = window.set_icon(native_image(tray_badge::window_pixels(status.appearance)));
+fn set_window_pixels<R: Runtime>(window: &tauri::WebviewWindow<R>, status: TrayStatus) -> bool {
+    let applied = window
+        .set_icon(native_image(tray_badge::window_pixels(status.appearance)))
+        .is_ok();
+    WINDOW_ICON_DIRTY.store(!applied, std::sync::atomic::Ordering::Relaxed);
+    applied
 }
 
 /// Saves the applied CSS accent and icon shape for the next tray-only start.
@@ -232,14 +294,10 @@ fn set_window_pixels<R: Runtime>(window: &tauri::WebviewWindow<R>, status: TrayS
 #[cfg(windows)]
 pub fn set_appearance<R: Runtime>(
     app: &AppHandle<R>,
-    accent: &str,
-    light: bool,
-    icon: &str,
+    appearance: Appearance,
 ) -> Result<(), crate::error::UiError> {
     use crate::error::UiError;
 
-    let appearance = Appearance::parse(accent, light, icon)
-        .ok_or_else(|| UiError::new("BAD_REQUEST", "invalid desktop appearance"))?;
     let path = app
         .path()
         .app_config_dir()
@@ -249,6 +307,8 @@ pub fn set_appearance<R: Runtime>(
         accent: appearance.hex(),
         light: appearance.light,
         icon: appearance.icon.name().to_owned(),
+        tint: Some(appearance.tint.name().to_owned()),
+        gradient: appearance.gradient_hex(),
     };
     let bytes = serde_json::to_vec(&saved).map_err(|error| UiError::internal(error.to_string()))?;
     let Some(state) = app.try_state::<DesktopStatus>() else {
@@ -260,28 +320,93 @@ pub fn set_appearance<R: Runtime>(
         .appearance_write
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if change_status(app, |status| status.appearance != appearance).is_none() {
-        return Ok(());
+    let persisted = *state
+        .persisted
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if needs_appearance_persist(persisted, appearance) {
+        crate::config::write_private_json(&path, &bytes)
+            .map_err(|error| UiError::internal(error.to_string()))?;
+        *state
+            .persisted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(appearance);
     }
-    crate::config::write_private_json(&path, &bytes)
-        .map_err(|error| UiError::internal(error.to_string()))?;
-    change_status(app, |status| {
+    let _ = change_status(app, |status| {
+        let changed = status.appearance != appearance;
         status.appearance = appearance;
-        true
+        changed
     });
     drop(write);
 
+    // The blocking command must acknowledge the shell update, including on a
+    // retry with the same appearance already written to disk.
+    let (completed, outcome) = std::sync::mpsc::sync_channel(1);
     let handle = app.clone();
     app.run_on_main_thread(move || {
-        if let Some(status) = change_status(&handle, |_| true) {
-            set_tray_pixels(&handle, status);
+        let result = change_status(&handle, |_| true).map(|status| {
+            let tray_applied = set_tray_pixels(&handle, status);
+            let mut window_applied = true;
+            let mut badge_initial_ok = true;
+            let mut needs_badge_retry = false;
             if let Some(window) = handle.get_webview_window(MAIN) {
-                set_window_pixels(&window, status);
-                apply_taskbar_badge(&window, status);
+                window_applied = set_window_pixels(&window, status);
+                let badge_applied = apply_taskbar_badge(&window, status);
+                if !badge_applied && window.is_visible().unwrap_or(false) {
+                    badge_initial_ok = false;
+                    needs_badge_retry = true;
+                }
             }
-        }
+            (
+                tray_applied,
+                available(),
+                window_applied,
+                badge_initial_ok,
+                needs_badge_retry,
+            )
+        });
+        let _ = completed.send(result);
     })
-    .map_err(|error| UiError::internal(error.to_string()))
+    .map_err(UiError::internal)?;
+    let Some((tray_applied, tray_available, window_applied, badge_initial_ok, needs_badge_retry)) =
+        outcome.recv_timeout(Duration::from_secs(2)).map_err(UiError::internal)?
+    else {
+        return Err(UiError::new("TRAY_UPDATE_FAILED", "Windows did not apply the tray icon"));
+    };
+    let badge_retry_ok = if needs_badge_retry {
+        std::thread::sleep(Duration::from_millis(250));
+        let (retry_tx, retry_rx) = std::sync::mpsc::sync_channel(1);
+        let retry_handle = app.clone();
+        app.run_on_main_thread(move || {
+            let ok = match (
+                retry_handle.get_webview_window(MAIN),
+                change_status(&retry_handle, |_| true),
+            ) {
+                (Some(window), Some(latest)) => apply_taskbar_badge(&window, latest),
+                (None, _) => true,
+                _ => false,
+            };
+            let _ = retry_tx.send(ok);
+        })
+        .map_err(UiError::internal)?;
+        Some(
+            retry_rx
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(UiError::internal)?,
+        )
+    } else {
+        None
+    };
+    if !should_report_appearance_applied(
+        tray_applied,
+        tray_available,
+        window_applied,
+        badge_initial_ok,
+        badge_retry_ok,
+    ) {
+        return Err(UiError::new("TRAY_UPDATE_FAILED", "Windows did not apply the tray icon"));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -316,12 +441,13 @@ pub fn pulse<R: Runtime>(app: &AppHandle<R>) {
         };
         set_tray_pixels(&handle, status);
         tauri::async_runtime::spawn(async move {
-            for delay in [130, 180] {
+            for delay in [65, 110, 150] {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 let frame_handle = handle.clone();
                 if handle
                     .run_on_main_thread(move || {
-                        if let Some(status) = change_status(&frame_handle, TrayStatus::advance_pulse)
+                        if let Some(status) =
+                            change_status(&frame_handle, TrayStatus::advance_pulse)
                         {
                             set_tray_pixels(&frame_handle, status);
                         }
@@ -370,19 +496,75 @@ mod tests {
 
     #[test]
     fn unread_tooltip_uses_russian_plural_forms() {
-        assert_eq!(unread_tip(1), "kyus — 1 непрочитанное сообщение");
-        assert_eq!(unread_tip(2), "kyus — 2 непрочитанных сообщения");
-        assert_eq!(unread_tip(4), "kyus — 4 непрочитанных сообщения");
-        assert_eq!(unread_tip(5), "kyus — 5 непрочитанных сообщений");
-        assert_eq!(unread_tip(11), "kyus — 11 непрочитанных сообщений");
-        assert_eq!(unread_tip(14), "kyus — 14 непрочитанных сообщений");
-        assert_eq!(unread_tip(21), "kyus — 21 непрочитанное сообщение");
-        assert_eq!(unread_tip(22), "kyus — 22 непрочитанных сообщения");
-        assert_eq!(unread_tip(25), "kyus — 25 непрочитанных сообщений");
-        assert_eq!(unread_tip(100), "kyus — 100 непрочитанных сообщений");
-        assert_eq!(unread_tip(101), "kyus — 101 непрочитанное сообщение");
-        assert_eq!(unread_tip(111), "kyus — 111 непрочитанных сообщений");
-        assert_eq!(unread_tip(112), "kyus — 112 непрочитанных сообщений");
+        assert_eq!(unread_tip(1), "project_alpha — 1 непрочитанное сообщение");
+        assert_eq!(unread_tip(2), "project_alpha — 2 непрочитанных сообщения");
+        assert_eq!(unread_tip(4), "project_alpha — 4 непрочитанных сообщения");
+        assert_eq!(unread_tip(5), "project_alpha — 5 непрочитанных сообщений");
+        assert_eq!(unread_tip(11), "project_alpha — 11 непрочитанных сообщений");
+        assert_eq!(unread_tip(14), "project_alpha — 14 непрочитанных сообщений");
+        assert_eq!(unread_tip(21), "project_alpha — 21 непрочитанное сообщение");
+        assert_eq!(unread_tip(22), "project_alpha — 22 непрочитанных сообщения");
+        assert_eq!(unread_tip(25), "project_alpha — 25 непрочитанных сообщений");
+        assert_eq!(unread_tip(100), "project_alpha — 100 непрочитанных сообщений");
+        assert_eq!(unread_tip(101), "project_alpha — 101 непрочитанное сообщение");
+        assert_eq!(unread_tip(111), "project_alpha — 111 непрочитанных сообщений");
+        assert_eq!(unread_tip(112), "project_alpha — 112 непрочитанных сообщений");
+    }
+
+    #[test]
+    fn streamer_mode_masks_unread_total_and_tooltip() {
+        use std::sync::atomic::Ordering;
+        let prev_mode = super::STREAMER_MODE.load(Ordering::SeqCst);
+        let prev_unread = crate::mem::UNREAD.load(Ordering::SeqCst);
+        crate::mem::UNREAD.store(17, Ordering::SeqCst);
+        super::STREAMER_MODE.store(false, Ordering::SeqCst);
+        assert_eq!(super::unread_total(), 17);
+        assert!(super::tooltip(17).contains("17"));
+
+        super::STREAMER_MODE.store(true, Ordering::SeqCst);
+        assert_eq!(super::unread_total(), 0);
+        assert_eq!(super::tooltip(17), "project_alpha");
+
+        super::STREAMER_MODE.store(prev_mode, Ordering::SeqCst);
+        crate::mem::UNREAD.store(prev_unread, Ordering::SeqCst);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_appearance_json_without_tint_or_gradient_deserializes_cleanly() {
+        let legacy = br##"{"accent":"#5ea5e8","light":true,"icon":"gear"}"##;
+        let parsed: super::AppearanceFile = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(parsed.tint, None);
+        assert_eq!(parsed.gradient, None);
+        let appearance = crate::tray_badge::Appearance::parse(&parsed.accent, parsed.light, &parsed.icon)
+            .unwrap()
+            .with_tint(parsed.tint.as_deref(), parsed.gradient.as_ref())
+            .unwrap();
+        assert!(appearance.light);
+        assert_eq!(appearance.icon, crate::tray_badge::IconStyle::Alpha);
+        assert_eq!(appearance.tint, crate::tray_badge::IconTint::Adaptive);
+        assert_eq!(appearance.gradient_hex(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_appearance_still_persists_when_no_file_was_restored() {
+        let default = crate::tray_badge::Appearance::default();
+        assert!(super::needs_appearance_persist(None, default));
+        assert!(!super::needs_appearance_persist(Some(default), default));
+        let other = crate::tray_badge::Appearance::parse("#7ba7f0", true, "hellas").unwrap();
+        assert!(super::needs_appearance_persist(Some(default), other));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn appearance_reports_failure_when_both_overlay_attempts_or_window_icon_fail() {
+        assert!(!super::should_report_appearance_applied(true, true, true, false, Some(false)));
+        assert!(!super::should_report_appearance_applied(true, true, true, false, None));
+        assert!(super::should_report_appearance_applied(true, true, true, false, Some(true)));
+        assert!(!super::should_report_appearance_applied(true, true, false, true, None));
+        assert!(super::should_report_appearance_applied(true, true, true, true, None));
+        assert!(super::should_report_appearance_applied(false, false, true, true, None));
     }
 }
 
@@ -414,6 +596,7 @@ fn show_main_on_ui_thread<R: Runtime>(app: &AppHandle<R>) {
     };
     match builder.build() {
         Ok(window) => {
+            crate::webview::attach_permission_guard(&window);
             #[cfg(windows)]
             if let (Ok(hwnd), Ok(exe)) = (window.hwnd(), std::env::current_exe()) {
                 if let Err(error) = crate::windows_shell::assign(

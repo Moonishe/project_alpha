@@ -379,7 +379,7 @@ pub const SCHEMA: &str = "
         entities TEXT NOT NULL,
         web TEXT,
         duration INTEGER NOT NULL,
-        ephemeral INTEGER NOT NULL,
+        ephemeral INTEGER NOT NULL DEFAULT 0,
         comments INTEGER NOT NULL DEFAULT 0,
         replies_count INTEGER NOT NULL DEFAULT 0,
         invert_media INTEGER NOT NULL DEFAULT 0,
@@ -784,6 +784,7 @@ pub fn save_dialogs_with_pins(
 /// never deletes or tombstones anything: only reconcile-on-done is destructive.
 /// When `snapshot_revs` is provided (captured before the page RPC), rows whose
 /// `live_rev` did not advance concurrently are refreshed cleanly from the server (#014).
+#[cfg(test)]
 pub fn save_dialogs_generation_page(
     conn: &mut Connection,
     start: usize,
@@ -901,6 +902,7 @@ fn project_dialog_pins(conn: &Connection, unlimited_pins: bool) -> rusqlite::Res
 /// Finalizes ONE completed dialog generation. Until this runs, no destructive
 /// assumption is made about missing peers: an interrupted resync keeps the old
 /// cache instead of manufacturing removed chats or erasing them.
+#[cfg(test)]
 pub fn reconcile_dialog_generation(
     conn: &Connection,
     seen: &std::collections::HashSet<i64>,
@@ -1246,6 +1248,7 @@ fn recompact_unarchived_positions(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn set_server_pin(conn: &Connection, peer_id: i64, pinned: bool) -> rusqlite::Result<()> {
     set_server_pin_with_mode(conn, peer_id, pinned, false)
 }
@@ -1297,6 +1300,7 @@ pub fn set_server_pin_with_mode(
 }
 
 /// Reconciles server-mode pinned dialogs order from Telegram's `UpdatePinnedDialogs`.
+#[cfg(test)]
 pub fn sync_server_pinned_order(conn: &Connection, ordered_ids: &[i64]) -> rusqlite::Result<()> {
     sync_server_pinned_order_with_mode(conn, ordered_ids, false)
 }
@@ -2131,11 +2135,12 @@ pub fn bump_unread_above_read_inbox(
 
 /// The user read the chat on another device: the server knows now, so both
 /// the counter and the ghost marker reset.
+#[cfg(test)]
 pub fn note_read_inbox(conn: &Connection, peer_id: i64, still_unread: i32) -> rusqlite::Result<()> {
     note_read_inbox_with_max_id(conn, peer_id, still_unread, 0)
 }
 
-/// Same as [`note_read_inbox`], also advancing `read_inbox_max_id` monotonically so replayed
+/// Records an inbox read and advances `read_inbox_max_id` monotonically so replayed
 /// already-read messages (`id <= max_id`) cannot fabricate false unread badges (#027).
 pub fn note_read_inbox_with_max_id(
     conn: &Connection,

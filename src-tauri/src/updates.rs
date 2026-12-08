@@ -198,6 +198,18 @@ pub enum UiEvent {
     },
     /// Server dialog filters (folders) were added, edited, deleted, or reordered (#046).
     FoldersChanged,
+    /// A cloud draft was updated or cleared on another client.
+    Draft {
+        peer_id: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        topic_id: Option<i32>,
+        text: String,
+        date: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reply_to_id: Option<i32>,
+    },
 }
 
 /// The window's end of the event stream. One channel is attached by
@@ -355,14 +367,21 @@ impl UiSink {
         }
         #[cfg(windows)]
         crate::tray::pulse(app);
-        let is_spoiler_chat = self
+        let (is_streamer_mode, is_spoiler_chat) = self
             .settings
             .get()
-            .map(|s| s.privacy_for(&self.account).spoiler_chat_ids.contains(&message.peer_id))
-            .unwrap_or(false);
+            .map(|s| {
+                (
+                    s.get().streamer_mode,
+                    s.privacy_for(&self.account).spoiler_chat_ids.contains(&message.peer_id),
+                )
+            })
+            .unwrap_or((false, false));
         // Updates do not always carry the chat's details; the list has its
         // name, and in a private chat the sender is the chat.
-        let mut title = if is_spoiler_chat {
+        let mut title = if is_streamer_mode {
+            "project_alpha".to_owned()
+        } else if is_spoiler_chat {
             "Скрытый чат".to_owned()
         } else if peer.kind == "saved" {
             "Избранное".to_owned()
@@ -376,10 +395,12 @@ impl UiSink {
             "Новое сообщение".to_owned()
         };
         // With several accounts signed in, the name tells whose message it is.
-        if ACCOUNTS.load(std::sync::atomic::Ordering::Relaxed) > 1 {
+        if !is_streamer_mode && ACCOUNTS.load(std::sync::atomic::Ordering::Relaxed) > 1 {
             title = format!("{} · {title}", self.name);
         }
-        let body = if is_spoiler_chat {
+        let body = if is_streamer_mode {
+            "Новое сообщение (режим стримера)".to_owned()
+        } else if is_spoiler_chat {
             "Новое сообщение".to_owned()
         } else {
             let text = notification_text(message);
@@ -1555,6 +1576,36 @@ fn raw_event(
         }
         U::DialogFilter(_) | U::DialogFilterOrder(_) | U::DialogFilters => {
             Some(UiEvent::FoldersChanged)
+        }
+        U::DraftMessage(upd) => {
+            if upd.saved_peer_id.is_some() {
+                return None;
+            }
+            let peer_id = chats::dialog_id(PeerId::from(upd.peer));
+            let topic_id = upd.top_msg_id;
+            let (text, date, reply_to_id) = match upd.draft {
+                tl::enums::DraftMessage::Message(draft) => {
+                    let reply_id = match draft.reply_to {
+                        Some(tl::enums::InputReplyTo::Message(r))
+                            if topic_id != Some(r.reply_to_msg_id) =>
+                        {
+                            Some(r.reply_to_msg_id)
+                        }
+                        _ => None,
+                    };
+                    (draft.message, draft.date, reply_id)
+                }
+                tl::enums::DraftMessage::Empty(empty) => {
+                    (String::new(), empty.date.unwrap_or(0), None)
+                }
+            };
+            Some(UiEvent::Draft {
+                peer_id,
+                topic_id,
+                text,
+                date,
+                reply_to_id,
+            })
         }
         U::ReadHistoryOutbox(read) => {
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
@@ -3210,7 +3261,7 @@ mod tests {
         };
         let ui = UiSink::with_account("test", "Test");
         ui.attach(channel);
-        let settings = Settings::new(std::env::temp_dir().join(format!("kyus-update-test-{}", std::process::id())));
+        let settings = Settings::new(std::env::temp_dir().join(format!("project_alpha-update-test-{}", std::process::id())));
 
         let _ = apply_raw_updates(
             &db,
@@ -3780,7 +3831,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave1_sender_pool_abort_closes_updates_channel() {
-        // #005 + Section 3 integration regression inside kyus cargo test --lib
+        // #005 + Section 3 integration regression inside project_alpha cargo test --lib
         let session = Arc::new(grammers_session::storages::MemorySession::default());
         let pool = grammers_client::sender::SenderPool::new(session, 12345);
         let mut updates = pool.updates;

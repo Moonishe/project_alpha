@@ -219,6 +219,305 @@ pub fn set_recording_system_mute(muted: bool) {
     *recording = next;
 }
 
+/// Parses Windows `AppsUseLightTheme` DWORD (`0` = dark, `1` = light).
+pub(crate) fn parse_apps_use_light_theme(raw: u32) -> Option<bool> {
+    match raw {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Reads the Windows user app theme preference from
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`.
+/// Returns `Some(true)` for Light, `Some(false)` for Dark, or `None` when absent/unreadable.
+pub fn windows_apps_use_light_theme() -> Option<bool> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+
+    // Static UTF-16 NUL-terminated key and value names avoid per-call allocation.
+    const SUBKEY: &[u16] = &[
+        b'S' as u16, b'o' as u16, b'f' as u16, b't' as u16, b'w' as u16, b'a' as u16, b'r' as u16, b'e' as u16,
+        b'\\' as u16,
+        b'M' as u16, b'i' as u16, b'c' as u16, b'r' as u16, b'o' as u16, b's' as u16, b'o' as u16, b'f' as u16, b't' as u16,
+        b'\\' as u16,
+        b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, b's' as u16,
+        b'\\' as u16,
+        b'C' as u16, b'u' as u16, b'r' as u16, b'r' as u16, b'e' as u16, b'n' as u16, b't' as u16,
+        b'V' as u16, b'e' as u16, b'r' as u16, b's' as u16, b'i' as u16, b'o' as u16, b'n' as u16,
+        b'\\' as u16,
+        b'T' as u16, b'h' as u16, b'e' as u16, b'm' as u16, b'e' as u16, b's' as u16,
+        b'\\' as u16,
+        b'P' as u16, b'e' as u16, b'r' as u16, b's' as u16, b'o' as u16, b'n' as u16, b'a' as u16, b'l' as u16, b'i' as u16, b'z' as u16, b'e' as u16,
+        0,
+    ];
+    const VALUE: &[u16] = &[
+        b'A' as u16, b'p' as u16, b'p' as u16, b's' as u16,
+        b'U' as u16, b's' as u16, b'e' as u16,
+        b'L' as u16, b'i' as u16, b'g' as u16, b'h' as u16, b't' as u16,
+        b'T' as u16, b'h' as u16, b'e' as u16, b'm' as u16, b'e' as u16,
+        0,
+    ];
+
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            SUBKEY.as_ptr(),
+            VALUE.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS || size != std::mem::size_of::<u32>() as u32 {
+        return None;
+    }
+    parse_apps_use_light_theme(data)
+}
+
+fn format_usable_dwm_rgb(alpha: u8, r: u8, g: u8, b: u8) -> Option<String> {
+    // Reject fully transparent values (`0x00000000`) and near-black accents that
+    // make focus rings and buttons unreadable on dark Liquid Glass surfaces.
+    if alpha == 0 || r.max(g).max(b) < 24 {
+        return None;
+    }
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+}
+
+/// Converts Windows `HKCU\...\DWM\AccentColor` (`0xAABBGGRR`) to `#RRGGBB`,
+/// returning `None` for transparent or near-black values.
+pub(crate) fn parse_dwm_accent_abgr(dword: u32) -> Option<String> {
+    let a = ((dword >> 24) & 0xff) as u8;
+    let r = (dword & 0xff) as u8;
+    let g = ((dword >> 8) & 0xff) as u8;
+    let b = ((dword >> 16) & 0xff) as u8;
+    format_usable_dwm_rgb(a, r, g, b)
+}
+
+/// Converts Windows `HKCU\...\DWM\ColorizationColor` (`0xAARRGGBB`) to `#RRGGBB`,
+/// returning `None` for transparent or near-black values.
+pub(crate) fn parse_dwm_colorization_argb(dword: u32) -> Option<String> {
+    let a = ((dword >> 24) & 0xff) as u8;
+    let r = ((dword >> 16) & 0xff) as u8;
+    let g = ((dword >> 8) & 0xff) as u8;
+    let b = (dword & 0xff) as u8;
+    format_usable_dwm_rgb(a, r, g, b)
+}
+
+fn read_hkcu_dword(subkey_nul: &[u16], value_nul: &[u16]) -> Option<u32> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey_nul.as_ptr(),
+            value_nul.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    (status == ERROR_SUCCESS && size == std::mem::size_of::<u32>() as u32).then_some(data)
+}
+
+/// Reads the Windows DWM accent color as `#rrggbb` from `HKCU\Software\Microsoft\Windows\DWM`.
+/// Prefers `AccentColor` (`0xAABBGGRR`) and falls back to `ColorizationColor` (`0xAARRGGBB`).
+pub fn windows_dwm_accent_hex() -> Option<String> {
+    const DWM_SUBKEY: &[u16] = &[
+        b'S' as u16, b'o' as u16, b'f' as u16, b't' as u16, b'w' as u16, b'a' as u16, b'r' as u16,
+        b'e' as u16, b'\\' as u16, b'M' as u16, b'i' as u16, b'c' as u16, b'r' as u16, b'o' as u16,
+        b's' as u16, b'o' as u16, b'f' as u16, b't' as u16, b'\\' as u16, b'W' as u16, b'i' as u16,
+        b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, b's' as u16, b'\\' as u16, b'D' as u16,
+        b'W' as u16, b'M' as u16, 0,
+    ];
+    const ACCENT_VALUE: &[u16] = &[
+        b'A' as u16, b'c' as u16, b'c' as u16, b'e' as u16, b'n' as u16, b't' as u16, b'C' as u16,
+        b'o' as u16, b'l' as u16, b'o' as u16, b'r' as u16, 0,
+    ];
+    const COLORIZATION_VALUE: &[u16] = &[
+        b'C' as u16, b'o' as u16, b'l' as u16, b'o' as u16, b'r' as u16, b'i' as u16, b'z' as u16,
+        b'a' as u16, b't' as u16, b'i' as u16, b'o' as u16, b'n' as u16, b'C' as u16, b'o' as u16,
+        b'l' as u16, b'o' as u16, b'r' as u16, 0,
+    ];
+    if let Some(hex) = read_hkcu_dword(DWM_SUBKEY, ACCENT_VALUE).and_then(parse_dwm_accent_abgr) {
+        return Some(hex);
+    }
+    read_hkcu_dword(DWM_SUBKEY, COLORIZATION_VALUE).and_then(parse_dwm_colorization_argb)
+}
+
+const MUI_LANGUAGE_NAME: u32 = 0x8;
+const MAX_UI_LANG_BUFFER_CHARS: usize = 32_768;
+const MAX_SYSTEM_LOCALE_TAGS: usize = 16;
+const MAX_LOCALE_TAG_LEN: usize = 128;
+const LOCALE_NAME_MAX_LENGTH: usize = 85;
+const MAX_UI_LANG_RETRIES: usize = 3;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetUserPreferredUILanguages(
+        dw_flags: u32,
+        pul_num_languages: *mut u32,
+        pwsz_languages_buffer: *mut u16,
+        pcch_languages_buffer: *mut u32,
+    ) -> i32;
+    fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+}
+
+/// Validates and normalizes an ASCII BCP-47-like locale tag (`_` -> `-`, max 128 bytes).
+pub(crate) fn sanitize_locale_tag(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_LOCALE_TAG_LEN {
+        return None;
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let normalized = raw.replace('_', "-");
+    let mut subtags = normalized.split('-');
+    let primary = subtags.next()?;
+    if !(2..=8).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    for sub in subtags {
+        if sub.is_empty() || sub.len() > 32 {
+            return None;
+        }
+    }
+    Some(normalized)
+}
+
+/// Strictly parses a UTF-16 `MULTI_SZ` buffer returned by `GetUserPreferredUILanguages`.
+/// Expects `slice` to be truncated to the exact reported code-unit length (including double NUL).
+pub(crate) fn parse_utf16_multi_sz_locales(
+    slice: &[u16],
+    expected_count: u32,
+) -> Option<Vec<String>> {
+    if slice.len() < 2 || slice[slice.len() - 1] != 0 || slice[slice.len() - 2] != 0 {
+        return None;
+    }
+    if expected_count == 0 {
+        return (slice == [0, 0]).then(Vec::new);
+    }
+    let mut raw_count: u32 = 0;
+    let mut tags: Vec<String> = Vec::new();
+    let mut seen_lower: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    while pos < slice.len() {
+        let rel_nul = slice[pos..].iter().position(|&c| c == 0)?;
+        if rel_nul == 0 {
+            if pos + 1 != slice.len() {
+                return None;
+            }
+            break;
+        }
+        raw_count = raw_count.checked_add(1)?;
+        let decoded = String::from_utf16(&slice[pos..pos + rel_nul]).ok()?;
+        if let Some(clean) = sanitize_locale_tag(&decoded) {
+            let lower = clean.to_ascii_lowercase();
+            if tags.len() < MAX_SYSTEM_LOCALE_TAGS && !seen_lower.contains(&lower) {
+                seen_lower.push(lower);
+                tags.push(clean);
+            }
+        }
+        pos += rel_nul + 1;
+    }
+    if raw_count != expected_count {
+        return None;
+    }
+    Some(tags)
+}
+
+/// Strictly parses a single NUL-terminated UTF-16 locale string (slice includes trailing NUL).
+pub(crate) fn parse_utf16_locale_name(slice: &[u16]) -> Option<String> {
+    if slice.len() < 2 || *slice.last()? != 0 {
+        return None;
+    }
+    let body = &slice[..slice.len() - 1];
+    if body.contains(&0) {
+        return None;
+    }
+    let decoded = String::from_utf16(body).ok()?;
+    sanitize_locale_tag(&decoded)
+}
+
+fn windows_preferred_ui_languages() -> Option<Vec<String>> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError};
+
+    for _ in 0..MAX_UI_LANG_RETRIES {
+        let mut count: u32 = 0;
+        let mut chars: u32 = 0;
+        let ok_size = unsafe {
+            GetUserPreferredUILanguages(
+                MUI_LANGUAGE_NAME,
+                &mut count,
+                std::ptr::null_mut(),
+                &mut chars,
+            )
+        };
+        if ok_size == 0 || chars < 2 || (chars as usize) > MAX_UI_LANG_BUFFER_CHARS {
+            return None;
+        }
+        let cap = chars as usize;
+        // Fill with non-zero sentinel so an unwritten tail can never mask a missing NUL terminator.
+        let mut buf = vec![0xFFFFu16; cap];
+        let mut out_count: u32 = 0;
+        let mut written: u32 = cap as u32;
+        let ok_read = unsafe {
+            GetUserPreferredUILanguages(
+                MUI_LANGUAGE_NAME,
+                &mut out_count,
+                buf.as_mut_ptr(),
+                &mut written,
+            )
+        };
+        if ok_read == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            return None;
+        }
+        let written_len = written as usize;
+        if written_len < 2 || written_len > cap {
+            return None;
+        }
+        return parse_utf16_multi_sz_locales(&buf[..written_len], out_count);
+    }
+    None
+}
+
+fn windows_default_locale_name() -> Option<String> {
+    let mut buf = [0xFFFFu16; LOCALE_NAME_MAX_LENGTH];
+    let written = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if written < 2 || (written as usize) > buf.len() {
+        return None;
+    }
+    parse_utf16_locale_name(&buf[..(written as usize)])
+}
+
+/// Returns the user's preferred Windows UI language tags in priority order,
+/// falling back to the user default locale name when UI languages are unavailable.
+pub fn windows_system_locale() -> (Vec<String>, &'static str) {
+    if let Some(langs) = windows_preferred_ui_languages() {
+        if !langs.is_empty() {
+            return (langs, "windows-ui");
+        }
+    }
+    if let Some(tag) = windows_default_locale_name() {
+        return (vec![tag], "windows-locale");
+    }
+    (Vec::new(), "unavailable")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,7 +545,7 @@ mod tests {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("STATIC"),
-                w!("kyus shell test"),
+                w!("project_alpha shell test"),
                 WS_POPUP,
                 0,
                 0,
@@ -265,14 +564,14 @@ mod tests {
             }
         }
         let _window = Window(hwnd);
-        let app_id = "app.kyus.shell-test";
-        let exe = Path::new(r"C:\Program Files\kyus, Desktop\kyus-native.exe");
-        assign(hwnd, app_id, "kyus", exe, 32512)?;
+        let app_id = "app.project-alpha.shell-test";
+        let exe = Path::new(r"C:\Program Files\project_alpha, Desktop\project_alpha-native.exe");
+        assign(hwnd, app_id, "project_alpha", exe, 32512)?;
         let store = unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd)? };
         for (key, expected) in [
             (RELAUNCH_COMMAND, format!("\"{}\"", exe.display())),
             (RELAUNCH_ICON, format!("\"{}\",-32512", exe.display())),
-            (RELAUNCH_NAME, "kyus".into()),
+            (RELAUNCH_NAME, "project_alpha".into()),
             (APP_ID, app_id.into()),
         ] {
             let value = unsafe { store.GetValue(&key)? };
@@ -292,6 +591,96 @@ mod tests {
         assert_eq!(compute_mute_transition(true, false, true, false), (false, false, Some(false)));
         assert_eq!(compute_mute_transition(false, false, true, true), (true, true, None));
         assert_eq!(compute_mute_transition(true, true, true, false), (false, false, None));
+        assert_eq!(parse_apps_use_light_theme(0), Some(false));
+        assert_eq!(parse_apps_use_light_theme(1), Some(true));
+        assert_eq!(parse_apps_use_light_theme(2), None);
+        assert_eq!(parse_apps_use_light_theme(u32::MAX), None);
+        assert_eq!(parse_dwm_accent_abgr(0xffd47800).as_deref(), Some("#0078d4"));
+        assert_eq!(parse_dwm_colorization_argb(0xc40078d4).as_deref(), Some("#0078d4"));
+        assert_eq!(parse_dwm_accent_abgr(0x00d47800), None);
+        assert_eq!(parse_dwm_accent_abgr(0x00000000), None);
+        assert_eq!(parse_dwm_accent_abgr(0xff101010), None);
+        assert_eq!(parse_dwm_colorization_argb(0x000078d4), None);
+        assert_eq!(parse_dwm_colorization_argb(0xff080808), None);
         Ok(())
+    }
+
+    #[test]
+    fn parses_utf16_multi_sz_and_locale_names_strictly() {
+        fn encode_multi_sz(items: &[&str]) -> Vec<u16> {
+            let mut out = Vec::new();
+            for item in items {
+                out.extend(item.encode_utf16());
+                out.push(0);
+            }
+            if items.is_empty() {
+                out.push(0);
+            }
+            out.push(0);
+            out
+        }
+
+        // Empty list
+        assert_eq!(parse_utf16_multi_sz_locales(&[0, 0], 0), Some(Vec::new()));
+        assert_eq!(parse_utf16_multi_sz_locales(&[0], 0), None);
+        assert_eq!(parse_utf16_multi_sz_locales(&[0, 0, 0], 0), None);
+
+        // Priority order, `_` -> `-` normalization, case-insensitive deduplication
+        let buf = encode_multi_sz(&["ru_RU", "RU-ru", "el-GR", "zh-Hant-TW"]);
+        assert_eq!(
+            parse_utf16_multi_sz_locales(&buf, 4),
+            Some(vec![
+                "ru-RU".to_owned(),
+                "el-GR".to_owned(),
+                "zh-Hant-TW".to_owned(),
+            ])
+        );
+
+        // Count mismatch, missing double NUL, and embedded double NUL are rejected
+        assert_eq!(parse_utf16_multi_sz_locales(&buf, 3), None);
+        assert_eq!(parse_utf16_multi_sz_locales(&buf[..buf.len() - 1], 4), None);
+        let mut embedded = encode_multi_sz(&["ru-RU"]);
+        embedded.extend(encode_multi_sz(&["en-US"]));
+        assert_eq!(parse_utf16_multi_sz_locales(&embedded, 2), None);
+
+        // Invalid UTF-16 lone surrogate rejected strictly (no lossy U+FFFD replacement)
+        let bad_surrogate = [b'r' as u16, 0xD800, 0, 0];
+        assert_eq!(parse_utf16_multi_sz_locales(&bad_surrogate, 1), None);
+
+        // Oversized (>128) or malformed tag is skipped without losing subsequent valid tags
+        let huge = format!("en-{}", "a".repeat(130));
+        let mixed = encode_multi_sz(&[&huge, "123-bad", "en--US", "uk-UA"]);
+        assert_eq!(
+            parse_utf16_multi_sz_locales(&mixed, 4),
+            Some(vec!["uk-UA".to_owned()])
+        );
+
+        // Capped at MAX_SYSTEM_LOCALE_TAGS (16)
+        let many: Vec<String> = (0..24).map(|i| format!("en-r{i:02}")).collect();
+        let many_refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let many_buf = encode_multi_sz(&many_refs);
+        let parsed = parse_utf16_multi_sz_locales(&many_buf, 24).unwrap();
+        assert_eq!(parsed.len(), MAX_SYSTEM_LOCALE_TAGS);
+        assert_eq!(parsed[0], "en-r00");
+        assert_eq!(parsed[15], "en-r15");
+
+        // Single locale name helper
+        let ok_single: Vec<u16> = "ru_RU\0".encode_utf16().collect();
+        assert_eq!(parse_utf16_locale_name(&ok_single).as_deref(), Some("ru-RU"));
+        assert_eq!(parse_utf16_locale_name(&[b'r' as u16, b'u' as u16]), None);
+        assert_eq!(parse_utf16_locale_name(&[b'r' as u16, 0, b'u' as u16, 0]), None);
+        assert_eq!(parse_utf16_locale_name(&[0xD800, 0]), None);
+        assert_eq!(parse_utf16_locale_name(&[0]), None);
+
+        // Live Windows call succeeds within bounds
+        let (live_langs, live_source) = windows_system_locale();
+        assert!(matches!(
+            live_source,
+            "windows-ui" | "windows-locale" | "unavailable"
+        ));
+        assert!(live_langs.len() <= MAX_SYSTEM_LOCALE_TAGS);
+        if live_source != "unavailable" {
+            assert!(!live_langs.is_empty());
+        }
     }
 }

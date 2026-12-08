@@ -17,6 +17,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("../optics", () => ({
   evictAllGlass: vi.fn(),
   refreshAllGlass: vi.fn(),
+  trimGlassCaches: vi.fn(),
 }));
 
 vi.mock("../spring", () => ({
@@ -34,14 +35,14 @@ describe("perfEco coordinator", () => {
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   });
 
-  it("toggles eco on page visibility and Tauri kyus:eco, evicting glass and pausing springs", async () => {
+  it("toggles eco on page visibility and Tauri project_alpha:eco, evicting glass and pausing springs", async () => {
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     const optics = await import("../optics");
     const spring = await import("../spring");
     const { initPerfEco } = await import("../perfEco.svelte");
 
     const stop = initPerfEco();
-    await vi.waitFor(() => expect(tauriListeners.has("kyus:eco")).toBe(true));
+    await vi.waitFor(() => expect(tauriListeners.has("project_alpha:eco")).toBe(true));
     expect(document.documentElement.dataset.eco).toBe("false");
 
     // Hide page via visibilitychange
@@ -66,18 +67,21 @@ describe("perfEco coordinator", () => {
     expect(document.documentElement.dataset.eco).toBe("false");
     expect(optics.refreshAllGlass).toHaveBeenCalled();
 
-    // Minimize via Tauri kyus:eco event
-    tauriListeners.get("kyus:eco")?.({ payload: true });
+    // Minimize via Tauri project_alpha:eco event
+    tauriListeners.get("project_alpha:eco")?.({ payload: true });
     expect(document.documentElement.dataset.eco).toBe("true");
 
-    tauriListeners.get("kyus:eco")?.({ payload: false });
+    tauriListeners.get("project_alpha:eco")?.({ payload: false });
     expect(document.documentElement.dataset.eco).toBe("false");
+
+    window.dispatchEvent(new Event("blur"));
+    expect(optics.trimGlassCaches).toHaveBeenCalled();
 
     stop();
     expect(unlistenSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("toggles kyus:bg-idle independently and gates eviction/refresh on aggregate suspension edges", async () => {
+  it("toggles project_alpha:bg-idle independently and gates eviction/refresh on aggregate suspension edges", async () => {
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     const optics = await import("../optics");
     const spring = await import("../spring");
@@ -93,11 +97,11 @@ describe("perfEco coordinator", () => {
     const { initPerfEco } = await import("../perfEco.svelte");
     const stop = initPerfEco();
     await vi.waitFor(() => {
-      expect(tauriListeners.has("kyus:eco")).toBe(true);
-      expect(tauriListeners.has("kyus:bg-idle")).toBe(true);
+      expect(tauriListeners.has("project_alpha:eco")).toBe(true);
+      expect(tauriListeners.has("project_alpha:bg-idle")).toBe(true);
     });
 
-    tauriListeners.get("kyus:bg-idle")?.({ payload: true });
+    tauriListeners.get("project_alpha:bg-idle")?.({ payload: true });
     expect(document.documentElement.dataset.eco).toBe("false");
     expect(document.documentElement.dataset.bgIdle).toBe("true");
     expect(optics.evictAllGlass).toHaveBeenCalledTimes(1);
@@ -105,20 +109,20 @@ describe("perfEco coordinator", () => {
     expect(optics.refreshAllGlass).not.toHaveBeenCalled();
 
     // Entering eco while already bg-idle must NOT double-evict or refresh.
-    tauriListeners.get("kyus:eco")?.({ payload: true });
+    tauriListeners.get("project_alpha:eco")?.({ payload: true });
     expect(document.documentElement.dataset.eco).toBe("true");
     expect(document.documentElement.dataset.bgIdle).toBe("true");
     expect(optics.evictAllGlass).toHaveBeenCalledTimes(1);
     expect(optics.refreshAllGlass).not.toHaveBeenCalled();
 
     // Clearing bg-idle while still in eco must NOT refresh yet.
-    tauriListeners.get("kyus:bg-idle")?.({ payload: false });
+    tauriListeners.get("project_alpha:bg-idle")?.({ payload: false });
     expect(document.documentElement.dataset.eco).toBe("true");
     expect(document.documentElement.dataset.bgIdle).toBe("false");
     expect(optics.refreshAllGlass).not.toHaveBeenCalled();
 
     // Leaving eco restores glass once.
-    tauriListeners.get("kyus:eco")?.({ payload: false });
+    tauriListeners.get("project_alpha:eco")?.({ payload: false });
     expect(document.documentElement.dataset.eco).toBe("false");
     expect(document.documentElement.dataset.bgIdle).toBe("false");
     expect(optics.refreshAllGlass).toHaveBeenCalledTimes(1);

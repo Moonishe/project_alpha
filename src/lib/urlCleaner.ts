@@ -70,7 +70,15 @@ function quantifierLength(source: string, at: number): number {
 function isUnboundedQuantifier(source: string, at: number): boolean {
   const char = source[at];
   if (char === "*" || char === "+") return true;
-  return /^\{\d+,\}/.test(source.slice(at));
+  if (char !== "{") return false;
+  const openEnded = /^\{\d+,\}/.test(source.slice(at));
+  if (openEnded) return true;
+  // Treat wide bounded ranges (e.g. `{0,4096}`) as unbounded to block O(n^3) ReDoS.
+  const bounded = /^\{(\d+),(\d+)\}/.exec(source.slice(at));
+  if (!bounded) return false;
+  const min = Number(bounded[1]);
+  const max = Number(bounded[2]);
+  return max >= 128 || max - min >= 64;
 }
 
 /**
@@ -548,7 +556,14 @@ class ParsedUrl {
     const authAndPath = qIdx < 0 ? beforeFrag : beforeFrag.slice(0, qIdx);
     const query = qIdx < 0 ? "" : beforeFrag.slice(qIdx + 1);
 
-    const pathStart = authAndPath.indexOf("/");
+    const slashIdx = authAndPath.indexOf("/");
+    const backslashIdx = authAndPath.indexOf("\\");
+    const pathStart =
+      slashIdx < 0
+        ? backslashIdx
+        : backslashIdx < 0
+          ? slashIdx
+          : Math.min(slashIdx, backslashIdx);
     const authority = pathStart < 0 ? authAndPath : authAndPath.slice(0, pathStart);
     const path = pathStart < 0 ? "" : authAndPath.slice(pathStart);
 

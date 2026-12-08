@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, describeError, type UiState } from "../lib/ipc";
   import Icon from "../lib/Icon.svelte";
+  import PasswordEyeIcon from "../lib/PasswordEyeIcon.svelte";
   import { squish } from "../lib/liquidGlass";
   import Card from "./Card.svelte";
 
@@ -110,9 +111,10 @@
           class="toggle-vis"
           aria-label={showHash ? "Скрыть api_hash" : "Показать api_hash"}
           aria-pressed={showHash}
+          use:squish={{ scale: 0.88 }}
           onclick={() => (showHash = !showHash)}
         >
-          <Icon name="eye" size={16} />
+          <PasswordEyeIcon revealed={showHash} size={16} />
         </button>
       </div>
     </div>
@@ -185,6 +187,9 @@
   }
 
   form input {
+    width: 100%;
+    flex: 1;
+    min-width: 0;
     padding: 12px;
     border-radius: 12px;
     border: 1px solid rgb(255 255 255 / 12%);

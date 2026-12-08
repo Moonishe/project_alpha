@@ -186,11 +186,56 @@ function createPluginEngine() {
       at: Date.now(),
       level,
       pluginId,
-      message,
+      message: sanitizeAuditDetail(message, 320),
     };
     const next = [entry, ...logs];
     if (next.length > MAX_LOGS) next.length = MAX_LOGS;
     logs = next;
+  }
+
+  function classifyPluginError(
+    reason: string,
+    origin: "host" | "plugin" = "plugin",
+  ): {
+    decision: NonNullable<PluginActivityEntry["decision"]>;
+    countsAsStrike: boolean;
+  } {
+    const low = reason.toLowerCase();
+    if (low.includes("лимит времени") || low.includes("timed out") || low.includes("heartbeat timeout")) {
+      return { decision: "timeout", countsAsStrike: true };
+    }
+    if (low.includes("wrapper guard") || low.includes("синтаксис") || low.includes("schema") || low.includes("invalid result")) {
+      return { decision: "schema", countsAsStrike: true };
+    }
+    // Only exempt explicit host-originated denial/network messages from quarantine
+    // strikes so malicious plugins cannot spoof `throw new Error("econnrefused")`
+    // or `"запрещено пользователем"` to bypass the watchdog.
+    if (origin === "host") {
+      if (
+        low.startsWith("запрещено пользователем") ||
+        low.startsWith("недостаточно прав") ||
+        low.startsWith("нет разрешения") ||
+        low.includes("[dlp]") ||
+        low.includes("отклонено dlp")
+      ) {
+        return { decision: "deny", countsAsStrike: false };
+      }
+      if (low.startsWith("flood_wait") || low.includes("econnrefused")) {
+        return { decision: "error", countsAsStrike: false };
+      }
+    }
+    if (low.includes("crashed") || low.includes("uncaught") || low.includes("referenceerror") || low.includes("typeerror")) {
+      return { decision: "crash", countsAsStrike: true };
+    }
+    return { decision: "error", countsAsStrike: true };
+  }
+
+  function sanitizeAuditDetail(detail: string, maxLen = 180): string {
+    // Strip URL credentials, query strings, and fragments across http(s)/tg schemes.
+    return detail
+      .replace(/((?:https?|tg):\/\/)[^\s/@]+@/gi, "$1<redacted>@")
+      .replace(/((?:https?|tg):\/\/[^\s?#]+)[?#][^\s]*/gi, "$1?<redacted>")
+      .slice(0, maxLen);
   }
 
   function pushActivity(
@@ -198,6 +243,7 @@ function createPluginEngine() {
     kind: PluginActivityEntry["kind"],
     detail: string,
     hook?: string,
+    opts?: { decision?: PluginActivityEntry["decision"]; durationMs?: number },
   ) {
     const entry: PluginActivityEntry = {
       id: ++activitySeq,
@@ -205,7 +251,9 @@ function createPluginEngine() {
       pluginId,
       kind,
       hook,
-      detail,
+      detail: sanitizeAuditDetail(detail),
+      decision: opts?.decision ?? (kind === "error" ? "error" : kind === "dlp" ? "deny" : "allow"),
+      durationMs: opts?.durationMs !== undefined ? Math.max(0, Math.round(opts.durationMs)) : undefined,
     };
     const prev = Object.hasOwn(activityByPlugin, pluginId) ? activityByPlugin[pluginId] : [];
     const next = [entry, ...prev];
@@ -336,15 +384,25 @@ function createPluginEngine() {
     plugins = mergeWithBuiltins([...others, record]);
   }
 
-  async function handleRuntimeStrike(pluginId: string, reason: string) {
+  async function handleRuntimeStrike(
+    pluginId: string,
+    reason: string,
+    origin: "host" | "plugin" = "plugin",
+  ) {
     if (strikingPlugins.has(pluginId)) {
       return;
     }
     strikingPlugins.add(pluginId);
-    pushLog("error", pluginId, reason);
-    pushActivity(pluginId, "error", reason);
+    const safeReason = sanitizeAuditDetail(reason, 240);
+    const classified = classifyPluginError(reason, origin);
+    pushLog("error", pluginId, safeReason);
+    pushActivity(pluginId, "error", safeReason, undefined, { decision: classified.decision });
+    if (!classified.countsAsStrike) {
+      strikingPlugins.delete(pluginId);
+      return;
+    }
     try {
-      const updated = await api.pluginsRecordStrike(pluginId, reason);
+      const updated = await api.pluginsRecordStrike(pluginId, safeReason);
       upsertRecord(updated);
       if (!updated.enabled) {
         pushLog("warn", pluginId, "Плагин автоматически отключён после 2 сбоев (Watchdog)");
@@ -357,7 +415,7 @@ function createPluginEngine() {
           ? {
               ...p,
               crashStrikes: p.crashStrikes + 1,
-              lastError: reason,
+              lastError: safeReason,
               enabled: p.crashStrikes + 1 >= 2 ? false : p.enabled,
             }
           : p,
@@ -891,6 +949,7 @@ function createPluginEngine() {
       if (!p.grantedPermissions.includes("messages.read") || !/\bonNotification\b/.test(p.source)) {
         continue;
       }
+      const genAtStart = syncGen;
       const t0 = performance.now();
       try {
         const res = await sandbox.callHook<NotificationHookResult>(p.id, "onNotification", {
@@ -898,10 +957,14 @@ function createPluginEngine() {
           title,
           body,
         });
-        recordStat(p.id, performance.now() - t0, null);
-        if (!res) continue;
+        const elapsed = performance.now() - t0;
+        recordStat(p.id, elapsed, null);
+        if (!res || !isPluginActiveWithPermission(p.id, "messages.read", genAtStart)) {
+          if (res) pushActivity(p.id, "sandbox", "Отброшен устаревший результат после смены прав", "onNotification", { decision: "deny", durationMs: elapsed });
+          continue;
+        }
         if (res.suppress) {
-          pushActivity(p.id, "hook", "Уведомление подавлено", "onNotification");
+          pushActivity(p.id, "hook", "Уведомление подавлено", "onNotification", { decision: "allow", durationMs: elapsed });
           return { suppress: true };
         }
         if (typeof res.title === "string" && res.title.trim()) {
@@ -934,11 +997,16 @@ function createPluginEngine() {
       ) {
         continue;
       }
+      const genAtStart = syncGen;
       const t0 = performance.now();
       try {
         const res = await sandbox.callHook<ProfileRenderHookResult>(p.id, "onProfileRender", ctx);
-        recordStat(p.id, performance.now() - t0, null);
-        if (!res || !Array.isArray(res.rows)) continue;
+        const elapsed = performance.now() - t0;
+        recordStat(p.id, elapsed, null);
+        const stillAllowed =
+          isPluginActiveWithPermission(p.id, "ui", genAtStart) ||
+          isPluginActiveWithPermission(p.id, "render", genAtStart);
+        if (!res || !Array.isArray(res.rows) || !stillAllowed) continue;
         let added = 0;
         for (const row of res.rows.slice(0, 6)) {
           if (
@@ -1095,11 +1163,13 @@ function createPluginEngine() {
       if (!p.grantedPermissions.includes("messages.read") || !/\bonIncomingMessage\b/.test(p.source)) {
         continue;
       }
+      const genAtStart = syncGen;
       const t0 = performance.now();
       try {
         const res = await sandbox.callHook<IncomingMessageHookResult>(p.id, "onIncomingMessage", ctx);
-        recordStat(p.id, performance.now() - t0, null);
-        if (!res) continue;
+        const elapsed = performance.now() - t0;
+        recordStat(p.id, elapsed, null);
+        if (!res || !isPluginActiveWithPermission(p.id, "messages.read", genAtStart)) continue;
         if (res.toast) toast = res.toast;
         if (res.hide) {
           hide = true;
@@ -1273,11 +1343,17 @@ function createPluginEngine() {
           chatKind: ctx.chatKind,
           slot: ctx.slot,
         };
+    const genAtStart = syncGen;
     const t0 = performance.now();
     try {
       const res = await sandbox.callHook<PluginMenuActionResult>(pluginId, "onMenuAction", menuId, scopedCtx);
-      recordStat(pluginId, performance.now() - t0, null);
-      pushActivity(pluginId, "hook", `Действие меню: ${menuId}`, "onMenuAction");
+      const elapsed = performance.now() - t0;
+      recordStat(pluginId, elapsed, null);
+      if (!isPluginActiveWithPermission(pluginId, "menus", genAtStart)) {
+        pushActivity(pluginId, "sandbox", `Действие меню отклонено (права изменены): ${menuId}`, "onMenuAction", { decision: "deny", durationMs: elapsed });
+        return null;
+      }
+      pushActivity(pluginId, "hook", `Действие меню: ${menuId}`, "onMenuAction", { decision: "allow", durationMs: elapsed });
       return await sanitizeActionResult(p, res);
     } catch (err) {
       if (isSandboxDisposedError(err)) return null;
@@ -1326,11 +1402,21 @@ function createPluginEngine() {
   async function invokeSettingButton(id: string, buttonId: string): Promise<PluginMenuActionResult | null> {
     const p = plugins.find((item) => item.id === id);
     if (!p?.enabled || safeMode) return null;
+    const genAtStart = syncGen;
     const t0 = performance.now();
     try {
       const res = await sandbox.callHook<PluginMenuActionResult>(id, "onSettingButton", buttonId);
-      recordStat(id, performance.now() - t0, null);
-      pushActivity(id, "hook", `Кнопка настроек: ${buttonId}`, "onSettingButton");
+      const elapsed = performance.now() - t0;
+      recordStat(id, elapsed, null);
+      const stillActive =
+        syncGen === genAtStart &&
+        !safeMode &&
+        plugins.some((item) => item.id === id && item.enabled);
+      if (!stillActive) {
+        pushActivity(id, "sandbox", `Кнопка настроек отклонена (плагин обновлён): ${buttonId}`, "onSettingButton", { decision: "deny", durationMs: elapsed });
+        return null;
+      }
+      pushActivity(id, "hook", `Кнопка настроек: ${buttonId}`, "onSettingButton", { decision: "allow", durationMs: elapsed });
       return await sanitizeActionResult(p, res);
     } catch (err) {
       if (isSandboxDisposedError(err)) return null;

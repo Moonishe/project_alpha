@@ -10,11 +10,139 @@ export type HoldDescriptionRect = {
   right: number;
 };
 
+export type HoldDescriptionPointer = {
+  x: number;
+  y: number;
+};
+
 export type HoldDescriptionPayload = {
   title?: string;
   text: string;
   rect: HoldDescriptionRect;
+  pointer?: HoldDescriptionPointer;
 };
+
+export type HoldPopoverLayout = {
+  left: number;
+  top: number;
+  maxW: number;
+  maxH: number;
+  placement: "below" | "above";
+};
+
+function clampNum(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
+  if (hi <= lo) return lo;
+  return Math.max(lo, Math.min(hi, v));
+}
+
+/**
+ * Computes viewport-safe fixed coordinates for a hold-description popover.
+ * Anchors near the user's cursor on wide/tall elements, flips above/below based on
+ * actual measured height (with a text-length pre-paint estimate), and strictly clamps
+ * within the viewport margins so popovers never clip offscreen or under modals.
+ */
+export function computeHoldPopoverLayout(
+  item: HoldDescriptionPayload,
+  measuredW: number,
+  measuredH: number,
+  viewportW: number,
+  viewportH: number,
+): HoldPopoverLayout {
+  const vw = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 1024;
+  const vh = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 768;
+  const margin = Math.min(12, Math.max(4, Math.floor(Math.min(vw, vh) * 0.08)));
+  const gap = 10;
+  const maxW = Math.min(340, Math.max(1, vw - margin * 2));
+  const maxH = Math.max(1, vh - margin * 2);
+
+  const charsPerLine = Math.max(22, Math.floor((maxW - 28) / 7.1));
+  const estBodyLines = Math.max(1, Math.ceil((item.text?.length ?? 0) / charsPerLine));
+  const estTitleLines = item.title ? Math.max(1, Math.ceil(item.title.length / Math.max(16, charsPerLine - 6))) : 0;
+  const estH = Math.min(maxH, Math.max(84, 34 + estTitleLines * 20 + estBodyLines * 19));
+
+  const popW = Number.isFinite(measuredW) && measuredW > 0 ? Math.min(maxW, Math.ceil(measuredW)) : maxW;
+  const popH = Number.isFinite(measuredH) && measuredH > 0 ? Math.min(maxH, Math.ceil(measuredH)) : estH;
+
+  const hasPointer =
+    item.pointer !== undefined &&
+    Number.isFinite(item.pointer.x) &&
+    Number.isFinite(item.pointer.y) &&
+    (item.pointer.x > 0 || item.pointer.y > 0);
+  const px = hasPointer ? clampNum(item.pointer!.x, margin, vw - margin) : 0;
+  const py = hasPointer ? clampNum(item.pointer!.y, margin, vh - margin) : 0;
+
+  const hasRect =
+    Number.isFinite(item.rect.width) &&
+    Number.isFinite(item.rect.height) &&
+    (item.rect.width > 0 || item.rect.height > 0);
+
+  if (!hasRect) {
+    const rawLeft = hasPointer ? px - popW * 0.42 : (vw - popW) * 0.5;
+    const rawTop = hasPointer ? py + gap : vh * 0.32;
+    const left = clampNum(rawLeft, margin, vw - popW - margin);
+    const placement: "below" | "above" = rawTop + popH <= vh - margin ? "below" : "above";
+    const top =
+      placement === "below"
+        ? clampNum(rawTop, margin, vh - popH - margin)
+        : clampNum(hasPointer ? py - gap - popH : rawTop, margin, vh - popH - margin);
+    return {
+      left: Math.round(left),
+      top: Math.round(top),
+      maxW: Math.round(maxW),
+      maxH: Math.round(maxH),
+      placement,
+    };
+  }
+
+  // Intersect partially scrolled elements with the visible viewport.
+  const visLeft = clampNum(item.rect.left, 0, vw);
+  const visRight = clampNum(item.rect.right, visLeft, vw);
+  const visTop = clampNum(item.rect.top, 0, vh);
+  const visBottom = clampNum(item.rect.bottom, visTop, vh);
+  const visW = visRight - visLeft;
+  const visH = visBottom - visTop;
+
+  // Horizontally: follow cursor on wide setting rows so the card appears right where the user pressed.
+  let rawLeft: number;
+  if (hasPointer && visW > popW + 24) {
+    const cursorLeft = px - popW * 0.4;
+    const rowMin = Math.max(margin, visLeft);
+    const rowMax = Math.min(vw - popW - margin, visRight - popW);
+    rawLeft = rowMax >= rowMin ? clampNum(cursorLeft, rowMin, rowMax) : cursorLeft;
+  } else if (visW > 0) {
+    rawLeft = visLeft + (visW - popW) * 0.5;
+  } else {
+    rawLeft = item.rect.left;
+  }
+  const left = clampNum(rawLeft, margin, vw - popW - margin);
+
+  // Vertically: anchor around cursor on tall container blocks so popover never jumps far away.
+  const anchorTop = hasPointer && visH > 140 ? Math.max(visTop, py - 18) : visTop;
+  const anchorBottom = hasPointer && visH > 140 ? Math.min(visBottom, py + 18) : visBottom;
+
+  const spaceBelow = vh - margin - (anchorBottom + gap);
+  const spaceAbove = anchorTop - gap - margin;
+  let placement: "below" | "above";
+  if (spaceBelow >= popH) {
+    placement = "below";
+  } else if (spaceAbove >= popH) {
+    placement = "above";
+  } else {
+    placement = spaceAbove > spaceBelow ? "above" : "below";
+  }
+
+  const rawTop = placement === "below" ? anchorBottom + gap : anchorTop - gap - popH;
+  const top = clampNum(rawTop, margin, vh - popH - margin);
+
+  return {
+    left: Math.round(left),
+    top: Math.round(top),
+    maxW: Math.round(maxW),
+    maxH: Math.round(maxH),
+    placement,
+  };
+}
 
 export type HoldDescriptionOptions = {
   title?: string;
@@ -227,6 +355,16 @@ export function holdDescription(
     }
   }
 
+  function detachWindowEnd(): void {
+    window.removeEventListener("pointerup", onPointerEnd, true);
+    window.removeEventListener("pointercancel", onPointerEnd, true);
+  }
+
+  function attachWindowEnd(): void {
+    window.addEventListener("pointerup", onPointerEnd, true);
+    window.addEventListener("pointercancel", onPointerEnd, true);
+  }
+
   function clearHoldTimers(): void {
     if (deadzoneTimer !== null) {
       clearTimeout(deadzoneTimer);
@@ -237,6 +375,7 @@ export function holdDescription(
       holdTimer = null;
     }
     activePointerId = null;
+    detachWindowEnd();
     delete node.dataset.holding;
   }
 
@@ -269,12 +408,13 @@ export function holdDescription(
     clearSwallow();
   }
 
-  function triggerShow(): void {
+  function triggerShow(pointer?: HoldDescriptionPointer): void {
     if (!current.text) return;
     const payload: HoldDescriptionPayload = {
       title: current.title,
       text: current.text,
       rect: toPlainRect(node.getBoundingClientRect()),
+      ...(pointer ? { pointer } : {}),
     };
     if (current.onshow) {
       current.onshow(payload);
@@ -293,6 +433,7 @@ export function holdDescription(
     clearHoldTimers();
     holdTriggered = false;
     activePointerId = e.pointerId;
+    attachWindowEnd();
     startX = e.clientX;
     startY = e.clientY;
 
@@ -313,7 +454,7 @@ export function holdDescription(
       delete node.dataset.holding;
       holdTriggered = true;
       armSwallow(SWALLOW_HELD_MAX_MS);
-      triggerShow();
+      triggerShow({ x: startX, y: startY });
     }, delayMs);
   }
 
@@ -325,6 +466,14 @@ export function holdDescription(
         // Keep activePointerId alive while button stays pressed so release arms the short post-release swallow.
         return;
       }
+      clearHoldTimers();
+    }
+  }
+
+  function onPointerLeave(e: PointerEvent): void {
+    if (activePointerId === null) return;
+    if (e.pointerId !== activePointerId) return;
+    if (!holdTriggered) {
       clearHoldTimers();
     }
   }
@@ -362,7 +511,7 @@ export function holdDescription(
   node.addEventListener("pointermove", onPointerMove);
   node.addEventListener("pointerup", onPointerEnd);
   node.addEventListener("pointercancel", onPointerEnd);
-  node.addEventListener("pointerleave", onPointerEnd);
+  node.addEventListener("pointerleave", onPointerLeave);
   node.addEventListener("click", onClickCapture, true);
   node.addEventListener("keydown", onKeyDown);
   window.addEventListener("blur", onWindowBlur);
@@ -383,7 +532,7 @@ export function holdDescription(
       node.removeEventListener("pointermove", onPointerMove);
       node.removeEventListener("pointerup", onPointerEnd);
       node.removeEventListener("pointercancel", onPointerEnd);
-      node.removeEventListener("pointerleave", onPointerEnd);
+      node.removeEventListener("pointerleave", onPointerLeave);
       node.removeEventListener("click", onClickCapture, true);
       node.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("blur", onWindowBlur);
@@ -494,6 +643,16 @@ export function holdDescriptionScope(
     }, 60);
   }
 
+  function detachWindowEnd(): void {
+    window.removeEventListener("pointerup", onPointerEnd, true);
+    window.removeEventListener("pointercancel", onPointerEnd, true);
+  }
+
+  function attachWindowEnd(): void {
+    window.addEventListener("pointerup", onPointerEnd, true);
+    window.addEventListener("pointercancel", onPointerEnd, true);
+  }
+
   function clearHoldTimers(): void {
     if (deadzoneTimer !== null) {
       clearTimeout(deadzoneTimer);
@@ -508,6 +667,7 @@ export function holdDescriptionScope(
     }
     activeEl = null;
     activePointerId = null;
+    detachWindowEnd();
   }
 
   function clearSwallow(): void {
@@ -539,11 +699,16 @@ export function holdDescriptionScope(
     clearSwallow();
   }
 
-  function emitShow(el: HTMLElement, resolved: { title?: string; text: string }): void {
+  function emitShow(
+    el: HTMLElement,
+    resolved: { title?: string; text: string },
+    pointer?: HoldDescriptionPointer,
+  ): void {
     const payload: HoldDescriptionPayload = {
       title: resolved.title,
       text: resolved.text,
       rect: toPlainRect(el.getBoundingClientRect()),
+      ...(pointer ? { pointer } : {}),
     };
     if (current.onshow) {
       current.onshow(payload);
@@ -565,6 +730,7 @@ export function holdDescriptionScope(
     holdTriggered = false;
     activeEl = target;
     activePointerId = e.pointerId;
+    attachWindowEnd();
     startX = e.clientX;
     startY = e.clientY;
 
@@ -585,7 +751,7 @@ export function holdDescriptionScope(
       delete target.dataset.holding;
       holdTriggered = true;
       armSwallow(target, SWALLOW_HELD_MAX_MS);
-      emitShow(target, resolved);
+      emitShow(target, resolved, { x: startX, y: startY });
     }, delayMs);
   }
 
@@ -597,6 +763,14 @@ export function holdDescriptionScope(
         // Keep session alive while pointer stays down so real pointerup arms the 450ms post-release swallow.
         return;
       }
+      clearHoldTimers();
+    }
+  }
+
+  function onPointerLeave(e: PointerEvent): void {
+    if (activePointerId === null || !activeEl) return;
+    if (e.pointerId !== activePointerId) return;
+    if (!holdTriggered) {
       clearHoldTimers();
     }
   }
@@ -654,7 +828,7 @@ export function holdDescriptionScope(
   container.addEventListener("pointermove", onPointerMove);
   container.addEventListener("pointerup", onPointerEnd);
   container.addEventListener("pointercancel", onPointerEnd);
-  container.addEventListener("pointerleave", onPointerEnd);
+  container.addEventListener("pointerleave", onPointerLeave);
   container.addEventListener("click", onClickCapture, true);
   container.addEventListener("keydown", onKeyDown);
   window.addEventListener("blur", onWindowBlur);
@@ -684,7 +858,7 @@ export function holdDescriptionScope(
       container.removeEventListener("pointermove", onPointerMove);
       container.removeEventListener("pointerup", onPointerEnd);
       container.removeEventListener("pointercancel", onPointerEnd);
-      container.removeEventListener("pointerleave", onPointerEnd);
+      container.removeEventListener("pointerleave", onPointerLeave);
       container.removeEventListener("click", onClickCapture, true);
       container.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("blur", onWindowBlur);

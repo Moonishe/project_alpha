@@ -108,11 +108,31 @@ pub(crate) fn decode(raw: &tl::enums::RichMessage) -> RichMessage {
         text_units: MAX_TEXT,
         documents: &raw.documents,
         interactive: true,
+        truncated: false,
     };
     let blocks = decoder.blocks(&raw.blocks, 0);
     RichMessage {
         rtl: raw.rtl,
-        partial: raw.part.then_some(true),
+        partial: (raw.part || decoder.truncated).then_some(true),
+        blocks,
+    }
+}
+
+/// Decodes a Telegram Instant View `Page` (`tl::types::Page`) through the exact
+/// same bounded block/text decoder used for rich messages (`MAX_DEPTH`, `MAX_NODES`,
+/// `MAX_TEXT`, `truncated` partial flag, `is_safe_rich_url`, spoiler safety).
+pub(crate) fn decode_page(raw: &tl::types::Page) -> RichMessage {
+    let mut decoder = Decoder {
+        nodes: MAX_NODES,
+        text_units: MAX_TEXT,
+        documents: &raw.documents,
+        interactive: true,
+        truncated: false,
+    };
+    let blocks = decoder.blocks(&raw.blocks, 0);
+    RichMessage {
+        rtl: raw.rtl,
+        partial: (raw.part || decoder.truncated).then_some(true),
         blocks,
     }
 }
@@ -122,6 +142,7 @@ struct Decoder<'a> {
     text_units: usize,
     documents: &'a [tl::enums::Document],
     interactive: bool,
+    truncated: bool,
 }
 
 type Format = (&'static str, Option<String>);
@@ -129,6 +150,7 @@ type Format = (&'static str, Option<String>);
 impl Decoder<'_> {
     fn admit(&mut self, depth: usize) -> bool {
         if self.nodes == 0 || depth > MAX_DEPTH {
+            self.truncated = true;
             return false;
         }
         self.nodes -= 1;
@@ -309,6 +331,7 @@ impl Decoder<'_> {
             .chars()
             .take_while(|character| {
                 if character.len_utf16() > self.text_units {
+                    self.truncated = true;
                     return false;
                 }
                 self.text_units -= character.len_utf16();
@@ -368,10 +391,14 @@ impl Decoder<'_> {
             }
             R::TextConcat(t) => {
                 if depth == MAX_DEPTH {
+                    if !t.texts.is_empty() {
+                        self.truncated = true;
+                    }
                     return;
                 }
                 for part in &t.texts {
                     if self.nodes == 0 {
+                        self.truncated = true;
                         break;
                     }
                     self.inline(part, styles, out, depth + 1);
@@ -450,10 +477,12 @@ impl Decoder<'_> {
             text_units,
             documents: &[],
             interactive: false,
+            truncated: false,
         };
         let parts = decoder.inlines(label, depth);
         self.nodes -= nodes - decoder.nodes;
         self.text_units -= text_units - decoder.text_units;
+        self.truncated |= decoder.truncated;
         let mut text = String::new();
         for part in parts {
             if let RichInline::Text { text: fragment, entities } = part {
@@ -493,12 +522,28 @@ impl Decoder<'_> {
 
 fn is_safe_rich_url(url: &str) -> bool {
     let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("https://")
-        || lower.starts_with("http://")
-        || lower.starts_with("tg://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("tel:")
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        if trimmed.contains('\\') {
+            return false;
+        }
+        return url::Url::parse(trimmed)
+            .ok()
+            .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
+    }
+    if let Some(rest) = lower.strip_prefix("tg://") {
+        return !rest.is_empty() && rest.chars().any(|c| c.is_ascii_alphanumeric());
+    }
+    if let Some(rest) = lower.strip_prefix("mailto:").or_else(|| lower.strip_prefix("tel:")) {
+        return !rest.is_empty();
+    }
+    false
 }
 
 pub(crate) fn find_document(
@@ -643,5 +688,68 @@ mod tests {
             prepare_markdown(&over_utf16_limit).unwrap_err().code,
             "MESSAGE_TOO_LONG"
         );
+    }
+
+    #[test]
+    fn decode_page_strips_malformed_urls_and_marks_partial_on_truncation() {
+        assert!(is_safe_rich_url("https://example.org/path?a=1"));
+        assert!(is_safe_rich_url("tg://resolve?domain=telegram"));
+        assert!(is_safe_rich_url("mailto:user@example.org"));
+        assert!(is_safe_rich_url("tel:+1234567890"));
+        assert!(!is_safe_rich_url("https://user:pass@"));
+        assert!(!is_safe_rich_url("https://@@"));
+        assert!(!is_safe_rich_url("https://:80"));
+        assert!(!is_safe_rich_url("https://\\evil.com"));
+        assert!(!is_safe_rich_url("tg://"));
+        assert!(!is_safe_rich_url("mailto:"));
+        assert!(!is_safe_rich_url("tel:"));
+        assert!(!is_safe_rich_url("javascript:alert(1)"));
+
+        let page = tl::types::Page {
+            part: false,
+            rtl: false,
+            v2: true,
+            url: "https://telegra.ph/test".to_owned(),
+            blocks: vec![
+                tl::enums::PageBlock::Header(tl::types::PageBlockHeader {
+                    text: plain("Title"),
+                }),
+                tl::enums::PageBlock::Paragraph(tl::types::PageBlockParagraph {
+                    text: tl::enums::RichText::TextUrl(Box::new(tl::types::TextUrl {
+                        text: plain("bad"),
+                        url: "https://user:pass@".to_owned(),
+                        webpage_id: 0,
+                    })),
+                }),
+                tl::enums::PageBlock::Paragraph(tl::types::PageBlockParagraph {
+                    text: tl::enums::RichText::TextUrl(Box::new(tl::types::TextUrl {
+                        text: plain("good"),
+                        url: "https://telegra.ph/ok".to_owned(),
+                        webpage_id: 0,
+                    })),
+                }),
+            ],
+            photos: vec![],
+            documents: vec![],
+            views: Some(7),
+        };
+        let out = decode_page(&page);
+        assert_eq!(out.blocks.len(), 3);
+        let json = serde_json::to_value(&out).unwrap().to_string();
+        assert!(!json.contains("user:pass@"));
+        assert!(json.contains("https://telegra.ph/ok"));
+        assert_ne!(out.partial, Some(true));
+
+        let huge_page = tl::types::Page {
+            blocks: (0..=MAX_NODES)
+                .map(|_| {
+                    tl::enums::PageBlock::Paragraph(tl::types::PageBlockParagraph {
+                        text: plain("x"),
+                    })
+                })
+                .collect(),
+            ..page
+        };
+        assert_eq!(decode_page(&huge_page).partial, Some(true));
     }
 }

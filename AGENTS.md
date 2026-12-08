@@ -1,4 +1,4 @@
-# Oxigram (`kyus`) — Agent Guide
+# project_alpha — Agent Guide
 
 Irreducible judgment only. Mechanical invariants (IPC command registration, `ts-rs` mirror `Eq` guards, `AppSettings` exhaustive defaults, contrast tokens, reduced-motion, WebView2 glass/keyframe budgets, dialog `Escape`/`aria-modal`, `overlay.ts` selector parity) are enforced by `npm run check`, `npm test`, and `cargo test --lib`.
 

@@ -14,9 +14,9 @@ describe("folderOrder", () => {
   });
 
   it("builds slot-scoped storage keys", () => {
-    expect(folderOrderKey(undefined)).toBe("kyus.folderOrder:default");
-    expect(folderOrderKey("")).toBe("kyus.folderOrder:default");
-    expect(folderOrderKey("acc1")).toBe("kyus.folderOrder:acc1");
+    expect(folderOrderKey(undefined)).toBe("project_alpha.folderOrder:default");
+    expect(folderOrderKey("")).toBe("project_alpha.folderOrder:default");
+    expect(folderOrderKey("acc1")).toBe("project_alpha.folderOrder:acc1");
   });
 
   it("saves and loads folder order independently per slot", () => {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
   import type { LocalMessagePin, Message } from "./ipc";
   import type { PinSource } from "./messagePins";
 
@@ -65,8 +66,12 @@
             onclick={() => onjump(entry.messageId)}
           >
             <span class="pins-drawer-badges">
-              {#if entry.local}<span class="pin-badge local">У себя</span>{/if}
-              {#if entry.server === true}<span class="pin-badge server">Сервер</span>{/if}
+              {#if entry.local}
+                <span class="pin-badge local"><Icon name="pin-personal" size={12} tone="solid" />У себя</span>
+              {/if}
+              {#if entry.server === true}
+                <span class="pin-badge server"><Icon name="pin-shared" size={12} tone="solid" />Общий</span>
+              {/if}
             </span>
             <span class="pins-drawer-text">
               {msg ? snippetOf(msg) : "Сообщение недоступно"}
@@ -192,7 +197,7 @@
   }
 
   .pins-drawer-jump {
-    flex: 1;
+    flex: 1 1 180px;
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -217,10 +222,14 @@
   .pins-drawer-badges {
     display: inline-flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--space-1, 4px);
   }
 
   .pin-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     padding: 1px 6px;
     border-radius: var(--radius-pill, 9999px);
     font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
@@ -228,8 +237,9 @@
   }
 
   .pin-badge.local {
-    background: color-mix(in srgb, var(--accent) 20%, transparent);
-    color: var(--accent);
+    background: var(--hover-quiet, var(--bg-hover));
+    box-shadow: inset 0 0 0 1px var(--contour-edge);
+    color: var(--text);
   }
 
   .pin-badge.server {
@@ -249,6 +259,8 @@
   .pins-drawer-actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
+    max-width: 100%;
     gap: 6px;
     flex: none;
   }
@@ -271,6 +283,13 @@
     color: var(--text);
     border-color: color-mix(in srgb, var(--accent) 42%, var(--field-border));
     background: var(--bg-hover);
+  }
+
+  :global(:root[data-reduced-motion="true"]) .pins-drawer,
+  :global(:root[data-reduced-motion="true"]) .pins-row-btn,
+  :global(:root[data-reduced-motion="true"]) .pins-more-btn {
+    animation: none !important;
+    transition: none !important;
   }
 
   @media (prefers-reduced-motion: reduce) {

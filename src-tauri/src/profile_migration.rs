@@ -8,11 +8,16 @@ use serde::Deserialize;
 use crate::config::{self, ApiKeys, LoadedKeys};
 use crate::error::UiError;
 
-pub const LEGACY_APP_ID: &str = "app.oxigram.desktop";
+pub const LEGACY_APP_ID: &str = "app.kyus.desktop";
+pub const LEGACY_APP_IDS: [(&str, &str); 2] = [
+    (LEGACY_APP_ID, ".legacy_profile_migrated_kyus"),
+    ("app.oxigram.desktop", ".legacy_profile_migrated"),
+];
+#[cfg(test)]
 const MARKER_FILE: &str = ".legacy_profile_migrated";
-const MARKER_VERSION: &str = "3";
-const TARGET_DB: &str = "kyus.db";
-const ALL_DB_NAMES: [&str; 3] = ["kyus.db", "oxigram.db", "session.sqlite3"];
+const MARKER_VERSION: &str = "4";
+const TARGET_DB: &str = "project_alpha.db";
+const ALL_DB_NAMES: [&str; 4] = ["project_alpha.db", "kyus.db", "oxigram.db", "session.sqlite3"];
 const CONFIG_FILES: [&str; 4] = ["config.json", "keys.json", "settings.json", "security.json"];
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -448,18 +453,20 @@ fn migration_db(dirs: &[&Path]) -> Result<Option<std::path::PathBuf>, UiError> {
         if target.is_file() {
             return Ok(Some(target));
         }
-        let ox = dir.join("oxigram.db");
-        let sess = dir.join("session.sqlite3");
-        match (ox.is_file(), sess.is_file()) {
-            (true, true) => {
+        let legacy_found: Vec<PathBuf> = ["kyus.db", "oxigram.db", "session.sqlite3"]
+            .into_iter()
+            .map(|name| dir.join(name))
+            .filter(|p| p.is_file())
+            .collect();
+        match legacy_found.len() {
+            0 => {}
+            1 => return Ok(Some(legacy_found.into_iter().next().unwrap())),
+            _ => {
                 return Err(UiError::new(
                     "MIGRATION_DB_CONFLICT",
-                    "both oxigram.db and session.sqlite3 exist; refusing to choose",
+                    "multiple legacy session databases exist; refusing to choose",
                 ));
             }
-            (true, false) => return Ok(Some(ox)),
-            (false, true) => return Ok(Some(sess)),
-            (false, false) => {}
         }
     }
     Ok(None)
@@ -568,25 +575,40 @@ pub fn migrate_legacy_profile(
     data_dir: &Path,
     cache_dir: &Path,
 ) -> Result<MigrationReport, UiError> {
-    let Some(src_config) = sibling_dir(config_dir, LEGACY_APP_ID) else {
-        return Ok(MigrationReport::default());
-    };
-    let Some(src_data) = sibling_dir(data_dir, LEGACY_APP_ID) else {
-        return Ok(MigrationReport::default());
-    };
-    let Some(src_cache) = sibling_dir(cache_dir, LEGACY_APP_ID) else {
-        return Ok(MigrationReport::default());
-    };
-    migrate_from_roots(
-        &src_config,
-        &src_data,
-        &src_cache,
-        config_dir,
-        data_dir,
-        cache_dir,
-    )
+    for (legacy_id, marker_name) in LEGACY_APP_IDS {
+        let Some(src_config) = sibling_dir(config_dir, legacy_id) else {
+            continue;
+        };
+        let Some(src_data) = sibling_dir(data_dir, legacy_id) else {
+            continue;
+        };
+        let Some(src_cache) = sibling_dir(cache_dir, legacy_id) else {
+            continue;
+        };
+        let data_exists = dir_has_entries(&src_data)
+            .map_err(|e| UiError::new("MIGRATION_IO_ERROR", format!("failed inspecting {legacy_id} data: {e}")))?;
+        let cfg_exists = dir_has_entries(&src_config)
+            .map_err(|e| UiError::new("MIGRATION_IO_ERROR", format!("failed inspecting {legacy_id} config: {e}")))?;
+        if !data_exists && !cfg_exists {
+            continue;
+        }
+        // Stop at the newest populated legacy root: never fall through on error
+        // (would swallow conflicts and shadow newer DBs with stale data) and never
+        // merge an older root (would resurrect accounts/configs deleted in newer root).
+        return migrate_from_roots_with_marker(
+            &src_config,
+            &src_data,
+            &src_cache,
+            config_dir,
+            data_dir,
+            cache_dir,
+            marker_name,
+        );
+    }
+    Ok(MigrationReport::default())
 }
 
+#[cfg(test)]
 pub fn migrate_from_roots(
     src_config: &Path,
     src_data: &Path,
@@ -595,10 +617,30 @@ pub fn migrate_from_roots(
     dst_data: &Path,
     dst_cache: &Path,
 ) -> Result<MigrationReport, UiError> {
+    migrate_from_roots_with_marker(
+        src_config,
+        src_data,
+        src_cache,
+        dst_config,
+        dst_data,
+        dst_cache,
+        MARKER_FILE,
+    )
+}
+
+fn migrate_from_roots_with_marker(
+    src_config: &Path,
+    src_data: &Path,
+    src_cache: &Path,
+    dst_config: &Path,
+    dst_data: &Path,
+    dst_cache: &Path,
+    marker_name: &str,
+) -> Result<MigrationReport, UiError> {
     if src_data == dst_data || !src_data.is_dir() {
         return Ok(MigrationReport::default());
     }
-    let marker = dst_data.join(MARKER_FILE);
+    let marker = dst_data.join(marker_name);
     if fs::read_to_string(&marker).ok().as_deref() == Some(MARKER_VERSION) {
         // #006: Never blindly trust the marker when expected destination DBs are missing.
         let src_hidden = read_hidden_slots(src_config).unwrap_or_default();
@@ -664,7 +706,7 @@ pub fn migrate_from_roots(
         && src_keys != config::default_keys()
     {
         let payload = serde_json::to_vec(&src_keys).map_err(UiError::internal)?;
-        fs::write(dst_config.join("config.json"), payload)?;
+        config::write_private_json(&dst_config.join("config.json"), &payload)?;
         report.copied_configs.push("config.json".to_owned());
     }
     if effective_keys(dst_config)? != src_keys {
@@ -712,7 +754,7 @@ pub fn migrate_from_roots(
                     }
                     copy_missing_non_db_tree(&src_slot, &dst_slot)?;
                     if let Some(db_src) = migration_db(&[&dst_slot, &src_slot])? {
-                        let temp_target = dst_slot.join(".migrating-kyus.db");
+                        let temp_target = dst_slot.join(".migrating-project_alpha.db");
                         let _ = fs::remove_file(&temp_target);
                         snapshot_sqlite_db(&db_src, &temp_target, src_cache, dst_cache)?;
                         let target_db = dst_slot.join(TARGET_DB);
@@ -782,7 +824,7 @@ pub fn migrate_from_roots(
                 if src_media.is_dir() {
                     copy_missing_dir_tree(&src_media, &dst_media)?;
                 }
-                let staged_flat = dst_data.join(".migrating-flat-kyus.db");
+                let staged_flat = dst_data.join(".migrating-flat-project_alpha.db");
                 let _ = fs::remove_file(&staged_flat);
                 snapshot_sqlite_db(&flat_src, &staged_flat, src_cache, dst_cache)?;
                 fs::rename(&staged_flat, &dst_flat_db)?;
@@ -803,7 +845,7 @@ mod tests {
     use super::*;
 
     fn tmp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kyus-mig-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-mig-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -833,7 +875,7 @@ mod tests {
         let src_cache = root.join("app.oxigram.desktop");
         let dst_cfg = root.join("dst_cfg");
         let dst_data = root.join("dst_data");
-        let dst_cache = root.join("app.kyus.desktop");
+        let dst_cache = root.join("app.project-alpha.desktop");
 
         fs::create_dir_all(&src_cfg).unwrap();
         fs::write(src_cfg.join("config.json"), br#"{"api_id":123,"api_hash":"0123456789abcdef0123456789abcdef"}"#).unwrap();
@@ -842,7 +884,7 @@ mod tests {
 
         fs::create_dir_all(&dst_cfg).unwrap();
         fs::write(dst_cfg.join("config.json"), br#"{"api_id":123,"api_hash":"0123456789abcdef0123456789abcdef"}"#).unwrap();
-        fs::write(dst_cfg.join("settings.json"), br#"{"kyus":true}"#).unwrap();
+        fs::write(dst_cfg.join("settings.json"), br#"{"project_alpha":true}"#).unwrap();
 
         fs::create_dir_all(src_data.join("accounts/slot1")).unwrap();
         let legacy_media = src_cache
@@ -877,7 +919,7 @@ mod tests {
         fs::write(src_data.join("accounts/slot2/oxigram.db"), b"stale-slot2").unwrap();
 
         fs::create_dir_all(dst_data.join("accounts/slot2")).unwrap();
-        fs::write(dst_data.join("accounts/slot2/kyus.db"), b"existing-slot2").unwrap();
+        fs::write(dst_data.join("accounts/slot2/project_alpha.db"), b"existing-slot2").unwrap();
 
         fs::create_dir_all(src_cache.join("media/slot1")).unwrap();
         fs::write(src_cache.join("media/slot1/pic.jpg"), b"img1").unwrap();
@@ -896,15 +938,15 @@ mod tests {
         assert_eq!(report.skipped_existing_slots, vec!["slot2".to_string()]);
         assert_eq!(report.copied_configs, vec!["keys.json".to_string()]);
 
-        assert!(dst_data.join("accounts/slot1/kyus.db").is_file());
+        assert!(dst_data.join("accounts/slot1/project_alpha.db").is_file());
         assert!(!dst_data.join("accounts/slot1/oxigram.db").exists());
         assert_eq!(
-            fs::read(dst_data.join("accounts/slot_raw/kyus.db-wal")).unwrap(),
+            fs::read(dst_data.join("accounts/slot_raw/project_alpha.db-wal")).unwrap(),
             b"wal-bytes"
         );
         assert_eq!(fs::read(dst_cache.join("media/slot1/pic.jpg")).unwrap(), b"img1");
 
-        let conn = rusqlite::Connection::open(dst_data.join("accounts/slot1/kyus.db")).unwrap();
+        let conn = rusqlite::Connection::open(dst_data.join("accounts/slot1/project_alpha.db")).unwrap();
         let migrated_wal_media: String = conn
             .query_row("SELECT media_path FROM messages WHERE id = 11", [], |r| r.get(0))
             .unwrap();
@@ -917,9 +959,9 @@ mod tests {
         );
         drop(conn);
 
-        assert_eq!(fs::read(dst_cfg.join("settings.json")).unwrap(), br#"{"kyus":true}"#);
+        assert_eq!(fs::read(dst_cfg.join("settings.json")).unwrap(), br#"{"project_alpha":true}"#);
         assert_eq!(
-            fs::read(dst_data.join("accounts/slot2/kyus.db")).unwrap(),
+            fs::read(dst_data.join("accounts/slot2/project_alpha.db")).unwrap(),
             b"existing-slot2"
         );
 
@@ -961,7 +1003,7 @@ mod tests {
         let report = migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache).unwrap();
         assert_eq!(report.migrated_slots, vec!["slot1".to_string()]);
         assert_eq!(fs::read(dst_cache.join("media/slot1/pic.jpg")).unwrap(), b"img1");
-        assert!(dst_data.join("accounts/slot1/kyus.db").is_file());
+        assert!(dst_data.join("accounts/slot1/project_alpha.db").is_file());
         assert_eq!(fs::read_to_string(dst_data.join(MARKER_FILE)).unwrap(), MARKER_VERSION);
 
         let _ = fs::remove_dir_all(&root);
@@ -1025,10 +1067,10 @@ mod tests {
             migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
                 .unwrap();
         assert!(report.copied_flat_session);
-        assert!(dst_data.join("kyus.db").is_file());
+        assert!(dst_data.join("project_alpha.db").is_file());
         assert_eq!(fs::read(dst_cache.join("media/files/a.bin")).unwrap(), b"payload");
 
-        let conn = rusqlite::Connection::open(dst_data.join("kyus.db")).unwrap();
+        let conn = rusqlite::Connection::open(dst_data.join("project_alpha.db")).unwrap();
         let migrated_media: String = conn
             .query_row("SELECT media_path FROM messages WHERE id = 10", [], |r| r.get(0))
             .unwrap();
@@ -1066,7 +1108,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rep2.migrated_slots, vec!["777".to_string()]);
-        assert!(dst2_data.join("accounts/777/kyus.db").is_file());
+        assert!(dst2_data.join("accounts/777/project_alpha.db").is_file());
         assert!(!dst2_data.join("accounts/777/oxigram.db").exists());
 
         let _ = fs::remove_dir_all(&root);
@@ -1117,7 +1159,7 @@ mod tests {
         assert_eq!(report.migrated_slots, vec!["live1".to_string()]);
         drop(live_conn);
 
-        let dst_db = dst_data.join("accounts/live1/kyus.db");
+        let dst_db = dst_data.join("accounts/live1/project_alpha.db");
         let check = rusqlite::Connection::open(&dst_db).unwrap();
         let migrated_media: String = check
             .query_row("SELECT media_path FROM messages WHERE id = 42", [], |r| {
@@ -1299,5 +1341,87 @@ mod tests {
             MARKER_VERSION
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrates_legacy_kyus_profile_to_project_alpha_app_id() {
+        let root = tmp_dir("kyus-to-project-alpha");
+        let cfg_root = root.join("cfg");
+        let data_root = root.join("data");
+        let cache_root = root.join("cache");
+
+        let kyus_cfg = cfg_root.join("app.kyus.desktop");
+        let kyus_data = data_root.join("app.kyus.desktop");
+        let kyus_cache = cache_root.join("app.kyus.desktop");
+        let dst_cfg = cfg_root.join("app.project-alpha.desktop");
+        let dst_data = data_root.join("app.project-alpha.desktop");
+        let dst_cache = cache_root.join("app.project-alpha.desktop");
+
+        fs::create_dir_all(&kyus_cfg).unwrap();
+        fs::create_dir_all(kyus_data.join("accounts/42")).unwrap();
+        fs::create_dir_all(kyus_cache.join("media/42")).unwrap();
+        fs::write(kyus_cache.join("media/42/pic.jpg"), b"img-bytes").unwrap();
+        let old_media = kyus_cache.join("media/42/pic.jpg").to_string_lossy().into_owned();
+        create_messages_db(&kyus_data.join("accounts/42/kyus.db"), &old_media);
+
+        let report = migrate_legacy_profile(&dst_cfg, &dst_data, &dst_cache).unwrap();
+        assert_eq!(report.migrated_slots, vec!["42"]);
+        let target_db = dst_data.join("accounts/42/project_alpha.db");
+        assert!(target_db.is_file());
+        let conn = rusqlite::Connection::open(&target_db).unwrap();
+        let rewritten: String = conn
+            .query_row("SELECT media_path FROM messages WHERE id = 10", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            rewritten,
+            dst_cache.join("media/42/pic.jpg").to_string_lossy()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kyus_conflict_never_falls_through_or_resurrects_oxigram() {
+        // (a) Conflict in newer `app.kyus.desktop` must propagate error, never fall through.
+        let root = tmp_dir("kyus-conflict-no-fallthrough");
+        let cfg_root = root.join("cfg");
+        let data_root = root.join("data");
+        let cache_root = root.join("cache");
+        let kyus_data = data_root.join("app.kyus.desktop");
+        let oxi_data = data_root.join("app.oxigram.desktop");
+        fs::create_dir_all(kyus_data.join("accounts/1")).unwrap();
+        fs::create_dir_all(oxi_data.join("accounts/1")).unwrap();
+        create_messages_db(&kyus_data.join("accounts/1/kyus.db"), "/k.jpg");
+        create_messages_db(&kyus_data.join("accounts/1/oxigram.db"), "/o.jpg");
+        create_messages_db(&oxi_data.join("accounts/1/oxigram.db"), "/stale.jpg");
+
+        let dst_cfg = cfg_root.join("app.project-alpha.desktop");
+        let dst_data = data_root.join("app.project-alpha.desktop");
+        let dst_cache = cache_root.join("app.project-alpha.desktop");
+        let err = migrate_legacy_profile(&dst_cfg, &dst_data, &dst_cache).unwrap_err();
+        assert_eq!(err.code, "MIGRATION_DB_CONFLICT");
+        assert!(!dst_data.join("accounts/1/project_alpha.db").exists());
+        let _ = fs::remove_dir_all(&root);
+
+        // (b) When `app.kyus.desktop` succeeds, deleted slot from older `oxigram` is NOT resurrected.
+        let root2 = tmp_dir("kyus-no-resurrect");
+        let cfg2 = root2.join("cfg");
+        let data2 = root2.join("data");
+        let cache2 = root2.join("cache");
+        fs::create_dir_all(data2.join("app.kyus.desktop/accounts/1")).unwrap();
+        fs::create_dir_all(data2.join("app.oxigram.desktop/accounts/1")).unwrap();
+        fs::create_dir_all(data2.join("app.oxigram.desktop/accounts/99")).unwrap();
+        create_messages_db(&data2.join("app.kyus.desktop/accounts/1/kyus.db"), "/k.jpg");
+        create_messages_db(&data2.join("app.oxigram.desktop/accounts/99/oxigram.db"), "/del.jpg");
+
+        let dst2_data = data2.join("app.project-alpha.desktop");
+        let rep = migrate_legacy_profile(
+            &cfg2.join("app.project-alpha.desktop"),
+            &dst2_data,
+            &cache2.join("app.project-alpha.desktop"),
+        )
+        .unwrap();
+        assert_eq!(rep.migrated_slots, vec!["1"]);
+        assert!(!dst2_data.join("accounts/99").exists(), "deleted slot 99 must not resurrect");
+        let _ = fs::remove_dir_all(&root2);
     }
 }

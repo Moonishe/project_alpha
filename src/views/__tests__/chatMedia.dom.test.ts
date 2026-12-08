@@ -4,7 +4,11 @@ vi.mock("@tauri-apps/api/core", async () => {
   const mock = await import("../../lib/test-setup/tauri");
   return mock.tauriCoreMock();
 });
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  revealItemInDir: vi.fn(async () => {}),
+}));
 
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { forgetMediaUrls } from "../../lib/ipc";
 import { toastState } from "../../lib/notify.svelte";
 import { settings } from "../../lib/settings.svelte";
@@ -231,7 +235,7 @@ it("keeps protected attachments readable while hiding export actions", async () 
 });
 
 it("reports the path returned by the save command when it uses a fallback folder", async () => {
-  stubCommand("save_file", () => "C:/Users/Test/Documents/Kyus/notes.txt");
+  stubCommand("save_file", () => "C:/Users/Test/Documents/project_alpha/notes.txt");
   mountChat({ cached: [makeMessage(192, { kind: "document", text: "", fileName: "notes.txt" })] });
   await settle();
   const menu = openContextMenu(query('.message[data-key="192"]')!);
@@ -239,7 +243,7 @@ it("reports the path returned by the save command when it uses a fallback folder
   expect(save).toBeDefined();
   runMenuAction(save!.label);
   await settle();
-  expect(toastState.text).toContain("C:/Users/Test/Documents/Kyus/notes.txt");
+  expect(toastState.text).toContain("C:/Users/Test/Documents/project_alpha/notes.txt");
 });
 
 describe("preserved media without dimensions opens from the UI (N-10)", () => {
@@ -380,18 +384,31 @@ describe("preserved media without dimensions opens from the UI (N-10)", () => {
     expect(audio?.getAttribute("src")).toBe("C:/kept/voice.ogg");
   });
 
-  it("still saves a regular unplayable document to Downloads", async () => {
-    stubCommand("save_file", () => "C:/Downloads/note.txt");
+  it("shows download, saving, and saved-folder states for a regular document", async () => {
+    const saved = deferredInvoke<string>("save_file");
     mountChat({
       slot: "111",
       cached: [makeMessage(1, { kind: "document", fileName: "note.txt", playable: false })],
     });
     await settle();
 
-    click('.message[data-key="1"] button.file-icon');
+    const action = '.message[data-key="1"] button.file-icon';
+    const button = () => query(action) as HTMLButtonElement | null;
+    expect(button()?.dataset.saveState).toBe("ready");
+    click(action);
     await settle();
+    expect(button()?.dataset.saveState).toBe("saving");
+    expect(button()?.getAttribute("aria-busy")).toBe("true");
+    expect(button()?.disabled).toBe(true);
 
+    saved.resolve("C:/Downloads/note.txt");
+    await settle();
+    expect(button()?.dataset.saveState).toBe("saved");
+    expect(button()?.getAttribute("aria-label")).toBe("Показать в папке");
+    click(action);
+    await settle();
     expect(callsOf("save_file")).toHaveLength(1);
+    expect(revealItemInDir).toHaveBeenCalledWith("C:/Downloads/note.txt");
     expect(callsOf("deleted_media_path")).toHaveLength(0);
   });
 

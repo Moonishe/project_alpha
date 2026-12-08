@@ -1083,7 +1083,7 @@ mod local_thumb_cache {
                 .unwrap()
                 .as_nanos();
             let dir = std::env::temp_dir().join(format!(
-                "kyus_local_thumbs_{label}_{}_{}",
+                "project_alpha_local_thumbs_{label}_{}_{}",
                 std::process::id(),
                 nanos
             ));
@@ -1213,7 +1213,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "kyus_media_picker_{label}_{}_{}",
+            "project_alpha_media_picker_{label}_{}_{}",
             std::process::id(),
             nanos
         ));

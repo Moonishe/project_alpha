@@ -1,5 +1,5 @@
 /**
- * kyus Liquid Glass 2.0 optical engine:
+ * project_alpha Liquid Glass 2.0 optical engine:
  * Physical Snell-law bevel refraction + iOS 27 measured resting-corner fold,
  * dual-kernel detail/tone scattering, RGB chromatic dispersion at the crisp rim,
  * analytical 3D specular/Fresnel/thickness rim maps, and continuous transparency.
@@ -39,9 +39,9 @@ type SurfaceMeta = {
   lastStateKey: string;
 };
 
-const DEFS_SVG_ID = "kyus-lg-defs";
+const DEFS_SVG_ID = "project-alpha-lg-defs";
 const SHAPE_STEP = 8;
-const MAX_CACHE_ENTRIES = 28;
+const MAX_CACHE_ENTRIES = 8;
 const MAX_BAKE_PIXELS = 240_000;
 const LIGHT_DIR = { x: -0.35, y: -0.94 } as const;
 
@@ -50,7 +50,8 @@ const DARK_OPACITY = [0, 0.416, 29, 0.439, 50, 0.451, 62, 0.51, 86, 0.655, 100, 
 
 const dispCache = new Map<string, BakedMap>();
 const rimCache = new Map<string, BakedRim>();
-const registry = new Map<HTMLElement, SurfaceMeta>();
+const registry = new WeakMap<HTMLElement, SurfaceMeta>();
+const surfaceRefs = new Map<SurfaceMeta, WeakRef<HTMLElement>>();
 
 let idCounter = 0;
 let sharedCanvas: HTMLCanvasElement | null = null;
@@ -310,8 +311,8 @@ export function supportsSvgBackdrop(): boolean {
   if (typeof CSS === "undefined" || typeof CSS.supports !== "function") return false;
   if (cachedCssRef === CSS) return cachedSvgSupport;
   if (
-    !CSS.supports("backdrop-filter", "url(#kyus-lg)") &&
-    !CSS.supports("-webkit-backdrop-filter", "url(#kyus-lg)")
+    !CSS.supports("backdrop-filter", "url(#project-alpha-lg)") &&
+    !CSS.supports("-webkit-backdrop-filter", "url(#project-alpha-lg)")
   ) {
     cachedCssRef = CSS;
     cachedSvgSupport = false;
@@ -743,6 +744,18 @@ function updateSurface(node: HTMLElement): void {
   }
 }
 
+function forEachSurface(visit: (node: HTMLElement, meta: SurfaceMeta) => void): void {
+  for (const [meta, ref] of surfaceRefs) {
+    const node = ref.deref();
+    if (!node) {
+      removeFilterElement(meta.id);
+      surfaceRefs.delete(meta);
+      continue;
+    }
+    visit(node, meta);
+  }
+}
+
 /** Svelte 5 action attaching GPU-composited Liquid Glass state and optical edge metadata. */
 export function liquidGlass(
   node: HTMLElement,
@@ -752,45 +765,51 @@ export function liquidGlass(
   if (existing) {
     clearSurfaceFilter(node, existing);
     registry.delete(node);
+    surfaceRefs.delete(existing);
   }
   const id = `ox-lg-f-${++idCounter}`;
   const meta: SurfaceMeta = { id, opts: { ...opts }, lastKey: "", lastRimKey: "", lastStateKey: "" };
   registry.set(node, meta);
+  surfaceRefs.set(meta, new WeakRef(node));
 
   updateSurface(node);
 
   return {
     update(next: GlassOptions = {}) {
+      if (registry.get(node) !== meta) return;
       meta.opts = { ...next };
       updateSurface(node);
     },
     destroy() {
+      surfaceRefs.delete(meta);
+      if (registry.get(node) !== meta) return;
       clearSurfaceFilter(node, meta);
       registry.delete(node);
     },
   };
 }
 
+/** Drops cached maps and shrinks the shared canvas without changing mounted surfaces. */
+export function trimGlassCaches(): void {
+  dispCache.clear();
+  rimCache.clear();
+  shrinkSharedCanvas();
+}
+
 /** Re-evaluates every mounted Liquid Glass surface (e.g. after theme/tier/eco/transparency changes). */
 export function refreshAllGlass(): void {
-  for (const node of registry.keys()) {
-    updateSurface(node);
-  }
+  forEachSurface(updateSurface);
 }
 
 /** Evicts cached displacement & rim maps, clears active states, and shrinks the shared canvas. */
 export function evictAllGlass(): void {
-  dispCache.clear();
-  rimCache.clear();
-  for (const [node, meta] of registry.entries()) {
-    clearSurfaceFilter(node, meta);
-  }
+  trimGlassCaches();
+  forEachSurface(clearSurfaceFilter);
   const defsSvg = typeof document !== "undefined" ? document.getElementById(DEFS_SVG_ID) : null;
   const defs = defsSvg?.querySelector("defs");
   if (defs) {
     while (defs.firstChild) defs.removeChild(defs.firstChild);
   }
-  shrinkSharedCanvas();
 }
 
 /** @internal Exposed for deterministic unit assertions on LRU size and canvas dimensions. */

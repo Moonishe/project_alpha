@@ -1,7 +1,7 @@
 const VISIT_LIMIT = 25;
 
 function recentChatsKey(slot: string): string {
-  return `kyus.recentChatVisits:${slot}`;
+  return `project_alpha.recentChatVisits:${slot}`;
 }
 
 export function loadRecentChatIds(slot: string): number[] {

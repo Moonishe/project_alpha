@@ -14,7 +14,7 @@ const INLINE_CALC_SOURCE = `
 // @id inline-calc
 // @name Калькулятор и конвертер
 // @version 1.0.0
-// @author kyus
+// @author project_alpha
 // @description Вычисляет выражения (= 2+2*5 или .calc (100+25)/5) и переводит единицы (km->mi, c->f, gb->mb, kg->lb).
 // @permissions ui, messages.send, storage
 
@@ -148,7 +148,7 @@ const TEXT_TOOLS_SOURCE = `
 // @id text-tools
 // @name Текстовые команды и каомодзи
 // @version 1.0.0
-// @author kyus
+// @author project_alpha
 // @description Команды .shrug, .lenny, .flip, .mock, .wide, .spoiler и копирование текста без разметки.
 // @permissions ui, messages.send, menus
 
@@ -203,7 +203,7 @@ const LEGACY_REGEX_FILTER_SOURCE = `
 // @id regex-filter
 // @name Regex-фильтр сообщений (AyuFilter)
 // @version 1.0.0
-// @author kyus
+// @author project_alpha
 // @description Скрывает сообщения по регулярным выражениям (по одному на строку) с возможностью раскрытия.
 // @permissions ui, messages.read, filters, render, storage
 
@@ -263,7 +263,7 @@ const REGEX_FILTER_SOURCE = `
 // @id regex-filter
 // @name Regex-фильтр сообщений (AyuFilter)
 // @version 1.1.0
-// @author kyus
+// @author project_alpha
 // @description Скрывает сообщения по регулярным выражениям (по одному на строку) с возможностью раскрытия.
 // @permissions ui, messages.read, filters, render, storage
 // Сопоставление выполняется встроенным воркером AyuFilter.
@@ -278,7 +278,7 @@ const MSG_STATS_SOURCE = `
 // @id msg-stats
 // @name Статистика сообщения
 // @version 1.0.0
-// @author kyus
+// @author project_alpha
 // @description Показывает количество символов, слов, строк, UTF-16 единиц и ссылок через контекстное меню.
 // @permissions ui, messages.read, menus
 
@@ -315,7 +315,7 @@ export const BUILTIN_PLUGINS: readonly BuiltinPluginDef[] = [
     id: "inline-calc",
     name: "Калькулятор и конвертер",
     version: "1.0.0",
-    author: "kyus",
+    author: "project_alpha",
     description: "Вычисляет выражения (= 2+2*5 или .calc) и переводит единицы (km->mi, c->f, gb->mb, kg->lb).",
     permissions: ["ui", "messages.send", "storage"],
     source: INLINE_CALC_SOURCE,
@@ -324,7 +324,7 @@ export const BUILTIN_PLUGINS: readonly BuiltinPluginDef[] = [
     id: "text-tools",
     name: "Текстовые команды и каомодзи",
     version: "1.0.0",
-    author: "kyus",
+    author: "project_alpha",
     description: "Команды .shrug, .lenny, .flip, .mock, .wide, .spoiler и пункт меню очистки текста.",
     permissions: ["ui", "messages.send", "menus"],
     source: TEXT_TOOLS_SOURCE,
@@ -333,7 +333,7 @@ export const BUILTIN_PLUGINS: readonly BuiltinPluginDef[] = [
     id: "regex-filter",
     name: "Regex-фильтр сообщений (AyuFilter)",
     version: "1.1.0",
-    author: "kyus",
+    author: "project_alpha",
     description: "Локально скрывает сообщения по RegEx-правилам с кнопкой раскрытия.",
     permissions: ["ui", "messages.read", "filters", "render", "storage"],
     source: REGEX_FILTER_SOURCE,
@@ -342,7 +342,7 @@ export const BUILTIN_PLUGINS: readonly BuiltinPluginDef[] = [
     id: "msg-stats",
     name: "Статистика сообщения",
     version: "1.0.0",
-    author: "kyus",
+    author: "project_alpha",
     description: "Подсчёт символов, UTF-16 единиц, слов, строк и ссылок через меню сообщения.",
     permissions: ["ui", "messages.read", "menus"],
     source: MSG_STATS_SOURCE,

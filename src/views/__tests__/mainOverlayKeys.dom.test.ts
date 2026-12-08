@@ -149,7 +149,7 @@ describe("modal overlays own the keyboard", () => {
   });
 
   it("Escape with the compact search open closes the search, not the chat", async () => {
-    localStorage.setItem("kyus.sidebarWidth", "76");
+    localStorage.setItem("project_alpha.sidebarWidth", "76");
     mountMain();
     await settle();
     await openChat("Alice");
@@ -168,7 +168,7 @@ describe("modal overlays own the keyboard", () => {
   });
 
   it("Escape closes the compact search even when focus left its input", async () => {
-    localStorage.setItem("kyus.sidebarWidth", "76");
+    localStorage.setItem("project_alpha.sidebarWidth", "76");
     mountMain();
     await settle();
     await openChat("Alice");

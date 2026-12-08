@@ -39,7 +39,7 @@
   import { estimateAccountRegistration, extractPeerIdPair } from "../lib/accountAge";
   import Avatar from "../lib/Avatar.svelte";
   import ClientBadges from "../lib/ClientBadges.svelte";
-  import Icon from "../lib/Icon.svelte";
+  import Icon, { type IconName } from "../lib/Icon.svelte";
   import Progress from "../lib/Progress.svelte";
   import MessageImage from "../lib/MessageImage.svelte";
   import { createPillSpring, squish } from "../lib/liquidGlass";
@@ -49,9 +49,11 @@
   import RestrictionsPanel from "../lib/RestrictionsPanel.svelte";
   import WelcomeTemplatesPanel from "../lib/WelcomeTemplatesPanel.svelte";
   import SignedGiftModal from "../lib/SignedGiftModal.svelte";
+  import QrProfileModal from "../lib/QrProfileModal.svelte";
   import { blockedPeersFor, blockedPeersReady, refreshBlockedPeers, setPeerBlocked } from "../lib/moderation.svelte";
 
   const AVATAR_TINTS = ["#e17076", "#7bc862", "#e5ca77", "#65aadd", "#a695e7", "#ee7aae", "#6ec9cb"];
+  let qrModalOpen = $state(false);
 
   let {
     peerId,
@@ -93,6 +95,9 @@
     audio: "Музыка",
   };
   const TAB_ORDER: SharedKind[] = ["media", "file", "link", "voice", "audio"];
+  const TAB_ICONS = {
+    media: "image", file: "file", link: "link", voice: "voice-wave", audio: "music",
+  } as const satisfies Record<SharedKind, IconName>;
   const MONTHS = [
     "января", "февраля", "марта", "апреля", "мая", "июня",
     "июля", "августа", "сентября", "октября", "ноября", "декабря",
@@ -313,6 +318,7 @@
     membersError = "";
     technicalOpen = false;
     signedGiftOpen = false;
+    qrModalOpen = false;
     copied = false;
     if (copiedTimer) {
       clearTimeout(copiedTimer);
@@ -1048,7 +1054,7 @@
       <div class="profile-name">
         <h2>{title}</h2>
         {#if info.kind === "user" || info.kind === "saved"}
-          <ClientBadges peerId={info.id} localKyus={profile || info.kind === "saved"} />
+          <ClientBadges peerId={info.id} localProjectAlpha={profile || info.kind === "saved"} />
         {/if}
         {#if heroRawId}
           <button
@@ -1057,7 +1063,7 @@
             title="Нажмите, чтобы скопировать ID"
             aria-label={`Скопировать ID ${heroRawId}`}
             onclick={() => void copyInfoValue(heroRawId, "heroId")}
-          >{heroRawId}{copiedField === "heroId" ? " ✓" : ""}</button>
+          >{heroRawId}<Icon name={copiedField === "heroId" ? "check-circle" : "copy"} size={13} tone="solid" /></button>
         {/if}
       </div>
       <p class="dim">{subtitle}</p>
@@ -1094,44 +1100,60 @@
 
     {@const canDiscuss = info.kind === "channel" && info.linkedDiscussion && onopenchat}
     {@const canSendGift = Boolean(accountSlot) && !profile && info.kind === "user" && !info.technical?.flags.includes("bot")}
-    {#if canMute || (isGroupLike && shareLink) || canDiscuss || canSendGift}
+    {@const hasQuickActions = (isGroupLike && shareLink) || canDiscuss || canSendGift || (canBlock && (blockReady || blockError))}
+    {#if canMute}
+      <div class="mute-card">
+        <button
+          type="button"
+          class="mute-switch-row"
+          role="switch"
+          aria-checked={!info.muted}
+          use:squish={{ scale: 0.98 }}
+          onclick={toggleMute}
+          disabled={muteBusy}
+          aria-busy={muteBusy}
+        >
+          <span class="ico" class:muted-off={info.muted} aria-hidden="true">
+            <Icon name={info.muted ? "bell-off" : "bell"} size={18} />
+          </span>
+          <span class="mute-switch-copy">
+            <span class="mute-switch-title">Уведомления: <span class="mute-switch-sub">{info.muted ? "Выкл." : "Вкл."}</span></span>
+          </span>
+          <span class="mute-pill-track" class:on={!info.muted} aria-hidden="true">
+            <span class="mute-pill-thumb"></span>
+          </span>
+        </button>
+      </div>
+      {#if muteError}<p class="error small" role="alert">{muteError}</p>{/if}
+    {/if}
+    {#if hasQuickActions}
       <div class="actions">
-        {#if canMute}
-          <button class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={toggleMute} disabled={muteBusy} aria-busy={muteBusy}>
-            {#if info.muted}
-              <Icon name="mute" size={20} />
-            {:else}
-              <Icon name="unmute" size={20} />
-            {/if}
-            <span>Уведомления: {info.muted ? "Выкл." : "Вкл."}</span>
-          </button>
-        {/if}
         {#if isGroupLike && shareLink}
-          <button class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={copyLink}>
-            <Icon name="link" size={20} />
+          <button type="button" class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={copyLink}>
+            <Icon name={copied ? "check-circle" : "link"} size={18} />
             <span>{copied ? "Скопировано" : "Ссылка"}</span>
           </button>
         {/if}
         {#if canDiscuss}
           <button type="button" class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={openDiscussion}>
-            <Icon name="chat" size={20} />
+            <Icon name="chat" size={18} />
             <span>Обсуждение</span>
           </button>
         {/if}
         {#if canSendGift}
           <button type="button" class="tile" onclick={() => (signedGiftOpen = true)}>
-            <Icon name="gift" size={20} />
+            <Icon name="gift" size={18} />
             <span>Подписанный подарок</span>
           </button>
         {/if}
         {#if canBlock && (blockReady || blockError)}
+          {@const blockIcon = !blockReady ? "refresh" : blocked ? "user" : "ban"}
           <button type="button" class="tile" onclick={() => void toggleBlocked()} disabled={blockBusy} aria-busy={blockBusy}>
-            <Icon name="shield" size={20} />
+            <Icon name={blockBusy ? "loading-ring" : blockIcon} size={18} />
             <span>{!blockReady ? "Проверить блокировку" : blocked ? "Разблокировать" : "Заблокировать"}</span>
           </button>
         {/if}
       </div>
-      {#if muteError}<p class="error small" role="alert">{muteError}</p>{/if}
       {#if blockError}<p class="error small" role="alert">{blockError}</p>{/if}
     {/if}
 
@@ -1166,7 +1188,7 @@
           <div class="row">
             <span class="ico"><Icon name="at" size={18} /></span>
             <div>
-              <dd>
+              <dd class="username-dd">
                 <button
                   type="button"
                   class="link"
@@ -1177,6 +1199,17 @@
                     })}
                 >
                   @{info.username}
+                </button>
+                <button
+                  type="button"
+                  class="qr-inline-btn"
+                  title="QR-код профиля"
+                  aria-label="Показать QR-код профиля"
+                  onclick={() => (qrModalOpen = true)}
+                  use:squish
+                >
+                  <Icon name="command" size={14} />
+                  QR
                 </button>
               </dd>
               <dt>{isGroupLike ? "Ссылка" : "Имя пользователя"}</dt>
@@ -1191,7 +1224,7 @@
         {/if}
         {#if info.about}
           <div class="row">
-            <span class="ico"><Icon name="info-circle" size={18} /></span>
+            <span class="ico"><Icon name="info" size={18} /></span>
             <div><dd class="about">{stripZalgo(info.about)}</dd><dt>{isGroupLike ? "Описание" : "О себе"}</dt></div>
           </div>
         {/if}
@@ -1264,16 +1297,16 @@
             <dd class="id-chips">
               <button
                 type="button"
-                class="link"
+                class="link copy-field"
                 onclick={() => void copyInfoValue(rawId, "id")}
-              >{rawId}{copiedField === "id" ? " ✓" : ""}</button>
+              >{rawId}<Icon name={copiedField === "id" ? "check-circle" : "copy"} size={13} tone="solid" /></button>
               {#if idPair.botApiId}
                 <button
                   type="button"
-                  class="link"
+                  class="link copy-field"
                   title="Bot API ID"
                   onclick={() => void copyInfoValue(idPair.botApiId!, "botId")}
-                >{idPair.botApiId}{copiedField === "botId" ? " ✓" : ""}</button>
+                >{idPair.botApiId}<Icon name={copiedField === "botId" ? "check-circle" : "copy"} size={13} tone="solid" /></button>
               {/if}
             </dd>
             <dt>{idPair.botApiId ? "Telegram ID / Bot API ID" : "Telegram ID"}</dt>
@@ -1287,13 +1320,13 @@
         {/if}
         {#each pluginProfileRows as row, idx (`${row.label}:${idx}`)}
           <div class="row">
-            <span class="ico"><Icon name="command" size={18} /></span>
+            <span class="ico"><Icon name="puzzle" size={18} /></span>
             <div>
               <dd>
                 {#if row.copyValue}
                   <button
                     type="button"
-                    class="link"
+                    class="link copy-field"
                     onclick={async () => {
                       const gen = generation;
                       const targetPeer = peerId;
@@ -1310,7 +1343,7 @@
                       }
                       await copyInfoValue(row.copyValue!, `plugin-${idx}`);
                     }}
-                  >{row.value}{copiedField === `plugin-${idx}` ? " ✓" : ""}</button>
+                  ><span>{row.value}</span><Icon name={copiedField === `plugin-${idx}` ? "check-circle" : "copy"} size={13} tone="solid" /></button>
                 {:else}
                   {row.value}
                 {/if}
@@ -1420,6 +1453,7 @@
               scrollTabIntoView(event.currentTarget);
             }}
           >
+            <Icon name={TAB_ICONS[tab.kind]} size={15} tone="solid" />
             {tab.label} <span class="count">{formatCount(tab.count)}</span>
           </button>
         {/each}
@@ -1623,6 +1657,14 @@
   </div>
 {/if}
 
+{#if qrModalOpen && info?.username}
+  <QrProfileModal
+    username={info.username}
+    displayTitle={info.title}
+    onclose={() => (qrModalOpen = false)}
+  />
+{/if}
+
 <style>
   .backdrop {
     position: absolute;
@@ -1633,6 +1675,7 @@
   }
 
   .panel {
+    --info-gutter: 12px;
     position: absolute;
     inset: 0 0 0 auto;
     z-index: var(--z-panel, 25);
@@ -1680,14 +1723,6 @@
     -webkit-backdrop-filter: none;
   }
 
-  @media (prefers-reduced-transparency: reduce) {
-    .panel:not(.docked) {
-      background: var(--glass-panel-solid);
-      backdrop-filter: none;
-      -webkit-backdrop-filter: none;
-    }
-  }
-
   .panel.docked {
     position: static;
     width: 100%;
@@ -1730,14 +1765,6 @@
     -webkit-backdrop-filter: none;
   }
 
-  @media (prefers-reduced-transparency: reduce) {
-    header {
-      background: var(--glass-panel-solid, var(--bg-raised));
-      backdrop-filter: none;
-      -webkit-backdrop-filter: none;
-    }
-  }
-
   header .sheet-close-btn {
     margin-left: auto;
   }
@@ -1749,7 +1776,7 @@
     gap: 4px;
     min-width: 0;
     overflow: hidden;
-    margin: 4px 12px 10px;
+    margin: 4px var(--info-gutter) 10px;
     padding: 14px 12px 16px;
     border-radius: var(--radius-card, 22px);
     background:
@@ -1790,6 +1817,22 @@
     gap: 6px;
     max-width: 100%;
     margin-top: 10px;
+  }
+
+  .hero-id-pill,
+  .copy-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .copy-field {
+    max-width: 100%;
+  }
+
+  .copy-field > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .hero-id-pill {
@@ -1847,7 +1890,7 @@
   }
 
   .error.small {
-    padding: 4px 16px 8px;
+    padding: 4px var(--info-gutter) 8px;
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
@@ -1877,21 +1920,112 @@
     text-align: center;
   }
 
-  .actions {
+  .mute-card {
+    margin: 0 var(--info-gutter) 10px;
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid var(--contour-edge);
+    background: var(--bg-input);
+    overflow: hidden;
+  }
+
+  .mute-switch-row {
+    width: 100%;
     display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
+    align-items: center;
+    gap: 14px;
+    padding: 9px 16px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 140ms ease;
+  }
+
+  .mute-switch-row:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .mute-switch-row:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  .mute-switch-row .ico {
+    color: var(--accent);
+  }
+
+  .mute-switch-row .ico.muted-off {
+    color: var(--text-dim);
+  }
+
+  .mute-switch-copy {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .mute-switch-title {
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .mute-switch-sub {
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+  }
+
+  .mute-pill-track {
+    position: relative;
+    flex: none;
+    width: 36px;
+    height: 20px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--text) 16%, transparent);
+    border: 1px solid var(--contour-edge);
+    transition: background-color 160ms ease, border-color 160ms ease;
+  }
+
+  .mute-pill-track.on {
+    background: var(--accent);
+    border-color: transparent;
+  }
+
+  .mute-pill-thumb {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 3px rgb(0 0 0 / 28%);
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .mute-pill-track.on .mute-pill-thumb {
+    transform: translateX(16px);
+  }
+
+  .actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--space-2);
-    padding: 0 var(--space-4) var(--space-4);
+    padding: 0 var(--info-gutter) 12px;
   }
 
   .tile {
-    flex: 1 1 110px;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 6px;
-    padding: 10px var(--space-2);
+    justify-content: center;
+    gap: 5px;
+    min-width: 0;
+    padding: 9px var(--space-2);
     border-radius: var(--radius-control, 12px);
     border: 1px solid var(--field-border);
     background: var(--field-bg);
@@ -1900,6 +2034,10 @@
     font-size: var(--fs-xs);
     font-weight: 500;
     transition: background 150ms ease, border-color 150ms ease;
+  }
+
+  .tile:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
   }
 
   .tile:hover {
@@ -1913,7 +2051,7 @@
   }
 
   .card {
-    margin: 0 16px 12px;
+    margin: 0 var(--info-gutter) 12px;
     padding: 4px 0;
     border-radius: var(--radius-control, 12px);
     border: 1px solid var(--contour-edge);
@@ -1927,8 +2065,25 @@
   }
 
   .panel.accent-bg .card,
+  .panel.accent-bg .mute-card,
   .panel.accent-bg .tile {
     background: color-mix(in srgb, var(--profile-tint, var(--accent)) 7%, var(--bg-input));
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .panel:not(.docked),
+    .panel.accent-bg {
+      background: var(--glass-panel-solid);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
+
+    header,
+    :global(:root[data-theme="light"]) header {
+      background: var(--glass-panel-solid, var(--bg-raised));
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
   }
 
   .row {
@@ -2038,7 +2193,7 @@
     align-items: center;
     gap: 14px;
     width: 100%;
-    padding: 10px 0;
+    padding: 10px 16px;
     background: none;
     border: none;
     color: inherit;
@@ -2049,16 +2204,18 @@
 
   .members-title {
     flex: 1;
+    min-width: 0;
     font-weight: 500;
   }
 
   .members-chev {
+    flex: none;
     color: var(--accent);
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .members-body {
-    padding: 4px 0 8px 32px;
+    padding: 4px 16px 8px 62px;
   }
 
   .members-list {
@@ -2079,7 +2236,7 @@
     justify-content: space-between;
     gap: 8px;
     width: 100%;
-    padding: 5px 8px;
+    padding: 5px 0;
     border-radius: 8px;
     border: none;
     background: transparent;
@@ -2094,13 +2251,20 @@
   }
 
   .member-name {
+    flex: 1;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .member-handle {
-    flex: none;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 45%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     color: var(--text-dim);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
@@ -2153,6 +2317,9 @@
     position: relative;
     z-index: 1;
     flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     padding: 7px 12px;
     border-radius: var(--radius-pill, 9999px);
     background: transparent;
@@ -2173,7 +2340,7 @@
     display: grid;
     grid-template-columns: repeat(3, 1fr);
     gap: 4px;
-    padding: 12px;
+    padding: var(--info-gutter);
   }
 
   .cell {
@@ -2308,7 +2475,7 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    margin: 0 16px 12px;
+    margin: 0 var(--info-gutter) 12px;
   }
 
   .warning-badge {
@@ -2434,6 +2601,20 @@
     color: var(--danger-text);
   }
 
+  :global(:root[data-reduced-motion="true"]) .backdrop,
+  :global(:root[data-reduced-motion="true"]) .panel:not(.docked),
+  :global(:root[data-reduced-motion="true"]) .hero-avatar-bloom {
+    animation: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .retry,
+  :global(:root[data-reduced-motion="true"]) .tile,
+  :global(:root[data-reduced-motion="true"]) .ico,
+  :global(:root[data-reduced-motion="true"]) .hero-id-pill,
+  :global(:root[data-reduced-motion="true"]) .phone-toggle-btn {
+    transition: none;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .backdrop,
     .panel:not(.docked),
@@ -2443,8 +2624,54 @@
 
     .retry,
     .tile,
-    .ico {
+    .ico,
+    .hero-id-pill,
+    .phone-toggle-btn {
       transition: none;
     }
+  }
+
+  :global(:root[data-reduced-motion="true"]) .retry,
+  :global(:root[data-reduced-motion="true"]) .tile,
+  :global(:root[data-reduced-motion="true"]) .ico,
+  :global(:root[data-reduced-motion="true"]) .hero-id-pill,
+  :global(:root[data-reduced-motion="true"]) .phone-toggle-btn,
+  :global(:root[data-reduced-motion="true"]) .mute-switch-row,
+  :global(:root[data-reduced-motion="true"]) .mute-pill-track,
+  :global(:root[data-reduced-motion="true"]) .mute-pill-thumb {
+    transition: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .panel:not(.docked),
+  :global(:root[data-reduced-motion="true"]) .hero-avatar-bloom {
+    animation: none;
+  }
+
+  .username-dd {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .qr-inline-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 22px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--contour-edge, rgba(255, 255, 255, 0.14));
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent);
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .qr-inline-btn:hover {
+    background: color-mix(in srgb, var(--accent) 24%, transparent);
+    border-color: var(--accent);
   }
 </style>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
   import type { Entity } from "./ipc";
   import type { LinkOpenRequest } from "./linkGuard";
   import { tokenizeCodeBlock } from "./codeHighlight";
@@ -143,8 +144,8 @@
     else if (link.kind === "phone") void navigator.clipboard?.writeText?.(link.value).catch(() => {});
     else {
       // Recognize strictly validated internal settings deeplinks before the
-      // external-scheme filter so `kyus://settings/<tab>` opens internally
-      // without ever whitelisting arbitrary `kyus:` URIs for the OS opener.
+      // external-scheme filter so `project-alpha://settings/<tab>` (and legacy `kyus://`) opens internally
+      // without ever whitelisting arbitrary custom-scheme URIs for the OS opener.
       if (parseSettingsDeeplink(link.value) !== null) {
         onlink({ href: link.value.trim(), label: link.label });
         return;
@@ -218,9 +219,7 @@
           void navigator.clipboard?.writeText?.(piece.text).catch(() => {});
         }}
       >
-        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-          <path d="M8 8h11v12H8zM5 16V4h11" />
-        </svg>
+        <Icon name="copy" size={13} tone="solid" />
       </button>
       {#each tokenizeCodeBlock(outText) as tok, idx (idx)}{#if tok.kind === "plain"}{tok.text}{:else}<span class="tok-{tok.kind}">{tok.text}</span>{/if}{/each}
     </span>

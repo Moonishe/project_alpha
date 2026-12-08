@@ -1,3 +1,5 @@
+import { readMigratedStorage } from "./storageMigration";
+
 export type AutoLockMinutes = 0 | 1 | 5 | 15 | 60;
 
 export type PasscodeState = {
@@ -15,7 +17,8 @@ type StoredPasscode = {
   autoLockMinutes: AutoLockMinutes;
 };
 
-const STORAGE_KEY = "kyus.passcode.v1";
+const STORAGE_KEY = "project_alpha.passcode.v1";
+const LEGACY_STORAGE_KEY = "kyus.passcode.v1";
 const PBKDF2_ITERS = 100_000;
 
 function toHex(bytes: Uint8Array): string {
@@ -78,29 +81,36 @@ type StoredReadResult =
 function readStoredResult(): StoredReadResult {
   try {
     if (typeof localStorage === "undefined") return { kind: "missing" };
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = readMigratedStorage(STORAGE_KEY, LEGACY_STORAGE_KEY);
     if (raw === null) return { kind: "missing" };
     if (!raw.trim()) return { kind: "corrupt" };
     const parsed = JSON.parse(raw) as Partial<StoredPasscode>;
+    const isEvenHex = (value: string) =>
+      value.length >= 2 && value.length % 2 === 0 && /^[0-9a-f]+$/i.test(value);
     if (
       !parsed ||
       typeof parsed !== "object" ||
       parsed.version !== 1 ||
       typeof parsed.saltHex !== "string" ||
       typeof parsed.pinHashHex !== "string" ||
-      !parsed.saltHex ||
-      !parsed.pinHashHex
+      !isEvenHex(parsed.saltHex) ||
+      !isEvenHex(parsed.pinHashHex)
     ) {
       return { kind: "corrupt" };
     }
+    const validPanic =
+      typeof parsed.panicSaltHex === "string" &&
+      typeof parsed.panicHashHex === "string" &&
+      isEvenHex(parsed.panicSaltHex) &&
+      isEvenHex(parsed.panicHashHex);
     return {
       kind: "ok",
       value: {
         version: 1,
         saltHex: parsed.saltHex,
         pinHashHex: parsed.pinHashHex,
-        panicSaltHex: typeof parsed.panicSaltHex === "string" ? parsed.panicSaltHex : null,
-        panicHashHex: typeof parsed.panicHashHex === "string" ? parsed.panicHashHex : null,
+        panicSaltHex: validPanic ? parsed.panicSaltHex! : null,
+        panicHashHex: validPanic ? parsed.panicHashHex! : null,
         autoLockMinutes: normalizeAutoLock(parsed.autoLockMinutes),
       },
     };
@@ -114,7 +124,189 @@ function readStored(): StoredPasscode | null {
   return res.kind === "ok" ? res.value : null;
 }
 
+export type DetailedPasscodeVerify = {
+  outcome: "ok" | "panic" | "wrong" | "cooldown";
+  failedAttempts: number;
+  cooldownRemainingSec: number;
+};
+
+let backendStatusCache: {
+  enabled: boolean;
+  hasPanicCode: boolean;
+  autoLockMinutes: AutoLockMinutes;
+  cooldownRemainingSec: number;
+  failedAttempts: number;
+  corrupt: boolean;
+} | null = null;
+
+function hasTauriBackend(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function cacheBackendStatus(st: {
+  enabled: boolean;
+  hasPanicCode: boolean;
+  autoLockMinutes: number;
+  failedAttempts: number;
+  cooldownRemainingSec: number;
+  corrupt: boolean;
+}): PasscodeState {
+  const autoLockMinutes = normalizeAutoLock(st.autoLockMinutes);
+  backendStatusCache = {
+    enabled: st.enabled,
+    hasPanicCode: st.hasPanicCode,
+    autoLockMinutes,
+    failedAttempts: st.failedAttempts,
+    cooldownRemainingSec: st.cooldownRemainingSec,
+    corrupt: st.corrupt,
+  };
+  return {
+    enabled: st.enabled || st.corrupt,
+    hasPanicCode: st.hasPanicCode,
+    autoLockMinutes,
+  };
+}
+
+/**
+ * Hydrates Rust-backed passcode status and performs one-time transparent migration
+ * of any legacy `localStorage` PBKDF2 record into `app-passcode.json` + anti-strip marker.
+ */
+export async function syncPasscodeWithBackend(): Promise<
+  PasscodeState & {
+    cooldownRemainingSec: number;
+    failedAttempts: number;
+    corrupt: boolean;
+    unavailable?: boolean;
+  }
+> {
+  if (!hasTauriBackend()) {
+    const local = getPasscodeState();
+    return { ...local, cooldownRemainingSec: 0, failedAttempts: 0, corrupt: false };
+  }
+  try {
+    const { api } = await import("./ipc");
+    let st = await api.appPasscodeStatus();
+    if (!st.enabled && !st.corrupt) {
+      const legacy = readStoredResult();
+      if (legacy.kind === "corrupt") {
+        // Fail closed: tampered/corrupt legacy localStorage passcode must never
+        // degrade into `enabled: false` when the Rust store is still unprovisioned.
+        const lockedCorrupt = {
+          enabled: true,
+          hasPanicCode: false,
+          autoLockMinutes: 0,
+          failedAttempts: 0,
+          cooldownRemainingSec: 0,
+          corrupt: true,
+        };
+        const base = cacheBackendStatus(lockedCorrupt);
+        return {
+          ...base,
+          cooldownRemainingSec: 0,
+          failedAttempts: 0,
+          corrupt: true,
+        };
+      }
+      if (legacy.kind === "ok") {
+        st = await api.appPasscodeMigrate({
+          saltHex: legacy.value.saltHex,
+          pinHashHex: legacy.value.pinHashHex,
+          panicSaltHex: legacy.value.panicSaltHex,
+          panicHashHex: legacy.value.panicHashHex,
+          autoLockMinutes: legacy.value.autoLockMinutes,
+        });
+        try {
+          localStorage.removeItem(STORAGE_KEY);
+          localStorage.removeItem(LEGACY_STORAGE_KEY);
+        } catch {
+          // Best-effort scrub after confirmed Rust migration.
+        }
+      }
+    }
+    const base = cacheBackendStatus(st);
+    return {
+      ...base,
+      cooldownRemainingSec: st.cooldownRemainingSec,
+      failedAttempts: st.failedAttempts,
+      corrupt: st.corrupt,
+    };
+  } catch {
+    if (backendStatusCache) {
+      return {
+        enabled: backendStatusCache.enabled || backendStatusCache.corrupt,
+        hasPanicCode: backendStatusCache.hasPanicCode,
+        autoLockMinutes: backendStatusCache.autoLockMinutes,
+        cooldownRemainingSec: backendStatusCache.cooldownRemainingSec,
+        failedAttempts: backendStatusCache.failedAttempts,
+        corrupt: backendStatusCache.corrupt,
+        unavailable: true,
+      };
+    }
+    // Cold-start IPC failure in Tauri runtime MUST fail closed: localStorage is
+    // scrubbed after migration, so reading it would falsely return enabled=false.
+    return {
+      enabled: true,
+      hasPanicCode: false,
+      autoLockMinutes: 0,
+      cooldownRemainingSec: 0,
+      failedAttempts: 0,
+      corrupt: true,
+      unavailable: true,
+    };
+  }
+}
+
+/** Re-locks the Rust backend passcode store when the lock screen activates. */
+export async function lockPasscodeBackend(): Promise<void> {
+  if (!hasTauriBackend()) return;
+  try {
+    const { api } = await import("./ipc");
+    await api.appPasscodeLock();
+  } catch {
+    // Best-effort backend relock.
+  }
+}
+
+/** Resets cached backend status (for deterministic unit tests only). */
+export function _resetPasscodeBackendCacheForTest(): void {
+  backendStatusCache = null;
+}
+
+export async function verifyPasscodeDetailed(input: string): Promise<DetailedPasscodeVerify> {
+  if (hasTauriBackend()) {
+    try {
+      const { api } = await import("./ipc");
+      const res = await api.appPasscodeVerify(input);
+      if (backendStatusCache) {
+        backendStatusCache = {
+          ...backendStatusCache,
+          failedAttempts: res.failedAttempts,
+          cooldownRemainingSec: res.cooldownRemainingSec,
+        };
+      }
+      return res;
+    } catch {
+      // Fail closed in Tauri runtime: localStorage is scrubbed after migration,
+      // so falling through to local verify would return "ok" on missing storage.
+      return {
+        outcome: "wrong",
+        failedAttempts: backendStatusCache?.failedAttempts ?? 0,
+        cooldownRemainingSec: backendStatusCache?.cooldownRemainingSec ?? 0,
+      };
+    }
+  }
+  const outcome = await verifyPasscode(input);
+  return { outcome, failedAttempts: 0, cooldownRemainingSec: 0 };
+}
+
 export function getPasscodeState(): PasscodeState {
+  if (backendStatusCache) {
+    return {
+      enabled: backendStatusCache.enabled || backendStatusCache.corrupt,
+      hasPanicCode: backendStatusCache.hasPanicCode,
+      autoLockMinutes: backendStatusCache.autoLockMinutes,
+    };
+  }
   const res = readStoredResult();
   if (res.kind === "missing") {
     return { enabled: false, hasPanicCode: false, autoLockMinutes: 0 };
@@ -194,6 +386,32 @@ export async function setPasscode(
     panicHashHex = null;
   }
 
+  if (hasTauriBackend()) {
+    const { api } = await import("./ipc");
+    const st = await api.appPasscodeSet(
+      cleanPin,
+      normalizeAutoLock(autoLockMinutes),
+      panicPin !== undefined ? (panicPin?.trim() || "") : options?.keepExistingPanic ? undefined : "",
+    );
+    if (myClearEpoch !== passcodeClearEpoch) {
+      // A concurrent clearPasscode() ran while appPasscodeSet was in flight: do not
+      // resurrect backend cache as enabled, and re-clear backend best-effort.
+      void api.appPasscodeClear().catch(() => {});
+      throw new Error("Код-пароль был сброшен во время сохранения");
+    }
+    if (mySetEpoch !== passcodeSetEpoch) {
+      throw new Error("Код-пароль был изменён во время сохранения, повторите попытку");
+    }
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.removeItem(STORAGE_KEY);
+        localStorage.removeItem(LEGACY_STORAGE_KEY);
+      }
+    } catch {
+      // Best-effort scrub once Rust store owns the passcode.
+    }
+    return cacheBackendStatus(st);
+  }
   const payload: StoredPasscode = {
     version: 1,
     saltHex,
@@ -202,14 +420,27 @@ export async function setPasscode(
     panicHashHex,
     autoLockMinutes: normalizeAutoLock(autoLockMinutes),
   };
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    throw new Error("Не удалось сохранить код-пароль: хранилище недоступно");
+  }
   return getPasscodeState();
 }
 
 export function setPasscodeAutoLock(minutes: AutoLockMinutes): PasscodeState {
+  const norm = normalizeAutoLock(minutes);
+  if (hasTauriBackend() && backendStatusCache) {
+    backendStatusCache = { ...backendStatusCache, autoLockMinutes: norm };
+    void import("./ipc")
+      .then(({ api }) => api.appPasscodeSetAutolock(norm))
+      .then((st) => cacheBackendStatus(st))
+      .catch(() => {});
+    return getPasscodeState();
+  }
   const stored = readStored();
   if (!stored) return { enabled: false, hasPanicCode: false, autoLockMinutes: 0 };
-  stored.autoLockMinutes = normalizeAutoLock(minutes);
+  stored.autoLockMinutes = norm;
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
@@ -222,9 +453,24 @@ export function setPasscodeAutoLock(minutes: AutoLockMinutes): PasscodeState {
 
 export function clearPasscode(): PasscodeState {
   passcodeClearEpoch += 1;
+  if (hasTauriBackend()) {
+    backendStatusCache = {
+      enabled: false,
+      hasPanicCode: false,
+      autoLockMinutes: 0,
+      failedAttempts: 0,
+      cooldownRemainingSec: 0,
+      corrupt: false,
+    };
+    void import("./ipc")
+      .then(({ api }) => api.appPasscodeClear())
+      .then((st) => cacheBackendStatus(st))
+      .catch(() => {});
+  }
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
     }
   } catch {
     // Ignore storage removal errors in restricted environments.
@@ -234,6 +480,14 @@ export function clearPasscode(): PasscodeState {
 
 export function clearPanicCode(): PasscodeState {
   panicClearEpoch += 1;
+  if (hasTauriBackend() && backendStatusCache) {
+    backendStatusCache = { ...backendStatusCache, hasPanicCode: false };
+    void import("./ipc")
+      .then(({ api }) => api.appPasscodeClearPanic())
+      .then((st) => cacheBackendStatus(st))
+      .catch(() => {});
+    return getPasscodeState();
+  }
   const stored = readStored();
   if (!stored) return { enabled: false, hasPanicCode: false, autoLockMinutes: 0 };
   stored.panicSaltHex = null;
@@ -249,22 +503,47 @@ export function clearPanicCode(): PasscodeState {
 }
 
 export async function verifyPasscode(input: string): Promise<"ok" | "panic" | "wrong"> {
+  const mySetEpoch = passcodeSetEpoch;
+  const myClearEpoch = passcodeClearEpoch;
+  const myPanicClearEpoch = panicClearEpoch;
   const res = readStoredResult();
-  if (res.kind === "missing") return "ok";
+  if (res.kind === "missing") {
+    if (backendStatusCache && (backendStatusCache.enabled || backendStatusCache.corrupt)) {
+      return "wrong";
+    }
+    return "ok";
+  }
   if (res.kind === "corrupt") return "wrong";
   const stored = res.value;
   const candidate = input.trim();
   if (!candidate) return "wrong";
 
   const candidateHash = await deriveHashHex(candidate, stored.saltHex);
-  if (timingSafeEqualHex(candidateHash, stored.pinHashHex)) {
-    return "ok";
-  }
+  const pinMatches = timingSafeEqualHex(candidateHash, stored.pinHashHex);
+  let panicMatches = false;
   if (stored.panicSaltHex && stored.panicHashHex) {
     const panicHash = await deriveHashHex(candidate, stored.panicSaltHex);
-    if (timingSafeEqualHex(panicHash, stored.panicHashHex)) {
-      return "panic";
-    }
+    panicMatches = timingSafeEqualHex(panicHash, stored.panicHashHex);
+  }
+  if (mySetEpoch !== passcodeSetEpoch || myClearEpoch !== passcodeClearEpoch) {
+    return "wrong";
+  }
+  const latest = readStoredResult();
+  if (latest.kind !== "ok") return "wrong";
+  if (
+    latest.value.saltHex !== stored.saltHex ||
+    latest.value.pinHashHex !== stored.pinHashHex
+  ) {
+    return "wrong";
+  }
+  if (pinMatches) return "ok";
+  if (
+    panicMatches &&
+    myPanicClearEpoch === panicClearEpoch &&
+    latest.value.panicSaltHex === stored.panicSaltHex &&
+    latest.value.panicHashHex === stored.panicHashHex
+  ) {
+    return "panic";
   }
   return "wrong";
 }

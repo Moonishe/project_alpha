@@ -76,7 +76,7 @@ fn next_boundary() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let mixed = nanos ^ (u128::from(seq) << 64) ^ u128::from(std::process::id());
-    format!("kyus-groq-{seq:x}-{mixed:x}")
+    format!("project_alpha-groq-{seq:x}-{mixed:x}")
 }
 
 fn write_multipart_prefix(
@@ -278,11 +278,18 @@ pub async fn transcribe_media(
 
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     let peer = crate::chats::resolve_peer(&handles, peer_id).await?;
-    let messages = handles
-        .client
-        .get_messages_by_id(peer, &[message_id])
-        .await
-        .map_err(UiError::from)?;
+    let messages = crate::download::timed(
+        "transcribe metadata",
+        crate::download::METADATA_TIMEOUT,
+        async {
+            handles
+                .client
+                .get_messages_by_id(peer, &[message_id])
+                .await
+                .map_err(UiError::from)
+        },
+    )
+    .await?;
     let known_size = messages.into_iter().flatten().next().and_then(|msg| {
         use grammers_client::{media::Media, tl};
         let Media::Document(media) = msg.media()? else { return None };
@@ -310,6 +317,132 @@ pub async fn transcribe_media(
     )
     .await?;
 
+    post_groq_multipart(tg, key, &boundary, payload).await
+}
+
+fn validate_groq_inputs<'a>(
+    tg: &Telegram,
+    api_key: &'a str,
+    model: &str,
+    language: Option<&str>,
+) -> Result<&'a str, UiError> {
+    if !tg.settings.network_allowed() {
+        return Err(UiError::new(
+            "SETTINGS_UNAVAILABLE",
+            "Settings are locked; network access is blocked",
+        ));
+    }
+    if model.chars().nth(128).is_some()
+        || language.is_some_and(|s| s.chars().nth(16).is_some())
+    {
+        return Err(UiError::new(
+            "TRANSCRIBE_FAILED",
+            "Model or language is too long",
+        ));
+    }
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err(UiError::new(
+            "TRANSCRIBE_KEY_MISSING",
+            "Groq API key is required",
+        ));
+    }
+    if key.len() > 256 || key.chars().any(char::is_control) {
+        return Err(UiError::new(
+            "TRANSCRIBE_KEY_INVALID",
+            "Groq API key contains invalid characters",
+        ));
+    }
+    Ok(key)
+}
+
+fn audio_upload_meta(mime_type: &str) -> (&'static str, &'static str) {
+    let base = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "audio/ogg" | "audio/opus" => ("dictation.ogg", "audio/ogg"),
+        "audio/webm" | "video/webm" => ("dictation.webm", "audio/webm"),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => ("dictation.m4a", "audio/mp4"),
+        "audio/mpeg" | "audio/mp3" => ("dictation.mp3", "audio/mpeg"),
+        "audio/wav" | "audio/wave" | "audio/x-wav" => ("dictation.wav", "audio/wav"),
+        "audio/flac" => ("dictation.flac", "audio/flac"),
+        _ => ("dictation.webm", "audio/webm"),
+    }
+}
+
+/// Transcribes a short in-memory voice dictation clip (base64) via Groq's cloud
+/// Whisper API. Strictly bounded to `MAX_MEDIA_BYTES` (24 MiB). No offline model.
+pub async fn transcribe_audio_bytes(
+    tg: &Telegram,
+    audio_b64: String,
+    mime_type: String,
+    api_key: String,
+    model: String,
+    language: Option<String>,
+) -> Result<String, UiError> {
+    let key = validate_groq_inputs(tg, &api_key, &model, language.as_deref())?;
+    let trimmed = audio_b64.trim();
+    if trimmed.is_empty() {
+        return Err(UiError::new("MEDIA_EMPTY", "dictation recording is empty"));
+    }
+    let max_b64_len = ((MAX_MEDIA_BYTES as usize) / 3 + 2) * 4;
+    if trimmed.len() > max_b64_len {
+        return Err(UiError::new(
+            "FILE_TOO_BIG",
+            "dictation exceeds the 24 MiB transcription limit",
+        ));
+    }
+
+    // Acquire concurrency permit BEFORE decoding base64 so queued callers don't
+    // hold multiple 24 MiB raw audio buffers simultaneously in memory.
+    let _permit = TRANSCRIBE_SEM
+        .get_or_init(|| Semaphore::new(2))
+        .acquire()
+        .await
+        .map_err(|_| UiError::new("TRANSCRIBE_FAILED", "transcription queue closed"))?;
+
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(audio_b64.trim())
+        .map_err(|_| UiError::new("MEDIA_INVALID", "invalid base64 audio payload"))?;
+    drop(audio_b64);
+    if raw.is_empty() {
+        return Err(UiError::new("MEDIA_EMPTY", "dictation recording is empty"));
+    }
+    if raw.len() as u64 > MAX_MEDIA_BYTES {
+        return Err(UiError::new(
+            "FILE_TOO_BIG",
+            "dictation exceeds the 24 MiB transcription limit",
+        ));
+    }
+
+    let (filename, content_type) = audio_upload_meta(&mime_type);
+    let boundary = next_boundary();
+    let expected_len = raw.len() as u64;
+    let payload = build_multipart_from_reader(
+        std::io::Cursor::new(raw),
+        expected_len,
+        &boundary,
+        filename,
+        content_type,
+        &model,
+        language.as_deref(),
+    )
+    .await?;
+
+    post_groq_multipart(tg, key, &boundary, payload).await
+}
+
+async fn post_groq_multipart(
+    tg: &Telegram,
+    key: &str,
+    boundary: &str,
+    payload: Vec<u8>,
+) -> Result<String, UiError> {
     let client =
         crate::net::http_client::client_for_url(&tg.settings, GROQ_TRANSCRIBE_URL, REQUEST_TIMEOUT)
             .await?;
@@ -474,7 +607,7 @@ mod tests {
         );
         let b1 = next_boundary();
         let b2 = next_boundary();
-        assert!(b1.starts_with("kyus-groq-"));
+        assert!(b1.starts_with("project_alpha-groq-"));
         assert_ne!(b1, b2);
     }
 
@@ -482,8 +615,8 @@ mod tests {
     async fn read_multipart_from_file_matches_rfc_2046_and_rejects_empty() {
         let dir = std::env::temp_dir();
         let pid = std::process::id();
-        let audio_path = dir.join(format!("kyus-transcribe-test-{pid}.mp3"));
-        let empty_path = dir.join(format!("kyus-transcribe-empty-{pid}.ogg"));
+        let audio_path = dir.join(format!("project_alpha-transcribe-test-{pid}.mp3"));
+        let empty_path = dir.join(format!("project_alpha-transcribe-empty-{pid}.ogg"));
 
         let audio = b"ID3\x04\x00\x01\x02sample-mp3-payload";
         tokio::fs::write(&audio_path, audio).await.unwrap();
@@ -535,7 +668,7 @@ mod tests {
         let err = build_multipart_from_reader(
             reader,
             1024,
-            "kyus-groq-test",
+            "project_alpha-groq-test",
             "growing.ogg",
             "audio/ogg",
             "whisper-large-v3-turbo",
@@ -551,7 +684,7 @@ mod tests {
                 remaining: 0,
             },
             MAX_MEDIA_BYTES + 1,
-            "kyus-groq-test",
+            "project_alpha-groq-test",
             "huge.ogg",
             "audio/ogg",
             "whisper-large-v3-turbo",
@@ -560,5 +693,17 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(meta_err.code, "FILE_TOO_BIG");
+    }
+
+    #[test]
+    fn audio_upload_meta_normalizes_mime_and_strips_codec_params() {
+        use super::audio_upload_meta;
+        assert_eq!(audio_upload_meta("audio/ogg; codecs=opus"), ("dictation.ogg", "audio/ogg"));
+        assert_eq!(audio_upload_meta("AUDIO/WEBM;codecs=opus"), ("dictation.webm", "audio/webm"));
+        assert_eq!(audio_upload_meta("audio/x-m4a"), ("dictation.m4a", "audio/mp4"));
+        assert_eq!(audio_upload_meta("audio/mpeg"), ("dictation.mp3", "audio/mpeg"));
+        assert_eq!(audio_upload_meta("audio/wav"), ("dictation.wav", "audio/wav"));
+        assert_eq!(audio_upload_meta("audio/flac"), ("dictation.flac", "audio/flac"));
+        assert_eq!(audio_upload_meta("application/octet-stream"), ("dictation.webm", "audio/webm"));
     }
 }

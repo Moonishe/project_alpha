@@ -4,7 +4,7 @@
   import NetworkSettingsSection from "./NetworkSettingsSection.svelte";
   import { api, describeError, type AppSettings } from "./ipc";
   import { liquidGlass, squish } from "./liquidGlass";
-  import { trapFocusInContainer } from "./overlay";
+  import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
 
   let {
     onclose,
@@ -38,6 +38,9 @@
   });
 
   function onkeydown(event: KeyboardEvent) {
+    // Only intercept Escape/Tab when no higher overlay (confirm/lock/alertdialog/menu) sits above us.
+    if (overlayAboveDrawerOpen(box)) return;
+    if (document.querySelector('[role="alertdialog"][aria-modal="true"]')) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -61,7 +64,15 @@
   use:liquidGlass={{ radius: 22, tier: "panel" }}
 >
   <div class="net-modal-head">
-    <h2 id="net-setup-title">Сеть, прокси и WS-обход</h2>
+    <div class="net-modal-title-wrap">
+      <span class="net-head-badge" aria-hidden="true">
+        <Icon name="globe" size={18} />
+      </span>
+      <div class="net-modal-title-copy">
+        <h2 id="net-setup-title">Сеть, прокси и WS-обход</h2>
+        <p class="net-modal-sub">Выберите способ подключения к Telegram</p>
+      </div>
+    </div>
     <button
       type="button"
       class="net-close"
@@ -94,6 +105,7 @@
     background: var(--scrim, rgba(5, 10, 18, 0.52));
     backdrop-filter: blur(6px);
     -webkit-backdrop-filter: blur(6px);
+    animation: net-backdrop-in calc(170ms * var(--anim-speed-scale, 1)) var(--ease-ui, ease) both;
   }
 
   :global(:root[data-eco="true"]) .net-backdrop,
@@ -109,15 +121,39 @@
     transform: translate(-50%, -50%);
     z-index: calc(var(--z-modal, 50) + 1);
     isolation: isolate;
-    width: min(620px, calc(100vw - 28px));
-    max-height: min(680px, calc(100vh - 36px));
+    width: min(676px, calc(100vw - 28px));
+    max-height: min(740px, calc(100vh - 36px));
     border-radius: var(--radius-sheet, 20px);
     border: 1px solid var(--contour-edge, rgb(255 255 255 / 14%));
+    box-shadow: var(--glass-shadow);
     display: flex;
     flex-direction: column;
     overflow: hidden;
     outline: none;
     color: var(--text);
+    animation: net-modal-in var(--dur-modal, 220ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes net-backdrop-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes net-modal-in {
+    from {
+      opacity: 0;
+      translate: 0 10px;
+      scale: 0.964;
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+      scale: 1;
+    }
   }
 
   .net-modal-head {
@@ -125,15 +161,51 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 14px 18px 12px;
+    padding: 16px 20px 14px;
     border-bottom: 1px solid var(--hairline);
     flex: none;
+  }
+
+  .net-modal-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .net-head-badge {
+    width: 36px;
+    height: 36px;
+    border-radius: 11px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    background: var(--cat-cyan-bg, rgb(56 189 248 / 15%));
+    color: var(--cat-cyan-fg, #7dd3fc);
+    border: 1px solid color-mix(in srgb, var(--cat-cyan-fg, #7dd3fc) 22%, transparent);
+  }
+
+  .net-modal-title-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
   }
 
   .net-modal-head h2 {
     margin: 0;
     font-size: calc(16px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+  }
+
+  .net-modal-sub {
+    margin: 0;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+    line-height: 1.3;
   }
 
   .net-close {
@@ -148,10 +220,15 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
+    transition:
+      background-color var(--dur-ui, 155ms) var(--ease-ui, ease),
+      border-color var(--dur-ui, 155ms) var(--ease-ui, ease),
+      color var(--dur-ui, 155ms) var(--ease-ui, ease);
   }
 
   .net-close:hover {
     background: var(--bg-hover);
+    border-color: color-mix(in srgb, var(--accent) 34%, transparent);
   }
 
   .net-modal-body {
@@ -159,7 +236,7 @@
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: 4px 18px 18px;
+    padding: 16px 20px 22px;
   }
 
   .net-load-err {
@@ -170,6 +247,11 @@
     background: color-mix(in srgb, var(--danger) 12%, transparent);
     color: var(--danger);
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+  }
+
+  :global(:root[data-reduced-motion="true"]) .net-backdrop,
+  :global(:root[data-reduced-motion="true"]) .net-modal {
+    animation: none !important;
   }
 
   @media (prefers-reduced-motion: reduce) {

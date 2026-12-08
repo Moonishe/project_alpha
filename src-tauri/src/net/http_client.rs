@@ -274,7 +274,7 @@ mod tests {
 
     #[tokio::test]
     async fn pinned_client_rejects_mismatched_host_and_empty_addrs() {
-        let dir = std::env::temp_dir().join(format!("kyus-http-pin-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-http-pin-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let settings = Settings::new(dir.clone());
         let addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
@@ -352,7 +352,7 @@ mod tests {
             }
         });
 
-        let dir = std::env::temp_dir().join(format!("kyus-http-loopback-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-http-loopback-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let settings = Settings::new(dir.clone());
 

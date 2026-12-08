@@ -1,8 +1,12 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import Icon from "./Icon.svelte";
-  import { verifyPasscode } from "./passcode";
-  import { liquidGlass } from "./liquidGlass";
+  import {
+    lockPasscodeBackend,
+    syncPasscodeWithBackend,
+    verifyPasscodeDetailed,
+  } from "./passcode";
+  import { liquidGlass, squish } from "./liquidGlass";
   import { trapFocusInContainer } from "./overlay";
 
   let {
@@ -21,6 +25,8 @@
   let failures = $state(0);
   let lockedUntil = $state(0);
   let cooldownLeft = $state(0);
+  let backendUnavailable = $state(false);
+  let retryingSync = $state(false);
   let ticker: ReturnType<typeof setInterval> | null = null;
 
   function clearTicker() {
@@ -40,16 +46,48 @@
       if (rem === 0) {
         clearTicker();
         error = "";
-        queueMicrotask(() => inputEl?.focus());
+        void tick().then(() => inputEl?.focus());
       }
     }, 250);
   }
 
   let alive = true;
   let submitSeq = 0;
+  let invoker: HTMLElement | null = null;
+
+  async function refreshBackendStatus(unlockIfDisabled = false) {
+    retryingSync = true;
+    try {
+      const st = await syncPasscodeWithBackend();
+      if (!alive) return;
+      backendUnavailable = Boolean(st.unavailable);
+      if (st.failedAttempts > 0) failures = st.failedAttempts;
+      if (st.cooldownRemainingSec > 0) {
+        startCooldown(st.cooldownRemainingSec);
+        error = `Слишком много попыток (${st.cooldownRemainingSec} с)`;
+      } else if (st.unavailable) {
+        error = "Не удалось проверить код-пароль (fail-closed). Повторите попытку.";
+      } else if (st.corrupt) {
+        error = "Хранилище код-пароля повреждено (fail-closed)";
+      } else {
+        error = "";
+        if (unlockIfDisabled && !st.enabled) {
+          onunlock();
+        }
+      }
+    } finally {
+      if (alive) retryingSync = false;
+    }
+  }
 
   onMount(() => {
+    invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     inputEl?.focus();
+    void lockPasscodeBackend();
+    void refreshBackendStatus(false);
+    return () => {
+      if (invoker?.isConnected) invoker.focus();
+    };
   });
 
   onDestroy(() => {
@@ -96,7 +134,8 @@
     error = "";
     const seq = ++submitSeq;
     try {
-      const result = await verifyPasscode(pin);
+      const detailed = await verifyPasscodeDetailed(pin);
+      const result = detailed.outcome;
       if (!alive || seq !== submitSeq) return;
       if (result === "ok") {
         pin = "";
@@ -113,7 +152,14 @@
         return;
       }
       pin = "";
-      failures += 1;
+      if (result === "cooldown" && detailed.cooldownRemainingSec > 0) {
+        failures = Math.max(failures + 1, detailed.failedAttempts);
+        startCooldown(detailed.cooldownRemainingSec);
+        error = `Слишком много попыток (${detailed.cooldownRemainingSec} с)`;
+        inputEl?.focus();
+        return;
+      }
+      failures = detailed.failedAttempts > 0 ? detailed.failedAttempts : failures + 1;
       if (failures >= 5) {
         const steps = [3, 6, 15, 30];
         const sec = steps[Math.min(failures - 5, steps.length - 1)];
@@ -152,7 +198,7 @@
     <div class="lock-icon" aria-hidden="true">
       <Icon name="shield" size={28} strokeWidth={1.8} />
     </div>
-    <h1>Kyus заблокирован</h1>
+    <h1>project_alpha заблокирован</h1>
     <p class="dim">Введите код-пароль для доступа к чатам</p>
     <input
       bind:this={inputEl}
@@ -164,11 +210,23 @@
       disabled={checking || cooldownLeft > 0}
     />
     {#if error}
-      <p class="lock-error" role="alert">{error}{cooldownLeft > 0 ? "" : ""}</p>
+      <p class="lock-error" role="alert">{error}</p>
+    {/if}
+    {#if backendUnavailable}
+      <button
+        type="button"
+        class="lock-submit"
+        use:squish={{ scale: 0.96 }}
+        disabled={retryingSync}
+        onclick={() => void refreshBackendStatus(true)}
+      >
+        {retryingSync ? "Повтор…" : "Повторить проверку"}
+      </button>
     {/if}
     <button
       type="submit"
       class="lock-submit"
+      use:squish={{ scale: 0.96 }}
       disabled={checking || cooldownLeft > 0}
     >
       {#if checking}

@@ -62,10 +62,9 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     // Negative means KiB: cap the page cache at 1 MiB.
     conn.pragma_update(None, "cache_size", -1024)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
-    // RAM wave 1: scratch pages (sorts, transient indexes) stay in memory
-    // instead of churning temp files, and a checkpointed WAL is truncated back
-    // to at most 4 MiB instead of keeping its high-water mark forever. mmap
-    // stays at its default 0: mapping the file would pin pages in RAM.
+    // RAM wave 1: scratch pages stay in memory for responsive queries,
+    // `journal_size_limit` caps retained WAL/journal file size at 4 MiB on
+    // checkpoint/truncation, and mmap stays disabled at its default 0.
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "journal_size_limit", 4194304)?;
     // The hot statement set outgrew rusqlite's default 16-entry cache;
@@ -74,19 +73,24 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-/// RAM wave 1 (live pass): releases SQLite's clean page-cache pages on the
-/// given LIVE connections. `PRAGMA shrink_memory` is per-connection, so the
-/// disk-side maintenance passes (short-lived connections) cannot trim the
-/// caches the accounts actually query through — this helper does. Best-effort
-/// and panic-free: a poisoned mutex or a failed pragma is logged at debug and
-/// skipped. Callers clone the `Db` handles out of the manager lock and release
-/// it BEFORE this runs (lock order inner -> Db, never inverted).
+/// RAM wave 1/2 (live pass): flushes idle prepared-statement caches and
+/// releases SQLite's clean page-cache pages on the given LIVE connections.
+/// Uses non-blocking `try_lock()` so active foreground queries are never
+/// stalled by background maintenance. Best-effort and panic-free: a busy or
+/// poisoned mutex or failed pragma is logged at debug and skipped. Callers
+/// clone the `Db` handles out of the manager lock and release it BEFORE this
+/// runs (lock order inner -> Db, never inverted).
 pub fn shrink_dbs(dbs: &[Db]) {
     for db in dbs {
-        let Ok(conn) = db.lock() else {
-            tracing::debug!("shrink_dbs: connection mutex poisoned, skipped");
-            continue;
+        let conn = match db.try_lock() {
+            Ok(conn) => conn,
+            Err(std::sync::TryLockError::WouldBlock) => continue,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                tracing::debug!("shrink_dbs: connection mutex poisoned, skipped");
+                continue;
+            }
         };
+        conn.flush_prepared_statement_cache();
         if let Err(err) = conn.execute_batch("PRAGMA shrink_memory") {
             tracing::debug!("shrink_dbs: shrink_memory failed: {err}");
         }
@@ -432,13 +436,13 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
     tx.commit()
 }
 
-/// Appends a line to `kyus.log` next to the database. Rare events only.
+/// Appends a line to `project_alpha.log` next to the database. Rare events only.
 fn log(db_path: &Path, line: &str) {
     use std::io::Write;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(db_path.with_file_name("kyus.log"));
+        .open(db_path.with_file_name("project_alpha.log"));
     if let Ok(mut file) = file {
         let seconds = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1091,10 +1095,10 @@ mod tests {
     fn shrink_dbs_shrinks_live_connections_and_keeps_them_writable() {
         shrink_dbs(&[]);
         let mem = open(":memory:").unwrap();
-        let dir = std::env::temp_dir().join(format!("kyus-shrink-dbs-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-shrink-dbs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let file = open(dir.join("kyus.db")).unwrap();
+        let file = open(dir.join("project_alpha.db")).unwrap();
         // Put a few pages into both caches so the shrink has something to do.
         for db in [&mem, &file] {
             let conn = db.lock().unwrap();
@@ -1117,10 +1121,10 @@ mod tests {
 
     #[test]
     fn a_damaged_file_is_replaced_and_still_opens() {
-        let dir = std::env::temp_dir().join(format!("kyus-damaged-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-damaged-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
@@ -1139,7 +1143,7 @@ mod tests {
         assert!(is_healthy(&conn));
         let count: i64 = conn.query_row("SELECT count(*) FROM messages", [], |row| row.get(0)).unwrap();
         assert_eq!(count, 0);
-        assert!(dir.join("kyus.db.damaged").exists());
+        assert!(dir.join("project_alpha.db.damaged").exists());
         drop(conn);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1150,10 +1154,10 @@ mod tests {
     /// readable copy when the staged replacement cannot be installed.
     #[test]
     fn a_damaged_file_held_open_is_never_truncated() {
-        let dir = std::env::temp_dir().join(format!("kyus-held-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-held-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
@@ -1177,10 +1181,10 @@ mod tests {
 
     #[test]
     fn transient_lock_is_not_classified_as_corruption() {
-        let dir = std::env::temp_dir().join(format!("kyus-health-lock-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-health-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
@@ -1202,10 +1206,10 @@ mod tests {
 
     #[test]
     fn backup_failure_aborts_before_touching_the_original() {
-        let dir = std::env::temp_dir().join(format!("kyus-backup-fail-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-backup-fail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
         let original = b"not a sqlite database";
         std::fs::write(&path, original).unwrap();
         let mut backup_name = path.as_os_str().to_owned();
@@ -1223,10 +1227,10 @@ mod tests {
     /// change its journal mode, and SQLite itself must reject writes.
     #[test]
     fn light_open_is_read_only_and_never_creates_or_migrates() {
-        let dir = std::env::temp_dir().join(format!("kyus-light-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-light-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
         assert!(open_light(&path).is_err());
         assert!(!path.exists(), "a light open must not create the file");
         {
@@ -1388,12 +1392,12 @@ mod tests {
     fn recovery_fs_failpoints_never_damage_the_source() {
         for (backup, replace) in [(true, false), (false, true)] {
             let dir = std::env::temp_dir().join(format!(
-                "kyus-recovery-fail-{backup}-{replace}-{}",
+                "project_alpha-recovery-fail-{backup}-{replace}-{}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("kyus.db");
+            let path = dir.join("project_alpha.db");
             let mut source = connect(&path).unwrap();
             migrate(&mut source).unwrap();
             source.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
@@ -1546,10 +1550,10 @@ mod tests {
     #[test]
     fn real_versioned_binary_fixtures_survive_staged_recovery() {
         for version in [14, 16, 23, 24] {
-            let dir = std::env::temp_dir().join(format!("kyus-recovery-v{version}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("project_alpha-recovery-v{version}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("kyus.db");
+            let path = dir.join("project_alpha.db");
             versioned_binary_fixture(&path, version);
             let source = connect(&path).unwrap();
 
@@ -1596,12 +1600,12 @@ mod tests {
     #[test]
     fn connect_failure_still_salvages_partially_readable_tables() {
         let dir = std::env::temp_dir().join(format!(
-            "kyus-recovery-connect-fail-{}",
+            "project_alpha-recovery-connect-fail-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
         versioned_binary_fixture(&path, 24);
         let (messages_root, page_size) = {
             let conn = Connection::open(&path).unwrap();
@@ -1667,10 +1671,10 @@ mod tests {
     /// take).
     #[test]
     fn account_wide_id_lookups_have_an_index() {
-        let dir = std::env::temp_dir().join(format!("kyus-index-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-index-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
         let has_index = |conn: &Connection| -> bool {
             let mut stmt = conn.prepare("PRAGMA index_list(messages)").unwrap();
             let names = stmt
@@ -1821,10 +1825,10 @@ mod tests {
     #[test]
     fn salvage_keeps_the_readable_prefix_of_a_damaged_multi_page_table() {
         let dir = std::env::temp_dir()
-            .join(format!("kyus-salvage-prefix-{}", std::process::id()));
+            .join(format!("project_alpha-salvage-prefix-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
         versioned_binary_fixture(&path, 24);
         // Grow the messages B-tree across many leaf pages, every row preserved.
         const EXTRA: i32 = 300;
@@ -2001,10 +2005,10 @@ mod tests {
             assert!(indexes.iter().any(|name| name == "local_message_pins_order"));
         }
 
-        let dir = std::env::temp_dir().join(format!("kyus-v27-to-v28-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-v27-to-v28-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
@@ -2031,10 +2035,10 @@ mod tests {
 
     #[test]
     fn local_message_pin_salvage_and_recovery_preserves_pins() {
-        let dir = std::env::temp_dir().join(format!("kyus-salvage-msg-pins-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-salvage-msg-pins-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
@@ -2058,10 +2062,10 @@ mod tests {
 
     #[test]
     fn local_channels_salvage_and_recovery_preserves_channels() {
-        let dir = std::env::temp_dir().join(format!("kyus-salvage-local-ch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-salvage-local-ch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
@@ -2087,10 +2091,10 @@ mod tests {
 
     #[test]
     fn v29_partial_and_covering_indexes_are_used_by_query_plans() {
-        let dir = std::env::temp_dir().join(format!("kyus-v29-indexes-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-v29-indexes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
@@ -2179,7 +2183,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let target_dir = std::env::temp_dir().join(format!("kyus-salvage-v30-{}", std::process::id()));
+        let target_dir = std::env::temp_dir().join(format!("project_alpha-salvage-v30-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&target_dir);
         std::fs::create_dir_all(&target_dir).unwrap();
         let target_path = target_dir.join("cache.sqlite3");
@@ -2248,7 +2252,7 @@ mod tests {
         use grammers_session::types::{PeerAuth, PeerId, PeerInfo};
 
         let root = std::env::temp_dir().join(format!(
-            "kyus-two-slot-isolation-{}",
+            "project_alpha-two-slot-isolation-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -2257,8 +2261,8 @@ mod tests {
         std::fs::create_dir_all(&dir_a).unwrap();
         std::fs::create_dir_all(&dir_b).unwrap();
 
-        let path_a = dir_a.join("kyus.db");
-        let path_b = dir_b.join("kyus.db");
+        let path_a = dir_a.join("project_alpha.db");
+        let path_b = dir_b.join("project_alpha.db");
         let db_a = open(&path_a).unwrap();
         let db_b = open(&path_b).unwrap();
         let sess_a = crate::store::session::SqliteSession::load(Arc::clone(&db_a)).unwrap();
@@ -2377,12 +2381,12 @@ mod tests {
     #[test]
     fn wal_multi_connection_contention_and_open_light_reader_do_not_corrupt() {
         let dir = std::env::temp_dir().join(format!(
-            "kyus-wal-contention-{}",
+            "project_alpha-wal-contention-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
 
         let writer_db = open(&path).unwrap();
         {
@@ -2475,12 +2479,12 @@ mod tests {
     #[test]
     fn rolled_back_transaction_leaves_no_partial_state_after_reopen() {
         let dir = std::env::temp_dir().join(format!(
-            "kyus-tx-rollback-{}",
+            "project_alpha-tx-rollback-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kyus.db");
+        let path = dir.join("project_alpha.db");
 
         {
             let db = open(&path).unwrap();

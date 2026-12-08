@@ -118,6 +118,27 @@ beforeEach(() => {
   localStorage.clear();
 });
 
+describe("DialogList unread reaction indicator", () => {
+  it.each([false, true])("places one visible marker beside the unread count (compact: %s)", async (compact) => {
+    const view = mountList({
+      compact,
+      dialogs: [
+        makeDialog({ id: 7, unread: 4, unreadReactions: 2 }),
+        makeDialog({ id: 9, unread: 1, unreadReactions: 0 }),
+      ],
+    });
+    await settle();
+
+    const row = view.target.querySelector('[data-dialog-id="7"]');
+    const badges = row?.querySelectorAll('[role="img"][aria-label="Новые реакции"]');
+    expect(badges).toHaveLength(1);
+    expect(badges?.[0].closest(compact ? ".ava" : ".bottom")).not.toBeNull();
+    expect(row?.querySelector(compact ? ".ava .unread" : ".bottom .unread")?.textContent?.trim()).toBe("4");
+    expect(view.target.querySelector('[data-dialog-id="9"] [aria-label="Новые реакции"]')).toBeNull();
+    view.unmount();
+  });
+});
+
 describe("DialogList global search states", () => {
   it("shows an error with Retry instead of the empty-result message", async () => {
     vi.useFakeTimers();
@@ -1131,7 +1152,7 @@ describe("DialogList folder gear button and 3s hold-to-reorder", () => {
       include: [1, 4],
       pinnedPeers: [3, 2],
     };
-    localStorage.setItem("kyus.chatOrder:acc1:12", JSON.stringify([4, 1, 2, 3]));
+    localStorage.setItem("project_alpha.chatOrder:acc1:12", JSON.stringify([4, 1, 2, 3]));
     let visible: Dialog[] = [];
     const view = mountList({
       slot: "acc1",

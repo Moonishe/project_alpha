@@ -187,6 +187,18 @@ pub fn inspect_bytes(head: &[u8], tail: &[u8], file_name: String, file_size: i64
     let major_brand = extract_major_brand(head);
     let encoder = find_encoder_string(head).or_else(|| find_encoder_string(tail));
 
+    if let Some((device, model)) = find_device_model(head).or_else(|| find_device_model(tail)) {
+        return RoundVideoReport {
+            platform: device.to_owned(),
+            confidence: "high".to_owned(),
+            major_brand,
+            encoder,
+            file_name,
+            file_size,
+            note: format!("Модель из метаданных видео: {model}"),
+        };
+    }
+
     if let Some(ref enc) = encoder {
         let lower = enc.to_ascii_lowercase();
         let leading_ftyp = head.get(4..8) == Some(&b"ftyp"[..])
@@ -314,6 +326,94 @@ fn extract_major_brand(head: &[u8]) -> Option<String> {
     if trimmed.is_empty() { None } else { Some(trimmed) }
 }
 
+// Parse only complete atoms inside the bounded read windows. A tail read can
+// begin mid-atom, so locate meta first and validate its internal structure.
+fn atoms(mut remaining: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+    std::iter::from_fn(move || {
+        let size = u32::from_be_bytes(remaining.get(..4)?.try_into().ok()?);
+        let kind = remaining.get(4..8)?.try_into().ok()?;
+        let (header, size) = if size == 1 {
+            let size = u64::from_be_bytes(remaining.get(8..16)?.try_into().ok()?);
+            (16, usize::try_from(size).ok()?)
+        } else {
+            (8, size as usize)
+        };
+        let payload = remaining.get(header..size)?;
+        remaining = &remaining[size..];
+        Some((kind, payload))
+    })
+}
+
+fn apple_model_value(meta: &[u8]) -> Option<&str> {
+    // QuickTime uses a plain meta atom; ISO MP4 can prefix the same children
+    // with FullBox version and flags.
+    for contents in [Some(meta), meta.strip_prefix(&[0; 4])].into_iter().flatten() {
+        let child = |name| atoms(contents).find(|(kind, _)| *kind == name).map(|(_, body)| body);
+        if child(*b"hdlr").and_then(|body| body.get(8..12)) != Some(&b"mdta"[..]) {
+            continue;
+        }
+        let keys = child(*b"keys")?;
+        let count = u32::from_be_bytes(keys.get(4..8)?.try_into().ok()?) as usize;
+        let index = atoms(keys.get(8..)?)
+            .take(count)
+            .position(|(kind, key)| kind == *b"mdta" && key == b"com.apple.quicktime.model")?;
+        let item_key = u32::try_from(index + 1).ok()?.to_be_bytes();
+        let (_, item) = atoms(child(*b"ilst")?).find(|(kind, _)| *kind == item_key)?;
+        return atoms(item).find_map(|(kind, body)| {
+            if kind != *b"data" || body.get(..4) != Some(&[0, 0, 0, 1]) {
+                return None;
+            }
+            let value = std::str::from_utf8(body.get(8..)?).ok()?.trim_matches(['\0', ' ']);
+            (value.len() <= 96 && !value.chars().any(char::is_control)).then_some(value)
+        });
+    }
+    None
+}
+
+fn find_device_model(bytes: &[u8]) -> Option<(&'static str, &str)> {
+    for (offset, kind) in bytes.windows(4).enumerate().skip(4) {
+        if kind != b"meta" {
+            continue;
+        }
+        let Some((_, meta)) = atoms(&bytes[offset - 4..]).next() else { continue };
+        let Some(model) = apple_model_value(meta) else { continue };
+        let lower = model.to_ascii_lowercase();
+        // Apple support lists newer notebooks under MacN,N identifiers.
+        // https://support.apple.com/102869 and https://support.apple.com/108052
+        match lower.as_str() {
+            "mac14,2" | "mac14,15"
+            | "mac15,12" | "mac15,13"
+            | "mac16,12" | "mac16,13"
+            | "mac17,3" | "mac17,4" => return Some(("MacBook Air", model)),
+            "mac14,5" | "mac14,6" | "mac14,7" | "mac14,9" | "mac14,10"
+            | "mac15,3" | "mac15,6" | "mac15,7" | "mac15,8" | "mac15,9" | "mac15,10" | "mac15,11"
+            | "mac16,1" | "mac16,5" | "mac16,6" | "mac16,7" | "mac16,8"
+            | "mac17,2" | "mac17,6" | "mac17,7" | "mac17,8" | "mac17,9"
+            | "mac17,10" | "mac17,11" | "mac17,12" | "mac17,13"
+            | "mac18,1" => return Some(("MacBook Pro", model)),
+            _ => {}
+        }
+        let devices = [
+            ("macbook pro", "MacBook Pro"), ("macbookpro", "MacBook Pro"),
+            ("macbook air", "MacBook Air"), ("macbookair", "MacBook Air"),
+            ("macbook", "MacBook"), ("ipad", "iPad"), ("iphone", "iPhone"), ("ipod", "iPod"),
+            ("imac", "iMac"), ("mac mini", "Mac mini"), ("macmini", "Mac mini"),
+            ("mac studio", "Mac Studio"), ("mac pro", "Mac Pro"), ("macpro", "Mac Pro"),
+            ("mac", "Mac"), ("galaxy tab", "Android-планшет"),
+            ("samsung galaxy tab", "Android-планшет"), ("pixel tablet", "Android-планшет"),
+            ("android tablet", "Android-планшет"),
+        ];
+        if let Some((_, device)) = devices.into_iter().find(|(prefix, _)| {
+            lower.strip_prefix(prefix).is_some_and(|rest| {
+                rest.as_bytes().first().is_none_or(|b| b.is_ascii_digit() || matches!(b, b' ' | b'-' | b'('))
+            })
+        }) {
+            return Some((device, model));
+        }
+    }
+    None
+}
+
 fn find_encoder_string(bytes: &[u8]) -> Option<String> {
     const SIGNATURES: &[&[u8]] = &[
         b"Core Media",
@@ -355,6 +455,56 @@ fn find_encoder_string(bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        [
+            &(8 + payload.len() as u32).to_be_bytes()[..],
+            &kind[..],
+            payload,
+        ]
+        .concat()
+    }
+
+    fn metadata_atom(key: &[u8], value: &[u8], full_box: bool) -> Vec<u8> {
+        let keys = atom(b"keys", &[&[0, 0, 0, 0, 0, 0, 0, 2][..],
+            &atom(b"mdta", b"com.apple.quicktime.software"), &atom(b"mdta", key)].concat());
+        let data = atom(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0][..], value].concat());
+        let items = atom(b"ilst", &atom(&2u32.to_be_bytes(), &data));
+        let handler = atom(b"hdlr", b"\0\0\0\0\0\0\0\0mdta\0\0\0\0\0\0\0\0\0\0\0\0");
+        let flags: &[u8] = if full_box { &[0; 4] } else { &[] };
+        atom(b"meta", &[flags, &handler, &keys, &items].concat())
+    }
+
+    #[test]
+    fn identifies_ipad_and_macbook_from_the_indexed_model_field() {
+        let head = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42";
+        for (model, expected, full_box) in [
+            ("iPad14,3", "iPad", false),
+            ("MacBookPro18,1", "MacBook Pro", true),
+            ("MacBook Air", "MacBook Air", false),
+            ("Mac14,2", "MacBook Air", true),
+            ("Mac14,7", "MacBook Pro", false),
+            ("Mac16,13", "MacBook Air", false),
+            ("Mac18,1", "MacBook Pro", true),
+            ("Mac99,9", "Mac", true),
+        ] {
+            let tail = metadata_atom(b"com.apple.quicktime.model", model.as_bytes(), full_box);
+            let report = inspect_bytes(head, &tail, "video.mp4".into(), 90_000);
+            assert_eq!(report.platform, expected);
+            assert!(report.note.contains(model));
+        }
+    }
+
+    #[test]
+    fn ignores_model_names_outside_the_model_field_or_in_truncated_metadata() {
+        let head = b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00qt  ";
+        let comment = metadata_atom(b"com.apple.quicktime.comment", b"MacBookPro18,1", false);
+        let model = metadata_atom(b"com.apple.quicktime.model", b"iPad14,3", true);
+        for tail in [&comment[..], &model[..model.len() - 3], &b"MacBookPro18,1"[..]] {
+            let report = inspect_bytes(head, tail, "video.mp4".into(), 90_000);
+            assert_eq!(report.platform, "iOS/macOS");
+        }
+    }
+
     #[test]
     fn detects_ios_core_media() {
         let mut head = b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00qt  ".to_vec();
@@ -393,7 +543,7 @@ mod tests {
 
     #[test]
     fn inspect_cached_file_sync_reads_local_file() {
-        let dir = std::env::temp_dir().join(format!("kyus-round-inspect-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-round-inspect-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sample.mp4");

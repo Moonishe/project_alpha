@@ -86,9 +86,12 @@ function isFastSuspectBmp(cu: number): boolean {
     (cu >= 0x20d0 && cu <= 0x20ff) ||
     cu === 0x2800 ||
     (cu >= 0x2de0 && cu <= 0x2dff) ||
+    (cu >= 0x302a && cu <= 0x302f) ||
+    (cu >= 0x3099 && cu <= 0x309a) ||
     cu === 0x2e3a ||
     cu === 0x2e3b ||
     (cu >= 0xa66f && cu <= 0xa67f) ||
+    (cu >= 0xa800 && cu <= 0xa8ff) ||
     (cu >= 0xa980 && cu <= 0xa9df) ||
     (cu >= 0xfdd0 && cu <= 0xfdef) ||
     (cu >= 0xfdfa && cu <= 0xfdfd) ||

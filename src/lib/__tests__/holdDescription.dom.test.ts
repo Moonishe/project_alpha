@@ -1,6 +1,11 @@
 import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { holdDescription, holdDescriptionScope } from "../holdDescription";
+import {
+  computeHoldPopoverLayout,
+  holdDescription,
+  holdDescriptionScope,
+  type HoldDescriptionPayload,
+} from "../holdDescription";
 import { closeHoldDescription, holdDescriptionState } from "../holdDescriptionState.svelte";
 import { FEATURE_CATALOG_SIZE, lookupFeatureDescription } from "../featureDescriptions";
 import HoldDescriptionPopover from "../HoldDescriptionPopover.svelte";
@@ -169,6 +174,166 @@ describe("universal LMB hold-to-describe system", () => {
       directBtn.remove();
       scope.destroy();
       scopeRoot.remove();
+    }
+  });
+
+  it("computes viewport-safe hold popover layout: flips above near bottom edge, follows cursor on wide/tall blocks, and clamps strictly", () => {
+    const bottomRow: HoldDescriptionPayload = {
+      title: "Системный акцент Windows",
+      text: "Синхронизирует цвет акцента DWM при запуске и фокусе окна, подстраивая кнопки и кристаллы.",
+      rect: { left: 100, top: 640, width: 700, height: 48, right: 800, bottom: 688 },
+      pointer: { x: 640, y: 660 },
+    };
+    const above = computeHoldPopoverLayout(bottomRow, 320, 128, 1024, 720);
+    expect(above.placement).toBe("above");
+    expect(above.top + 128).toBeLessThanOrEqual(720 - 12);
+    expect(above.top).toBeLessThanOrEqual(bottomRow.rect.top - 10);
+    // Cursor was near x=640 on a wide row, so popover tracks near pointer instead of far-left x=100.
+    expect(above.left).toBeGreaterThan(420);
+    expect(above.left + 320).toBeLessThanOrEqual(1024 - 12);
+
+    // Tall container anchors around pointer.y instead of jumping past the container bounds.
+    const tallBlock: HoldDescriptionPayload = {
+      title: "Блок",
+      text: "Короткое описание",
+      rect: { left: 80, top: 60, width: 500, height: 460, right: 580, bottom: 520 },
+      pointer: { x: 240, y: 200 },
+    };
+    const nearCursor = computeHoldPopoverLayout(tallBlock, 260, 96, 1024, 720);
+    expect(nearCursor.placement).toBe("below");
+    expect(nearCursor.top).toBeGreaterThanOrEqual(210);
+    expect(nearCursor.top).toBeLessThan(260);
+
+    // Partially offscreen scrolled element still clamps strictly inside viewport margins.
+    const clipped: HoldDescriptionPayload = {
+      title: "Край",
+      text: "Длинное описание ".repeat(8),
+      rect: { left: -40, top: -20, width: 140, height: 60, right: 100, bottom: 40 },
+    };
+    const safe = computeHoldPopoverLayout(clipped, 340, 140, 600, 400);
+    expect(safe.left).toBeGreaterThanOrEqual(12);
+    expect(safe.top).toBeGreaterThanOrEqual(12);
+    expect(safe.left + 340).toBeLessThanOrEqual(600 - 12);
+    expect(safe.top + 140).toBeLessThanOrEqual(400 - 12);
+
+    // Zero-rect fallback (e.g. detached element or keyboard F1) stays valid and inside viewport.
+    const zeroRect: HoldDescriptionPayload = {
+      title: "F1",
+      text: "Справка с клавиатуры",
+      rect: { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 },
+    };
+    const fallback = computeHoldPopoverLayout(zeroRect, 0, 0, 800, 600);
+    expect(fallback.left).toBeGreaterThanOrEqual(12);
+    expect(fallback.top).toBeGreaterThanOrEqual(12);
+    expect(fallback.maxW).toBeLessThanOrEqual(340);
+
+    // Narrow and short viewports (e.g. high WebView zoom) strictly keep popover inside bounds.
+    const narrow = computeHoldPopoverLayout(bottomRow, 200, 110, 200, 720);
+    expect(narrow.maxW).toBeLessThanOrEqual(200 - narrow.left * 2);
+    expect(narrow.left).toBeGreaterThanOrEqual(4);
+    expect(narrow.left + narrow.maxW).toBeLessThanOrEqual(200);
+
+    const tiny = computeHoldPopoverLayout(bottomRow, 180, 120, 120, 100);
+    expect(tiny.left).toBeGreaterThanOrEqual(4);
+    expect(tiny.top).toBeGreaterThanOrEqual(4);
+    expect(tiny.left + tiny.maxW).toBeLessThanOrEqual(120);
+    expect(tiny.top + tiny.maxH).toBeLessThanOrEqual(100);
+  });
+
+  it("keeps click suppressed when leaving container after hold triggers, waiting >450ms, and releasing back on button or outside", async () => {
+    vi.useFakeTimers();
+    const scopeRoot = document.createElement("div");
+    scopeRoot.innerHTML = `<button type="button" class="rail-tab"><span class="rail-label">Приватность</span></button>`;
+    const scopedTab = scopeRoot.querySelector<HTMLButtonElement>(".rail-tab")!;
+    let scopedClicks = 0;
+    scopedTab.addEventListener("click", () => {
+      scopedClicks += 1;
+    });
+    document.body.append(scopeRoot);
+    const scope = holdDescriptionScope(scopeRoot);
+
+    try {
+      // Scenario 1: hold triggers -> leave scope -> wait >450ms -> return & release -> click MUST still be suppressed.
+      await fireEvent.pointerDown(scopedTab, { button: 0, pointerId: 41, pointerType: "mouse" });
+      await vi.advanceTimersByTimeAsync(700);
+      expect(holdDescriptionState.current?.title).toBe("Приватность");
+
+      await fireEvent.pointerLeave(scopeRoot, { pointerId: 41, pointerType: "mouse" });
+      await vi.advanceTimersByTimeAsync(900);
+      await fireEvent.pointerUp(scopedTab, { button: 0, pointerId: 41, pointerType: "mouse" });
+      await fireEvent.click(scopedTab);
+      expect(scopedClicks).toBe(0);
+
+      // After post-release grace window expires, normal clicks work again.
+      await vi.advanceTimersByTimeAsync(500);
+      await fireEvent.click(scopedTab);
+      expect(scopedClicks).toBe(1);
+
+      // Scenario 2: hold triggers -> leave scope -> release outside scope on window -> session cleans up.
+      closeHoldDescription();
+      await fireEvent.pointerDown(scopedTab, { button: 0, pointerId: 42, pointerType: "mouse" });
+      await vi.advanceTimersByTimeAsync(700);
+      await fireEvent.pointerLeave(scopeRoot, { pointerId: 42, pointerType: "mouse" });
+      await fireEvent.pointerUp(window, { button: 0, pointerId: 42, pointerType: "mouse" });
+      await vi.advanceTimersByTimeAsync(500);
+      await fireEvent.click(scopedTab);
+      expect(scopedClicks).toBe(2);
+
+      // Scenario 3: leaving before 650ms cancels pending hold without opening popover.
+      closeHoldDescription();
+      await fireEvent.pointerDown(scopedTab, { button: 0, pointerId: 43, pointerType: "mouse" });
+      await vi.advanceTimersByTimeAsync(200);
+      await fireEvent.pointerLeave(scopeRoot, { pointerId: 43, pointerType: "mouse" });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(holdDescriptionState.current).toBeNull();
+    } finally {
+      scope.destroy();
+      scopeRoot.remove();
+    }
+  });
+
+  it("supports controlled HoldDescriptionPopover mode and passes pointer coordinates only on pointer hold (not F1)", async () => {
+    vi.useFakeTimers();
+    const ondismiss = vi.fn();
+    const bottomItem: HoldDescriptionPayload = {
+      title: "Иконки Эллада",
+      text: "Античная чеканка и орнамент для всех панелей клиента.",
+      rect: { left: 300, top: window.innerHeight - 52, width: 220, height: 44, right: 520, bottom: window.innerHeight - 8 },
+      pointer: { x: 410, y: window.innerHeight - 30 },
+    };
+
+    const view = render(HoldDescriptionPopover, { props: { item: bottomItem, ondismiss } });
+    const pop = view.container.querySelector<HTMLElement>(".global-hold-desc");
+    expect(pop).not.toBeNull();
+    expect(pop?.dataset.placement).toBe("above");
+    expect(pop?.textContent).toContain("Иконки Эллада");
+
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(ondismiss).toHaveBeenCalledTimes(1);
+
+    await fireEvent.click(view.getByRole("button", { name: "Закрыть описание" }));
+    expect(ondismiss).toHaveBeenCalledTimes(2);
+    view.unmount();
+
+    // Pointer hold attaches cursor coords, whereas F1 omits pointer.
+    const onshow = vi.fn();
+    const btn = document.createElement("button");
+    btn.textContent = "Кнопка";
+    document.body.append(btn);
+    const action = holdDescription(btn, { title: "Кнопка", text: "Описание кнопки", onshow });
+    try {
+      await fireEvent.pointerDown(btn, { button: 0, pointerId: 21, pointerType: "mouse", clientX: 333, clientY: 444 });
+      await vi.advanceTimersByTimeAsync(700);
+      expect(onshow).toHaveBeenCalledTimes(1);
+      expect(onshow.mock.calls[0][0].pointer).toEqual({ x: 333, y: 444 });
+      await fireEvent.pointerUp(btn, { button: 0, pointerId: 21, pointerType: "mouse" });
+
+      await fireEvent.keyDown(btn, { key: "F1" });
+      expect(onshow).toHaveBeenCalledTimes(2);
+      expect(onshow.mock.calls[1][0].pointer).toBeUndefined();
+    } finally {
+      action.destroy();
+      btn.remove();
     }
   });
 });

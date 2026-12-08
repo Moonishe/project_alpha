@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon, { type IconName } from "./Icon.svelte";
   import { onMount, tick, untrack } from "svelte";
   import {
     api,
@@ -228,59 +229,58 @@
     if (!settings.emojiKeepOpen) onclose();
   }
 
-  const RECENT_KEY = "kyus.recentEmoji";
+  const RECENT_KEY = "project_alpha.recentEmoji";
   const RECENT_MAX = 24;
 
   type EmojiGroup = {
     id: string;
     title: string;
-    icon: string;
+    icon: IconName;
     list: string;
   };
 
-  const RECENT_ICON = "M12 7v5l3 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z";
 
   const GROUPS: EmojiGroup[] = [
     {
       id: "smileys",
       title: "Смайлы",
-      icon: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9 10h.01M15 10h.01M8.5 14.5a4 4 0 0 0 7 0",
+      icon: "smile",
       list: "😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘 😗 😙 😚 😋 😛 😝 😜 🤪 🤨 🧐 🤓 😎 🥳 😏 😒 😞 😔 😟 😕 🙁 😣 😖 😫 😩 🥺 😢 😭 😤 😠 😡 🤬 🤯 😳 🥵 🥶 😱 😨 😰 😥 😓 🤗 🤔 🫡 🤭 🤫 🤥 😶 😐 😑 😬 🙄 😯 😦 😧 😮 😲 🥱 😴 🤤 😪 😵 🤐 🥴 🤢 🤮 🤧 😷 🤒 🤕 🤑 🤠 😈 👿 💀 👻 👽 🤖 💩 😺 😸 😹 😻 😼 😽 🙀 😿 😾",
     },
     {
       id: "gestures",
       title: "Жесты",
-      icon: "M12 11V5a1.5 1.5 0 0 1 3 0v6m0-3a1.5 1.5 0 0 1 3 0v5a6 6 0 0 1-12 0v-3a1.5 1.5 0 0 1 3 0V7a1.5 1.5 0 0 1 3 0",
+      icon: "hand",
       list: "👍 👎 👌 🤌 🤏 ✌️ 🤞 🫰 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ ✋ 🤚 🖐 🖖 👋 🤝 🙏 👏 🙌 🫶 👐 🤲 💪 🦾 ✍️ 💅 🤳 👀 👁 🧠 🫀 👂 👃 👅 👄 💋",
     },
     {
       id: "hearts",
       title: "Сердца",
-      icon: "M12 20s-7-4.5-8.5-9A4.5 4.5 0 0 1 12 6.8 4.5 4.5 0 0 1 20.5 11C19 15.5 12 20 12 20z",
+      icon: "heart",
       list: "❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❣️ 💕 💞 💓 💗 💖 💘 💝 💟 ❤️‍🔥 ❤️‍🩹 🔥 ✨ 🌟 ⭐ 💫 💥 💯",
     },
     {
       id: "nature",
       title: "Животные и природа",
-      icon: "M6 19C6 11 12 5 20 5c0 8-6 14-14 14zm0 0l6-6",
+      icon: "leaf",
       list: "🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🙈 🙉 🙊 🐔 🐧 🐦 🦆 🦅 🦉 🐺 🐗 🐴 🦄 🐝 🦋 🐌 🐞 🐢 🐍 🐙 🦀 🐠 🐬 🐳 🦈 🌵 🌲 🌴 🌱 🍀 🍁 🌸 🌹 🌻 🌞 🌙 ⛅ 🌈 ❄️ ☔ 🌊",
     },
     {
       id: "food",
       title: "Еда",
-      icon: "M4 10h12v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5v-5zm12 1h2a2 2 0 0 1 0 4h-2M7 6v2M11 6v2",
+      icon: "cup",
       list: "🍏 🍎 🍐 🍊 🍋 🍌 🍉 🍇 🍓 🫐 🍒 🍑 🥭 🍍 🥥 🥝 🍅 🥑 🥦 🌽 🥕 🥔 🍞 🧀 🥚 🍳 🥓 🍗 🍔 🍟 🍕 🌭 🌮 🍣 🍜 🍝 🍰 🎂 🍩 🍪 🍫 🍬 🍿 ☕ 🍵 🧃 🥤 🍺 🍷 🥂",
     },
     {
       id: "objects",
       title: "Занятия и предметы",
-      icon: "M12 3l2.4 5 5.6.8-4 3.9.9 5.5L12 15.6 7.1 18.2l.9-5.5-4-3.9 5.6-.8z",
+      icon: "star",
       list: "⚽ 🏀 🏈 🎾 🏐 🎮 🕹 🎲 🎯 🎳 🎸 🎧 🎤 🎬 🎨 🏆 🥇 🎁 🎉 🎊 🎈 💻 ⌨️ 🖥 📱 📷 💡 🔦 📚 📝 ✏️ 📌 📎 🔑 🔒 💰 💳 ⏰ 🚗 ✈️ 🚀 🏠 ⛺",
     },
     {
       id: "symbols",
       title: "Символы",
-      icon: "M9 4 7 20M17 4l-2 16M4 9h16M3 15h16",
+      icon: "hash",
       list: "✅ ❌ ⭕ ❗ ❓ ‼️ ⁉️ 💤 🆗 🆒 🆕 🔝 ➕ ➖ ✖️ ➗ ♾ 💲 ©️ ®️ ™️ 🔴 🟠 🟡 🟢 🔵 🟣 ⚫ ⚪ ⬆️ ⬇️ ⬅️ ➡️ 🔄 🔁 ▶️ ⏸ ⏹",
     },
   ];
@@ -386,9 +386,8 @@
     "🔄": "обновить повтор sync refresh",
   };
 
-  const FAVORITES_KEY = "kyus.favoriteEmojis";
+  const FAVORITES_KEY = "project_alpha.favoriteEmojis";
   const FAVORITES_MAX = 36;
-  const FAVORITE_ICON = "M12 3l2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 16.9 6.6 19.8l1-6.1-4.4-4.3 6.1-.9z";
 
   function loadRecent(): string[] {
     try {
@@ -454,12 +453,12 @@
 
   const categories = $derived.by(() => {
     const base = GROUPS.map((g) => ({ id: g.id, title: g.title, icon: g.icon }));
-    const head: { id: string; title: string; icon: string }[] = [];
+    const head: { id: string; title: string; icon: IconName }[] = [];
     if (favorites.length > 0) {
-      head.push({ id: "favorites", title: "Избранные ★", icon: FAVORITE_ICON });
+      head.push({ id: "favorites", title: "Избранные", icon: "star" });
     }
     if (recent.length > 0) {
-      head.push({ id: "recent", title: "Недавние", icon: RECENT_ICON });
+      head.push({ id: "recent", title: "Недавние", icon: "clock" });
     }
     return [...head, ...base];
   });
@@ -955,16 +954,7 @@
           tabindex={activeCat === cat.id ? 0 : -1}
           onclick={() => selectCategory(cat.id)}
         >
-          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-            <path
-              d={cat.icon}
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
+          <Icon name={cat.icon} size={16} tone="solid" />
         </button>
       {/each}
     </div>
@@ -1060,7 +1050,7 @@
   >
     {#if !trimmedQuery && favorites.length > 0}
       <div class="emoji-group-block">
-        <p class="group" data-group="favorites">Избранные ★</p>
+        <p class="group" data-group="favorites">Избранные</p>
         <div class="grid">
           {#each favorites as emoji (emoji)}
             {@const key = `favorites:${emoji}`}
@@ -1131,7 +1121,7 @@
     left: max(12px, calc((100% - 820px) / 2 + 16px));
     z-index: var(--z-picker, 35);
     width: min(340px, calc(100% - 24px));
-    max-height: min(320px, calc(100dvh - 132px));
+    max-height: min(320px, max(0px, calc(100dvh - var(--chat-bottom-inset, 68px) - 24px)));
     display: flex;
     flex-direction: column;
     padding: 8px;
@@ -1189,7 +1179,7 @@
     border: 0;
     border-radius: 999px;
     background: color-mix(in srgb, var(--text) 8%, transparent);
-    font-size: 13px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
     opacity: 0.65;
   }
@@ -1233,7 +1223,7 @@
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
   }
 
-  :global(:root[data-theme="light"]) .emoji-search {
+  :global(:where(:root[data-theme="light"])) .emoji-search {
     background: rgb(255 255 255 / 78%);
     border-color: rgb(15 23 42 / 12%);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
@@ -1501,6 +1491,14 @@
 
   .picker-more-btn:hover {
     background: color-mix(in srgb, var(--text) 10%, transparent);
+  }
+
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .emoji-panel {
+    animation: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) :is(.grid button, .emoji-cats button[role="tab"]) {
+    transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

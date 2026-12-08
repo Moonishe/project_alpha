@@ -178,7 +178,8 @@ describe("FolderManagerModal", () => {
     const titleInput = getByPlaceholderText("Название папки") as HTMLInputElement;
     expect(titleInput.value).toBe("Работа");
     await fireEvent.input(titleInput, { target: { value: "Офис" } });
-    await fireEvent.click(getByRole("button", { name: "Без" }));
+    expect(getByRole("button", { name: "Значок: Работа" }).getAttribute("aria-pressed")).toBe("true");
+    await fireEvent.click(getByRole("button", { name: "Авто" }));
     await fireEvent.click(getByRole("button", { name: "Каналы" }));
 
     await fireEvent.click(getByRole("button", { name: "Сохранить" }));

@@ -7,10 +7,11 @@ vi.mock("@tauri-apps/api/core", async () => {
 
 import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import ForwardPicker from "../ForwardPicker.svelte";
+import PrivacySecuritySection from "../PrivacySecuritySection.svelte";
 import QuickSwitcherModal from "../QuickSwitcherModal.svelte";
 import TranslationSettingsSection from "../TranslationSettingsSection.svelte";
 import { makeDialog, makeSettings } from "../test-setup/fixtures";
-import { callsOf, resetTauriMock } from "../test-setup/tauri";
+import { callsOf, deferredInvoke, resetTauriMock } from "../test-setup/tauri";
 
 beforeEach(() => {
   localStorage.clear();
@@ -67,7 +68,7 @@ describe("Wave 3 & 4 UI controls", () => {
   it("shows recent forward targets tab in ForwardPicker", async () => {
     const alice = makeDialog({ id: 10, title: "Alice" });
     const bob = makeDialog({ id: 20, title: "Bob" });
-    localStorage.setItem("kyus.recentForwards.v1:slot1", JSON.stringify([20]));
+    localStorage.setItem("project_alpha.recentForwards.v1:slot1", JSON.stringify([20]));
 
     const onpick = vi.fn();
     const { getByText } = render(ForwardPicker, {
@@ -112,5 +113,77 @@ describe("Wave 3 & 4 UI controls", () => {
     expect(item).toBeTruthy();
     await fireEvent.click(item!);
     expect(onopensettings).toHaveBeenCalledWith("tools");
+  });
+
+  it("preserves unsaved LLM provider drafts when switching back and renders opus bitrate error", async () => {
+    const bitrateReq = deferredInvoke("set_voice_bitrate");
+    const base = makeSettings({
+      translationProvider: "llm",
+      llmProvider: "openai",
+      llmModel: "gpt-4o-mini",
+      llmBaseUrl: "https://api.openai.com/v1/chat/completions",
+      llmApiKeys: "sk-openai-saved",
+    });
+    const { container } = render(TranslationSettingsSection, {
+      props: { privacy: base },
+    });
+
+    const providerSelect = container.querySelector('select[aria-label="LLM Провайдер"]') as HTMLSelectElement;
+    const keyArea = container.querySelector("textarea.tr-area") as HTMLTextAreaElement;
+    await fireEvent.input(keyArea, { target: { value: "sk-openai-unsaved-draft" } });
+    await fireEvent.change(providerSelect, { target: { value: "groq" } });
+    expect(keyArea.value).toBe("");
+
+    await fireEvent.change(providerSelect, { target: { value: "openai" } });
+    expect(keyArea.value).toBe("sk-openai-unsaved-draft");
+
+    const opusSelect = container.querySelector('select[aria-label="Битрейт голосовых"]') as HTMLSelectElement;
+    await fireEvent.change(opusSelect, { target: { value: "64" } });
+    bitrateReq.reject(new Error("bitrate boom"));
+    await vi.waitFor(() => {
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("bitrate boom");
+    });
+    expect(opusSelect.value).toBe("32");
+
+    // Success path must retain the saved bitrate even when onprivacyUpdated is omitted.
+    const bitrateOk = deferredInvoke("set_voice_bitrate");
+    await fireEvent.change(opusSelect, { target: { value: "48" } });
+    bitrateOk.resolve(makeSettings({ ...base, voiceBitrateKbps: 48 }));
+    await vi.waitFor(() => {
+      expect(opusSelect.disabled).toBe(false);
+    });
+    expect(opusSelect.value).toBe("48");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("shows loading state in PrivacySecuritySection instead of false 'Rust PIN не задан' while status loads", async () => {
+    const statusReq = deferredInvoke("get_security_status");
+
+    const { container } = render(PrivacySecuritySection, {
+      props: {
+        privacy: makeSettings(),
+        accounts: [],
+        onprivacyUpdated: vi.fn(),
+        onsecurityUpdated: vi.fn(),
+      },
+    });
+
+    expect(container.textContent).toContain("Проверка статуса Rust PIN");
+    expect(container.textContent).not.toContain("Rust PIN не задан");
+
+    statusReq.resolve({
+      hasPin: false,
+      hasPanicPin: false,
+      hiddenSlots: [],
+      safeSlot: null,
+      autoHideTimeoutSec: 120,
+      hideNotifications: true,
+      hideSettingsWhenMasked: true,
+      revealed: false,
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Rust PIN не задан");
+    });
   });
 });

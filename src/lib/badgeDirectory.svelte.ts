@@ -1,13 +1,15 @@
 import { fetch as httpFetch } from "@tauri-apps/plugin-http";
-import kyusRoles from "./assets/kyus-roles.json";
+import projectAlphaRoles from "./assets/project-alpha-roles.json";
+import { readMigratedStorage } from "./storageMigration";
 
-type KyusBadge = "kyus-user" | "kyus-supporter" | "kyus-admin";
+type ProjectAlphaBadge = "project_alpha-user" | "project_alpha-supporter" | "project_alpha-admin";
 type ExteraBadge = "extera-supporter" | "extera-developer";
-export type ClientBadge = KyusBadge | ExteraBadge;
-export const LOCAL_KYUS_ACCOUNTS = Symbol("local kyus accounts");
+export type ClientBadge = ProjectAlphaBadge | ExteraBadge;
+export const LOCAL_PROJECT_ALPHA_ACCOUNTS = Symbol("local project_alpha accounts");
 
 const EXTERA_PROFILES_URL = "https://api.exteragram.app/api/v1/profiles";
-const CACHE_KEY = "kyus.extera-badges.v1";
+const CACHE_KEY = "project_alpha.extera-badges.v1";
+const LEGACY_CACHE_KEY = "kyus.extera-badges.v1";
 const REFRESH_MS = 24 * 60 * 60 * 1000;
 const RETRY_MS = 5 * 60 * 1000;
 const MAX_PROFILES_BYTES = 4 * 1024 * 1024;
@@ -16,15 +18,15 @@ function validPeerId(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-const kyusById = new Map<number, KyusBadge>();
+const projectAlphaById = new Map<number, ProjectAlphaBadge>();
 // Later entries win when a user belongs to several groups.
 for (const [badge, ids] of [
-  ["kyus-user", kyusRoles.users],
-  ["kyus-supporter", kyusRoles.supporters],
-  ["kyus-admin", kyusRoles.admins],
+  ["project_alpha-user", projectAlphaRoles.users],
+  ["project_alpha-supporter", projectAlphaRoles.supporters],
+  ["project_alpha-admin", projectAlphaRoles.admins],
 ] as const) {
   for (const id of ids) {
-    if (validPeerId(id)) kyusById.set(id, badge);
+    if (validPeerId(id)) projectAlphaById.set(id, badge);
   }
 }
 
@@ -52,23 +54,23 @@ function toSortedFloat64(ids: Iterable<number>): Float64Array {
   return new Float64Array(unique);
 }
 
-export function badgesForPeer(id: number | null, localKyus = false): ClientBadge[] {
+export function badgesForPeer(id: number | null, localProjectAlpha = false): ClientBadge[] {
   if (!validPeerId(id)) return [];
-  const kyus = kyusById.get(id) ?? (localKyus ? "kyus-user" : null);
+  const projectAlpha = projectAlphaById.get(id) ?? (localProjectAlpha ? "project_alpha-user" : null);
   const extera: ExteraBadge | null = hasSortedId(exteraDevs, id)
     ? "extera-developer"
     : hasSortedId(exteraSupporters, id)
       ? "extera-supporter"
       : null;
   const badges: ClientBadge[] = [];
-  if (kyus) badges.push(kyus);
+  if (projectAlpha) badges.push(projectAlpha);
   if (extera) badges.push(extera);
   return badges;
 }
 
 function restoreCache(now: number) {
   try {
-    const stored = localStorage.getItem(CACHE_KEY);
+    const stored = readMigratedStorage(CACHE_KEY, LEGACY_CACHE_KEY);
     if (!stored) return;
     const parsed = JSON.parse(stored) as {
       v?: unknown;

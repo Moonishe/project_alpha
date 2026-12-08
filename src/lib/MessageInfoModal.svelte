@@ -3,6 +3,7 @@
   import Avatar from "./Avatar.svelte";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
+  import { overlayAboveDrawerOpen } from "./overlay";
   import { formatTechnicalDetailRows } from "./messageDetails";
   import { sanitizeDisplayLabel } from "./textSanitize";
   import {
@@ -75,9 +76,11 @@
   });
 
   function handleKeydown(event: KeyboardEvent) {
+    if (overlayAboveDrawerOpen(boxEl)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
+      event.stopImmediatePropagation();
       onclose();
       return;
     }
@@ -118,13 +121,14 @@
   });
 </script>
 
+<svelte:window onkeydowncapture={handleKeydown} />
+
 <div
   class="revisions"
   role="dialog"
   aria-modal="true"
   aria-label="Информация о сообщении"
   tabindex="-1"
-  onkeydown={handleKeydown}
 >
   <button
     class="revisions-backdrop"

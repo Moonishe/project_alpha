@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import Logo from "../lib/Logo.svelte";
+  import { settings } from "../lib/settings.svelte";
 
   let {
     title = "",
@@ -23,10 +24,13 @@
   {@render top?.()}
   <section class="wrap">
     <div class="card glass-panel-static" class:wide>
+      <div class="card-welcome-beam" aria-hidden="true"></div>
       <header class="card-bar">
         <div class="brand">
-          <Logo size={26} />
-          <span class="brand-name">kyus</span>
+          <span class="logo-slot" data-welcome-logo-slot>
+            <Logo size={26} pack={settings.iconPack} />
+          </span>
+          <span class="brand-name">project_alpha</span>
         </div>
         {#if headerRight}
           <div class="bar-right">
@@ -77,17 +81,135 @@
   }
 
   .card {
-    width: min(408px, 100%);
+    position: relative;
+    width: min(420px, 100%);
     margin: auto 0;
     border-radius: var(--radius-sheet, 20px);
+    border: 1px solid var(--contour-edge);
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    transition: width 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+    transition:
+      width 380ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 240ms ease,
+      box-shadow 300ms ease;
+  }
+
+  .logo-slot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    flex: none;
+  }
+
+  .logo-slot:global([data-welcome-logo-hidden="true"]) {
+    visibility: hidden;
+  }
+
+  .card-welcome-beam {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 220px;
+    height: 2px;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--accent) 82%, transparent) 38%,
+      #ffffff 54%,
+      color-mix(in srgb, var(--accent) 70%, transparent) 72%,
+      transparent 100%
+    );
+    opacity: 0;
+    pointer-events: none;
+    z-index: 4;
+    transform: translate3d(-220px, 0, 0);
+  }
+
+  /* Keep exact layout geometry for one-shot FLIP measurement while intro plays. */
+  :global([data-welcome-phase="intro"]) .card {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  :global([data-welcome-reveal="active"]) .card {
+    animation: card-welcome-bloom calc(560ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  :global([data-welcome-reveal="active"]) .card-welcome-beam {
+    animation: card-beam-sweep calc(720ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 0.85, 0.32, 1) calc(110ms * var(--anim-speed-scale, 1)) both;
+  }
+
+  :global([data-welcome-reveal="active"]) .brand-name {
+    animation: card-item-rise calc(420ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) calc(340ms * var(--anim-speed-scale, 1)) both;
+  }
+
+  :global([data-welcome-reveal="active"]) .bar-right {
+    animation: card-item-rise calc(440ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) calc(170ms * var(--anim-speed-scale, 1)) both;
+  }
+
+  :global([data-welcome-reveal="active"]) .card-foot {
+    animation: card-item-rise calc(460ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) calc(390ms * var(--anim-speed-scale, 1)) both;
+  }
+
+  @keyframes card-welcome-bloom {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 14px, 0) scale(0.974);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes card-item-rise {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 7px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes card-beam-sweep {
+    0% {
+      opacity: 0;
+      transform: translate3d(-120px, 0, 0);
+    }
+    24% {
+      opacity: 0.92;
+    }
+    82% {
+      opacity: 0.55;
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(540px, 0, 0);
+    }
+  }
+
+  :global(:root[data-reduced-motion="true"]) .card,
+  :global(:root[data-reduced-motion="true"]) .card-welcome-beam,
+  :global(:root[data-reduced-motion="true"]) .brand-name,
+  :global(:root[data-reduced-motion="true"]) .bar-right,
+  :global(:root[data-reduced-motion="true"]) .card-foot,
+  :global(:root[data-eco="true"]) .card-welcome-beam {
+    animation: none !important;
   }
 
   .card.wide {
-    width: min(632px, 100%);
+    width: min(656px, 100%);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .card {
+      transition: none;
+    }
   }
 
   .card-bar {
@@ -107,8 +229,8 @@
 
   .brand-name {
     font-size: calc(15px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
-    letter-spacing: -0.02em;
+    font-weight: 700;
+    letter-spacing: -0.035em;
     color: var(--text);
   }
 
@@ -121,14 +243,14 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
-    padding: 24px;
+    padding: 28px 30px;
   }
 
   .card-title {
     margin: 0;
     font-size: calc(19px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
-    letter-spacing: -0.02em;
+    font-weight: 700;
+    letter-spacing: -0.035em;
     line-height: 1.25;
     color: var(--text);
   }
@@ -169,6 +291,13 @@
   @media (prefers-reduced-motion: reduce) {
     .card {
       transition: none;
+    }
+    .card,
+    .card-welcome-beam,
+    .brand-name,
+    .bar-right,
+    .card-foot {
+      animation: none !important;
     }
   }
 </style>

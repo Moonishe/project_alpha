@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import Avatar from "./Avatar.svelte";
+  import Icon from "./Icon.svelte";
   import {
     formatBirthdayShort,
     nearestBirthdays,
@@ -238,6 +239,7 @@
       use:squish={{ scale: 0.96 }}
       aria-haspopup="dialog"
       aria-expanded={open}
+      aria-label={`Дни рождения: ${pillGroups.map((group) => group.dateLabel).join(", ")}`}
       onclick={() => (open = !open)}
     >
       {#each pillGroups as group, i (group.key)}
@@ -245,8 +247,9 @@
           <span class="bday-sep" aria-hidden="true"></span>
         {/if}
         <span class="bday-seg" data-days-until={group.key}>
+          {#if i === 0}<Icon name="cake" size={15} tone="solid" />{/if}
           <span class="bday-label" class:secondary={i > 0}>
-            {i === 0 ? `🎂 ${group.dateLabel}` : group.dateLabel}
+            {group.dateLabel}
           </span>
           <span class="bday-avas" aria-hidden="true">
             {#each group.items.slice(0, pillGroups.length > 1 ? 2 : 3) as person (person.peerId)}
@@ -450,6 +453,14 @@
   }
 
   :global(:root[data-eco="true"]) .bday-popover {
+    animation: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .bday-pill {
+    transition: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .bday-popover {
     animation: none;
   }
 

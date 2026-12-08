@@ -6,63 +6,75 @@ import { clearSettingsPresetsSlot } from "./settingsPresets";
 import { clearTextPreviewCache } from "./TextFilePreview.svelte";
 import { clearLookerSlot } from "./theLooker.svelte";
 
-const DRAFTS_KEY = "kyus.drafts";
-const RECENT_FORWARDS_PREFIX = "kyus.recentForwards.v1:";
-const CHAT_ORDER_PREFIX = "kyus.chatOrder:";
-const FOLDER_ORDER_PREFIX = "kyus.folderOrder:";
-const MIRROR_PREFIX = "kyus:mirror:";
+const DRAFTS_KEYS = ["project_alpha.drafts", "kyus.drafts"] as const;
+const RECENT_FORWARDS_PREFIXES = ["project_alpha.recentForwards.v1:", "kyus.recentForwards.v1:"] as const;
+const CHAT_ORDER_PREFIXES = ["project_alpha.chatOrder:", "kyus.chatOrder:"] as const;
+const FOLDER_ORDER_PREFIXES = ["project_alpha.folderOrder:", "kyus.folderOrder:"] as const;
+const MIRROR_PREFIXES = ["project_alpha:mirror:", "kyus:mirror:"] as const;
 
 /**
  * Erases every WebView-side localStorage / in-memory cache entry belonging to
- * a wiped or logged-out account slot. Shared by both Login.svelte (panic wipe
- * from the login screen) and Main.svelte (panic wipe / logout in-app) so both
- * entry points clear the exact same set of artifacts.
+ * a wiped or logged-out account slot (both current `project_alpha.*` and legacy `kyus.*`).
+ * Shared by both Login.svelte (panic wipe from the login screen) and Main.svelte
+ * (panic wipe / logout in-app) so both entry points clear the exact same set of artifacts.
  */
 export function clearSlotWebData(slot: string): boolean {
   if (!slot) return true;
   let storageOk = true;
   const draftPrefix = `${slot}:`;
 
-  try {
-    if (typeof localStorage !== "undefined") {
-      const raw = localStorage.getItem(DRAFTS_KEY);
-      if (raw !== null) {
-        let parsed: unknown = null;
-        let parseFailed = false;
-        try {
-          parsed = JSON.parse(raw);
-        } catch {
-          parseFailed = true;
-        }
-        if (parseFailed || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          // Corrupt/unexpected shape must not leave stale data behind on wipe.
-          if (parseFailed) storageOk = false;
-          localStorage.removeItem(DRAFTS_KEY);
-        } else {
-          const next = Object.fromEntries(
-            Object.entries(parsed as Record<string, unknown>).filter(
-              ([key]) => !key.startsWith(draftPrefix),
-            ),
-          );
-          localStorage.setItem(DRAFTS_KEY, JSON.stringify(next));
+  for (const draftsKey of DRAFTS_KEYS) {
+    try {
+      if (typeof localStorage !== "undefined") {
+        const raw = localStorage.getItem(draftsKey);
+        if (raw !== null) {
+          let parsed: unknown = null;
+          let parseFailed = false;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            parseFailed = true;
+          }
+          if (parseFailed || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            // Corrupt/unexpected shape must not leave stale data behind on wipe.
+            if (parseFailed) storageOk = false;
+            localStorage.removeItem(draftsKey);
+          } else {
+            const next = Object.fromEntries(
+              Object.entries(parsed as Record<string, unknown>).filter(
+                ([key]) => !key.startsWith(draftPrefix),
+              ),
+            );
+            if (Object.keys(next).length === 0) {
+              localStorage.removeItem(draftsKey);
+            } else {
+              localStorage.setItem(draftsKey, JSON.stringify(next));
+            }
+          }
         }
       }
+    } catch {
+      // Never delete the shared drafts key on a storage/quota error (that would wipe other slots).
+      storageOk = false;
     }
-  } catch {
-    // Never delete the shared DRAFTS_KEY on a storage/quota error (that would wipe other slots).
-    storageOk = false;
   }
 
   try {
     if (typeof localStorage !== "undefined") {
-      localStorage.removeItem(`${RECENT_FORWARDS_PREFIX}${slot}`);
-      localStorage.removeItem(`${FOLDER_ORDER_PREFIX}${slot}`);
-      const chatOrderPrefix = `${CHAT_ORDER_PREFIX}${slot}:`;
-      const mirrorPrefix = `${MIRROR_PREFIX}${slot}:`;
+      for (const prefix of RECENT_FORWARDS_PREFIXES) {
+        localStorage.removeItem(`${prefix}${slot}`);
+      }
+      for (const prefix of FOLDER_ORDER_PREFIXES) {
+        localStorage.removeItem(`${prefix}${slot}`);
+      }
+      const matchPrefixes = [
+        ...CHAT_ORDER_PREFIXES.map((p) => `${p}${slot}:`),
+        ...MIRROR_PREFIXES.map((p) => `${p}${slot}:`),
+      ];
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i += 1) {
         const key = localStorage.key(i);
-        if (key && (key.startsWith(chatOrderPrefix) || key.startsWith(mirrorPrefix))) {
+        if (key && matchPrefixes.some((p) => key.startsWith(p))) {
           keysToRemove.push(key);
         }
       }
@@ -90,6 +102,23 @@ export function clearSlotWebData(slot: string): boolean {
       storageOk = false;
     }
   }
-
   return storageOk;
+}
+
+/**
+ * Async variant used by logout / Panic PIN paths: clears all WebView storage AND
+ * awaits Rust DPAPI `secret_wipe_slot`, returning `false` if either step fails.
+ */
+export async function clearSlotWebDataAsync(slot: string): Promise<boolean> {
+  if (!slot) return true;
+  let ok = clearSlotWebData(slot);
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    try {
+      const { api } = await import("./ipc");
+      await api.secretWipeSlot(slot);
+    } catch {
+      ok = false;
+    }
+  }
+  return ok;
 }

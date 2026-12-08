@@ -116,7 +116,7 @@ describe("floatingWindow action", () => {
     window.dispatchEvent(pointerEvent("pointerup", { clientX: 3000, clientY: -500 }));
     expect(node.classList.contains("ox-fw-dragging")).toBe(false);
 
-    const saved = JSON.parse(localStorage.getItem("kyus.win.drag-test")!);
+    const saved = JSON.parse(localStorage.getItem("project_alpha.win.drag-test")!);
     expect(saved.y).toBe(0);
     expect(saved.w).toBe(600);
     expect(saved.h).toBe(420);
@@ -160,7 +160,7 @@ describe("floatingWindow action", () => {
 
   it("restores persisted rect clamped to current viewport and resets on header dblclick", () => {
     localStorage.setItem(
-      "kyus.win.restore-test",
+      "project_alpha.win.restore-test",
       JSON.stringify({ x: 2500, y: 1500, w: 700, h: 500 }),
     );
     const { node, header } = buildModal(true);
@@ -177,7 +177,7 @@ describe("floatingWindow action", () => {
     // Double-clicking header resets position/size
     header.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     expect(node.style.left).toBe("");
-    expect(localStorage.getItem("kyus.win.restore-test")).toBeNull();
+    expect(localStorage.getItem("project_alpha.win.restore-test")).toBeNull();
 
     action.destroy();
   });

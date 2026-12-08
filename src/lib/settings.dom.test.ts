@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const KEY = "kyus.settings";
+const KEY = "project_alpha.settings";
 
 afterEach(() => {
   localStorage.removeItem(KEY);
@@ -301,7 +301,7 @@ describe("settings storage sanitization", () => {
 
     const { settings, applyVisualSettings, deriveCustomAccentTokens, saveSettings } = await import("./settings.svelte");
     expect(settings.accentPalette).toBe("custom");
-    expect(settings.customAccentColor).toBe("#5ea5e8");
+    expect(settings.customAccentColor).toBe("#e8edf7");
 
     for (const hex of ["#050505", "#ffff00", "#ff5e7e", "#14b8a6"]) {
       const dark = deriveCustomAccentTokens(hex, "dark");
@@ -416,5 +416,76 @@ describe("settings storage sanitization", () => {
     expect(mod.settings.pluginProtectionLevel).toBe("maximum");
     expect(mod.settings.linkGuardMode).toBe("strict");
     expect(mod.settings.zalgoFilter).toBe(true);
+  });
+
+  it("gates custom icon gradients and Fluid Liquid Glass tint layers under mono mode and preserves round-trip backup", async () => {
+    vi.resetModules();
+    document.documentElement.dataset.theme = "dark";
+    const mod = await import("./settings.svelte");
+    const style = document.documentElement.style;
+
+    mod.settings.iconTint = "accent";
+    mod.settings.iconGradients = {
+      dark: ["#dceeff", "#7ba7f0"],
+      light: ["#365577", "#3268b2"],
+    };
+    mod.applyVisualSettings("dark");
+
+    expect(style.getPropertyValue("--icon-gradient-start")).toMatch(/^#[0-9a-f]{6}$/);
+    expect(style.getPropertyValue("--icon-gradient-end")).toMatch(/^#[0-9a-f]{6}$/);
+    expect(style.getPropertyValue("--icon-gradient-start-default")).toBe(
+      style.getPropertyValue("--icon-gradient-start"),
+    );
+    expect(style.getPropertyValue("--icon-gradient-end-default")).toBe(
+      style.getPropertyValue("--icon-gradient-end"),
+    );
+    expect(style.getPropertyValue("--icon-gradient-start-on-accent")).toMatch(/^#[0-9a-f]{6}$/);
+    expect(style.getPropertyValue("--icon-gradient-end-on-accent")).toMatch(/^#[0-9a-f]{6}$/);
+    expect(document.documentElement.dataset.iconGradientBacking).toBe("true");
+    expect(style.getPropertyValue("--theme-glass-tint")).toContain("linear-gradient(");
+    expect(style.getPropertyValue("--theme-glass-tint-panel")).toContain("linear-gradient(");
+    expect(style.getPropertyValue("--theme-glass-tint-static")).toContain("linear-gradient(");
+    expect(style.getPropertyValue("--irid-cyan")).toContain("color-mix(");
+    expect(style.getPropertyValue("--irid-violet")).toContain("color-mix(");
+
+    // Extreme dark-on-dark source is auto-calibrated for icon legibility without mutating stored source.
+    mod.settings.iconGradients.dark = ["#111827", "#1e293b"];
+    mod.applyVisualSettings("dark");
+    expect(mod.settings.iconGradients.dark).toEqual(["#111827", "#1e293b"]);
+    expect(style.getPropertyValue("--icon-gradient-start")).not.toBe("#111827");
+
+    // Restore readable pair before testing mono gating & round-trip backup.
+    mod.settings.iconGradients.dark = ["#dceeff", "#7ba7f0"];
+    mod.applyVisualSettings("dark");
+
+    // Switching to mono clears active glass/icon gradient CSS tokens while keeping saved pairs intact.
+    mod.settings.iconTint = "mono";
+    mod.applyVisualSettings("dark");
+    expect(style.getPropertyValue("--icon-gradient-start")).toBe("");
+    expect(style.getPropertyValue("--icon-gradient-start-default")).toBe("");
+    expect(style.getPropertyValue("--icon-gradient-start-on-accent")).toBe("");
+    expect(document.documentElement.dataset.iconGradientBacking).toBe("false");
+    expect(style.getPropertyValue("--theme-glass-tint")).toBe("");
+    expect(style.getPropertyValue("--theme-glass-tint-panel")).toBe("");
+    expect(style.getPropertyValue("--theme-glass-tint-static")).toBe("");
+    expect(mod.settings.iconGradients.dark).toEqual(["#dceeff", "#7ba7f0"]);
+
+    // Switching back to adaptive restores all Liquid Glass tint layers immediately.
+    mod.settings.iconTint = "adaptive";
+    mod.applyVisualSettings("dark");
+    expect(style.getPropertyValue("--icon-gradient-start")).toMatch(/^#[0-9a-f]{6}$/);
+    expect(style.getPropertyValue("--theme-glass-tint-panel")).toContain("linear-gradient(");
+
+    // Backup export + import round-trips both dark and light gradient pairs cleanly.
+    const exported = mod.exportSettingsJson(true, "dark");
+    mod.settings.iconGradients = { dark: null, light: null };
+    mod.applyVisualSettings("dark");
+    expect(style.getPropertyValue("--theme-glass-tint")).toBe("");
+
+    mod.importSettingsJson(exported);
+    expect(mod.settings.iconGradients).toEqual({
+      dark: ["#dceeff", "#7ba7f0"],
+      light: ["#365577", "#3268b2"],
+    });
   });
 });

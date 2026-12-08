@@ -405,7 +405,8 @@ async fn get_or_connect(
     });
     let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
     if HY2_POOL_GEN.load(Ordering::SeqCst) != pool_gen {
-        return Ok(session);
+        session.conn.close(0u32.into(), b"reset");
+        return Err("connection pool reset during handshake".to_owned());
     }
     guard.retain(|_, conn| conn.close_reason().is_none());
     if let Some(existing) = guard.get(&key) {
@@ -461,9 +462,9 @@ pub async fn handle_tunnel(
     };
 
     let req = encode_hy2_tcp_request(target_addr, 0);
-    if remote_send.write_all(&req).await.is_err() {
+    let Ok(Ok(())) = tokio::time::timeout(CONNECT_TIMEOUT, remote_send.write_all(&req)).await else {
         return;
-    }
+    };
 
     // Read Hysteria2 TCP response prefix: [status:1][msg_len:varint][msg][pad_len:varint][pad]
     let mut hdr_buf = Vec::with_capacity(64);

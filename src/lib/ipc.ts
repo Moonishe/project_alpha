@@ -299,6 +299,11 @@ export type AppSettings = {
   voiceEchoCancellation: boolean;
   voiceAutoGain: boolean;
   voiceBitrateKbps: number;
+  streamerMode: boolean;
+  ghostReadOnReply: boolean;
+  ghostReadOnReact: boolean;
+  ghostReadOnVoice: boolean;
+  ghostStories: boolean;
 };
 
 /** Mirrors `DialogRow` in src-tauri/src/store/chats.rs. */
@@ -644,6 +649,21 @@ export type Folder = {
   pinnedPeers: number[];
   exclude: number[];
 };
+
+export interface AppPasscodeStatus {
+  enabled: boolean;
+  hasPanicCode: boolean;
+  autoLockMinutes: number;
+  failedAttempts: number;
+  cooldownRemainingSec: number;
+  corrupt: boolean;
+}
+
+export interface AppPasscodeVerifyResult {
+  outcome: "ok" | "panic" | "wrong" | "cooldown";
+  failedAttempts: number;
+  cooldownRemainingSec: number;
+}
 
 /** Input payload for creating or updating a Telegram chat folder. */
 export interface SaveFolderInput {
@@ -1103,7 +1123,97 @@ export type UiEvent =
   | { type: "unreadMark"; peerId: number; unreadMark: boolean }
   | { type: "dialogArchived"; peerId: number; archived: boolean }
   | { type: "dialogMuted"; peerId: number; muted: boolean }
-  | { type: "foldersChanged" };
+  | { type: "foldersChanged" }
+  | { type: "draft"; peerId: number; topicId?: number; text: string; date: number; replyToId?: number };
+
+export type GlobalSearchFilter =
+  | "all"
+  | "channels"
+  | "groups"
+  | "users"
+  | "photos"
+  | "video"
+  | "files"
+  | "links"
+  | "voice"
+  | "music";
+
+export type CloudDraft = {
+  peerId: number;
+  topicId?: number;
+  text: string;
+  date: number;
+  replyToId?: number;
+  noWebpage: boolean;
+};
+
+export type FilterPresetPack = {
+  id: string;
+  title: string;
+  description: string;
+  rules: string[];
+};
+
+export type FilterRuleError = {
+  rule: string;
+  error: string;
+};
+
+export type FilterMatchResult = {
+  index: number;
+  matched: boolean;
+  rule: string | null;
+  packId: string | null;
+};
+
+export type FilterBatchResponse = {
+  matches: FilterMatchResult[];
+  errors: FilterRuleError[];
+  compiledCount: number;
+};
+
+export type InstantViewArticle = {
+  url: string;
+  displayUrl: string;
+  siteName: string | null;
+  title: string | null;
+  description: string | null;
+  author: string | null;
+  views: number | null;
+  content: RichMessage;
+};
+
+export type StoryRow = {
+  id: number;
+  peerId: number;
+  date: number;
+  expireDate: number;
+  caption: string;
+  kind: "photo" | "video" | "other";
+  duration: number;
+  pinned: boolean;
+  closeFriends: boolean;
+  noforwards: boolean;
+  out: boolean;
+  viewsCount: number | null;
+};
+
+export type PeerStoryGroup = {
+  peerId: number;
+  title: string;
+  username: string | null;
+  maxReadId: number;
+  unreadCount: number;
+  items: StoryRow[];
+};
+
+export type RecommendedChannel = {
+  id: number;
+  title: string;
+  username?: string;
+  photoId?: string;
+  participantsCount?: number;
+};
 
 /** Kept as an alias for callers that imported the extension type. */
 export type MediaPreservedUiEvent = { type: "mediaPreserved"; peerId: number; id: number; path: string };
@@ -1349,8 +1459,8 @@ export const api = {
   /** `emoji: ""` removes the own reaction. */
   /** `null`: any emoji is allowed; a list: only these (empty: none). */
   allowedReactions: (peerId: number, slot = currentAccountSlot) => invoke<string[] | null>("allowed_reactions", { slot, peerId }),
-  react: (peerId: number, messageId: number, emoji: string, slot: string) =>
-    invoke<void>("react", { slot, peerId, messageId, emoji }),
+  react: (peerId: number, messageId: number, emoji: string, slot: string, topicId?: number | null) =>
+    invoke<void>("react", { slot, peerId, messageId, emoji, topicId: topicId ?? null }),
   editMessage: (peerId: number, messageId: number, text: string, slot: string) =>
     invoke<EditedText | void>("edit_message", { slot, peerId, messageId, text }),
   deleteMessages: (
@@ -1373,9 +1483,25 @@ export const api = {
     invoke<PinnedSummary>("pinned_summary", { slot, peerId }),
   messagesAround: (peerId: number, messageId: number, limit = 50, slot = currentAccountSlot) =>
     invoke<Message[]>("messages_around", { slot, peerId, messageId, limit }),
-  /** `dropAuthor` forwards without the original sender ("без автора"). */
-  forwardMessages: (fromPeerId: number, ids: number[], toPeerId: number, dropAuthor: boolean, slot: string, topicId?: number) =>
-    invoke<ForwardResult>("forward_messages", { slot, fromPeerId, ids, toPeerId, dropAuthor, ...(topicId === undefined ? {} : { topicId }) }),
+  /** `dropAuthor` forwards without the original sender ("без автора"); `dropCaption` strips media captions. */
+  forwardMessages: (
+    fromPeerId: number,
+    ids: number[],
+    toPeerId: number,
+    dropAuthor: boolean,
+    slot: string,
+    topicId?: number,
+    dropCaption = false,
+  ) =>
+    invoke<ForwardResult>("forward_messages", {
+      slot,
+      fromPeerId,
+      ids,
+      toPeerId,
+      dropAuthor,
+      ...(dropCaption ? { dropCaption: true } : {}),
+      ...(topicId === undefined ? {} : { topicId }),
+    }),
   /** Cross-account forward: downloads media via RAII temp file on `fromSlot` and uploads on `toSlot`. */
   crossAccountForward: (
     fromSlot: string,
@@ -1395,7 +1521,7 @@ export const api = {
       dropAuthor,
       ...(topicId === undefined ? {} : { topicId }),
     }),
-  /** Auto-saves a View-Once (TTL) attachment into `Downloads/Kyus/View Once` (gated on `saveTtl`). */
+  /** Auto-saves a View-Once (TTL) attachment into `Downloads/project_alpha/View Once` (gated on `saveTtl`). */
   saveTtlToDownloads: (peerId: number, messageId: number, slot = currentAccountSlot) =>
     invoke<string>("save_ttl_to_downloads", { slot, peerId, messageId }),
   /** Converts a cached/Telegram video message to a 480x480 square video note via system `ffmpeg` on PATH and sends it. */
@@ -1453,7 +1579,12 @@ export const api = {
   ) => invoke<ForumSearchPage>("forum_search", { slot, peerId, topicId, query, beforeId }),
   forumTopicPins: (slot: string, peerId: number, topicId: number, beforeId: number | null, limit: number) =>
     invoke<ForumPinsPage>("forum_topic_pins", { slot, peerId, topicId, beforeId, limit }),
-  searchGlobal: (query: string, slot = currentAccountSlot) => invoke<FoundMessage[]>("search_global", { slot, query }),
+  searchGlobal: (query: string, slot = currentAccountSlot, filter?: GlobalSearchFilter) =>
+    invoke<FoundMessage[]>("search_global", {
+      slot,
+      query,
+      ...(filter && filter !== "all" ? { filter } : {}),
+    }),
   searchPeople: (query: string, slot = currentAccountSlot) => invoke<FoundChat[]>("search_people", { slot, query }),
   resolveUsername: (username: string, slot = currentAccountSlot) => invoke<FoundChat>("resolve_username", { slot, username }),
   setTyping: (peerId: number, slot: string, topicId?: number) =>
@@ -1544,6 +1675,8 @@ export const api = {
   accountsSwitch: (slot: string) => invoke<UiState>("accounts_switch", { slot }),
   /** Opens a pending login slot; the UI switches to the login screens. */
   accountsAdd: () => invoke<UiState>("accounts_add"),
+  /** True while a pending `accounts_add` login is active and cancellable. */
+  accountsAdding: () => invoke<boolean>("accounts_adding"),
   /** Wipes the pending login and returns to the state before it. */
   accountsCancelAdd: () => invoke<UiState>("accounts_cancel_add"),
   /** Server sign-out for the slot, then its directories are deleted. */
@@ -1616,7 +1749,7 @@ export const api = {
     topicId?: number,
   ) => invoke<Message[]>("send_album", { slot, peerId, items, caption, replyTo, ...(topicId === undefined ? {} : { topicId }) }),
   peerPresence: (peerId: number, slot = currentAccountSlot) => invoke<Presence | null>("peer_presence", { slot, peerId }),
-  /** Resolves to the actual path in Downloads or Documents/Kyus. */
+  /** Resolves to the actual path in Downloads or Documents/project_alpha. */
   saveFile: (peerId: number, messageId: number, slot: string) =>
     invoke<string>("save_file", { slot, peerId, messageId }),
   saveRichDocument: (peerId: number, messageId: number, documentId: string, slot: string) =>
@@ -1845,6 +1978,97 @@ export const api = {
     invoke<ScamRegistryStatus>("scam_registry_status"),
   scamRegistryClear: () =>
     invoke<ScamRegistryStatus>("scam_registry_clear"),
+  secretGet: (key: string) => invoke<string | null>("secret_get", { key }),
+  secretSet: (key: string, value: string) => invoke<void>("secret_set", { key, value }),
+  secretDelete: (key: string) => invoke<boolean>("secret_delete", { key }),
+  secretWipeSlot: (slot: string) => invoke<number>("secret_wipe_slot", { slot }),
+  appPasscodeStatus: () => invoke<AppPasscodeStatus>("app_passcode_status"),
+  appPasscodeSet: (pin: string, autoLockMinutes: number, panicPin?: string | null) =>
+    invoke<AppPasscodeStatus>("app_passcode_set", {
+      pin,
+      autoLockMinutes,
+      panicPin: panicPin === undefined ? null : panicPin,
+    }),
+  appPasscodeMigrate: (params: {
+    saltHex: string;
+    pinHashHex: string;
+    panicSaltHex: string | null;
+    panicHashHex: string | null;
+    autoLockMinutes: number;
+  }) => invoke<AppPasscodeStatus>("app_passcode_migrate", params),
+  appPasscodeSetAutolock: (minutes: number) =>
+    invoke<AppPasscodeStatus>("app_passcode_set_autolock", { minutes }),
+  appPasscodeClearPanic: () => invoke<AppPasscodeStatus>("app_passcode_clear_panic"),
+  appPasscodeClear: () => invoke<AppPasscodeStatus>("app_passcode_clear"),
+  appPasscodeLock: () => invoke<void>("app_passcode_lock"),
+  appPasscodeVerify: (input: string) =>
+    invoke<AppPasscodeVerifyResult>("app_passcode_verify", { input }),
+  markVoiceRead: (peerId: number, messageId: number, slot = currentAccountSlot) =>
+    invoke<void>("mark_voice_read", { slot, peerId, messageId }),
+  saveCloudDraft: (
+    peerId: number,
+    text: string,
+    opts?: { slot?: string; topicId?: number | null; replyToId?: number | null; noWebpage?: boolean },
+  ) =>
+    invoke<void>("save_cloud_draft", {
+      slot: opts?.slot ?? currentAccountSlot,
+      peerId,
+      topicId: opts?.topicId ?? null,
+      text,
+      replyToId: opts?.replyToId ?? null,
+      noWebpage: opts?.noWebpage ?? false,
+    }),
+  getCloudDrafts: (slot = currentAccountSlot) =>
+    invoke<CloudDraft[]>("get_cloud_drafts", { slot }),
+  mediaStreamUrl: (peerId: number, messageId: number, slot = currentAccountSlot) =>
+    invoke<string>("media_stream_url", { slot, peerId, messageId }),
+  repeatAsCopy: (peerId: number, ids: number[], slot = currentAccountSlot, topicId?: number) =>
+    invoke<ForwardResult>("repeat_as_copy", {
+      slot,
+      peerId,
+      ids,
+      ...(topicId === undefined ? {} : { topicId }),
+    }),
+  filterPresetPacks: () => invoke<FilterPresetPack[]>("filter_preset_packs"),
+  filterMatchBatch: (presetIds: string[], customRules: string[], texts: string[]) =>
+    invoke<FilterBatchResponse>("filter_match_batch", { presetIds, customRules, texts }),
+  transcribeAudioBytes: (
+    audioB64: string,
+    mimeType: string,
+    apiKey: string,
+    model: string,
+    language: string | null = null,
+  ) =>
+    invoke<string>("transcribe_audio_bytes", {
+      audioB64,
+      mimeType,
+      apiKey,
+      model,
+      language,
+    }),
+  getSystemAccent: () => invoke<string | null>("get_system_accent"),
+  getSystemLocale: () =>
+    invoke<{ languages: string[]; source: "windows-ui" | "windows-locale" | "unavailable" }>(
+      "get_system_locale",
+    ),
+  loadInstantView: (url: string, slot = currentAccountSlot) =>
+    invoke<InstantViewArticle | null>("load_instant_view", { slot, url }),
+  storiesList: (slot = currentAccountSlot) =>
+    invoke<PeerStoryGroup[]>("stories_list", { slot }),
+  storiesForPeer: (peerId: number, slot = currentAccountSlot) =>
+    invoke<StoryRow[]>("stories_for_peer", { slot, peerId }),
+  storyMedia: (peerId: number, storyId: number, slot = currentAccountSlot) =>
+    invoke<string | null>("story_media", { slot, peerId, storyId }),
+  storiesMarkRead: (peerId: number, maxId: number, slot = currentAccountSlot) =>
+    invoke<boolean>("stories_mark_read", { slot, peerId, maxId }),
+  renderUsernameQr: (username: string, darkHex?: string, lightHex?: string) =>
+    invoke<string>("render_username_qr", {
+      username,
+      darkHex: darkHex ?? null,
+      lightHex: lightHex ?? null,
+    }),
+  channelRecommendations: (peerId: number | null = null, slot = currentAccountSlot) =>
+    invoke<RecommendedChannel[]>("channel_recommendations", { slot, peerId }),
   roundWindowOpen: (scale?: number, session?: RoundWindowSession | null) =>
     invoke<void>("round_window_open", { scale: scale ?? null, session: session ?? null }),
   roundWindowUpdate: (scale?: number, session?: RoundWindowSession | null) =>
@@ -1974,7 +2198,7 @@ const MESSAGES: Record<string, string> = {
   MEDIA_EMPTY: "Файл недоступен.",
   MEDIA_PROTECTED: "Файл защищён от сохранения.",
   MEDIA_PROTECTION_UNKNOWN: "Не удалось проверить защиту файла. Подключитесь к Telegram и повторите.",
-  MEDIA_EXPORT_DIRECTORY: "Не удалось записать файл ни в «Загрузки», ни в «Документы/Kyus».",
+  MEDIA_EXPORT_DIRECTORY: "Не удалось записать файл ни в «Загрузки», ни в «Документы/project_alpha».",
   MEDIA_CACHE_BUSY: "Файл загружается или очищается. Повторите после завершения.",
   MEDIA_CDN_REDIRECT: "Telegram перенаправил этот файл на CDN-сервер (пока не поддерживается).",
   USERNAME_NOT_OCCUPIED: "Такого имени пользователя нет.",
@@ -2095,7 +2319,7 @@ export function setShowSeconds(on: boolean): void {
 const countFormat = new Intl.NumberFormat("ru");
 
 /** Exact count with digit grouping — never compacted to «1,2 млн»
- * (the reference clients' disableNumberRounding behavior; kyus shows
+ * (the reference clients' disableNumberRounding behavior; project_alpha shows
  * precise subscriber/member/reaction counts everywhere). */
 export function formatCount(n: number): string {
   return countFormat.format(n);

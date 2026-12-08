@@ -626,7 +626,7 @@ mod tests {
     /// A private temp tree per test, so parallel test runs cannot collide.
     fn temp_cache(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "kyus-media-copy-{name}-{}",
+            "project_alpha-media-copy-{name}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

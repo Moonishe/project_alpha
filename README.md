@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="src-tauri/icons/128x128@2x.png" width="120" alt="kyus logo">
+<img src="src-tauri/icons/128x128@2x.png" width="120" alt="project_alpha logo">
 
-# kyus
+# project_alpha
 
 **A Telegram desktop client that fits in 70 MB of RAM.**<br>
 Rust talks MTProto directly, the window is the system WebView. No TDLib, no Electron, no Qt.
@@ -15,7 +15,7 @@ Rust talks MTProto directly, the window is the system WebView. No TDLib, no Elec
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/light.webp">
-  <img src="docs/screenshots/chat.webp" alt="kyus: chat list, a conversation and the profile column">
+  <img src="docs/screenshots/chat.webp" alt="project_alpha: chat list and a conversation">
 </picture>
 
 </div>
@@ -23,10 +23,10 @@ Rust talks MTProto directly, the window is the system WebView. No TDLib, no Elec
 ## Why
 
 Official desktop clients keep a lot in memory: a big media cache, a whole UI
-toolkit, sometimes a bundled browser. kyus keeps only what is on screen.
+toolkit, sometimes a bundled browser. project_alpha keeps only what is on screen.
 The network and the database live in a small Rust process; the interface is a
 plain Svelte page drawn by the WebView your OS already has. Close the window
-and the WebView is destroyed: kyus keeps receiving messages from the tray
+and the WebView is destroyed: project_alpha keeps receiving messages from the tray
 for about 5 MB. Every additional online account costs about 2–4 MB — no
 extra WebView appears.
 
@@ -183,6 +183,6 @@ crediting Timon2306.
 
 [MIT](LICENSE) © Timon2306
 
-Use, change and share kyus freely, including in your own projects. The one
+Use, change and share project_alpha freely, including in your own projects. The one
 condition: keep the copyright notice from [LICENSE](LICENSE), crediting
 Timon2306, in every copy and every project based on this code.

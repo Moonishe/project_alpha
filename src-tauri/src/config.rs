@@ -107,7 +107,7 @@ pub fn load_keys_status(dir: &Path) -> LoadedKeys {
 #[test]
 fn partial_key_pairs_are_corrupt() {
     let dir = std::env::temp_dir().join(format!(
-        "oxigram-partial-keys-{}-{}",
+        "project_alpha-partial-keys-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn private_json_replaces_existing_file_and_cleans_temp() {
-        let dir = std::env::temp_dir().join(format!("kyus-private-json-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-private-json-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
@@ -311,7 +311,7 @@ mod tests {
 
     #[test]
     fn save_load_clear_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("kyus-config-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-config-test-{}", std::process::id()));
         let keys = ApiKeys::parse(42, "0123456789abcdef0123456789abcdef").unwrap();
 
         assert!(load_keys(&dir).is_none());

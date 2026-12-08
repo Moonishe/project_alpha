@@ -9,6 +9,7 @@
   import VirtualList from "../lib/VirtualList.svelte";
   import { floatingWindow } from "../lib/floatingWindow";
   import { squish } from "../lib/liquidGlass";
+  import { overlayAboveDrawerOpen } from "../lib/overlay";
 
   let {
     now,
@@ -100,6 +101,7 @@
   // Capture + stopImmediatePropagation, like Confirm: a voice recorder may be
   // live underneath, and its window bubble Escape handler must not fire.
   function onkeydown(event: KeyboardEvent) {
+    if (overlayAboveDrawerOpen(box)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -248,6 +250,7 @@
   }
 
   .search {
+    width: auto;
     min-width: 0;
     margin: 8px 16px;
     height: 36px;
@@ -302,6 +305,10 @@
     background: rgb(255 255 255 / 78%);
     border-color: rgb(15 23 42 / 12%);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
+  }
+
+  :global(:root[data-reduced-motion="true"]) .contact {
+    transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

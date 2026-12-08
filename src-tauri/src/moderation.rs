@@ -368,7 +368,12 @@ async fn fetch_blocked_details(
         let mut details: Vec<BlockedPeerDetail> = Vec::new();
         let mut seen = HashSet::new();
         let mut offset = 0i32;
+        let mut pages = 0usize;
         loop {
+            if pages >= 200 {
+                return Err(UiError::internal("block-list exceeded pagination safety limit"));
+            }
+            pages += 1;
             let page = handles
                 .client
                 .invoke(&tl::functions::contacts::GetBlocked {
@@ -379,7 +384,12 @@ async fn fetch_blocked_details(
                 .await?;
             let (rows, users, chats, count) = match page {
                 Blocked::Blocked(page) => (page.blocked, page.users, page.chats, None),
-                Blocked::Slice(page) => (page.blocked, page.users, page.chats, Some(page.count)),
+                Blocked::Slice(page) => {
+                    if page.count < 0 {
+                        return Err(UiError::internal("negative block-list page count"));
+                    }
+                    (page.blocked, page.users, page.chats, Some(page.count))
+                }
             };
             let len = rows.len() as i32;
             let peer_infos: Vec<PeerInfo> = users

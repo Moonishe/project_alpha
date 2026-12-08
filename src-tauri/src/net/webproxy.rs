@@ -61,6 +61,7 @@ fn cached_webproxy_client(
         }
     }
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .timeout(POLL_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())

@@ -269,21 +269,27 @@ async fn fetch_limited_text(
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
-async fn fetch_live_rates() -> Result<CurrencyRatesSnapshot, String> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|e| e.to_string())?;
+async fn fetch_live_rates(
+    settings: &crate::settings::Settings,
+) -> Result<CurrencyRatesSnapshot, String> {
+    let fiat_client =
+        crate::net::http_client::client_for_url(settings, ER_API_URL, Duration::from_secs(8))
+            .await
+            .map_err(|e| e.message)?;
 
-    let fiat_body = fetch_limited_text(&client, ER_API_URL, Duration::from_secs(8)).await?;
+    let fiat_body = fetch_limited_text(&fiat_client, ER_API_URL, Duration::from_secs(8)).await?;
     let mut rates = parse_er_api_rates(&fiat_body)?;
 
     let mut crypto_fresh = false;
-    if let Ok(crypto_body) =
-        fetch_limited_text(&client, COINGECKO_URL, Duration::from_secs(5)).await
+    if let Ok(crypto_client) =
+        crate::net::http_client::client_for_url(settings, COINGECKO_URL, Duration::from_secs(5))
+            .await
     {
-        crypto_fresh = merge_coingecko_crypto(&mut rates, &crypto_body) > 0;
+        if let Ok(crypto_body) =
+            fetch_limited_text(&crypto_client, COINGECKO_URL, Duration::from_secs(5)).await
+        {
+            crypto_fresh = merge_coingecko_crypto(&mut rates, &crypto_body) > 0;
+        }
     }
 
     let now = now_unix_secs();
@@ -302,6 +308,7 @@ async fn fetch_live_rates() -> Result<CurrencyRatesSnapshot, String> {
 #[tauri::command]
 pub async fn currency_rates(
     window: tauri::Window,
+    tg: State<'_, crate::tg::Telegram>,
     cache: State<'_, CurrencyCache>,
     force_refresh: Option<bool>,
 ) -> Result<CurrencyRatesSnapshot, UiError> {
@@ -318,7 +325,7 @@ pub async fn currency_rates(
         }
     }
 
-    match fetch_live_rates().await {
+    match fetch_live_rates(&tg.settings).await {
         Ok(mut live) => {
             carry_over_stale_crypto(&mut live, cached.as_ref());
             cache.store_cached(&live);
@@ -359,7 +366,7 @@ mod tests {
     #[test]
     fn disk_cache_roundtrip_and_ttl_freshness() {
         let dir = std::env::temp_dir().join(format!(
-            "kyus_currency_test_{}_{}",
+            "project_alpha_currency_test_{}_{}",
             std::process::id(),
             now_unix_secs()
         ));

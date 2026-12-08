@@ -201,15 +201,16 @@ describe("Chat row selection", () => {
     expect(document.querySelector(".row-check")).toBeNull();
   });
 
-  it("renders checkmark SVG path M5 13l4 4L19 7 inside .row-check", async () => {
+  it("renders a decorative icon inside the selected message button", async () => {
     mountRows();
     await settle();
 
     messageMenuAction(1, "Выделить");
     await settle();
 
-    const path = document.querySelector(".row-check svg path")?.getAttribute("d");
-    expect(path).toBe("M5 13l4 4L19 7");
+    const button = document.querySelector('.row-check[aria-pressed="true"]');
+    expect(button?.getAttribute("aria-label")).toBe("Снять выделение");
+    expect(button?.querySelector('.ox-icon[aria-hidden="true"]')).not.toBeNull();
   });
 
   it("does not initiate drag-selection when dragging from an interactive element inside a row", async () => {

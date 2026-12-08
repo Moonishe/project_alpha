@@ -1,11 +1,18 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { api, describeError, type UiState } from "./lib/ipc";
   import { lazyComponent } from "./lib/lazy.svelte";
   import Confirm from "./lib/Confirm.svelte";
   import ContextMenu from "./lib/ContextMenu.svelte";
   import HoldDescriptionPopover from "./lib/HoldDescriptionPopover.svelte";
   import Logo from "./lib/Logo.svelte";
-  import { desktopIconAsset } from "./lib/desktopAppearance";
+  import WelcomeIntro, { type WelcomeFinishReason } from "./lib/WelcomeIntro.svelte";
+  import {
+    WELCOME_REVEAL_TOTAL_MS,
+    hasSeenWelcome,
+    readAnimDurationScale,
+    resolveWelcomeMode,
+  } from "./lib/welcomeMotion";
   import { settings } from "./lib/settings.svelte";
   import { closeMenu } from "./lib/menu.svelte";
   import { squish } from "./lib/liquidGlass";
@@ -25,16 +32,95 @@
   let startupError = $state<string | null>(null);
   let cancelError = $state<string | null>(null);
   let cancelBusy = $state(false);
-  /** Whether a login screen on top of existing accounts can still be left. */
-  let hasAccounts = $state(false);
+  /** Whether a pending `accounts_add` login is active; `addingStatusKnown` stays false until IPC resolves. */
+  let canCancelAdd = $state(false);
+  let addingStatusKnown = $state(false);
   /** Changing API keys erases every local account — confirm before doing it,
    * exactly as the same button in Login does (N-08). */
   let confirmKeys = $state(false);
   let netModalOpen = $state(false);
   let netChanged = false;
+  // Independent presentation-only state machine for the first-launch Liquid Glass intro.
+  // Never writes or restores `ui` (commitState remains the sole source of truth).
+  let welcomeActive = $state(false);
+  let welcomeReplay = $state(false);
+  let welcomeReveal = $state(false);
+  let welcomeBootChecked = false;
+  let welcomeRevealTimer: ReturnType<typeof setTimeout> | null = null;
+  let welcomeInvoker: HTMLElement | null = null;
   let startupGen = 0;
+  /** Dedicated generation for cancelAdd so ordinary load() refreshes cannot abort an in-flight cancel. */
+  let cancelGen = 0;
+  let stateRev = $state(0);
+
+  function commitState(next: UiState, resetAddingCache = false) {
+    ++startupGen;
+    startupError = null;
+    if (resetAddingCache) {
+      clearAccountsRetry();
+      accountsStage = null;
+      ++accountsGen;
+    }
+    if (next.stage === "needKeys") {
+      passcodeUnlockedSession = false;
+    }
+    ui = next;
+    stateRev += 1;
+  }
+
+  let passcodeUnlockedSession = $state(false);
+  let addBannerHeight = $state(0);
+
+  function acceptLoginState(next: UiState) {
+    if (cancelBusy) return;
+    commitState(next);
+  }
+
+  function clearWelcomeRevealTimer() {
+    if (welcomeRevealTimer !== null) {
+      clearTimeout(welcomeRevealTimer);
+      welcomeRevealTimer = null;
+    }
+  }
+
+  function startWelcomeReveal() {
+    if (welcomeReplay) return;
+    welcomeReveal = true;
+    clearWelcomeRevealTimer();
+    const ms = Math.round(WELCOME_REVEAL_TOTAL_MS * readAnimDurationScale());
+    welcomeRevealTimer = setTimeout(() => {
+      welcomeRevealTimer = null;
+      welcomeReveal = false;
+    }, ms);
+  }
+
+  function finishWelcome(reason: WelcomeFinishReason) {
+    const wasReplay = welcomeReplay;
+    const invoker = welcomeInvoker;
+    welcomeActive = false;
+    welcomeReplay = false;
+    welcomeInvoker = null;
+    if (reason !== "completed") {
+      clearWelcomeRevealTimer();
+      welcomeReveal = false;
+    }
+    if (wasReplay && invoker?.isConnected && reason !== "unmount") {
+      invoker.focus();
+    }
+  }
+
+  function replayWelcome() {
+    if (isRoundPipWindow || welcomeActive) return;
+    if (resolveWelcomeMode() === "skip") return;
+    welcomeInvoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    clearWelcomeRevealTimer();
+    welcomeReveal = false;
+    welcomeReplay = true;
+    welcomeActive = true;
+  }
 
   function openNetworkSetup() {
+    if (welcomeActive && !welcomeReplay) finishWelcome("network");
     void NetworkSetupModalLazy.load();
     netModalOpen = true;
   }
@@ -48,14 +134,15 @@
   }
 
   async function load() {
+    if (cancelBusy) return;
     const gen = ++startupGen;
     startupError = null;
     try {
       const next = await api.getState();
-      if (gen !== startupGen) return;
-      ui = next;
+      if (gen !== startupGen || cancelBusy) return;
+      commitState(next, true);
     } catch (err) {
-      if (gen !== startupGen) return;
+      if (gen !== startupGen || cancelBusy) return;
       startupError = describeError(err);
     }
   }
@@ -100,49 +187,142 @@
 
   let accountsStage: UiState["stage"] | null = null;
   let accountsGen = 0;
+  let accountsRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearAccountsRetry() {
+    if (accountsRetryTimer !== null) {
+      clearTimeout(accountsRetryTimer);
+      accountsRetryTimer = null;
+    }
+  }
+
+  function queryAccountsAdding(gen: number, attempt = 0) {
+    api.accountsAdding().then(
+      (adding) => {
+        if (gen !== accountsGen) return;
+        clearAccountsRetry();
+        canCancelAdd = Boolean(adding);
+        addingStatusKnown = true;
+        if (!adding && ui?.stage !== "ready") {
+          passcodeUnlockedSession = false;
+        }
+      },
+      () => {
+        if (gen !== accountsGen) return;
+        // Preserve last known value on transient error and retry independently of UI stage changes.
+        if (attempt >= 4) {
+          accountsStage = null;
+          return;
+        }
+        clearAccountsRetry();
+        const delayMs = 500 * 2 ** attempt;
+        accountsRetryTimer = setTimeout(() => {
+          accountsRetryTimer = null;
+          if (gen === accountsGen) queryAccountsAdding(gen, attempt + 1);
+        }, delayMs);
+      },
+    );
+  }
+
+  $effect(() => () => {
+    ++accountsGen;
+    clearAccountsRetry();
+    clearWelcomeRevealTimer();
+  });
+
+  // Trigger the one-time first-launch welcome intro when unauthenticated Login mounts.
   $effect(() => {
+    if (isRoundPipWindow) return;
+    const stage = ui?.stage ?? null;
+    const loginLoaded = Boolean(LoginLazy.current);
+    const adding = canCancelAdd;
+    const addingKnown = addingStatusKnown;
+    const err = startupError;
+    const netOpen = netModalOpen;
+
+    if (welcomeActive && !welcomeReplay) {
+      if (
+        stage === "ready" ||
+        stage === "needKeys" ||
+        stage === null ||
+        adding ||
+        err !== null ||
+        netOpen
+      ) {
+        finishWelcome("skip");
+      }
+      return;
+    }
+
+    if (welcomeBootChecked || stage === null) return;
+    if (stage === "ready") {
+      // Already authenticated session: skip welcome for this boot.
+      welcomeBootChecked = true;
+      return;
+    }
+    if ((stage === "needQr" || stage === "needPhone") && loginLoaded && addingKnown && !adding && !err && !netOpen) {
+      welcomeBootChecked = true;
+      if (!hasSeenWelcome() && resolveWelcomeMode() !== "skip") {
+        welcomeReplay = false;
+        welcomeReveal = false;
+        welcomeActive = true;
+      }
+    }
+  });
+
+  $effect(() => {
+    void stateRev;
     const stage = ui?.stage ?? null;
     if (stage === accountsStage) return;
     accountsStage = stage;
     const gen = ++accountsGen;
+    clearAccountsRetry();
     cancelError = null;
     if (stage === null || stage === "needKeys" || stage === "ready") {
-      hasAccounts = false;
+      canCancelAdd = false;
+      addingStatusKnown = true;
       return;
     }
-    api.accountsList().then(
-      (list) => {
-        if (gen === accountsGen) hasAccounts = list.length > 0;
-      },
-      () => {},
-    );
+    addingStatusKnown = false;
+    queryAccountsAdding(gen);
   });
 
   async function cancelAdd() {
     if (cancelBusy) return;
     cancelBusy = true;
     cancelError = null;
-    const gen = ++startupGen;
+    const op = ++cancelGen;
+    ++startupGen;
     try {
+      // Flush `suspended={cancelBusy}` to Login so its QR poller stops before IPC runs.
+      await tick();
+      if (op !== cancelGen) return;
       const next = await api.accountsCancelAdd();
-      if (gen !== startupGen) return;
-      ui = next;
+      if (op !== cancelGen) return;
+      clearAccountsRetry();
+      canCancelAdd = false;
+      addingStatusKnown = true;
+      commitState(next, true);
     } catch (err) {
-      if (gen !== startupGen) return;
+      if (op !== cancelGen) return;
       cancelError = describeError(err);
     } finally {
-      cancelBusy = false;
+      if (op === cancelGen) cancelBusy = false;
     }
   }
 
   // Way out when the saved keys or session keep the app from starting.
   async function changeKeys() {
     const gen = ++startupGen;
+    ++cancelGen;
+    cancelBusy = false;
     try {
       const next = await api.clearKeys();
       if (gen !== startupGen) return;
-      ui = next;
-      startupError = null;
+      clearAccountsRetry();
+      canCancelAdd = false;
+      addingStatusKnown = true;
+      commitState(next, true);
     } catch (err) {
       if (gen !== startupGen) return;
       startupError = describeError(err);
@@ -223,7 +403,7 @@
   {/if}
 {:else}
   <svg
-    id="kyus-lg-defs"
+    id="project-alpha-lg-defs"
     aria-hidden="true"
     width="0"
     height="0"
@@ -236,7 +416,7 @@
         {#if startupError}
           <div class="startup-card glass-panel-static">
             <div class="startup-logo">
-              <Logo size={56} animated={false} />
+              <Logo size={56} animated={false} pack={settings.iconPack} />
             </div>
             <p class="error" role="alert">{startupError}</p>
             <div class="proxy-row">
@@ -264,11 +444,7 @@
           </div>
         {:else}
           <div class="connecting">
-            {#if settings.iconPack === "default"}
-              <Logo size={84} animated={true} />
-            {:else}
-              <img src={desktopIconAsset(settings.iconPack)} width="84" height="84" alt="" />
-            {/if}
+            <Logo size={84} pack={settings.iconPack} animated={settings.iconPack === "default"} />
             <p class="dim">Подключение…</p>
             <button type="button" class="connect-net-btn" onclick={openNetworkSetup} use:squish={{ scale: 0.97 }}>
               Прокси и WS-обход
@@ -279,29 +455,43 @@
     {:else if ui.stage === "needKeys"}
       {#if KeysLazy.current}
         {@const Keys = KeysLazy.current}
-        <Keys onstate={(next) => (ui = next)} />
+        <Keys onstate={commitState} />
       {/if}
     {:else if ui.stage === "ready"}
       {#if MainLazy.current}
         {@const Main = MainLazy.current}
         {#key ui.me.id}
-          <Main me={ui.me} onstate={(next) => (ui = next)} />
+          <Main
+            me={ui.me}
+            onstate={commitState}
+            onreplayWelcome={replayWelcome}
+            initialUnlocked={passcodeUnlockedSession}
+            onpasscodeLockChange={(locked) => {
+              passcodeUnlockedSession = !locked;
+            }}
+          />
         {/key}
       {/if}
     {:else}
-      <div class="login-shell" style:--login-top-offset={hasAccounts ? "64px" : "0px"}>
-        {#if hasAccounts}
-          <section class="add-account glass-panel-static">
+      <div
+        class="login-shell"
+        style:--login-top-offset={canCancelAdd ? `${Math.max(68, addBannerHeight + 24)}px` : "0px"}
+        data-welcome-phase={welcomeActive && !welcomeReplay && !welcomeReveal ? "intro" : undefined}
+        data-welcome-reveal={welcomeReveal ? "active" : undefined}
+      >
+        {#if canCancelAdd}
+          <section class="add-account glass-panel-static" bind:clientHeight={addBannerHeight}>
             <div class="add-account-row">
               <h2>Добавление аккаунта</h2>
               <button
                 type="button"
                 class="cancel-add-btn ghost"
                 disabled={cancelBusy}
+                aria-busy={cancelBusy}
                 use:squish={{ scale: 0.97 }}
                 onclick={cancelAdd}
               >
-                Отменить
+                {cancelBusy ? "Отмена…" : "Отменить"}
               </button>
             </div>
             {#if cancelError}
@@ -309,10 +499,13 @@
             {/if}
           </section>
         {/if}
-        <div class="login-body">
+        <div
+          class="login-body"
+          inert={welcomeActive && !welcomeReplay && !welcomeReveal ? true : undefined}
+        >
           {#if LoginLazy.current}
             {@const Login = LoginLazy.current}
-            <Login state={ui} onstate={(next) => (ui = next)} />
+            <Login state={ui} suspended={cancelBusy} onstate={acceptLoginState} />
           {/if}
         </div>
       </div>
@@ -339,6 +532,16 @@
       onupdated={() => {
         netChanged = true;
       }}
+    />
+  {/if}
+
+  {#if welcomeActive}
+    <WelcomeIntro
+      pack={settings.iconPack}
+      replay={welcomeReplay}
+      onreveal={startWelcomeReveal}
+      onopenNetwork={welcomeReplay ? undefined : openNetworkSetup}
+      onfinish={finishWelcome}
     />
   {/if}
 
@@ -389,6 +592,7 @@
   }
 
   .startup-card {
+    container-type: inline-size;
     width: min(440px, 100%);
     margin: auto 0;
     display: flex;
@@ -434,7 +638,8 @@
     top: 16px;
     left: 50%;
     transform: translateX(-50%);
-    z-index: 2;
+    z-index: var(--z-chrome, 10);
+    pointer-events: auto;
     width: max-content;
     max-width: min(420px, calc(100% - 32px));
     display: flex;
@@ -442,8 +647,9 @@
     align-items: center;
     gap: 8px;
     padding: 8px 12px 8px 16px;
-    border-radius: 12px;
-    box-shadow: 0 4px 16px rgb(0 0 0 / 20%);
+    border-radius: 14px;
+    border: 1px solid var(--contour-edge);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 28%);
   }
 
   :global(:root[data-theme="light"]) .add-account {
@@ -452,22 +658,26 @@
 
   .add-account-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 8px 12px;
     width: 100%;
   }
 
   .add-account h2 {
     margin: 0;
+    min-width: 0;
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
-    white-space: nowrap;
+    line-height: 1.3;
   }
 
   .cancel-add-btn {
+    flex: none;
+    margin-inline-start: auto;
     padding: 6px 12px;
-    border-radius: 8px;
+    border-radius: var(--radius-control, 10px);
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     line-height: 1.2;
   }
@@ -488,13 +698,33 @@
   .proxy-row input {
     flex: 1;
     min-width: 0;
-    border-radius: 12px;
+    border-radius: var(--radius-control, 10px);
   }
 
   .proxy-row button {
     flex: none;
     white-space: nowrap;
-    border-radius: 12px;
+    border-radius: var(--radius-control, 10px);
+  }
+
+  @container (max-width: 360px) {
+    .proxy-row {
+      flex-direction: column;
+    }
+
+    .proxy-row button {
+      width: 100%;
+    }
+  }
+
+  @media (max-width: 420px) {
+    .proxy-row {
+      flex-direction: column;
+    }
+
+    .proxy-row button {
+      width: 100%;
+    }
   }
 
   .startup-actions {
@@ -507,7 +737,7 @@
 
   .retry-btn {
     width: 100%;
-    border-radius: 12px;
+    border-radius: var(--radius-control, 10px);
     padding: 10px 16px;
   }
 
@@ -519,19 +749,35 @@
     color: var(--text-dim);
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
-    transition: background-color 140ms ease, color 140ms ease;
+    transition:
+      background-color calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui, ease),
+      color calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui, ease);
   }
 
-  .connect-net-btn:hover {
-    color: var(--text);
-    background: rgb(255 255 255 / 10%);
+  @media (hover: hover) {
+    .connect-net-btn:hover {
+      color: var(--text);
+      background: rgb(255 255 255 / 10%);
+    }
+  }
+
+  :global(:root[data-reduced-motion="true"]) .connect-net-btn {
+    transition: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .connect-net-btn {
+      transition: none;
+    }
   }
 
   :global(:root[data-theme="light"]) .connect-net-btn {
     background: rgb(15 23 42 / 5%);
   }
 
-  :global(:root[data-theme="light"]) .connect-net-btn:hover {
-    background: rgb(15 23 42 / 9%);
+  @media (hover: hover) {
+    :global(:root[data-theme="light"]) .connect-net-btn:hover {
+      background: rgb(15 23 42 / 9%);
+    }
   }
 </style>

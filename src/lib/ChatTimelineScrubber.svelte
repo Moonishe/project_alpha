@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
   import {
     buildTimelineMarkers,
     formatScrubberDate,
@@ -152,7 +153,7 @@
     title="К последним сообщениям"
     aria-label="К последним сообщениям"
     onclick={onbottom}
-  >↓</button>
+  ><Icon name="arrow-down" size={15} tone="solid" /></button>
 </div>
 
 <style>

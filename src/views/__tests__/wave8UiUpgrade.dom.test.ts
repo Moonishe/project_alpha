@@ -65,6 +65,22 @@ afterEach(() => {
 });
 
 describe("Wave 8 UI upgrade — Main.svelte", () => {
+  it("switches the drawer theme with Russian labels", async () => {
+    mountMain();
+    await settle();
+    await fireEvent.click(screen.getByRole("button", { name: "Меню" }));
+    await settle();
+    const themeSwitch = screen.getByRole("switch", { name: "Ночной режим" });
+    expect(themeSwitch.querySelector(".theme-label")?.textContent?.trim()).toBe("Тёмная");
+    await fireEvent.click(themeSwitch);
+    await settle();
+    expect(themeSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(themeSwitch.querySelector(".theme-label")?.textContent?.trim()).toBe("Светлая");
+    await fireEvent.click(themeSwitch);
+    await settle();
+    expect(themeSwitch.getAttribute("aria-checked")).toBe("true");
+  });
+
   it("renders .empty-card.glass-panel-static with quick-action buttons when no chat is selected", async () => {
     mountMain();
     await settle();
@@ -200,6 +216,8 @@ describe("Wave 8 UI upgrade — Chat.svelte", () => {
     const orb = document.querySelector(".to-reactions");
     expect(orb).not.toBeNull();
     expect(orb?.querySelector(".badge")?.textContent?.trim()).toBe("7");
+    expect(orb?.getAttribute("aria-label")).toBe("Непрочитанные реакции: 7");
+    expect(orb?.querySelector('svg path[fill="currentColor"]')).not.toBeNull();
     view.unmount();
 
     mountChat({
@@ -274,10 +292,13 @@ describe("Wave 8 UI upgrade — Chat.svelte", () => {
     await scrollTo(scroller, 0);
     const voiceBtn = document.querySelector<HTMLButtonElement>('.message[data-key="1"] button.voice-play');
     expect(voiceBtn).not.toBeNull();
+    const waveform = () => document.querySelector('.message[data-key="1"] .voice-wave');
+    expect(waveform()?.getAttribute("data-playing")).toBe("false");
 
     await fireEvent.click(voiceBtn!);
     await settle(12);
     expect(document.querySelector(".audio-mini-player")).toBeNull();
+    expect(waveform()?.getAttribute("data-playing")).toBe("true");
 
     // Scroll message 1 off-screen -> .audio-mini-player appears.
     await scrollTo(scroller, 2000);
@@ -317,6 +338,7 @@ describe("Wave 8 UI upgrade — Chat.svelte", () => {
 
     // Scroll back to top: voice message is no longer playing.
     await scrollTo(scroller, 0);
+    expect(waveform()?.getAttribute("data-playing")).toBe("false");
     expect(
       document.querySelector('.message[data-key="1"] button.voice-play')?.getAttribute("aria-label"),
     ).toBe("Воспроизвести");

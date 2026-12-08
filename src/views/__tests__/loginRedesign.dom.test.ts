@@ -179,6 +179,40 @@ describe("Login screen redesign", () => {
     );
   });
 
+  it("animates PasswordEyeIcon blink/slash state across reveal toggles with userSpaceOnUse knockout mask", async () => {
+    const onstate = vi.fn<(next: UiState) => void>();
+    const view = render(Login, {
+      props: { state: { stage: "needPassword", hint: "85200" }, onstate },
+    });
+    await settle();
+
+    const eye = view.container.querySelector<SVGSVGElement>(".pw-toggle svg.pw-eye");
+    expect(eye).not.toBeNull();
+    expect(eye?.dataset.eyeState).toBe("hidden");
+    expect(eye?.classList.contains("is-revealed")).toBe(false);
+    expect(eye?.classList.contains("blink-a")).toBe(false);
+    expect(eye?.classList.contains("blink-b")).toBe(false);
+
+    const mask = eye?.querySelector("mask");
+    expect(mask?.getAttribute("maskUnits")).toBe("userSpaceOnUse");
+
+    // Reveal password: eye blinks (blink-a) and draws diagonal slash (is-revealed).
+    await fireEvent.click(screen.getByRole("button", { name: "Показать пароль" }));
+    await settle();
+    expect(eye?.dataset.eyeState).toBe("revealed");
+    expect(eye?.classList.contains("is-revealed")).toBe(true);
+    expect(eye?.classList.contains("blink-a")).toBe(true);
+    expect(eye?.classList.contains("blink-b")).toBe(false);
+
+    // Hide password again: alternates to blink-b so rapid clicks always replay smoothly.
+    await fireEvent.click(screen.getByRole("button", { name: "Скрыть пароль" }));
+    await settle();
+    expect(eye?.dataset.eyeState).toBe("hidden");
+    expect(eye?.classList.contains("is-revealed")).toBe(false);
+    expect(eye?.classList.contains("blink-a")).toBe(false);
+    expect(eye?.classList.contains("blink-b")).toBe(true);
+  });
+
   it("keeps Main.svelte static glass panel, spring switcher, and reduced-motion rules across login files", () => {
     const cardSrc = readFileSync(resolve(process.cwd(), "src/views/Card.svelte"), "utf8");
     const loginSrc = readFileSync(resolve(process.cwd(), "src/views/Login.svelte"), "utf8");

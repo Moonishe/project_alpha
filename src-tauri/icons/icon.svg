@@ -1,11 +1,44 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
   <defs>
-    <linearGradient id="body" x2="1" y2="1">
-      <stop stop-color="#214b4e"/>
-      <stop offset="1" stop-color="#101925"/>
+    <linearGradient id="bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#223149"/>
+      <stop offset=".48" stop-color="#141d2d"/>
+      <stop offset="1" stop-color="#0b1019"/>
     </linearGradient>
+    <radialGradient id="glow" cx="22" cy="14" r="40" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#8ec5ff" stop-opacity=".26"/>
+      <stop offset=".55" stop-color="#4e78b5" stop-opacity=".08"/>
+      <stop offset="1" stop-color="#0b1019" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="10" y1="4" x2="54" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#a8ceff" stop-opacity=".68"/>
+      <stop offset=".38" stop-color="#415674" stop-opacity=".46"/>
+      <stop offset=".72" stop-color="#7fa9dd" stop-opacity=".34"/>
+      <stop offset="1" stop-color="#1e2a3c" stop-opacity=".85"/>
+    </linearGradient>
+    <linearGradient id="alpha" x1="20" y1="18" x2="46" y2="48" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ffffff"/>
+      <stop offset=".52" stop-color="#dceaff"/>
+      <stop offset="1" stop-color="#96c2fb"/>
+    </linearGradient>
+    <clipPath id="tile">
+      <rect x="4" y="4" width="56" height="56" rx="16"/>
+    </clipPath>
   </defs>
-  <rect x="1.5" y="1.5" width="61" height="61" rx="15" fill="url(#body)" stroke="#6cb6ad" stroke-width="2"/>
-  <path fill="#f4fffe" d="M16 14h9v16l17-16h11L36 31l17 19H41L29 36l-4 4v10h-9z"/>
-  <path fill="#64dbc1" d="m36 31 5-5 12 14v10z"/>
+  <rect x="2" y="2.5" width="60" height="60" rx="17.8" fill="#05080f" fill-opacity=".88"/>
+  <rect x="3" y="3" width="58" height="58" rx="17" fill="url(#bg)" stroke="url(#rim)" stroke-width="1.6"/>
+  <g clip-path="url(#tile)">
+    <rect x="4" y="4" width="56" height="56" fill="url(#glow)"/>
+    <path fill="#6d9ce0" opacity=".11" d="M4 46C18 52 31 41 42 30 51 21 57 19 62 18V64H2z"/>
+    <path fill="#dbeaff" opacity=".12" d="M-2 3h66v15C46 10 38 14 22 24 12 30 4 30-2 26z"/>
+    <path fill="none" stroke="#dbeaff" stroke-width="1.3" stroke-linecap="round" opacity=".36"
+      d="M8.5 21C8.5 12.5 13 8 21.5 8H38"/>
+  </g>
+  <path fill="none" stroke="#060a12" stroke-opacity=".65" stroke-width="7.8" stroke-linecap="round" stroke-linejoin="round"
+    d="M44.2 21.2c-2.1 8.8-7 23.8-17.4 23.8-6.4 0-10.1-4.5-8.7-11.3 1.5-7.2 6.5-12.1 12-11.2 5.3.8 7.6 6.3 10 12.7 1.9 5.1 4.2 8.2 8 6.4"
+    transform="translate(0 1.4)"/>
+  <path fill="none" stroke="#7cb8ff" stroke-opacity=".24" stroke-width="8.8" stroke-linecap="round" stroke-linejoin="round"
+    d="M44.2 21.2c-2.1 8.8-7 23.8-17.4 23.8-6.4 0-10.1-4.5-8.7-11.3 1.5-7.2 6.5-12.1 12-11.2 5.3.8 7.6 6.3 10 12.7 1.9 5.1 4.2 8.2 8 6.4"/>
+  <path fill="none" stroke="url(#alpha)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round"
+    d="M44.2 21.2c-2.1 8.8-7 23.8-17.4 23.8-6.4 0-10.1-4.5-8.7-11.3 1.5-7.2 6.5-12.1 12-11.2 5.3.8 7.6 6.3 10 12.7 1.9 5.1 4.2 8.2 8 6.4"/>
 </svg>

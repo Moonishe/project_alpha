@@ -40,11 +40,12 @@
   });
 
   function onkeydown(event: KeyboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      onclose();
+      if (!busy) onclose();
     } else if (event.key === "Tab") {
       trapFocusInContainer(event, boxEl ?? undefined);
     }
@@ -95,20 +96,24 @@
       resolvedCorrect = mapped;
     }
     error = "";
-    await onsubmit({
-      question: cleanQ,
-      options: cleanOpts,
-      anonymous,
-      multipleChoice: quiz ? false : multipleChoice,
-      quiz,
-      correctOption: resolvedCorrect,
-    });
+    try {
+      await onsubmit({
+        question: cleanQ,
+        options: cleanOpts,
+        anonymous,
+        multipleChoice: quiz ? false : multipleChoice,
+        quiz,
+        correctOption: resolvedCorrect,
+      });
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
   }
 </script>
 
 <svelte:window onkeydowncapture={onkeydown} />
 
-<div class="backdrop" onclick={onclose} role="presentation"></div>
+<div class="backdrop" onclick={() => { if (!busy) onclose(); }} role="presentation"></div>
 
 <div
   class="modal poll-modal glass-panel"
@@ -121,7 +126,7 @@
 >
   <header class="poll-head">
     <h2>Создать опрос</h2>
-    <button type="button" class="ghost icon-btn" onclick={onclose} aria-label="Закрыть">
+    <button type="button" class="sheet-close-btn" disabled={busy} onclick={onclose} aria-label="Закрыть">
       <Icon name="close" size={16} />
     </button>
   </header>
@@ -289,16 +294,25 @@
   .poll-toggles {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding-top: 4px;
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid var(--contour-edge);
+    background: var(--bg-input);
+    overflow: hidden;
   }
 
   .poll-switch-row {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 12px;
+    padding: 9px 12px;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
+  }
+
+  .poll-switch-row + .poll-switch-row {
+    border-top: 1px solid var(--hairline);
   }
 
   .poll-error {
@@ -326,6 +340,12 @@
   .icon-btn {
     padding: 5px;
     border-radius: 8px;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .poll-modal,
+  :global(:root[data-reduced-motion="true"]) .poll-modal * {
+    animation: none !important;
+    transition: none !important;
   }
 
   @media (prefers-reduced-motion: reduce) {

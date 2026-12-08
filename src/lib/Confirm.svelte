@@ -98,6 +98,7 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -137,10 +138,18 @@
     </header>
     {#if text}<p>{text}</p>{/if}
     {#if checkbox}
-      <label class="check"><input type="checkbox" bind:checked disabled={busy} /> {checkbox}</label>
+      <label class="check">
+        <span class="check-label">{checkbox}</span>
+        <input type="checkbox" class="sr-only-input" bind:checked disabled={busy} />
+        <span class="os-switch compact" class:on={checked} aria-hidden="true"></span>
+      </label>
     {/if}
     {#if secondCheckbox}
-      <label class="check"><input type="checkbox" bind:checked={secondState} disabled={busy} /> {secondCheckbox}</label>
+      <label class="check">
+        <span class="check-label">{secondCheckbox}</span>
+        <input type="checkbox" class="sr-only-input" bind:checked={secondState} disabled={busy} />
+        <span class="os-switch compact" class:on={secondState} aria-hidden="true"></span>
+      </label>
     {/if}
     <div class="actions">
       <button
@@ -239,16 +248,26 @@
   }
 
   .check {
+    position: relative;
     display: flex;
     align-items: center;
-    gap: 8px;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 12px;
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid var(--contour-edge);
+    background: var(--bg-input);
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
   }
 
-  .check input {
-    width: auto;
-    padding: 0;
-    margin: 0;
+  .check-label {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .check .os-switch {
+    flex: none;
   }
 
   .actions {
@@ -268,6 +287,13 @@
     background-image: linear-gradient(180deg, rgb(255 255 255 / 18%) 0%, rgb(255 255 255 / 0%) 55%, rgb(0 0 0 / 12%) 100%);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 26%);
     color: var(--accent-text);
+  }
+
+  :global(:root[data-reduced-motion="true"]) .backdrop,
+  :global(:root[data-reduced-motion="true"]) .box,
+  :global(:root[data-reduced-motion="true"]) button {
+    animation: none;
+    transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

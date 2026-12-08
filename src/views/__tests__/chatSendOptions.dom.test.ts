@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", async () => {
@@ -174,20 +174,18 @@ describe("Chat silent and scheduled send options", () => {
     await fireEvent.click(screen.getByRole("button", { name: /Switch/ }));
     expect(box.value).toBe("Не стирать черновик");
 
-    // 2. Sending P2P invisible ink while replying to a deleted message must keep valid kyus-ink envelope (no plaintext quote prefix).
+    // 2. Sending P2P invisible ink while replying to a deleted message must keep valid project_alpha-ink envelope (no plaintext quote prefix).
     messageMenuAction(10, "Ответить").action();
     await settle();
     expect(document.querySelector(".compose-bar")?.textContent).toContain("Deleted secret prompt");
 
     await fireEvent.click(screen.getByRole("button", { name: "P2P чернила и капсула времени" }));
     await fireEvent.click(await screen.findByRole("button", { name: /Невидимые чернила/ }));
-    await new Promise((r) => setTimeout(r, 40));
-
+    await waitFor(() => expect(callsOf("submit_outgoing")).toHaveLength(1));
     const calls = callsOf("submit_outgoing");
-    expect(calls).toHaveLength(1);
     const callPayload = calls[0].args[0] as { replyTo: number | null; submission: { body: string } };
     expect(callPayload.replyTo).toBeNull();
-    expect(callPayload.submission.body.startsWith("kyus-ink:v1:")).toBe(true);
+    expect(callPayload.submission.body.startsWith("project_alpha-ink:v1:")).toBe(true);
     const env = parseP2pEnvelope(callPayload.submission.body);
     expect(env?.kind).toBe("ink");
     if (env && env.kind === "ink") {

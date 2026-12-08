@@ -11,6 +11,7 @@
    */
   let {
     onsend,
+    ondictate,
     oncancel,
     noiseSuppression = true,
     echoCancellation = true,
@@ -18,6 +19,8 @@
   }: {
     /** The user wants the accumulated recording sent. */
     onsend: (blob: Blob) => void;
+    /** Optional cloud Groq speech-to-text dictation callback (inserts into draft). */
+    ondictate?: (blob: Blob) => void;
     oncancel: () => void;
     noiseSuppression?: boolean;
     echoCancellation?: boolean;
@@ -33,8 +36,8 @@
   );
   /** The mime the recorder settled on, remembered for the final Blob. */
   let type = "audio/webm";
-  /** Set by «Отправить»: the blob is handed over once `onstop` fired. */
-  let pending = false;
+  /** Set by «Отправить» / «Текст»: the blob is handed over once `onstop` fired. */
+  let pending: "send" | "dictate" | null = null;
   /** Guards against a double click sending the note twice. */
   let sent = $state(false);
 
@@ -51,6 +54,7 @@
   let analyser: AnalyserNode | null = null;
   let disposed = false;
   let ready = $state(false);
+  const micState = $derived(!ready ? "waiting" : recording ? "recording" : "ready");
   let frame = 0;
   let timer = 0;
   const chunks: Blob[] = [];
@@ -95,8 +99,18 @@
     // requestData/stop on an inactive recorder throw InvalidStateError.
     if (!recorder || !recording || recorder.state === "inactive") return;
     // Requesting data first flushes the tail a plain stop would miss.
-    recorder.requestData();
-    recorder.stop();
+    try {
+      recorder.requestData();
+    } catch {
+      /* recorder may transition mid-flush */
+    }
+    try {
+      recorder.stop();
+    } catch {
+      recording = false;
+      pending = null;
+      teardown();
+    }
   }
 
   /** «Отправить»: stops first if still recording, then hands over the blob. */
@@ -104,10 +118,22 @@
     if (sent || disposed || (recording && !ready)) return;
     sent = true;
     if (recording) {
-      pending = true;
+      pending = "send";
       stop();
     } else {
       onsend(new Blob(chunks, { type }));
+    }
+  }
+
+  /** «Текст»: stops recording and hands over the blob for cloud Groq dictation. */
+  function dictate() {
+    if (!ondictate || sent || disposed || (recording && !ready)) return;
+    sent = true;
+    if (recording) {
+      pending = "dictate";
+      stop();
+    } else {
+      ondictate(new Blob(chunks, { type }));
     }
   }
 
@@ -166,11 +192,15 @@
       recorder.onstop = () => {
         recording = false;
         teardown();
-        if (pending) onsend(new Blob(chunks, { type }));
+        if (pending === "send") onsend(new Blob(chunks, { type }));
+        else if (pending === "dictate" && ondictate) ondictate(new Blob(chunks, { type }));
       };
       // An encoder failure mid-recording is fatal: surface it like a start
       // error instead of pulsing forever against a dead recorder.
       recorder.onerror = () => {
+        pending = null;
+        sent = false;
+        recording = false;
         error = "Запись голосового прервана.";
         disposed = true;
         teardown();
@@ -184,12 +214,12 @@
         track.onended = () => stop();
       }
 
-      // Reduced motion: the mic's pulse is an inline transform, which no CSS
-      // transition guard can stop — skip the analyser loop entirely and keep
-      // the icon at rest. The recording itself is unaffected.
+      // When motion is disabled, leave the recorder at rest and skip audio
+      // analysis. The microphone still records the original stream.
       if (
         !window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
-        document.documentElement.dataset.eco !== "true"
+        document.documentElement.dataset.eco !== "true" &&
+        document.documentElement.dataset.hq !== "false"
       ) {
         audio = new AudioContext();
         const node = audio.createAnalyser();
@@ -293,13 +323,20 @@
   {#if error}
     <p class="error" role="alert">{error}</p>
     <span class="spacer"></span>
-    <button class="ghost" use:squish={{ scale: 0.94 }} onclick={oncancel}>Закрыть</button>
+    <button class="ghost recorder-action" use:squish={{ scale: 0.94 }} onclick={oncancel}><Icon name="close" size={15} tone="solid" />Закрыть</button>
   {:else}
-    <span class="mic" class:active={recording} style:transform="scale({1 + level * 0.45})">
-      <Icon name="mic" size={18} tone="solid" />
+    <span
+      class="mic"
+      class:active={micState === "recording"}
+      data-state={micState}
+      style:--mic-scale={micState === "recording" ? 1 + level * 0.24 : 1}
+      role="img"
+      aria-label={micState === "recording" ? "Идёт запись" : micState === "ready" ? "Запись готова" : "Запуск микрофона"}
+    >
+      <Icon name="mic" size={18} tone="solid" animate={false} />
     </span>
     <span class="time">{formatDuration(seconds)}</span>
-    {#if recording}
+    {#if micState === "recording"}
       <span class="dot" aria-hidden="true"></span>
     {/if}
     <div class="wave" aria-hidden="true">
@@ -307,13 +344,24 @@
         <span class="wave-bar" style:transform="scaleY({bar.toFixed(3)})"></span>
       {/each}
     </div>
-    <button class="ghost" use:squish={{ scale: 0.94 }} onclick={oncancel}>Отмена</button>
-    <button
-      class="primary"
-      use:squish={{ scale: 0.94 }}
-      disabled={sent || (recording && !ready)}
-      onclick={submit}
-    >Отправить</button>
+    <span class="recorder-actions">
+      <button class="ghost recorder-action" use:squish={{ scale: 0.94 }} onclick={oncancel}><Icon name="close" size={15} tone="solid" />Отмена</button>
+      {#if ondictate}
+        <button
+          class="ghost recorder-action"
+          use:squish={{ scale: 0.94 }}
+          disabled={sent || (recording && !ready)}
+          title="Распознать речь в текст (Groq Cloud)"
+          onclick={dictate}
+        ><Icon name="transcript" size={15} tone="solid" />Текст</button>
+      {/if}
+      <button
+        class="primary recorder-action"
+        use:squish={{ scale: 0.94 }}
+        disabled={sent || (recording && !ready)}
+        onclick={submit}
+      ><Icon name="send" size={16} tone="solid" />Отправить</button>
+    </span>
   {/if}
 </div>
 
@@ -322,6 +370,7 @@
     flex: none;
     width: 100%;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     min-height: 54px;
@@ -359,9 +408,27 @@
     align-items: center;
     justify-content: center;
     border-radius: 50%;
+    background: var(--bg-input);
+    box-shadow: inset 0 0 0 1px var(--contour-edge);
+    color: var(--text-dim);
+    transform: scale(var(--mic-scale));
+    transition: transform 80ms ease-out, background-color 180ms ease, color 180ms ease;
+  }
+
+  .mic.active {
     background: var(--danger);
     color: var(--danger-text);
-    transition: transform 80ms ease-out;
+  }
+
+  .mic.active :global(.ox-icon) {
+    transform-origin: var(--glyph-origin, center);
+    animation: recorder-mic-on calc(var(--glyph-duration, 220ms) * var(--anim-speed-scale, 1)) ease-out;
+  }
+  @keyframes recorder-mic-on {
+    from { transform: var(--glyph-enter, scale(.82)); opacity: var(--glyph-opacity, .7); }
+    43% { transform: var(--glyph-accent, scale(1.09)); opacity: 1; }
+    76% { transform: var(--glyph-settle, scale(.99)); opacity: 1; }
+    to { transform: none; opacity: 1; }
   }
 
   .mic.active::after {
@@ -378,6 +445,14 @@
     0% {
       transform: scale(0.96);
       opacity: 0.85;
+    }
+    40% {
+      transform: scale(1.13);
+      opacity: 0.48;
+    }
+    76% {
+      transform: scale(1.28);
+      opacity: 0.15;
     }
     100% {
       transform: scale(1.36);
@@ -429,6 +504,30 @@
   .spacer {
     flex: 1;
   }
+
+  .recorder-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    gap: 5px;
+    white-space: nowrap;
+  }
+
+  .recorder-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    gap: 6px;
+    margin-inline-start: auto;
+  }
+
+  .recorder-action :global(.ox-icon) { transition: transform 160ms ease-out; }
+  .recorder-action:where(.primary:not(:disabled):hover, .primary:focus-visible) :global(.ox-icon) { transform: translate(1px, -1px); }
+  .recorder-action:where(.ghost:active) :global(.ox-icon) { transform: scale(.84); }
 
   .ghost {
     padding: 7px 14px;
@@ -491,19 +590,26 @@
     }
   }
 
-  :global(:root[data-eco="true"]) .recorder,
-  :global(:root[data-eco="true"]) .mic.active::after,
-  :global(:root[data-eco="true"]) .dot {
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .recorder,
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .mic.active::after,
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .mic.active :global(.ox-icon),
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .dot {
     animation: none;
   }
 
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .recorder-action :global(.ox-icon) { transition: none; transform: none; }
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .mic { transform: none; transition: none; }
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) :is(.wave-bar, .ghost, .primary) { transition: none; }
+
   @media (prefers-reduced-motion: reduce) {
     .recorder,
-    .mic.active::after {
+    .mic.active::after,
+    .mic.active :global(.ox-icon) {
       animation: none;
     }
 
     .mic {
+      transform: none;
       transition: none;
     }
 
@@ -511,6 +617,9 @@
       animation: none;
     }
 
+    .recorder-action :global(.ox-icon) { transform: none; }
+
+    .recorder-action :global(.ox-icon),
     .wave-bar,
     .ghost,
     .primary {

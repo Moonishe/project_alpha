@@ -250,7 +250,8 @@ describe("Wave 5 anti-spam, overlay Escape, side folders, DM avatars, and Groq U
     expect(bdayTarget.querySelector(".bday-sep")).not.toBeNull();
 
     expect(segs[0].dataset.daysUntil).toBe("0");
-    expect(segs[0].querySelector(".bday-label")?.textContent?.trim()).toBe("🎂 Сегодня");
+    expect(segs[0].querySelector(".bday-label")?.textContent?.trim()).toBe("Сегодня");
+    expect(segs[0].querySelector("svg.ox-icon")?.getAttribute("aria-hidden")).toBe("true");
     expect(segs[0].querySelectorAll(".bday-ava")).toHaveLength(1);
     expect(segs[0].textContent).toContain("А");
 

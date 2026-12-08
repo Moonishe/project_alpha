@@ -1,4 +1,5 @@
-const STORAGE_KEY = "kyus:p2p:v1";
+const STORAGE_KEY = "project_alpha:p2p:v1";
+const LEGACY_STORAGE_KEY = "kyus:p2p:v1";
 
 export type P2pEnvelope =
   | { kind: "key"; pubKey: string }
@@ -47,9 +48,12 @@ function pushUniqueKey<T>(
 type KeyStore = Record<string, StoredPeerKeys>;
 
 const memoryFallback = new Map<string, string>();
-const KEY_PREFIX = "kyus-p2p:key:v1:";
-const INK_PREFIX = "kyus-ink:v1:";
-const CAPSULE_PREFIX = "kyus-capsule:v1:";
+const KEY_PREFIX = "project_alpha-p2p:key:v1:";
+const INK_PREFIX = "project_alpha-ink:v1:";
+const CAPSULE_PREFIX = "project_alpha-capsule:v1:";
+const LEGACY_KEY_PREFIX = "kyus-p2p:key:v1:";
+const LEGACY_INK_PREFIX = "kyus-ink:v1:";
+const LEGACY_CAPSULE_PREFIX = "kyus-capsule:v1:";
 
 function peerStorageKey(slot: string, peerId: number): string {
   return `${slot}:${peerId}`;
@@ -75,7 +79,9 @@ function readStoreWithStatus(): { store: KeyStore; storageReadFailed: boolean } 
   let storageReadFailed = false;
   if (typeof localStorage !== "undefined") {
     try {
-      base = parseStoreJson(localStorage.getItem(STORAGE_KEY));
+      const legacy = parseStoreJson(localStorage.getItem(LEGACY_STORAGE_KEY));
+      const primary = parseStoreJson(localStorage.getItem(STORAGE_KEY));
+      base = { ...legacy, ...primary };
     } catch {
       base = {};
       storageReadFailed = true;
@@ -100,8 +106,136 @@ function readStore(): KeyStore {
   return readStoreWithStatus().store;
 }
 
+function mirrorStoreToDpapiVault(store: KeyStore): void {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  const bySlot = new Map<string, KeyStore>();
+  for (const [key, val] of Object.entries(store)) {
+    const colon = key.indexOf(":");
+    if (colon <= 0) continue;
+    const slot = key.slice(0, colon);
+    let bucket = bySlot.get(slot);
+    if (!bucket) {
+      bucket = {};
+      bySlot.set(slot, bucket);
+    }
+    bucket[key] = val;
+  }
+  const myEpoch = storeEpoch;
+  const serialized = JSON.stringify(store);
+  vaultChain = vaultChain
+    .then(async () => {
+      if (myEpoch !== storeEpoch) return;
+      const { api } = await import("./ipc");
+      if (myEpoch !== storeEpoch) return;
+      for (const [slot, bucket] of bySlot) {
+        if (myEpoch !== storeEpoch) return;
+        await api.secretSet(`slot:${slot}:p2p`, JSON.stringify(bucket));
+      }
+      // Once mirrored to Win32 DPAPI vault, keep store in memory fallback and
+      // remove plaintext ECDH private JWKs from localStorage.
+      if (myEpoch !== storeEpoch) return;
+      try {
+        if (bySlot.size > 0 && typeof localStorage !== "undefined") {
+          memoryFallback.set(STORAGE_KEY, serialized);
+          localStorage.removeItem(STORAGE_KEY);
+          localStorage.removeItem(LEGACY_STORAGE_KEY);
+        }
+      } catch {
+        // Ignore storage errors after DPAPI write succeeded.
+      }
+    })
+    .catch(() => {});
+}
+
+let storeEpoch = 0;
+let vaultChain: Promise<void> = Promise.resolve();
+const pendingVaultDeleteSeq = new Map<string, number>();
+
+function enqueueSlotVaultDelete(slot: string): void {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  const seq = (pendingVaultDeleteSeq.get(slot) ?? 0) + 1;
+  pendingVaultDeleteSeq.set(slot, seq);
+  // Never cancel a mandatory slot deletion via global `storeEpoch`: wiping slot B
+  // must never drop slot A's queued `secretDelete`. Because `vaultChain` is FIFO,
+  // any later `secretSet` for the same slot executes cleanly after this delete.
+  vaultChain = vaultChain
+    .then(async () => {
+      const { api } = await import("./ipc");
+      await api.secretDelete(`slot:${slot}:p2p`);
+      if (pendingVaultDeleteSeq.get(slot) === seq) {
+        pendingVaultDeleteSeq.delete(slot);
+      }
+    })
+    .catch(() => {
+      // Keep the slot marked in `pendingVaultDeleteSeq` if vault deletion failed so
+      // a subsequent `hydrateP2pKeysFromVault(slot)` won't silently resurrect it.
+    });
+}
+
+/** Hydrates slot P2P keys from the DPAPI-encrypted Rust vault (and migrates any legacy localStorage entry). */
+export async function hydrateP2pKeysFromVault(slot: string): Promise<void> {
+  if (!slot || typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  const myEpoch = storeEpoch;
+  if (wipedSlotTombstones.has(slot) || pendingVaultDeleteSeq.has(slot)) return;
+  const run = vaultChain
+    .then(async () => {
+      if (myEpoch !== storeEpoch || wipedSlotTombstones.has(slot) || pendingVaultDeleteSeq.has(slot)) return;
+      const { api } = await import("./ipc");
+      if (myEpoch !== storeEpoch || wipedSlotTombstones.has(slot) || pendingVaultDeleteSeq.has(slot)) return;
+      const raw = await api.secretGet(`slot:${slot}:p2p`);
+      if (myEpoch !== storeEpoch || wipedSlotTombstones.has(slot) || pendingVaultDeleteSeq.has(slot)) return;
+      const current = readStore();
+      if (raw) {
+        const parsed = parseStoreJson(raw);
+        // Prefer fresher in-memory keys over older vaulted entries on same peer key.
+        const merged: KeyStore = { ...parsed, ...current };
+        memoryFallback.set(STORAGE_KEY, JSON.stringify(merged));
+      } else {
+        const prefix = `${slot}:`;
+        const legacyEntries: KeyStore = {};
+        for (const [k, v] of Object.entries(current)) {
+          if (k.startsWith(prefix)) legacyEntries[k] = v;
+        }
+        if (Object.keys(legacyEntries).length > 0) {
+          await api.secretSet(`slot:${slot}:p2p`, JSON.stringify(legacyEntries));
+          if (myEpoch !== storeEpoch || wipedSlotTombstones.has(slot)) return;
+          memoryFallback.set(STORAGE_KEY, JSON.stringify(current));
+          try {
+            if (typeof localStorage !== "undefined") {
+              const remaining: KeyStore = {};
+              for (const [k, v] of Object.entries(current)) {
+                if (!k.startsWith(prefix)) remaining[k] = v;
+              }
+              if (Object.keys(remaining).length === 0) {
+                localStorage.removeItem(STORAGE_KEY);
+                localStorage.removeItem(LEGACY_STORAGE_KEY);
+              } else {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(remaining));
+              }
+            }
+          } catch {
+            // Ignore scrub failure after successful DPAPI persistence.
+          }
+        }
+      }
+    })
+    .catch(() => {
+      // Vault unavailable: keep local store gracefully.
+    });
+  vaultChain = run;
+  await run;
+}
+
 function writeStore(store: KeyStore): boolean {
+  storeEpoch += 1;
   const raw = JSON.stringify(store);
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    writeFailed = false;
+    memoryFallback.set(STORAGE_KEY, raw);
+    wipedSlotTombstones.clear();
+    mirrorStoreToDpapiVault(store);
+    return true;
+  }
   if (typeof localStorage === "undefined") {
     writeFailed = false;
     memoryFallback.set(STORAGE_KEY, raw);
@@ -110,6 +244,11 @@ function writeStore(store: KeyStore): boolean {
   }
   try {
     localStorage.setItem(STORAGE_KEY, raw);
+    try {
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+    } catch {
+      // Best-effort cleanup of legacy key once migrated.
+    }
     writeFailed = false;
     memoryFallback.delete(STORAGE_KEY);
     // Persisted cleanly: tombstones are now reflected in localStorage.
@@ -144,12 +283,15 @@ function clearMemoryFallbackSlot(slot: string): void {
 
 export function clearP2pKeysForSlot(slot: string): boolean {
   if (!slot) return true;
+  storeEpoch += 1;
   const { store, storageReadFailed } = readStoreWithStatus();
   if (storageReadFailed) {
     // Do not overwrite localStorage with an empty snapshot (which could erase
-    // other slots), and do not report success while unreadable keys may remain.
+    // other slots), and do not report success while unreadable keys may remain;
+    // still request DPAPI vault deletion for this slot.
     wipedSlotTombstones.add(slot);
     clearMemoryFallbackSlot(slot);
+    enqueueSlotVaultDelete(slot);
     return false;
   }
   const prefix = `${slot}:`;
@@ -168,7 +310,19 @@ export function clearP2pKeysForSlot(slot: string): boolean {
     }
   }
   clearMemoryFallbackSlot(slot);
+  enqueueSlotVaultDelete(slot);
   return persisted;
+}
+
+/** Awaits pending DPAPI vault mirror/delete promises (for deterministic tests). */
+export function _flushP2pVaultChainForTest(): Promise<void> {
+  return vaultChain;
+}
+
+export function _resetP2pVaultStateForTest(): void {
+  pendingVaultDeleteSeq.clear();
+  wipedSlotTombstones.clear();
+  memoryFallback.delete(STORAGE_KEY);
 }
 
 function toB64Url(bytes: Uint8Array): string {
@@ -204,17 +358,38 @@ function requireSubtle(): SubtleCrypto {
   return subtle;
 }
 
+export function hasP2pEnvelopePrefix(text: string): boolean {
+  return (
+    text.startsWith("project_alpha-p2p:") ||
+    text.startsWith("project_alpha-ink:") ||
+    text.startsWith("project_alpha-capsule:") ||
+    text.startsWith("kyus-p2p:") ||
+    text.startsWith("kyus-ink:") ||
+    text.startsWith("kyus-capsule:")
+  );
+}
+
 export function parseP2pEnvelope(text: string): P2pEnvelope | null {
   const trimmed = text.trim();
-  if (trimmed.startsWith(KEY_PREFIX)) {
-    const pubKey = trimmed.slice(KEY_PREFIX.length).trim();
+  const keyPrefix = trimmed.startsWith(KEY_PREFIX)
+    ? KEY_PREFIX
+    : trimmed.startsWith(LEGACY_KEY_PREFIX)
+      ? LEGACY_KEY_PREFIX
+      : null;
+  if (keyPrefix) {
+    const pubKey = trimmed.slice(keyPrefix.length).trim();
     if (/^[A-Za-z0-9_-]{40,256}$/.test(pubKey)) {
       return { kind: "key", pubKey };
     }
     return null;
   }
-  if (trimmed.startsWith(INK_PREFIX)) {
-    const rest = trimmed.slice(INK_PREFIX.length).trim();
+  const inkPrefix = trimmed.startsWith(INK_PREFIX)
+    ? INK_PREFIX
+    : trimmed.startsWith(LEGACY_INK_PREFIX)
+      ? LEGACY_INK_PREFIX
+      : null;
+  if (inkPrefix) {
+    const rest = trimmed.slice(inkPrefix.length).trim();
     const dot = rest.indexOf(".");
     if (dot <= 0) return null;
     const iv = rest.slice(0, dot);
@@ -224,8 +399,13 @@ export function parseP2pEnvelope(text: string): P2pEnvelope | null {
     }
     return null;
   }
-  if (trimmed.startsWith(CAPSULE_PREFIX)) {
-    const rest = trimmed.slice(CAPSULE_PREFIX.length).trim();
+  const capsulePrefix = trimmed.startsWith(CAPSULE_PREFIX)
+    ? CAPSULE_PREFIX
+    : trimmed.startsWith(LEGACY_CAPSULE_PREFIX)
+      ? LEGACY_CAPSULE_PREFIX
+      : null;
+  if (capsulePrefix) {
+    const rest = trimmed.slice(capsulePrefix.length).trim();
     const colon = rest.indexOf(":");
     if (colon <= 0) return null;
     const unlockStr = rest.slice(0, colon);

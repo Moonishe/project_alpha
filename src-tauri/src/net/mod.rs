@@ -165,6 +165,10 @@ impl NetManager {
         &self,
         settings: &AppSettings,
     ) -> Result<EffectiveConnectionSpec, UiError> {
+        let mut applied = self
+            .last_applied_route
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let vpn_active = vpn::is_vpn_active();
         let (route, vpn_bypassed) = compute_route(settings, vpn_active);
         let media_route = try_compute_media_route(settings, vpn_active)?;
@@ -184,11 +188,7 @@ impl NetManager {
         let use_ipv6 = settings.ip_strategy == 2;
         let obfuscated = route.uses_obfuscated_transport();
         let padded_intermediate = route.uses_padded_intermediate();
-        let commit = |spec: EffectiveConnectionSpec| {
-            let mut applied = self
-                .last_applied_route
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+        let mut commit = |spec: EffectiveConnectionSpec| {
             self.bridge.set_routes(route.clone(), media_route.clone());
             *applied = Some(spec.route_sig.clone());
             Ok(spec)

@@ -25,7 +25,7 @@ export type ExpandResult = {
   config: GroupMentionsConfig;
 };
 
-const STORAGE_KEY = "kyus.groupMentions";
+const STORAGE_KEY = "project_alpha.groupMentions";
 
 const DEFAULT_CONFIG: GroupMentionsConfig = {
   enabled: true,
@@ -231,8 +231,8 @@ function protectedMentionRanges(text: string): TextRange[] {
     i += 1;
   }
 
-  // Raw URLs (http/https/tg/kyus/www./t.me/telegram.me).
-  const urlRe = /(?:(?:https?|tg|kyus):\/\/|(?:www\.|t\.me\/|telegram\.me\/))[^\s<>"']+/gi;
+  // Raw URLs (http/https/tg/project-alpha/www./t.me/telegram.me; legacy kyus:// accepted).
+  const urlRe = /(?:(?:https?|tg|project-alpha|kyus):\/\/|(?:www\.|t\.me\/|telegram\.me\/))[^\s<>"']+/gi;
   for (const m of text.matchAll(urlRe)) {
     const start = m.index ?? 0;
     ranges.push([start, start + m[0].length]);
