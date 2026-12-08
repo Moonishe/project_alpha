@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
   import { onMount } from "svelte";
   import {
     CURRENCY_LABELS,
@@ -11,6 +12,7 @@
   import { closeCurrencyPopover, currencyPopover } from "./currencyPopoverState.svelte";
   import { liquidGlass, squish } from "./liquidGlass";
   import { showToast } from "./notify.svelte";
+  import { trapFocusInContainer } from "./overlay";
   import { CURRENCY_LENS_TARGETS, saveSettings, settings as prefs } from "./settings.svelte";
 
   let box = $state<HTMLDivElement>();
@@ -172,10 +174,13 @@
 
   onMount(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (document.querySelector(".lock-overlay, .security-curtain")) return;
       if (currencyPopover.open && event.key === "Escape") {
         event.preventDefault();
         event.stopImmediatePropagation();
         closeCurrencyPopover();
+      } else if (currencyPopover.open && event.key === "Tab") {
+        trapFocusInContainer(event, box);
       }
     };
     const onPointerDown = (event: PointerEvent) => {
@@ -202,6 +207,7 @@
   <div
     class="cl-popover glass-surface"
     role="dialog"
+    aria-modal="true"
     aria-label="Пересчёт валют"
     style:left="{clampedPos.left}px"
     style:top="{clampedPos.top}px"
@@ -229,20 +235,23 @@
         <button
           type="button"
           class="cl-icon-btn"
+          aria-label="Обновить курсы"
           title="Обновить курсы"
           disabled={refreshing}
           onclick={() => void loadRates(true)}
           use:squish={{ scale: 0.92 }}
         >
-          ↻
+          <Icon name={refreshing ? "loading-ring" : "refresh"} size={14} />
         </button>
         <button
           type="button"
           class="cl-icon-btn"
+          aria-label="Закрыть"
           title="Закрыть"
+          use:squish={{ scale: 0.92 }}
           onclick={closeCurrencyPopover}
         >
-          ×
+          <Icon name="close" size={14} tone="solid" />
         </button>
       </div>
     </div>
@@ -310,6 +319,29 @@
     flex-direction: column;
     gap: 8px;
     box-shadow: var(--glass-shadow);
+    transform-origin: top center;
+    animation: cl-pop-in calc(var(--dur-reveal, 180ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes cl-pop-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, -6px, 0) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+
+  :global(:root[data-reduced-motion="true"]) .cl-popover {
+    animation: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .cl-popover {
+      animation: none;
+    }
   }
 
   .cl-head {
@@ -348,8 +380,9 @@
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
-    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
-    line-height: 1;
+    padding: 0;
+    display: grid;
+    place-items: center;
   }
 
   .cl-icon-btn:hover {

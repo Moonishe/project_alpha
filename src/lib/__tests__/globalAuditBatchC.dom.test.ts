@@ -9,7 +9,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 import MessageCleanerModal from "../MessageCleanerModal.svelte";
 import ChannelFeedModal from "../ChannelFeedModal.svelte";
 import MirrorModal from "../MirrorModal.svelte";
-import { activateAccount, type ChannelFeedItem } from "../ipc";
+import { activateAccount, type FeedPost } from "../ipc";
 import { mountChat, settle } from "../test-setup/chat";
 import { makeDialog, makeMessage, makeSettings } from "../test-setup/fixtures";
 import { callsOf, deferredInvoke, resolveNext, stubCommand } from "../test-setup/tauri";
@@ -28,7 +28,7 @@ describe("Global audit Batch C regressions", () => {
     view.component.receive({
       type: "message",
       message: makeMessage(2, { peerId: 7, text: "live incoming", outgoing: false }),
-      peer: { title: "Alice", kind: "user", photoId: null, muted: false },
+      peer: { title: "Alice", kind: "user", photoId: null },
       silent: false,
       hiddenByBlockList: false,
     });
@@ -43,8 +43,8 @@ describe("Global audit Batch C regressions", () => {
     const purgeDef = deferredInvoke<void>("cleaner_purge_own");
     stubCommand("cleaner_cancel", undefined);
 
-    const dialogA = makeDialog({ id: 101, name: "Chat A" });
-    const dialogB = makeDialog({ id: 202, name: "Chat B" });
+    const dialogA = makeDialog({ id: 101, title: "Chat A" });
+    const dialogB = makeDialog({ id: 202, title: "Chat B" });
     const view = render(MessageCleanerModal, {
       props: {
         dialogs: [dialogA],
@@ -89,7 +89,7 @@ describe("Global audit Batch C regressions", () => {
   });
 
   it("ChannelFeedModal clears old slot posts immediately on account switch", async () => {
-    const feedA: ChannelFeedItem[] = [
+    const feedA: FeedPost[] = [
       {
         peerId: 500,
         peerTitle: "Secret Channel A",
@@ -99,14 +99,14 @@ describe("Global audit Batch C regressions", () => {
       },
     ];
     resolveNext("channel_feed", feedA);
-    const feedB = deferredInvoke<ChannelFeedItem[]>("channel_feed");
+    const feedB = deferredInvoke<FeedPost[]>("channel_feed");
     stubCommand("list_local_channels", []);
 
     const onopenpost = vi.fn();
     const view = render(ChannelFeedModal, {
       props: {
         accountSlot: "slot-a",
-        dialogs: [makeDialog({ id: 500, kind: "channel", name: "Secret Channel A" })],
+        dialogs: [makeDialog({ id: 500, kind: "channel", title: "Secret Channel A" })],
         onclose: vi.fn(),
         onopenpost,
       },
@@ -136,12 +136,12 @@ describe("Global audit Batch C regressions", () => {
     stubCommand("history", () => [makeMessage(77, { peerId: 10, text: "hello" })]);
 
     const dialogsA = [
-      makeDialog({ id: 10, name: "Source A" }),
-      makeDialog({ id: 20, name: "Target A" }),
+      makeDialog({ id: 10, title: "Source A" }),
+      makeDialog({ id: 20, title: "Target A" }),
     ];
     const dialogsB = [
-      makeDialog({ id: 30, name: "Source B" }),
-      makeDialog({ id: 40, name: "Target B" }),
+      makeDialog({ id: 30, title: "Source B" }),
+      makeDialog({ id: 40, title: "Target B" }),
     ];
     const view = render(MirrorModal, {
       props: {
@@ -172,8 +172,8 @@ describe("Global audit Batch C regressions", () => {
     fwdDef.resolve({ rows: [makeMessage(77)], skipped: 0, forwardedSourceIds: [77] });
     await settle();
 
-    expect(localStorage.getItem("kyus:mirror:slot-a:10->20")).toContain("77");
-    expect(localStorage.getItem("kyus:mirror:slot-b:30->40")).toBeNull();
-    expect(localStorage.getItem("kyus:mirror:slot-b:10->20")).toBeNull();
+    expect(localStorage.getItem("project_alpha:mirror:slot-a:10->20")).toContain("77");
+    expect(localStorage.getItem("project_alpha:mirror:slot-b:30->40")).toBeNull();
+    expect(localStorage.getItem("project_alpha:mirror:slot-b:10->20")).toBeNull();
   });
 });

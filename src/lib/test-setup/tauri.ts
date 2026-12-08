@@ -101,6 +101,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   voiceEchoCancellation: true,
   voiceAutoGain: true,
   voiceBitrateKbps: 32,
+  streamerMode: false,
+  ghostReadOnReply: false,
+  ghostReadOnReact: false,
+  ghostReadOnVoice: false,
+  ghostStories: false,
 };
 
 export function resetTauriMock(): void {
@@ -238,6 +243,9 @@ export function resetTauriMock(): void {
     ["round_window_update", () => undefined],
     ["round_window_close", () => undefined],
     ["round_window_command", () => undefined],
+    ["accounts_list", () => []],
+    ["accounts_adding", () => false],
+    ["accounts_cancel_add", () => ({ stage: "needQr", token: "<svg></svg>", expires: 0 })],
     ["save_folder", () => []],
     ["delete_folder", () => []],
     ["reorder_folders", () => []],

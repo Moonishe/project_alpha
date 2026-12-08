@@ -199,6 +199,7 @@
       </button>
     </header>
 
+    <div class="gm-body">
     <p class="dim hint">
       Слово-триггер при отправке автоматически заменяется на список @username участников.
     </p>
@@ -351,15 +352,16 @@
       {/each}
     </div>
   {/if}
+    </div>
 
-  <div class="actions">
+  <footer class="actions">
     <button
       type="button"
       class="ghost"
       onclick={onclose}
       use:squish={{ dragPull: true, scale: 0.94 }}
     >Закрыть</button>
-  </div>
+  </footer>
   </div>
 </div>
 
@@ -385,21 +387,34 @@
     z-index: 1;
     width: min(460px, 100%);
     max-height: calc(100dvh - 32px);
-    overflow-y: auto;
-    overscroll-behavior: contain;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    padding: 20px;
+    gap: 0;
+    padding: 0;
     border-radius: var(--radius-sheet, 22px);
     color: var(--text);
   }
 
   .modal-head {
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+    padding: 16px 20px 12px;
+    border-bottom: 1px solid color-mix(in srgb, var(--contour-edge) 70%, transparent);
+  }
+
+  .gm-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 14px 20px;
   }
 
   h2 {
@@ -505,9 +520,16 @@
 
   .group-title {
     display: flex;
-    align-items: baseline;
-    gap: 8px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    flex: 1;
     min-width: 0;
+  }
+
+  .group-title strong {
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
 
   .meta {
@@ -625,6 +647,12 @@
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+  }
+
+  footer.actions {
+    flex: none;
+    padding: 12px 20px 16px;
+    border-top: 1px solid color-mix(in srgb, var(--contour-edge) 70%, transparent);
   }
 
   @media (prefers-reduced-motion: reduce) {

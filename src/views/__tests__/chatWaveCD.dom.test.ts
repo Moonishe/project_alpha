@@ -622,9 +622,14 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     await settle();
 
     openContextMenu(messageElement(1));
-    const pinItem = contextMenu.items.find((i) => i.label === "Закрепить");
-    expect(pinItem?.holdVariant?.label).toBe("Закрепить у себя");
-    pinItem!.holdVariant!.action();
+    const sharedPinIndex = contextMenu.items.findIndex((i) => i.label === "Закрепить");
+    expect(sharedPinIndex).toBeGreaterThanOrEqual(0);
+    const pinItem = contextMenu.items[sharedPinIndex];
+    const localPinItem = contextMenu.items[sharedPinIndex + 1];
+    expect(pinItem?.icon).toBe("pin-shared");
+    expect(localPinItem).toMatchObject({ label: "Закрепить у себя", icon: "pin-personal" });
+    expect(pinItem.holdVariant?.action).toBe(localPinItem.action);
+    localPinItem.action();
     await settle();
 
     expect(callsOf("set_local_message_pin")).toHaveLength(1);
@@ -671,7 +676,7 @@ describe("Chat Stage 2 (Wave C & D)", () => {
 
     const serverRow = rows.find((r) => r.textContent?.includes("Server pin 201"));
     expect(serverRow).toBeDefined();
-    expect(serverRow!.querySelector(".pin-badge.server")?.textContent).toBe("Сервер");
+    expect(serverRow!.querySelector(".pin-badge.server")?.textContent?.trim()).toBe("Общий");
     const serverRowButtons = [...serverRow!.querySelectorAll(".pins-row-btn")].map((b) =>
       b.textContent?.trim(),
     );

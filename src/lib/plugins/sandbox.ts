@@ -89,7 +89,7 @@ export function isSandboxDisposedError(err: unknown): boolean {
 export function buildWorkerScript(plugin: ActiveSandboxPlugin): string {
   const pluginIdLit = JSON.stringify(plugin.id);
   return `"use strict";
-const __kyusPlugin = (() => {
+const __projectAlphaPlugin = (() => {
   const post = self.postMessage.bind(self);
   const addListener = self.addEventListener.bind(self);
   const pluginId = ${pluginIdLit};
@@ -144,21 +144,37 @@ const __kyusPlugin = (() => {
     }
   }
 
+  const _freeze = Object.freeze;
+  const _assign = Object.assign;
+  const _create = Object.create;
+  const _hasOwn = Object.prototype.hasOwnProperty;
+  const _isArray = Array.isArray;
+  const _String = String;
+  const _Boolean = Boolean;
+  const _strSlice = String.prototype.slice;
+  const _arrPush = Array.prototype.push;
+
   let activeEntry = null;
+  let entryGen = 0;
   let currentDraft = "";
   let activeDraftBox = null;
   let callChain = Promise.resolve();
   function makeSdk(perms, settings) {
-    const has = (p) => perms.includes(p);
+    const permMap = _create(null);
+    for (let i = 0; i < perms.length; i += 1) {
+      if (typeof perms[i] === "string") permMap[perms[i]] = true;
+    }
+    _freeze(permMap);
+    const has = (p) => typeof p === "string" && permMap[p] === true;
     const menus = [];
     return {
       menus,
-      sdk: Object.freeze({
+      sdk: _freeze({
         id: pluginId,
         hasPermission: has,
         getSetting(key, fallback) {
           if (!has("storage") && !has("ui")) return fallback;
-          return Object.prototype.hasOwnProperty.call(settings, key) ? settings[key] : fallback;
+          return _hasOwn.call(settings, key) ? settings[key] : fallback;
         },
         getDraft() {
           if (!has("messages.send") && !has("ui")) return "";
@@ -172,13 +188,13 @@ const __kyusPlugin = (() => {
           if (!has("menus") || !item || typeof item.id !== "string" || typeof item.label !== "string") return;
           if (menus.length >= 32) return;
           const loc = item.location === "chat_header" || item.location === "drawer" ? item.location : "message";
-          menus.push({
+          _arrPush.call(menus, {
             pluginId,
             id: item.id,
             location: loc,
-            label: String(item.label).slice(0, 64),
+            label: _strSlice.call(_String(item.label), 0, 64),
             icon: typeof item.icon === "string" ? item.icon : undefined,
-            danger: Boolean(item.danger),
+            danger: _Boolean(item.danger),
           });
         },
       }),
@@ -196,16 +212,17 @@ const __kyusPlugin = (() => {
     const msg = ev.data || {};
     try {
       if (msg.type === "sync" || msg.type === "updateSettings") {
+        entryGen += 1;
         activeEntry = null;
         const p = msg.plugin || {};
         const settings = p.settings && typeof p.settings === "object" ? p.settings : {};
-        const perms = Array.isArray(p.grantedPermissions) ? p.grantedPermissions : [];
+        const perms = _isArray(p.grantedPermissions) ? p.grantedPermissions : [];
         const { sdk, menus } = makeSdk(perms, settings);
         let hooks = null;
         if (typeof registeredFactory === "function") {
           hooks = registeredFactory(sdk);
         }
-        activeEntry = hooks && typeof hooks === "object" ? { perms, settings, hooks } : null;
+        activeEntry = hooks && typeof hooks === "object" ? { gen: entryGen, perms, settings, hooks } : null;
         post({ reqId: msg.reqId, ok: true, result: { menus, error: null } });
         return;
       }
@@ -215,8 +232,13 @@ const __kyusPlugin = (() => {
           return;
         }
         const entry = activeEntry;
+        const genAtQueue = entry.gen;
         const args = msg.args || [];
         const run = async () => {
+          if (entryGen !== genAtQueue || activeEntry !== entry) {
+            post({ reqId: msg.reqId, ok: false, error: "plugin entry superseded" });
+            return;
+          }
           post({ reqId: msg.reqId, started: true });
           if (msg.method === "onComposerChange" && args[0] && typeof args[0].draft === "string") {
             currentDraft = args[0].draft;
@@ -229,30 +251,363 @@ const __kyusPlugin = (() => {
           } finally {
             if (activeDraftBox === draftBox) activeDraftBox = null;
           }
+          if (entryGen !== genAtQueue || activeEntry !== entry) {
+            post({ reqId: msg.reqId, ok: false, error: "plugin entry superseded" });
+            return;
+          }
           if (draftBox.patch !== null && msg.method === "onComposerChange") {
-            res = Object.assign({}, res && typeof res === "object" ? res : {}, { setDraft: draftBox.patch });
+            res = _assign({}, res && typeof res === "object" ? res : {}, { setDraft: draftBox.patch });
           }
           post({ reqId: msg.reqId, ok: true, result: res ?? null });
         };
         callChain = callChain.then(run, run).catch((err) => {
-          post({ reqId: msg.reqId, ok: false, error: String(err && err.message ? err.message : err) });
+          post({ reqId: msg.reqId, ok: false, error: _String(err && err.message ? err.message : err) });
         });
+        return;
+      }
+      if (msg.type === "ping") {
+        post({ reqId: msg.reqId, ok: true, pong: true });
         return;
       }
       post({ reqId: msg.reqId, ok: false, error: "unknown message type" });
     } catch (err) {
-      post({ reqId: msg.reqId, ok: false, error: String(err && err.message ? err.message : err) });
+      post({ reqId: msg.reqId, ok: false, error: _String(err && err.message ? err.message : err) });
     }
   });
 
-  return Object.freeze({ bindFactory });
+  return _freeze({ bindFactory });
 })();
-__kyusPlugin.bindFactory(function(sdk) {
+__projectAlphaPlugin.bindFactory(function(sdk) {
 "use strict";
 ${plugin.source}
 });
 `;
 }
+
+/**
+ * Verifies balanced delimiters outside JS strings, template literals, and comments
+ * so untrusted plugin source cannot close `bindFactory(function(sdk) {` early and
+ * execute arbitrary code at worker top-level scope (zero `eval`/`new Function` for CSP).
+ */
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  "return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "yield", "await", "else", "do",
+]);
+const PAREN_REGEX_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const MAX_AMBIGUOUS_SLASH_SPLITS = 16;
+
+function findSameLineRegexEnd(source: string, openSlashIndex: number): number {
+  let escaped = false;
+  let inClass = false;
+  for (let j = openSlashIndex + 1; j < source.length; j += 1) {
+    const c = source[j];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (c === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (c === "[") {
+      inClass = true;
+      continue;
+    }
+    if (c === "]") {
+      inClass = false;
+      continue;
+    }
+    if (c === "\n" || c === "\r" || c === "\u2028" || c === "\u2029") {
+      return -1;
+    }
+    if (c === "/" && !inClass) {
+      return j;
+    }
+  }
+  return -1;
+}
+
+type GuardState = {
+  stack: string[];
+  parenAllowsRegex: boolean[];
+  tplBraceDepths: number[];
+  braceDepth: number;
+  lastSig: string;
+  lastWord: string;
+  prevWord: string;
+  wordAfterDot: boolean;
+  lastWasIncDec: boolean;
+  lastCloseParenAllowsRegex: boolean;
+};
+
+function scanWrapperBalance(
+  source: string,
+  startIndex: number,
+  initial: GuardState,
+  startInRegex: boolean,
+  budget: { splitsLeft: number },
+): void {
+  const stack = initial.stack.slice();
+  const parenAllowsRegex = initial.parenAllowsRegex.slice();
+  const tplBraceDepths = initial.tplBraceDepths.slice();
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let inRegex = startInRegex;
+  let inRegexClass = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let escaped = false;
+  let braceDepth = initial.braceDepth;
+  let lastSig = initial.lastSig;
+  let lastWord = initial.lastWord;
+  let prevWord = initial.prevWord;
+  let inWord = false;
+  let wordAfterDot = initial.wordAfterDot;
+  let lastWasIncDec = initial.lastWasIncDec;
+  let lastCloseParenAllowsRegex = initial.lastCloseParenAllowsRegex;
+
+  const canStartRegex = () =>
+    lastSig === "" ||
+    (lastSig === ")" && lastCloseParenAllowsRegex) ||
+    (!lastWasIncDec && "([,{;:!&=|?~^+-*%<>".includes(lastSig)) ||
+    (!wordAfterDot && REGEX_PRECEDING_KEYWORDS.has(lastWord));
+
+  for (let i = startIndex; i < source.length; i += 1) {
+    const ch = source[i];
+    const next = i + 1 < source.length ? source[i + 1] : "";
+
+    if (inLineComment) {
+      if (ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029") {
+        inLineComment = false;
+        lastWasIncDec = false;
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "'") {
+        inSingle = false;
+        lastSig = "'";
+        prevWord = lastWord;
+        lastWord = "";
+        lastCloseParenAllowsRegex = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') {
+        inDouble = false;
+        lastSig = '"';
+        prevWord = lastWord;
+        lastWord = "";
+        lastCloseParenAllowsRegex = false;
+      }
+      continue;
+    }
+    if (inRegex) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "[") inRegexClass = true;
+      else if (ch === "]") inRegexClass = false;
+      else if (ch === "/" && !inRegexClass) {
+        inRegex = false;
+        lastSig = "/";
+        prevWord = "";
+        lastWord = "";
+        wordAfterDot = false;
+        lastWasIncDec = false;
+        lastCloseParenAllowsRegex = false;
+      } else if (ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029") {
+        throw new Error("Плагин отклонён wrapper guard: незакрытый regex литерал");
+      }
+      continue;
+    }
+    if (inTemplate) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "`") {
+        inTemplate = false;
+        lastSig = "`";
+        prevWord = "";
+        lastWord = "";
+        lastCloseParenAllowsRegex = false;
+      } else if (ch === "$" && next === "{") {
+        tplBraceDepths.push(braceDepth);
+        braceDepth += 1;
+        stack.push("{");
+        inTemplate = false;
+        lastSig = "{";
+        prevWord = "";
+        lastWord = "";
+        lastCloseParenAllowsRegex = false;
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/") {
+      if (canStartRegex()) {
+        inRegex = true;
+        inRegexClass = false;
+        continue;
+      }
+      // After `}` (block statement vs object/function expression), JS allows a
+      // regex literal when a closing `/` appears on the same line. Verify BOTH
+      // division and regex interpretations so neither can break out of the wrapper.
+      if (lastSig === "}" && findSameLineRegexEnd(source, i) !== -1) {
+        if (budget.splitsLeft <= 0) {
+          throw new Error("Плагин отклонён wrapper guard: слишком много неоднозначных regex после '}'");
+        }
+        budget.splitsLeft -= 1;
+        scanWrapperBalance(
+          source,
+          i + 1,
+          {
+            stack,
+            parenAllowsRegex,
+            tplBraceDepths,
+            braceDepth,
+            lastSig,
+            lastWord,
+            prevWord,
+            wordAfterDot,
+            lastWasIncDec,
+            lastCloseParenAllowsRegex,
+          },
+          true,
+          budget,
+        );
+      }
+    }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === "`") { inTemplate = true; continue; }
+
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      if (!inWord) {
+        if (lastWord !== "") prevWord = lastWord;
+        lastWord = ch;
+        wordAfterDot = lastSig === ".";
+        inWord = true;
+      } else {
+        lastWord += ch;
+      }
+      lastSig = ch;
+      lastWasIncDec = false;
+      lastCloseParenAllowsRegex = false;
+      continue;
+    }
+    inWord = false;
+    if (ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029") {
+      // ASI can terminate postfix `++`/`--` at line end, allowing a regex on the next line.
+      if (lastWasIncDec) {
+        lastWasIncDec = false;
+        lastSig = ";";
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      continue;
+    }
+    if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+      lastWasIncDec = true;
+      prevWord = lastWord;
+      lastWord = "";
+      wordAfterDot = false;
+      lastCloseParenAllowsRegex = false;
+      lastSig = ch;
+      i += 1;
+      continue;
+    }
+
+    const wordBeforePunct = lastWord;
+    const prevBeforePunct = prevWord;
+    const afterDotBeforePunct = wordAfterDot;
+    lastWasIncDec = false;
+    prevWord = lastWord !== "" ? lastWord : prevWord;
+    lastWord = "";
+    wordAfterDot = false;
+    lastCloseParenAllowsRegex = false;
+    lastSig = ch;
+
+    if (ch === "{") {
+      braceDepth += 1;
+      stack.push("{");
+    } else if (ch === "(") {
+      stack.push("(");
+      const isControlHeader =
+        !afterDotBeforePunct &&
+        (PAREN_REGEX_KEYWORDS.has(wordBeforePunct) ||
+          (wordBeforePunct === "await" && prevBeforePunct === "for"));
+      parenAllowsRegex.push(isControlHeader);
+    } else if (ch === "[") {
+      stack.push("[");
+    } else if (ch === "}" || ch === ")" || ch === "]") {
+      const expected = ch === "}" ? "{" : ch === ")" ? "(" : "[";
+      if (stack.length === 0 || stack[stack.length - 1] !== expected) {
+        throw new Error("Некорректный синтаксис плагина: несбалансированные скобки (wrapper guard)");
+      }
+      stack.pop();
+      if (ch === ")") {
+        lastCloseParenAllowsRegex = parenAllowsRegex.pop() ?? false;
+      } else if (ch === "}") {
+        braceDepth -= 1;
+        if (tplBraceDepths.length > 0 && tplBraceDepths[tplBraceDepths.length - 1] === braceDepth) {
+          tplBraceDepths.pop();
+          inTemplate = true;
+        }
+      }
+    }
+  }
+
+  if (inSingle || inDouble || inTemplate || inRegex || inBlockComment || stack.length > 0) {
+    throw new Error("Некорректный синтаксис плагина: незакрытый блок или строка");
+  }
+}
+
+export function assertNoWrapperBreakout(source: string): void {
+  scanWrapperBalance(
+    source,
+    0,
+    {
+      stack: [],
+      parenAllowsRegex: [],
+      tplBraceDepths: [],
+      braceDepth: 0,
+      lastSig: "",
+      lastWord: "",
+      prevWord: "",
+      wordAfterDot: false,
+      lastWasIncDec: false,
+      lastCloseParenAllowsRegex: false,
+    },
+    false,
+    { splitsLeft: MAX_AMBIGUOUS_SLASH_SPLITS },
+  );
+}
+
+const HEARTBEAT_INTERVAL_MS = 12_000;
+const HEARTBEAT_TIMEOUT_MS = 1_500;
 
 type PendingReq = {
   resolve: (value: unknown) => void;
@@ -266,9 +621,17 @@ type WorkerSlot = {
   worker: Worker;
   url: string;
   source: string;
+  permsKey: string;
   loaded: boolean;
   pending: Map<number, PendingReq>;
+  heartbeatInterval: ReturnType<typeof setInterval> | null;
+  heartbeatTimeout: ReturnType<typeof setTimeout> | null;
+  heartbeatReqId: number | null;
 };
+
+function permissionsKey(perms: readonly PluginPermission[]): string {
+  return [...perms].sort().join("\0");
+}
 
 export class PluginSandboxHost {
   private workers = new Map<string, WorkerSlot>();
@@ -312,6 +675,15 @@ export class PluginSandboxHost {
     const slot = this.workers.get(pluginId);
     if (!slot || (expectedSlot && slot !== expectedSlot)) return;
     this.workers.delete(pluginId);
+    if (slot.heartbeatInterval !== null) {
+      clearInterval(slot.heartbeatInterval);
+      slot.heartbeatInterval = null;
+    }
+    if (slot.heartbeatTimeout !== null) {
+      clearTimeout(slot.heartbeatTimeout);
+      slot.heartbeatTimeout = null;
+    }
+    slot.heartbeatReqId = null;
     for (const req of slot.pending.values()) {
       clearTimeout(req.timer);
       req.reject(new SandboxDisposedError(reason));
@@ -337,6 +709,7 @@ export class PluginSandboxHost {
 
   private spawnPluginWorker(plugin: ActiveSandboxPlugin): WorkerSlot {
     this.disposePlugin(plugin.id);
+    assertNoWrapperBreakout(plugin.source);
     const script = buildWorkerScript(plugin);
     const blob = new Blob([script], { type: "text/javascript" });
     const url = URL.createObjectURL(blob);
@@ -358,15 +731,52 @@ export class PluginSandboxHost {
       worker,
       url,
       source: plugin.source,
+      permsKey: permissionsKey(plugin.grantedPermissions),
       loaded: false,
       pending,
+      heartbeatInterval: null,
+      heartbeatTimeout: null,
+      heartbeatReqId: null,
     };
 
+    // Independent heartbeat terminates workers stuck in background timers
+    // (`setTimeout(() => { while (true) {} }, 0)`) when no hook call is pending.
+    slot.heartbeatInterval = setInterval(() => {
+      if (this.workers.get(plugin.id) !== slot || !slot.loaded) return;
+      if (slot.pending.size > 0 || slot.heartbeatReqId !== null) return;
+      const hbReqId = ++this.reqSeq;
+      slot.heartbeatReqId = hbReqId;
+      slot.heartbeatTimeout = setTimeout(() => {
+        if (this.workers.get(plugin.id) !== slot || slot.heartbeatReqId !== hbReqId) return;
+        const reason = `Фоновое зависание worker (heartbeat timeout ${HEARTBEAT_TIMEOUT_MS} мс)`;
+        this.activePlugins = this.activePlugins.filter((p) => p.id !== plugin.id);
+        this.disposePlugin(plugin.id, reason, slot);
+        this.onTimeoutStrike?.(plugin.id, reason);
+      }, HEARTBEAT_TIMEOUT_MS);
+      try {
+        slot.worker.postMessage({ type: "ping", reqId: hbReqId });
+      } catch {
+        if (slot.heartbeatTimeout !== null) {
+          clearTimeout(slot.heartbeatTimeout);
+          slot.heartbeatTimeout = null;
+        }
+        slot.heartbeatReqId = null;
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+
     worker.onmessage = (
-      ev: MessageEvent<{ reqId: number; started?: boolean; ok?: boolean; result?: unknown; error?: string }>,
+      ev: MessageEvent<{ reqId: number; started?: boolean; pong?: boolean; ok?: boolean; result?: unknown; error?: string }>,
     ) => {
       const data = ev.data;
       if (!data || typeof data.reqId !== "number") return;
+      if (data.pong && slot.heartbeatReqId === data.reqId) {
+        if (slot.heartbeatTimeout !== null) {
+          clearTimeout(slot.heartbeatTimeout);
+          slot.heartbeatTimeout = null;
+        }
+        slot.heartbeatReqId = null;
+        return;
+      }
       const req = slot.pending.get(data.reqId);
       if (!req) return;
       if (data.started) {
@@ -479,7 +889,12 @@ export class PluginSandboxHost {
       await Promise.all(
         this.activePlugins.map(async (p) => {
           const existing = this.workers.get(p.id);
-          const reuse = existing && existing.loaded && existing.source === p.source;
+          const nextPermsKey = permissionsKey(p.grantedPermissions);
+          const reuse =
+            existing &&
+            existing.loaded &&
+            existing.source === p.source &&
+            existing.permsKey === nextPermsKey;
           let slot: WorkerSlot;
           try {
             slot = reuse ? existing : this.spawnPluginWorker(p);

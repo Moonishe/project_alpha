@@ -34,6 +34,7 @@
     onprev,
     onnext,
     oncontextmenu,
+    onvideofallback,
   }: {
     viewer: ViewerState;
     bytes?: number;
@@ -48,6 +49,7 @@
     onprev?: () => void;
     onnext?: () => void;
     oncontextmenu?: (event: MouseEvent) => void;
+    onvideofallback?: () => void;
   } = $props();
 
   const MIN_SCALE = 1;
@@ -172,6 +174,15 @@
 
   function handleVideoError(event: Event) {
     if (event.currentTarget !== videoEl) return;
+    if (viewer.loading) return;
+    if (
+      onvideofallback &&
+      (viewer.src.startsWith("http://oximedia.localhost/") || viewer.src.startsWith("oximedia://"))
+    ) {
+      playbackError = "";
+      onvideofallback();
+      return;
+    }
     playbackError = "Этот формат видео пока не воспроизводится.";
   }
 
@@ -418,7 +429,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    if (document.querySelector(".menu[role=menu]") !== null) return;
+    if (document.querySelector(".lock-overlay, .security-curtain, .menu[role=menu]") !== null) return;
     if (event.key === "Tab") {
       trapTab(event);
       return;
@@ -665,7 +676,8 @@
   }
 
   .viewer-toolbar.glass-surface,
-  .viewer-nav.glass-surface {
+  .viewer-nav.glass-surface,
+  .viewer-caption.glass-surface {
     --glass-rgb: 14 19 29;
     --glass-surface-alpha: 0.72;
     --glass-panel-solid: #151c26;
@@ -677,7 +689,8 @@
   }
 
   :global(:root[data-theme="light"]) .viewer-toolbar.glass-surface,
-  :global(:root[data-theme="light"]) .viewer-nav.glass-surface {
+  :global(:root[data-theme="light"]) .viewer-nav.glass-surface,
+  :global(:root[data-theme="light"]) .viewer-caption.glass-surface {
     --glass-rgb: 14 19 29;
     --glass-surface-alpha: 0.72;
     --glass-panel-solid: #151c26;
@@ -737,8 +750,10 @@
     height: 34px;
     max-width: 200px;
     padding: 0 14px;
-    display: block;
-    line-height: 34px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
     border-radius: var(--radius-pill, 9999px);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
@@ -760,7 +775,8 @@
 
   .viewer-tool:hover:not(:disabled),
   .viewer-save:hover:not(:disabled),
-  .viewer-close:hover {
+  .viewer-close:hover,
+  :global(:root[data-theme="light"]) .viewer-close:hover {
     background: rgb(255 255 255 / 20%);
   }
 
@@ -775,6 +791,7 @@
   .viewer-tool.active {
     background: var(--accent, #5ea5e8);
     color: var(--accent-text, #fff);
+    text-shadow: none;
   }
 
   .viewer-tool:disabled,
@@ -816,13 +833,14 @@
   .viewer-viewport {
     position: relative;
     z-index: 1;
+    container-type: size;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     gap: 10px;
     width: 100%;
-    height: 100%;
+    flex: 1;
     min-height: 0;
     pointer-events: none;
   }
@@ -831,6 +849,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    flex: 0 1 auto;
     max-width: 100%;
     max-height: 100%;
     min-height: 0;
@@ -858,7 +877,7 @@
     width: auto;
     height: auto;
     max-width: 100%;
-    max-height: calc(100vh - var(--viewer-toolbar-h, 48px) - 88px);
+    max-height: min(100%, calc(100vh - var(--viewer-toolbar-h, 48px) - 88px));
     min-height: 0;
     object-fit: contain;
     border-radius: 6px;
@@ -868,8 +887,8 @@
   .round-frame {
     border-radius: 50%;
     aspect-ratio: 1;
-    width: min(72vmin, 420px);
-    height: min(72vmin, 420px);
+    width: min(72vmin, 420px, 100cqw, 100cqh);
+    height: min(72vmin, 420px, 100cqw, 100cqh);
     overflow: hidden;
     background: rgb(0 0 0 / 40%);
   }
@@ -918,10 +937,9 @@
   }
 
   .viewer-caption {
-    position: absolute;
-    bottom: 18px;
-    left: 50%;
-    transform: translateX(-50%);
+    position: relative;
+    flex: none;
+    margin-top: 10px;
     z-index: 3;
     max-width: min(640px, calc(100vw - 48px));
     max-height: 110px;
@@ -929,12 +947,19 @@
     overscroll-behavior: contain;
     padding: 8px 14px;
     border-radius: 14px;
-    background: rgb(16 22 32 / 72%);
+    background: rgb(16 22 32 / 76%);
     color: #fff;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.4;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .viewer-tool,
+  :global(:root[data-reduced-motion="true"]) .viewer-save,
+  :global(:root[data-reduced-motion="true"]) .viewer-close,
+  :global(:root[data-reduced-motion="true"]) .viewer-nav {
+    transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

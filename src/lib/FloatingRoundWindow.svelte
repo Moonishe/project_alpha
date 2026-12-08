@@ -183,7 +183,11 @@
 
   onDestroy(() => {
     destroyed = true;
-    video?.pause();
+    if (video) {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    }
   });
 </script>
 
@@ -258,8 +262,8 @@
         <span>Ошибка видео</span>
       </div>
     {:else}
-      <div class="empty-state" data-tauri-drag-region>
-        <span class="spin"></span>
+      <div class="empty-state" data-tauri-drag-region role="status" aria-label="Загрузка кружка">
+        <Icon name="loading-ring" size={24} strokeWidth={2.2} tone="solid" />
       </div>
     {/if}
 
@@ -414,7 +418,7 @@
       inset 0 1px 1.5px rgb(255 255 255 / 0.65);
   }
 
-  :global(:root[data-hq="true"]:not([data-eco="true"])) .edge-rim {
+  :global(:root[data-hq="true"]:not([data-eco="true"]):not([data-theme="light"])) .edge-rim {
     box-shadow:
       inset 0 1px 1.5px rgb(255 255 255 / 0.38),
       inset 0 -1px 1.5px rgb(0 0 0 / 0.22);
@@ -492,43 +496,29 @@
     z-index: 4;
   }
 
-  .spin {
-    width: 24px;
-    height: 24px;
-    border: 2.5px solid rgb(255 255 255 / 0.35);
-    border-top-color: #fff;
-    border-radius: 50%;
-    animation: floatspin 0.8s linear infinite;
-  }
-
-  :global(:root[data-theme="light"]) .spin {
-    border-color: rgb(15 28 46 / 0.2);
-    border-top-color: var(--text);
-  }
-
-  @keyframes floatspin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
-  :global(:root[data-eco="true"]) .spin {
-    animation: none;
-  }
-
   :global([data-eco="true"]) .ctrl-btn,
   :global([data-hq="false"]) .ctrl-btn {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
-    background: var(--glass-panel-solid);
+    background: rgb(18 25 36 / 0.9);
   }
 
   @media (prefers-reduced-transparency: reduce) {
     .ctrl-btn {
       backdrop-filter: none !important;
       -webkit-backdrop-filter: none !important;
-      background: var(--glass-panel-solid);
+      background: rgb(18 25 36 / 0.9);
     }
+  }
+
+  :global(:root[data-reduced-motion="true"]) .controls,
+  :global(:root[data-reduced-motion="true"]) .ctrl-btn {
+    transition: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .ctrl-btn:hover:not(:disabled),
+  :global(:root[data-reduced-motion="true"]) .ctrl-btn:active:not(:disabled) {
+    transform: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -539,10 +529,6 @@
     .ctrl-btn:hover:not(:disabled),
     .ctrl-btn:active:not(:disabled) {
       transform: none;
-    }
-    .spin {
-      animation: none;
-      opacity: 0.75;
     }
   }
 </style>

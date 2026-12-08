@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "kyus",
+  "productName": "project_alpha",
   "version": "0.1.0",
-  "identifier": "app.kyus.desktop",
+  "identifier": "app.project-alpha.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -16,18 +16,18 @@
         "create": false,
         "visible": false,
         "dragDropEnabled": false,
-        "title": "kyus",
+        "title": "project_alpha",
         "width": 960,
         "height": 680,
         "minWidth": 420,
         "minHeight": 480,
         "theme": "Dark",
-        "backgroundColor": "#0e1621",
-        "additionalBrowserArgs": "--disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,MediaRouter,SitePerProcess,IsolateOrigins,site-per-process --use-fake-ui-for-media-stream --js-flags=--max-old-space-size=128 --num-raster-threads=2 --disk-cache-size=8388608 --media-cache-size=8388608 --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,AudioServiceInProcess"
+        "backgroundColor": "#0d1118",
+        "additionalBrowserArgs": "--disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,MediaRouter,SitePerProcess,IsolateOrigins,site-per-process --js-flags=--max-old-space-size=128 --num-raster-threads=2 --disk-cache-size=8388608 --media-cache-size=8388608 --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,AudioServiceInProcess"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; base-uri 'self'; object-src 'none'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost; media-src 'self' blob: asset: http://asset.localhost; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost blob:",
+      "csp": "default-src 'self'; base-uri 'self'; object-src 'none'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost; media-src 'self' blob: asset: http://asset.localhost oximedia: http://oximedia.localhost; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost blob:",
       "assetProtocol": {
         "enable": true,
         "scope": ["$APPCACHE/media/**"]
@@ -36,6 +36,7 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "project_alpha",
     "targets": "all",
     "resources": {
       "../LICENSE": "LICENSE"

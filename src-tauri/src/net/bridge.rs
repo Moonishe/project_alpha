@@ -113,17 +113,26 @@ impl ActiveRoute {
     }
 }
 
+const MAX_CONCURRENT_BRIDGE_TUNNELS: usize = 256;
+
+#[derive(Clone)]
+struct BridgeRoutes {
+    main: ActiveRoute,
+    media: Option<ActiveRoute>,
+}
+
 pub struct LoopbackBridge {
     port: std::sync::Mutex<Option<u16>>,
-    route: Arc<RwLock<ActiveRoute>>,
-    media_route: Arc<RwLock<Option<ActiveRoute>>>,
+    routes: Arc<RwLock<BridgeRoutes>>,
     auth_user: String,
     auth_pass: String,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     accept_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Drop for LoopbackBridge {
     fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
         if let Ok(mut guard) = self.accept_task.lock() {
             if let Some(handle) = guard.take() {
                 handle.abort();
@@ -136,12 +145,16 @@ impl LoopbackBridge {
     pub fn new(initial: ActiveRoute) -> Self {
         let mut raw = [0u8; 24];
         rand::fill(&mut raw);
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         Self {
             port: std::sync::Mutex::new(None),
-            route: Arc::new(RwLock::new(initial)),
-            media_route: Arc::new(RwLock::new(None)),
+            routes: Arc::new(RwLock::new(BridgeRoutes {
+                main: initial,
+                media: None,
+            })),
             auth_user: hex::encode(&raw[..8]),
             auth_pass: hex::encode(&raw[8..24]),
+            shutdown_tx,
             accept_task: std::sync::Mutex::new(None),
         }
     }
@@ -155,12 +168,13 @@ impl LoopbackBridge {
     }
 
     pub fn set_routes(&self, route: ActiveRoute, media_route: Option<ActiveRoute>) {
-        *self.route.write().unwrap_or_else(|p| p.into_inner()) = route;
-        *self.media_route.write().unwrap_or_else(|p| p.into_inner()) = media_route;
+        let mut guard = self.routes.write().unwrap_or_else(|p| p.into_inner());
+        guard.main = route;
+        guard.media = media_route;
     }
 
     pub fn current_route(&self) -> ActiveRoute {
-        self.route.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.routes.read().unwrap_or_else(|p| p.into_inner()).main.clone()
     }
 
     pub fn ensure_started_sync(&self) -> Result<u16, String> {
@@ -182,26 +196,51 @@ impl LoopbackBridge {
         let _entered = handle.enter();
         let listener = TcpListener::from_std(std_listener)
             .map_err(|e| format!("tokio listener failed: {e}"))?;
-        let route = Arc::clone(&self.route);
-        let media_route = Arc::clone(&self.media_route);
+        let routes = Arc::clone(&self.routes);
         let auth_user = self.auth_user.clone();
         let auth_pass = self.auth_pass.clone();
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BRIDGE_TUNNELS));
         let join = handle.spawn(async move {
             loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nodelay(true);
-                        let route_snap = route.read().unwrap_or_else(|p| p.into_inner()).clone();
-                        let media_snap = media_route.read().unwrap_or_else(|p| p.into_inner()).clone();
-                        let u = auth_user.clone();
-                        let p = auth_pass.clone();
-                        tokio::spawn(async move {
-                            handle_socks5_client(stream, route_snap, media_snap, u, p).await;
-                        });
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
                     }
-                    Err(err) => {
-                        tracing::warn!("loopback bridge accept error: {err}");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _)) => {
+                            let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                                tracing::warn!("loopback bridge tunnel cap ({MAX_CONCURRENT_BRIDGE_TUNNELS}) reached; dropping connection");
+                                drop(stream);
+                                continue;
+                            };
+                            let _ = stream.set_nodelay(true);
+                            let snap = routes.read().unwrap_or_else(|p| p.into_inner()).clone();
+                            let u = auth_user.clone();
+                            let p = auth_pass.clone();
+                            let mut child_shutdown = shutdown_rx.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                tokio::select! {
+                                    biased;
+                                    _ = async {
+                                        while !*child_shutdown.borrow() {
+                                            if child_shutdown.changed().await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    } => {}
+                                    _ = handle_socks5_client(stream, snap.main, snap.media, u, p) => {}
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!("loopback bridge accept error: {err}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                     }
                 }
             }

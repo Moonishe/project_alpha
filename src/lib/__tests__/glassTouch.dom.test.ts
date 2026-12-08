@@ -1,6 +1,24 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { glassShine } from "../liquidGlass/shine";
 import { applyVisualSettings, settings } from "../settings.svelte";
+
+const initialSettings = {
+  highQuality: settings.highQuality,
+  pressStyle: settings.pressStyle,
+  animSpeed: settings.animSpeed,
+  glassTouchShine: settings.glassTouchShine,
+  glassSelectionFrame: settings.glassSelectionFrame,
+};
+
+afterEach(() => {
+  settings.highQuality = initialSettings.highQuality;
+  settings.pressStyle = initialSettings.pressStyle;
+  settings.animSpeed = initialSettings.animSpeed;
+  settings.glassTouchShine = initialSettings.glassTouchShine;
+  settings.glassSelectionFrame = initialSettings.glassSelectionFrame;
+  delete document.documentElement.dataset.reducedMotion;
+  applyVisualSettings();
+});
 
 describe("Glass Touch settings & shine action", () => {
   it("applies pressStyle, animSpeed, touchShine, and glassSelection dataset flags", () => {
@@ -39,6 +57,17 @@ describe("Glass Touch settings & shine action", () => {
     expect(el.classList.contains("glass-shine-host")).toBe(true);
     handle.destroy();
     expect(el.classList.contains("glass-shine-host")).toBe(false);
+    el.remove();
+  });
+
+  it("marks squish host via data-squish-host and cleans it up on destroy", async () => {
+    const { squish } = await import("../liquidGlass/spring");
+    const el = document.createElement("button");
+    document.body.append(el);
+    const handle = squish(el);
+    expect(el.dataset.squishHost).toBe("1");
+    handle.destroy();
+    expect(el.dataset.squishHost).toBeUndefined();
     el.remove();
   });
 });

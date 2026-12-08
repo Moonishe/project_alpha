@@ -1,5 +1,5 @@
 [package]
-name = "kyus"
+name = "project_alpha"
 version = "0.1.0"
 description = "Ultralight Telegram desktop client"
 authors = ["Timon2306"]
@@ -10,7 +10,7 @@ edition = "2024"
 # The `_lib` suffix may seem redundant but it is necessary
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
-name = "kyus_lib"
+name = "project_alpha_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -70,6 +70,7 @@ ogg = "0.9"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 base64 = "0.22"
+regex = "1.13.1"
 # Structured logging: stderr plus a daily-rotated file, so a tray-only
 # install still leaves a trace when something goes wrong. The appender's
 # non-blocking writer keeps disk IO off the async workers.
@@ -87,9 +88,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
+    "Win32_Security_Cryptography",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_Storage_FileSystem",
     "Win32_UI_WindowsAndMessaging",

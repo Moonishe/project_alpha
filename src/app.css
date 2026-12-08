@@ -34,147 +34,169 @@
 @property --accent {
   syntax: "<color>";
   inherits: true;
-  initial-value: #5ea5e8;
+  initial-value: #9bc8ff;
 }
 @property --accent-text {
   syntax: "<color>";
   inherits: true;
-  initial-value: #06121f;
+  initial-value: #0b1626;
 }
 @property --bg-active {
   syntax: "<color>";
   inherits: true;
-  initial-value: #2b5278;
+  initial-value: #273752;
 }
 @property --bubble-out {
   syntax: "<color>";
   inherits: true;
-  initial-value: #2b5278;
+  initial-value: #273752;
 }
 @property --link {
   syntax: "<color>";
   inherits: true;
-  initial-value: #6ab2f2;
+  initial-value: #a9d0ff;
 }
 @property --irid-cyan {
   syntax: "<color>";
   inherits: true;
-  initial-value: rgb(88 188 255 / 14%);
+  initial-value: rgb(142 197 255 / 20%);
 }
 @property --irid-violet {
   syntax: "<color>";
   inherits: true;
-  initial-value: rgb(164 118 255 / 14%);
+  initial-value: rgb(164 176 245 / 16%);
 }
 @property --stage-accent {
   syntax: "<color>";
   inherits: true;
-  initial-value: #5ea5e8;
+  initial-value: #9bc8ff;
 }
 @property --wave-a1 {
   syntax: "<color>";
   inherits: true;
-  initial-value: #4f9be8;
+  initial-value: #f2f5fb;
 }
 @property --wave-a2 {
   syntax: "<color>";
   inherits: true;
-  initial-value: #3875c4;
+  initial-value: #aab6c9;
 }
 @property --wave-a3 {
   syntax: "<color>";
   inherits: true;
-  initial-value: #2a5396;
+  initial-value: #6e7b92;
 }
 @property --wave-b1 {
   syntax: "<color>";
   inherits: true;
-  initial-value: #7dc4ff;
+  initial-value: #eef2f9;
 }
 @property --wave-b2 {
   syntax: "<color>";
   inherits: true;
-  initial-value: #4172b8;
+  initial-value: #8797ad;
 }
 
 :root {
-  --bg: #0e1621;
-  --bg-raised: #17212b;
-  --bg-input: #242f3d;
-  --bg-hover: #202b36;
-  --bg-active: #2b5278;
-  --border: #0f1923;
-  --text: #f5f5f5;
+  --bg: #0d1118;
+  --bg-raised: #141b26;
+  --bg-input: #1c2533;
+  --bg-hover: #1f2a3a;
+  --bg-active: #23354f;
+  --border: #1e2838;
+  --text: #eef3f9;
   /* Light enough for AA on --bg-raised AND on the lighter --bg-input
      (placeholders) and --bg-hover; themeSurfaces.test.ts guards the pairs. */
-  --text-dim: #8a9cae;
-  --accent: #5ea5e8;
-  --accent-text: #06121f;
-  --danger: #ff6b6b;
+  --text-dim: #a6b4c8;
+  --accent-target: #9bc8ff;
+  --accent: var(--accent-target);
+  --accent-text: #0b1626;
+  --danger: #ff7878;
   /* --danger stays bright for error TEXT on dark surfaces; buttons filled
      with it take near-black text, like --accent/--accent-text. */
-  --danger-text: #06121f;
-  --ok: #4cd08a;
-  --link: #6ab3f3;
-  --bubble-in: #182533;
-  --bubble-out: #2b5278;
-  --pill-bg: rgb(14 22 33 / 72%);
+  --danger-text: #190d11;
+  --danger-bg: rgb(255 112 112 / 12%);
+  --danger-border: rgb(255 128 128 / 32%);
+  --ok: #5cd69a;
+  --ok-bg: rgb(92 214 154 / 12%);
+  --ok-border: rgb(92 214 154 / 30%);
+  --link: #b0d4ff;
+  --bubble-in: #18202e;
+  --bubble-out: #23354f;
+  --pill-bg: rgb(10 16 27 / 78%);
+  /* Semantic category icon-badge tones (calm dark obsidian tints) */
+  --cat-blue-bg: rgb(102 168 255 / 15%);
+  --cat-blue-fg: #8ec3ff;
+  --cat-indigo-bg: rgb(129 140 248 / 16%);
+  --cat-indigo-fg: #a5b4fc;
+  --cat-violet-bg: rgb(167 139 250 / 16%);
+  --cat-violet-fg: #c4b5fd;
+  --cat-cyan-bg: rgb(56 189 248 / 15%);
+  --cat-cyan-fg: #7dd3fc;
+  --cat-emerald-bg: rgb(52 211 153 / 15%);
+  --cat-emerald-fg: #6ee7b7;
+  --cat-amber-bg: rgb(251 191 36 / 15%);
+  --cat-amber-fg: #fcd34d;
+  --cat-rose-bg: rgb(251 113 133 / 15%);
+  --cat-rose-fg: #fda4af;
+  --cat-slate-bg: rgb(148 163 184 / 15%);
+  --cat-slate-fg: #cbd5e1;
   /* A faint repeating doodle of bubbles, rings and sparks (our own, one small
      tile painted once) over soft gradients. */
-  --chat-pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' fill='none' stroke='%23ffffff' stroke-opacity='.07' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 22h22a6 6 0 0 1 6 6v10a6 6 0 0 1-6 6H28l-7 6v-6h-3a6 6 0 0 1-6-6V28a6 6 0 0 1 6-6z'/%3E%3Ccircle cx='120' cy='30' r='9'/%3E%3Ccircle cx='133' cy='19' r='3.5'/%3E%3Cpath d='M78 70v12M72 76h12'/%3E%3Cpath d='M150 92l4 9 9 4-9 4-4 9-4-9-9-4 9-4z'/%3E%3Cpath d='M30 112c8-8 20-8 28 0M36 120c5-4 11-4 16 0'/%3E%3Ccircle cx='44' cy='127' r='1.5'/%3E%3Cpath d='M102 132h30a5 5 0 0 1 5 5v8a5 5 0 0 1-5 5h-6l-6 5v-5h-18a5 5 0 0 1-5-5v-8a5 5 0 0 1 5-5z'/%3E%3Ccircle cx='160' cy='160' r='5'/%3E%3Cpath d='M10 168l8-8M14 172l8-8'/%3E%3Ccircle cx='88' cy='12' r='2'/%3E%3C/svg%3E");
+  --chat-pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' fill='none' stroke='%23cfe0ff' stroke-opacity='.045' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 22h22a6 6 0 0 1 6 6v10a6 6 0 0 1-6 6H28l-7 6v-6h-3a6 6 0 0 1-6-6V28a6 6 0 0 1 6-6z'/%3E%3Ccircle cx='120' cy='30' r='9'/%3E%3Ccircle cx='133' cy='19' r='3.5'/%3E%3Cpath d='M78 70v12M72 76h12'/%3E%3Cpath d='M150 92l4 9 9 4-9 4-4 9-4-9-9-4 9-4z'/%3E%3Cpath d='M30 112c8-8 20-8 28 0M36 120c5-4 11-4 16 0'/%3E%3Ccircle cx='44' cy='127' r='1.5'/%3E%3Cpath d='M102 132h30a5 5 0 0 1 5 5v8a5 5 0 0 1-5 5h-6l-6 5v-5h-18a5 5 0 0 1-5-5v-8a5 5 0 0 1 5-5z'/%3E%3Ccircle cx='160' cy='160' r='5'/%3E%3Cpath d='M10 168l8-8M14 172l8-8'/%3E%3Ccircle cx='88' cy='12' r='2'/%3E%3C/svg%3E");
   --chat-bg:
     var(--chat-pattern),
-    radial-gradient(920px 560px at 14% 4%, rgb(88 154 255 / 20%) 0%, transparent 72%),
-    radial-gradient(840px 540px at 88% 92%, rgb(46 184 166 / 14%) 0%, transparent 72%),
-    radial-gradient(620px 440px at 56% 44%, rgb(138 108 255 / 12%) 0%, transparent 74%),
-    linear-gradient(180deg, #111722 0%, #090c12 100%);
+    radial-gradient(840px 520px at 14% 4%, rgb(110 164 238 / 15%), transparent 72%),
+    radial-gradient(720px 480px at 88% 95%, rgb(154 118 96 / 6%), transparent 74%),
+    linear-gradient(150deg, #151e2f 0%, #0e131d 56%, #0b0f17 100%);
   --radius: 8px;
   --bubble-radius: 18px;
 
-  /* OriginOS 7 x iOS 27 Liquid Glass tokens (Dark default: realistic) */
-  --glass-rgb: 16 22 34;
-  --glass-elevated-rgb: 18 24 36;
-  --glass-transparency: 0.65;
-  --glass-frost: 0.35;
-  --glass-surface-alpha: 0.36;
-  --glass-panel-alpha: 0.62;
-  --glass-elevated-alpha: 0.86;
-  --glass-drawer-alpha: 0.84;
-  --glass-bg: rgb(var(--glass-rgb) / var(--glass-surface-alpha, 0.36));
-  --glass-bg-elevated: rgb(var(--glass-elevated-rgb) / var(--glass-elevated-alpha, 0.86));
-  --glass-bg-panel: rgb(var(--glass-rgb) / var(--glass-panel-alpha, 0.62));
-  --glass-panel-solid: #151c26;
-  --glass-blur: blur(14px) saturate(1.38) contrast(1.02);
+  /* OriginOS 7 x iOS 27 Liquid Glass tokens (Dark default: obsidian sapphire) */
+  --glass-rgb: 21 28 40;
+  --glass-elevated-rgb: 22 30 43;
+  --glass-transparency: 0.56;
+  --glass-frost: 0.40;
+  --glass-surface-alpha: 0.52;
+  --glass-panel-alpha: 0.78;
+  --glass-elevated-alpha: 0.90;
+  --glass-drawer-alpha: 0.90;
+  --glass-bg: rgb(var(--glass-rgb) / var(--glass-surface-alpha, 0.52));
+  --glass-bg-elevated: rgb(var(--glass-elevated-rgb) / var(--glass-elevated-alpha, 0.90));
+  --glass-bg-panel: rgb(var(--glass-rgb) / var(--glass-panel-alpha, 0.78));
+  --glass-panel-solid: #151c27;
+  --glass-blur: blur(16px) saturate(1.28) contrast(1.02);
   --glass-panel-blur: var(--glass-blur);
-  --glass-outer-stroke: rgb(0 0 0 / 38%);
-  --hairline: rgb(255 255 255 / 9%);
-  --field-border: rgb(255 255 255 / 13%);
-  --field-bg: color-mix(in srgb, var(--bg-input) 84%, rgb(var(--glass-rgb, 16 22 34)) 16%);
-  --field-inset: inset 0 1px 0 rgb(255 255 255 / 7%);
+  --glass-outer-stroke: rgb(0 0 0 / 48%);
+  --hairline: rgb(198 218 246 / 10%);
+  --field-border: rgb(198 218 246 / 16%);
+  --field-bg: color-mix(in srgb, var(--bg-input) 88%, rgb(var(--glass-rgb, 16 22 34)) 12%);
+  --field-inset: inset 0 1px 0 rgb(255 255 255 / 6%);
   --row-pad-x: 12px;
   --row-pad-y: 5px;
-  --text-dim-glass: #b2c4d8;
-  --contour-top: rgb(255 255 255 / 38%);
-  --contour-mid: rgb(255 255 255 / 12%);
-  --contour-edge: rgb(255 255 255 / 14%);
-  --contour-bottom: rgb(0 0 0 / 48%);
-  --irid-cyan: rgb(110 225 255 / 36%);
-  --irid-violet: rgb(192 146 255 / 30%);
+  --text-dim-glass: #b4c3d6;
+  --contour-top: rgb(255 255 255 / 20%);
+  --contour-mid: rgb(255 255 255 / 8%);
+  --contour-edge: rgb(190 214 246 / 15%);
+  --contour-bottom: rgb(0 0 0 / 52%);
+  --irid-cyan: rgb(142 197 255 / 24%);
+  --irid-violet: rgb(164 176 245 / 18%);
   --glass-shadow:
-    0 16px 36px rgb(0 0 0 / 38%),
-    0 4px 12px rgb(0 0 0 / 22%);
-  --scrim: rgb(7 10 16 / 56%);
-  --scrollbar-thumb: rgb(140 164 190 / 28%);
+    0 22px 48px rgb(0 0 0 / 48%),
+    0 4px 16px rgb(0 0 0 / 28%);
+  --scrim: rgb(3 6 11 / 68%);
+  --scrollbar-thumb: rgb(148 176 212 / 34%);
   --warning-bg: #4a3a17;
   --warning-fg: #f1d38a;
   --warning-border: #7a5c22;
 
   /* Liquid Glass adaptive icon tokens (Dark) */
+  --icon-dark-highlight: #e7eefb;
   --icon-glass-gradient: linear-gradient(
     165deg,
-    color-mix(in srgb, currentColor 92%, #ffffff 8%) 0%,
-    currentColor 58%,
-    color-mix(in srgb, currentColor 76%, var(--accent) 24%) 100%
+    color-mix(in srgb, currentColor 76%, var(--icon-dark-highlight) 24%) 0%,
+    currentColor 53%,
+    color-mix(in srgb, currentColor 87%, #99b1d0 13%) 100%
   );
   --icon-accent-auto-gradient: linear-gradient(
     165deg,
@@ -237,12 +259,26 @@
   --z-confirm: 79;
   --z-toast: 80;
   --z-lock: 90;
-  --z-dlp: 95;
+  --z-dlp: 85;
   --toast-safe-top: 88px;
-  /* Exponential deceleration curves (avoid rubbery bounce) */
+  /* Exponential deceleration & Liquid Glass tactile motion tokens */
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-bloom: cubic-bezier(0.34, 1.32, 0.64, 1);
   --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-ui: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-release: cubic-bezier(0.22, 1.18, 0.36, 1);
+  --dur-press: calc(80ms * var(--anim-speed-scale, 1));
+  --dur-release: calc(210ms * var(--anim-speed-scale, 1));
+  --dur-ui: calc(155ms * var(--anim-speed-scale, 1));
+  --dur-reveal: calc(200ms * var(--anim-speed-scale, 1));
+  --dur-modal: calc(220ms * var(--anim-speed-scale, 1));
+  --press-scale: 0.968;
+  --press-scale-lg: 0.986;
+  --press-scale-sm: 0.93;
+  --switch-press-sx: 1.18;
+  --switch-press-sy: 0.96;
+  --specular-opacity: 0.08;
+  --focus-ring: color-mix(in srgb, var(--accent) 82%, #ffffff 18%);
   --spring-tap: var(--ease-out-expo);
   --spring-glide: var(--ease-out-expo);
   --spring-pop: var(--ease-out-expo);
@@ -255,31 +291,53 @@
 }
 
 :root[data-theme="light"] {
-  --bg: #ffffff;
+  --bg: #f8fafd;
   --bg-raised: #ffffff;
-  --bg-input: #f1f3f5;
-  --bg-hover: #f1f3f5;
-  --bg-active: #1c69c8;
-  --border: #e3e6ea;
-  --text: #0f1419;
+  --bg-input: #eef2f7;
+  --bg-hover: #edf2f8;
+  --bg-active: #2e4b73;
+  --border: #dfe6ef;
+  --text: #0f1724;
   /* Text tokens below are dark enough for WCAG AA (4.5) on the white
      surfaces AND on --bg-input; themeSurfaces.test.ts guards the pairs. */
-  --text-dim: #616b76;
-  --accent: #1c6fc4;
+  --text-dim: #526074;
+  --accent-target: #2c558c;
   --accent-text: #ffffff;
-  --danger: #c62828;
+  --danger: #b52534;
   --danger-text: #ffffff;
-  --ok: #1f7a44;
-  --link: #2a6fc0;
+  --danger-bg: #fcebed;
+  --danger-border: #e8aab1;
+  --ok: #1b6f45;
+  --ok-bg: #e7f5ed;
+  --ok-border: #a6d7ba;
+  --link: #244b80;
+  --focus-ring: #244b80;
+  --specular-opacity: 0.14;
   --bubble-in: #ffffff;
-  --bubble-out: #3d8ee6;
-  --pill-bg: rgb(60 90 120 / 32%);
-  --chat-pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' fill='none' stroke='%23305070' stroke-opacity='.09' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 22h22a6 6 0 0 1 6 6v10a6 6 0 0 1-6 6H28l-7 6v-6h-3a6 6 0 0 1-6-6V28a6 6 0 0 1 6-6z'/%3E%3Ccircle cx='120' cy='30' r='9'/%3E%3Ccircle cx='133' cy='19' r='3.5'/%3E%3Cpath d='M78 70v12M72 76h12'/%3E%3Cpath d='M150 92l4 9 9 4-9 4-4 9-4-9-9-4 9-4z'/%3E%3Cpath d='M30 112c8-8 20-8 28 0M36 120c5-4 11-4 16 0'/%3E%3Ccircle cx='44' cy='127' r='1.5'/%3E%3Cpath d='M102 132h30a5 5 0 0 1 5 5v8a5 5 0 0 1-5 5h-6l-6 5v-5h-18a5 5 0 0 1-5-5v-8a5 5 0 0 1 5-5z'/%3E%3Ccircle cx='160' cy='160' r='5'/%3E%3Cpath d='M10 168l8-8M14 172l8-8'/%3E%3Ccircle cx='88' cy='12' r='2'/%3E%3C/svg%3E");
+  --bubble-out: #d9e7f8;
+  --pill-bg: rgb(52 84 122 / 30%);
+  --cat-blue-bg: rgb(37 99 235 / 10%);
+  --cat-blue-fg: #1d4ed8;
+  --cat-indigo-bg: rgb(79 70 229 / 10%);
+  --cat-indigo-fg: #4338ca;
+  --cat-violet-bg: rgb(124 58 237 / 10%);
+  --cat-violet-fg: #6d28d9;
+  --cat-cyan-bg: rgb(2 132 199 / 10%);
+  --cat-cyan-fg: #0369a1;
+  --cat-emerald-bg: rgb(5 150 105 / 10%);
+  --cat-emerald-fg: #047857;
+  --cat-amber-bg: rgb(217 119 6 / 11%);
+  --cat-amber-fg: #b45309;
+  --cat-rose-bg: rgb(225 29 72 / 10%);
+  --cat-rose-fg: #be123c;
+  --cat-slate-bg: rgb(71 85 105 / 10%);
+  --cat-slate-fg: #334155;
+  --chat-pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' fill='none' stroke='%23305070' stroke-opacity='.08' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 22h22a6 6 0 0 1 6 6v10a6 6 0 0 1-6 6H28l-7 6v-6h-3a6 6 0 0 1-6-6V28a6 6 0 0 1 6-6z'/%3E%3Ccircle cx='120' cy='30' r='9'/%3E%3Ccircle cx='133' cy='19' r='3.5'/%3E%3Cpath d='M78 70v12M72 76h12'/%3E%3Cpath d='M150 92l4 9 9 4-9 4-4 9-4-9-9-4 9-4z'/%3E%3Cpath d='M30 112c8-8 20-8 28 0M36 120c5-4 11-4 16 0'/%3E%3Ccircle cx='44' cy='127' r='1.5'/%3E%3Cpath d='M102 132h30a5 5 0 0 1 5 5v8a5 5 0 0 1-5 5h-6l-6 5v-5h-18a5 5 0 0 1-5-5v-8a5 5 0 0 1 5-5z'/%3E%3Ccircle cx='160' cy='160' r='5'/%3E%3Cpath d='M10 168l8-8M14 172l8-8'/%3E%3Ccircle cx='88' cy='12' r='2'/%3E%3C/svg%3E");
   --chat-bg:
     var(--chat-pattern),
-    radial-gradient(900px 520px at 15% 0%, #dbeafd 0%, transparent 70%),
-    radial-gradient(800px 560px at 95% 100%, #d9f3ec 0%, transparent 70%),
-    linear-gradient(180deg, #cfe3f5 0%, #d7ead9 100%);
+    radial-gradient(840px 520px at 12% 4%, #ffffff 0%, transparent 72%),
+    radial-gradient(760px 480px at 90% 96%, #c6d8ef 0%, transparent 72%),
+    linear-gradient(150deg, #f2f6fc 0%, #e1eaf5 100%);
 
   /* OriginOS 7 x iOS 27 Liquid Glass tokens (Light default: realistic) */
   --glass-rgb: 255 255 255;
@@ -293,7 +351,7 @@
   --hover-quiet-active: color-mix(in srgb, var(--text) 10%, transparent);
   --glass-bg-elevated: rgb(var(--glass-elevated-rgb) / var(--glass-elevated-alpha, 0.84));
   --glass-bg-panel: rgb(var(--glass-rgb) / var(--glass-panel-alpha, 0.72));
-  --glass-panel-solid: #f6f8fb;
+  --glass-panel-solid: #f6f8fc;
   --glass-blur: blur(20px) saturate(1.65);
   --glass-panel-blur: var(--glass-blur);
   --glass-outer-stroke: rgb(15 25 40 / 12%);
@@ -306,13 +364,13 @@
   --contour-mid: rgb(255 255 255 / 26%);
   --contour-edge: rgb(15 25 40 / 12%);
   --contour-bottom: rgb(15 25 40 / 16%);
-  --irid-cyan: rgb(56 178 255 / 20%);
-  --irid-violet: rgb(148 108 255 / 16%);
+  --irid-cyan: rgb(188 204 228 / 22%);
+  --irid-violet: rgb(200 213 234 / 16%);
   --glass-shadow:
     0 14px 32px rgb(15 28 46 / 10%),
     0 3px 10px rgb(15 28 46 / 6%);
   --scrim: rgb(15 24 36 / 36%);
-  --scrollbar-thumb: rgb(15 25 40 / 22%);
+  --scrollbar-thumb: rgb(15 25 40 / 30%);
   --warning-bg: #fff3cd;
   --warning-fg: #664d03;
   --warning-border: #e5c97b;
@@ -405,9 +463,9 @@
   --contour-edge: rgb(15 25 40 / 10%);
 }
 
-/* Accent palette variants (Glacier uses :root defaults) */
+/* Alternate palettes. The white glass preset uses the root tokens. */
 :root[data-accent="emerald"] {
-  --accent: #3ecf8e;
+  --accent-target: #3ecf8e;
   --accent-text: #051b11;
   --bg-active: #1b5e46;
   --bubble-out: #1b5e46;
@@ -416,7 +474,7 @@
   --irid-violet: rgb(110 212 255 / 20%);
 }
 :root[data-theme="light"][data-accent="emerald"] {
-  --accent: #12784e;
+  --accent-target: #12784e;
   --accent-text: #ffffff;
   --bg-active: #137a50;
   --bubble-out: #3cae7e;
@@ -426,7 +484,7 @@
 }
 
 :root[data-accent="violet"] {
-  --accent: #a78bfa;
+  --accent-target: #a78bfa;
   --accent-text: #140b2e;
   --bg-active: #4c3582;
   --bubble-out: #4c3582;
@@ -435,7 +493,7 @@
   --irid-violet: rgb(218 148 255 / 24%);
 }
 :root[data-theme="light"][data-accent="violet"] {
-  --accent: #6338c8;
+  --accent-target: #6338c8;
   --accent-text: #ffffff;
   --bg-active: #7146d6;
   --bubble-out: #9d80ef;
@@ -445,7 +503,7 @@
 }
 
 :root[data-accent="amber"] {
-  --accent: #f0a43c;
+  --accent-target: #f0a43c;
   --accent-text: #1c1002;
   --bg-active: #6b4416;
   --bubble-out: #6b4416;
@@ -454,7 +512,7 @@
   --irid-violet: rgb(240 128 168 / 20%);
 }
 :root[data-theme="light"][data-accent="amber"] {
-  --accent: #a35600;
+  --accent-target: #a35600;
   --accent-text: #ffffff;
   --bg-active: #a35600;
   --bubble-out: #e09234;
@@ -464,7 +522,7 @@
 }
 
 :root[data-accent="rose"] {
-  --accent: #f47296;
+  --accent-target: #f47296;
   --accent-text: #220610;
   --bg-active: #702944;
   --bubble-out: #702944;
@@ -473,7 +531,7 @@
   --irid-violet: rgb(196 132 255 / 22%);
 }
 :root[data-theme="light"][data-accent="rose"] {
-  --accent: #b82555;
+  --accent-target: #b82555;
   --accent-text: #ffffff;
   --bg-active: #c4295b;
   --bubble-out: #e46c92;
@@ -483,7 +541,7 @@
 }
 
 :root[data-accent="graphite"] {
-  --accent: #b6c2cf;
+  --accent-target: #b6c2cf;
   --accent-text: #0f1419;
   --bg-active: #363c44;
   --bubble-out: #363c44;
@@ -492,7 +550,7 @@
   --irid-violet: rgb(154 170 194 / 18%);
 }
 :root[data-theme="light"][data-accent="graphite"] {
-  --accent: #434e5a;
+  --accent-target: #434e5a;
   --accent-text: #ffffff;
   --bg-active: #546170;
   --bubble-out: #8a99aa;
@@ -520,18 +578,16 @@
 :root[data-atmosphere="aurora"] {
   --chat-bg:
     var(--chat-pattern),
-    radial-gradient(920px 560px at 14% 4%, rgb(56 152 255 / 32%) 0%, transparent 70%),
-    radial-gradient(840px 540px at 88% 92%, rgb(32 206 184 / 24%) 0%, transparent 70%),
-    radial-gradient(640px 460px at 56% 42%, rgb(142 96 255 / 22%) 0%, transparent 72%),
-    linear-gradient(180deg, #10192b 0%, #080d17 100%);
+    radial-gradient(800px 490px at 15% 0%, rgb(189 203 226 / 25%), transparent 72%),
+    radial-gradient(720px 460px at 92% 96%, rgb(153 174 205 / 17%), transparent 72%),
+    linear-gradient(145deg, #242c3b 0%, #131821 100%);
 }
 :root[data-theme="light"][data-atmosphere="aurora"] {
   --chat-bg:
     var(--chat-pattern),
-    radial-gradient(880px 540px at 14% 6%, #b6dcff 0%, transparent 70%),
-    radial-gradient(800px 540px at 90% 92%, #b5f0e2 0%, transparent 70%),
-    radial-gradient(600px 420px at 55% 48%, #d2c8ff 0%, transparent 72%),
-    linear-gradient(180deg, #e5f1fd 0%, #dbe8f8 100%);
+    radial-gradient(800px 490px at 10% 2%, #ffffff 0%, transparent 72%),
+    radial-gradient(720px 460px at 91% 98%, #c9d5e6 0%, transparent 72%),
+    linear-gradient(145deg, #eff3f9 0%, #dce4ee 100%);
 }
 
 :root[data-atmosphere="amber"] {
@@ -751,15 +807,15 @@
 
 /* Harmonized dark & light surface/glass tokens for the remaining atmospheres */
 :root:not([data-theme="light"])[data-atmosphere="aurora"] {
-  --bg: #0d1520;
-  --bg-raised: #16202e;
-  --bg-input: #1f2d40;
-  --bg-hover: #1b2838;
-  --bubble-in: #172433;
-  --border: #0e1722;
-  --glass-rgb: 18 26 40;
-  --glass-elevated-rgb: 20 29 44;
-  --glass-panel-solid: #151f2e;
+  --bg: #151921;
+  --bg-raised: #202630;
+  --bg-input: #292f3b;
+  --bg-hover: #262d38;
+  --bubble-in: #242b37;
+  --border: #10141c;
+  --glass-rgb: 38 45 59;
+  --glass-elevated-rgb: 32 38 49;
+  --glass-panel-solid: #202630;
 }
 :root:not([data-theme="light"])[data-atmosphere="amber"] {
   --bg: #150f0e;
@@ -849,7 +905,7 @@
   --glass-elevated-rgb: 22 28 36;
   --glass-panel-solid: #131820;
 }
-:root[data-theme="light"][data-atmosphere="aurora"]   { --bubble-in: #f6f9ff; }
+:root[data-theme="light"][data-atmosphere="aurora"]   { --bubble-in: #f8fafd; }
 :root[data-theme="light"][data-atmosphere="amber"]    { --bubble-in: #fffbf5; }
 :root[data-theme="light"][data-atmosphere="glacier"]  { --bubble-in: #effaff; }
 :root[data-theme="light"][data-atmosphere="emerald"]  { --bubble-in: #f4fff9; }
@@ -898,13 +954,23 @@
 :is([data-eco="true"], [data-bg-idle="true"]) .glass-surface,
 [data-hq="false"] .glass-surface,
 :is([data-eco="true"], [data-bg-idle="true"]) .glass-panel,
-[data-hq="false"] .glass-panel,
+[data-hq="false"] .glass-panel {
+  background: var(--glass-panel-solid) !important;
+  background-image: none !important;
+  border: 0;
+  box-shadow:
+    var(--glass-shadow),
+    inset 0 0 0 1px var(--hairline);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
 :is([data-eco="true"], [data-bg-idle="true"]) .glass-panel-static,
 [data-hq="false"] .glass-panel-static {
   background: var(--glass-panel-solid) !important;
   background-image: none !important;
-  border: 1px solid var(--hairline);
-  box-shadow: var(--glass-shadow);
+  border-color: var(--hairline);
+  box-shadow: var(--surface-shadow, var(--glass-shadow));
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
@@ -921,10 +987,15 @@
 :root[data-theme="light"]:is([data-eco="true"], [data-bg-idle="true"]) .glass-surface,
 :root[data-theme="light"][data-hq="false"] .glass-surface,
 :root[data-theme="light"]:is([data-eco="true"], [data-bg-idle="true"]) .glass-panel,
-:root[data-theme="light"][data-hq="false"] .glass-panel,
+:root[data-theme="light"][data-hq="false"] .glass-panel {
+  box-shadow:
+    var(--glass-shadow),
+    inset 0 0 0 1px var(--border);
+}
+
 :root[data-theme="light"]:is([data-eco="true"], [data-bg-idle="true"]) .glass-panel-static,
 :root[data-theme="light"][data-hq="false"] .glass-panel-static {
-  border: 1px solid var(--border);
+  border-color: var(--border);
 }
 
 @media (prefers-reduced-transparency: reduce) {
@@ -961,7 +1032,12 @@
   }
 
   :root[data-theme="light"] .glass-surface,
-  :root[data-theme="light"] .glass-panel,
+  :root[data-theme="light"] .glass-panel {
+    box-shadow:
+      var(--glass-shadow),
+      inset 0 0 0 1px var(--border);
+  }
+
   :root[data-theme="light"] .glass-panel-static {
     border: 1px solid var(--border);
   }
@@ -1003,7 +1079,7 @@ input[type="radio"] {
   accent-color: var(--accent);
 }
 
-input {
+:where(input:not([type="range"], [type="checkbox"], [type="radio"], [type="color"])) {
   width: 100%;
   padding: 8px 12px;
   background: color-mix(in srgb, var(--bg-input) 78%, rgb(var(--glass-rgb, 16 22 34) / 68%));
@@ -1018,14 +1094,12 @@ input {
   transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
 }
 
-input:focus {
+:where(input:not([type="range"], [type="checkbox"], [type="radio"], [type="color"])):focus {
   border-color: var(--accent);
-  box-shadow:
-    0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent),
-    inset 0 1px 2px rgb(0 0 0 / 20%);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 20%);
 }
 
-:root[data-theme="light"] input {
+:where(:root[data-theme="light"] input:not([type="range"], [type="checkbox"], [type="radio"], [type="color"])) {
   background: color-mix(in srgb, var(--bg-input) 82%, rgb(255 255 255 / 88%));
   border-color: color-mix(in srgb, var(--contour-edge) 95%, transparent);
   box-shadow:
@@ -1056,6 +1130,22 @@ button {
   color: var(--accent-text);
   font-weight: 600;
   cursor: pointer;
+  transition:
+    background-color var(--dur-ui) var(--ease-ui),
+    border-color var(--dur-ui) var(--ease-ui),
+    color var(--dur-ui) var(--ease-ui),
+    box-shadow var(--dur-ui) var(--ease-ui),
+    filter var(--dur-ui) var(--ease-ui),
+    opacity var(--dur-ui) var(--ease-ui),
+    scale var(--dur-release) var(--ease-release);
+}
+
+button:is(.primary, .btn-primary, .net-primary-btn):hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+button:is(.primary, .btn-primary, .net-primary-btn):active:not(:disabled) {
+  filter: brightness(0.95);
 }
 
 button:disabled {
@@ -1069,12 +1159,26 @@ button.ghost {
   color: var(--text);
   font-weight: 500;
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--contour-top) 30%, transparent);
-  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  transition:
+    background-color var(--dur-ui) var(--ease-ui),
+    border-color var(--dur-ui) var(--ease-ui),
+    color var(--dur-ui) var(--ease-ui),
+    box-shadow var(--dur-ui) var(--ease-ui),
+    scale var(--dur-release) var(--ease-release);
 }
 
 button.ghost:hover:not(:disabled) {
-  background: rgb(var(--glass-rgb, 16 22 34) / 46%);
-  border-color: color-mix(in srgb, var(--contour-top) 42%, var(--contour-edge));
+  background: rgb(var(--glass-rgb, 16 22 34) / 48%);
+  border-color: color-mix(in srgb, var(--contour-top) 44%, var(--contour-edge));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--contour-top) 46%, transparent),
+    0 2px 8px rgb(0 0 0 / 14%);
+}
+
+button.ghost:active:not(:disabled) {
+  background: rgb(var(--glass-rgb, 16 22 34) / 62%);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--contour-edge));
+  box-shadow: inset 0 1px 3px rgb(0 0 0 / 28%);
 }
 
 :root[data-theme="light"] button.ghost {
@@ -1083,11 +1187,20 @@ button.ghost:hover:not(:disabled) {
   box-shadow: inset 0 1px 0 #ffffff;
 }
 
-:root[data-theme="light"] button.ghost:hover:not(:disabled) {
-  background: rgb(255 255 255 / 90%);
+:root[data-theme="light"] button.ghost:hover:not(:disabled):not(.danger) {
+  background: rgb(255 255 255 / 92%);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 2px 6px rgb(15 28 46 / 8%);
 }
 
-button.ghost.danger {
+:root[data-theme="light"] button.ghost:active:not(:disabled):not(.danger) {
+  background: rgb(238 243 250 / 95%);
+  box-shadow: inset 0 1px 2px rgb(15 28 46 / 12%);
+}
+
+button.ghost.danger,
+:root[data-theme="light"] button.ghost.danger {
   color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 40%, transparent);
 }
@@ -1095,6 +1208,10 @@ button.ghost.danger {
 button.ghost.danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--danger) 14%, transparent);
   border-color: color-mix(in srgb, var(--danger) 62%, transparent);
+}
+
+button.ghost.danger:active:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 22%, transparent);
 }
 
 .btn-quiet {
@@ -1115,7 +1232,10 @@ button.ghost.danger:hover:not(:disabled) {
   font-weight: 500;
   line-height: 1.2;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition:
+    background-color var(--dur-ui) var(--ease-ui),
+    color var(--dur-ui) var(--ease-ui),
+    scale var(--dur-release) var(--ease-release);
 }
 
 .btn-quiet:hover:not(:disabled) {
@@ -1153,14 +1273,35 @@ button.link {
   box-shadow: none;
   color: var(--accent);
   font-weight: 400;
+  transition:
+    color var(--dur-ui) var(--ease-ui),
+    opacity var(--dur-press) var(--ease-ui),
+    scale var(--dur-release) var(--ease-release);
+}
+
+button.link:hover:not(:disabled) {
+  opacity: 0.86;
+}
+
+button.link:active:not(:disabled) {
+  opacity: 0.68;
+}
+
+button:focus:not(:focus-visible),
+input:focus:not(:focus-visible),
+textarea:focus:not(:focus-visible),
+select:focus:not(:focus-visible),
+summary:focus:not(:focus-visible) {
+  outline: none;
 }
 
 button:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
-select:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+select:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: 2px;
 }
 
 .field {
@@ -1190,7 +1331,7 @@ select:focus-visible {
   isolation: isolate;
   border: 0;
   background: rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.36));
-  background-image: linear-gradient(
+  background-image: var(--theme-glass-tint, none), linear-gradient(
     180deg,
     rgb(255 255 255 / 4%) 0%,
     transparent 20%,
@@ -1209,7 +1350,7 @@ select:focus-visible {
 }
 
 :root[data-theme="light"] .glass-surface {
-  background-image: linear-gradient(
+  background-image: var(--theme-glass-tint, none), linear-gradient(
     180deg,
     rgb(255 255 255 / 20%) 0%,
     transparent 20%,
@@ -1268,7 +1409,7 @@ select:focus-visible {
 /* Static crystal panel (0 backdrop-filter) for Sidebar, Docked InfoPanel & Modals */
 .glass-panel-static {
   background: var(--glass-panel-solid);
-  background-image: linear-gradient(
+  background-image: var(--theme-glass-tint-static, var(--theme-glass-tint, none)), linear-gradient(
     180deg,
     rgb(255 255 255 / 7%) 0%,
     transparent 22%,
@@ -1279,13 +1420,13 @@ select:focus-visible {
   -webkit-backdrop-filter: none !important;
   border: 1px solid var(--contour-edge);
   box-shadow:
-    var(--glass-shadow),
+    var(--surface-shadow, var(--glass-shadow)),
     inset 0 1px 0 color-mix(in srgb, var(--contour-top) 45%, transparent),
     inset 0 -1px 0 var(--contour-bottom);
 }
 
 :root[data-theme="light"] .glass-panel-static {
-  background-image: linear-gradient(
+  background-image: var(--theme-glass-tint-static, var(--theme-glass-tint, none)), linear-gradient(
     180deg,
     rgb(255 255 255 / 44%) 0%,
     transparent 24%,
@@ -1294,20 +1435,16 @@ select:focus-visible {
   );
 }
 
-:root[data-hq="true"] .glass-panel-static {
-  box-shadow:
-    var(--glass-shadow),
-    inset 0 1px 0 color-mix(in srgb, var(--contour-top) 45%, transparent),
-    inset 0 -1px 0 var(--contour-bottom);
-}
-
 /* Elevated frosted / refracted panel for Drawer, Overlay InfoPanel, Modals */
 .glass-panel {
   position: relative;
   isolation: isolate;
+}
+
+.glass-panel:where(:not(.glass-panel-static)) {
   border: 0;
   background: rgb(var(--glass-elevated-rgb, 18 24 36) / var(--glass-elevated-alpha, 0.86));
-  background-image: linear-gradient(
+  background-image: var(--theme-glass-tint-panel, var(--theme-glass-tint, none)), linear-gradient(
     180deg,
     rgb(255 255 255 / 4%) 0%,
     transparent 18%,
@@ -1323,8 +1460,8 @@ select:focus-visible {
     inset 0 -1px 0 var(--contour-bottom);
 }
 
-:root[data-theme="light"] .glass-panel {
-  background-image: linear-gradient(
+:root[data-theme="light"] .glass-panel:where(:not(.glass-panel-static)) {
+  background-image: var(--theme-glass-tint-panel, var(--theme-glass-tint, none)), linear-gradient(
     180deg,
     rgb(255 255 255 / 20%) 0%,
     transparent 20%,
@@ -1472,21 +1609,32 @@ select:focus-visible {
   padding: 0;
   border: 0;
   border-radius: var(--radius-pill);
-  background: rgb(var(--glass-rgb, 16 22 34) / 48%);
+  background-color: rgb(var(--glass-rgb, 16 22 34) / 48%);
+  background-image: linear-gradient(160deg, rgb(255 255 255 / 14%) 0%, rgb(0 0 0 / 14%) 100%);
   box-shadow:
     inset 0 2px 5px rgb(0 0 0 / 38%),
     inset 0 0 0 1px color-mix(in srgb, var(--contour-top) 26%, var(--contour-edge)),
     inset 0 -1px 0 rgb(255 255 255 / 12%);
   cursor: pointer;
-  transition: background 220ms ease, box-shadow 220ms ease;
+  transition:
+    background-color calc(210ms * var(--anim-speed-scale, 1)) ease,
+    box-shadow calc(210ms * var(--anim-speed-scale, 1)) ease;
 }
 
 :root[data-theme="light"] .os-switch {
-  background: rgb(15 28 46 / 12%);
+  background-color: rgb(15 28 46 / 24%);
+  background-image: linear-gradient(160deg, rgb(255 255 255 / 18%) 0%, rgb(15 28 46 / 10%) 100%);
   box-shadow:
-    inset 0 1.5px 4px rgb(15 28 46 / 14%),
-    inset 0 0 0 1px rgb(15 28 46 / 10%),
+    inset 0 1.5px 4px rgb(15 28 46 / 18%),
+    inset 0 0 0 1px rgb(15 28 46 / 30%),
     inset 0 -1px 0 rgb(255 255 255 / 65%);
+}
+
+:root[data-theme="light"] .os-switch::after {
+  box-shadow:
+    0 1.5px 4px rgb(15 28 46 / 28%),
+    0 0 0 1px rgb(15 28 46 / 18%),
+    inset 0 1px 0.5px #ffffff;
 }
 
 .os-switch::after {
@@ -1503,22 +1651,20 @@ select:focus-visible {
     inset 0 1px 0.5px #ffffff;
   transform-origin: left center;
   transition:
-    transform 160ms var(--ease-out-expo),
-    background 180ms ease,
-    box-shadow 180ms ease;
+    transform calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo),
+    background calc(180ms * var(--anim-speed-scale, 1)) ease,
+    box-shadow calc(180ms * var(--anim-speed-scale, 1)) ease;
 }
 
-.os-switch:active::after {
-  transform: scaleX(1.26) scaleY(0.96);
+button.os-switch:enabled:not([aria-disabled="true"]):active::after,
+[role="switch"].os-switch:not(:disabled):not([aria-disabled="true"]):active::after,
+label:has(> input:enabled):active > .os-switch::after {
+  transform: scaleX(var(--switch-press-sx, 1.18)) scaleY(var(--switch-press-sy, 0.96));
 }
 
 .os-switch.on,
 .os-switch[aria-checked="true"] {
-  background: linear-gradient(
-    160deg,
-    color-mix(in srgb, var(--accent) 82%, #fff 18%) 0%,
-    color-mix(in srgb, var(--accent) 72%, rgb(10 18 30)) 100%
-  );
+  background-color: color-mix(in srgb, var(--accent) 82%, rgb(10 18 30));
   box-shadow:
     0 1px 2px rgb(0 0 0 / 12%),
     inset 0 1px 0.8px rgb(255 255 255 / 56%),
@@ -1527,11 +1673,7 @@ select:focus-visible {
 
 :root[data-theme="light"] .os-switch.on,
 :root[data-theme="light"] .os-switch[aria-checked="true"] {
-  background: linear-gradient(
-    160deg,
-    color-mix(in srgb, var(--accent) 90%, #fff 10%) 0%,
-    var(--accent) 100%
-  );
+  background-color: var(--accent);
   box-shadow:
     0 1px 2px rgb(0 0 0 / 12%),
     inset 0 1px 0.8px rgb(255 255 255 / 55%);
@@ -1544,14 +1686,19 @@ select:focus-visible {
   box-shadow: 0 2px 6px rgb(0 0 0 / 25%);
 }
 
-.os-switch.on:active::after,
-.os-switch[aria-checked="true"]:active::after {
-  transform: translateX(20px) scaleX(1.26) scaleY(0.96);
+button.os-switch.on:enabled:not([aria-disabled="true"]):active::after,
+button.os-switch[aria-checked="true"]:enabled:not([aria-disabled="true"]):active::after,
+[role="switch"].os-switch.on:not(:disabled):not([aria-disabled="true"]):active::after,
+[role="switch"].os-switch[aria-checked="true"]:not(:disabled):not([aria-disabled="true"]):active::after,
+label:has(> input:enabled):active > .os-switch:is(.on, [aria-checked="true"])::after {
+  transform: translateX(20px) scaleX(var(--switch-press-sx, 1.18)) scaleY(var(--switch-press-sy, 0.96));
 }
 
-:root[data-hq="true"]:not([data-eco="true"]):not([data-bg-idle="true"]) .os-switch:active::after,
-:root[data-hq="true"]:not([data-eco="true"]):not([data-bg-idle="true"]) .os-switch.on:active::after,
-:root[data-hq="true"]:not([data-eco="true"]):not([data-bg-idle="true"]) .os-switch[aria-checked="true"]:active::after {
+:root[data-hq="true"]:not([data-eco="true"]):not([data-bg-idle="true"]):not([data-press-style="off"]):not([data-reduced-motion="true"]) :is(
+  button.os-switch:enabled:not([aria-disabled="true"]):active,
+  [role="switch"].os-switch:not(:disabled):not([aria-disabled="true"]):active
+)::after,
+:root[data-hq="true"]:not([data-eco="true"]):not([data-bg-idle="true"]):not([data-press-style="off"]):not([data-reduced-motion="true"]) label:has(> input:enabled):active > .os-switch::after {
   background: rgb(255 255 255 / 76%);
   box-shadow:
     0 3px 10px rgb(0 0 0 / 28%),
@@ -1584,8 +1731,9 @@ select:focus-visible {
   overflow: hidden;
 }
 
-.card-group > * + * {
-  border-top: 1px solid var(--hairline);
+.card-group :where(button, a, input, select, textarea, [tabindex]):focus-visible,
+.segmented :where(button, [role="tab"]):focus-visible {
+  outline-offset: -2px;
 }
 
 .pref-row {
@@ -1598,7 +1746,20 @@ select:focus-visible {
   min-height: var(--ctrl-h);
   border-radius: 0;
   background: transparent;
+  color: var(--text);
   min-width: 0;
+}
+
+.pref-row:where(button) {
+  width: 100%;
+  border: 0;
+  color: var(--text);
+  text-align: start;
+  font-weight: 500;
+}
+
+.card-group:not(:where(.pref-grid-2, .pref-grid-3)) > * + * {
+  border-top: 1px solid var(--hairline);
 }
 
 .pref-row.compact {
@@ -1611,6 +1772,7 @@ label.pref-row,
 button.pref-row,
 .pref-row[role="button"] {
   cursor: pointer;
+  transition: background-color var(--dur-ui) var(--ease-ui);
 }
 
 @media (hover: hover) {
@@ -1620,6 +1782,12 @@ button.pref-row,
   label.pref-row:focus-within {
     background: var(--hover-quiet);
   }
+}
+
+label.pref-row:active,
+button.pref-row:active:not(:disabled),
+.pref-row[role="button"]:active {
+  background: var(--hover-quiet-active);
 }
 
 .pref-row.wrap {
@@ -1664,11 +1832,11 @@ button.pref-row,
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-.pref-grid-2 > :nth-child(2n + 1):not(:last-child) {
+.pref-grid-2 > :where(:nth-child(2n + 1):not(:last-child):not(.pref-span-full)) {
   border-right: 1px solid var(--hairline);
 }
 
-.pref-grid-2 > :nth-child(n + 3) {
+.pref-grid-2 > :where(:nth-child(n + 3)) {
   border-top: 1px solid var(--hairline);
 }
 
@@ -1677,12 +1845,27 @@ button.pref-row,
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
-.pref-grid-3 > :not(:nth-child(3n)):not(:last-child) {
+.pref-grid-3 > :where(:not(:nth-child(3n)):not(:last-child):not(.pref-span-full)) {
   border-right: 1px solid var(--hairline);
 }
 
-.pref-grid-3 > :nth-child(n + 4) {
+.pref-grid-3 > :where(:nth-child(n + 4)) {
   border-top: 1px solid var(--hairline);
+}
+
+.pref-span-full {
+  grid-column: 1 / -1;
+  border-right: none !important;
+}
+
+.ghost-subhead {
+  padding: 8px var(--row-pad-x, 12px) 5px;
+  font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
+  font-weight: 700;
+  letter-spacing: 0.055em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  background: color-mix(in srgb, var(--bg-hover) 32%, transparent);
 }
 
 .range-control-row {
@@ -1768,6 +1951,7 @@ button.pref-row,
   width: 100%;
   height: 18px;
   margin: 0;
+  padding: 0;
   background: transparent;
   border: 0;
   box-shadow: none;
@@ -1858,25 +2042,65 @@ button.pref-row,
   border-color: var(--hairline);
 }
 
-:root[data-theme="light"] .os-range::-webkit-slider-runnable-track,
+:root[data-theme="light"] .os-range::-webkit-slider-runnable-track {
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+  box-shadow: inset 0 1px 2px rgb(15 23 42 / 12%);
+}
+
 :root[data-theme="light"] .os-range::-moz-range-track {
   background: color-mix(in srgb, var(--text) 14%, transparent);
   box-shadow: inset 0 1px 2px rgb(15 23 42 / 12%);
 }
 
 :root[data-theme="light"] .os-range::-webkit-slider-thumb {
-  border-color: rgb(15 23 42 / 22%);
+  border-color: var(--text-dim);
   box-shadow:
-    0 2px 6px rgb(15 23 42 / 18%),
-    0 0 0 0.5px rgb(15 23 42 / 12%),
+    0 2px 6px rgb(15 23 42 / 22%),
+    0 0 0 0.5px rgb(15 23 42 / 18%),
     inset 0 1px 0.5px #ffffff;
 }
 
 :root[data-theme="light"] .os-range::-moz-range-thumb {
-  border-color: rgb(15 23 42 / 22%);
+  border-color: var(--text-dim);
   box-shadow:
-    0 2px 6px rgb(15 23 42 / 18%),
+    0 2px 6px rgb(15 23 42 / 22%),
     inset 0 1px 0.5px #ffffff;
+}
+
+@container settings-stage (max-width: 600px) {
+  .pref-grid-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .pref-grid-3 > * {
+    border-right: none;
+    border-top: none;
+  }
+
+  .pref-grid-3 > :where(:nth-child(2n + 1):not(:last-child):not(.pref-span-full)) {
+    border-right: 1px solid var(--hairline);
+  }
+
+  .pref-grid-3 > :where(:nth-child(n + 3)) {
+    border-top: 1px solid var(--hairline);
+  }
+}
+
+@container settings-stage (max-width: 440px) {
+  .pref-grid-2,
+  .pref-grid-3 {
+    grid-template-columns: 1fr;
+  }
+
+  .pref-grid-2 > *,
+  .pref-grid-3 > * {
+    border-right: none;
+  }
+
+  .pref-grid-2 > * + *,
+  .pref-grid-3 > * + * {
+    border-top: 1px solid var(--hairline);
+  }
 }
 
 @media (max-width: 740px) {
@@ -1885,8 +2109,8 @@ button.pref-row,
     grid-template-columns: 1fr;
   }
 
-  .pref-grid-2 > :nth-child(2n + 1):not(:last-child),
-  .pref-grid-3 > :not(:nth-child(3n)):not(:last-child) {
+  .pref-grid-2 > *,
+  .pref-grid-3 > * {
     border-right: none;
   }
 
@@ -1934,10 +2158,6 @@ button.pref-row,
 .os-radio:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-}
-
-:where(:root[data-icon-tint="accent"]) :where(.ox-icon-pack.ox-tone-auto) {
-  --ox-pack-gradient: var(--icon-accent-auto-gradient);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1991,7 +2211,7 @@ button.pref-row,
   opacity: 1;
 }
 
-:root[data-theme-ready="true"]:not([data-theme-switch]):not([data-reduced-motion="true"]):not([data-eco="true"]):not([data-bg-idle="true"]) {
+:root[data-theme-ready="true"][data-hq="true"]:not([data-theme-switch]):not([data-reduced-motion="true"]):not([data-eco="true"]):not([data-bg-idle="true"]) {
   transition:
     --accent calc(360ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1),
     --accent-text calc(360ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1),
@@ -2098,6 +2318,53 @@ button.pref-row,
   transition: transform 510ms linear, opacity 100ms ease;
 }
 
+/* Streamer / Privacy Mode (Ctrl+Shift+P): instant next-frame masking of personal details & previews */
+:root[data-streamer-mode="true"] :is(
+  .dialog .title,
+  .dialog .preview,
+  .dialog .av,
+  .dialog .avatar,
+  .chat-head .title,
+  .chat-head .sub,
+  .chat-head .av,
+  .chat-head .avatar,
+  .msg .body,
+  .msg .sender,
+  .msg .av,
+  .msg .media,
+  .panel .title,
+  .panel .av,
+  .panel .bio,
+  .panel .handle,
+  .phone-toggle-btn,
+  .account-contact-row,
+  .hero-id-pill,
+  .drawer-id-pill,
+  .stories-modal .stories-stage,
+  .stories-modal .stories-title,
+  .channel-feed-modal .feed-body,
+  .picker .row,
+  .comments-panel .body,
+  .streamer-mask
+) {
+  filter: blur(7px) saturate(0.6);
+  user-select: none;
+}
+
+:root[data-streamer-mode="true"] :is(
+  .dialog:hover .title,
+  .dialog:hover .preview,
+  .account-contact-row:hover,
+  .phone-toggle-btn:hover
+) {
+  filter: blur(7px) saturate(0.6);
+}
+
+:root[data-streamer-mode="true"] .stories-strip {
+  display: none !important;
+}
+
+
 [data-hold-desc-scope="true"] [data-has-hold-desc="true"][data-holding="true"]:is(.glass-surface, .glass-shine-host) {
   outline: 1.5px solid color-mix(in srgb, var(--accent) 65%, transparent);
   outline-offset: -1.5px;
@@ -2105,11 +2372,263 @@ button.pref-row,
 
 @media (prefers-reduced-motion: reduce) {
   .glass-shine-host::before,
+  .glass-specular::after,
   .atm-crossfade {
     display: none;
   }
 
   [data-hold-desc-scope="true"] [data-has-hold-desc="true"][data-holding="true"]::after {
-    transition: none;
+    transition: none !important;
+  }
+}
+
+/* === Global Liquid Glass Tactile Press & Modal Motion Layer ===
+   Strict priority: reduced-motion -> off -> eco/bg-idle -> soft/jelly -> default spring. */
+:root[data-press-style="soft"] {
+  --press-scale: 0.985;
+  --press-scale-lg: 0.993;
+  --press-scale-sm: 0.97;
+  --switch-press-sx: 1.09;
+  --switch-press-sy: 0.98;
+  --ease-release: var(--ease-out-expo);
+}
+
+:root[data-press-style="jelly"] {
+  --press-scale: 0.945;
+  --press-scale-lg: 0.974;
+  --press-scale-sm: 0.91;
+  --switch-press-sx: 1.24;
+  --switch-press-sy: 0.94;
+  --ease-release: cubic-bezier(0.34, 1.36, 0.64, 1);
+}
+
+:root[data-eco="true"],
+:root[data-bg-idle="true"] {
+  --press-scale: 0.986;
+  --press-scale-lg: 0.994;
+  --press-scale-sm: 0.97;
+  --switch-press-sx: 1.08;
+  --switch-press-sy: 0.98;
+  --specular-opacity: 0;
+  --ease-release: var(--ease-out-expo);
+}
+
+:root[data-press-style="off"] {
+  --press-scale: 1;
+  --press-scale-lg: 1;
+  --press-scale-sm: 1;
+  --switch-press-sx: 1;
+  --switch-press-sy: 1;
+  --ease-release: var(--ease-out-expo);
+}
+
+:root[data-reduced-motion="true"] {
+  --dur-press: 0.01ms !important;
+  --dur-release: 0.01ms !important;
+  --dur-ui: 0.01ms !important;
+  --dur-reveal: 0.01ms !important;
+  --dur-modal: 0.01ms !important;
+  --press-scale: 1 !important;
+  --press-scale-lg: 1 !important;
+  --press-scale-sm: 1 !important;
+  --switch-press-sx: 1 !important;
+  --switch-press-sy: 1 !important;
+  --specular-opacity: 0 !important;
+}
+
+:root[data-reduced-motion="true"] :is(.os-switch, .os-radio, .os-select, .sheet-close-btn, .glass-surface),
+:root[data-reduced-motion="true"] :is(.os-switch, .os-radio, .glass-surface, .glass-panel)::after {
+  transition: none !important;
+}
+
+:root[data-reduced-motion="true"] .glass-shine-host::before,
+:root[data-reduced-motion="true"] .glass-specular::after {
+  display: none;
+}
+
+:root[data-reduced-motion="true"] [data-hold-desc-scope="true"] [data-has-hold-desc="true"][data-holding="true"]::after {
+  transition: none !important;
+}
+
+:root:not([data-icon-tint="mono"]) :is(.accent-bg, button.primary, .primary-btn, .send-btn, .action-btn.primary) {
+  --icon-gradient-start: var(--icon-gradient-start-on-accent);
+  --icon-gradient-end: var(--icon-gradient-end-on-accent);
+}
+
+/* Contrast-bounded local backing for translucent icon controls when user glass transparency
+   exceeds single-ink feasibility over arbitrary backdrops. Kept active across eco/hq/motion modes
+   and matched to ICON_BACKING_ALPHA (0.84 dark / 0.88 light) in adaptiveGradient.ts. */
+:root[data-icon-gradient-backing="true"] {
+  --icon-backing-bg: rgb(16 22 34 / 84%);
+}
+
+:root[data-theme="light"][data-icon-gradient-backing="true"] {
+  --icon-backing-bg: rgb(255 255 255 / 88%);
+}
+
+:root[data-icon-gradient-backing="true"]
+  :is(.glass-surface, .glass-panel:where(:not(.glass-panel-static))):not(
+    .accent-bg,
+    button.primary,
+    .primary-btn,
+    .send-btn,
+    .action-btn.primary
+  ):has(.ox-icon:not(.ox-tone-solid, .ox-tone-muted, .ox-tone-danger)) {
+  background-color: var(--icon-backing-bg);
+  --icon-gradient-start: var(--icon-gradient-start-default);
+  --icon-gradient-end: var(--icon-gradient-end-default);
+}
+
+:root[data-reduced-motion="true"] .os-range::-webkit-slider-thumb {
+  transition: none !important;
+  transform: none !important;
+}
+
+:root[data-reduced-motion="true"] .os-range::-moz-range-thumb {
+  transition: none !important;
+  transform: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    transition: none !important;
+    --dur-press: 0.01ms !important;
+    --dur-release: 0.01ms !important;
+    --dur-ui: 0.01ms !important;
+    --dur-reveal: 0.01ms !important;
+    --dur-modal: 0.01ms !important;
+    --press-scale: 1 !important;
+    --press-scale-lg: 1 !important;
+    --press-scale-sm: 1 !important;
+    --switch-press-sx: 1 !important;
+    --switch-press-sy: 1 !important;
+    --specular-opacity: 0 !important;
+  }
+
+  :is(.os-switch, .os-radio, .os-select, .sheet-close-btn, .glass-surface),
+  :is(.os-switch, .os-radio, .glass-surface, .glass-panel)::after,
+  .glass-shine-host::before {
+    transition: none !important;
+  }
+
+  .os-range::-webkit-slider-thumb {
+    transition: none !important;
+    transform: none !important;
+  }
+
+  .os-range::-moz-range-thumb {
+    transition: none !important;
+    transform: none !important;
+  }
+}
+
+/* Individual CSS `scale` composes cleanly without clobbering `transform: translate(...)`.
+   All exclusions stay inside `:where()` so specificity is identical (0-1-0 on `:active`),
+   and wider controls cleanly override with `--press-scale-lg`. */
+@supports (scale: 1) {
+  :where(
+    button:not(:disabled):not([aria-disabled="true"]):not([data-squish-host]):not(.os-switch):not(.pref-row),
+    [role="button"]:not(:disabled):not([aria-disabled="true"]):not([data-squish-host]):not(.os-switch):not(.pref-row),
+    [role="tab"]:not(:disabled):not([aria-disabled="true"]):not([data-squish-host]),
+    [role="radio"]:not(:disabled):not([aria-disabled="true"]):not([data-squish-host]),
+    [role="menuitem"]:not(:disabled):not([aria-disabled="true"]):not([data-squish-host]),
+    summary:not([aria-disabled="true"]):not([data-squish-host]),
+    select:not(:disabled):not([aria-disabled="true"]):not([data-squish-host])
+  ):active {
+    scale: var(--press-scale);
+    transition-duration: var(--dur-press);
+    transition-timing-function: var(--ease-ui);
+  }
+
+  :where(
+    [role="tab"]:not(:disabled):not([aria-disabled="true"]):not([data-squish-host]),
+    [role="radio"]:not(:disabled):not([aria-disabled="true"]):not([data-squish-host]),
+    [role="menuitem"]:not(:disabled):not([aria-disabled="true"]):not([data-squish-host]),
+    summary:not([aria-disabled="true"]):not([data-squish-host])
+  ):active {
+    scale: var(--press-scale-lg);
+  }
+
+  :where(input[type="checkbox"]:not(:disabled), input[type="radio"]:not(:disabled)) {
+    transition: scale var(--dur-release) var(--ease-release);
+  }
+
+  :where(input[type="checkbox"]:not(:disabled), input[type="radio"]:not(:disabled)):active {
+    scale: var(--press-scale-sm);
+    transition-duration: var(--dur-press);
+  }
+
+  :where(summary:not([data-squish-host]), select:not(:disabled):not([data-squish-host]), [role="menuitem"]:not(:disabled):not([data-squish-host])) {
+    transition:
+      background-color var(--dur-ui) var(--ease-ui),
+      border-color var(--dur-ui) var(--ease-ui),
+      color var(--dur-ui) var(--ease-ui),
+      scale var(--dur-release) var(--ease-release);
+  }
+}
+
+.glass-specular {
+  position: relative;
+  overflow: hidden;
+}
+
+.glass-specular::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  background: linear-gradient(
+    118deg,
+    transparent 20%,
+    rgb(255 255 255 / 12%) 50%,
+    transparent 80%
+  );
+  transition: opacity var(--dur-ui) var(--ease-ui);
+}
+
+@media (hover: hover) {
+  .glass-specular:hover::after {
+    opacity: var(--specular-opacity);
+  }
+}
+
+@keyframes ui-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ui-dialog-in {
+  from {
+    opacity: 0;
+    scale: 0.968;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
+
+/* Specificity 0-0-0 via outer `:where()` so component-scoped entrance animations always win. */
+@supports (scale: 1) {
+  :where(:root:not([data-reduced-motion="true"]) .modal-backdrop),
+  :where(:root:not([data-reduced-motion="true"]) .backdrop) {
+    animation: ui-backdrop-in calc(170ms * var(--anim-speed-scale, 1)) var(--ease-ui) both;
+  }
+
+  :where(:root:not([data-reduced-motion="true"]) [role="dialog"][aria-modal="true"]:not(.viewer)) {
+    animation: ui-dialog-in var(--dur-modal) var(--ease-out-expo) backwards;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :where(.modal-backdrop, .backdrop),
+  :where([role="dialog"][aria-modal="true"]) {
+    animation: none !important;
   }
 }

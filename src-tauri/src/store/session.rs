@@ -998,7 +998,7 @@ mod tests {
 
     #[test]
     fn survives_reopen_and_wipe() {
-        let path = std::env::temp_dir().join(format!("kyus-session-test-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("project_alpha-session-test-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let dc_option = DcOption {
             id: 4,
@@ -1400,7 +1400,7 @@ mod tests {
     #[test]
     fn salt_survives_reopen_and_wipe_clears_it() {
         use grammers_client::sender::SaltStore;
-        let path = std::env::temp_dir().join(format!("kyus-salt-test-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("project_alpha-salt-test-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let key = [7u8; 256];
 

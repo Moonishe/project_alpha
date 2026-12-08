@@ -285,7 +285,7 @@
             label: "Плагины",
             subtitle: "Управление расширениями и песочницей",
             keywords: ["plugins", "расширения"],
-            icon: "command" as const,
+            icon: "puzzle" as const,
             run: () => runAction(onopenplugins),
           },
         ]
@@ -298,7 +298,7 @@
             label: "Лента каналов",
             subtitle: "Свежие посты из всех каналов",
             keywords: ["feed", "каналы", "лента"],
-            icon: "sparkle" as const,
+            icon: "layers" as const,
             run: () => runAction(onopenfeed),
           },
         ]
@@ -782,6 +782,7 @@
   .qs-section {
     position: relative;
     z-index: 1;
+    flex: 0 0 auto;
     padding: 8px 8px 4px;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
@@ -791,6 +792,7 @@
   .qs-item {
     position: relative;
     z-index: 1;
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     gap: 10px;

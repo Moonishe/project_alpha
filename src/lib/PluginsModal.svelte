@@ -37,7 +37,9 @@
   let permsPluginId = $state<string | null>(null);
   let sourcePluginId = $state<string | null>(null);
   let activityPluginId = $state<string | null>(null);
+  let activityOnlyBlocked = $state(false);
   let sourceSha256 = $state("");
+  let confirmExpandedPerms = $state(false);
 
   // Install tab state
   let draftSource = $state("");
@@ -99,8 +101,15 @@
       : "";
     if (scanKey && scanKey !== lastScannedId) {
       lastScannedId = scanKey;
-      selectedGrants = new Set(rep.manifest.permissions);
+      const existing = pluginEngine.plugins.find((p) => p.id === rep.manifest.id);
+      if (existing) {
+        const prevGranted = new Set(existing.grantedPermissions ?? existing.permissions);
+        selectedGrants = new Set(rep.manifest.permissions.filter((perm) => prevGranted.has(perm)));
+      } else {
+        selectedGrants = new Set(rep.manifest.permissions);
+      }
       confirmInstallDeps = false;
+      confirmExpandedPerms = false;
     }
   });
 
@@ -199,8 +208,8 @@
   });
 
   function onkeydown(event: KeyboardEvent) {
-    // Yield keyboard handling when a higher-priority alertdialog (e.g. PluginDlpModal) is active.
-    if (document.querySelector('[role="alertdialog"]')) return;
+    // Yield keyboard handling when a higher-priority alertdialog or lock curtain is active.
+    if (document.querySelector('.lock-overlay, .security-curtain, [role="alertdialog"]')) return;
     if (event.key === "Escape") {
       if (event.defaultPrevented || contextMenu.items.length > 0) return;
       event.preventDefault();
@@ -212,6 +221,7 @@
       }
       if (activityPluginId) {
         activityPluginId = null;
+        activityOnlyBlocked = false;
         return;
       }
       if (sourcePluginId) {
@@ -276,7 +286,10 @@
       if (settingsPluginId === id) settingsPluginId = null;
       if (permsPluginId === id) permsPluginId = null;
       if (sourcePluginId === id) sourcePluginId = null;
-      if (activityPluginId === id) activityPluginId = null;
+      if (activityPluginId === id) {
+        activityPluginId = null;
+        activityOnlyBlocked = false;
+      }
       showToast("Плагин удалён");
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
@@ -333,12 +346,13 @@
 
   let filePickSeq = 0;
 
-  async function handleInstall() {
+  async function handleInstall(enableAfterInstall = true) {
     if (installBusy) return;
     installError = "";
     installBusy = true;
     const src = draftSource;
     const depConfirm = confirmInstallDeps;
+    const expandedPermsConfirmed = confirmExpandedPerms;
     const grants = Array.from(selectedGrants);
     if (!grants.includes("ui")) grants.unshift("ui");
     try {
@@ -356,6 +370,15 @@
         installError = report.validationError || "Проверьте код плагина";
         return;
       }
+      const existing = pluginEngine.plugins.find((p) => p.id === report.manifest.id);
+      const prevGranted = existing ? (existing.grantedPermissions ?? existing.permissions) : [];
+      const addedPerms = existing
+        ? report.manifest.permissions.filter((perm) => !prevGranted.includes(perm))
+        : [];
+      if (existing && addedPerms.length > 0 && !expandedPermsConfirmed) {
+        installError = `Обновление расширяет права (${addedPerms.join(", ")}). Подтвердите изменения перед установкой.`;
+        return;
+      }
       const deps =
         report.manifest.requires.length > 0
           ? pluginEngine.getDependencyStatus(report.manifest.requires, report.manifest.id)
@@ -364,21 +387,30 @@
         installError = `Отсутствуют зависимости: ${deps.missing.join(", ")}`;
         return;
       }
-      if (deps.disabled.length > 0 && !depConfirm) {
+      if (enableAfterInstall && deps.disabled.length > 0 && !depConfirm) {
         installError = `Подтвердите включение зависимостей: ${deps.disabled.join(", ")}`;
         return;
       }
       filePickSeq += 1;
-      await pluginEngine.installFromSource(src, grants, true, {
-        enableDependencies: depConfirm,
+      await pluginEngine.installFromSource(src, grants, enableAfterInstall, {
+        enableDependencies: enableAfterInstall && depConfirm,
       });
       if (draftSource === src) {
         draftSource = "";
         lastScannedId = "";
         confirmInstallDeps = false;
+        confirmExpandedPerms = false;
       }
       activeTab = "installed";
-      showToast("Плагин установлен и включён");
+      showToast(
+        existing
+          ? enableAfterInstall
+            ? "Плагин обновлён и включён"
+            : "Плагин обновлён (выключен)"
+          : enableAfterInstall
+            ? "Плагин установлен и включён"
+            : "Плагин установлен (выключен)",
+      );
     } catch (err) {
       installError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -460,7 +492,7 @@
 >
   <header class="pm-head">
     <div class="pm-title-wrap">
-      <Icon name="command" size={18} />
+      <Icon name="puzzle" size={18} />
       <h2>Плагины</h2>
       {#if pluginEngine.activeCount > 0 && !pluginEngine.safeMode}
         <span class="pm-pill">{pluginEngine.activeCount} актив.</span>
@@ -521,7 +553,7 @@
     {#if activeSourcePlugin}
       <div class="pm-subview">
         <div class="pm-sub-head">
-          <button type="button" class="ghost" onclick={() => (sourcePluginId = null)}>← Назад</button>
+          <button type="button" class="ghost pm-back" onclick={() => (sourcePluginId = null)}><Icon name="back" size={14} tone="solid" /> Назад</button>
           <h3>Код: {activeSourcePlugin.name}</h3>
           {#if sourceSha256 && !activeSourcePlugin.builtin}
             <button
@@ -558,28 +590,57 @@
         {/if}
       </div>
     {:else if activeActivityPlugin}
-      {@const entries = pluginEngine.getActivity(activeActivityPlugin.id)}
+      {@const allEntries = pluginEngine.getActivity(activeActivityPlugin.id)}
+      {@const entries = activityOnlyBlocked
+        ? allEntries.filter(
+            (e) =>
+              (e.decision && e.decision !== "allow") ||
+              e.kind === "sandbox" ||
+              e.kind === "dlp" ||
+              e.kind === "error",
+          )
+        : allEntries}
       <div class="pm-subview">
         <div class="pm-sub-head">
-          <button type="button" class="ghost" onclick={() => (activityPluginId = null)}>← Назад</button>
-          <h3>Журнал: {activeActivityPlugin.name}</h3>
-          <button
-            type="button"
-            class="ghost"
-            disabled={entries.length === 0}
-            onclick={() => pluginEngine.clearActivity(activeActivityPlugin.id)}
-          >
-            Очистить
-          </button>
+          <button type="button" class="ghost pm-back" onclick={() => { activityPluginId = null; activityOnlyBlocked = false; }}><Icon name="back" size={14} tone="solid" /> Назад</button>
+          <h3>Аудит: {activeActivityPlugin.name}</h3>
+          <div class="pm-audit-controls">
+            <label class="pm-audit-filter">
+              <input type="checkbox" class="sr-only-input" bind:checked={activityOnlyBlocked} />
+              <span class="os-switch compact" class:on={activityOnlyBlocked} aria-hidden="true"></span>
+              <span>Отказы/сбои</span>
+            </label>
+            <button
+              type="button"
+              class="ghost"
+              disabled={allEntries.length === 0}
+              onclick={() => pluginEngine.clearActivity(activeActivityPlugin.id)}
+            >
+              Очистить
+            </button>
+          </div>
         </div>
+        {#if !activeActivityPlugin.enabled && activeActivityPlugin.crashStrikes >= 2}
+          <div class="pm-banner warn">
+            <strong>Авто-карантин:</strong> плагин остановлен после {activeActivityPlugin.crashStrikes} критических сбоев.
+            {#if activeActivityPlugin.lastError} Причина: {activeActivityPlugin.lastError}{/if}
+          </div>
+        {/if}
+        <p class="dim pm-audit-note">Фиксируются только метаданные вызовов (hook, решение, время). Текст сообщений, секреты и query-параметры URL не сохраняются.</p>
         {#if entries.length === 0}
-          <p class="dim">Для этого плагина событий пока не зафиксировано.</p>
+          <p class="dim">{activityOnlyBlocked ? "Отказов и сбоев не зафиксировано." : "Для этого плагина событий пока не зафиксировано."}</p>
         {:else}
           <div class="pm-logs-list">
             {#each entries as entry (entry.id)}
-              <div class="pm-log-row" data-level={entry.kind === "dlp" || entry.kind === "sandbox" ? "warn" : entry.kind === "error" ? "error" : "info"}>
+              <div class="pm-log-row" data-level={entry.kind === "dlp" || entry.kind === "sandbox" || entry.decision === "deny" ? "warn" : entry.kind === "error" || entry.decision === "crash" || entry.decision === "timeout" || entry.decision === "schema" ? "error" : "info"}>
                 <span class="pm-log-time">{new Date(entry.at).toLocaleTimeString()}</span>
+                {#if entry.decision}
+                  <span class="pm-decision-badge" data-decision={entry.decision}>{entry.decision.toUpperCase()}</span>
+                {/if}
                 <span class="pm-log-id">[{entry.hook ?? entry.kind}]</span>
+                {#if entry.durationMs !== undefined}
+                  <span class="pm-log-ms">{entry.durationMs} мс</span>
+                {/if}
                 <span class="pm-log-msg">{entry.detail}</span>
               </div>
             {/each}
@@ -589,7 +650,7 @@
     {:else if activePermsPlugin}
       <div class="pm-subview">
         <div class="pm-sub-head">
-          <button type="button" class="ghost" onclick={() => (permsPluginId = null)}>← Назад</button>
+          <button type="button" class="ghost pm-back" onclick={() => (permsPluginId = null)}><Icon name="back" size={14} tone="solid" /> Назад</button>
           <h3>Разрешения: {activePermsPlugin.name}</h3>
           <button
             type="button"
@@ -630,7 +691,7 @@
     {:else if activeSettingsPlugin}
       <div class="pm-subview">
         <div class="pm-sub-head">
-          <button type="button" class="ghost" onclick={() => (settingsPluginId = null)}>← Назад</button>
+          <button type="button" class="ghost pm-back" onclick={() => (settingsPluginId = null)}><Icon name="back" size={14} tone="solid" /> Назад</button>
           <h3>Настройки: {activeSettingsPlugin.name}</h3>
           <button
             type="button"
@@ -754,8 +815,12 @@
                   class="ghost"
                   class:danger={item.danger}
                   onclick={async () => {
-                    const res = await pluginEngine.invokeSettingButton(activeSettingsPlugin.id, item.id);
-                    if (res?.toast) showToast(res.toast);
+                    try {
+                      const res = await pluginEngine.invokeSettingButton(activeSettingsPlugin.id, item.id);
+                      if (res?.toast) showToast(res.toast);
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : String(err), "error");
+                    }
                   }}
                 >
                   {item.text}
@@ -855,6 +920,7 @@
               <button
                 type="button"
                 class="mini-btn pm-more-btn"
+                use:squish={{ scale: 0.92 }}
                 aria-haspopup="menu"
                 aria-label={`Ещё действия для ${plugin.name}`}
                 title="Ещё действия"
@@ -892,7 +958,7 @@
                     null,
                   )}
               >
-                ⋯
+                <Icon name="more" size={18} strokeWidth={2.8} tone="solid" />
               </button>
             </div>
           </div>
@@ -924,6 +990,11 @@
         ></textarea>
 
         {#if draftSource.trim()}
+          {@const existingMatch = pluginEngine.plugins.find((p) => p.id === scanReport.manifest.id)}
+          {@const existingGranted = existingMatch ? (existingMatch.grantedPermissions ?? existingMatch.permissions) : []}
+          {@const addedPerms = existingMatch
+            ? scanReport.manifest.permissions.filter((perm) => !existingGranted.includes(perm))
+            : []}
           <div class="pm-scan-box">
             <div class="pm-scan-head">
               <strong>{scanReport.manifest.name}</strong>
@@ -979,9 +1050,31 @@
                 </div>
                 {#if scanDepStatus.disabled.length > 0}
                   <label class="pm-grant-check">
-                    <input type="checkbox" bind:checked={confirmInstallDeps} />
+                    <input type="checkbox" class="sr-only-input" bind:checked={confirmInstallDeps} />
+                    <span class="os-switch compact" class:on={confirmInstallDeps} aria-hidden="true"></span>
                     <span>Включить требуемые плагины ({scanDepStatus.disabled.join(", ")})</span>
                   </label>
+                {/if}
+              </div>
+            {/if}
+            {#if existingMatch}
+              <div class="pm-update-diff" class:expanded={addedPerms.length > 0}>
+                <span class="pm-deps-label">
+                  Обновление @{existingMatch.id}: v{existingMatch.version} → v{scanReport.manifest.version}
+                </span>
+                {#if addedPerms.length > 0}
+                  <div class="pm-chips">
+                    {#each addedPerms as np (np)}
+                      <span class="pm-chip warn-chip">+ {permTitle(np)}</span>
+                    {/each}
+                  </div>
+                  <label class="pm-grant-check">
+                    <input type="checkbox" class="sr-only-input" bind:checked={confirmExpandedPerms} />
+                    <span class="os-switch compact" class:on={confirmExpandedPerms} aria-hidden="true"></span>
+                    <span>Подтвердить расширение прав ({addedPerms.length})</span>
+                  </label>
+                {:else}
+                  <span class="dim">Новых разрешений не запрошено.</span>
                 {/if}
               </div>
             {/if}
@@ -995,9 +1088,17 @@
         <div class="pm-install-foot">
           <button
             type="button"
+            class="ghost"
+            disabled={!scanReport.valid || installBusy || scanDepStatus.missing.length > 0}
+            onclick={() => void handleInstall(false)}
+          >
+            Установить выкл.
+          </button>
+          <button
+            type="button"
             class="primary-btn"
             disabled={!scanReport.valid || installBusy || scanDepStatus.missing.length > 0 || (scanDepStatus.disabled.length > 0 && !confirmInstallDeps)}
-            onclick={handleInstall}
+            onclick={() => void handleInstall(true)}
           >
             {installBusy ? "Установка…" : "Установить и включить"}
           </button>
@@ -1062,6 +1163,12 @@
 {/if}
 
 <style>
+  .pm-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
   .backdrop {
     position: fixed;
     inset: 0;
@@ -1289,10 +1396,10 @@
     color: #8a5a00;
   }
   .pm-more-btn {
+    display: inline-grid;
+    place-items: center;
     min-width: 32px;
     padding-inline: 8px;
-    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
-    line-height: 1;
   }
   .mini-btn:focus-visible {
     outline: 2px solid var(--accent);
@@ -1363,6 +1470,19 @@
     padding: 8px 10px;
     border-radius: 10px;
     background: color-mix(in srgb, var(--text) 4%, transparent);
+  }
+  .pm-perm-row,
+  .pm-set-row:has(.os-switch) {
+    flex-wrap: nowrap;
+  }
+  .pm-perm-copy,
+  .pm-set-row:has(.os-switch) > span:first-child {
+    flex: 1;
+    min-width: 0;
+  }
+  .pm-perm-row .os-switch,
+  .pm-set-row .os-switch {
+    flex: none;
   }
   .pm-set-col {
     display: flex;
@@ -1461,7 +1581,9 @@
   }
   .pm-log-row {
     display: flex;
-    gap: 8px;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px 8px;
     padding: 4px 8px;
     border-radius: 6px;
     background: color-mix(in srgb, var(--text) 4%, transparent);
@@ -1473,10 +1595,19 @@
     background: color-mix(in srgb, #f59e0b 15%, transparent);
   }
   .pm-log-time {
+    flex: none;
     color: var(--text-dim);
   }
   .pm-log-id {
+    flex: 0 1 auto;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     color: var(--accent);
+  }
+  .pm-log-msg {
+    flex: 1 1 180px;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .ghost,
   .primary-btn {
@@ -1610,8 +1741,7 @@
   .pm-tabs,
   .pm-toolbar,
   .pm-card-top,
-  .pm-set-row,
-  .pm-perm-row,
+  .pm-set-row:not(:has(.os-switch)),
   .pm-sub-head,
   .pm-install-head,
   .pm-logs-head,
@@ -1653,10 +1783,89 @@
     max-width: 100%;
     flex-wrap: wrap;
   }
+  :global(:root[data-reduced-motion="true"]) .os-switch,
+  :global(:root[data-reduced-motion="true"]) .os-switch::after {
+    transition: none;
+  }
   @media (prefers-reduced-motion: reduce) {
     .os-switch,
     .os-switch::after {
       transition: none;
     }
+  }
+  .pm-audit-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .pm-audit-filter {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-xs, 11.5px);
+    color: var(--text-dim);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .pm-grant-check {
+    position: relative;
+    cursor: pointer;
+  }
+
+  .pm-audit-note {
+    margin: 0 0 8px;
+    font-size: var(--fs-xs, 11.5px);
+  }
+
+  .pm-decision-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .pm-decision-badge[data-decision="deny"] {
+    background: var(--warning-bg);
+    color: var(--warning-fg);
+  }
+
+  .pm-decision-badge[data-decision="timeout"],
+  .pm-decision-badge[data-decision="crash"],
+  .pm-decision-badge[data-decision="schema"],
+  .pm-decision-badge[data-decision="error"] {
+    background: color-mix(in srgb, var(--danger) 18%, transparent);
+    color: var(--danger);
+  }
+
+  .pm-log-ms {
+    font-size: 10.5px;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+
+  .pm-update-diff {
+    margin-top: 8px;
+    padding: 9px 11px;
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg-raised) 70%, transparent);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .pm-update-diff.expanded {
+    border-color: var(--warning-border);
+    background: var(--warning-bg);
   }
 </style>

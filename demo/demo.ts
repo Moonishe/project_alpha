@@ -31,7 +31,7 @@ function avatar(a: string, b: string): string {
   );
 }
 
-const ME = { id: 1000, name: "Демо", username: "kyus_demo", phone: null, photoId: "p1000" };
+const ME = { id: 1000, name: "Демо", username: "project_alpha_demo", phone: null, photoId: "p1000" };
 const SAVED = 1000;
 const ANNA = 1001;
 
@@ -39,14 +39,14 @@ type Row = Record<string, unknown>;
 
 const dialogs: Row[] = [
   dialog(ANNA, "user", "Анна Морозова", "Скинь потом билд, хочу потыкать 🙌", now - 4 * min, false, 3, { pinned: true, photo: "p1001", unread: 0, readOutbox: 9999, presence: { kind: "online", at: now + 300 } }),
-  dialog(1002, "group", "Команда kyus", "Максим: память в трее 5,7 МБ, проверил", now - 18 * min, false, 0, { unread: 4, photo: "p1002" }),
+  dialog(1002, "group", "Команда project_alpha", "Максим: память в трее 5,7 МБ, проверил", now - 18 * min, false, 0, { unread: 4, photo: "p1002" }),
   dialog(1003, "user", "Максим Котов", "Ок, завтра созвонимся", now - 52 * min, true, 0, { photo: "p1003", readOutbox: 99, presence: { kind: "offline", at: now - 20 * min } }),
   dialog(-1001004, "channel", "Rust по-русски", "Вышел Rust 1.95: что нового в async", now - 2 * hour, false, 0, { unread: 12, photo: "p1004", muted: true }),
   dialog(1005, "user", "Лиза", "Фото с выходных 📷", now - 5 * hour, false, 0, { unreadReactions: 1, photo: "p1005", presence: { kind: "recently", at: 0 } }),
   dialog(1006, "group", "Дизайн-ревью", "Иконку обновил, глянь", now - 9 * hour, true, 0, { readOutbox: 99, photo: "p1006" }),
   dialog(1007, "user", "Игорь", "Спасибо!", now - day, false, 0, { presence: { kind: "week", at: 0 } }),
   dialog(SAVED, "saved", "", "Список идей для релиза", now - 2 * day, true, 0, {}),
-  dialog(1008, "channel", "Tauri Updates", "Tauri 2.12: tray improvements", now - 3 * day, false, 0, { photo: "p1008" }),
+  dialog(1008, "channel", "project_alpha Updates", "project_alpha 0.1.0: tray improvements", now - 3 * day, false, 0, { photo: "p1008" }),
   dialog(1009, "user", "Ольга Белова", "Договорились 👍", now - 4 * day, false, 0, { photo: "p1009" }),
 ];
 
@@ -112,7 +112,7 @@ function message(peerId: number, out: boolean, text: string, date: number, extra
 const t0 = now - 50 * min;
 const annaChat: Row[] = [
   message(ANNA, false, "Привет! Слышала, ты свой клиент Telegram пишешь?", t0 - day),
-  message(ANNA, true, "Да, kyus. Rust + Tauri, без TDLib", t0 - day + 2 * min),
+  message(ANNA, true, "Да, project_alpha. Rust + WebView2, без TDLib", t0 - day + 2 * min),
   message(ANNA, true, "Главная цель — чтобы почти не ел память", t0 - day + 2 * min + 20),
   message(ANNA, false, "И сколько выходит?", t0 - day + 5 * min, { reactions: [{ emoji: "🤔", count: 1, mine: false }] }),
   message(ANNA, true, "Около 70 МБ с открытым окном, а в трее 5–6 МБ", t0 + 1 * min, { reactions: [{ emoji: "🔥", count: 1, mine: false }] }),
@@ -132,9 +132,9 @@ const burstAt = now - 5 * min;
 const stickerBurstAt = now - 6 * min;
 annaChat.push(
   message(ANNA, true, "Есть: реакции, ответы, пересылка, правка, галочки прочтения", t0 + 22 * min, { replyToId: replyTarget }),
-  message(ANNA, true, "Код тут: github.com/Timon2306/kyus — пиши @anna_design. Секрет: работает без TDLib, а сборка — cargo tauri build", t0 + 30 * min, {
-    entities: [{"kind":"bold","offset":0,"length":7},{"kind":"url","offset":9,"length":28},{"kind":"mention","offset":45,"length":12},{"kind":"spoiler","offset":67,"length":18},{"kind":"code","offset":98,"length":17}],
-    web: { url: "https://example.com/kyus", site: "GitHub", title: "kyus", description: "Лёгкий клиент Telegram на Rust и Tauri: около 70 МБ ОЗУ, 7 МБ exe." },
+  message(ANNA, true, "Код тут: github.com/Timon2306/project_alpha — пиши @anna_design. Секрет: работает без TDLib, а сборка — npm run build", t0 + 30 * min, {
+    entities: [{"kind":"bold","offset":0,"length":7},{"kind":"url","offset":9,"length":34},{"kind":"mention","offset":51,"length":12},{"kind":"spoiler","offset":73,"length":18},{"kind":"code","offset":104,"length":13}],
+    web: { url: "https://example.com/project_alpha", site: "GitHub", title: "project_alpha", description: "Лёгкий клиент Telegram на Rust: около 70 МБ ОЗУ, 7 МБ exe." },
   }),
   message(ANNA, false, "", t0 + 40 * min, { kind: "video", imageW: 640, imageH: 360, playable: true, duration: 42, fileSize: 5200000 }),
   message(ANNA, false, "", t0 + 41 * min, { kind: "voice", playable: true, duration: 17, fileSize: 41000 }),
@@ -181,7 +181,7 @@ const channelPost = {
   senderName: "Rust по-русски",
 };
 const channelAdPost = {
-  ...message(-1001004, false, "#реклама Скидка 30% на облачный CI для Rust-проектов по промокоду KYUS", now - 90 * min, {
+  ...message(-1001004, false, "#реклама Скидка 30% на облачный CI для Rust-проектов по промокоду ALPHA", now - 90 * min, {
     forwards: 85,
   }),
   senderId: -1001004,
@@ -196,7 +196,7 @@ const channelComments: Row[] = [
     senderName: "Максим Котов",
   },
   {
-    ...message(-1009999, false, "Проверял на kyus — сборка стала на 12% быстрее 🚀", now - 72 * min),
+    ...message(-1009999, false, "Проверял на project_alpha — сборка стала на 12% быстрее 🚀", now - 72 * min),
     senderId: ANNA,
     senderName: "Анна Морозова",
   },
@@ -219,7 +219,7 @@ const images: Record<string, string> = {
   p1009: avatar("#fd9644", "#fc5c65"),
   p2000: avatar("#45aaf2", "#5a4ff0"),
 };
-const photo = picture("#4b7bec", "#26de81");
+const photo = picture("#607995", "#a9b8ce");
 
 const demoSettings: Row = {
   ghostRead: false,
@@ -256,7 +256,7 @@ const demoAccounts: Row[] = [
     slot: "2000",
     userId: 2000,
     name: "Рабочий",
-    username: "kyus_work",
+    username: "project_alpha_work",
     phone: null,
     photoId: "p2000",
     unread: 2,
@@ -523,14 +523,14 @@ mockIPC((cmd, args) => {
       return {
         at: now - 4 * min,
         source: "message",
-        chatTitle: "Команда kyus",
+        chatTitle: "Команда project_alpha",
       };
     case "current_session_device":
       return {
-        deviceModel: "kyus Desktop",
+        deviceModel: "project_alpha Desktop",
         platform: "Windows 11",
         systemVersion: "Windows 11",
-        appName: "kyus",
+        appName: "project_alpha",
         appVersion: "5.13.1",
         country: "RU",
       };
@@ -540,6 +540,8 @@ mockIPC((cmd, args) => {
         { id: ANNA, username: "anna_design", firstName: "Анна", lastName: "Морозова", isBot: false, isSelf: false },
         { id: 1003, username: "max_kotov", firstName: "Максим", lastName: "Котов", isBot: false, isSelf: false },
       ];
+    case "scam_registry_status":
+      return { entryCount: 0, updatedAt: null };
     case "set_typing":
     case "set_active_chat":
     case "set_unread":
@@ -561,14 +563,13 @@ const scene = params.get("scene") ?? "chat";
 const glassParam = params.get("glass");
 const foldersParam = params.get("folders");
 try {
-  localStorage.setItem("kyus.theme", scene === "light" ? "light" : "dark");
-  localStorage.removeItem("kyus.sidebarWidth");
-  localStorage.removeItem("kyus.infoDocked");
+  localStorage.removeItem("project_alpha.sidebarWidth");
+  localStorage.removeItem("project_alpha.infoDocked");
 } catch {
   // Storage may be off; the defaults are fine.
 }
 
-const { settings, applyVisualSettings } = await import("../src/lib/settings.svelte");
+const { settings } = await import("../src/lib/settings.svelte");
 if (glassParam === "realistic" || glassParam === "natural" || glassParam === "soft") {
   settings.glassTier = glassParam;
   settings.highQuality = true;
@@ -581,7 +582,8 @@ if (foldersParam === "side" || foldersParam === "top") {
 if (!settings.groqApiKey) {
   settings.groqApiKey = "gsk_demo_preview";
 }
-applyVisualSettings();
+const { chooseTheme } = await import("../src/lib/theme");
+chooseTheme(scene === "light" ? "light" : "dark");
 
 await import("../src/main");
 

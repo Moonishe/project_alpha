@@ -50,7 +50,10 @@ struct PendingLink {
 }
 
 fn is_p2p_envelope(text: &str) -> bool {
-    text.starts_with("kyus-p2p:key:v1:")
+    text.starts_with("project_alpha-p2p:key:v1:")
+        || text.starts_with("project_alpha-ink:v1:")
+        || text.starts_with("project_alpha-capsule:v1:")
+        || text.starts_with("kyus-p2p:key:v1:")
         || text.starts_with("kyus-ink:v1:")
         || text.starts_with("kyus-capsule:v1:")
 }
@@ -1082,6 +1085,9 @@ mod tests {
     #[test]
     fn p2p_envelopes_bypass_markup_parsing() {
         for raw in [
+            "project_alpha-p2p:key:v1:AA__BB__CC--DD",
+            "project_alpha-ink:v1:iv__part.ct__with__double__underscores",
+            "project_alpha-capsule:v1:1800000000:iv__1.ct__2__3",
             "kyus-p2p:key:v1:AA__BB__CC--DD",
             "kyus-ink:v1:iv__part.ct__with__double__underscores",
             "kyus-capsule:v1:1800000000:iv__1.ct__2__3",

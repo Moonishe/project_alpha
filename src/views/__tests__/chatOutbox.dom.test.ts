@@ -33,6 +33,10 @@ it("restores a queued message when the chat remounts and can cancel it", async (
   await settle();
   const status = within(restarted.target).getByRole("region", { name: "Очередь отправки" });
   const view = within(status);
+  const disclosure = status.querySelector("details");
+  expect(disclosure?.open).toBe(false);
+  await fireEvent.click(view.getByText("В очереди: 1"));
+  expect(disclosure?.open).toBe(true);
   expect(view.getByText(queued.label)).toBeTruthy();
   expect(view.getByText("Ожидает отправки")).toBeTruthy();
   await fireEvent.click(view.getByRole("button", { name: "Отменить отправку" }));

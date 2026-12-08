@@ -34,7 +34,7 @@ function renderForum() {
 }
 
 it("keeps the General topic, another topic, and the whole group's drafts separate", async () => {
-  localStorage.removeItem("kyus.drafts");
+  localStorage.removeItem("project_alpha.drafts");
   stubCommand("forum_topics", { topics: [topic(1, "Общая"), topic(21, "Задачи")], deletedIds: [], next: null });
   stubCommand("forum_topic_history", { messages: [makeMessage(52, { peerId })], nextBeforeId: null });
 

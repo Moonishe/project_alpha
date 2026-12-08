@@ -15,9 +15,9 @@ describe("chatOrder", () => {
   });
 
   it("builds slot- and folder-scoped storage keys", () => {
-    expect(chatOrderKey(undefined, 0)).toBe("kyus.chatOrder:default:0");
-    expect(chatOrderKey("", 5)).toBe("kyus.chatOrder:default:5");
-    expect(chatOrderKey("acc1", 12)).toBe("kyus.chatOrder:acc1:12");
+    expect(chatOrderKey(undefined, 0)).toBe("project_alpha.chatOrder:default:0");
+    expect(chatOrderKey("", 5)).toBe("project_alpha.chatOrder:default:5");
+    expect(chatOrderKey("acc1", 12)).toBe("project_alpha.chatOrder:acc1:12");
   });
 
   it("saves, loads, and clears order independently per slot and folder", () => {

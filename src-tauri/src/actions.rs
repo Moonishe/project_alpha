@@ -666,6 +666,7 @@ pub async fn set_typing(tg: &Telegram, slot: Option<&str>, peer_id: i64, topic_i
         action: tl::enums::SendMessageAction::SendMessageTypingAction,
     };
     handles.client.invoke(&request).await?;
+    schedule_send_offline(tg, &handles);
     Ok(())
 }
 
@@ -687,7 +688,15 @@ pub async fn toggle_ghost_typing_exception(
 }
 
 /// Sets the user's reaction to `emoji`, or removes it when `emoji` is empty.
-pub async fn react(tg: &Telegram, slot: Option<&str>, peer_id: i64, message_id: i32, emoji: &str) -> Result<(), UiError> {
+pub async fn react(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+    emoji: &str,
+    topic_id: Option<i32>,
+) -> Result<(), UiError> {
+    crate::forum::validate_optional_topic(peer_id, topic_id)?;
     let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     // Telegram names its reactions without the "emoji presentation" mark
@@ -706,6 +715,9 @@ pub async fn react(tg: &Telegram, slot: Option<&str>, peer_id: i64, message_id: 
         None => InputReactions::emoticon(emoji),
     };
     handles.client.send_reactions(peer, message_id, reactions).await?;
+    // Ghost Read-on-Interact for reactions (opt-in `ghost_read_on_react`),
+    // scoped to `topic_id` when reacting inside a forum topic.
+    crate::chats::maybe_mark_read_after_react(tg, &handles, peer_id, topic_id).await;
     // A reaction may reveal online too; the packet is best-effort and
     // coalesced per account, so covering it costs at most one extra RPC.
     if tg.settings.privacy_for(&handles.slot).ghost_online {
@@ -1197,6 +1209,7 @@ pub async fn forward(
     ids: &[i32],
     to_peer_id: i64,
     drop_author: bool,
+    drop_caption: bool,
     topic_id: Option<i32>,
 ) -> Result<ForwardResult, UiError> {
     crate::forum::validate_optional_topic(to_peer_id, topic_id)?;
@@ -1205,12 +1218,14 @@ pub async fn forward(
     let destination = resolve_peer(&handles, to_peer_id).await?;
     let source_ids = ids.to_vec();
     let random_ids = generate_random_ids(ids.len());
+    // Telegram requires `drop_author` whenever `drop_media_captions` is set.
+    let effective_drop_author = drop_author || drop_caption;
     let request = tl::functions::messages::ForwardMessages {
         silent: false,
         background: false,
         with_my_score: false,
-        drop_author,
-        drop_media_captions: false,
+        drop_author: effective_drop_author,
+        drop_media_captions: drop_caption,
         noforwards: false,
         allow_paid_floodskip: false,
         from_ephemeral: false,
@@ -1234,7 +1249,17 @@ pub async fn forward(
         // Telegram refuses the forward from a channel that forbids saving its
         // content; a member can still read it, so copy-and-resend instead.
         Err(err) if forwards_restricted(&err) => {
-            return copy_resend(tg, &handles, source, ids, to_peer_id, destination, topic_id).await;
+            return copy_resend(
+                tg,
+                &handles,
+                source,
+                ids,
+                to_peer_id,
+                destination,
+                topic_id,
+                drop_caption,
+            )
+            .await;
         }
         Err(err) => return Err(err.into()),
     };
@@ -1254,6 +1279,7 @@ pub async fn forward(
         to_peer_id,
         topic_id,
         rows.last().map(|r| r.id),
+        false,
     )
     .await;
     Ok(ForwardResult {
@@ -1333,6 +1359,7 @@ pub async fn cross_account_forward(
             ids,
             to_peer_id,
             drop_author,
+            false,
             topic_id,
         )
         .await;
@@ -1363,6 +1390,7 @@ pub async fn cross_account_forward(
             allow_ttl,
             topic_id,
             disable_link_previews,
+            false,
         )
         .await
         {
@@ -1395,6 +1423,7 @@ pub async fn cross_account_forward(
         to_peer_id,
         topic_id,
         rows.last().map(|r| r.id),
+        false,
     )
     .await;
     Ok(ForwardResult {
@@ -1546,6 +1575,37 @@ pub async fn send_video_as_round(
 
     // Strip Windows extended verbatim prefix for ffmpeg `file:` URI compatibility.
     let clean_src = src_str.strip_prefix("\\\\?\\").unwrap_or(&src_str).to_owned();
+fn resolve_safe_ffmpeg_path() -> Result<std::path::PathBuf, UiError> {
+    let bin_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let cwd_canon = std::env::current_dir()
+        .ok()
+        .and_then(|d| std::fs::canonicalize(d).ok());
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Err(UiError::new("FFMPEG_NOT_FOUND", "ffmpeg не найден в PATH"));
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        if dir.to_str().is_some_and(|s| reject_unc_path(s).is_err()) {
+            continue;
+        }
+        if let (Some(cwd), Ok(dir_c)) = (cwd_canon.as_ref(), std::fs::canonicalize(&dir)) {
+            if &dir_c == cwd {
+                continue;
+            }
+        }
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(UiError::new(
+        "FFMPEG_NOT_FOUND",
+        "ffmpeg не найден в доверенных системных каталогах PATH",
+    ))
+}
+
     let ffmpeg_input = format!("file:{clean_src}");
 
     let guard = tauri::async_runtime::spawn_blocking(move || {
@@ -1561,7 +1621,8 @@ pub async fn send_video_as_round(
             .ok_or_else(|| UiError::new("FFMPEG_FAILED", "неподдерживаемый видеоконтейнер"))?;
         let guard = RoundVideoTemp::create()?;
 
-        let mut cmd = Command::new("ffmpeg");
+        let ffmpeg_bin = resolve_safe_ffmpeg_path()?;
+        let mut cmd = Command::new(ffmpeg_bin);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1728,8 +1789,277 @@ pub async fn send_video_as_round(
     )
     .await;
     cache_sent_rows(&handles, std::slice::from_ref(&row));
-    crate::chats::maybe_mark_read_after_send(tg, &handles, peer_id, topic_id, Some(row.id)).await;
+    crate::chats::maybe_mark_read_after_send(
+        tg,
+        &handles,
+        peer_id,
+        topic_id,
+        Some(row.id),
+        reply_to.is_some(),
+    )
+    .await;
     Ok(row)
+}
+
+/// Re-sends selected messages into the same chat as fresh authorless copies.
+/// Strictly refuses `noforwards` / export-protected messages or chats.
+pub async fn repeat_as_copy(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    ids: &[i32],
+    topic_id: Option<i32>,
+) -> Result<ForwardResult, UiError> {
+    if ids.is_empty() || ids.len() > 100 {
+        return Err(UiError::new(
+            "BAD_REQUEST",
+            "Select between 1 and 100 messages to copy",
+        ));
+    }
+    crate::forum::validate_optional_topic(peer_id, topic_id)?;
+    let handles = handles_for_action(tg, slot).await?;
+    for &msg_id in ids {
+        chats::check_cached_export_denial(&handles.db, peer_id, msg_id)?;
+    }
+    let peer = resolve_peer(&handles, peer_id).await?;
+    // Fail closed against Layer 233 DM and min-channel export protection.
+    match chats::live_peer_export_protection(&handles, peer).await? {
+        Some(false) => {}
+        Some(true) => {
+            return Err(UiError::new(
+                "MEDIA_PROTECTED",
+                "Protected chats do not allow repeating messages as a copy",
+            ));
+        }
+        None => {
+            return Err(UiError::new(
+                "MEDIA_PROTECTION_UNKNOWN",
+                "Could not verify chat export protection policy",
+            ));
+        }
+    }
+    let fetched = handles.client.get_messages_by_id(peer, ids).await?;
+    for msg in fetched.into_iter().flatten() {
+        if chats::raw_message_export_protection(&msg.raw) != Some(false) {
+            return Err(UiError::new(
+                "MEDIA_PROTECTED",
+                "Protected messages cannot be repeated as a copy",
+            ));
+        }
+    }
+    copy_resend(tg, &handles, peer, ids, peer_id, peer, topic_id, false).await
+}
+
+/// Synced Telegram cloud draft entry.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudDraft {
+    pub peer_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<i32>,
+    pub text: String,
+    pub date: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<i32>,
+    pub no_webpage: bool,
+}
+
+/// Saves (or clears, when `text` is empty) a Telegram cloud draft via Layer 233
+/// `messages.saveDraft`, honoring `ghost_online` via `schedule_send_offline`.
+pub async fn save_cloud_draft(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    topic_id: Option<i32>,
+    text: &str,
+    reply_to_id: Option<i32>,
+    no_webpage: bool,
+) -> Result<(), UiError> {
+    crate::forum::validate_optional_topic(peer_id, topic_id)?;
+    let handles = handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let trimmed = text.trim();
+    let (message, entities) = if trimmed.is_empty() {
+        (String::new(), None)
+    } else {
+        let (plain, parsed) = crate::markup::parse(text);
+        let entities = (!parsed.is_empty()).then_some(parsed);
+        (plain, entities)
+    };
+    let reply_to = crate::forum::topic_reply_to(topic_id, reply_to_id);
+    crate::download::timed(
+        "save cloud draft",
+        crate::download::METADATA_TIMEOUT,
+        async {
+            handles
+                .client
+                .invoke(&tl::functions::messages::SaveDraft {
+                    no_webpage,
+                    invert_media: false,
+                    reply_to,
+                    peer: (&peer).into(),
+                    message,
+                    entities,
+                    media: None,
+                    effect: None,
+                    suggested_post: None,
+                    rich_message: None,
+                })
+                .await
+                .map_err(UiError::from)
+        },
+    )
+    .await?;
+    schedule_send_offline(tg, &handles);
+    Ok(())
+}
+
+/// Fetches all non-empty server cloud drafts across dialogs via `messages.getAllDrafts`.
+pub async fn get_cloud_drafts(
+    tg: &Telegram,
+    slot: Option<&str>,
+) -> Result<Vec<CloudDraft>, UiError> {
+    let handles = handles_for_action(tg, slot).await?;
+    let response = crate::download::timed(
+        "get cloud drafts",
+        crate::download::METADATA_TIMEOUT,
+        async {
+            handles
+                .client
+                .invoke(&tl::functions::messages::GetAllDrafts {})
+                .await
+                .map_err(UiError::from)
+        },
+    )
+    .await?;
+    let mut drafts = Vec::new();
+    for upd in vote_response_updates(response) {
+        if let tl::enums::Update::DraftMessage(dm) = upd {
+            if dm.saved_peer_id.is_some() {
+                continue;
+            }
+            if let tl::enums::DraftMessage::Message(d) = dm.draft {
+                if d.message.trim().is_empty() {
+                    continue;
+                }
+                let reply_to_id = match d.reply_to {
+                    Some(tl::enums::InputReplyTo::Message(r))
+                        if dm.top_msg_id != Some(r.reply_to_msg_id) =>
+                    {
+                        Some(r.reply_to_msg_id)
+                    }
+                    _ => None,
+                };
+                drafts.push(CloudDraft {
+                    peer_id: chats::dialog_id(grammers_session::types::PeerId::from(dm.peer)),
+                    topic_id: dm.top_msg_id,
+                    text: d.message,
+                    date: d.date,
+                    reply_to_id,
+                    no_webpage: d.no_webpage,
+                });
+            }
+        }
+    }
+    Ok(drafts)
+}
+
+/// Similar public channel returned by `channels.getChannelRecommendations`.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecommendedChannel {
+    pub id: i64,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub photo_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub participants_count: Option<i32>,
+}
+
+/// Lists Telegram-recommended channels similar to `peer_id` (or general ones when `None`).
+pub async fn channel_recommendations(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: Option<i64>,
+) -> Result<Vec<RecommendedChannel>, UiError> {
+    let handles = handles_for_action(tg, slot).await?;
+    let channel = match peer_id {
+        Some(id) => {
+            let peer = resolve_peer(&handles, id).await?;
+            match tl::enums::InputPeer::from(&peer) {
+                tl::enums::InputPeer::Channel(ch) => Some(tl::enums::InputChannel::Channel(
+                    tl::types::InputChannel {
+                        channel_id: ch.channel_id,
+                        access_hash: ch.access_hash,
+                    },
+                )),
+                _ => {
+                    return Err(UiError::new(
+                        "BAD_REQUEST",
+                        "Recommendations require a channel peer",
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
+    let response = crate::download::timed(
+        "channel recommendations",
+        crate::download::METADATA_TIMEOUT,
+        async {
+            handles
+                .client
+                .invoke(&tl::functions::channels::GetChannelRecommendations { channel })
+                .await
+                .map_err(UiError::from)
+        },
+    )
+    .await?;
+    let chats_vec = match response {
+        tl::enums::messages::Chats::Chats(c) => c.chats,
+        tl::enums::messages::Chats::Slice(c) => c.chats,
+    };
+    let peer_infos: Vec<grammers_session::types::PeerInfo> = chats_vec
+        .iter()
+        .cloned()
+        .map(grammers_session::types::PeerInfo::from)
+        .collect();
+    if !peer_infos.is_empty() {
+        let _ = grammers_session::Session::cache_peers(handles.session.as_ref(), peer_infos).await;
+    }
+    let mut out = Vec::new();
+    for chat in chats_vec {
+        if let tl::enums::Chat::Channel(ch) = chat {
+            let Some(pid) = grammers_session::types::PeerId::channel(ch.id) else {
+                continue;
+            };
+            let photo_id = match ch.photo {
+                tl::enums::ChatPhoto::Photo(p) => Some(p.photo_id.to_string()),
+                _ => None,
+            };
+            let username = ch
+                .username
+                .filter(|u| !u.is_empty())
+                .or_else(|| {
+                    ch.usernames.as_ref().and_then(|list| {
+                        list.iter().find_map(|item| {
+                            let tl::enums::Username::Username(u) = item;
+                            u.active.then(|| u.username.clone())
+                        })
+                    })
+                });
+            out.push(RecommendedChannel {
+                id: chats::dialog_id(pid),
+                title: ch.title,
+                username,
+                photo_id,
+                participants_count: ch.participants_count,
+            });
+        }
+    }
+    Ok(out)
 }
 
 async fn copy_resend(
@@ -1740,6 +2070,7 @@ async fn copy_resend(
     to_peer_id: i64,
     destination: PeerRef,
     topic_id: Option<i32>,
+    drop_caption: bool,
 ) -> Result<ForwardResult, UiError> {
     let allow_ttl = tg.settings.privacy_for(&handles.slot).save_ttl;
     let disable_link_previews = tg.settings.get().disable_link_previews;
@@ -1764,6 +2095,7 @@ async fn copy_resend(
             allow_ttl,
             topic_id,
             disable_link_previews,
+            drop_caption,
         )
         .await {
             Ok(CopyPlan::Row(row)) => {
@@ -1799,6 +2131,7 @@ async fn copy_resend(
         to_peer_id,
         topic_id,
         rows.last().map(|r| r.id),
+        false,
     )
     .await;
     Ok(ForwardResult {
@@ -1819,6 +2152,7 @@ async fn copy_resend_one(
     allow_ttl: bool,
     topic_id: Option<i32>,
     disable_link_previews: bool,
+    drop_caption: bool,
 ) -> Result<CopyPlan, UiError> {
     let tl::enums::Message::Message(raw) = &message.raw else {
         // MessageEmpty / MessageService (pins, joins, calls) are not content.
@@ -1927,15 +2261,20 @@ async fn copy_resend_one(
             ..
         } => raw_uploaded_document(uploaded, mime, attributes, spoiler),
     };
+    let (cap_text, cap_entities) = if drop_caption {
+        (String::new(), Vec::new())
+    } else {
+        (text, entities)
+    };
     let random_id = generate_random_ids(1)[0];
-    let mut request = send_media_request(&destination, raw_media, &text, &entities, random_id);
+    let mut request = send_media_request(&destination, raw_media, &cap_text, &cap_entities, random_id);
     request.reply_to = crate::forum::topic_reply_to(topic_id, None);
     let response = to_handles.client.invoke(&request).await.map_err(UiError::from)?;
     let (image_w, image_h) = info
         .image
         .as_ref()
         .map_or((0, 0), |image| (image.width, image.height));
-    let mut pending = accepted_pending_row(to_peer_id, random_id, text.clone(), None);
+    let mut pending = accepted_pending_row(to_peer_id, random_id, cap_text.clone(), None);
     pending.kind = kind.to_owned();
     pending.image_w = image_w;
     pending.image_h = image_h;
@@ -1943,10 +2282,10 @@ async fn copy_resend_one(
     pending.file_size = info.file_size;
     pending.playable = info.file_ext.is_some();
     pending.duration = info.duration;
-    pending.entities = chats::entities(&entities);
+    pending.entities = chats::entities(&cap_entities);
     let input = grammers_client::message::InputMessage::new()
-        .text(text.clone())
-        .fmt_entities(entities.clone());
+        .text(cap_text)
+        .fmt_entities(cap_entities);
     let row = resolve_single_message(
         to_handles, destination, to_peer_id, random_id, response, input, pending,
     )
@@ -2038,7 +2377,7 @@ impl RoundVideoTemp {
         }
         loop {
             let token = generate_random_ids(1)[0].unsigned_abs();
-            let dir = std::env::temp_dir().join(format!("kyus-round-{token}"));
+            let dir = std::env::temp_dir().join(format!("project_alpha-round-{token}"));
             match builder.create(&dir) {
                 Ok(()) => return Ok(Self(dir.join("video_note.mp4"))),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -2075,7 +2414,7 @@ fn round_video_demuxer(header: &[u8; 12]) -> Option<&'static str> {
 /// A unique temp path for one downloaded copy.
 fn copy_temp_path(id: i64, ext: &str) -> std::path::PathBuf {
     let token = generate_random_ids(1)[0].unsigned_abs();
-    std::env::temp_dir().join(format!("kyus-copy-{id}-{token}.{ext}"))
+    std::env::temp_dir().join(format!("project_alpha-copy-{id}-{token}.{ext}"))
 }
 
 /// `messages.sendMedia` carrying the copied caption and its exact entities.
@@ -2414,7 +2753,15 @@ pub async fn send_poll(
     let input = grammers_client::message::InputMessage::new().reply_to(reply_to);
     let row = resolve_single_message(&handles, peer, peer_id, random_id, response, input, pending).await;
     cache_sent_rows(&handles, std::slice::from_ref(&row));
-    crate::chats::maybe_mark_read_after_send(tg, &handles, peer_id, topic_id, Some(row.id)).await;
+    crate::chats::maybe_mark_read_after_send(
+        tg,
+        &handles,
+        peer_id,
+        topic_id,
+        Some(row.id),
+        reply_to.is_some(),
+    )
+    .await;
     Ok(row)
 }
 
@@ -2724,6 +3071,7 @@ async fn send_file_inner(
             file.peer_id,
             file.topic_id,
             Some(row.id),
+            file.reply_to.is_some(),
         )
         .await;
     }
@@ -3007,7 +3355,7 @@ pub fn staging_path(slot: &str, token: &str) -> Result<std::path::PathBuf, UiErr
         return Err(UiError::new("BAD_REQUEST", "invalid upload staging key"));
     }
     use std::fmt::Write as _;
-    let mut name = String::from("kyus-upload-");
+    let mut name = String::from("project_alpha-upload-");
     for key in [slot, token] {
         for byte in key.bytes() {
             write!(name, "{byte:02x}").unwrap();
@@ -3102,9 +3450,10 @@ pub fn prune_staging() {
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let staging = name.starts_with("kyus-upload-") && name.ends_with(".part");
+        let staging = (name.starts_with("project_alpha-upload-") || name.starts_with("kyus-upload-"))
+            && name.ends_with(".part");
         // Copy-resend also stages a full media file in the temp dir.
-        let copy = name.starts_with("kyus-copy-");
+        let copy = name.starts_with("project_alpha-copy-") || name.starts_with("kyus-copy-");
         if !staging && !copy {
             continue;
         }
@@ -3615,6 +3964,7 @@ async fn send_uploaded_album(
         peer_id,
         topic_id,
         rows.last().map(|r| r.id),
+        reply_to.is_some(),
     )
     .await;
     Ok(rows)
@@ -3740,7 +4090,15 @@ pub(crate) async fn send_voice_with_replay(
     )
     .await;
     cache_sent_rows(&handles, std::slice::from_ref(&row));
-    crate::chats::maybe_mark_read_after_send(tg, &handles, peer_id, topic_id, Some(row.id)).await;
+    crate::chats::maybe_mark_read_after_send(
+        tg,
+        &handles,
+        peer_id,
+        topic_id,
+        Some(row.id),
+        reply_to.is_some(),
+    )
+    .await;
     Ok(row)
 }
 
@@ -4115,30 +4473,71 @@ pub struct FoundMessage {
     pub peer: chats::PeerSummary,
 }
 
-/// Messages in all chats containing `query`, newest first.
+fn classify_search_global_filter(
+    filter: Option<&str>,
+) -> (tl::enums::MessagesFilter, Option<&'static str>, bool) {
+    let filter_key = filter.unwrap_or("all").trim().to_ascii_lowercase();
+    match filter_key.as_str() {
+        "photos" => (tl::enums::MessagesFilter::InputMessagesFilterPhotos, None, true),
+        "video" => (tl::enums::MessagesFilter::InputMessagesFilterVideo, None, true),
+        "files" => (tl::enums::MessagesFilter::InputMessagesFilterDocument, None, true),
+        "links" => (tl::enums::MessagesFilter::InputMessagesFilterUrl, None, true),
+        "voice" => (tl::enums::MessagesFilter::InputMessagesFilterRoundVoice, None, true),
+        "music" => (tl::enums::MessagesFilter::InputMessagesFilterMusic, None, true),
+        // shortcut: grammers-client 0.12 `GlobalSearchIter` does not expose `broadcasts_only` /
+        // `groups_only` / `users_only` flags and `Message::from_raw` is crate-private; upgrade
+        // to raw server-side flags when upgrading grammers-client past 0.12.
+        "channels" => (tl::enums::MessagesFilter::InputMessagesFilterEmpty, Some("channel"), false),
+        "groups" => (tl::enums::MessagesFilter::InputMessagesFilterEmpty, Some("group"), false),
+        "users" => (tl::enums::MessagesFilter::InputMessagesFilterEmpty, Some("user"), false),
+        _ => (tl::enums::MessagesFilter::InputMessagesFilterEmpty, None, false),
+    }
+}
+
+/// Messages in all chats containing `query`, newest first, with optional scope/media filter.
 pub async fn search_global(
     tg: &Telegram,
     slot: Option<&str>,
     query: &str,
     limit: usize,
+    filter: Option<&str>,
 ) -> Result<Vec<FoundMessage>, UiError> {
     let query = query.trim();
-    if query.chars().count() < 2 {
+    let (tl_filter, peer_kind_filter, allow_empty_query) = classify_search_global_filter(filter);
+    if !allow_empty_query && query.chars().count() < 2 {
         return Ok(Vec::new());
     }
+    let clamped_limit = limit.clamp(1, 100);
+    let fetch_limit = if peer_kind_filter.is_some() {
+        clamped_limit.saturating_mul(4).min(100)
+    } else {
+        clamped_limit
+    };
     let handles = handles_for_action(tg, slot).await?;
     let mut iter = handles
         .client
         .search_all_messages()
         .query(query)
-        .limit(limit.clamp(1, 100));
+        .filter(tl_filter)
+        .limit(fetch_limit);
     let mut found = Vec::new();
     while let Some(message) = iter.next().await? {
         let peer_id = chats::dialog_id(message.peer_id());
+        let peer = chats::peer_summary(message.peer());
+        if let Some(expected) = peer_kind_filter {
+            let matches_kind = peer.kind == expected
+                || (expected == "user" && peer.kind == "saved");
+            if !matches_kind {
+                continue;
+            }
+        }
         found.push(FoundMessage {
             message: chats::message_row(&message, peer_id),
-            peer: chats::peer_summary(message.peer()),
+            peer,
         });
+        if found.len() >= clamped_limit {
+            break;
+        }
     }
     Ok(found)
 }
@@ -4533,7 +4932,7 @@ mod tests {
 
     #[test]
     fn discard_uploads_removes_metadata_only_for_the_requested_slot() {
-        let dir = std::env::temp_dir().join(format!("kyus-upload-discard-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-upload-discard-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         let now = std::time::Instant::now();
@@ -4559,7 +4958,7 @@ mod tests {
 
     #[test]
     fn album_job_states_control_upload_cleanup() {
-        let dir = std::env::temp_dir().join(format!("kyus-album-job-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-album-job-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
@@ -4912,11 +5311,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn forward_clear_and_edit_honor_the_explicit_slot() {
-        let dir = std::env::temp_dir().join(format!("kyus-action-slot-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-action-slot-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
-        let forward_err = forward(&tg, Some("../x"), 1, &[1], 2, false, None)
+        let forward_err = forward(&tg, Some("../x"), 1, &[1], 2, false, false, None)
             .await
             .expect_err("forward must use handles_for for an explicit slot");
         assert_eq!(forward_err.code, "SLOT_INVALID");
@@ -4938,7 +5337,7 @@ mod tests {
     /// exactly like forward/clear/edit above.
     #[tokio::test(flavor = "multi_thread")]
     async fn dialog_and_message_actions_honor_the_explicit_slot() {
-        let dir = std::env::temp_dir().join(format!("kyus-action-slot2-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-action-slot2-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
@@ -4951,7 +5350,7 @@ mod tests {
         assert_eq!(archive_err.code, "SLOT_INVALID");
         let typing_err = set_typing(&tg, Some(bad), 1, None).await.expect_err("set_typing must validate the slot");
         assert_eq!(typing_err.code, "SLOT_INVALID");
-        let react_err = react(&tg, Some(bad), 1, 1, "👍").await.expect_err("react must validate the slot");
+        let react_err = react(&tg, Some(bad), 1, 1, "👍", None).await.expect_err("react must validate the slot");
         assert_eq!(react_err.code, "SLOT_INVALID");
         let delete_err = delete_messages(&tg, Some(bad), 1, &[1], false, None).await.expect_err("delete_messages must validate the slot");
         assert_eq!(delete_err.code, "SLOT_INVALID");
@@ -4964,7 +5363,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn edit_rejects_markup_whose_plain_text_is_empty() {
-        let dir = std::env::temp_dir().join(format!("kyus-edit-empty-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-edit-empty-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         // M-1 keeps an empty marker pair ("****") literal, so the delimiters
@@ -4979,7 +5378,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn edit_checks_the_utf16_length_of_plain_text() {
-        let dir = std::env::temp_dir().join(format!("kyus-edit-length-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-edit-length-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         let too_long = "😀".repeat(2049);
@@ -4993,7 +5392,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn file_caption_length_counts_plain_text_not_markup() {
-        let dir = std::env::temp_dir().join(format!("kyus-caption-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-caption-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         let file = OutgoingFile {
@@ -5023,7 +5422,7 @@ mod tests {
     async fn send_voice_rejects_empty_bytes() {
         // A never-connected Telegram fails `handles()` with NOT_AUTHORIZED,
         // so reaching VOICE_EMPTY first proves the check precedes the dial.
-        let dir = std::env::temp_dir().join(format!("kyus-voice-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-voice-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         let err = send_voice(&tg, "0", 1, None, &[], None)
@@ -5040,7 +5439,7 @@ mod tests {
     /// so this seam proves the ordering without a live Telegram connection.
     #[tokio::test(flavor = "multi_thread")]
     async fn send_voice_checks_out_slot_before_transcode() {
-        let dir = std::env::temp_dir().join(format!("kyus-voice-slot-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-voice-slot-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         let err = send_voice(&tg, "missing", 1, None, b"not an opus recording", None)
@@ -5245,7 +5644,7 @@ mod tests {
             .unwrap()
             .to_str()
             .unwrap()
-            .starts_with("kyus-upload-"));
+            .starts_with("project_alpha-upload-"));
     }
 
     #[test]
@@ -5303,7 +5702,7 @@ mod tests {
 
     #[test]
     fn read_part_at_reads_exact_multi_part_slices() {
-        let dir = std::env::temp_dir().join(format!("kyus-read-part-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-read-part-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("blob.bin");
@@ -5538,5 +5937,29 @@ mod tests {
 
         assert!(!super::has_cross_chat_non_channel_id(&conn, 100, &[42, 777]).unwrap());
         assert!(super::has_cross_chat_non_channel_id(&conn, 100, &[42, 99]).unwrap());
+    }
+
+    #[test]
+    fn classify_search_global_filter_maps_media_and_peer_scopes() {
+        use grammers_client::tl;
+        let (f, kind, allow_empty) = super::classify_search_global_filter(Some("PHOTOS"));
+        assert!(matches!(f, tl::enums::MessagesFilter::InputMessagesFilterPhotos));
+        assert_eq!(kind, None);
+        assert!(allow_empty);
+
+        let (f, kind, allow_empty) = super::classify_search_global_filter(Some("voice"));
+        assert!(matches!(f, tl::enums::MessagesFilter::InputMessagesFilterRoundVoice));
+        assert_eq!(kind, None);
+        assert!(allow_empty);
+
+        let (f, kind, allow_empty) = super::classify_search_global_filter(Some("channels"));
+        assert!(matches!(f, tl::enums::MessagesFilter::InputMessagesFilterEmpty));
+        assert_eq!(kind, Some("channel"));
+        assert!(!allow_empty);
+
+        let (f, kind, allow_empty) = super::classify_search_global_filter(Some("unknown"));
+        assert!(matches!(f, tl::enums::MessagesFilter::InputMessagesFilterEmpty));
+        assert_eq!(kind, None);
+        assert!(!allow_empty);
     }
 }

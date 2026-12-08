@@ -9,6 +9,7 @@
 //! SQLite releases its clean cache pages, and Windows is asked to trim the
 //! Rust process's own working set — cold pages fault back in on access.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -19,16 +20,62 @@ use tauri::{Emitter, Manager, Runtime, Window};
 static LOW: AtomicBool = AtomicBool::new(false);
 static BLUR_LOW: AtomicBool = AtomicBool::new(false);
 static FOCUS_GENERATION: AtomicU64 = AtomicU64::new(0);
+static BLUR_TIMER: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = Mutex::new(None);
 const BLUR_IDLE_TRIM_DELAY: Duration = Duration::from_secs(25);
 
 fn should_apply_blur_trim(expected_gen: u64, current_gen: u64, minimized: bool) -> bool {
     expected_gen == current_gen && !minimized
 }
 
+fn should_schedule_blur_on_restore(minimized: bool, focused: bool) -> bool {
+    !minimized && !focused
+}
+
+fn cancel_pending_blur_timer() {
+    if let Ok(mut slot) = BLUR_TIMER.lock() {
+        if let Some(handle) = slot.take() {
+            handle.abort();
+        }
+    }
+}
+
 fn advance_focus_generation() -> u64 {
+    cancel_pending_blur_timer();
     FOCUS_GENERATION
         .fetch_add(1, Ordering::SeqCst)
         .wrapping_add(1)
+}
+
+fn schedule_blur_trim<R: Runtime>(app: tauri::AppHandle<R>, label: String, generation: u64) {
+    let task = tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(BLUR_IDLE_TRIM_DELAY).await;
+        let main_app = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !should_apply_blur_trim(
+                generation,
+                FOCUS_GENERATION.load(Ordering::SeqCst),
+                LOW.load(Ordering::SeqCst),
+            ) || BLUR_LOW.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            let Some(webview) = main_app.get_webview_window(&label) else {
+                return;
+            };
+            if webview.is_focused().unwrap_or(true) || webview.is_minimized().unwrap_or(true) {
+                return;
+            }
+            BLUR_LOW.store(true, Ordering::SeqCst);
+            let _ = webview.emit("project_alpha:bg-idle", true);
+            set_low_memory(&webview, true);
+            shrink_sqlite_caches(&main_app);
+        });
+    });
+    if let Ok(mut slot) = BLUR_TIMER.lock() {
+        if let Some(prev) = slot.replace(task) {
+            prev.abort();
+        }
+    }
 }
 
 /// A destroyed window takes its WebView with it, and the next one starts at the
@@ -55,11 +102,11 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
     if LOW.swap(minimized, Ordering::SeqCst) == minimized {
         return;
     }
-    advance_focus_generation();
+    let generation = advance_focus_generation();
     if BLUR_LOW.swap(false, Ordering::SeqCst) {
-        let _ = window.emit("kyus:bg-idle", false);
+        let _ = window.emit("project_alpha:bg-idle", false);
     }
-    let _ = window.emit("kyus:eco", minimized);
+    let _ = window.emit("project_alpha:eco", minimized);
     if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
         set_low_memory(&webview, minimized);
     }
@@ -67,6 +114,13 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
         // RAM wave 1: nobody is looking — release SQLite's clean cache pages on
         // every account database, then trim the host working set.
         shrink_sqlite_caches(window.app_handle());
+    } else if should_schedule_blur_on_restore(minimized, window.is_focused().unwrap_or(true)) {
+        // Restoring without focus leaves WebView2 at NORMAL; re-arm the idle trim timer.
+        schedule_blur_trim(
+            window.app_handle().clone(),
+            window.label().to_owned(),
+            generation,
+        );
     }
 }
 
@@ -77,7 +131,7 @@ pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
     let generation = advance_focus_generation();
     if focused {
         if BLUR_LOW.swap(false, Ordering::SeqCst) {
-            let _ = window.emit("kyus:bg-idle", false);
+            let _ = window.emit("project_alpha:bg-idle", false);
             if !LOW.load(Ordering::SeqCst) {
                 if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
                     set_low_memory(&webview, false);
@@ -89,28 +143,11 @@ pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
     if LOW.load(Ordering::SeqCst) {
         return;
     }
-    let app = window.app_handle().clone();
-    let label = window.label().to_owned();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(BLUR_IDLE_TRIM_DELAY).await;
-        let main_app = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if !should_apply_blur_trim(
-                generation,
-                FOCUS_GENERATION.load(Ordering::SeqCst),
-                LOW.load(Ordering::SeqCst),
-            ) || BLUR_LOW.load(Ordering::SeqCst)
-            {
-                return;
-            }
-            if let Some(webview) = main_app.get_webview_window(&label) {
-                BLUR_LOW.store(true, Ordering::SeqCst);
-                let _ = webview.emit("kyus:bg-idle", true);
-                set_low_memory(&webview, true);
-                shrink_sqlite_caches(&main_app);
-            }
-        });
-    });
+    schedule_blur_trim(
+        window.app_handle().clone(),
+        window.label().to_owned(),
+        generation,
+    );
 }
 
 /// RAM wave 1: asks every live account database to release clean SQLite cache
@@ -182,6 +219,79 @@ fn set_low_memory<R: Runtime>(webview: &tauri::WebviewWindow<R>, low: bool) {
 #[cfg(not(windows))]
 fn set_low_memory<R: Runtime>(_webview: &tauri::WebviewWindow<R>, _low: bool) {}
 
+/// Origin allowlist for WebView2 microphone permission requests (voice notes /
+/// dictation). Replaces `--use-fake-ui-for-media-stream` with least-privilege
+/// origin + kind gating.
+pub(crate) fn is_allowed_mic_origin(uri: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return false;
+    };
+    match (parsed.scheme(), parsed.host_str(), parsed.port()) {
+        ("http" | "https", Some("tauri.localhost"), None) => true,
+        #[cfg(debug_assertions)]
+        ("http", Some("localhost"), Some(1420)) => true,
+        _ => false,
+    }
+}
+
+/// Attaches a fail-closed `ICoreWebView2::add_PermissionRequested` handler:
+/// allows ONLY `MICROPHONE` and user-initiated `CLIPBOARD_READ` (composer paste menu)
+/// from the app's own Tauri origin, and explicitly denies camera, geolocation,
+/// notifications, background clipboard reads, and foreign origins.
+#[cfg(windows)]
+pub fn attach_permission_guard<R: Runtime>(webview: &tauri::WebviewWindow<R>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+        COREWEBVIEW2_PERMISSION_STATE_DENY,
+    };
+    use webview2_com::PermissionRequestedEventHandler;
+
+    let _ = webview.with_webview(|platform| {
+        // SAFETY: invoked on the WebView2 UI thread by `with_webview`.
+        unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                return;
+            };
+            let handler = PermissionRequestedEventHandler::create(Box::new(
+                move |_sender, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                    let kind_ok = args.PermissionKind(&mut kind).is_ok();
+                    let mut raw_uri = windows_core::PWSTR::null();
+                    let uri = if args.Uri(&mut raw_uri).is_ok() {
+                        webview2_com::take_pwstr(raw_uri)
+                    } else {
+                        String::new()
+                    };
+                    let mut user_init = windows_core::BOOL(0);
+                    let is_user_initiated =
+                        args.IsUserInitiated(&mut user_init).is_ok() && user_init.0 != 0;
+                    let allow = kind_ok
+                        && is_allowed_mic_origin(&uri)
+                        && (kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
+                            || (kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
+                                && is_user_initiated));
+                    let state = if allow {
+                        COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                    } else {
+                        COREWEBVIEW2_PERMISSION_STATE_DENY
+                    };
+                    let _ = args.SetState(state);
+                    Ok(())
+                },
+            ));
+            let mut token: i64 = 0;
+            let _ = core.add_PermissionRequested(&handler, &mut token);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn attach_permission_guard<R: Runtime>(_webview: &tauri::WebviewWindow<R>) {}
+
 /// RAM wave 1: asks Windows to page out the Rust host process's cold pages
 /// while the window is minimized or closed to the tray. Both working-set
 /// limits at (SIZE_T)-1 is the standard "trim the working set to zero" hint;
@@ -227,6 +337,27 @@ mod blur_tests {
     fn generation_wrap_invalidates_stale_timer() {
         assert!(!should_apply_blur_trim(u64::MAX, 0, false));
         assert!(should_apply_blur_trim(0, 0, false));
+    }
+
+    #[test]
+    fn unfocused_restore_schedules_blur_trim_and_focused_restore_does_not() {
+        use super::should_schedule_blur_on_restore;
+        assert!(should_schedule_blur_on_restore(false, false));
+        assert!(!should_schedule_blur_on_restore(false, true));
+        assert!(!should_schedule_blur_on_restore(true, false));
+        assert!(!should_schedule_blur_on_restore(true, true));
+    }
+
+    #[test]
+    fn mic_origin_allowlist_is_strict() {
+        use super::is_allowed_mic_origin;
+        assert!(is_allowed_mic_origin("http://tauri.localhost/"));
+        assert!(is_allowed_mic_origin("https://tauri.localhost/chat"));
+        assert!(!is_allowed_mic_origin("http://tauri.localhost:8080/"));
+        assert!(!is_allowed_mic_origin("https://evil.tauri.localhost/"));
+        assert!(!is_allowed_mic_origin("https://example.com/"));
+        assert!(!is_allowed_mic_origin("file:///C:/test.html"));
+        assert!(!is_allowed_mic_origin(""));
     }
 }
 

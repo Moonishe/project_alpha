@@ -59,7 +59,7 @@
   }
 
   svg.spin {
-    animation: spin 0.9s linear infinite;
+    animation: spin calc(0.9s * var(--anim-speed-scale, 1)) linear infinite;
   }
 
   @keyframes spin {
@@ -93,6 +93,14 @@
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     text-shadow: 0 1px 2px rgb(0 0 0 / 28%);
+  }
+
+  :global(:root[data-reduced-motion="true"]) svg.spin {
+    animation: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .bar {
+    transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

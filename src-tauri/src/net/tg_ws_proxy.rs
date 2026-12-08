@@ -1,4 +1,4 @@
-//! Built-in TG-WS-Proxy adapted for kyus from `tg-ws-proxy-android` / Flowseal protocol.
+//! Built-in TG-WS-Proxy adapted for project_alpha from `tg-ws-proxy-android` / Flowseal protocol.
 //!
 //! Bridges `grammers` (running `Obfuscated<Intermediate>`) over a local SOCKS5 loopback into
 //! `wss://kws{dc}.web.telegram.org/apiws` (with DoH, SNI-fronting fallback, DC->IP overrides,
@@ -828,14 +828,33 @@ pub async fn handle_tunnel(
             );
             return;
         }
-        // Non-Telegram traffic or plain non-obfuscated transport: pass through directly.
+        // Non-Telegram traffic or plain non-obfuscated transport: only allow
+        // public IPs and bound the relay with stall/idle protection.
+        if !crate::net::doh::is_public_ip(target_addr.ip()) {
+            NetLog::global().record(
+                "ws",
+                "DIRECT",
+                &target_addr.to_string(),
+                None,
+                0,
+                false,
+                "blocked direct passthrough to non-public IP",
+            );
+            return;
+        }
         match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target_addr)).await {
             Ok(Ok(mut remote)) => {
                 match tokio::time::timeout(Duration::from_secs(5), remote.write_all(&handshake))
                     .await
                 {
                     Ok(Ok(())) => {
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+                        crate::net::stall::relay_with_stall_guard(
+                            client,
+                            remote,
+                            "ws-direct",
+                            &target_addr.to_string(),
+                        )
+                        .await;
                     }
                     Ok(Err(err)) => {
                         NetLog::global().record(
@@ -904,8 +923,8 @@ pub async fn handle_tunnel(
         .await
         {
             Ok((ws, edge_ip, route_label)) => {
-                match ws.send_binary(&relay_init).await {
-                    Ok(()) => {
+                match tokio::time::timeout(Duration::from_secs(10), ws.send_binary(&relay_init)).await {
+                    Ok(Ok(())) => {
                         record_ws_route(epoch, route_label);
                         let splitter = MsgSplitter::new(&relay_init, proto_tag);
                         let outcome = bridge_ws(
@@ -936,12 +955,21 @@ pub async fn handle_tunnel(
                             return;
                         }
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         penalize_ws_edge(target, edge_ip, epoch);
                         record_ws_failure(
                             target,
                             epoch,
                             format!("WS relay init failed: {err}"),
+                            true,
+                        );
+                    }
+                    Err(_) => {
+                        penalize_ws_edge(target, edge_ip, epoch);
+                        record_ws_failure(
+                            target,
+                            epoch,
+                            "WS relay init timed out".to_owned(),
                             true,
                         );
                     }

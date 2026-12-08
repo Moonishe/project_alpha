@@ -2,6 +2,7 @@
   import { onDestroy, onMount, tick } from "svelte";
   import Avatar from "./Avatar.svelte";
   import Icon from "./Icon.svelte";
+  import { folderIcon, FOLDER_ICON_PRESETS } from "./folderIcons";
   import { floatingWindow } from "./floatingWindow";
   import { applyFolderOrder, loadFolderOrder, moveFolderInOrder, saveFolderOrder } from "./folderOrder";
   import {
@@ -17,7 +18,10 @@
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import { sanitizeDisplayLabel } from "./textSanitize";
 
-  const EMOJI_PRESETS = ["📁", "💬", "👥", "📢", "🤖", "⭐", "💼", "🎮", "🎵", "🔥", "📚", "🔒"] as const;
+  const EMOJI_PRESETS = [
+    ...FOLDER_ICON_PRESETS.map(({ emoji }) => emoji),
+    "💬", "👥", "🤖", "⭐", "🎮", "🎵", "🔥", "📚", "🔒",
+  ];
 
   let {
     folders,
@@ -593,6 +597,7 @@
             {@const title = folderLabel(folder)}
             {@const count = folderChatCount(folder)}
             {@const tags = folderFilterTags(folder)}
+            {@const name = folderIcon(folder)}
             {@const isDragging = dragActive && dragFolderId === folder.id}
             {@const shiftY = isDragging ? dragOffsetY : cardShiftY(index)}
             <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -612,17 +617,12 @@
               <div class="folder-main">
                 {#if orderedFolders.length > 1}
                   <span class="drag-handle" aria-hidden="true" title="Перетащите для изменения порядка">
-                    <svg viewBox="0 0 12 18" width="12" height="18" fill="currentColor">
-                      <circle cx="3.5" cy="3.5" r="1.25" />
-                      <circle cx="8.5" cy="3.5" r="1.25" />
-                      <circle cx="3.5" cy="9" r="1.25" />
-                      <circle cx="8.5" cy="9" r="1.25" />
-                      <circle cx="3.5" cy="14.5" r="1.25" />
-                      <circle cx="8.5" cy="14.5" r="1.25" />
-                    </svg>
+                    <Icon name="grip" size={18} tone="solid" />
                   </span>
                 {/if}
-                <span class="folder-emoji" aria-hidden="true">{folder.emoticon || "📁"}</span>
+                <span class="folder-emoji" aria-hidden="true">
+                  {#if name}<Icon {name} size={18} tone="solid" />{:else}{folder.emoticon}{/if}
+                </span>
                 <div class="folder-info">
                   <strong class="folder-title">{title}</strong>
                   <div class="folder-subline">
@@ -753,7 +753,7 @@
 
             <span class="group-title">Значок</span>
             <div class="emoji-bar" role="group" aria-label="Значок папки">
-              {#if draftEmoticon && !(EMOJI_PRESETS as readonly string[]).includes(draftEmoticon)}
+              {#if draftEmoticon && !EMOJI_PRESETS.includes(draftEmoticon)}
                 <button
                   type="button"
                   class="emoji-pill on"
@@ -765,15 +765,18 @@
                 </button>
               {/if}
               {#each EMOJI_PRESETS as emoji (emoji)}
+                {@const preset = FOLDER_ICON_PRESETS.find((item) => item.emoji === emoji)}
                 <button
                   type="button"
                   class="emoji-pill"
                   class:on={draftEmoticon === emoji}
+                  aria-label={preset ? `Значок: ${preset.label}` : emoji}
+                  title={preset?.label}
                   aria-pressed={draftEmoticon === emoji}
                   onclick={() => (draftEmoticon = emoji)}
                   use:squish={{ scale: 0.96 }}
                 >
-                  {emoji}
+                  {#if preset}<Icon name={preset.icon} size={18} tone="solid" />{:else}{emoji}{/if}
                 </button>
               {/each}
               <button
@@ -784,7 +787,7 @@
                 onclick={() => (draftEmoticon = null)}
                 use:squish={{ scale: 0.96 }}
               >
-                Без
+                Авто
               </button>
             </div>
           </div>
@@ -1100,6 +1103,7 @@
   }
 
   .folder-list {
+    container-type: inline-size;
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
@@ -1250,6 +1254,19 @@
     gap: 4px;
     flex-wrap: nowrap;
     flex: none;
+  }
+
+  @container (max-width: 440px) {
+    .folder-card {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+    }
+
+    .folder-actions {
+      justify-content: flex-end;
+      flex-wrap: wrap;
+    }
   }
 
   .move-btn {

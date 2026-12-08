@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="glass" x1="13" y1="3" x2="51" y2="61" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff"/>
+      <stop offset=".36" stop-color="#eef1f7"/>
+      <stop offset=".67" stop-color="#d1d8e4"/>
+      <stop offset="1" stop-color="#f2f5fb"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="14" y1="5" x2="50" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff"/>
+      <stop offset=".48" stop-color="#9da7b8"/>
+      <stop offset=".77" stop-color="#f2f6ff"/>
+      <stop offset="1" stop-color="#8a96aa"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="30" y1="19" x2="34" y2="48" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#596477"/>
+      <stop offset=".58" stop-color="#303a4c"/>
+      <stop offset="1" stop-color="#49566c"/>
+    </linearGradient>
+    <clipPath id="tile">
+      <rect x="4" y="4" width="56" height="56" rx="16"/>
+    </clipPath>
+  </defs>
+  <rect x="2" y="2.5" width="60" height="60" rx="17.8" fill="#596377" fill-opacity=".92"/>
+  <rect x="3" y="3" width="58" height="58" rx="17" fill="url(#glass)" stroke="url(#edge)" stroke-width="1.6"/>
+  <g clip-path="url(#tile)">
+    <path fill="#b6c1d5" opacity=".34" d="M4 45C18 53 30 41 42 29 52 19 58 19 62 17V64H2z"/>
+    <path fill="#fff" opacity=".76" d="M-3 3h67v15C47 9 40 13 23 24 13 30 4 31-3 27z"/>
+    <path fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" opacity=".84"
+      d="M8 21C8 12 13 7 22 7h15m5 50h1c7 0 12-5 13-11"/>
+  </g>
+  <path fill="none" stroke="#fff" stroke-opacity=".85" stroke-width="7.4" stroke-linecap="round" stroke-linejoin="round"
+    d="M44 21.5c-2 8.6-6.9 23.7-17.2 23.7-6.4 0-10.1-4.5-8.7-11.3 1.5-7.2 6.5-12.1 12-11.2 5.3.8 7.6 6.3 10 12.7 1.9 5.1 4.3 8.3 8.1 6.4"
+    transform="translate(0 1.05)"/>
+  <path fill="none" stroke="url(#ink)" stroke-width="5.9" stroke-linecap="round" stroke-linejoin="round"
+    d="M44 21.5c-2 8.6-6.9 23.7-17.2 23.7-6.4 0-10.1-4.5-8.7-11.3 1.5-7.2 6.5-12.1 12-11.2 5.3.8 7.6 6.3 10 12.7 1.9 5.1 4.3 8.3 8.1 6.4"/>
+</svg>

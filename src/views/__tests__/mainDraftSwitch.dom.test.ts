@@ -15,7 +15,7 @@ import { stubCommand } from "../../lib/test-setup/tauri";
 
 const me = { id: 42, name: "Alice", username: null, phone: null, photoId: null };
 
-const DRAFTS_KEY = "kyus.drafts";
+const DRAFTS_KEY = "project_alpha.drafts";
 
 function storedDrafts(): Record<string, string> {
   return JSON.parse(localStorage.getItem(DRAFTS_KEY) ?? "{}") as Record<string, string>;

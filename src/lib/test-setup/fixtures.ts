@@ -117,6 +117,11 @@ export function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings 
     voiceEchoCancellation: true,
     voiceAutoGain: true,
     voiceBitrateKbps: 32,
+    streamerMode: false,
+    ghostReadOnReply: false,
+    ghostReadOnReact: false,
+    ghostReadOnVoice: false,
+    ghostStories: false,
     ...overrides,
   };
 }

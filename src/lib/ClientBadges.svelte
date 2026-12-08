@@ -1,35 +1,37 @@
 <script lang="ts">
+  import Icon, { type IconName } from "./Icon.svelte";
   import { getContext } from "svelte";
-  import { badgesForPeer, LOCAL_KYUS_ACCOUNTS, type ClientBadge } from "./badgeDirectory.svelte";
+  import Logo from "./Logo.svelte";
+  import { badgesForPeer, LOCAL_PROJECT_ALPHA_ACCOUNTS, type ClientBadge } from "./badgeDirectory.svelte";
   import { showToast } from "./notify.svelte";
 
-  let { peerId, localKyus = false }: { peerId: number | null; localKyus?: boolean } = $props();
-  const localAccounts = getContext<() => ReadonlySet<number>>(LOCAL_KYUS_ACCOUNTS);
-  const badges = $derived(badgesForPeer(peerId, localKyus || (peerId !== null && localAccounts?.().has(peerId))));
+  let { peerId, localProjectAlpha = false }: { peerId: number | null; localProjectAlpha?: boolean } = $props();
+  const localAccounts = getContext<() => ReadonlySet<number>>(LOCAL_PROJECT_ALPHA_ACCOUNTS);
+  const badges = $derived(badgesForPeer(peerId, localProjectAlpha || (peerId !== null && localAccounts?.().has(peerId))));
 
-  const details: Record<ClientBadge, { glyph: string; label: string; description: string }> = {
-    "kyus-user": {
-      glyph: "K",
-      label: "Пользователь kyus",
-      description: "Этот аккаунт пользуется клиентом kyus.",
+  const details: Record<ClientBadge, { icon: IconName | "alpha"; label: string; description: string }> = {
+    "project_alpha-user": {
+      icon: "alpha",
+      label: "Пользователь project_alpha",
+      description: "Этот аккаунт пользуется клиентом project_alpha.",
     },
-    "kyus-supporter": {
-      glyph: "K",
-      label: "Поддержал kyus",
-      description: "Этот аккаунт поддержал разработку kyus.",
+    "project_alpha-supporter": {
+      icon: "alpha",
+      label: "Поддержал project_alpha",
+      description: "Этот аккаунт поддержал разработку project_alpha.",
     },
-    "kyus-admin": {
-      glyph: "K",
-      label: "Администратор kyus",
-      description: "Этот аккаунт принадлежит администратору проекта kyus.",
+    "project_alpha-admin": {
+      icon: "alpha",
+      label: "Администратор project_alpha",
+      description: "Этот аккаунт принадлежит администратору проекта project_alpha.",
     },
     "extera-supporter": {
-      glyph: "↗",
+      icon: "external",
       label: "Поддержал exteraGram",
       description: "Этот аккаунт поддержал разработку exteraGram.",
     },
     "extera-developer": {
-      glyph: "↗",
+      icon: "external",
       label: "Команда exteraGram",
       description: "Этот аккаунт принадлежит разработчику exteraGram.",
     },
@@ -47,7 +49,13 @@
           event.stopPropagation();
           showToast(detail.description, "info", 4200);
         }}
-      >{detail.glyph}</button>
+      >
+        {#if detail.icon === "alpha"}
+          <Logo size={13} />
+        {:else}
+          <Icon name={detail.icon} size={13} tone="solid" />
+        {/if}
+      </button>
     {/each}
   </span>
 {/if}
@@ -66,16 +74,13 @@
     display: grid;
     place-items: center;
     flex: none;
-    min-width: 19px;
+    width: 19px;
     height: 19px;
-    padding: 0 3px;
+    padding: 0;
     border: 1px solid color-mix(in srgb, currentColor 28%, transparent);
     border-radius: 6px;
     background: color-mix(in srgb, var(--badge-ink, var(--text)) 11%, var(--bg-raised));
     color: var(--badge-ink, var(--text));
-    font-size: calc(11.5px * min(var(--text-scale, var(--scale, 1)), 1.15));
-    font-weight: 750;
-    line-height: 1;
     cursor: pointer;
     transition: background 140ms ease, border-color 140ms ease;
   }
@@ -91,11 +96,11 @@
     background: color-mix(in srgb, var(--badge-ink, var(--text)) 20%, var(--bg-raised));
   }
 
-  .client-badge[data-badge="kyus-supporter"] {
+  .client-badge[data-badge="project_alpha-supporter"] {
     --badge-ink: #edbf65;
   }
 
-  .client-badge[data-badge="kyus-admin"] {
+  .client-badge[data-badge="project_alpha-admin"] {
     --badge-ink: #ff9099;
   }
 
@@ -103,11 +108,11 @@
     --badge-ink: #8ac8ec;
   }
 
-  :global(:root[data-theme="light"]) .client-badge[data-badge="kyus-supporter"] {
+  :global(:root[data-theme="light"]) .client-badge[data-badge="project_alpha-supporter"] {
     --badge-ink: #7f4f00;
   }
 
-  :global(:root[data-theme="light"]) .client-badge[data-badge="kyus-admin"] {
+  :global(:root[data-theme="light"]) .client-badge[data-badge="project_alpha-admin"] {
     --badge-ink: #ac2036;
   }
 

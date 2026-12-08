@@ -18,6 +18,8 @@ pub fn is_vpn_active() -> bool {
     drop(guard);
     if changed {
         crate::net::doh::clear_cache();
+        crate::net::http_client::clear_client_cache();
+        crate::net::webproxy::clear_client_cache();
     }
     detected
 }

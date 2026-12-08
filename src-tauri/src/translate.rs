@@ -448,15 +448,28 @@ fn parse_tag(body: &str) -> Option<(bool, &'static str, Option<String>)> {
 
 fn is_safe_link_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 {
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("https://")
-        || lower.starts_with("http://")
-        || lower.starts_with("tg://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("tel:")
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        if trimmed.contains('\\') {
+            return false;
+        }
+        return url::Url::parse(trimmed)
+            .ok()
+            .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
+    }
+    if let Some(rest) = lower.strip_prefix("tg://") {
+        return !rest.is_empty() && rest.chars().any(|c| c.is_ascii_alphanumeric());
+    }
+    if let Some(rest) = lower.strip_prefix("mailto:").or_else(|| lower.strip_prefix("tel:")) {
+        return !rest.is_empty();
+    }
+    false
 }
 
 fn extract_href(tag: &str) -> Option<String> {
@@ -1736,7 +1749,7 @@ mod tests {
             }
         });
 
-        let dir = std::env::temp_dir().join(format!("kyus-translate-loopback-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-translate-loopback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let settings_store = Settings::new(dir.clone());
         let mut app = AppSettings::default();
@@ -1768,7 +1781,7 @@ mod tests {
 
     #[test]
     fn html_to_entities_strips_unsafe_link_schemes_and_keeps_safe_schemes() {
-        let html = r#"<a href="javascript:alert(1)">js</a> <a href="data:text/html,hi">data</a> <a href="file:///C:/a">file</a> <a href="https://example.org/ok">ok</a> <a href="tg://resolve?domain=kyus">tg</a>"#;
+        let html = r#"<a href="javascript:alert(1)">js</a> <a href="data:text/html,hi">data</a> <a href="file:///C:/a">file</a> <a href="https://example.org/ok">ok</a> <a href="tg://resolve?domain=project_alpha">tg</a>"#;
         let (plain, ents) = html_to_entities(html);
         assert_eq!(plain, "js data file ok tg");
         let urls: Vec<&str> = ents
@@ -1776,6 +1789,12 @@ mod tests {
             .filter(|e| e.kind == "textUrl")
             .filter_map(|e| e.target.as_deref())
             .collect();
-        assert_eq!(urls, vec!["https://example.org/ok", "tg://resolve?domain=kyus"]);
+        assert_eq!(urls, vec!["https://example.org/ok", "tg://resolve?domain=project_alpha"]);
+        assert!(!is_safe_link_url("https://user:pass@"));
+        assert!(!is_safe_link_url("https://:80"));
+        assert!(!is_safe_link_url("https://\\evil.com"));
+        assert!(!is_safe_link_url("tg://"));
+        assert!(!is_safe_link_url("mailto:"));
+        assert!(!is_safe_link_url("tel:"));
     }
 }

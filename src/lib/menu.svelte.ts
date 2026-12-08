@@ -3,6 +3,8 @@ export type MenuHoldVariant = {
   icon?: string;
   action: () => void;
   delayMs?: number;
+  /** Skip hover activation when the secondary action already has its own row. */
+  pressOnly?: boolean;
 };
 
 export type MenuItem = {

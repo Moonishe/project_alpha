@@ -47,6 +47,7 @@ describe("PluginsModal UI", () => {
 
     expect(screen.getByText("Калькулятор и конвертер")).toBeTruthy();
     expect(screen.getByText("Regex-фильтр сообщений (AyuFilter)")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Ещё действия для Калькулятор и конвертер" }).querySelector("svg")).not.toBeNull();
 
     const toggle = screen.getByLabelText("Включить Калькулятор и конвертер") as HTMLInputElement;
     await fireEvent.click(toggle);
@@ -60,7 +61,7 @@ describe("PluginsModal UI", () => {
     expect(screen.getByText("Оставлять исходное выражение")).toBeTruthy();
 
     // Return and switch to Install tab
-    await fireEvent.click(screen.getByRole("button", { name: "← Назад" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Назад" }));
     await fireEvent.click(screen.getByRole("button", { name: "Установить" }));
 
     const textarea = screen.getByPlaceholderText(/my-plugin/) as HTMLTextAreaElement;

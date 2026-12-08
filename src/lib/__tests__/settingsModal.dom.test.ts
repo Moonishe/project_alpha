@@ -8,6 +8,8 @@ vi.mock("@tauri-apps/api/core", async () => {
 import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import { flushSync, tick } from "svelte";
 import SettingsModal from "../SettingsModal.svelte";
+import NeuralText from "../NeuralText.svelte";
+import { HELLAS_NEURAL_PRESET_ID, applyNeuralPreset } from "../neuralTyping";
 import { settings } from "../settings.svelte";
 import { toastState } from "../notify.svelte";
 import { makeSettings } from "../test-setup/fixtures";
@@ -903,6 +905,230 @@ describe("SettingsModal", () => {
       } else {
         delete (navigator as unknown as Record<string, unknown>).clipboard;
       }
+    }
+  });
+
+  it("themes crystal preview stage reactively, uses circular bokeh orbs, and mounts hold popover outside clipped settings-hub", async () => {
+    vi.useFakeTimers();
+    const prevPack = settings.iconPack;
+    const prevTint = settings.iconTint;
+    const prevSync = settings.systemAccentSync;
+    try {
+      const view = mountSettingsModal("settings", { theme: "dark" });
+      await settle();
+      await fireEvent.click(findTab("Оформление"));
+      await settle();
+
+      const stage = document.querySelector<HTMLElement>(".preview-stage");
+      expect(stage).not.toBeNull();
+      expect(stage?.dataset.theme).toBe("dark");
+      expect(stage?.dataset.atm).toBe("aurora");
+      expect(stage?.dataset.accent).toBe("glacier");
+      // Bokeh orbs must be circular CSS spans, not distorted SVG <circle> under preserveAspectRatio="none".
+      expect(stage?.querySelectorAll(".stage-orb")).toHaveLength(2);
+      expect(stage?.querySelectorAll(".wave-bg circle")).toHaveLength(0);
+
+      // Theme, palette, icon tint, and icon pack changes propagate to preview-stage and crystal icons.
+      await view.rerender({ theme: "light" });
+      await settle();
+      expect(stage?.dataset.theme).toBe("light");
+
+      const emeraldBtn = [...document.querySelectorAll<HTMLButtonElement>(".palette-swatch")].find((b) =>
+        b.textContent?.includes("Изумруд"),
+      );
+      expect(emeraldBtn).toBeTruthy();
+      await fireEvent.click(emeraldBtn!);
+      await settle();
+      expect(stage?.dataset.accent).toBe("emerald");
+
+      const accentTintBtn = [...document.querySelectorAll<HTMLButtonElement>(".seg-btn")].find(
+        (b) => b.textContent?.trim() === "Акцент",
+      );
+      if (accentTintBtn) {
+        await fireEvent.click(accentTintBtn);
+        await settle();
+        expect(stage?.dataset.iconTint).toBe("accent");
+      }
+
+      // Neural typing preset "Эллада" sits right before "Свой" and activates Ancient Greek scramble.
+      const presetBtns = [...document.querySelectorAll<HTMLButtonElement>(".chip-row .chip-pill")];
+      const names = presetBtns.map((b) => b.textContent?.trim());
+      const hellasIdx = names.indexOf("Эллада");
+      const customIdx = names.indexOf("Свой");
+      expect(hellasIdx).toBeGreaterThan(-1);
+      expect(customIdx).toBe(hellasIdx + 1);
+
+      await fireEvent.click(presetBtns[hellasIdx]!);
+      await settle();
+      expect(settings.neuralTyping.preset).toBe(HELLAS_NEURAL_PRESET_ID);
+      expect(settings.neuralTyping.scramble).toBe(true);
+      expect(settings.neuralTyping.scrambleScript).toBe("hellas");
+      expect(settings.neuralTyping.glowColor).toBe("marble");
+
+      // Hold-description popover must render as a sibling OUTSIDE .settings-hub so overflow:hidden never clips it.
+      const hub = document.querySelector<HTMLElement>(".settings-hub");
+      const overlay = document.querySelector<HTMLElement>(".settings-overlay");
+      const row = document.querySelector<HTMLElement>("label.pref-row");
+      expect(hub).not.toBeNull();
+      expect(overlay).not.toBeNull();
+      expect(row).not.toBeNull();
+
+      await fireEvent.pointerDown(row!, { button: 0, pointerId: 31, pointerType: "mouse", clientX: 280, clientY: 620 });
+      await vi.advanceTimersByTimeAsync(700);
+      await settle();
+
+      const pop = document.querySelector<HTMLElement>(".global-hold-desc");
+      expect(pop).not.toBeNull();
+      expect(overlay?.contains(pop)).toBe(true);
+      expect(hub?.contains(pop)).toBe(false);
+
+      await fireEvent.pointerUp(row!, { button: 0, pointerId: 31, pointerType: "mouse" });
+    } finally {
+      vi.useRealTimers();
+      settings.iconPack = prevPack;
+      settings.iconTint = prevTint;
+      settings.systemAccentSync = prevSync;
+    }
+  });
+
+  it("animates NeuralText in Hellas preset from Ancient Greek glyphs into final text on a persistent token node", async () => {
+    vi.useFakeTimers();
+    const rafQueue: FrameRequestCallback[] = [];
+    let nowMs = 0;
+    const origRaf = window.requestAnimationFrame;
+    const origCancelRaf = window.cancelAnimationFrame;
+    const origNow = performance.now.bind(performance);
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    }) as typeof window.requestAnimationFrame;
+    window.cancelAnimationFrame = (() => {}) as typeof window.cancelAnimationFrame;
+    vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+
+    const stepFrame = async (dtMs: number) => {
+      nowMs += dtMs;
+      const pending = rafQueue.splice(0);
+      for (const cb of pending) cb(nowMs);
+      await settle();
+    };
+
+    try {
+      const onComplete = vi.fn();
+      const cfg = applyNeuralPreset(HELLAS_NEURAL_PRESET_ID, {
+        ...settings.neuralTyping,
+        enabled: true,
+      });
+      const view = render(NeuralText, {
+        props: { text: "Привет", config: cfg, onComplete },
+      });
+      await settle();
+
+      // Step enough time to reveal first characters while still inside the Greek hold window.
+      await stepFrame(60);
+      await stepFrame(60);
+      const firstTokBefore = view.container.querySelector<HTMLElement>(".nt-tok");
+      const greekOverlay = view.container.querySelector<HTMLElement>(".nt-hellas-greek");
+      const realSpan = view.container.querySelector<HTMLElement>(".nt-hellas-real");
+      expect(firstTokBefore).not.toBeNull();
+      expect(greekOverlay).not.toBeNull();
+      expect(greekOverlay?.getAttribute("aria-hidden")).toBe("true");
+      expect(greekOverlay?.textContent?.trim().length).toBeGreaterThan(0);
+      expect(realSpan?.textContent).toBe("П");
+      expect(onComplete).not.toHaveBeenCalled();
+
+      // Advance past full reveal + Greek hold + smooth morph tail (~1200ms).
+      for (let i = 0; i < 24; i += 1) {
+        await stepFrame(60);
+      }
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+
+      // The exact same outer .nt-tok node stays mounted across morph completion (no double-bounce remount).
+      const firstTokAfter = view.container.querySelector<HTMLElement>(".nt-tok");
+      expect(firstTokAfter).toBe(firstTokBefore);
+      expect(view.container.querySelector(".nt-hellas-greek")).toBeNull();
+      expect(view.container.textContent?.trim()).toBe("Привет");
+      expect([...view.container.querySelectorAll(".nt-tok")].map((el) => el.textContent).join("")).toBe("Привет");
+      expect(onComplete).toHaveBeenCalledTimes(1);
+      view.unmount();
+
+      // Word mode with attached emoji ("Привет🔥! Мир"): maps letters to Greek while keeping 🔥! intact.
+      const onWordComplete = vi.fn();
+      const wordCfg = {
+        ...applyNeuralPreset(HELLAS_NEURAL_PRESET_ID, settings.neuralTyping),
+        enabled: true,
+        byWords: true,
+      };
+      const wordView = render(NeuralText, {
+        props: { text: "Привет🔥! Мир", config: wordCfg, onComplete: onWordComplete },
+      });
+      await settle();
+      await stepFrame(80);
+      await stepFrame(80);
+      await stepFrame(80);
+      await stepFrame(80);
+      const wordGreek = wordView.container.querySelector<HTMLElement>(".nt-hellas-greek");
+      expect(wordGreek).not.toBeNull();
+      expect(wordGreek?.textContent?.endsWith("🔥!")).toBe(true);
+      expect(wordGreek?.textContent).not.toBe("Привет🔥!");
+      wordView.unmount();
+
+      // App-level data-reduced-motion="true" before mount renders plain immediately,
+      // and unmounting before microtask flushes suppresses stale onComplete.
+      document.documentElement.setAttribute("data-reduced-motion", "true");
+      const onReducedBefore = vi.fn();
+      const plainView = render(NeuralText, {
+        props: { text: "Афины", config: cfg, onComplete: onReducedBefore },
+      });
+      expect(plainView.container.querySelector(".nt-plain")?.textContent).toBe("Афины");
+      expect(plainView.container.querySelector(".nt-hellas-greek")).toBeNull();
+      plainView.unmount();
+      await Promise.resolve();
+      await settle();
+      expect(onReducedBefore).not.toHaveBeenCalled();
+
+      // Switching from reduced (enabled: false) to animated synchronously before microtask flushes
+      // cancels the stale reduced microtask instead of firing onComplete on the new animated run.
+      document.documentElement.removeAttribute("data-reduced-motion");
+      const onSwitchComplete = vi.fn();
+      const switchView = render(NeuralText, {
+        props: { text: "Спарта", config: { ...cfg, enabled: false }, onComplete: onSwitchComplete },
+      });
+      // Immediately flip to animated in the same tick before queueMicrotask runs.
+      const rerenderPromise = switchView.rerender({
+        text: "Спарта",
+        config: { ...cfg, enabled: true },
+        onComplete: onSwitchComplete,
+      });
+      await rerenderPromise;
+      await settle();
+      expect(onSwitchComplete).not.toHaveBeenCalled();
+      expect(switchView.container.querySelector(".nt-done")).toBeNull();
+      switchView.unmount();
+
+      // Mid-morph toggle of data-reduced-motion="true" cancels active Hellas animation immediately.
+      const onMidReduced = vi.fn();
+      const midView = render(NeuralText, {
+        props: { text: "Эллада", config: cfg, onComplete: onMidReduced },
+      });
+      await settle();
+      await stepFrame(60);
+      await stepFrame(60);
+      expect(midView.container.querySelector(".nt-hellas-greek")).not.toBeNull();
+      expect(onMidReduced).not.toHaveBeenCalled();
+
+      document.documentElement.setAttribute("data-reduced-motion", "true");
+      await settle();
+      expect(midView.container.querySelector(".nt-plain")?.textContent).toBe("Эллада");
+      expect(midView.container.querySelector(".nt-hellas-greek")).toBeNull();
+      expect(onMidReduced).toHaveBeenCalledTimes(1);
+      midView.unmount();
+    } finally {
+      document.documentElement.removeAttribute("data-reduced-motion");
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCancelRaf;
+      performance.now = origNow;
+      vi.useRealTimers();
     }
   });
 });

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   _getGlassCacheSize,
+  trimGlassCaches,
   bakeDisplacementMap,
   bakeRimMap,
   bevelSlope,
@@ -254,11 +255,13 @@ describe("liquidGlass optics math & engine", () => {
     expect(activeCanvas.width).toBe(1);
     expect(activeCanvas.height).toBe(1);
 
-    // LRU cap is 28 entries
-    for (let i = 1; i <= 32; i++) {
+    // LRU cap is 8 entries to keep WebView2 map RAM tight
+    for (let i = 1; i <= 16; i++) {
       bakeDisplacementMap(80 + i * 16, 40, 12, true);
     }
-    expect(_getGlassCacheSize()).toBe(28);
+    expect(_getGlassCacheSize()).toBe(8);
+    trimGlassCaches();
+    expect(_getGlassCacheSize()).toBe(0);
   });
 
   it("computes Snell optics, iOS 27 resting-corner fold, measured opacity, and analytical 3D rim map", () => {

@@ -512,7 +512,7 @@
   {:else}
     <span class="img-skeleton" aria-hidden="true"></span>
   {/if}
-  {#if playable && !loopSrc && wanted}
+  {#if playable && !loopSrc && wanted && !failed}
     <span class="play" aria-hidden="true"><Icon name="play" size={20} filled tone="solid" /></span>
   {/if}
   {#if message.duration > 0 && (message.kind === "video" || message.kind === "round")}
@@ -564,7 +564,8 @@
     }
   }
 
-  :global(:root[data-eco="true"]) .img-skeleton {
+  :global(:root[data-eco="true"]) .img-skeleton,
+  :global(:root[data-reduced-motion="true"]) .img-skeleton {
     animation: none;
   }
 
@@ -582,6 +583,12 @@
 
   .image.round {
     border-radius: 50%;
+  }
+
+  .image.round .duration {
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
   }
 
   video {

@@ -12,7 +12,7 @@
 //! needed to use the clients.
 //!
 //! On disk (`<data_dir>/accounts/`): each account lives in `<user_id>/`
-//! with its `kyus.db` (session + cache) and `account.json` (profile);
+//! with its `project_alpha.db` (session + cache) and `account.json` (profile);
 //! a login in progress lives in `pending-<n>/` until it is renamed to the
 //! final slot. Windows refuses to rename a directory whose database is open,
 //! so adopting a finished login stops the pool and closes the database
@@ -43,7 +43,7 @@ use crate::store::chats as cache;
 use crate::store::{self, Db, session::SqliteSession};
 use crate::updates::{self, UiSink};
 
-const DB_FILE: &str = "kyus.db";
+const DB_FILE: &str = "project_alpha.db";
 const ACCOUNT_FILE: &str = "account.json";
 const ACCOUNTS_DIR: &str = "accounts";
 const PENDING_PREFIX: &str = "pending-";
@@ -1157,7 +1157,7 @@ pub fn media_dir(cache_dir: &Path, slot: &str) -> PathBuf {
 /// id, the first-run "0", or a "pending-<n>" scratch. Reject anything that
 /// could escape the accounts/media root — separators, "..", absolute paths —
 /// so a hostile slot can never turn an erase into an arbitrary delete.
-fn validate_slot(slot: &str) -> Result<(), UiError> {
+pub(crate) fn validate_slot(slot: &str) -> Result<(), UiError> {
     if slot.is_empty()
         || !slot
             .bytes()
@@ -1224,7 +1224,7 @@ fn erase_account_dir(dir: &Path, root: &Path) -> Result<(), UiError> {
     Ok(())
 }
 
-/// Moves a pre-multi-account install (a flat `kyus.db` and a flat media
+/// Moves a pre-multi-account install (a flat `project_alpha.db` and a flat media
 /// tree under the cache) into `accounts/<self id>/`, keeping the session, and
 /// returns the slot it landed in. `None`: nothing to move (fresh install or
 /// an already-migrated one — the legacy file no longer exists).
@@ -1475,11 +1475,67 @@ fn base64_url_encode(bytes: &[u8]) -> String {
 /// official Telegram app. The SVG is generated once and kept small.
 fn qr_svg(token: &str) -> Result<String, UiError> {
     let code = QrCode::new(token.as_bytes()).map_err(|e| UiError::internal(e.to_string()))?;
-    Ok(code
+    let raw = code
         .render::<svg_render::Color>()
         .min_dimensions(256, 256)
         .max_dimensions(256, 256)
-        .build())
+        .build();
+    // `qrcode`'s SVG renderer prepends `<?xml version="1.0" standalone="yes"?>`.
+    // Strip any leading XML prolog so the frontend receives a bare `<svg ...>` document.
+    let trimmed = raw.trim_start();
+    if let Some(svg_idx) = trimmed.find("<svg") {
+        Ok(trimmed[svg_idx..].to_owned())
+    } else {
+        Ok(raw)
+    }
+}
+
+fn is_valid_hex_color(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
+/// Validates a Telegram `@username` and renders a bare `<svg ...>` QR code
+/// for `https://t.me/<username>` with strict `#rrggbb` foreground/background colors.
+pub fn render_username_qr(
+    username: &str,
+    dark_hex: Option<&str>,
+    light_hex: Option<&str>,
+) -> Result<String, UiError> {
+    let clean = username.trim().strip_prefix('@').unwrap_or(username.trim());
+    let valid_user = (3..=64).contains(&clean.len())
+        && clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_user {
+        return Err(UiError::new(
+            "INVALID_USERNAME",
+            "Username must be 3-64 characters (letters, digits, underscore)",
+        ));
+    }
+    let dark = dark_hex.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("#0f172a");
+    let light = light_hex.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("#ffffff");
+    if !is_valid_hex_color(dark) || !is_valid_hex_color(light) {
+        return Err(UiError::new(
+            "INVALID_COLOR",
+            "QR colors must use #rrggbb hex format",
+        ));
+    }
+    let url = format!("https://t.me/{clean}");
+    let code = QrCode::new(url.as_bytes()).map_err(|e| UiError::internal(e.to_string()))?;
+    let raw = code
+        .render::<svg_render::Color>()
+        .min_dimensions(280, 280)
+        .max_dimensions(280, 280)
+        .dark_color(svg_render::Color(dark))
+        .light_color(svg_render::Color(light))
+        .build();
+    let trimmed = raw.trim_start();
+    if let Some(svg_idx) = trimmed.find("<svg") {
+        Ok(trimmed[svg_idx..].to_owned())
+    } else {
+        Ok(raw)
+    }
 }
 
 /// Interactive login round-trips run while the manager lock is held, and
@@ -1687,7 +1743,7 @@ async fn qr_poll_loop(
     scanned.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(app) = app {
         use tauri::Emitter;
-        let _ = app.emit("kyus:qr-scanned", ());
+        let _ = app.emit("project_alpha:qr-scanned", ());
     }
 }
 
@@ -2065,7 +2121,7 @@ impl Accounts {
         let prepared = {
             // A departed or logging-out account (logged out / forgotten while
             // a retry or supervisor waited) must never have its directory or
-            // `kyus.db` recreated, and a lazy account stays offline until
+            // `project_alpha.db` recreated, and a lazy account stays offline until
             // `accounts_switch` promotes it.
             let mut inner = self.inner.lock().await;
             if self.is_logging_out(slot) || inner.lazy.contains(slot) {
@@ -2291,6 +2347,7 @@ impl Accounts {
         let _reset = Reset(&self.route_syncing);
         crate::net::http_client::clear_client_cache();
         crate::net::webproxy::clear_client_cache();
+        crate::net::hysteria2::clear_connection_pool();
         self.reconnect_slots(stale).await;
         true
     }
@@ -3414,13 +3471,22 @@ impl Accounts {
         self.state_locked(&mut inner).await
     }
 
+    /// True while a pending `accounts_add` login is in progress and can be
+    /// cancelled back to an existing account.
+    pub async fn accounts_adding(&self) -> bool {
+        let inner = self.inner.lock().await;
+        inner.adding.is_some()
+    }
+
     /// `accounts_cancel_add`: wipes the pending login and returns to the
     /// active account's screen.
     pub async fn accounts_cancel_add(&self) -> Result<UiState, UiError> {
         let mut inner = self.inner.lock().await;
-        let Some(slot) = inner.adding.take() else {
+        let Some(slot) = inner.adding.clone() else {
             return self.state_locked(&mut inner).await;
         };
+        // Keep `inner.adding` set until `forget_account` succeeds so a transient
+        // erase error remains retryable (`forget_account` clears `inner.adding`).
         self.forget_account(&mut inner, &slot).await?;
         self.state_locked(&mut inner).await
     }
@@ -3442,6 +3508,7 @@ impl Accounts {
         // first left the backend on the target while the UI restored the
         // previous slot, so slot-less sends went to the wrong account. On error
         // inner.active (and the persisted choice) stay untouched.
+        let previous_before = inner.active.clone();
         let state = self.current_for(&mut inner, slot).await?;
         // A resolved Ready may have adopted a scratch slot under its real id;
         // commit the adopted slot, not the scratch name that no longer exists.
@@ -3449,10 +3516,24 @@ impl Accounts {
             UiState::Ready { me } => me.id.to_string(),
             _ => slot.to_owned(),
         };
-        let previous = inner.active.clone();
         if self.security.is_slot_hidden_now(&committed) {
+            self.disconnect(&mut inner, &committed).await;
+            if self.settings.get().lazy_accounts {
+                inner.lazy.insert(committed.clone());
+            }
+            if previous_before != committed && !previous_before.is_empty() {
+                inner.active = previous_before.clone();
+                inner.lazy.remove(previous_before.as_str());
+                let (hidden_list, _) = self.security.hidden_and_safe_slots();
+                if !hidden_list.iter().any(|h| h == &previous_before) {
+                    self.settings.set_active_slot(&previous_before);
+                }
+            }
+            inner.lazy_unread_cache.remove(committed.as_str());
+            self.sync_window_active(&inner);
             return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
         }
+        let previous = previous_before;
         inner.active = committed.clone();
         // E1: the promoted account is live again (current_for connected it and
         // start_updates cleared the flag; clear it here too for the cached-me
@@ -4195,7 +4276,7 @@ impl Accounts {
     // ---- internals ------------------------------------------------------
 
     /// The slot's current lifecycle generation (0 until first bumped).
-    fn lifecycle_gen(&self, slot: &str) -> u64 {
+    pub(crate) fn lifecycle_gen(&self, slot: &str) -> u64 {
         self.slot_lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4245,7 +4326,7 @@ impl Accounts {
     /// Lock order: `slot_lifecycle` -> `reaction_state` / `dialog_cursor`, so
     /// concurrent `reaction_state` and `get_or_init_dialog_cursor` checks never
     /// interleave an insert after the purge.
-    fn bump_lifecycle(&self, slot: &str) {
+    pub(crate) fn bump_lifecycle(&self, slot: &str) {
         let mut map = self
             .slot_lifecycle
             .lock()
@@ -4343,7 +4424,7 @@ impl Accounts {
     /// `forget_account` directory deletion, including for sleeping slots where
     /// `dialog_cursor` has no entry. Expired `Weak` entries are pruned on entry
     /// so bursts of unique slots leave both length and capacity bounded.
-    async fn lock_slot_db(&self, slot: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn lock_slot_db(&self, slot: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let mutex = {
             let mut locks = self
                 .local_db_locks
@@ -7120,6 +7201,11 @@ fn dir_size(dir: &Path) -> u64 {
     entries
         .filter_map(Result::ok)
         .map(|entry| {
+            // Preserved anti-delete media is never removed by `clear_cache_tree`,
+            // so exclude it from reported clearable cache size.
+            if entry.file_name().to_str() == Some("deleted_media") {
+                return 0;
+            }
             let path = entry.path();
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 return 0;
@@ -7171,6 +7257,20 @@ fn clear_cache_tree(dir: &Path) {
             clear_cache_tree(&path);
             let _ = std::fs::remove_dir(&path);
         } else {
+            let is_part = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("part") || ext.eq_ignore_ascii_case("oxipart"));
+            if is_part {
+                let is_stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+                    .is_some_and(|age| age >= std::time::Duration::from_secs(60 * 60));
+                if !is_stale {
+                    continue;
+                }
+            }
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -7246,7 +7346,7 @@ mod tests {
     /// A fresh temp tree per test: parallel tests must not share one.
     fn tree(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "kyus-tg-test-{}-{name}",
+            "project_alpha-tg-test-{}-{name}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7895,7 +7995,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs network access to Telegram"]
     async fn made_up_keys_are_refused_when_requesting_a_code() {
-        let dir = std::env::temp_dir().join(format!("kyus-tg-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-tg-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let telegram = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
@@ -8005,7 +8105,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A pre-multi-account install (a flat `kyus.db` and a flat media
+    /// A pre-multi-account install (a flat `project_alpha.db` and a flat media
     /// tree) moves under `accounts/<id>` on first start, keeping the session;
     /// a second run is a no-op.
     #[test]
@@ -11157,7 +11257,7 @@ mod tests {
         assert!(!account_dir(&data, "222").exists());
         assert!(!account_dir(&data, "222").join(DB_FILE).exists());
 
-        // A slot dir without an existing DB must never create kyus.db on disk.
+        // A slot dir without an existing DB must never create project_alpha.db on disk.
         std::fs::create_dir_all(account_dir(&data, "333")).unwrap();
         let no_db_err = tg
             .list_local_message_pins(Some("333"), 7)
@@ -11411,7 +11511,8 @@ mod tests {
         std::fs::write(dir_222.join("files").join("active.bin"), vec![3u8; 128]).unwrap();
 
         let remaining_111 = tg.clear_cache(Some("111")).await;
-        assert_eq!(remaining_111, 19, "must return cleared slot's remaining size, not active slot's");
+        assert_eq!(remaining_111, 0, "cleared slot has 0 clearable bytes (preserved deleted_media excluded)");
+        assert_eq!(dir_size(&dir_222), 128, "active slot cache size must stay untouched");
         assert!(!dir_111.join("files").join("evict.bin").exists());
         assert!(dir_111.join("deleted_media").join("7").join("keep.bin").exists());
         assert!(dir_222.join("files").join("active.bin").is_file(), "active slot cache must stay intact");
@@ -11772,15 +11873,15 @@ mod tests {
         let from = accounts.join("0");
         let to = accounts.join("123456");
         std::fs::create_dir_all(&from).unwrap();
-        std::fs::write(from.join("kyus.db"), b"db-bytes").unwrap();
-        std::fs::write(from.join("kyus.db-wal"), b"wal-bytes").unwrap();
-        std::fs::write(from.join("kyus.db-shm"), b"shm-bytes").unwrap();
+        std::fs::write(from.join("project_alpha.db"), b"db-bytes").unwrap();
+        std::fs::write(from.join("project_alpha.db-wal"), b"wal-bytes").unwrap();
+        std::fs::write(from.join("project_alpha.db-shm"), b"shm-bytes").unwrap();
 
         copy_dir_files_staged(&from, &to).unwrap();
 
-        assert_eq!(std::fs::read(to.join("kyus.db")).unwrap(), b"db-bytes");
-        assert_eq!(std::fs::read(to.join("kyus.db-wal")).unwrap(), b"wal-bytes");
-        assert_eq!(std::fs::read(to.join("kyus.db-shm")).unwrap(), b"shm-bytes");
+        assert_eq!(std::fs::read(to.join("project_alpha.db")).unwrap(), b"db-bytes");
+        assert_eq!(std::fs::read(to.join("project_alpha.db-wal")).unwrap(), b"wal-bytes");
+        assert_eq!(std::fs::read(to.join("project_alpha.db-shm")).unwrap(), b"shm-bytes");
         assert!(!from.exists());
         let leftovers: Vec<_> = std::fs::read_dir(&accounts)
             .unwrap()
@@ -11798,12 +11899,12 @@ mod tests {
         let from = dir.join("accounts").join("0");
         let to = dir.join("accounts").join("999");
         std::fs::create_dir_all(&from).unwrap();
-        std::fs::write(from.join("kyus.db"), b"session-data").unwrap();
+        std::fs::write(from.join("project_alpha.db"), b"session-data").unwrap();
 
         move_account_dir(&from, &to).await.unwrap();
 
         assert!(!from.exists());
-        assert_eq!(std::fs::read(to.join("kyus.db")).unwrap(), b"session-data");
+        assert_eq!(std::fs::read(to.join("project_alpha.db")).unwrap(), b"session-data");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -11958,6 +12059,14 @@ mod tests {
     }
 
     #[test]
+    fn qr_svg_strips_xml_declaration_and_starts_with_svg() {
+        let svg = qr_svg("tg://login?token=abcDEF123").expect("qr_svg");
+        assert!(svg.starts_with("<svg"), "expected bare <svg>, got: {}", &svg[..svg.len().min(64)]);
+        assert!(svg.contains("xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(svg.trim_end().ends_with("</svg>"));
+    }
+
+    #[test]
     fn subscription_refresh_gen_shares_state_across_increment_and_check() {
         let sub = format!("sub-gen-test-{}", std::process::id());
         let g1 = Telegram::next_subscription_refresh_gen(&sub);
@@ -11965,5 +12074,37 @@ mod tests {
         let g2 = Telegram::next_subscription_refresh_gen(&sub);
         assert!(!Telegram::is_latest_subscription_refresh_gen(&sub, g1));
         assert!(Telegram::is_latest_subscription_refresh_gen(&sub, g2));
+    }
+
+    #[test]
+    fn render_username_qr_validates_inputs_and_returns_bare_svg() {
+        let svg = render_username_qr("@project_alpha", Some("#112233"), Some("#ffffff")).unwrap();
+        assert!(svg.starts_with("<svg"));
+        assert!(!svg.contains("<?xml"));
+        assert!(svg.contains("#112233"));
+
+        assert_eq!(render_username_qr("ab", None, None).unwrap_err().code, "INVALID_USERNAME");
+        assert_eq!(render_username_qr("bad user!", None, None).unwrap_err().code, "INVALID_USERNAME");
+        assert_eq!(render_username_qr("bad/path", None, None).unwrap_err().code, "INVALID_USERNAME");
+        assert_eq!(
+            render_username_qr("valid_user", Some("red"), None).unwrap_err().code,
+            "INVALID_COLOR"
+        );
+        assert_eq!(
+            render_username_qr("valid_user", Some("#123456"), Some("#fff")).unwrap_err().code,
+            "INVALID_COLOR"
+        );
+    }
+
+    #[test]
+    fn dir_size_excludes_preserved_deleted_media() {
+        let dir = tree("size-excl-deleted");
+        let media = dir.join("media");
+        std::fs::create_dir_all(media.join("files")).unwrap();
+        std::fs::create_dir_all(media.join("deleted_media").join("7")).unwrap();
+        std::fs::write(media.join("files").join("1_2.mp4"), b"123456").unwrap();
+        std::fs::write(media.join("deleted_media").join("7").join("9.jpg"), b"0123456789").unwrap();
+        assert_eq!(dir_size(&media), 6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

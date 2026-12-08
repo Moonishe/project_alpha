@@ -43,7 +43,7 @@ describe("messageDetails export sanitization and serialization", () => {
       caption: "secret caption",
       mediaPath: "C:\\Users\\Me\\secret\\video.mp4",
       localPath: "/tmp/secret.jpg",
-      path: "/home/user/.local/share/kyus/media",
+      path: "/home/user/.local/share/project_alpha/media",
       accessHash: "9876543210",
       sessionKey: "deadbeef",
       ephemeral: true,

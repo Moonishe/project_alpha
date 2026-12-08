@@ -2,11 +2,28 @@
   import type { Snippet } from "svelte";
   import { api, describeError, errorCode, type NetStatus, type SecurityStatus, type UiState } from "../lib/ipc";
   import { lazyComponent } from "../lib/lazy.svelte";
-  import { clearSlotWebData } from "../lib/slotWipe";
+  import { clearSlotWebDataAsync } from "../lib/slotWipe";
   import Card from "./Card.svelte";
   import Confirm from "../lib/Confirm.svelte";
   import Icon from "../lib/Icon.svelte";
+  import PasswordEyeIcon from "../lib/PasswordEyeIcon.svelte";
   import { createPillSpring, squish } from "../lib/liquidGlass";
+  import { trapFocusInContainer } from "../lib/overlay";
+  import { chooseTheme, savedTheme, THEME_LABEL, type Theme } from "../lib/theme";
+  import ThemeGlyph from "../lib/ThemeGlyph.svelte";
+
+  let hiddenPinCardEl = $state<HTMLDivElement>();
+  function onHiddenPinWindowKey(event: KeyboardEvent) {
+    if (!hiddenUnlockOpen) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      closeHiddenUnlockModal();
+    } else if (event.key === "Tab") {
+      trapFocusInContainer(event, hiddenPinCardEl);
+    }
+  }
 
   const NetworkSetupModalLazy = lazyComponent(() => import("../lib/NetworkSetupModal.svelte"));
 
@@ -15,8 +32,42 @@
   let {
     state: login,
     onstate,
+    suspended = false,
     top,
-  }: { state: LoginState; onstate: (next: UiState) => void; top?: Snippet } = $props();
+  }: { state: LoginState; onstate: (next: UiState) => void; suspended?: boolean; top?: Snippet } = $props();
+
+  const STAGE_ORDER: Record<LoginState["stage"], number> = {
+    needQr: 0,
+    needPhone: 1,
+    needCode: 2,
+    needPassword: 3,
+  };
+
+  function normalizeQrSvg(raw: string): string | null {
+    const trimmed = raw.trimStart();
+    const stripped = trimmed.startsWith("<?xml")
+      ? trimmed.replace(/^<\?xml[\s\S]*?\?>\s*/i, "")
+      : trimmed;
+    return /^<svg\b/i.test(stripped) ? stripped : null;
+  }
+
+  const qrSvg = $derived(login.stage === "needQr" ? normalizeQrSvg(login.token) : null);
+  let qrImgError = $state(false);
+  let stageDir = $state<"fade" | "from-left" | "from-right">("fade");
+  let lastDirStage: LoginState["stage"] | null = null;
+  let activeTheme = $state<Theme>(
+    typeof document !== "undefined" &&
+      (document.documentElement.dataset.theme === "light" ||
+        document.documentElement.dataset.theme === "dark")
+      ? document.documentElement.dataset.theme
+      : savedTheme(),
+  );
+
+  function toggleLoginTheme() {
+    const next: Theme = activeTheme === "dark" ? "light" : "dark";
+    activeTheme = next;
+    chooseTheme(next);
+  }
 
   let phone = $state("");
   let code = $state("");
@@ -52,12 +103,12 @@
     hiddenPinBusy = false;
   }
 
-  function clearWipedSlotsFromStorage(wipedSlots: string[]): number {
+  async function clearWipedSlotsFromStorage(wipedSlots: string[]): Promise<number> {
     if (!wipedSlots.length) return 0;
     let failed = 0;
     for (const slot of wipedSlots) {
       try {
-        if (!clearSlotWebData(slot)) failed += 1;
+        if (!(await clearSlotWebDataAsync(slot))) failed += 1;
       } catch {
         failed += 1;
       }
@@ -120,7 +171,7 @@
     try {
       const res = await api.securityVerifyPin(hiddenPinDraft.trim());
       if (res.outcome === "panic") {
-        const failedStorage = clearWipedSlotsFromStorage(res.wipedSlots ?? []);
+        const failedStorage = await clearWipedSlotsFromStorage(res.wipedSlots ?? []);
         const backendFailed = res.failedSlots ?? [];
         if (!alive || gen !== uiGen) return;
         securityStatus = res.status;
@@ -195,9 +246,16 @@
   let uiGen = 0;
 
   function applyState(next: UiState) {
+    if (suspended) return;
     uiGen += 1;
     onstate(next);
   }
+
+  $effect(() => {
+    if (suspended) {
+      uiGen += 1;
+    }
+  });
 
   const title = $derived(
     login.stage === "needPhone"
@@ -212,7 +270,7 @@
   let reqGen = 0;
 
   async function run(action: () => Promise<UiState>) {
-    if (busy) return;
+    if (busy || suspended) return;
     const gen = uiGen;
     const rGen = ++reqGen;
     busy = true;
@@ -221,12 +279,12 @@
     try {
       const next = await action();
       // The screen may have been left (or moved on) while the command ran.
-      if (!alive || gen !== uiGen || rGen !== reqGen) return;
+      if (!alive || suspended || gen !== uiGen || rGen !== reqGen) return;
       code = "";
       password = "";
       applyState(next);
     } catch (err) {
-      if (!alive || gen !== uiGen || rGen !== reqGen) return;
+      if (!alive || suspended || gen !== uiGen || rGen !== reqGen) return;
       password = "";
       error = describeError(err);
       const failure = errorCode(err);
@@ -324,11 +382,26 @@
   $effect(() => {
     const currentToken = login.stage === "needQr" ? login.token : "";
     void currentToken;
+    qrImgError = false;
     qrHint = "";
     if (hintTimer) {
       clearTimeout(hintTimer);
       hintTimer = null;
     }
+  });
+
+  // Track directional glide (left/right) before the keyed stage mounts.
+  $effect.pre(() => {
+    const stage = login.stage;
+    if (lastDirStage === null) {
+      lastDirStage = stage;
+      return;
+    }
+    if (stage === lastDirStage) return;
+    const prevOrder = STAGE_ORDER[lastDirStage];
+    const nextOrder = STAGE_ORDER[stage];
+    stageDir = nextOrder > prevOrder ? "from-right" : "from-left";
+    lastDirStage = stage;
   });
 
   // A new login stage invalidates the leftovers of the previous screen: an
@@ -365,7 +438,7 @@
   // visual countdown smoothly every 1000ms. When it hits 0 the backend
   // re-exports the expired token, so the next check returns a fresh QR.
   $effect(() => {
-    if (login.stage !== "needQr") return;
+    if (suspended || login.stage !== "needQr") return;
     const { token, expires } = login;
     let live = true;
     // One QR check in flight per effect generation: the old tick could
@@ -381,20 +454,21 @@
       // answer, so a poll sent now would only race that answer. `busy` is read
       // inside the timer callback, not in the effect body, so it is not
       // tracked as a dependency.
-      if (qrCheckBusy || busy) return;
+      if (qrCheckBusy || busy || suspended) return;
       qrCheckBusy = true;
+      const checkGen = uiGen;
       api
         .checkQr()
         .then(
           (next) => {
             // A late answer after leaving the QR screen (cancel/phone switch)
-            // must not drag the UI back to needQr.
-            if (!live) return;
+            // or after a newer command committed must not drag the UI back.
+            if (!live || suspended || checkGen !== uiGen) return;
             failures = 0;
             // The connection is back: the poll hint expires on its own.
             pollError = "";
             // The command's answer is authoritative; just drop this poll.
-            if (busy) return;
+            if (busy || suspended || checkGen !== uiGen) return;
             // An unchanged QR must keep its original countdown baseline.
             if (next.stage === "needQr" && next.token === token && next.expires === expires) return;
             applyState(next);
@@ -421,7 +495,7 @@
     if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
       import("@tauri-apps/api/event")
         .then(({ listen }) =>
-          listen("kyus:qr-scanned", () => {
+          listen("project_alpha:qr-scanned", () => {
             if (live) checkNow();
           }),
         )
@@ -459,7 +533,7 @@
       class:on={login.stage === "needQr"}
       aria-pressed={login.stage === "needQr"}
       aria-label="Войти по QR-коду"
-      disabled={busy}
+      disabled={busy || suspended}
       onclick={() => {
         if (login.stage !== "needQr") run(api.loginQr);
       }}
@@ -471,7 +545,7 @@
       class:on={login.stage === "needPhone"}
       aria-pressed={login.stage === "needPhone"}
       aria-label="Войти по номеру"
-      disabled={busy}
+      disabled={busy || suspended}
       onclick={() => {
         if (login.stage !== "needPhone") run(api.backToPhone);
       }}
@@ -482,13 +556,18 @@
 {/snippet}
 
 <Card
-  title={login.stage === "needQr" ? "" : title}
-  wide={login.stage === "needQr"}
+  title=""
+  wide={login.stage === "needQr" || login.stage === "needPhone"}
   {top}
   headerRight={login.stage === "needQr" || login.stage === "needPhone" ? modeSwitch : undefined}
 >
+  <div class="stage-viewport" class:primary-stage={login.stage === "needQr" || login.stage === "needPhone"}>
   {#key login.stage}
-    <div class="stage-body">
+    <div
+      class="stage-body"
+      class:dir-left={stageDir === "from-left"}
+      class:dir-right={stageDir === "from-right"}
+    >
       {#if login.stage === "needQr"}
         <div class="qr-layout">
           <div class="qr-col">
@@ -497,13 +576,20 @@
                 {#key login.token}
                   <div class="qr-svg">
                     <!-- The backend renders the SVG; render as an inert data-URI image. -->
-                    {#if login.token.trimStart().startsWith("<svg")}
+                    {#if qrSvg && !qrImgError}
                       <img
                         class="qr-img"
-                        src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(login.token)}`}
+                        src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}`}
                         alt=""
                         draggable="false"
+                        onerror={() => {
+                          qrImgError = true;
+                        }}
                       />
+                    {:else}
+                      <div class="qr-fallback" role="status">
+                        <span>Не удалось отобразить QR-код</span>
+                      </div>
                     {/if}
                   </div>
                 {/key}
@@ -544,17 +630,19 @@
             <button
               class="action-btn qr-refresh-btn"
               type="button"
-              disabled={busy}
+              disabled={busy || suspended}
               onclick={refreshQr}
               use:squish={{ scale: 0.97 }}
             >
-              <Icon name="rotate" size={14} class={qrRefreshing ? "spinning" : ""} />
+              <Icon name={qrRefreshing ? "loading-ring" : "refresh"} size={14} />
               <span>Обновить код</span>
             </button>
           </div>
         </div>
       {:else}
-        <form onsubmit={submit}>
+        <div class="form-stage" class:centered={login.stage === "needPhone"}>
+          <h1 class="stage-title">{title}</h1>
+          <form onsubmit={submit}>
           {#if login.stage === "needPhone"}
             <label class="field">
               <span>Номер телефона в международном формате</span>
@@ -597,9 +685,10 @@
                   class="pw-toggle"
                   aria-label={showPassword ? "Скрыть пароль" : "Показать пароль"}
                   aria-pressed={showPassword}
+                  use:squish={{ scale: 0.88 }}
                   onclick={() => (showPassword = !showPassword)}
                 >
-                  <Icon name="eye" size={16} />
+                  <PasswordEyeIcon revealed={showPassword} size={16} />
                 </button>
               </div>
             </label>
@@ -609,7 +698,7 @@
             class="primary-btn"
             type="submit"
             aria-busy={busy}
-            disabled={busy ||
+            disabled={busy || suspended ||
               (login.stage === "needPhone" && phone.trim().length < 5) ||
               (login.stage === "needCode" && code.trim().length === 0) ||
               (login.stage === "needPassword" && password.length === 0)}
@@ -623,7 +712,7 @@
           <button
             class="action-btn"
             type="button"
-            disabled={busy}
+            disabled={busy || suspended}
             onclick={() => run(api.backToPhone)}
             use:squish={{ scale: 0.97 }}
           >
@@ -631,9 +720,11 @@
             <span>Другой номер</span>
           </button>
         {/if}
+        </div>
       {/if}
     </div>
   {/key}
+  </div>
 
   {#if error}
     <div class="alert-banner error" role="alert"><Icon name="alert-triangle" size={16} tone="solid" /><span>{error}</span></div>
@@ -661,9 +752,9 @@
     <div class="login-footer-links">
       {#if securityStatus?.hasPin && !securityStatus.revealed}
         <button
-          class="footer-link"
+          class="footer-link footer-link-icon"
           type="button"
-          disabled={busy || hiddenPinBusy}
+          disabled={busy || suspended || hiddenPinBusy}
           onclick={() => {
             hiddenPinDraft = "";
             hiddenPinError = "";
@@ -671,27 +762,45 @@
           }}
           use:squish={{ scale: 0.97 }}
         >
-          Разблокировать скрытые
+          <Icon name="lock" size={13} />
+          <span>Разблокировать скрытые</span>
         </button>
       {/if}
       <button
-        class="footer-link"
+        class="footer-link footer-link-icon"
         type="button"
-        disabled={busy}
+        disabled={busy || suspended}
         onclick={openNetworkSetup}
         use:squish={{ scale: 0.97 }}
       >
-        Прокси и WS-обход{#if netStatus?.tgWsProxyEnabled} · WS{:else if netStatus && netStatus.effectiveRoute !== "direct"} · {netStatus.effectiveRoute}{/if}
+        <Icon name="globe" size={13} />
+        <span>Прокси и WS-обход</span>
+        {#if netStatus?.tgWsProxyEnabled}
+          <span class="footer-pill ok">WS</span>
+        {:else if netStatus && netStatus.effectiveRoute !== "direct"}
+          <span class="footer-pill">{netStatus.effectiveRoute}</span>
+        {/if}
       </button>
       <button
-        class="footer-link"
+        class="footer-link footer-link-icon"
         class:attention={keysRejected}
         type="button"
-        disabled={busy}
+        disabled={busy || suspended}
         onclick={() => (confirmKeys = true)}
         use:squish={{ scale: 0.97 }}
       >
-        Сменить ключи API
+        <Icon name="key" size={13} />
+        <span>Сменить ключи API</span>
+      </button>
+      <button
+        class="footer-link theme-toggle-link"
+        type="button"
+        aria-label={activeTheme === "dark" ? "Переключить на светлую тему" : "Переключить на тёмную тему"}
+        onclick={toggleLoginTheme}
+        use:squish={{ scale: 0.97 }}
+      >
+        <ThemeGlyph theme={activeTheme === "dark" ? "light" : "dark"} size={14} />
+        <span>{THEME_LABEL[activeTheme === "dark" ? "light" : "dark"]} тема</span>
       </button>
     </div>
   {/snippet}
@@ -706,14 +815,8 @@
       aria-modal="true"
       aria-labelledby="login-hidden-pin-title"
       tabindex="-1"
+      bind:this={hiddenPinCardEl}
       onclick={(e) => e.stopPropagation()}
-      onkeydown={(e) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          closeHiddenUnlockModal();
-        }
-      }}
     >
       <form style="display:contents" onsubmit={submitHiddenPin}>
         <h3 id="login-hidden-pin-title">Скрытые аккаунты</h3>
@@ -739,6 +842,8 @@
     </div>
   </div>
 {/if}
+
+<svelte:window onkeydowncapture={onHiddenPinWindowKey} />
 
 {#if netModalOpen && NetworkSetupModalLazy.current}
   {@const NetworkSetupModal = NetworkSetupModalLazy.current}
@@ -819,17 +924,79 @@
     font-weight: 600;
   }
 
+  .stage-viewport {
+    overflow: visible;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .stage-viewport.primary-stage {
+    min-height: 256px;
+  }
+
   .stage-body {
     display: flex;
     flex-direction: column;
     gap: 16px;
-    animation: stage-in 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: stage-in 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .stage-body.dir-left {
+    animation: stage-in-left 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .stage-body.dir-right {
+    animation: stage-in-right 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .form-stage {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    width: 100%;
+  }
+
+  .form-stage.centered {
+    max-width: 392px;
+    margin: 0 auto;
+  }
+
+  .stage-title {
+    margin: 0;
+    font-size: calc(19px * var(--text-scale, var(--scale, 1)));
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1.25;
+    color: var(--text);
   }
 
   @keyframes stage-in {
     from {
       opacity: 0;
-      transform: translateY(6px);
+      transform: translate3d(0, 8px, 0) scale(0.99);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes stage-in-left {
+    from {
+      opacity: 0;
+      transform: translate3d(-20px, 0, 0) scale(0.988);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes stage-in-right {
+    from {
+      opacity: 0;
+      transform: translate3d(20px, 0, 0) scale(0.988);
     }
     to {
       opacity: 1;
@@ -856,17 +1023,22 @@
   }
 
   .qr-card {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    padding: 12px;
-    border-radius: 16px;
+    padding: 8px;
+    border-radius: 18px;
     background: #ffffff;
-    box-shadow: 0 8px 24px rgb(0 0 0 / 26%);
+    border: 1px solid rgb(206 224 252 / 22%);
+    box-shadow:
+      0 10px 26px rgb(0 0 0 / 34%),
+      0 2px 8px rgb(0 0 0 / 22%),
+      0 0 0 4px rgb(155 200 255 / 7%);
   }
 
   .qr-card.pulse {
-    animation: qr-pulse 360ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+    animation: qr-pulse 380ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   @keyframes qr-pulse {
@@ -874,10 +1046,7 @@
       transform: scale(1);
     }
     45% {
-      transform: scale(1.018);
-      box-shadow:
-        0 10px 28px rgb(0 0 0 / 32%),
-        0 0 0 3px rgb(255 255 255 / 16%);
+      transform: scale(1.022);
     }
     100% {
       transform: scale(1);
@@ -886,7 +1055,21 @@
 
   .qr-svg {
     display: inline-flex;
-    animation: qr-swap 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: qr-swap 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .qr-fallback {
+    width: 200px;
+    height: 200px;
+    display: grid;
+    place-items: center;
+    padding: 16px;
+    text-align: center;
+    border-radius: 10px;
+    background: #f1f5f9;
+    color: #334155;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.4;
   }
 
   @keyframes qr-swap {
@@ -974,7 +1157,7 @@
     width: 100%;
     padding: 8px 14px;
     border: 1px solid rgb(255 255 255 / 12%);
-    border-radius: 12px;
+    border-radius: var(--radius-control, 12px);
     background:
       linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
       color-mix(in srgb, var(--bg-input) 76%, rgb(var(--glass-rgb, 16 22 34) / 68%));
@@ -1016,19 +1199,6 @@
     filter: var(--icon-accent-glow);
   }
 
-  :global(.ox-icon.spinning) {
-    animation: spin-rotate 0.8s linear infinite;
-  }
-
-  @keyframes spin-rotate {
-    from {
-      transform: rotate(0deg);
-    }
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
   form {
     display: flex;
     flex-direction: column;
@@ -1049,7 +1219,7 @@
 
   .stage-body input {
     width: 100%;
-    border-radius: 12px;
+    border-radius: var(--radius-control, 12px);
     padding: 10px 12px;
     background:
       linear-gradient(180deg, rgb(255 255 255 / 4%) 0%, rgb(255 255 255 / 1%) 100%),
@@ -1072,7 +1242,7 @@
     position: relative;
     display: flex;
     align-items: center;
-    border-radius: 12px;
+    border-radius: var(--radius-control, 12px);
   }
 
   .pw-wrap input {
@@ -1099,7 +1269,11 @@
 
   .pw-toggle:hover:not(:disabled) {
     color: var(--text);
-    background: rgb(255 255 255 / 8%);
+    background: color-mix(in srgb, var(--text) 8%, transparent);
+  }
+
+  .pw-toggle[aria-pressed="true"] {
+    color: var(--accent);
   }
 
   .stage-note {
@@ -1239,28 +1413,36 @@
   }
 
   :global(:root[data-theme="light"]) .qr-card {
+    border-color: rgb(15 23 42 / 9%);
     box-shadow:
-      0 6px 20px rgb(15 23 42 / 10%),
-      0 0 0 1px rgb(15 23 42 / 8%);
+      0 6px 18px rgb(15 23 42 / 8%),
+      0 1px 4px rgb(15 23 42 / 5%);
   }
 
-  :global(:root[data-theme="light"]) .qr-card.pulse {
-    animation-name: qr-pulse-light;
+  .footer-link-icon,
+  .theme-toggle-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
 
-  @keyframes qr-pulse-light {
-    0% {
-      transform: scale(1);
-    }
-    45% {
-      transform: scale(1.018);
-      box-shadow:
-        0 8px 24px rgb(15 23 42 / 14%),
-        0 0 0 3px rgb(15 23 42 / 10%);
-    }
-    100% {
-      transform: scale(1);
-    }
+  .footer-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  }
+
+  .footer-pill.ok {
+    background: var(--ok-bg);
+    color: var(--ok);
+    border-color: var(--ok-border);
   }
 
   :global(:root[data-theme="light"]) .stage-body input {
@@ -1301,11 +1483,16 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .stage-viewport {
+      transition: none;
+    }
+
     .stage-body,
+    .stage-body.dir-left,
+    .stage-body.dir-right,
     .qr-svg,
     .qr-card.pulse,
-    .qr-hint,
-    :global(.ox-icon.spinning) {
+    .qr-hint {
       animation: none;
     }
 
@@ -1382,5 +1569,112 @@
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+  }
+
+  /* Coordinated login entrance after the welcome Liquid Glass icon docks into Card. */
+  .qr-card::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+    border-radius: 22px;
+    border: 2px solid color-mix(in srgb, var(--accent) 64%, transparent);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  :global([data-welcome-reveal="active"]) .qr-card {
+    animation: login-qr-bloom calc(560ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) calc(150ms * var(--anim-speed-scale, 1)) both;
+  }
+
+  :global([data-welcome-reveal="active"]) .qr-card::after {
+    animation: login-qr-halo calc(900ms * var(--anim-speed-scale, 1)) ease-out calc(220ms * var(--anim-speed-scale, 1)) both;
+  }
+
+  :global([data-welcome-reveal="active"]) .qr-title {
+    animation: login-stagger-up calc(440ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) calc(190ms * var(--anim-speed-scale, 1)) both;
+  }
+
+  :global([data-welcome-reveal="active"]) .qr-steps li:nth-child(1) {
+    animation: login-stagger-up calc(400ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) calc(250ms * var(--anim-speed-scale, 1)) both;
+  }
+
+  :global([data-welcome-reveal="active"]) .qr-steps li:nth-child(2) {
+    animation: login-stagger-up calc(400ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) calc(315ms * var(--anim-speed-scale, 1)) both;
+  }
+
+  :global([data-welcome-reveal="active"]) .qr-steps li:nth-child(3) {
+    animation: login-stagger-up calc(400ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) calc(380ms * var(--anim-speed-scale, 1)) both;
+  }
+
+  :global([data-welcome-reveal="active"]) .qr-timer,
+  :global([data-welcome-reveal="active"]) .qr-hint,
+  :global([data-welcome-reveal="active"]) .qr-refresh-btn {
+    animation: login-stagger-up calc(420ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) calc(435ms * var(--anim-speed-scale, 1)) both;
+  }
+
+  :global([data-welcome-reveal="active"]) .form-stage {
+    animation: login-stagger-up calc(480ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) calc(180ms * var(--anim-speed-scale, 1)) both;
+  }
+
+  @keyframes login-qr-bloom {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 10px, 0) scale(0.945);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes login-qr-halo {
+    0% {
+      opacity: 0;
+      transform: scale(0.97);
+    }
+    35% {
+      opacity: 0.72;
+      transform: scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: scale(1.02);
+    }
+  }
+
+  @keyframes login-stagger-up {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 8px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  :global(:root[data-reduced-motion="true"]) .qr-card,
+  :global(:root[data-reduced-motion="true"]) .qr-card::after,
+  :global(:root[data-reduced-motion="true"]) .qr-title,
+  :global(:root[data-reduced-motion="true"]) .qr-steps li,
+  :global(:root[data-reduced-motion="true"]) .qr-timer,
+  :global(:root[data-reduced-motion="true"]) .qr-hint,
+  :global(:root[data-reduced-motion="true"]) .qr-refresh-btn,
+  :global(:root[data-reduced-motion="true"]) .form-stage,
+  :global(:root[data-eco="true"]) .qr-card::after {
+    animation: none !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .qr-card,
+    .qr-card::after,
+    .qr-title,
+    .qr-steps li,
+    .qr-timer,
+    .qr-hint,
+    .qr-refresh-btn,
+    .form-stage {
+      animation: none !important;
+    }
   }
 </style>

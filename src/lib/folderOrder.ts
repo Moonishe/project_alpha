@@ -3,7 +3,7 @@
  */
 
 export function folderOrderKey(slot: string | undefined): string {
-  return `kyus.folderOrder:${slot || "default"}`;
+  return `project_alpha.folderOrder:${slot || "default"}`;
 }
 
 function sanitizeIds(raw: readonly unknown[]): number[] {

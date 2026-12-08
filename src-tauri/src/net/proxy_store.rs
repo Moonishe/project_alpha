@@ -238,7 +238,7 @@ impl ProxyEntry {
 }
 
 /// Validates that a VLESS entry uses only transport/security/flow combinations implemented by
-/// Kyus's pure-Rust VLESS client (`tcp`/`ws`, `none`/`tls`, empty `flow`) (#061).
+/// project_alpha's pure-Rust VLESS client (`tcp`/`ws`, `none`/`tls`, empty `flow`) (#061).
 pub fn validate_vless_entry(entry: &ProxyEntry) -> Result<(), String> {
     if parse_uuid_bytes(&entry.secret).is_none() {
         return Err("некорректный VLESS UUID".to_owned());

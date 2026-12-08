@@ -6,6 +6,8 @@
   import { rememberToastAnchor } from "./notify.svelte";
 
   let box = $state<HTMLDivElement>();
+  let stripEl = $state<HTMLDivElement>();
+  let stripOverflowing = $state(false);
   let scrollEl = $state<HTMLDivElement>();
   let hoverPillEl = $state<HTMLDivElement>();
   let hoverSpring: ReturnType<typeof createPillSpring> | null = null;
@@ -51,7 +53,18 @@
     void expandedSubmenuIndex;
     if (!box || (items.length === 0 && !strip && quickActions.length === 0)) {
       placed = false;
+      stripOverflowing = false;
       return;
+    }
+    const emojiCount = strip?.emojis.length ?? 0;
+    if (stripEl && emojiCount > 0 && emojiCount <= 7) {
+      const firstEmoji = stripEl.querySelector<HTMLElement>(".emoji");
+      const glyphPx = firstEmoji ? parseFloat(getComputedStyle(firstEmoji).fontSize) || 19 : 19;
+      const neededWidth = 16 + emojiCount * Math.max(30, Math.ceil(glyphPx * 1.5)) + Math.max(0, emojiCount - 1) * 2;
+      const availWidth = stripEl.clientWidth || box.offsetWidth;
+      stripOverflowing = availWidth > 0 && neededWidth > availWidth;
+    } else {
+      stripOverflowing = false;
     }
     const clampedLeft = Math.max(4, Math.min(x, window.innerWidth - box.offsetWidth - 4));
     const clampedTop = Math.max(4, Math.min(y, window.innerHeight - box.offsetHeight - 4));
@@ -229,7 +242,7 @@
           expandedSubmenuIndex = event.key === "ArrowRight" ? itemIdx : null;
           return;
         }
-        if (focusedItem?.holdVariant) {
+        if (focusedItem?.holdVariant && !focusedItem.holdVariant.pressOnly) {
           event.preventDefault();
           if (holdTimer !== null) {
             clearTimeout(holdTimer);
@@ -310,7 +323,7 @@
     }
     hoveredDanger = Boolean(item.danger);
     hoverSpring?.sync(target);
-    if (item.holdVariant) {
+    if (item.holdVariant && !item.holdVariant.pressOnly) {
       if (morphedIndex !== index) {
         morphedIndex = null;
         startHoldTimer(index, item.holdVariant.delayMs ?? 450);
@@ -318,6 +331,16 @@
     } else if (pressedIndex === null) {
       clearHoldMorph();
     }
+  }
+
+  function hoverSubmenuItem(sub: MenuItem, target: HTMLElement) {
+    if (sub.disabled) {
+      clearHoverPill();
+      return;
+    }
+    hoveredDanger = Boolean(sub.danger);
+    hoverSpring?.sync(target);
+    if (pressedIndex === null) clearHoldMorph();
   }
 
   function pointerDownItem(event: PointerEvent, item: MenuItem, index: number) {
@@ -344,6 +367,7 @@
 
 <svelte:window
   onkeydowncapture={(event) => {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if ((contextMenu.items.length > 0 || contextMenu.strip || contextMenu.quickActions.length > 0) && event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -409,7 +433,8 @@
     {#if contextMenu.strip}
       <div
         class="strip glass-surface"
-        class:scrollable={contextMenu.strip.emojis.length > 7}
+        class:scrollable={contextMenu.strip.emojis.length > 7 || stripOverflowing}
+        bind:this={stripEl}
         use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}
       >
         {#each contextMenu.strip.emojis as emoji (emoji)}
@@ -499,7 +524,9 @@
                 <span class="menu-label">{item.label}</span>
               {/if}
               {#if item.submenu?.length}
-                <span class="shortcut">{expandedSubmenuIndex === index ? "▾" : "▸"}</span>
+                <span class="shortcut">
+                  <Icon name={expandedSubmenuIndex === index ? "chevron-down" : "chevron-right"} size={13} tone="solid" />
+                </span>
               {:else if item.shortcut}
                 <span class="shortcut">{item.shortcut}</span>
               {/if}
@@ -511,9 +538,11 @@
                     type="button"
                     role="menuitem"
                     class="submenu-row"
+                    class:danger={sub.danger}
                     data-parent-idx={index}
                     tabindex="-1"
                     disabled={sub.disabled}
+                    onpointerenter={(event) => hoverSubmenuItem(sub, event.currentTarget)}
                     onclick={(e) => runSubmenuItem(sub, e)}
                   >
                     <span class="menu-label">{sub.label}</span>
@@ -532,7 +561,7 @@
   .menu {
     position: fixed;
     z-index: var(--z-menu, 70);
-    min-width: 190px;
+    min-width: min(190px, calc(100vw - 16px));
     max-width: min(324px, calc(100vw - 16px));
     max-height: calc(100vh - 8px);
     overflow-y: auto;
@@ -660,7 +689,7 @@
     box-sizing: border-box;
     display: grid;
     grid-auto-flow: column;
-    grid-auto-columns: minmax(36px, 1fr);
+    grid-auto-columns: minmax(0, 1fr);
     align-items: center;
     gap: 2px;
     padding: 5px 8px;
@@ -671,6 +700,10 @@
     overflow: visible;
     transform-origin: var(--menu-origin, top left);
     animation: menu-pop 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  .strip.glass-surface:not(.scrollable) > .emoji {
+    min-width: 0;
   }
 
   .strip.glass-surface.scrollable {
@@ -688,8 +721,8 @@
   }
 
   .strip.glass-surface.scrollable > .emoji {
-    flex: 0 0 36px;
-    width: 36px;
+    flex: 0 0 max(36px, 1.8em);
+    width: max(36px, 1.8em);
   }
 
   .strip.glass-surface > .emoji {
@@ -738,6 +771,11 @@
 
   .submenu-row:hover {
     color: var(--text);
+  }
+
+  .submenu-row.danger,
+  .submenu-row.danger:hover {
+    color: var(--danger);
   }
 
   .menu-items.glass-surface {
@@ -923,6 +961,22 @@
     background: transparent;
   }
 
+  .menu.glass-wrap .quick-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+  }
+
+  .menu.glass-wrap .quick-btn.danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger) 15%, transparent);
+  }
+
+  :global(:root[data-theme="light"]) .menu.glass-wrap .quick-btn:hover:not(:disabled) {
+    background: rgb(15 23 42 / 9%);
+  }
+
+  :global(:root[data-theme="light"]) .menu.glass-wrap .quick-btn.danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger) 13%, transparent);
+  }
+
   .menu.glass-wrap button:disabled:hover {
     background: transparent;
   }
@@ -961,6 +1015,8 @@
 
   :global(:root[data-eco="true"]) .strip.glass-surface,
   :global(:root[data-hq="false"]) .strip.glass-surface,
+  :global(:root[data-eco="true"]) .quick-bar.glass-surface,
+  :global(:root[data-hq="false"]) .quick-bar.glass-surface,
   :global(:root[data-eco="true"]) .menu-items.glass-surface,
   :global(:root[data-hq="false"]) .menu-items.glass-surface {
     background: var(--bg-raised);
@@ -988,11 +1044,39 @@
 
   @media (prefers-reduced-transparency: reduce) {
     .strip.glass-surface,
+    .quick-bar.glass-surface,
     .menu-items.glass-surface {
       background: var(--bg-raised);
       backdrop-filter: none;
       -webkit-backdrop-filter: none;
     }
+  }
+
+  :global(:root[data-reduced-motion="true"]) .strip.glass-surface,
+  :global(:root[data-reduced-motion="true"]) .strip.glass-surface > .emoji,
+  :global(:root[data-reduced-motion="true"]) .quick-bar.glass-surface,
+  :global(:root[data-reduced-motion="true"]) .menu-items.glass-surface,
+  :global(:root[data-reduced-motion="true"]) .menu-items-scroll,
+  :global(:root[data-reduced-motion="true"]) .morph-charge {
+    animation: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .menu.glass-wrap .ico,
+  :global(:root[data-reduced-motion="true"]) .menu.glass-wrap .emoji,
+  :global(:root[data-reduced-motion="true"]) .menu-hover-pill,
+  :global(:root[data-reduced-motion="true"]) .hold-ico,
+  :global(:root[data-reduced-motion="true"]) .hold-ico.swapped .ico-layer,
+  :global(:root[data-reduced-motion="true"]) .morph-layer,
+  :global(:root[data-reduced-motion="true"]) .morph-charge,
+  :global(:root[data-reduced-motion="true"]) .morph-charge.done {
+    transition: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .menu.glass-wrap button:hover:not(:disabled) .ico,
+  :global(:root[data-reduced-motion="true"]) .menu.glass-wrap button:focus-visible .ico,
+  :global(:root[data-reduced-motion="true"]) .menu.glass-wrap .emoji:hover,
+  :global(:root[data-reduced-motion="true"]) .menu.glass-wrap .strip.glass-surface.scrollable .emoji:hover {
+    transform: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

@@ -445,9 +445,9 @@ async fn relay_stream_vless<R>(
 {
     let (mut cr, mut cw) = tokio::io::split(client);
     let (mut rr, mut rw) = tokio::io::split(remote);
-    if rw.write_all(&req_hdr).await.is_err() {
+    let Ok(Ok(())) = tokio::time::timeout(CONNECT_TIMEOUT, rw.write_all(&req_hdr)).await else {
         return;
-    }
+    };
     let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
 
     let progress = tokio::sync::Notify::new();
@@ -562,24 +562,32 @@ async fn relay_ws_vless(
     req_hdr: Vec<u8>,
     target_label: &str,
 ) {
-    if ws.send_binary(&req_hdr).await.is_err() {
+    let Ok(Ok(())) = tokio::time::timeout(CONNECT_TIMEOUT, ws.send_binary(&req_hdr)).await else {
         return;
-    }
+    };
     let (mut cr, mut cw) = tokio::io::split(client);
     let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
+    let progress = tokio::sync::Notify::new();
+    let idle = async {
+        while tokio::time::timeout(IDLE_TIMEOUT, progress.notified())
+            .await
+            .is_ok()
+        {}
+    };
 
     let up = async {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
-            let Ok(Ok(n)) = tokio::time::timeout(IDLE_TIMEOUT, cr.read(&mut buf)).await else {
+            let Ok(n) = cr.read(&mut buf).await else {
                 break;
             };
             if n == 0 {
                 break;
             }
-            if ws.send_binary(&buf[..n]).await.is_err() {
+            let Ok(Ok(())) = tokio::time::timeout(IDLE_TIMEOUT, ws.send_binary(&buf[..n])).await else {
                 break;
-            }
+            };
+            progress.notify_one();
             watchdog
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -590,12 +598,16 @@ async fn relay_ws_vless(
     let down = async {
         let mut header_buf = Vec::new();
         let mut header_done = false;
+        // Shared `idle` branch in `select!` enforces IDLE_TIMEOUT across both
+        // directions so continuous upload-only traffic is not killed by a quiet downstream.
+        const RECV_SLICE: Duration = Duration::from_secs(86_400);
         loop {
-            let Ok(data) = ws.recv(IDLE_TIMEOUT).await else {
+            let Ok(data) = ws.recv(RECV_SLICE).await else {
                 break;
             };
             if header_done {
                 if !data.is_empty() {
+                    progress.notify_one();
                     watchdog
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -610,6 +622,7 @@ async fn relay_ws_vless(
                     Ok(None) => continue,
                     Ok(Some(consumed)) => {
                         header_done = true;
+                        progress.notify_one();
                         let tail = &header_buf[consumed..];
                         if !tail.is_empty() {
                             watchdog
@@ -651,6 +664,7 @@ async fn relay_ws_vless(
     tokio::select! {
         _ = up => {},
         _ = down => {},
+        _ = idle => {},
         _ = guard => {},
     }
     ws.close().await;

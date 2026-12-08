@@ -13,7 +13,7 @@
       ? "check-circle"
       : toastState.kind === "error" || toastState.kind === "warn"
         ? "alert-triangle"
-        : "info-circle",
+        : "info",
   );
 
   const anchoredPos = $derived.by(() => {
@@ -45,6 +45,7 @@
       bind:offsetHeight={toastHeight}
       data-kind={toastState.kind}
       role="status"
+      aria-live={toastState.kind === "error" ? "assertive" : "polite"}
       use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}
     >
       <span class="toast-icon" aria-hidden="true">
@@ -224,6 +225,14 @@
       backdrop-filter: none;
       -webkit-backdrop-filter: none;
     }
+  }
+
+  :global(:root[data-reduced-motion="true"]) .toast.glass-surface,
+  :global(:root[data-reduced-motion="true"]) .toast.anchored.glass-surface,
+  :global(:root[data-reduced-motion="true"]) .toast.glass-surface.leaving,
+  :global(:root[data-reduced-motion="true"]) .toast.anchored.glass-surface.leaving,
+  :global(:root[data-reduced-motion="true"]) .toast-icon {
+    animation: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

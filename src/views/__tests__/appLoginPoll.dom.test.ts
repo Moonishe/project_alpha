@@ -31,15 +31,15 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("App account list refetch during QR polling", () => {
-  it("does not refetch accounts_list on every poll tick", async () => {
+describe("App adding-account status refetch during QR polling", () => {
+  it("does not refetch accounts_adding on every poll tick", async () => {
     stubCommand("get_state", () => qrState());
-    stubCommand("accounts_list", () => []);
+    stubCommand("accounts_adding", () => false);
     render(App);
     await settle();
 
     expect(screen.getByRole("img", { name: "QR-код для входа в Telegram" })).toBeTruthy();
-    expect(callsOf("accounts_list")).toHaveLength(1);
+    expect(callsOf("accounts_adding")).toHaveLength(1);
 
     for (let round = 0; round < 3; round += 1) {
       const check = deferredInvoke<UiState>("check_qr");
@@ -49,15 +49,15 @@ describe("App account list refetch during QR polling", () => {
     }
 
     // The stage never changed: the polling answers must not reset the
-    // "are there other accounts?" check every couple of seconds.
+    // "is an account add in progress?" check every couple of seconds.
     expect(callsOf("check_qr")).toHaveLength(3);
-    expect(callsOf("accounts_list")).toHaveLength(1);
+    expect(callsOf("accounts_adding")).toHaveLength(1);
   });
 
   it("counts down across repeated replies for the same QR and resets for a new token", async () => {
     const initial = { ...qrState(), expires: Math.floor(Date.now() / 1000) + 20 };
     stubCommand("get_state", () => initial);
-    stubCommand("accounts_list", () => []);
+    stubCommand("accounts_adding", () => false);
     stubCommand("check_qr", () => ({ ...initial }));
     const { container } = render(App);
     await settle();

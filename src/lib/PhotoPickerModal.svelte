@@ -665,7 +665,7 @@
               aria-label={`Удалить папку ${folder.name}`}
               title="Удалить папку"
               onclick={() => void removeCustomFolder(folder.path)}
-            >×</button>
+            ><Icon name="close" size={14} tone="solid" /></button>
           </div>
         {:else}
           <button
@@ -864,7 +864,8 @@
     padding: 18px 20px;
     border-radius: var(--radius-sheet, 22px);
     font-size: calc(14px * var(--text-scale, var(--scale, 1)));
-    overflow: clip;
+    overflow-x: clip;
+    overflow-y: auto;
     animation: pp-box-in 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
@@ -910,8 +911,10 @@
     align-items: center;
     justify-content: center;
     min-width: 24px;
-    height: 22px;
-    padding: 0 7px;
+    min-height: 22px;
+    height: auto;
+    padding: 1px 7px;
+    line-height: 1.2;
     border-radius: 999px;
     border: 1px solid var(--contour-edge);
     background: color-mix(in srgb, var(--bg-input) 82%, transparent);
@@ -926,11 +929,15 @@
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .pp-filter-seg {
     display: inline-grid;
-    grid-template-columns: repeat(3, auto);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    min-width: 0;
+    max-width: 100%;
     gap: 2px;
     padding: 3px;
     border-radius: 11px;
@@ -943,7 +950,10 @@
     border-radius: 8px;
     background: transparent;
     color: var(--text-dim);
+    min-width: 0;
     padding: 4px 10px;
+    white-space: normal;
+    overflow-wrap: anywhere;
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     cursor: pointer;
@@ -1050,7 +1060,7 @@
     border-radius: 50%;
     background: transparent;
     color: var(--text-dim);
-    font-size: 14px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
     cursor: pointer;
     transition: background-color 140ms ease, color 140ms ease;
@@ -1110,7 +1120,7 @@
   .pp-grid-area {
     position: relative;
     flex: 1;
-    min-height: 0;
+    min-height: min(160px, 30dvh);
     display: flex;
     flex-direction: column;
     border-radius: 14px;
@@ -1143,11 +1153,12 @@
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
+    scrollbar-gutter: stable;
   }
 
   .pp-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(112px, 100%), 1fr));
     gap: 8px;
     padding: 10px;
   }
@@ -1234,16 +1245,20 @@
     top: 6px;
     right: 6px;
     z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     min-width: 22px;
-    height: 22px;
-    padding: 0 5px;
+    min-height: 22px;
+    height: auto;
+    padding: 1px 5px;
     border-radius: 999px;
     border: 1.5px solid rgb(255 255 255 / 82%);
     background: rgb(10 14 22 / 46%);
     color: var(--accent-text, #fff);
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
-    line-height: 19px;
+    line-height: 1.2;
     text-align: center;
     font-variant-numeric: tabular-nums;
     pointer-events: none;
@@ -1311,7 +1326,10 @@
   .pp-foot-left,
   .pp-foot-right {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
+    min-width: 0;
+    max-width: 100%;
     gap: 8px;
   }
 
@@ -1375,6 +1393,18 @@
     border-color: var(--accent);
   }
 
+  :global(:root[data-theme="light"]) .pp-folder-chip-inner,
+  :global(:root[data-theme="light"]) .pp-folder-chip-inner.active {
+    background: transparent;
+  }
+
+  :global(:root[data-theme="light"]) .pp-folder-chip:not(.pp-folder-chip-inner):hover:not(.active),
+  :global(:root[data-theme="light"]) .pp-add-folder-btn:hover,
+  :global(:root[data-theme="light"]) .pp-folder-chip-wrap:hover:not(.active) {
+    background: rgb(255 255 255 / 96%);
+    border-color: rgb(15 23 42 / 22%);
+  }
+
   :global(:root[data-theme="light"]) .pp-grid-area {
     background: rgb(15 23 42 / 4%);
     border-color: rgb(15 23 42 / 10%);
@@ -1397,9 +1427,21 @@
     filter: brightness(0.95);
   }
 
-  :global([data-eco="true"]) .backdrop,
-  :global([data-eco="true"]) .pp-box {
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .backdrop,
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .pp-box {
     animation: none;
+  }
+
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) :is(
+    .pp-seg-btn,
+    .pp-folder-chip,
+    .pp-add-folder-btn,
+    .pp-folder-chip-wrap,
+    .pp-folder-remove,
+    .pp-tile,
+    .pp-order-pill
+  ) {
+    transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

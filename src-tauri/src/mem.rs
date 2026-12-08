@@ -71,7 +71,7 @@ async fn pause_on(notify: &tokio::sync::Notify, visible: impl Fn() -> bool) {
     }
 }
 
-/// Keeps "kyus — 64 МБ ОЗУ" in the main window's title. A Tokio task (no
+/// Keeps "project_alpha — 64 МБ ОЗУ" in the main window's title. A Tokio task (no
 /// dedicated OS thread / stack) that ticks every `TITLE_EVERY` while the window
 /// is on screen and parks on `WAKE` — without any timer — while it is not.
 pub fn show_in_title<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
@@ -107,8 +107,8 @@ pub fn show_in_title<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
             let unread = UNREAD.load(std::sync::atomic::Ordering::Relaxed);
             let count = if unread > 0 { format!(" ({unread})") } else { String::new() };
             let title = match info {
-                Some(info) => format!("kyus{count} — {} МБ ОЗУ", info.bytes / (1024 * 1024)),
-                None => format!("kyus{count}"),
+                Some(info) => format!("project_alpha{count} — {} МБ ОЗУ", info.bytes / (1024 * 1024)),
+                None => format!("project_alpha{count}"),
             };
             if title != shown && window.set_title(&title).is_ok() {
                 shown = title;
@@ -270,7 +270,7 @@ mod imp {
     pub fn probe_checked(pids: &[u32], mut accept: impl FnMut(u32, u64) -> bool) -> TreeProbe {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::GetProcessTimes;
-        let mut alive = HashSet::new();
+        let mut alive = HashSet::with_capacity(pids.len());
         let mut info = MemInfo {
             bytes: 0,
             processes: 0,
@@ -378,7 +378,7 @@ mod imp {
 
     pub fn probe_checked(pids: &[u32], mut accept: impl FnMut(u32, u64) -> bool) -> TreeProbe {
         use std::os::fd::AsRawFd;
-        let mut alive = HashSet::new();
+        let mut alive = HashSet::with_capacity(pids.len());
         let mut info = MemInfo {
             bytes: 0,
             processes: 0,

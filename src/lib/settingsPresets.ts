@@ -2,10 +2,12 @@ import { getCurrentAccountSlot } from "./ipc";
 import { exportSettingsJson, getSettingsDefaultsSnapshot, importSettingsJson } from "./settings.svelte";
 import type { Theme } from "./theme";
 
-const PRESETS_KEY = "kyus.settings.presets";
+const PRESETS_KEY = "project_alpha.settings.presets";
+const LEGACY_PRESETS_KEY = "kyus.settings.presets";
 const MAX_PRESETS = 20;
 const SECRET_SETTING_KEYS = new Set(["groqApiKey", "llmApiKeys", "translationDeeplKey"]);
-export const SAVED_PRESET_TAG = "#kyus_preset";
+export const SAVED_PRESET_TAG = "#project_alpha_preset";
+export const LEGACY_SAVED_PRESET_TAG = "#kyus_preset";
 
 function presetsStorageKey(slot = getCurrentAccountSlot()): string {
   return slot ? `${PRESETS_KEY}:${slot}` : PRESETS_KEY;
@@ -15,6 +17,7 @@ export function clearSettingsPresetsSlot(slot: string): void {
   if (!slot) return;
   try {
     localStorage.removeItem(presetsStorageKey(slot));
+    localStorage.removeItem(`${LEGACY_PRESETS_KEY}:${slot}`);
   } catch {
     // Ignore storage errors.
   }
@@ -64,15 +67,18 @@ export function listSettingsPresets(slot = getCurrentAccountSlot()): SettingsPre
     const key = presetsStorageKey(slot);
     const stored = localStorage.getItem(key);
     if (slot && stored === null) {
-      const legacy = parsePresetsList(localStorage.getItem(PRESETS_KEY));
-      if (legacy.length > 0) {
-        try {
-          localStorage.setItem(key, JSON.stringify(legacy));
-          localStorage.removeItem(PRESETS_KEY);
-        } catch {
-          // Storage full or disabled; still return parsed legacy presets cleanly.
+      const legacyCandidates = [`${LEGACY_PRESETS_KEY}:${slot}`, PRESETS_KEY, LEGACY_PRESETS_KEY];
+      for (const candidate of legacyCandidates) {
+        const legacy = parsePresetsList(localStorage.getItem(candidate));
+        if (legacy.length > 0) {
+          try {
+            localStorage.setItem(key, JSON.stringify(legacy));
+            localStorage.removeItem(candidate);
+          } catch {
+            // Storage full or disabled; still return parsed legacy presets cleanly.
+          }
+          return legacy;
         }
-        return legacy;
       }
       return [];
     }
@@ -142,8 +148,8 @@ export function deleteSettingsPreset(id: string, slot = getCurrentAccountSlot())
  * Saved Messages (only non-default keys are serialized so it fits easily inside
  * Telegram's 4096-character limit without external bots).
  */
-export function buildSavedMessagesBackupPayload(presetName = "Kyus", includeTheme = true, theme?: Theme): string {
-  const cleanName = sanitizePresetName(presetName) || "Kyus";
+export function buildSavedMessagesBackupPayload(presetName = "project_alpha", includeTheme = true, theme?: Theme): string {
+  const cleanName = sanitizePresetName(presetName) || "project_alpha";
   const parsed = JSON.parse(exportSettingsJson(includeTheme, theme)) as {
     schemaVersion: number;
     themeIncluded: boolean;
@@ -183,7 +189,7 @@ export function parseSavedMessagesBackupPayload(text: string): { name: string; j
     return fallback >= 0 ? text.slice(fallback).trim() : "";
   })();
   if (!raw) {
-    throw new Error("В сообщении нет данных пресета Kyus");
+    throw new Error("В сообщении нет данных пресета project_alpha");
   }
   const parsed = JSON.parse(raw) as {
     schemaVersion?: unknown;
@@ -193,7 +199,7 @@ export function parseSavedMessagesBackupPayload(text: string): { name: string; j
     settings?: unknown;
   };
   if (parsed.schemaVersion !== 1 || !parsed.settings || typeof parsed.settings !== "object") {
-    throw new Error("Неизвестный формат пресета Kyus");
+    throw new Error("Неизвестный формат пресета project_alpha");
   }
   const name =
     typeof parsed.name === "string" && parsed.name.trim()

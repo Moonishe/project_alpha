@@ -99,12 +99,13 @@ describe("NetworkSettingsSection", () => {
       return { ...base, proxySubscriptions: [savedSub], mediaRouteMode: p.mode, mediaProxyId: p.proxyId };
     });
 
-    const { getByLabelText, getByText } = render(NetworkSettingsSection, {
+    const { getByLabelText, getByRole, getByText, queryByText } = render(NetworkSettingsSection, {
       props: { privacy: base },
     });
     await settle();
 
-    await fireEvent.click(getByText("+ Подписка"));
+    expect(queryByText("+ Подписка")).toBeNull();
+    await fireEvent.click(getByRole("button", { name: "Подписка" }));
     await settle();
 
     await fireEvent.input(getByLabelText("URL подписки"), {
@@ -178,12 +179,12 @@ describe("NetworkSettingsSection", () => {
       throw new Error("timeout");
     });
 
-    const { getByLabelText, getByText, queryByLabelText } = render(NetworkSettingsSection, {
+    const { getByLabelText, getByRole, getByText, queryByLabelText } = render(NetworkSettingsSection, {
       props: { privacy: base },
     });
     await settle();
 
-    await fireEvent.click(getByText("+ Подписка"));
+    await fireEvent.click(getByRole("button", { name: "Подписка" }));
     await settle();
 
     await fireEvent.input(getByLabelText("URL подписки"), {
@@ -236,5 +237,48 @@ describe("NetworkSettingsSection", () => {
     expect(container.querySelector(".net-proxy-item.active")).toBeNull();
     expect(getByText("перекрыт WS")).toBeTruthy();
     expect(getByText("без TLS")).toBeTruthy();
+  });
+
+  it("renders a collapsed advanced disclosure by default and switches connection modes via the 3-tile chooser", async () => {
+    const base = makeSettings();
+    stubCommand("net_set_tg_ws_proxy", (args: unknown[]) => {
+      const p = args[0] as { enabled: boolean; dcMap: string };
+      return { ...base, tgWsProxyEnabled: p.enabled, tgWsProxyDcMap: p.dcMap };
+    });
+    stubCommand("net_set_proxy_enabled", (args: unknown[]) => {
+      const p = args[0] as { enabled: boolean };
+      return { ...base, tgWsProxyEnabled: false, proxyEnabled: p.enabled };
+    });
+
+    const { container, getByRole } = render(NetworkSettingsSection, {
+      props: { privacy: base },
+    });
+    await settle();
+
+    const advanced = container.querySelector<HTMLDetailsElement>("details.net-advanced");
+    expect(advanced).not.toBeNull();
+    expect(advanced!.open).toBe(false);
+
+    const wsTile = getByRole("radio", { name: /WS-обход/ });
+    await fireEvent.click(wsTile);
+    await settle();
+    expect(callsOf("net_set_tg_ws_proxy")).toHaveLength(1);
+    expect(wsTile.getAttribute("aria-checked")).toBe("true");
+
+    const proxyTile = getByRole("radio", { name: /Свой прокси/ });
+    await fireEvent.click(proxyTile);
+    await settle();
+    expect(callsOf("net_set_proxy_enabled")).toHaveLength(1);
+    expect(proxyTile.getAttribute("aria-checked")).toBe("true");
+    expect(proxyTile.getAttribute("tabindex")).toBe("0");
+    expect(wsTile.getAttribute("tabindex")).toBe("-1");
+
+    // ArrowLeft navigates back to WS-обход and does NOT commit unsaved DC:IP draft text.
+    const dcInput = container.querySelector<HTMLInputElement>('input[aria-label="Свои DC:IP для TG WS-Proxy"]')!;
+    await fireEvent.input(dcInput, { target: { value: "2:1.2.3.4" } });
+    await fireEvent.keyDown(proxyTile, { key: "ArrowLeft" });
+    await settle();
+    const wsCalls = callsOf("net_set_tg_ws_proxy");
+    expect((wsCalls[wsCalls.length - 1]?.args[0] as { dcMap: string }).dcMap).toBe("");
   });
 });

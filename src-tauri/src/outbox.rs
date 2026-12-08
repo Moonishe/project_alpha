@@ -339,6 +339,7 @@ fn next_ready_filtered(db: &Db, now: i64, blocked_peers: &[i64]) -> Result<Optio
     })
 }
 
+#[cfg(test)]
 fn next_ready(db: &Db, now: i64) -> Result<Option<Job>, UiError> {
     next_ready_filtered(db, now, &[])
 }
@@ -1411,6 +1412,14 @@ pub(crate) async fn change_outgoing(
         remove(&handles.db, id)?;
         discard_files(&tg.outbox_folder(&handles), job.staged_ids());
     } else {
+        if job.error.as_deref().is_some_and(|e| {
+            e.starts_with("CORRUPT_ROW") || e.starts_with("PEER_PURGE_")
+        }) {
+            return Err(UiError::new(
+                "OUTBOX_NOT_RETRYABLE",
+                "Сообщение нельзя отправить повторно: удалите его из очереди",
+            ));
+        }
         retry(&handles.db, id, now())?;
     }
     drop(active);
@@ -1559,7 +1568,7 @@ mod tests {
     #[test]
     fn restarts_retry_the_same_random_id_without_mixing_peers_or_topics() {
         let path = std::env::temp_dir().join(format!(
-            "kyus-outbox-{}-{}.db",
+            "project_alpha-outbox-{}-{}.db",
             std::process::id(),
             actions::generate_random_ids(1)[0]
         ));
@@ -1664,7 +1673,7 @@ mod tests {
             std::process::id(),
             actions::generate_random_ids(1)[0].unsigned_abs()
         );
-        let root = std::env::temp_dir().join(format!("kyus-test-{slot}"));
+        let root = std::env::temp_dir().join(format!("project_alpha-test-{slot}"));
         std::fs::create_dir(&root).unwrap();
         let folder = root.join("outbox");
         let db_path = root.join("chat.db");
@@ -1830,7 +1839,7 @@ mod tests {
         assert!(get(&db, j1).unwrap().is_none());
         assert!(get(&db, j2).unwrap().is_some());
 
-        let root = std::env::temp_dir().join(format!("kyus-outbox-abort-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("project_alpha-outbox-abort-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(outbox_file(&root, 999), b"staged").unwrap();
@@ -1966,7 +1975,7 @@ mod tests {
     #[test]
     fn peer_purge_pending_hides_rows_across_restart_and_clear_restores_them() {
         let path = std::env::temp_dir().join(format!(
-            "kyus-outbox-purge-pending-{}-{}.db",
+            "project_alpha-outbox-purge-pending-{}-{}.db",
             std::process::id(),
             actions::generate_random_ids(1)[0].unsigned_abs()
         ));
@@ -2086,7 +2095,7 @@ mod tests {
     #[test]
     fn wave3_orphan_reconcile_cleans_only_old_unreferenced_data_files() {
         let db = crate::store::open(":memory:").unwrap();
-        let folder = std::env::temp_dir().join(format!("kyus-outbox-orphans-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("project_alpha-outbox-orphans-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
 

@@ -1,13 +1,13 @@
 /**
  * Performance & Eco coordinator for Liquid Glass and springs.
  *
- * Watches page visibility and optional Tauri `kyus:eco` minimization events,
+ * Watches page visibility and optional Tauri `project_alpha:eco` minimization events,
  * evicting SVG filters and stopping rAF spring loops whenever hidden/minimized.
  */
 
 import { pageVisible } from "../viewport.svelte";
 import { evictUnreferencedAvatars } from "../ipc";
-import { evictAllGlass, refreshAllGlass } from "./optics";
+import { evictAllGlass, refreshAllGlass, trimGlassCaches } from "./optics";
 import { pauseAllSprings } from "./spring";
 
 let rustMinimized = false;
@@ -45,6 +45,12 @@ export function initPerfEco(): () => void {
   let disposed = false;
   const unlisteners: Array<() => void> = [];
 
+  if (typeof window !== "undefined") {
+    const onBlur = () => trimGlassCaches();
+    window.addEventListener("blur", onBlur);
+    unlisteners.push(() => window.removeEventListener("blur", onBlur));
+  }
+
   applyEcoState();
 
   const stopEffect = $effect.root(() => {
@@ -55,7 +61,7 @@ export function initPerfEco(): () => void {
   });
 
   async function register(
-    name: "kyus:eco" | "kyus:bg-idle",
+    name: "project_alpha:eco" | "project_alpha:bg-idle",
     update: (value: boolean) => void,
   ): Promise<void> {
     const { listen } = await import("@tauri-apps/api/event");
@@ -75,12 +81,12 @@ export function initPerfEco(): () => void {
   }
 
   if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-    void register("kyus:eco", (value) => {
+    void register("project_alpha:eco", (value) => {
       rustMinimized = value;
     }).catch(() => {
       // Running without event capability; visibilitychange still governs eco.
     });
-    void register("kyus:bg-idle", (value) => {
+    void register("project_alpha:bg-idle", (value) => {
       rustBgIdle = value;
     }).catch(() => {
       // Running without event capability; visibilitychange still governs eco.

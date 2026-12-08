@@ -22,7 +22,7 @@ const FILE_MIGRATE_ERROR: i32 = 303;
 const MAX_DOWNLOAD_RETRIES: usize = 8;
 
 const DANGEROUS_AUTO_DOWNLOAD_EXTS: &[&str] = &[
-    "exe", "msi", "msp", "msix", "appx", "appxbundle", "bat", "cmd", "com", "ps1", "psm1",
+    "exe", "msi", "msp", "msix", "msixbundle", "appx", "appxbundle", "bat", "cmd", "com", "ps1", "psm1",
     "psd1", "vbs", "vbe", "vb", "vbscript", "js", "jse", "ws", "wsf", "wsh", "wsc", "sct",
     "hta", "cpl", "pif", "scr", "reg", "msc", "inf", "dll", "jar", "lnk", "url", "scf",
     "chm", "vhd", "vhdx", "appref-ms", "settingcontent-ms", "library-ms",
@@ -39,6 +39,7 @@ const DANGEROUS_AUTO_DOWNLOAD_MIMES: &[&str] = &[
     "application/x-msdos-program",
     "application/vnd.microsoft.portable-executable",
     "application/x-msi",
+    "application/msixbundle",
     "application/x-ms-shortcut",
     "application/x-executable",
     "application/x-sh",
@@ -120,15 +121,22 @@ pub(crate) fn is_auto_download_blocked(
             ) && !c.is_control()
         })
         .collect();
-    // Strip NTFS Alternate Data Streams (e.g. `payload.exe::$DATA`) and trailing dots/spaces.
-    let without_ads = cleaned.split(':').next().unwrap_or(&cleaned);
-    let trimmed = without_ads.trim().trim_end_matches(['.', ' ']);
-    let Some((_, ext)) = trimmed.rsplit_once('.') else {
-        return false;
-    };
-    let ext = ext.to_ascii_lowercase();
-    (block_dangerous && DANGEROUS_AUTO_DOWNLOAD_EXTS.contains(&ext.as_str()))
-        || (block_archives && ARCHIVE_AUTO_DOWNLOAD_EXTS.contains(&ext.as_str()))
+    // Inspect every `:`-separated segment (NTFS Alternate Data Streams like
+    // `file.txt:evil.exe` and Windows drive paths like `C:\temp\payload.exe`)
+    // after extracting the basename past `/` or `\`, and trim Unicode
+    // whitespace together with trailing dots (e.g. `evil.exe\u{00A0}.`).
+    cleaned.split(':').any(|segment| {
+        let base = segment.rsplit(['/', '\\']).next().unwrap_or(segment);
+        let trimmed = base
+            .trim_start()
+            .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+        let Some((_, ext)) = trimmed.rsplit_once('.') else {
+            return false;
+        };
+        let ext = ext.to_ascii_lowercase();
+        (block_dangerous && DANGEROUS_AUTO_DOWNLOAD_EXTS.contains(&ext.as_str()))
+            || (block_archives && ARCHIVE_AUTO_DOWNLOAD_EXTS.contains(&ext.as_str()))
+    })
 }
 
 /// Maps user speed-boost level (`0..=2`) to parallel transfer worker count.
@@ -797,5 +805,21 @@ mod tests {
             true,
             true
         ));
+    }
+
+    #[test]
+    fn auto_download_guard_blocks_ads_drive_paths_unicode_ws_and_msixbundle() {
+        assert!(is_auto_download_blocked(r"C:\temp\payload.exe", true, false));
+        assert!(is_auto_download_blocked("file.txt:evil.exe", true, false));
+        assert!(is_auto_download_blocked("photo.jpg:payload.zip", false, true));
+        assert!(is_auto_download_blocked("evil.exe\u{00A0}.", true, false));
+        assert!(is_auto_download_blocked("payload.msixbundle", true, false));
+        assert!(is_auto_download_blocked_with_mime(
+            "installer",
+            Some("application/msixbundle"),
+            true,
+            false
+        ));
+        assert!(!is_auto_download_blocked("notes.txt::$DATA", true, true));
     }
 }

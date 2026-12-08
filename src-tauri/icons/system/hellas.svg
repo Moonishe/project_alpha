@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="glass" x2=".8" y2="1">
+      <stop stop-color="#4b505b"/>
+      <stop offset=".48" stop-color="#242833"/>
+      <stop offset="1" stop-color="#11131a"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".7" y2="1">
+      <stop stop-color="#f1f3f6"/>
+      <stop offset=".42" stop-color="#707782"/>
+      <stop offset="1" stop-color="#b4b8c2"/>
+    </linearGradient>
+  </defs>
+  <path d="M32 2.75 43 4.25 52 9.75 58.25 18.5 61 29l-1 11-4.75 9.25L47.25 57 36 61.25l-11.75-.5L14 56 6.5 48 3 37.5 3.75 25 8 15 16.25 7.25Z"
+        fill="url(#glass)" stroke="url(#rim)" stroke-width="1.8" stroke-linejoin="round"/>
+  <path d="M9 29C11 15 20.25 8.5 32 8.5c9.25 0 15.75 3 22 10.75C36 15 21.5 23 9 29Z"
+        fill="#fff" opacity=".14"/>
+  <path d="M15.25 19.25a21.5 21.5 0 0 1 32.75 0"
+        fill="none" stroke="#d9dde6" stroke-width="1.75" opacity=".58"/>
+  <path d="M15 43.5c2.4 6.25 7.7 11 14.5 12.25m19.5-12.25c-2.4 6.25-7.7 11-14.5 12.25"
+        fill="none" stroke="#d9dde6" stroke-width="1.65" opacity=".75"/>
+  <path d="M19.5 50c-6 0-7.75-3-7.5-6.5 3.75.75 6.5 3 7.5 6.5Zm5.5 4c-4-2-4.75-4.5-3.5-8 3.25 1.75 4.25 4.75 3.5 8Zm19.5-4c6 0 7.75-3 7.5-6.5-3.75.75-6.5 3-7.5 6.5Zm-5.5 4c4-2 4.75-4.5 3.5-8-3.25 1.75-4.25 4.75-3.5 8Z"
+        fill="#d9dde6" opacity=".85"/>
+  <path d="M42 20c-2.25 9.25-7.5 24-17.5 24-6 0-9.5-4-8-10.4 1.5-6.75 6-10.6 11-10 5.25.65 8.25 6.25 10.5 12 1.75 4.65 4.5 7.25 8.75 6" transform="translate(0 1.2)"
+        fill="none" stroke="#080a0c" stroke-width="7.75" stroke-linecap="round" opacity=".68"/>
+  <path d="M42 20c-2.25 9.25-7.5 24-17.5 24-6 0-9.5-4-8-10.4 1.5-6.75 6-10.6 11-10 5.25.65 8.25 6.25 10.5 12 1.75 4.65 4.5 7.25 8.75 6"
+        fill="none" stroke="#f8f9fc" stroke-width="6.25" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="m32 11.5 2.5 2.5-2.5 2.5-2.5-2.5Z" fill="#d9dde6"/>
+</svg>

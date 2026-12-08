@@ -300,13 +300,17 @@
   // Poster (thumbnail) loads lazily near the viewport; a preserved video file
   // is not worth fetching just to draw a poster (the viewer loads it on play).
   $effect(() => {
+    const peerId = message.peerId;
+    const msgId = message.id;
+    const currentSlot = slot;
+    const isPreserved = preserved;
     if (!box || cacheState || skipsPosterFetch(message)) return;
     const el = box;
     let current = true;
     const load = () => {
       if (poster) return;
-      const fn = preserved ? deletedMediaUrl : messageImageUrl;
-      fn(message.peerId, message.id, slot).then(
+      const fn = isPreserved ? deletedMediaUrl : messageImageUrl;
+      fn(peerId, msgId, currentSlot).then(
         (url) => {
           if (current) poster = url;
         },
@@ -503,11 +507,7 @@
       }
     };
     const onVisibility = () => {
-      if (document.visibilityState === "hidden") {
-        if (allowSession && settings.floatingRoundVideo && playing && src && !inPip) {
-          void initiateFloatingHandoff();
-        }
-      } else if (document.visibilityState === "visible" && isFloatingOwner()) {
+      if (document.visibilityState === "visible" && isFloatingOwner()) {
         void reverseHandoff(true);
       }
     };
@@ -711,6 +711,13 @@
       void start();
     }
   }
+  // Keep round video playback speed synced with voice playback rate setting.
+  $effect(() => {
+    const rate = settings.voicePlaybackRate;
+    if (video && Number.isFinite(rate) && rate > 0 && video.playbackRate !== rate) {
+      video.playbackRate = rate;
+    }
+  });
 </script>
 
 <div class="round-wrap">
@@ -754,6 +761,8 @@
         onloadedmetadata={() => {
           if (video) {
             duration = video.duration || message.duration;
+            const rate = settings.voicePlaybackRate;
+            if (Number.isFinite(rate) && rate > 0) video.playbackRate = rate;
             if (video.currentTime === 0 && position > 0) video.currentTime = position;
             // Only play if still the active round (another may have taken over
             // while the file loaded).
@@ -817,6 +826,10 @@
             roundPlayback.clearSession("ended");
             registeredInController = false;
           }
+          if (message.ephemeral) {
+            releaseVideo(video);
+            src = null;
+          }
         }}
       ></video>
     {:else if poster}
@@ -834,11 +847,12 @@
 
     <button
       class="center"
-      aria-label={playing ? "Пауза" : "Воспроизвести"}
+      aria-label={loading ? "Загрузка кружка" : playing ? "Пауза" : "Воспроизвести"}
+      aria-busy={loading || undefined}
       onclick={toggle}
     >
       {#if loading}
-        <span class="spin"></span>
+        <Icon name="loading-ring" size={22} strokeWidth={2.2} tone="solid" />
       {:else if playing}
         <Icon name="pause" size={24} filled tone="solid" />
       {:else}
@@ -960,9 +974,9 @@
   }
   .scrub {
     position: absolute;
-    left: 14%;
-    right: 14%;
-    bottom: 10%;
+    left: 22%;
+    right: 22%;
+    bottom: 12%;
     height: 22px;
     display: flex;
     align-items: center;
@@ -1050,21 +1064,11 @@
   .pip-btn:focus-visible {
     opacity: 1;
   }
-  .spin {
-    width: 22px;
-    height: 22px;
-    border: 2.5px solid rgb(255 255 255 / 0.4);
-    border-top-color: #fff;
-    border-radius: 50%;
-    animation: roundspin 0.8s linear infinite;
-  }
-  @keyframes roundspin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-  :global(:root[data-eco="true"]) .spin {
-    animation: none;
+  :global(:root[data-reduced-motion="true"]) .center,
+  :global(:root[data-reduced-motion="true"]) .scrub,
+  :global(:root[data-reduced-motion="true"]) .expand,
+  :global(:root[data-reduced-motion="true"]) .pip-btn {
+    transition: none;
   }
   @media (prefers-reduced-motion: reduce) {
     .center,
@@ -1072,10 +1076,6 @@
     .expand,
     .pip-btn {
       transition: none;
-    }
-    .spin {
-      animation: none;
-      opacity: 0.75;
     }
   }
 </style>

@@ -342,6 +342,7 @@
       </button>
     </header>
 
+  <div class="cleaner-body">
   <input
     class="search"
     type="search"
@@ -393,8 +394,9 @@
   </div>
 
   <label class="revoke-row">
-    <input type="checkbox" bind:checked={revoke} disabled={running} />
-    <span>Удалить также у собеседника (если возможно)</span>
+    <span class="revoke-copy">Удалить также у собеседника (если возможно)</span>
+    <input type="checkbox" class="sr-only-input" bind:checked={revoke} disabled={running} />
+    <span class="os-switch" class:on={revoke} aria-hidden="true"></span>
   </label>
   {#if !revoke && hasChannelOrGroupSelected}
     <p class="dim revoke-hint">В каналах и супергруппах сообщения можно удалить только для всех.</p>
@@ -438,8 +440,9 @@
       </button>
     </div>
   {/if}
+  </div>
 
-  <div class="actions">
+  <footer class="actions">
     {#if running}
       <button type="button" class="danger" disabled={cancelling} use:squish={{ dragPull: true, scale: 0.94 }} onclick={stopPurge}>
         {cancelling ? "Остановка…" : "Остановить"}
@@ -456,7 +459,7 @@
         Удалить мои сообщения
       </button>
     {/if}
-  </div>
+  </footer>
   </div>
 </div>
 
@@ -510,21 +513,34 @@
     z-index: 1;
     width: min(460px, 100%);
     max-height: calc(100dvh - 32px);
-    overflow-y: auto;
-    overscroll-behavior: contain;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    padding: 20px;
+    gap: 0;
+    padding: 0;
     border-radius: var(--radius-sheet, 22px);
     color: var(--text);
   }
 
   .modal-head {
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+    padding: 16px 20px 12px;
+    border-bottom: 1px solid color-mix(in srgb, var(--contour-edge) 70%, transparent);
+  }
+
+  .cleaner-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 14px 20px;
   }
 
   h2 {
@@ -537,7 +553,7 @@
     border-radius: var(--radius-control, 12px);
   }
 
-  .cleaner-modal > :not(.dialog-list) {
+  .cleaner-body > :not(.dialog-list) {
     flex: none;
   }
 
@@ -633,12 +649,35 @@
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
+  .dialog-row input[type="checkbox"] {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
   .revoke-row {
+    position: relative;
     display: flex;
     align-items: center;
-    gap: 8px;
-    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 12px;
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid var(--contour-edge);
+    background: var(--bg-input);
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
+  }
+
+  .revoke-copy {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .revoke-row .os-switch {
+    flex: none;
   }
 
   .revoke-hint {
@@ -731,9 +770,17 @@
   }
 
   .actions {
+    flex: none;
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+    padding: 12px 20px 16px;
+    border-top: 1px solid color-mix(in srgb, var(--contour-edge) 70%, transparent);
+  }
+
+  :global(:root[data-reduced-motion="true"]) .dialog-row,
+  :global(:root[data-reduced-motion="true"]) .progress-fill {
+    transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

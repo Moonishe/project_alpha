@@ -28,6 +28,9 @@ const MAX_TILT_DEG = 3.5;
 const activePauseCallbacks = new Set<() => void>();
 
 function prefersReducedMotion(): boolean {
+  if (typeof document !== "undefined" && document.documentElement.dataset.reducedMotion === "true") {
+    return true;
+  }
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
   try {
     return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -429,6 +432,7 @@ export function squish(
     if (pressed) snapToRest();
   }
 
+  if (node.dataset) node.dataset.squishHost = "1";
   node.addEventListener("pointerdown", onPointerDown);
   node.addEventListener("pointermove", onPointerMove);
   node.addEventListener("pointerup", onPointerUp);
@@ -443,6 +447,7 @@ export function squish(
     },
     destroy() {
       snapToRest();
+      if (node.dataset) delete node.dataset.squishHost;
       node.removeEventListener("pointerdown", onPointerDown);
       node.removeEventListener("pointermove", onPointerMove);
       node.removeEventListener("pointerup", onPointerUp);

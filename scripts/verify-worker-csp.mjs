@@ -1,5 +1,5 @@
 /**
- * Real-browser runtime verifier for Oxigram's production `PluginSandboxHost` + Blob Worker
+ * Real-browser runtime verifier for project_alpha's production `PluginSandboxHost` + Blob Worker
  * under the exact `Content-Security-Policy` from `src-tauri/tauri.conf.json`.
  *
  * Note: This runs in real Edge/Chromium over `http://127.0.0.1` (not the packaged Tauri WebView2

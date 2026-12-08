@@ -31,7 +31,7 @@ export const PERMISSION_LABELS: Record<PluginPermission, { title: string; detail
   },
   storage: {
     title: "Настройки плагина",
-    detail: "Сохранение собственных настроек и правил в профиле kyus",
+    detail: "Сохранение собственных настроек и правил в профиле project_alpha",
   },
   render: {
     title: "Оформление сообщений",
@@ -241,6 +241,8 @@ export type CopyTextHookResult = {
 export const PLUGIN_PROTECTION_LEVELS = ["maximum", "standard", "optimal"] as const;
 export type PluginProtectionLevel = (typeof PLUGIN_PROTECTION_LEVELS)[number];
 
+export type PluginActivityDecision = "allow" | "deny" | "error" | "timeout" | "crash" | "schema";
+
 export type PluginActivityEntry = {
   id: number;
   at: number;
@@ -248,6 +250,8 @@ export type PluginActivityEntry = {
   kind: "hook" | "dlp" | "sandbox" | "error";
   hook?: string;
   detail: string;
+  decision?: PluginActivityDecision;
+  durationMs?: number;
 };
 
 export type PluginLogEntry = {

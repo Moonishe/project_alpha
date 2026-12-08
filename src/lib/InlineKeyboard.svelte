@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
   import type { InlineButton } from "./ipc";
 
   let {
@@ -34,11 +35,11 @@
         >
           <span class="inline-kb-label" title={btn.text}>{btn.text}</span>
           {#if btn.kind === "url" || btn.kind === "webApp"}
-            <span class="inline-kb-badge" aria-hidden="true">↗</span>
+            <span class="inline-kb-badge"><Icon name="external" size={12} tone="solid" /></span>
           {:else if btn.kind === "copy"}
-            <span class="inline-kb-badge" aria-hidden="true">⧉</span>
+            <span class="inline-kb-badge"><Icon name="copy" size={12} tone="solid" /></span>
           {:else if btn.kind === "switchInline"}
-            <span class="inline-kb-badge" aria-hidden="true">@</span>
+            <span class="inline-kb-badge"><Icon name="at" size={12} tone="solid" /></span>
           {/if}
         </button>
       {/each}
@@ -105,7 +106,6 @@
   }
 
   .inline-kb-badge {
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     opacity: 0.72;
     flex-shrink: 0;
   }

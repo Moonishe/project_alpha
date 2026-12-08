@@ -21,7 +21,7 @@ afterEach(() => {
 });
 
 describe("Wave 9 chat polish", () => {
-  it("renders exact server pinned count 'Все (12)' from pinned_summary and omits '(1)' when total === 1", async () => {
+  it("shows the exact pin count on the drawer button even for a single pin", async () => {
     stubCommand("pinned_summary", () => ({
       total: 12,
       latest: makeMessage(12, { text: "Latest pin" }),
@@ -32,7 +32,7 @@ describe("Wave 9 chat polish", () => {
     });
     await settle();
 
-    expect(document.querySelector(".pin-all")?.textContent?.trim()).toBe("Все (12)");
+    expect(document.querySelector(".pin-all")?.textContent?.trim()).toBe("12");
     manyView.unmount();
 
     stubCommand("pinned_summary", () => ({
@@ -45,7 +45,9 @@ describe("Wave 9 chat polish", () => {
     });
     await settle();
 
-    expect(document.querySelector(".pin-all")?.textContent?.trim()).toBe("Все");
+    const singlePin = document.querySelector(".pin-all");
+    expect(singlePin?.textContent?.trim()).toBe("1");
+    expect(singlePin?.getAttribute("aria-label")).toBe("Все закреплённые сообщения (1)");
   });
 
   it("jumps to an unloaded pinned message via 1 messages_around RPC and shows 'Переход к сообщению…' after 250ms", async () => {

@@ -327,9 +327,26 @@ impl PluginStore {
     }
 
     fn read_script_locked(&self, id: &str, rev: u64) -> (String, Option<String>) {
-        match fs::read_to_string(self.script_path_for(id, rev)) {
+        use std::io::Read;
+        let path = self.script_path_for(id, rev);
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(err) => return (String::new(), Some(format!("missing script: {err}"))),
+        };
+        let mut buf = Vec::new();
+        let limit = (MAX_SCRIPT_BYTES as u64).saturating_add(1);
+        if let Err(err) = file.take(limit).read_to_end(&mut buf) {
+            return (String::new(), Some(format!("missing script: {err}")));
+        }
+        if buf.len() > MAX_SCRIPT_BYTES {
+            return (
+                String::new(),
+                Some(format!("script exceeds {MAX_SCRIPT_BYTES} byte limit")),
+            );
+        }
+        match String::from_utf8(buf) {
             Ok(s) => (s, None),
-            Err(err) => (String::new(), Some(format!("missing script: {err}"))),
+            Err(err) => (String::new(), Some(format!("invalid UTF-8 script: {err}"))),
         }
     }
 
@@ -650,10 +667,19 @@ impl PluginStore {
                 ));
             }
             validate_source(&p.source)?;
-            for value in p.settings.values() {
+            let mut clean_settings = serde_json::Map::new();
+            for (key, value) in &p.settings {
+                let clean_key = key.trim();
+                if clean_key.is_empty() || clean_key.chars().count() > MAX_SETTING_KEY_CHARS {
+                    return Err(UiError::new(
+                        "PLUGIN_INVALID_SETTING",
+                        "setting key must be 1..=96 characters",
+                    ));
+                }
                 validate_setting_value(value)?;
+                clean_settings.insert(clean_key.to_owned(), value.clone());
             }
-            if p.settings.len() > MAX_SETTINGS_PER_PLUGIN {
+            if clean_settings.len() > MAX_SETTINGS_PER_PLUGIN {
                 return Err(UiError::new(
                     "PLUGIN_SETTING_LIMIT",
                     "plugin setting limit exceeded in backup",
@@ -672,7 +698,7 @@ impl PluginStore {
                 builtin: false,
                 permissions,
                 granted_permissions,
-                settings: p.settings.clone(),
+                settings: clean_settings,
                 script_rev: 0,
                 crash_strikes: 0,
                 last_error: None,
@@ -724,7 +750,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "kyus_plugins_{label}_{}_{}",
+            "project_alpha_plugins_{label}_{}_{}",
             std::process::id(),
             nanos
         ));

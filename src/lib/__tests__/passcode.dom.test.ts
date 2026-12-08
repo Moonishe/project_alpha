@@ -27,7 +27,7 @@ describe("local PBKDF2 passcode and panic code", () => {
       autoLockMinutes: 5,
     });
 
-    const raw = localStorage.getItem("kyus.passcode.v1") ?? "";
+    const raw = localStorage.getItem("project_alpha.passcode.v1") ?? "";
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     expect(Object.values(parsed)).not.toContain("2468");
     expect(Object.values(parsed)).not.toContain("9110");

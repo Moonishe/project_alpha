@@ -3,7 +3,7 @@
  */
 
 export function chatOrderKey(slot: string | undefined, folderId: number): string {
-  return `kyus.chatOrder:${slot || "default"}:${folderId}`;
+  return `project_alpha.chatOrder:${slot || "default"}:${folderId}`;
 }
 
 function sanitizeIds(raw: readonly unknown[]): number[] {

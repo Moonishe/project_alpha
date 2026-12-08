@@ -216,7 +216,7 @@
   import { extractTrailingInlineMath } from "../lib/inlineMath";
   import { getCompiledKeywordRadar, matchKeywordRadar } from "../lib/keywordRadar";
   import { expandGroupMentions, loadGroupMentions, saveGroupMentions } from "../lib/groupMentions";
-  import { detectRoundClientFromFilename, formatRoundReport } from "../lib/roundDetector";
+  import { detectRoundClientFromFilename, formatRoundReport, roundClientFromReport, type RoundClientTag } from "../lib/roundDetector";
   import { isAdMessage, isChatFilterExcluded } from "../lib/adBlock";
   import { parseSettingsDeeplink } from "../lib/settingsDeeplink";
   import type { SettingsTab } from "../lib/devicePresets";
@@ -227,6 +227,7 @@
     createKeyOffer,
     encryptInvisibleInk,
     encryptTimeCapsule,
+    hasP2pEnvelopePrefix,
     hasPeerKey,
     markOwnKeyOfferSent,
     parseP2pEnvelope,
@@ -247,6 +248,8 @@
     type LinkOpenRequest,
   } from "../lib/linkGuard";
   import { roundPlayback } from "../lib/roundPlayback.svelte";
+  import { saveSettings as savePrefs } from "../lib/settings.svelte";
+  const InstantViewModalLazy = lazyComponent(() => import("../lib/InstantViewModal.svelte"));
 
   let {
     dialog,
@@ -770,7 +773,8 @@
       return;
     }
     const gen = autoTranslateGen;
-    const visibleParts = grouped.flatMap((g) => g.parts);
+    const tailGroups = grouped.slice(-15);
+    const visibleParts = tailGroups.flatMap((g) => g.parts);
     const candidates = visibleParts
       .slice(-15)
       .filter(
@@ -829,12 +833,12 @@
       [
         {
           label: `Замутить ${label} (1 ч)`,
-          icon: "mute",
+          icon: "chat-muted",
           action: () => void runMemberAdminAction("mute1h", userId, label),
         },
         {
           label: "Замутить (24 ч)",
-          icon: "mute",
+          icon: "chat-muted",
           action: () => void runMemberAdminAction("mute24h", userId, label),
         },
         {
@@ -844,7 +848,7 @@
         },
         {
           label: "Забанить",
-          icon: "shield",
+          icon: "ban",
           danger: true,
           action: () => {
             adminConfirm = { kind: "ban", userId, label };
@@ -992,14 +996,111 @@
   /** Only one <audio> element is mounted at a time; switching unmounts the
    * previous player and frees its buffer (the cached src string stays). */
   let activeAudioId = $state<number | null>(null);
+  let activeAudioKind = $state<string>("voice");
   let fullAudioOpen = $state(false);
   let audioEl = $state<HTMLAudioElement>();
-  let playbackRate = $state<1 | 1.5 | 2>(1);
+  const isVoicePlayerKind = $derived(activeAudioKind === "voice" || activeAudioKind === "round");
+  const VALID_PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+  function normalizePlaybackRate(rate: number): number {
+    return (VALID_PLAYBACK_RATES as readonly number[]).includes(rate) ? rate : 1;
+  }
+  let playbackRate = $state<number>(normalizePlaybackRate(prefs.voicePlaybackRate));
   /** The round video note currently playing (only one at a time). */
   let roundActive = $state<number | null>(null);
+  let instantViewUrl = $state<string | null>(null);
+  let launchedMsgIds = $state.raw<Set<number>>(new Set());
+  const launchTimers = new Set<number>();
+  const markedVoiceReadIds = new Set<number>();
+  const failedStreamKeys = new Set<string>();
+  let regexHiddenReasons = $state.raw<Map<number, string>>(new Map());
+  let regexBatchSeq = 0;
+  let lastRegexRuleKey = "";
+  const regexEvalCache = new Map<number, { text: string; reason: string | null }>();
+
+  function markJustSent(msgId: number) {
+    if (msgId <= 0) return;
+    const next = new Set(launchedMsgIds);
+    next.add(msgId);
+    launchedMsgIds = next;
+    const t = window.setTimeout(() => {
+      launchTimers.delete(t);
+      if (destroyed || !launchedMsgIds.has(msgId)) return;
+      const cleaned = new Set(launchedMsgIds);
+      cleaned.delete(msgId);
+      launchedMsgIds = cleaned;
+    }, 420);
+    launchTimers.add(t);
+  }
+
+  $effect(() => {
+    const target = isVoicePlayerKind ? prefs.voicePlaybackRate : prefs.audioPlaybackRate;
+    const normalized = normalizePlaybackRate(target);
+    if (playbackRate !== normalized) playbackRate = normalized;
+  });
 
   $effect(() => {
     if (audioEl) audioEl.playbackRate = playbackRate;
+  });
+
+  // Rust linear-time regex spam/ad filter evaluation (memoized per rule set + (id, text)).
+  $effect(() => {
+    const presetIds = prefs.adRegexPresets ?? [];
+    const customRules = prefs.adRegexCustom ?? [];
+    if (
+      isChatFilterExcluded(dialog.kind, prefs) ||
+      (presetIds.length === 0 && customRules.length === 0) ||
+      typeof window === "undefined" ||
+      !("__TAURI_INTERNALS__" in window)
+    ) {
+      lastRegexRuleKey = "";
+      regexEvalCache.clear();
+      if (regexHiddenReasons.size > 0) regexHiddenReasons = new Map();
+      return;
+    }
+    const ruleKey = `${presetIds.join(",")}\0${customRules.join("\0")}`;
+    if (ruleKey !== lastRegexRuleKey) {
+      lastRegexRuleKey = ruleKey;
+      regexEvalCache.clear();
+    }
+    const recent = messages.filter((m) => !m.outgoing && m.text.trim().length > 0).slice(-200);
+    const toEval = recent.filter((m) => regexEvalCache.get(m.id)?.text !== m.text);
+    if (toEval.length === 0) {
+      // Rebuild from memoized map only if size/entries drifted (preserves older hidden IDs).
+      const next = new Map<number, string>();
+      for (const [id, entry] of regexEvalCache) {
+        if (entry.reason) next.set(id, entry.reason);
+      }
+      if (next.size !== regexHiddenReasons.size) {
+        regexHiddenReasons = next;
+      }
+      return;
+    }
+    const seq = ++regexBatchSeq;
+    api
+      .filterMatchBatch(presetIds, customRules, toEval.map((m) => m.text))
+      .then((res) => {
+        if (seq !== regexBatchSeq || destroyed || ruleKey !== lastRegexRuleKey) return;
+        for (let i = 0; i < toEval.length; i += 1) {
+          const msg = toEval[i];
+          const hit = res.matches.find((h) => h.index === i);
+          const reason = hit?.matched
+            ? hit.packId
+              ? `Фильтр (${hit.packId}): ${hit.rule ?? ""}`
+              : `Фильтр: ${hit.rule ?? ""}`
+            : null;
+          regexEvalCache.set(msg.id, { text: msg.text, reason });
+        }
+        const merged = new Map<number, string>();
+        for (const [id, entry] of regexEvalCache) {
+          if (entry.reason) merged.set(id, entry.reason);
+        }
+        regexHiddenReasons = merged;
+      })
+      .catch(() => {
+        if (seq === regexBatchSeq && !destroyed && regexHiddenReasons.size > 0) {
+          regexHiddenReasons = new Map();
+        }
+      });
   });
 
   // Pause the voice player when the window is hidden (rounds pause themselves).
@@ -1050,6 +1151,7 @@
   let revealedPluginIds = $state(new Set<number>());
   let liveStreamIds = $state(new Set<number>());
   let roundReportModal = $state<{ title: string; body: string } | null>(null);
+  let roundDeviceTags = $state.raw<Map<string, RoundClientTag>>(new Map());
   let channelStatus = $state<ChannelStatus | null>(null);
   let channelJoinBusy = $state(false);
   let localChannelBusy = $state(false);
@@ -2463,6 +2565,32 @@
       }
       return;
     }
+    // Large uncached non-ephemeral videos stream instantly via range-cached `oximedia://`.
+    const STREAM_THRESHOLD_BYTES = 8 * 1024 * 1024;
+    const streamKey = `${accountSlot}:${message.peerId}:${message.id}`;
+    if (
+      video &&
+      message.kind === "video" &&
+      message.playable &&
+      !message.ephemeral &&
+      !failedStreamKeys.has(streamKey) &&
+      message.fileSize > STREAM_THRESHOLD_BYTES &&
+      !message.mediaPath &&
+      typeof window !== "undefined" &&
+      "__TAURI_INTERNALS__" in window
+    ) {
+      try {
+        const streamSrc = await api.mediaStreamUrl(message.peerId, message.id, accountSlot);
+        if (viewer === opened && streamSrc) {
+          releaseViewerFlight();
+          viewer = { ...opened, src: streamSrc, loading: false };
+          return;
+        }
+      } catch {
+        failedStreamKeys.add(streamKey);
+        // Fallback smoothly to full cached download below.
+      }
+    }
     const prevFlight = viewerFlight;
     const flight = acquireMessageFileUrl(
       message.peerId,
@@ -2492,6 +2620,19 @@
   async function play(message: Message, startAt?: number) {
     const preserved = message.deleted && !!message.mediaPath;
     if (!preserved && !allowMessageCacheLoad(accountSlot, message.peerId, message.id)) return;
+    if (
+      !message.outgoing &&
+      !preserved &&
+      !markedVoiceReadIds.has(message.id) &&
+      (message.kind === "voice" || message.kind === "round") &&
+      typeof window !== "undefined" &&
+      "__TAURI_INTERNALS__" in window
+    ) {
+      markedVoiceReadIds.add(message.id);
+      void api.markVoiceRead(message.peerId, message.id, accountSlot).catch(() => {
+        markedVoiceReadIds.delete(message.id);
+      });
+    }
     const current = audio[message.id];
     if (current?.loading) return;
     roundActive = null;
@@ -2503,6 +2644,7 @@
     if (current?.src) {
       // Re-activate the cached player: its element unmounted when another
       // message took over the single shared player.
+      activeAudioKind = message.kind;
       activeAudioId = message.id;
       audio[message.id].position = startAt ?? current.position;
       audio[message.id].playing = true;
@@ -2522,6 +2664,7 @@
       playing: false,
     };
     const pending = audio[message.id];
+    activeAudioKind = message.kind;
     activeAudioId = message.id;
     const job = startAccountJob(accountSlot);
     releaseAudioFlight();
@@ -2598,8 +2741,99 @@
   }
 
   function cyclePlaybackRate() {
-    playbackRate = playbackRate === 1 ? 1.5 : playbackRate === 1.5 ? 2 : 1;
+    const next: number =
+      playbackRate < 1 ? 1 : playbackRate < 1.5 ? 1.5 : playbackRate < 2 ? 2 : 1;
+    playbackRate = next;
+    if (isVoicePlayerKind) {
+      prefs.voicePlaybackRate = next;
+    } else {
+      prefs.audioPlaybackRate = next;
+    }
+    savePrefs();
     if (audioEl) audioEl.playbackRate = playbackRate;
+  }
+
+  async function repeatItemAsCopy(ids: number[]) {
+    if (ids.length === 0) return;
+    const job = startAccountJob(accountSlot);
+    const startPeer = peerId;
+    const startTopic = topicId;
+    try {
+      const result = await api.repeatAsCopy(startPeer, ids, accountSlot, startTopic ?? undefined);
+      if (destroyed || !jobLive(job) || peerId !== startPeer || topicId !== startTopic) return;
+      for (const row of result.rows) {
+        append(row);
+        markJustSent(row.id);
+        onsent(row);
+      }
+      const skipNote = result.skipped > 0 ? ` (пропущено: ${result.skipped})` : "";
+      showToast(
+        result.rows.length > 1
+          ? `Повторено сообщений: ${result.rows.length}${skipNote}`
+          : `Повторено как копия${skipNote}`,
+      );
+    } catch (err) {
+      if (!destroyed && jobLive(job)) showToast(describeError(err), "error");
+    }
+  }
+
+  const MAX_DICTATION_BYTES = 24 * 1024 * 1024;
+  async function dictateVoice(blob: Blob) {
+    const apiKey = (prefs.groqApiKey ?? "").trim();
+    if (!apiKey) {
+      showToast("Укажите Groq API key в Настройках для голосовой диктовки", "error");
+      return;
+    }
+    if (blob.size === 0) {
+      recording = false;
+      return;
+    }
+    if (blob.size > MAX_DICTATION_BYTES) {
+      showToast("Запись превышает лимит диктовки 24 МБ", "error");
+      return;
+    }
+    recording = false;
+    const job = startAccountJob(accountSlot);
+    const startPeer = peerId;
+    const startTopic = topicId;
+    const startEditingId = editing?.id ?? null;
+    showToast("Распознаю речь (Groq)…");
+    try {
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      let bin = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < buf.length; i += chunk) {
+        bin += String.fromCharCode(...buf.subarray(i, i + chunk));
+      }
+      const b64 = btoa(bin);
+      const transcript = await api.transcribeAudioBytes(
+        b64,
+        blob.type || "audio/webm",
+        apiKey,
+        prefs.groqModel || "whisper-large-v3-turbo",
+        prefs.groqLanguage && prefs.groqLanguage !== "auto" ? prefs.groqLanguage : null,
+      );
+      if (
+        destroyed ||
+        !jobLive(job) ||
+        peerId !== startPeer ||
+        topicId !== startTopic ||
+        (editing?.id ?? null) !== startEditingId
+      ) {
+        return;
+      }
+      const clean = transcript.trim();
+      if (!clean) {
+        showToast("Речь не распознана");
+        return;
+      }
+      draft = draft.trim() ? `${draft.trimEnd()} ${clean}` : clean;
+      draftRevision += 1;
+      await tick();
+      input?.focus();
+    } catch (err) {
+      if (!destroyed && jobLive(job)) showToast(describeError(err), "error");
+    }
   }
 
   /** Silence the voice player when a round video starts (one sound at a time). */
@@ -2707,7 +2941,7 @@
     if (message && SAVABLE.has(message.kind) && !message.exportProtected) {
       items.push({
         label: saves[message.id]?.path ? "Показать в папке" : "Сохранить файл",
-        icon: "save",
+        icon: saves[message.id]?.path ? "folder-open" : "download",
         action: () => save(message),
       });
     }
@@ -2724,11 +2958,23 @@
         items.push({
           label: "Копировать подпись",
           icon: "copy",
-          action: () => void copyToClipboard(message.text, "Текст скопирован"),
+          action: () => void copyToClipboard(maskMessageSpoilers(message), "Текст скопирован"),
         });
       }
     }
     openMenu(event, items, null, menuOwner);
+  }
+
+  function animateCompletedSave(
+    button: HTMLButtonElement,
+    previous: "ready" | "saving" | "saved" | undefined,
+  ) {
+    return {
+      update(next: typeof previous) {
+        button.toggleAttribute("data-save-complete", next === "saved" && previous !== "saved");
+        previous = next;
+      },
+    };
   }
 
   function reveal(path: string) {
@@ -3228,7 +3474,7 @@
     const set = (value: Message["reactions"]) =>
       (messages = messages.map((m) => (m.id === target.id ? { ...m, reactions: value } : m)));
     set(reactions);
-    api.react(peerId, target.id, next, accountSlot).catch((err) => {
+    api.react(peerId, target.id, next, accountSlot, topicId).catch((err) => {
       if (!jobLive(job) || reactionVersions.get(target.id) !== version) return;
       set(old);
       // A rejected reaction is a small, recoverable miss (a premium-only or
@@ -3405,6 +3651,15 @@
   // Searching inside the chat: the magnifier in the header.
   let searchOpen = $state(false);
   let searchQuery = $state("");
+  const searchFilters = {
+    all: "Все",
+    photo: "Фото",
+    document: "Файлы",
+    link: "Ссылки",
+    voice: "Голосовые",
+  } as const;
+  type SearchFilter = keyof typeof searchFilters;
+  let searchFilter = $state<SearchFilter>("all");
   type ChatSearchHit = { message: Message; topicId: number | null };
   let searchRawResults = $state.raw<ChatSearchHit[]>([]);
   let searchTotal = $state(0);
@@ -3415,14 +3670,31 @@
   let searchResultsHidden = $state(false);
   let searchBusy = $state(false);
   let searchEveryTopic = $state(false);
-  // #082: Apply shared block-list projection to BOTH ordinary chat search AND forum search.
-  const searchResults = $derived(
-    appSettings?.hideBlockedMessages
-      ? searchRawResults.filter(
-          ({ message }) => !hiddenByBlockList(message, blockedPeersFor(accountSlot), false),
-        )
-      : searchRawResults,
-  );
+  // Filter both ordinary and paged forum matches through the active account's block list.
+  const searchResults = $derived.by(() => {
+    const blocked = appSettings?.hideBlockedMessages ? blockedPeersFor(accountSlot) : null;
+    return searchRawResults.filter(({ message }) => {
+      if (blocked && hiddenByBlockList(message, blocked, false)) return false;
+      if (searchFilter === "all") return true;
+      if (searchFilter === "link") {
+        return Boolean(message.web) || extractUrlsFromTextAndEntities(message.text, message.entities).length > 0;
+      }
+      return message.kind === searchFilter;
+    });
+  });
+  const searchCount = $derived.by(() => {
+    if (searchBusy) return "…";
+    if (searchFilter !== "all") {
+      const count = searchResults.length;
+      const more = searchNextBeforeId !== null ? "+" : "";
+      return count ? `${searchHitIndex + 1}/${count}${more}` : searchQuery.trim() ? `0${more}` : "";
+    }
+    if (searchResults.length > 0) {
+      return `${searchHitIndex + 1}/${searchResults.length}${searchTotal > searchResults.length ? ` (${searchTotal})` : ""}`;
+    }
+    if (searchNextBeforeId !== null) return `0/${searchTotal}`;
+    return searchQuery.trim() ? "0" : "";
+  });
   const searchLabel = $derived(topicId !== null && !searchEveryTopic ? "Поиск в теме" :
     topicId !== null || onforumresult ? "Поиск по форуму" : "Поиск в чате");
   let searchInput = $state<HTMLInputElement>();
@@ -3563,6 +3835,7 @@
   function closeSearch(restoreFocus = false) {
     searchOpen = false;
     searchQuery = "";
+    searchFilter = "all";
     searchEveryTopic = false;
     searchHitIndex = 0;
     searchResultsHidden = false;
@@ -3577,7 +3850,9 @@
   // Selecting several messages: "Выделить" in the menu, then clicks toggle.
   let selected = $state<Set<number>>(new Set());
   const selecting = $derived(selected.size > 0);
-  const selectedItems = $derived(items.filter((item) => selected.has(item.key)));
+  const selectedItems = $derived(
+    selected.size === 0 ? [] : items.filter((item) => selected.has(item.key)),
+  );
 
   function toggleSelect(item: Item) {
     const next = new Set(selected);
@@ -3788,16 +4063,7 @@
     const text = selectedItems
       .flatMap((item) => item.parts)
       .filter((part) => !part.exportProtected && Boolean(part.text))
-      .map((part) => {
-        const spoilerRanges = part.entities.filter((e) => e.kind === "spoiler");
-        if (spoilerRanges.length === 0) return part.text;
-        const chars = part.text.split("");
-        for (const sp of spoilerRanges) {
-          const end = Math.min(chars.length, sp.offset + sp.length);
-          for (let idx = Math.max(0, sp.offset); idx < end; idx++) chars[idx] = "•";
-        }
-        return chars.join("");
-      })
+      .map((part) => maskMessageSpoilers(part))
       .join("\n\n");
     if (text) {
       void copyToClipboard(text, "Текст скопирован", anchor);
@@ -3805,6 +4071,22 @@
       showToast("В выделенных сообщениях нет текста", "info", anchor ? 1450 : 2400, anchor);
     }
     clearSelection();
+  }
+
+  function maskMessageSpoilers(part: { text: string; entities: readonly { kind: string; offset: number; length: number }[] }): string {
+    const spoilerRanges = part.entities.filter((e) => e.kind === "spoiler");
+    if (spoilerRanges.length === 0) return part.text;
+    const chars = part.text.split("");
+    for (const sp of spoilerRanges) {
+      const end = Math.min(chars.length, sp.offset + sp.length);
+      for (let idx = Math.max(0, sp.offset); idx < end; idx++) chars[idx] = "•";
+    }
+    return chars.join("");
+  }
+
+  function maskItemSpoilers(item: Item): string {
+    const textPart = item.parts.find((p) => Boolean(p.text));
+    return textPart ? maskMessageSpoilers(textPart) : item.text;
   }
 
   export function clearChatSelection() {
@@ -4408,7 +4690,35 @@
         delayMs: 450,
       },
     });
-    const canExportItem = !item.parts.some((p) => p.exportProtected);
+    const canExportItem = !item.parts.some((p) => p.exportProtected || p.deleted || p.ephemeral);
+    const canPostHere = dialog.kind !== "channel" || Boolean(channelStatus?.canPost);
+    if (canExportItem && canPostHere && !dialog.archived) {
+      coreGroup.push({
+        label: "Повторить как копию",
+        icon: "copy",
+        action: () => void repeatItemAsCopy(item.parts.map((part) => part.id)),
+      });
+    }
+    const firstHttpUrl =
+      first.web?.url ??
+      extractUrlsFromTextAndEntities(first.text, first.entities).find((u) =>
+        /^https?:\/\//i.test(u.href),
+      )?.href;
+    if (firstHttpUrl && /^https?:\/\//i.test(firstHttpUrl)) {
+      coreGroup.push({
+        label: "Instant View",
+        icon: "zap",
+        action: () => {
+          instantViewUrl = firstHttpUrl;
+          void InstantViewModalLazy.load().then((mod) => {
+            if (!mod && instantViewUrl === firstHttpUrl) {
+              instantViewUrl = null;
+              showToast("Не удалось загрузить Instant View", "error");
+            }
+          });
+        },
+      });
+    }
     const selObj = window.getSelection();
     const selection = selObj?.toString() ?? "";
     const rowEl =
@@ -4436,7 +4746,7 @@
         coreGroup.push({
           label: "Копировать текст",
           icon: "copy",
-          action: () => void copyToClipboard(item.text, "Текст скопирован"),
+          action: () => void copyToClipboard(maskItemSpoilers(item), "Текст скопирован"),
         });
       }
       coreGroup.push({
@@ -4466,19 +4776,20 @@
     const targetPinned = pinned?.id === targetPart.id || serverPinById.has(targetPart.id);
     const canLocalPin = topicId === null && !targetPart.deleted && !targetPart.ephemeral;
     const isLocallyPinned = localPinnedIds.has(targetPart.id);
+    const localPin = canLocalPin
+      ? {
+          label: isLocallyPinned ? "Открепить у себя" : "Закрепить у себя",
+          icon: isLocallyPinned ? "unpin" : "pin-personal",
+          action: () => void toggleLocalPin(targetPart, !isLocallyPinned),
+        }
+      : undefined;
     coreGroup.push({
       label: targetPinned ? "Открепить" : "Закрепить",
-      icon: targetPinned ? "unpin" : "pin",
+      icon: targetPinned ? "unpin" : "pin-shared",
       action: () => pinMessage(targetPart, !targetPinned),
-      holdVariant: canLocalPin
-        ? {
-            label: isLocallyPinned ? "Открепить у себя" : "Закрепить у себя",
-            icon: isLocallyPinned ? "unpin" : "pin",
-            action: () => void toggleLocalPin(targetPart, !isLocallyPinned),
-            delayMs: 450,
-          }
-        : undefined,
+      holdVariant: localPin ? { ...localPin, pressOnly: true } : undefined,
     });
+    if (localPin) coreGroup.push(localPin);
     pushGroup(coreGroup);
 
     // Group 2: Media, links, and voice tools
@@ -4489,10 +4800,10 @@
       const unsaved = savableParts.filter((m) => !saves[m.id]?.path);
       if (unsaved.length === 0) {
         const done = saves[savableParts[0].id]?.path;
-        if (done) toolsGroup.push({ label: "Показать в папке", icon: "folder", action: () => reveal(done) });
+        if (done) toolsGroup.push({ label: "Показать в папке", icon: "folder-open", action: () => reveal(done) });
       } else {
         toolsGroup.push({
-          icon: "save",
+          icon: "download",
           label: savableParts.length > 1 ? "Сохранить доступные файлы" : "Сохранить файл",
           action: () => unsaved.forEach(save),
         });
@@ -4647,16 +4958,20 @@
         label: "Откуда записан кружок",
         icon: "info",
         action: async () => {
+          const targetPeer = peerId;
+          const slot = accountSlot;
+          const job = startAccountJob(slot);
           try {
-            const report = await api.inspectRoundVideo(peerId, roundPart.id, accountSlot);
-            if (!destroyed && dialog.id === peerId) {
-              roundReportModal = {
-                title: "Источник кружка",
-                body: formatRoundReport(report),
-              };
-            }
+            const report = await api.inspectRoundVideo(targetPeer, roundPart.id, slot);
+            if (!jobLive(job) || peerId !== targetPeer || accountSlot !== slot) return;
+            const tag = roundClientFromReport(report);
+            if (tag) roundDeviceTags = new Map(roundDeviceTags).set(`${slot}:${targetPeer}:${roundPart.id}`, tag);
+            roundReportModal = {
+              title: "Источник кружка",
+              body: formatRoundReport(report),
+            };
           } catch (err) {
-            showToast(describeError(err));
+            if (jobLive(job) && peerId === targetPeer && accountSlot === slot) showToast(describeError(err));
           }
         },
       });
@@ -4770,7 +5085,7 @@
           id: "copy",
           label: "Копировать",
           icon: "copy",
-          action: () => void copyToClipboard(item.text, "Текст скопирован"),
+          action: () => void copyToClipboard(maskItemSpoilers(item), "Текст скопирован"),
         });
       } else if (actionId === "forward") {
         quickActions.push({
@@ -4783,7 +5098,7 @@
         quickActions.push({
           id: "pin",
           label: targetPinned ? "Открепить" : "Закрепить",
-          icon: targetPinned ? "unpin" : "pin",
+          icon: targetPinned ? "unpin" : "pin-shared",
           action: () => pinMessage(targetPart, !targetPinned),
         });
       } else if (actionId === "delete") {
@@ -4838,7 +5153,7 @@
     const rmbAction = prefs.doubleRmbAction;
     if (rmbAction === "reply") startReply(item.first);
     else if (rmbAction === "copy" && item.text && !item.parts.some((p) => p.exportProtected)) {
-      void copyToClipboard(item.text, "Текст скопирован");
+      void copyToClipboard(maskItemSpoilers(item), "Текст скопирован");
     }
     else if (rmbAction === "forward") onforward(item.parts.map((p) => p.id), false);
     else if (rmbAction === "pin") {
@@ -5104,6 +5419,8 @@
     }
     for (const t of freshTimers.values()) clearTimeout(t);
     freshTimers.clear();
+    for (const t of launchTimers) clearTimeout(t);
+    launchTimers.clear();
     if (flashTimer !== null) {
       clearTimeout(flashTimer);
       flashTimer = null;
@@ -5213,12 +5530,18 @@
     draftRevision += 1;
   });
 
+  let draftEffectSeeded = false;
   $effect(() => {
     const text = mergeDrafts(pendingUndoDraft, composerDraft);
     const revision = ++draftPublishRevision;
     if (draftTimer !== null) clearTimeout(draftTimer);
     draftTimer = null;
     if (destroyed || !accountJobIsCurrent(draftJob)) return;
+    if (!draftEffectSeeded) {
+      draftEffectSeeded = true;
+      // Avoid overwriting a freshly hydrating cloud draft with an untouched empty mount state.
+      if (!text.trim()) return;
+    }
     draftTimer = setTimeout(() => {
       draftTimer = null;
       publishDraft(text, revision);
@@ -5304,7 +5627,10 @@
     return 0;
   }
 
+  let openSeq = 0;
+
   function open() {
+    const seq = ++openSeq;
     closeMenuForOwner(menuOwner);
     const job = startAccountJob(accountSlot);
     if (!jobLive(job)) return;
@@ -5344,7 +5670,7 @@
     }
 
     const loadFresh = () => {
-      if (!jobLive(job)) return;
+      if (!jobLive(job) || seq !== openSeq) return;
       clearFloodRetryTimer();
       liveEditedIds = new Set();
       deletedDuringLoadIds.clear();
@@ -5416,7 +5742,7 @@
     };
 
     const loadCached = () => {
-      if (!jobLive(job)) return;
+      if (!jobLive(job) || seq !== openSeq) return;
       api.cachedHistory(peerId, null, PAGE, accountSlot, topicId).then(
         revocable((cached) => {
           if (!jobLive(job)) return;
@@ -6301,7 +6627,7 @@
     try {
       await api.deleteMessages(peerId, job.sentIds, true, accountSlot);
       if (!jobLive(accountJob)) return;
-      applyDeletion(job.sentIds);
+      applyDeletion(job.sentIds, false);
       showToast("Отправка отменена");
     } catch (err) {
       if (jobLive(accountJob)) error = describeError(err);
@@ -6411,6 +6737,7 @@
           onsent(sent);
         }
         if (failedId !== undefined) failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
+        if (sent && sent.id > 0) markJustSent(sent.id);
         if (sendOpts?.silent && sent) showToast("Отправлено без звука");
       }
     } catch (err) {
@@ -7099,7 +7426,7 @@
       }
     } else if (action === "copy") {
       if (item.text && !item.parts.some((p) => p.exportProtected)) {
-        void copyToClipboard(item.text, "Текст скопирован");
+        void copyToClipboard(maskItemSpoilers(item), "Текст скопирован");
       }
     } else if (action === "react") {
       const emoji = quickReactions()[0];
@@ -7209,17 +7536,9 @@
 {#snippet ticks(message: Message)}
   {#if message.outgoing && (dialog.kind === "user" || dialog.kind === "group")}
     {@const read = message.id <= Math.max(dialog.readOutbox, readBox)}
-    <svg
-      class="ticks"
-      class:read
-      viewBox="0 0 18 12"
-      width="16"
-      height="11"
-      aria-label={read ? "Прочитано" : "Отправлено"}
-    >
-      <path d="M1.5 6.5 5 10l6.5-8" />
-      {#if read}<path d="M8 10l6.5-8" />{/if}
-    </svg>
+    <span class="ticks" class:read role="img" aria-label={read ? "Прочитано" : "Отправлено"}>
+      <Icon name={read ? "read" : "sent"} size={16} strokeWidth={2.3} tone="solid" />
+    </span>
   {/if}
 {/snippet}
 
@@ -7237,13 +7556,25 @@
     message.id <= Math.max(dialog.readOutbox, readBox)
       ? receiptReadAt(message.id)
       : null}
-  {@const rc =
-    prefs.roundClientBadge && message.kind === "round"
-      ? detectRoundClientFromFilename(message.fileName)
-      : null}
-  <span class="meta-line"
-    >{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><Icon name="delete" size={11} /></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}{#if prefs.showForwardCount && (message.forwards ?? 0) > 0}<span class="fwd-count"><Icon name="forward" size={11} /> {formatCount(message.forwards!)}</span> · {/if}{#if rc}<span class="round-client-tag" title={rc.label}>{rc.badge}</span> · {/if}{#if !skipEdited}{@render editedMark(editedTarget)}{/if}{formatTime(message.date)}{@render ticks(message)}</span
-  >{#if rAt !== null}
+  {@const showRoundDevice = prefs.roundClientBadge && message.kind === "round"}
+  {@const inspectedDevice = showRoundDevice ? roundDeviceTags.get(`${accountSlot}:${message.peerId}:${message.id}`) : undefined}
+  {@const rc = showRoundDevice ? inspectedDevice ?? detectRoundClientFromFilename(message.fileName) : null}
+  <span class="meta-line">
+      {#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><Icon name="delete" size={11} /></span>{/if}
+      {#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}
+      {#if prefs.showForwardCount && (message.forwards ?? 0) > 0}
+        <span class="fwd-count"><Icon name="forward" size={11} /> {formatCount(message.forwards!)}</span> ·
+      {/if}
+      {#if rc}
+        {#key rc.badge}
+          <span class="round-client-tag" class:inspected-device={!!inspectedDevice} role="img" aria-label={rc.label} title={rc.label} data-device={rc.badge}>
+            <Icon name={rc.icon} size={14} tone="solid" />
+          </span>
+        {/key} ·
+      {/if}
+      {#if !skipEdited}{@render editedMark(editedTarget)}{/if}
+      {formatTime(message.date)}{@render ticks(message)}
+  </span>{#if rAt !== null}
     {@const fullReadLabel = `Прочитано ${formatDay(rAt)} ${formatTime(rAt)}`}
     <span class="read-sub" title={fullReadLabel} aria-label={fullReadLabel}
       ><Icon name="eye" size={11} class="read-eye" />{dayKey(rAt) === dayKey(message.date)
@@ -7327,7 +7658,7 @@
         >{#if reaction.emoji.startsWith(CUSTOM)}<CustomEmoji
             id={reaction.emoji.slice(CUSTOM.length)}
             slot={accountSlot}
-          />{:else if reaction.emoji === PAID}⭐{:else if reaction.emoji}{reaction.emoji}{:else}<Icon name="sparkle" size={13} />{/if}</span
+          />{:else if reaction.emoji === PAID}<Icon name="star" size={13} tone="solid" />{:else if reaction.emoji}{reaction.emoji}{:else}<Icon name="sparkle" size={13} />{/if}</span
       >{#if reactionBurst?.msgId === reactTarget.id && reactionBurst?.emoji === reaction.emoji && !reaction.emoji.startsWith(CUSTOM) && reaction.emoji !== PAID && reaction.emoji}<span
           class="react-float"
           aria-hidden="true">{reaction.emoji}</span
@@ -7394,20 +7725,24 @@
   {#if isTranscribable(target) && !target.exportProtected}
     {@const tr = transcripts.get(target.id)}
     {@const busy = transcribingIds.has(target.id)}
+    {@const label = busy ? "Получаем расшифровку…" : tr?.open
+      ? "Скрыть расшифровку" : tr ? "Показать расшифровку" : "Расшифровать (Groq)"}
     <button
       type="button"
       class="transcript-btn"
       class:corner
       class:on={!!tr?.open}
       disabled={busy}
-      title={tr ? (tr.open ? "Скрыть расшифровку" : "Показать расшифровку") : "Расшифровать (Groq)"}
-      aria-label="Расшифровать"
+      title={label}
+      aria-label={label}
+      aria-expanded={tr?.open ?? false}
+      aria-busy={busy}
       onclick={(e) => {
         e.stopPropagation();
         void runTranscribe(target);
       }}
       ondblclick={(e) => e.stopPropagation()}
-    >{busy ? "…" : "Aa"}</button>
+    ><Icon name={busy ? "clock" : "transcript"} size={18} tone="solid" /></button>
   {/if}
 {/snippet}
 
@@ -7669,17 +8004,26 @@
                 }
               }}
             />
-            <span class="cs-count">
-              {searchBusy
-                ? "…"
-                : searchResults.length > 0
-                  ? `${searchHitIndex + 1}/${searchResults.length}${searchTotal > searchResults.length ? ` (${searchTotal})` : ""}`
-                  : searchNextBeforeId !== null
-                    ? `0/${searchTotal}`
-                    : searchQuery.trim()
-                      ? "0"
-                      : ""}
-            </span>
+            <label class="cs-filter" class:active={searchFilter !== "all"} title={`Тип совпадений: ${searchFilters[searchFilter]}`}>
+              <Icon name={searchFilter === "all" ? "filter" : "filter-active"} size={16} tone="solid" />
+              {#if searchFilter !== "all"}
+                <span class="cs-filter-label" aria-hidden="true">{searchFilters[searchFilter]}</span>
+              {/if}
+              <select
+                aria-label="Тип совпадений"
+                value={searchFilter}
+                onchange={(event) => {
+                  searchFilter = event.currentTarget.value as SearchFilter;
+                  searchHitIndex = 0;
+                  searchResultsHidden = false;
+                }}
+              >
+                {#each Object.entries(searchFilters) as [value, label] (value)}
+                  <option {value}>{label}</option>
+                {/each}
+              </select>
+            </label>
+            <span class="cs-count">{searchCount}</span>
             <button
               type="button"
               class="cs-nav"
@@ -7748,7 +8092,7 @@
         class:header-collapsed={headerCollapsed}
         class:chat-enter={prefs.chatEnterAnim}
         class:hidden={selecting || searchOpen}
-        class:search-replacing={searchOpen && !selecting}
+        class:search-replacing={searchOpen || selecting}
         inert={selecting || searchOpen}
         use:liquidGlass={{ radius: 22, tier: "bar", disabled: prefs.chatHeaderStyle === "capsule" }}
       >
@@ -7822,7 +8166,7 @@
               </span>
             </button>
             {#if (dialog.kind === "user" && !dialog.bot) || dialog.kind === "saved"}
-              <ClientBadges peerId={dialog.id} localKyus={dialog.kind === "saved"} />
+              <ClientBadges peerId={dialog.id} localProjectAlpha={dialog.kind === "saved"} />
             {/if}
           </div>
           {#if prefs.theLookerEnabled && dialog.kind === "user"}
@@ -7908,7 +8252,7 @@
             aria-label="Действия чата"
             title="Действия чата"
           >
-            <span class="more-glyph" aria-hidden="true">⋯</span>
+            <Icon name="more" size={19} strokeWidth={2.8} tone="solid" />
           </button>
         </div>
       </header>
@@ -7930,11 +8274,16 @@
           class="pin-all"
           class:active={pinsDrawerOpen}
           aria-expanded={pinsDrawerOpen}
-          aria-label="Все закреплённые сообщения"
+          aria-label={totalPinBadgeCount
+            ? `Все закреплённые сообщения (${totalPinBadgeCount})` : "Все закреплённые сообщения"}
+          title="Все закреплённые сообщения"
           use:squish={{ dragPull: true, scale: 0.93 }}
           onclick={() => void togglePinsDrawer()}
         >
-          Все{#if totalPinBadgeCount !== null && totalPinBadgeCount > 1}{` (${totalPinBadgeCount})`}{/if}
+          <Icon name="pin-list" size={16} tone="solid" />
+          {#if totalPinBadgeCount}
+            <span aria-hidden="true">{totalPinBadgeCount}</span>
+          {/if}
         </button>
         <button
           class="pin-x"
@@ -8219,7 +8568,7 @@
               toggleSelect(item);
             }}
           >
-            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13l4 4L19 7" /></svg>
+            <Icon name="sent" size={13} strokeWidth={2.4} tone="solid" />
           </button>
         {/if}
         {#if !previous || dayKey(previous.date) !== dayKey(message.date)}
@@ -8235,7 +8584,8 @@
           </p>
         {:else}
           {@const adCheck = isAdMessage(message, dialog, prefs)}
-          {@const adHidden = adCheck.isAd && !revealedAdIds.has(message.id)}
+          {@const regexReason = regexHiddenReasons.get(message.id)}
+          {@const adHidden = (adCheck.isAd || Boolean(regexReason)) && !revealedAdIds.has(message.id)}
           {@const pluginDec =
             pluginEngine.hasRenderHooks && !isChatFilterExcluded(dialog.kind, prefs)
               ? pluginEngine.getRenderDecoration(message, dialog.kind === "saved" ? "user" : dialog.kind)
@@ -8245,7 +8595,7 @@
             <button
               type="button"
               class="ad-hidden-pill glass-surface"
-              title={adCheck.reason}
+              title={regexReason || adCheck.reason}
               onclick={(e) => {
                 e.stopPropagation();
                 const nextSet = new Set(revealedAdIds);
@@ -8253,7 +8603,7 @@
                 revealedAdIds = nextSet;
               }}
             >
-              <Icon name="shield" size={13} /> Реклама скрыта
+              <Icon name="shield" size={13} /> {regexReason ? "Скрыто фильтром" : "Реклама скрыта"}
             </button>
           {:else if pluginHidden}
             <button
@@ -8266,11 +8616,25 @@
                 revealedPluginIds = nextSet;
               }}
             >
-              <Icon name="command" size={13} /> {pluginDec?.hideReason || "Скрыто плагином"}
+              <Icon name="puzzle" size={13} /> {pluginDec?.hideReason || "Скрыто плагином"}
             </button>
           {:else}
           {#snippet bubbleBody()}
-            <div class="msg-bubble-col" class:out={item.out}>
+            <div class="msg-bubble-col" class:out={item.out} class:msg-launch={item.out && launchedMsgIds.has(message.id)}>
+            {#if (adCheck.isAd || Boolean(regexReason)) && revealedAdIds.has(message.id)}
+              <button
+                type="button"
+                class="ad-hidden-pill glass-surface"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  const nextSet = new Set(revealedAdIds);
+                  nextSet.delete(message.id);
+                  revealedAdIds = nextSet;
+                }}
+              >
+                <Icon name="eye-off" size={12} /> Скрыть
+              </button>
+            {/if}
             {#if message.kind === "sticker" && hasImage(message)}
               {@const agg = aggregateReactions(item.parts)}
               {@const reacts = shownReactions(agg.list)}
@@ -8499,6 +8863,15 @@
                   onstart={() => {
                     stopAudio();
                     roundActive = pictures[0].id;
+                    const msg = pictures[0];
+                    if (
+                      !msg.outgoing &&
+                      !(msg.deleted && msg.mediaPath) &&
+                      typeof window !== "undefined" &&
+                      "__TAURI_INTERNALS__" in window
+                    ) {
+                      void api.markVoiceRead(msg.peerId, msg.id, accountSlot).catch(() => {});
+                    }
                   }}
                   onopen={(m) => view(m, "")}
                 />
@@ -8598,9 +8971,7 @@
                     onclick={() => toggleSound(file)}
                   >
                     {#if player?.loading}
-                      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-                        <circle class="spin" cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.5" stroke-dasharray="30 60" />
-                      </svg>
+                      <Icon name="loading-ring" size={20} strokeWidth={2.2} tone="solid" />
                     {:else if player?.playing}
                       <Icon name="pause" size={15} tone="solid" />
                     {:else}
@@ -8622,41 +8993,47 @@
                         oninput={(e) => seekSound(file, Number(e.currentTarget.value))}
                       />
                     </div>
-                    <span class="voice-time">
-                      {#if player?.error}{player.error}
-                      {:else}{formatDuration(player?.position ?? 0)} / {formatDuration(total)}{/if}
+                    <span class="voice-stamp">
+                      {#if file.kind === "voice"}
+                        <span class="voice-wave" data-playing={Boolean(player?.playing && activeAudioId === file.id)} aria-hidden="true">
+                          <span></span><span></span><span></span><span></span><span></span>
+                        </span>
+                      {/if}
+                      <span class="voice-time">
+                        {#if player?.error}{player.error}
+                        {:else}{formatDuration(player?.position ?? 0)} / {formatDuration(total)}{/if}
+                      </span>
                     </span>
                   </div>
                 {:else}
+                {@const saveState = !opensPreserved && !file.playable && savable
+                  ? saving?.path ? "saved" : saving?.busy ? "saving" : "ready"
+                  : undefined}
                 <button
+                  type="button"
                   class="file-icon"
+                  data-save-state={saveState}
+                  use:animateCompletedSave={saveState}
+                  aria-busy={saveState === "saving" ? true : undefined}
                   disabled={(!file.playable && !savable && !preserved) || player?.loading || saving?.busy}
                   onclick={() =>
-                    sound ? play(file) : opensPreserved || file.playable ? view(file, "") : save(file)}
-                  aria-label={sound
-                    ? "Воспроизвести"
-                    : opensPreserved
-                      ? "Открыть сохранённое медиа"
-                      : file.playable
-                        ? "Воспроизвести"
-                        : saving?.path
-                          ? "Показать в папке"
-                          : savable
-                            ? "Сохранить в «Загрузки»"
-                            : "Файл"}
+                    opensPreserved || file.playable ? view(file, "") : save(file)}
+                  aria-label={opensPreserved ? "Открыть сохранённое медиа"
+                    : file.playable ? "Воспроизвести"
+                    : saveState === "saved" ? "Показать в папке"
+                    : saveState === "saving" ? "Сохранение файла"
+                    : saveState === "ready" ? "Сохранить в «Загрузки»" : "Файл"}
                 >
                   {#if file.playable || (opensPreserved && (file.kind === "video" || file.kind === "gif" || file.kind === "round"))}
                     <Icon name="play" size={15} tone="solid" />
                   {:else if opensPreserved}
                     <Icon name="expand" size={15} tone="solid" />
-                  {:else if saving?.path}
-                    <Icon name="folder" size={15} tone="solid" />
-                  {:else if saving?.busy}
-                    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-                      <circle class="spin" cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.5" stroke-dasharray="30 60" />
-                    </svg>
+                  {:else if saveState === "saved"}
+                    <Icon name="folder-open" size={18} class="file-saved-mark" tone="solid" animate={false} />
+                  {:else if saveState === "saving"}
+                    <Icon name="loading-ring" size={20} strokeWidth={2.2} tone="solid" />
                   {:else}
-                    <Icon name="save" size={15} tone="solid" />
+                    <Icon name={saveState === "ready" ? "download" : "file"} size={18} tone="solid" />
                   {/if}
                 </button>
                 <span class="file-body">
@@ -8706,7 +9083,7 @@
                   {#each renderParts.filter((part) => part.text || part.richContent?.partial || part.richContent?.blocks.length) as textPart, captionIndex (textPart.id)}
                     {#if textPart.richContent?.partial || textPart.richContent?.blocks.length}
                       {@render renderRichContent(textPart)}
-                    {:else if !textPart.deleted && textPart.entities.length === 0 && textPart.text.startsWith("kyus-") && parseP2pEnvelope(textPart.text)}
+                    {:else if !textPart.deleted && textPart.entities.length === 0 && hasP2pEnvelopePrefix(textPart.text) && parseP2pEnvelope(textPart.text)}
                       {@const p2pEnv = parseP2pEnvelope(textPart.text)!}
                       <P2pSealedMessage
                         slot={accountSlot}
@@ -8840,11 +9217,12 @@
         use:liquidGlass={{ tier: "orb", radius: 22 }}
         use:squish={{ scale: 0.9 }}
         onclick={scrollToUnreadReaction}
-        aria-label="Непрочитанные реакции"
+        title="Перейти к реакциям"
+        aria-label={`Непрочитанные реакции: ${dialog.unreadReactions}`}
       >
-        <Icon name="heart" size={18} filled />
+        <Icon name="reaction-unread" size={22} strokeWidth={2.05} tone="solid" />
         {#key dialog.unreadReactions}
-          <span class="badge">{formatCount(dialog.unreadReactions)}</span>
+          <span class="badge" aria-hidden="true">{formatCount(dialog.unreadReactions)}</span>
         {/key}
       </button>
     {/if}
@@ -8989,6 +9367,7 @@
           echoCancellation={appSettings?.voiceEchoCancellation ?? true}
           autoGainControl={appSettings?.voiceAutoGain ?? true}
           onsend={sendVoice}
+          ondictate={dictateVoice}
           oncancel={() => (recording = false)}
         />
       {/if}
@@ -9236,9 +9615,10 @@
           if (!sendMode || editing || p2pBusy || draft.trim().length === 0) return;
           const sendItems: MenuItem[] = [
             { label: "Форматированное сообщение…", icon: "edit", action: () => { richEditorOpen = true; } },
-            { label: "Отправить без звука", action: () => void send({ silent: true }) },
+            { label: "Отправить без звука", icon: "bell-off", action: () => void send({ silent: true }) },
             {
               label: "Отложить отправку…",
+              icon: "calendar-clock",
               action: () => {
                 scheduleInput = toLocalDateTimeInput(Date.now() + 15 * 60_000);
                 scheduleOpen = true;
@@ -9648,11 +10028,62 @@
     canSave={!!viewer.message && SAVABLE.has(viewer.message.kind) && !viewer.message.exportProtected}
     hasPrev={viewerIndex > 0}
     hasNext={viewerIndex >= 0 && viewerIndex < viewerMedia.length - 1}
-    onclose={() => (viewer = null)}
+    onclose={() => {
+      releaseViewerFlight();
+      viewer = null;
+    }}
     onsave={() => viewer && save(viewer.message)}
     onprev={() => viewerIndex > 0 && view(viewerMedia[viewerIndex - 1], "")}
     onnext={() => viewerIndex >= 0 && viewerIndex < viewerMedia.length - 1 && view(viewerMedia[viewerIndex + 1], "")}
     oncontextmenu={viewerMenu}
+    onvideofallback={() => {
+      const cur = viewer;
+      if (!cur || !cur.video) return;
+      if (!cur.src.startsWith("http://oximedia.localhost/") && !cur.src.startsWith("oximedia://")) return;
+      const targetMsg = cur.message;
+      failedStreamKeys.add(`${accountSlot}:${targetMsg.peerId}:${targetMsg.id}`);
+      const loadingState: Viewer = { ...cur, src: "", loading: true, error: "" };
+      viewer = loadingState;
+      const prevFlight = viewerFlight;
+      const flight = acquireMessageFileUrl(
+        targetMsg.peerId,
+        targetMsg.id,
+        (bytes) => {
+          if (viewer === loadingState) viewerBytes = bytes;
+        },
+        accountSlot,
+      );
+      viewerFlight = { peer: targetMsg.peerId, id: targetMsg.id, release: flight.release };
+      prevFlight?.release();
+      flight.promise.then(
+        (src) => {
+          if (viewer === loadingState) viewer = { ...loadingState, src, loading: false };
+        },
+        (err) => {
+          if (viewer === loadingState) {
+            viewer = { ...loadingState, loading: false, error: describeError(err) };
+          }
+        },
+      );
+    }}
+  />
+{/if}
+
+{#if instantViewUrl && InstantViewModalLazy.current}
+  {@const InstantViewModal = InstantViewModalLazy.current}
+  <InstantViewModal
+    url={instantViewUrl}
+    slot={accountSlot}
+    onclose={() => (instantViewUrl = null)}
+    onlink={openLink}
+    onmention={(username) => {
+      instantViewUrl = null;
+      onopenchat({ username });
+    }}
+    onmentionid={(id) => {
+      instantViewUrl = null;
+      onopenchat({ id });
+    }}
   />
 {/if}
 
@@ -10005,6 +10436,7 @@
 
   .chat-header-slot {
     position: relative;
+    container: chat-header / inline-size;
   }
 
   .chat-header-slot > .chat-search-wrap {
@@ -10015,12 +10447,7 @@
     margin-inline: auto;
   }
 
-  .chat-header-slot > header {
-    container-type: inline-size;
-    container-name: chat-header;
-  }
-
-  @container chat-header (max-width: 820px) {
+  @container chat-header (max-width: 600px) {
     .header-secondary-action {
       display: none;
     }
@@ -10035,6 +10462,7 @@
     padding: 6px 12px;
     border-radius: 999px;
     background: var(--glass-bg-elevated);
+    animation: chat-surface-in calc(var(--dur-reveal, 180ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
     color: var(--text);
   }
 
@@ -10231,8 +10659,7 @@
   }
 
   .select-bar {
-    position: absolute;
-    inset: 0;
+    position: relative;
     z-index: 3;
     flex: none;
     display: flex;
@@ -10396,7 +10823,7 @@
     background-color: color-mix(
       in srgb,
       var(--peer-tint, var(--accent)) 11%,
-      rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.36))
+      rgb(var(--glass-rgb, 16 22 34) / var(--chat-header-surface-alpha, var(--glass-surface-alpha, 0.36)))
     );
   }
 
@@ -10408,7 +10835,7 @@
     background-color: color-mix(
       in srgb,
       var(--peer-tint, var(--accent)) 14%,
-      rgb(var(--glass-rgb, 255 255 255) / var(--glass-surface-alpha, 0.62))
+      rgb(var(--glass-rgb, 255 255 255) / var(--chat-header-surface-alpha, var(--glass-surface-alpha, 0.62)))
     );
   }
 
@@ -10444,9 +10871,9 @@
 
   header:not(.ios-capsule).glass-surface,
   header.ios-capsule .header-peer-slot.glass-surface {
+    --chat-header-surface-alpha: clamp(0.56, calc(var(--glass-surface-alpha, 0.30) + 0.24), 0.84);
     background-color: rgb(
-      var(--glass-rgb, 16 22 34) /
-        clamp(0.56, calc(var(--glass-surface-alpha, 0.30) + 0.24), 0.84)
+      var(--glass-rgb, 16 22 34) / var(--chat-header-surface-alpha)
     );
     backdrop-filter: blur(18px) saturate(1.45) brightness(1.02);
     -webkit-backdrop-filter: blur(18px) saturate(1.45) brightness(1.02);
@@ -10454,9 +10881,9 @@
 
   :global(:root[data-theme="light"]) header:not(.ios-capsule).glass-surface,
   :global(:root[data-theme="light"]) header.ios-capsule .header-peer-slot.glass-surface {
+    --chat-header-surface-alpha: clamp(0.72, calc(var(--glass-surface-alpha, 0.56) + 0.16), 0.90);
     background-color: rgb(
-      var(--glass-rgb, 255 255 255) /
-        clamp(0.72, calc(var(--glass-surface-alpha, 0.56) + 0.16), 0.90)
+      var(--glass-rgb, 255 255 255) / var(--chat-header-surface-alpha)
     );
   }
 
@@ -10676,7 +11103,7 @@
     cursor: pointer;
   }
 
-  .day-btn span {
+  .day .day-btn > span {
     max-width: 100%;
   }
 
@@ -10790,9 +11217,7 @@
   }
 
   .row {
-    transition:
-      padding-left 240ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
-      background-color 200ms ease;
+    transition: background-color 200ms ease;
   }
 
   .messages.selecting .row {
@@ -10841,6 +11266,12 @@
     box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 52%, transparent);
   }
 
+  .row.selected .message.out:not(.round-bubble) {
+    box-shadow:
+      inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 52%, transparent),
+      inset 0 1px 0 rgb(255 255 255 / 18%);
+  }
+
   :global(:root[data-glass-selection="on"]) .row.selected .message {
     box-shadow:
       inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 62%, transparent),
@@ -10866,12 +11297,6 @@
     .row.selected .message {
       animation: none;
     }
-  }
-
-  .row.selected .message.out:not(.round-bubble) {
-    box-shadow:
-      inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 52%, transparent),
-      inset 0 1px 0 rgb(255 255 255 / 18%);
   }
 
   /* Row-level select checkbox: floats in the gutter so it is reachable both
@@ -10918,14 +11343,12 @@
     animation: check-pop 240ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
   }
 
-  .row-check svg path {
-    stroke-dasharray: 28;
-    stroke-dashoffset: 28;
-    transition: stroke-dashoffset 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  .row-check :global(.ox-icon) {
+    opacity: 0;
   }
 
-  .row-check.on svg path {
-    stroke-dashoffset: 0;
+  .row-check.on :global(.ox-icon) {
+    opacity: 1;
   }
 
   @keyframes row-check-in {
@@ -11198,15 +11621,17 @@
 
   .transcript-btn {
     flex: none;
-    height: calc(24px * var(--text-scale, var(--scale, 1)));
-    padding: 0 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    min-height: 28px;
+    padding: 0;
     border: 1px solid var(--border);
     border-radius: 999px;
-    background: rgb(255 255 255 / 8%);
-    color: var(--text-dim);
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
-    line-height: 1;
+    background: var(--hover-quiet);
+    color: var(--text);
+    box-shadow: inset 0 1px rgb(255 255 255 / 10%);
     cursor: pointer;
   }
 
@@ -11215,9 +11640,24 @@
     border-color: rgb(15 23 42 / 12%);
   }
 
+  .transcript-btn:not(:disabled):hover,
   .transcript-btn.on {
-    border-color: var(--accent);
-    color: var(--accent);
+    border-color: color-mix(in srgb, currentColor 45%, transparent);
+  }
+
+  .transcript-btn:focus-visible,
+  .cs-filter:has(select:focus-visible),
+  .pin-all:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .transcript-btn:disabled {
+    cursor: wait;
+  }
+
+  .file .transcript-btn:focus-visible {
+    outline-offset: -2px;
   }
 
   .transcript-btn.corner {
@@ -11225,9 +11665,15 @@
     left: 8px;
     bottom: 8px;
     z-index: 2;
-    background: rgb(0 0 0 / 52%);
+    background: rgb(12 17 26 / 72%);
     border-color: rgb(255 255 255 / 22%);
     color: #fff;
+  }
+
+  .transcript-btn.corner.on,
+  .transcript-btn.corner:not(:disabled):hover {
+    background: rgb(12 17 26 / 90%);
+    border-color: rgb(255 255 255 / 55%);
   }
 
   .media-transcript-bar {
@@ -11700,6 +12146,34 @@
     opacity: 1;
   }
 
+  .file-icon:is([data-save-state="saving"], [data-save-state="saved"]) {
+    background: color-mix(in srgb, var(--text) 10%, var(--glass-panel-solid));
+    box-shadow: inset 0 1px var(--contour-top);
+    border: 1px solid var(--contour-edge);
+    color: var(--text);
+  }
+
+  .file-icon[data-save-state="saved"]:hover {
+    border-color: color-mix(in srgb, var(--text) 40%, var(--contour-edge));
+  }
+
+  .file-icon:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .file-icon:global([data-save-complete]) :global(.file-saved-mark) {
+    transform-origin: var(--glyph-origin, center);
+    animation: icon-state-in calc(var(--glyph-duration, 240ms) * var(--anim-speed-scale, 1)) ease-out both;
+  }
+
+  @keyframes icon-state-in {
+    from { opacity: var(--glyph-opacity, .72); transform: var(--glyph-enter, translateY(2px) scale(.84)); }
+    43% { opacity: 1; transform: var(--glyph-accent, translateY(-.35px) scale(1.06)); }
+    76% { opacity: 1; transform: var(--glyph-settle, scale(.99)); }
+    to { opacity: 1; transform: none; }
+  }
+
   /* The shared <audio> is hidden; the custom voice player drives it. */
   audio {
     position: absolute;
@@ -11730,8 +12204,9 @@
   }
 
   .voice-main {
-    flex: 1;
-    min-width: min(96px, 100%);
+    flex: 1 1 96px;
+    width: 96px;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -11767,6 +12242,58 @@
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  .voice-stamp {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .voice-wave {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 1.25px;
+    width: 15px;
+    height: 14px;
+    flex: none;
+    color: var(--text-dim);
+  }
+
+  .voice-wave > span {
+    width: 1.4px;
+    height: 4px;
+    border-radius: 2px;
+    background: currentColor;
+  }
+
+  .voice-wave > span:nth-child(2),
+  .voice-wave > span:nth-child(4) { height: 6px; }
+  .voice-wave > span:nth-child(3) { height: 9px; }
+  .voice-wave[data-playing="true"] { color: var(--accent); }
+  .voice-wave[data-playing="true"] > span {
+    animation: voice-wave-pulse 720ms ease-in-out var(--voice-delay, 0ms) infinite alternate;
+  }
+  .voice-wave > span:nth-child(2) { --voice-delay: -240ms; }
+  .voice-wave > span:nth-child(3) { --voice-delay: -470ms; }
+  .voice-wave > span:nth-child(4) { --voice-delay: -90ms; }
+  .voice-wave > span:nth-child(5) { --voice-delay: -350ms; }
+
+  @keyframes voice-wave-pulse {
+    from { transform: scaleY(.65); }
+    to { transform: scaleY(1.38); }
+  }
+
+  :global(:root[data-eco="true"]) .voice-wave[data-playing="true"] > span,
+  :global(:root[data-hq="false"]) .voice-wave[data-playing="true"] > span {
+    animation: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .voice-wave[data-playing="true"] > span { animation: none; }
   }
 
   :global(:root[data-theme="light"]) .message.out .voice-time,
@@ -11775,6 +12302,7 @@
   }
 
   .file-body {
+    flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -11907,6 +12435,10 @@
 
   :global(:root[data-theme="light"]) .message.out.media-only:not(.round-bubble) .foot .ticks.read {
     color: #071c30;
+  }
+
+  :global(:root[data-theme="light"]) .message.round-bubble .foot .ticks.read {
+    color: var(--text);
   }
 
   :global(:root[data-theme="light"]) .message.out .file-size {
@@ -12190,14 +12722,24 @@
     color: var(--bubble-out, #2b5278);
   }
 
+  .message.round-bubble .reaction:not(.mine) {
+    background: var(--glass-bg-elevated);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--contour-edge);
+  }
+
+  :global(:root[data-theme="light"]) .message.round-bubble .reaction:not(.mine) {
+    background: var(--glass-bg-elevated);
+    border-color: var(--contour-edge);
+    color: var(--text);
+  }
+
   .ticks {
+    display: inline-flex;
+    align-items: center;
+    height: 11px;
     margin: -2px -2px -2px 3px;
     vertical-align: middle;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 1.6;
-    stroke-linecap: round;
-    stroke-linejoin: round;
   }
 
   .ticks.read {
@@ -12310,10 +12852,20 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .round-client-tag.inspected-device:not(:has(:global([data-icon-pack="hellas"]))) {
+    animation: icon-state-in 200ms ease-out both;
+  }
+
   .fwd-count {
     display: inline-flex;
     align-items: center;
     gap: 2px;
+  }
+
+  .round-client-tag {
+    display: inline-flex;
+    align-items: center;
+    vertical-align: middle;
   }
 
   .body > .meta {
@@ -12393,9 +12945,11 @@
     align-items: center;
     justify-content: center;
     padding: 0;
-    border: none;
+    border: 1px solid var(--contour-edge);
     border-radius: 50%;
-    background: var(--glass-bg-elevated);
+    background:
+      radial-gradient(90% 80% at 50% 12%, color-mix(in srgb, var(--contour-top) 48%, transparent), transparent 68%),
+      var(--glass-bg-elevated);
     color: var(--text);
     overflow: visible;
     z-index: 9;
@@ -12405,6 +12959,20 @@
 
   .to-reactions.with-bottom {
     bottom: calc(66px + var(--chat-bottom-inset, 0px));
+  }
+
+  .to-reactions:hover {
+    border-color: color-mix(in srgb, var(--text) 32%, var(--contour-edge));
+  }
+
+  .to-reactions:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .to-reactions .badge {
+    font-variant-numeric: tabular-nums;
+    line-height: 1.4;
   }
 
   .to-bottom {
@@ -12690,6 +13258,7 @@
     color: var(--text);
     text-align: left;
     cursor: pointer;
+    animation: chat-surface-in calc(var(--dur-reveal, 160ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .mention-suggest:hover {
@@ -12762,12 +13331,6 @@
     background: var(--hover-quiet, color-mix(in srgb, var(--text) 7%, transparent));
   }
 
-  .more-glyph {
-    font-size: 19px;
-    line-height: 1;
-    transform: translateY(-1px);
-  }
-
   .sb-x:focus-visible,
   .fb-btn:focus-visible,
   .header-icon-btn:focus-visible,
@@ -12784,6 +13347,7 @@
 
   .chat-search-wrap {
     position: relative;
+    container: chat-search / inline-size;
     animation: search-drop-in 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
@@ -12848,6 +13412,50 @@
     color: var(--accent);
   }
 
+  .cs-filter {
+    position: relative;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-width: 32px;
+    min-height: 32px;
+    padding-inline: 5px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    color: var(--text);
+    font-size: var(--fs-xs);
+    white-space: nowrap;
+  }
+
+  .cs-filter.active,
+  .cs-filter:hover {
+    background: var(--hover-quiet);
+    border-color: var(--border);
+    box-shadow: inset 0 1px rgb(255 255 255 / 12%);
+  }
+
+  .cs-filter select {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  @container chat-search (max-width: 450px) {
+    .chat-search { gap: 4px; padding-inline: 7px; }
+    .chat-search input { padding-inline: 8px; }
+    .cs-filter-label { display: none; }
+  }
+
+  @container chat-search (max-width: 280px) {
+    .cs-lead { display: none; }
+    .cs-count { min-width: 0; }
+  }
+
   .cs-count {
     min-width: 24px;
     color: var(--text-dim);
@@ -12858,6 +13466,7 @@
 
   .cs-nav,
   .cs-x {
+    flex: none;
     width: 32px;
     height: 32px;
     display: inline-flex;
@@ -13045,8 +13654,14 @@
 
   .pin-all {
     flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-width: 33px;
+    min-height: 30px;
     white-space: nowrap;
-    padding: 4px 10px;
+    padding: 4px 8px;
     border-radius: 999px;
     border: 1px solid rgb(255 255 255 / 12%);
     background:
@@ -13056,6 +13671,7 @@
     color: var(--text);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
+    font-variant-numeric: tabular-nums;
     transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
 
@@ -13286,8 +13902,8 @@
   .send {
     position: relative;
     flex: none;
-    width: 46px;
-    height: 46px;
+    width: 50px;
+    height: 50px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -13338,19 +13954,14 @@
     opacity: 0.45;
   }
 
-  .spin {
-    transform-origin: center;
-    animation: spin 0.9s linear infinite;
-  }
-
-  :global(:root[data-eco="true"]) .spin {
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .file-icon:global([data-save-complete]) :global(.file-saved-mark),
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .round-client-tag.inspected-device {
     animation: none;
   }
 
-  @keyframes spin {
-    to {
-      transform: rotate(360deg);
-    }
+  @media (prefers-reduced-motion: reduce) {
+    .file-icon:global([data-save-complete]) :global(.file-saved-mark),
+    .round-client-tag.inspected-device { animation: none; }
   }
 
   .small {
@@ -13566,11 +14177,22 @@
   .comments-btn:hover {
     background: color-mix(in srgb, currentColor 7%, transparent);
   }
+  .message.out .comments-btn {
+    color: var(--bubble-out-text, #fff);
+  }
+  :global(:root[data-theme="light"]) .message.out .comments-btn {
+    color: #071c30;
+  }
   .comments-main {
     display: inline-flex;
     align-items: center;
     gap: 8px;
     min-width: 0;
+  }
+  .comments-main > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .comments-main :global(.comments-icon) {
     flex: none;
@@ -13709,6 +14331,8 @@
     border-radius: 999px;
     border: none;
     background: var(--glass-bg-elevated);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
     color: var(--text-dim);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
@@ -13748,6 +14372,16 @@
 
   :global(:root[data-theme="light"]) .plugin-badge[data-tone="warn"] {
     color: #b45309;
+  }
+
+  .message.out .plugin-badge {
+    background: rgb(255 255 255 / 16%);
+    color: var(--bubble-out-text, #fff);
+  }
+
+  :global(:root[data-theme="light"]) .message.out .plugin-badge {
+    background: rgb(7 28 48 / 12%);
+    color: #071c30;
   }
 
   .local-channel-bar {
@@ -13916,10 +14550,6 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .spin {
-      animation: none;
-    }
-
     .to-bottom,
     .to-reactions,
     .floating-day,
@@ -14036,6 +14666,8 @@
     bottom: calc(100% + 8px);
     z-index: var(--z-popover, 20);
     display: flex;
+    transform-origin: bottom left;
+    animation: chat-surface-in calc(var(--dur-reveal, 180ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
     flex-direction: column;
     gap: 8px;
     padding: 10px 12px;
@@ -14085,6 +14717,17 @@
     cursor: default;
   }
 
+  @keyframes chat-surface-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 6px, 0) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+
   :global(:root[data-eco="true"]) .select-bar,
   :global(:root[data-eco="true"]) .row-check,
   :global(:root[data-eco="true"]) .to-bottom,
@@ -14098,9 +14741,97 @@
   :global(:root[data-eco="true"]) .revisions-backdrop,
   :global(:root[data-eco="true"]) .revisions-box,
   :global(:root[data-eco="true"]) .chat-search-wrap,
+  :global(:root[data-eco="true"]) .audio-mini-player,
+  :global(:root[data-eco="true"]) .mention-suggest,
+  :global(:root[data-eco="true"]) .p2p-popover,
   :global(:root[data-eco="true"]) .reaction.burst,
-  :global(:root[data-eco="true"]) .reaction.burst .react-glyph {
+  :global(:root[data-eco="true"]) .reaction.burst .react-glyph,
+  :global(:root[data-reduced-motion="true"]) .to-bottom,
+  :global(:root[data-reduced-motion="true"]) .to-reactions,
+  :global(:root[data-reduced-motion="true"]) .floating-day,
+  :global(:root[data-reduced-motion="true"]) .badge,
+  :global(:root[data-reduced-motion="true"]) .orb-chevron,
+  :global(:root[data-reduced-motion="true"]) .ad-hidden-pill,
+  :global(:root[data-reduced-motion="true"]) .pinned,
+  :global(:root[data-reduced-motion="true"]) .select-bar,
+  :global(:root[data-reduced-motion="true"]) .row,
+  :global(:root[data-reduced-motion="true"]) .row-check,
+  :global(:root[data-reduced-motion="true"]) .row-check.on,
+  :global(:root[data-reduced-motion="true"]) .row .message,
+  :global(:root[data-reduced-motion="true"]) .revisions-backdrop,
+  :global(:root[data-reduced-motion="true"]) .revisions-box,
+  :global(:root[data-reduced-motion="true"]) .date-jump-popover,
+  :global(:root[data-reduced-motion="true"]) .chat-search-wrap,
+  :global(:root[data-reduced-motion="true"]) .cs-results,
+  :global(:root[data-reduced-motion="true"]) .format-bar,
+  :global(:root[data-reduced-motion="true"]) footer,
+  :global(:root[data-reduced-motion="true"]) .send,
+  :global(:root[data-reduced-motion="true"]) header,
+  :global(:root[data-reduced-motion="true"]) .amp-wave-bg.playing .amp-wave-edge,
+  :global(:root[data-reduced-motion="true"]) .audio-mini-player,
+  :global(:root[data-reduced-motion="true"]) .mention-suggest,
+  :global(:root[data-reduced-motion="true"]) .p2p-popover,
+  :global(:root[data-reduced-motion="true"]) .reaction.burst,
+  :global(:root[data-reduced-motion="true"]) .reaction.burst .react-glyph {
     animation: none !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .comments-btn,
+  :global(:root[data-reduced-motion="true"]) .comments-btn :global(.comments-chevron),
+  :global(:root[data-reduced-motion="true"]) .reaction,
+  :global(:root[data-reduced-motion="true"]) .send-ico,
+  :global(:root[data-reduced-motion="true"]) .amp-wave-bg {
+    transition: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .voice-wave[data-playing="true"] > span {
+    animation: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .reaction.burst::before,
+  :global(:root[data-reduced-motion="true"]) .reaction.burst::after,
+  :global(:root[data-reduced-motion="true"]) .react-float {
+    display: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .audio-mini-player,
+    .mention-suggest,
+    .p2p-popover {
+      animation: none !important;
+    }
+
+    .send-ico,
+    .amp-wave-bg {
+      transition: none;
+    }
+  }
+
+  .msg-bubble-col.msg-launch {
+    animation: msg-launch-in calc(260ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  @keyframes msg-launch-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 14px, 0) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+
+  :global(:root[data-eco="true"]) .msg-bubble-col.msg-launch,
+  :global(:root[data-reduced-motion="true"]) .msg-bubble-col.msg-launch {
+    animation: none !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .msg-bubble-col.msg-launch {
+      animation: none !important;
+    }
   }
 
   :global(:root[data-eco="true"]) .reaction.burst::before,

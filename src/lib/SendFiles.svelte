@@ -1125,12 +1125,14 @@
           {/if}
 
           <label class="check remember-check">
+            <span>Запомнить выбор</span>
             <input
               type="checkbox"
+              class="sr-only-input"
               bind:checked={rememberChoice}
               onchange={persistCompressionChoice}
             />
-            <span>Запомнить выбор</span>
+            <span class="os-switch compact" class:on={rememberChoice} aria-hidden="true"></span>
           </label>
         </div>
       </details>
@@ -1257,6 +1259,7 @@
     flex-direction: column;
     gap: 8px;
     overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .item {
@@ -1292,6 +1295,12 @@
     padding: 1px 6px;
     line-height: 1.2;
     font-variant-numeric: tabular-nums;
+  }
+
+  :global(:root[data-theme="light"]) .item:not(.photo) .item-pill {
+    background: rgb(15 23 42 / 8%);
+    color: var(--text);
+    border-color: rgb(15 23 42 / 14%);
   }
 
   .remove {
@@ -1528,9 +1537,19 @@
   }
 
   .remember-check {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     user-select: none;
+    cursor: pointer;
+  }
+
+  .remember-check .os-switch {
+    flex: none;
   }
 
   .quality-box {

@@ -108,6 +108,9 @@ function nowMs(): number {
 }
 
 function prefersReducedMotion(): boolean {
+  if (typeof document !== "undefined" && document.documentElement.dataset.reducedMotion === "true") {
+    return true;
+  }
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
   try {
     return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -259,12 +262,24 @@ export function overscroll(
     rafId = requestAnimationFrame(tick);
   }
 
+  let cachedMaxScroll = -1;
+  let cachedMaxScrollAt = 0;
+  function readMaxScroll(el: HTMLElement): number {
+    const now = nowMs();
+    if (cachedMaxScroll >= 0 && now - cachedMaxScrollAt < 180) {
+      return cachedMaxScroll;
+    }
+    cachedMaxScroll = el.scrollHeight - el.clientHeight;
+    cachedMaxScrollAt = now;
+    return cachedMaxScroll;
+  }
+
   function onWheel(event: WheelEvent): void {
     const physics = getPhysics();
     if (options.disabled || physics.maxPull <= 0 || prefersReducedMotion() || isEcoMode() || !scroller) return;
     if (event.ctrlKey || event.metaKey) return;
     if (Math.abs(event.deltaX) > Math.abs(event.deltaY) || Math.abs(event.deltaY) < 0.5) return;
-    const maxScroll = scroller.scrollHeight - scroller.clientHeight;
+    const maxScroll = readMaxScroll(scroller);
     if (maxScroll <= 2) return;
 
     const maxPull = options.maxPull ?? physics.maxPull;
@@ -319,7 +334,7 @@ export function overscroll(
     if (touchY === null || event.touches.length !== 1 || !scroller) return;
     const physics = getPhysics();
     if (options.disabled || physics.maxPull <= 0 || prefersReducedMotion() || isEcoMode()) return;
-    const maxScroll = scroller.scrollHeight - scroller.clientHeight;
+    const maxScroll = readMaxScroll(scroller);
     if (maxScroll <= 2) return;
     const maxPull = options.maxPull ?? physics.maxPull;
     if (maxPull <= 0) return;

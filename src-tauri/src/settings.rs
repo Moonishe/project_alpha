@@ -173,6 +173,16 @@ pub struct AppSettings {
     pub voice_auto_gain: bool,
     #[serde(default = "default_voice_bitrate")]
     pub voice_bitrate_kbps: u16,
+    #[serde(default)]
+    pub streamer_mode: bool,
+    #[serde(default)]
+    pub ghost_read_on_reply: bool,
+    #[serde(default)]
+    pub ghost_read_on_react: bool,
+    #[serde(default)]
+    pub ghost_read_on_voice: bool,
+    #[serde(default)]
+    pub ghost_stories: bool,
 }
 
 fn default_voice_bitrate() -> u16 {
@@ -290,6 +300,11 @@ impl Default for AppSettings {
             voice_echo_cancellation: true,
             voice_auto_gain: true,
             voice_bitrate_kbps: 32,
+            streamer_mode: false,
+            ghost_read_on_reply: false,
+            ghost_read_on_react: false,
+            ghost_read_on_voice: false,
+            ghost_stories: false,
         }
     }
 }
@@ -377,6 +392,11 @@ impl AppSettings {
                 self.voice_echo_cancellation = value
             }
             "voice_auto_gain" | "voiceAutoGain" => self.voice_auto_gain = value,
+            "streamer_mode" | "streamerMode" => self.streamer_mode = value,
+            "ghost_read_on_reply" | "ghostReadOnReply" => self.ghost_read_on_reply = value,
+            "ghost_read_on_react" | "ghostReadOnReact" => self.ghost_read_on_react = value,
+            "ghost_read_on_voice" | "ghostReadOnVoice" => self.ghost_read_on_voice = value,
+            "ghost_stories" | "ghostStories" => self.ghost_stories = value,
             _ => return Err(UiError::new("SETTING_UNKNOWN", "unknown setting")),
         }
         Ok(())
@@ -535,7 +555,7 @@ impl Settings {
         if current.active_proxy_id.is_none() {
             current.active_proxy_id = Some(normalized.id);
         }
-        self.persist_resolved(&current, cached)?;
+        self.persist(&current, cached)?;
         Ok(current)
     }
 
@@ -615,26 +635,33 @@ impl Settings {
         if current.active_proxy_id.is_none() {
             current.active_proxy_id = current.proxies.first().map(|p| p.id.clone());
         }
-        self.persist_resolved(&current, cached)?;
+        self.persist(&current, cached)?;
         Ok((current, added))
     }
 
     pub fn select_proxy(&self, id: Option<&str>) -> Result<AppSettings, UiError> {
         let mut cached = self.lock();
         let mut current = self.ensure_loaded_locked(&mut cached);
-        match id {
+        let has_selected_proxy = match id {
             Some(target) => {
-                if !current.proxies.iter().any(|p| p.id == target) {
+                let Some(entry) = current.proxies.iter().find(|p| p.id == target) else {
                     return Err(UiError::new("PROXY_UNKNOWN", "proxy entry not found"));
-                }
+                };
+                let is_enabled = entry.enabled;
                 current.active_proxy_id = Some(target.to_owned());
                 current.proxy_enabled = true;
+                is_enabled
             }
             None => {
                 current.proxy_enabled = false;
+                false
             }
+        };
+        if has_selected_proxy {
+            self.persist_resolved(&current, cached)?;
+        } else {
+            self.persist(&current, cached)?;
         }
-        self.persist_resolved(&current, cached)?;
         Ok(current)
     }
 
@@ -642,7 +669,16 @@ impl Settings {
         let mut cached = self.lock();
         let mut current = self.ensure_loaded_locked(&mut cached);
         current.proxy_enabled = enabled;
-        self.persist_resolved(&current, cached)?;
+        let has_active_proxy = enabled
+            && current
+                .active_proxy_id
+                .as_deref()
+                .is_some_and(|id| current.proxies.iter().any(|p| p.id == id && p.enabled));
+        if has_active_proxy {
+            self.persist_resolved(&current, cached)?;
+        } else {
+            self.persist(&current, cached)?;
+        }
         Ok(current)
     }
 
@@ -1107,8 +1143,13 @@ impl Settings {
         let unresolved = self
             .proxy_unresolved
             .load(std::sync::atomic::Ordering::Relaxed);
+        let is_unavailable = *self
+            .unavailable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            == Some(true);
         let mut remembered = self.slot_lock();
-        if unresolved {
+        if unresolved || is_unavailable {
             *remembered = Some(slot.to_owned());
             return;
         }
@@ -1285,6 +1326,7 @@ fn fail_closed_file() -> SettingsFile {
             ghost_read: true,
             ghost_typing: true,
             ghost_online: true,
+            ghost_stories: true,
             save_deleted: true,
             save_ttl: true,
             cache_removed_chats: true,
@@ -1323,7 +1365,7 @@ mod tests {
     /// A directory per test: the defaults test reads the disk, so it must not
     /// race the roundtrip's file in the same folder (tests run in parallel).
     fn dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("kyus-settings-test-{}-{}", std::process::id(), name))
+        std::env::temp_dir().join(format!("project_alpha-settings-test-{}-{}", std::process::id(), name))
     }
 
     #[test]
@@ -1394,6 +1436,11 @@ mod tests {
             voice_echo_cancellation,
             voice_auto_gain,
             voice_bitrate_kbps,
+            streamer_mode,
+            ghost_read_on_reply,
+            ghost_read_on_react,
+            ghost_read_on_voice,
+            ghost_stories,
         } = fresh;
 
         // Privacy / opt-in / network-override flags default OFF.
@@ -1401,6 +1448,11 @@ mod tests {
         assert!(!ghost_typing);
         assert!(!ghost_online);
         assert!(!mark_read_after_send);
+        assert!(!streamer_mode);
+        assert!(!ghost_read_on_reply);
+        assert!(!ghost_read_on_react);
+        assert!(!ghost_read_on_voice);
+        assert!(!ghost_stories);
         assert!(account_privacy.is_empty());
         assert!(!save_deleted);
         assert!(!save_ttl);
@@ -1620,6 +1672,35 @@ mod tests {
         settings.set_proxy_url("").unwrap();
         assert!(settings.network_allowed());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_active_slot_and_proxy_disable_do_not_bypass_corrupt_block() {
+        let dir_plain = dir("corrupt-slot");
+        let _ = std::fs::remove_dir_all(&dir_plain);
+        std::fs::create_dir_all(&dir_plain).unwrap();
+        std::fs::write(dir_plain.join(FILE_NAME), b"{corrupt").unwrap();
+        let plain = Settings::new(dir_plain.clone());
+        assert!(!plain.network_allowed());
+        plain.set_active_slot("111");
+        assert!(!plain.network_allowed(), "set_active_slot must not fail open on corrupt settings.json");
+        let _ = std::fs::remove_dir_all(&dir_plain);
+
+        let dir_proxy = dir("corrupt-proxy-disable");
+        let _ = std::fs::remove_dir_all(&dir_proxy);
+        std::fs::create_dir_all(&dir_proxy).unwrap();
+        std::fs::write(
+            dir_proxy.join(FILE_NAME),
+            br#"{"ghostRead":true,"proxyUrl":"socks5://127.0.0.1:9050""#,
+        )
+        .unwrap();
+        let with_proxy = Settings::new(dir_proxy.clone());
+        assert!(!with_proxy.network_allowed());
+        with_proxy.set_proxy_enabled(false).unwrap();
+        assert!(!with_proxy.network_allowed(), "set_proxy_enabled(false) must not clear unresolved proxy");
+        with_proxy.select_proxy(None).unwrap();
+        assert!(!with_proxy.network_allowed(), "select_proxy(None) must not clear unresolved proxy");
+        let _ = std::fs::remove_dir_all(&dir_proxy);
     }
 
     #[test]
@@ -1877,7 +1958,7 @@ mod tests {
     #[test]
     fn set_account_privacy_merges_existing_spoiler_chats_by_slot() {
         let dir = std::env::temp_dir().join(format!(
-            "kyus-settings-spoiler-merge-{}",
+            "project_alpha-settings-spoiler-merge-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1899,7 +1980,7 @@ mod tests {
     #[test]
     fn missing_media_proxy_after_subscription_refresh_or_delete_resets_media_mode() {
         let dir = std::env::temp_dir().join(format!(
-            "kyus-settings-media-sub-{}",
+            "project_alpha-settings-media-sub-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2094,6 +2175,54 @@ mod tests {
         assert!(emptied.proxies.is_empty());
         assert_eq!(emptied.active_proxy_id, None);
         assert!(!emptied.proxy_enabled);
+
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_disabled_proxy_keeps_corrupt_unresolved_proxy_blocked() {
+        let dir = std::env::temp_dir().join(format!(
+            "project_alpha_settings_disabled_proxy_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Corrupt JSON that still contains a proxy hint -> fail-closed unresolved state.
+        std::fs::write(
+            dir.join("settings.json"),
+            br#"{"proxyEnabled":true,"proxyUrl":"socks5://127.0.0.1:1080", broken"#,
+        )
+        .unwrap();
+        let settings = Settings::new(dir.clone());
+        assert!(!settings.network_allowed(), "corrupt proxy config must start blocked");
+
+        let disabled = crate::net::proxy_store::ProxyEntry {
+            id: "disabled-p1".into(),
+            label: "Disabled".into(),
+            kind: crate::net::proxy_store::ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            enabled: false,
+            ..Default::default()
+        };
+        let saved = settings.save_proxy(disabled).unwrap();
+        let id = saved.proxies[0].id.clone();
+        assert!(!settings.network_allowed());
+
+        // Selecting a disabled proxy must NOT clear `proxy_unresolved` or dial Direct.
+        settings.select_proxy(Some(&id)).unwrap();
+        assert!(
+            !settings.network_allowed(),
+            "selecting a disabled proxy must keep fail-closed network block active"
+        );
+
+        // Enabling and selecting it clears the fail-closed block.
+        let mut enabled_entry = saved.proxies[0].clone();
+        enabled_entry.enabled = true;
+        settings.save_proxy(enabled_entry).unwrap();
+        settings.select_proxy(Some(&id)).unwrap();
+        assert!(settings.network_allowed());
 
         drop(settings);
         let _ = std::fs::remove_dir_all(&dir);

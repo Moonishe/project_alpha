@@ -195,6 +195,47 @@ describe("Chat iOS adaptive header, search navigation & selection bar", () => {
     expect(buttonLabels).toEqual(["Копировать", "Переслать", "Удалить"]);
   });
 
+  it("filters the loaded chat search matches by type and resets navigation", async () => {
+    vi.useFakeTimers();
+    const hits = [
+      makeMessage(10, { kind: "photo", text: "needle photo" }),
+      makeMessage(20, { kind: "document", text: "needle document" }),
+      makeMessage(30, { kind: "text", text: "needle https://example.com" }),
+      makeMessage(40, { kind: "voice", text: "needle voice" }),
+    ];
+    stubCommand("search_chat", hits);
+    const { target } = mountHeaderChat({ cached: hits });
+    await settle();
+    click("button.search-btn");
+    await settle();
+    typeInto('.chat-search input[type="search"]', "needle");
+    await vi.advanceTimersByTimeAsync(400);
+    await settle();
+    click('button[aria-label="Следующее совпадение"]');
+    await settle();
+
+    const filter = target.querySelector<HTMLSelectElement>('select[aria-label="Тип совпадений"]');
+    expect(filter).not.toBeNull();
+    const results = () => [...target.querySelectorAll(".cs-hit .cs-text")].map((hit) => hit.textContent?.trim());
+    for (const [value, match] of [
+      ["photo", "needle photo"],
+      ["document", "needle document"],
+      ["link", "needle https://example.com"],
+      ["voice", "needle voice"],
+    ]) {
+      filter!.value = value;
+      filter!.dispatchEvent(new Event("change", { bubbles: true }));
+      await settle();
+      expect(results()).toEqual([match]);
+      expect(target.querySelector(".cs-count")?.textContent?.trim()).toBe("1/1");
+    }
+
+    click('button[aria-label="Закрыть поиск"]');
+    click("button.search-btn");
+    await settle();
+    expect(target.querySelector<HTMLSelectElement>('select[aria-label="Тип совпадений"]')?.value).toBe("all");
+  });
+
   it("keeps .peer hover cohesive without an inner cutout and boosts header glass readability", () => {
     const css = componentCss(chatSource);
 
@@ -208,16 +249,20 @@ describe("Chat iOS adaptive header, search navigation & selection bar", () => {
     expect(declaration(hoverLift, "filter")).toBe("brightness(1.06)");
 
     const glassHeader = ruleBody(css, "header:not(.ios-capsule).glass-surface");
-    expect(declaration(glassHeader, "background-color")).toContain("clamp(0.56, calc(var(--glass-surface-alpha, 0.30) + 0.24), 0.84)");
+    expect(declaration(glassHeader, "--chat-header-surface-alpha")).toContain(
+      "clamp(0.56, calc(var(--glass-surface-alpha, 0.30) + 0.24), 0.84)",
+    );
+    expect(declaration(glassHeader, "background-color")).toContain("var(--chat-header-surface-alpha)");
     expect(declaration(glassHeader, "backdrop-filter")).toBe("blur(18px) saturate(1.45) brightness(1.02)");
 
     const lightGlassHeader = ruleBody(
       css,
       ':global(:root[data-theme="light"]) header:not(.ios-capsule).glass-surface',
     );
-    expect(declaration(lightGlassHeader, "background-color")).toContain(
+    expect(declaration(lightGlassHeader, "--chat-header-surface-alpha")).toContain(
       "clamp(0.72, calc(var(--glass-surface-alpha, 0.56) + 0.16), 0.90)",
     );
+    expect(declaration(lightGlassHeader, "background-color")).toContain("var(--chat-header-surface-alpha)");
 
     expect(declaration(ruleBody(css, ".status"), "color")).toBe("var(--text-dim-glass, var(--text-dim))");
   });

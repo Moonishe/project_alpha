@@ -19,6 +19,7 @@
     type FeedPost,
     type Me,
     type Message,
+    type PeerStoryGroup,
     startAccountJob,
     type UiEvent,
     type UiEventEnvelope,
@@ -36,7 +37,7 @@
   import LockScreen from "../lib/LockScreen.svelte";
   import { trapFocusInContainer } from "../lib/overlay";
   import { getPasscodeState, type PasscodeState } from "../lib/passcode";
-  import { clearSlotWebData } from "../lib/slotWipe";
+  import { clearSlotWebDataAsync } from "../lib/slotWipe";
   import { recordRecentChat } from "../lib/recentChats";
   import Icon from "../lib/Icon.svelte";
   import { pluginEngine } from "../lib/plugins/engine.svelte";
@@ -61,7 +62,8 @@
   import { patchIn, liftIn } from "../lib/dialogBatch";
   import { forgetMediaUrls } from "../lib/ipc";
   import { createPillSpring, squish } from "../lib/liquidGlass";
-  import { applyTheme, savedTheme, type Theme } from "../lib/theme";
+  import { chooseTheme, savedTheme, THEME_LABEL, type Theme } from "../lib/theme";
+  import ThemeGlyph from "../lib/ThemeGlyph.svelte";
   import type { Contact, Folder, FoundChat, FoundMessage } from "../lib/ipc";
   import Confirm from "../lib/Confirm.svelte";
 
@@ -79,6 +81,9 @@
   const QuickSwitcherModalLazy = lazyComponent(() => import("../lib/QuickSwitcherModal.svelte"));
   const SettingsModalLazy = lazyComponent(() => import("../lib/SettingsModal.svelte"));
   const ForwardPickerLazy = lazyComponent(() => import("../lib/ForwardPicker.svelte"));
+  const StoriesViewerModalLazy = lazyComponent(() => import("../lib/StoriesViewerModal.svelte"));
+  const QrProfileModalLazy = lazyComponent(() => import("../lib/QrProfileModal.svelte"));
+  import { normalizeHexAccent } from "../lib/desktopAppearance";
   import Toast from "../lib/Toast.svelte";
   import CurrencyPopover from "../lib/CurrencyPopover.svelte";
   import { showToast } from "../lib/notify.svelte";
@@ -92,16 +97,140 @@
   import { closeMenu, openMenu } from "../lib/menu.svelte";
   import { layerOpen, modalOpen, overlayAboveDrawerOpen } from "../lib/overlay";
   import { roundPlayback } from "../lib/roundPlayback.svelte";
-  import { LOCAL_KYUS_ACCOUNTS, refreshExteraBadges } from "../lib/badgeDirectory.svelte";
+  import { LOCAL_PROJECT_ALPHA_ACCOUNTS, refreshExteraBadges } from "../lib/badgeDirectory.svelte";
+  import { hydrateP2pKeysFromVault } from "../lib/p2pCrypto";
+  import { syncPasscodeWithBackend } from "../lib/passcode";
+  import { hydrateSettingsSecretsFromVault } from "../lib/settings.svelte";
 
-  let { me, onstate }: { me: Me; onstate: (next: UiState) => void } = $props();
+  let {
+    me,
+    onstate,
+    onreplayWelcome,
+    initialUnlocked = false,
+    onpasscodeLockChange,
+  }: {
+    me: Me;
+    onstate: (next: UiState) => void;
+    onreplayWelcome?: () => void;
+    initialUnlocked?: boolean;
+    onpasscodeLockChange?: (locked: boolean) => void;
+  } = $props();
+
+  const isTauriRuntime = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  let storiesGroups = $state.raw<PeerStoryGroup[]>([]);
+  let activeStoryPeerId = $state<number | null>(null);
+  let ownQrOpen = $state(false);
+  const cloudDraftTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; flush: () => void }>();
+  const localTouchedDraftKeys = new Set<string>();
+
+  function cancelCloudDraftTimer(key: string) {
+    const prev = cloudDraftTimers.get(key);
+    if (prev) {
+      clearTimeout(prev.timer);
+      cloudDraftTimers.delete(key);
+    }
+  }
+
+  function cancelCloudDraftTimersForSlot(slot: string) {
+    const prefix = `${slot}:`;
+    for (const [key, entry] of cloudDraftTimers) {
+      if (key.startsWith(prefix)) {
+        clearTimeout(entry.timer);
+        cloudDraftTimers.delete(key);
+      }
+    }
+    for (const key of localTouchedDraftKeys) {
+      if (key.startsWith(prefix)) localTouchedDraftKeys.delete(key);
+    }
+  }
+
+  async function syncSystemAccentIfEnabled() {
+    if (!prefs.systemAccentSync || !isTauriRuntime()) return;
+    try {
+      const raw = await api.getSystemAccent();
+      const hex = raw ? normalizeHexAccent(raw) : null;
+      if (!hex || destroyed) return;
+      if (prefs.accentPalette !== "custom" || prefs.customAccentColor.toLowerCase() !== hex.toLowerCase()) {
+        prefs.accentPalette = "custom";
+        prefs.customAccentColor = hex;
+        saveSettings();
+      }
+    } catch {
+      /* best-effort DWM read */
+    }
+  }
+
+  async function hydrateCloudDrafts(slot: string) {
+    if (!isTauriRuntime()) return;
+    try {
+      const remote = await api.getCloudDrafts(slot);
+      if (destroyed || !Array.isArray(remote) || remote.length === 0) return;
+      let changed = false;
+      const next = { ...drafts };
+      for (const d of remote) {
+        if (!d.text.trim()) continue;
+        const key = forumDraftKey(slot, d.peerId, d.topicId ?? null);
+        if (!next[key] && !localTouchedDraftKeys.has(key)) {
+          next[key] = d.text;
+          changed = true;
+        }
+      }
+      if (changed) {
+        drafts = next;
+        try {
+          localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
+        } catch {
+          /* ignore quota */
+        }
+      }
+    } catch {
+      /* offline or unavailable */
+    }
+  }
+
+  async function refreshStories(slot: string) {
+    if (!isTauriRuntime()) return;
+    try {
+      const list = await api.storiesList(slot);
+      if (!destroyed && slot === activeSlot && Array.isArray(list)) {
+        storiesGroups = list;
+      }
+    } catch {
+      /* stories unavailable or offline */
+    }
+  }
 
   onMount(() => {
-    const refresh = () => void refreshExteraBadges();
+    const refresh = () => {
+      void refreshExteraBadges();
+      void syncSystemAccentIfEnabled();
+    };
     refresh();
     void pluginEngine.init();
+    void hydrateP2pKeysFromVault(activeSlot);
+    void hydrateSettingsSecretsFromVault();
+    void hydrateCloudDrafts(activeSlot);
+    void refreshStories(activeSlot);
+    void syncPasscodeWithBackend().then((st) => {
+      if (destroyed) return;
+      passcodeState = {
+        enabled: st.enabled,
+        hasPanicCode: st.hasPanicCode,
+        autoLockMinutes: st.autoLockMinutes,
+      };
+      if (st.corrupt || (st.enabled && !initialUnlocked)) {
+        appLocked = true;
+      }
+    });
     window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      for (const entry of cloudDraftTimers.values()) {
+        clearTimeout(entry.timer);
+        entry.flush();
+      }
+      cloudDraftTimers.clear();
+    };
   });
 
   /**
@@ -117,8 +246,8 @@
   activateAccount(activeSlot);
   /** Rows of the drawer's «Аккаунты» section, refreshed on demand. */
   let accounts = $state.raw<AccountInfo[]>([]);
-  const localKyusAccounts = $derived(new Set([me.id, ...accounts.map((account) => account.userId)]));
-  setContext(LOCAL_KYUS_ACCOUNTS, () => localKyusAccounts);
+  const localProjectAlphaAccounts = $derived(new Set([me.id, ...accounts.map((account) => account.userId)]));
+  setContext(LOCAL_PROJECT_ALPHA_ACCOUNTS, () => localProjectAlphaAccounts);
 
   async function loadAccounts() {
     const job = startAccountJob(activeSlot);
@@ -183,7 +312,7 @@
   /** The "Экономия памяти" window. */
   let saver = $state(false);
 
-  const DRAFTS_KEY = "kyus.drafts";
+  const DRAFTS_KEY = "project_alpha.drafts";
   /** How many chats from the top get their history fetched ahead of time. */
   const PREFETCH_CHATS = 4;
   /** Initial delay before background prefetching starts, avoiding startup bursts. */
@@ -253,12 +382,25 @@
     const key = forumDraftKey(slot, peerId, topicId);
     const trimmed = text.trim() ? text : "";
     if ((drafts[key] ?? "") === trimmed) return;
+    localTouchedDraftKeys.add(key);
     const { [key]: _, ...rest } = drafts;
     drafts = trimmed ? { ...rest, [key]: trimmed } : rest;
     try {
       localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
     } catch {
       // Not remembered after a restart; still kept for this session.
+    }
+    if (isTauriRuntime() && Number.isFinite(peerId) && peerId !== 0) {
+      cancelCloudDraftTimer(key);
+      const delay = trimmed ? 1200 : 150;
+      const flush = () => {
+        void api.saveCloudDraft(peerId, trimmed, { slot, topicId }).catch(() => {});
+      };
+      const timer = setTimeout(() => {
+        cloudDraftTimers.delete(key);
+        flush();
+      }, delay);
+      cloudDraftTimers.set(key, { timer, flush });
     }
   }
 
@@ -408,7 +550,11 @@
   let quickSwitcherOpen = $state(false);
   const initialPasscode = getPasscodeState();
   let passcodeState = $state<PasscodeState>(initialPasscode);
-  let appLocked = $state(initialPasscode.enabled);
+  // svelte-ignore state_referenced_locally
+  let appLocked = $state(initialPasscode.enabled && !initialUnlocked);
+  $effect(() => {
+    onpasscodeLockChange?.(appLocked);
+  });
   let securityStatus = $state<SecurityStatus | null>(null);
   let hiddenUnlockOpen = $state(false);
   let hiddenPinDraft = $state("");
@@ -459,13 +605,14 @@
     }
   }
 
-  function clearSlotWebViewData(slot: string): boolean {
+  async function clearSlotWebViewData(slot: string): Promise<boolean> {
     if (!slot) return true;
+    cancelCloudDraftTimersForSlot(slot);
     const prefix = `${slot}:`;
     drafts = Object.fromEntries(
       Object.entries(drafts).filter(([key]) => !key.startsWith(prefix)),
     );
-    const wipedOk = clearSlotWebData(slot);
+    const wipedOk = await clearSlotWebDataAsync(slot);
     let draftsOk = true;
     try {
       localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
@@ -507,7 +654,7 @@
   async function syncAfterSecurityChange(wipedSlots: string[] = []): Promise<{ ok: boolean; failedStorage: number }> {
     let failedStorage = 0;
     for (const wipedSlot of wipedSlots) {
-      if (!clearSlotWebViewData(wipedSlot)) failedStorage += 1;
+      if (!(await clearSlotWebViewData(wipedSlot))) failedStorage += 1;
     }
     if (destroyed) return { ok: false, failedStorage };
     beginSecurityMask();
@@ -694,6 +841,7 @@
     void api.roundWindowClose().catch(() => {});
     void pluginEngine.setSafeMode(true).catch(() => {});
     const targetSlot = activeSlot;
+    void clearSlotWebViewData(targetSlot);
     api
       .clearCache(targetSlot)
       .then((bytes) => {
@@ -717,6 +865,43 @@
     }
     appLocked = false;
   }
+
+  function isStreamerActive(): boolean {
+    return Boolean(prefs.streamerMode || privacy?.streamerMode);
+  }
+
+  function toggleStreamerMode(force?: boolean) {
+    const prevPref = prefs.streamerMode;
+    const prevPriv = privacy?.streamerMode;
+    const next = typeof force === "boolean" ? force : !isStreamerActive();
+    prefs.streamerMode = next;
+    if (privacy) privacy = { ...privacy, streamerMode: next };
+    saveSettings();
+    if (next) {
+      roundPlayback.clearSession("close");
+      void api.roundWindowClose().catch(() => {});
+    }
+    void toggleSetting("streamerMode", next).then((ok) => {
+      if (ok === false) {
+        prefs.streamerMode = prevPref;
+        if (privacy && prevPriv !== undefined) privacy = { ...privacy, streamerMode: prevPriv };
+        saveSettings();
+      }
+    });
+    showToast(next ? "Режим стримера включён (Ctrl+Shift+P)" : "Режим стримера выключен");
+  }
+
+  $effect(() => {
+    if (typeof document === "undefined") return;
+    if (isStreamerActive()) {
+      document.documentElement.dataset.streamerMode = "true";
+    } else {
+      delete document.documentElement.dataset.streamerMode;
+    }
+    return () => {
+      delete document.documentElement.dataset.streamerMode;
+    };
+  });
 
   $effect(() => {
     if (!appLocked) return;
@@ -749,7 +934,7 @@
 
   function toggleTheme() {
     theme = theme === "dark" ? "light" : "dark";
-    applyTheme(theme);
+    chooseTheme(theme);
   }
 
   /** Opens the private chat with a contact, even one with no messages yet. */
@@ -1008,7 +1193,9 @@
 
   async function toggleSetting(
     key:
-      | "ghostRead" | "ghostTyping" | "ghostOnline" | "markReadAfterSend" | "saveDeleted" | "saveTtl" | "cacheRemovedChats"
+      | "ghostRead" | "ghostTyping" | "ghostOnline" | "markReadAfterSend"
+      | "streamerMode" | "ghostReadOnReply" | "ghostReadOnReact" | "ghostReadOnVoice" | "ghostStories"
+      | "saveDeleted" | "saveTtl" | "cacheRemovedChats"
       | "stripTrackingOnOpen" | "stripTrackingOnPaste" | "dateOfForwardedMsg"
       | "showResultsBeforeVoting" | "unlimitedPins" | "showSeconds" | "lazyAccounts"
       | "shredBeforeDelete" | "hideBlockedMessages" | "hideBlockedReplies"
@@ -1032,18 +1219,28 @@
       setShowSeconds(privacy.showSeconds);
       unlimitedPins = privacy.unlimitedPins;
       dialogs = pinOrder(dialogs);
+      if (key === "streamerMode") {
+        prefs.streamerMode = Boolean(privacy.streamerMode);
+        saveSettings();
+      }
       // #011: Switching unlimitedPins ON or OFF must re-hydrate authoritative server + local pins.
       if (key === "unlimitedPins") loadPage(true);
       if (key === "hideBlockedMessages" || key === "hideBlockedReplies") loadPage(true);
+      return true;
     } catch (err) {
-      if (destroyed || !accountJobIsCurrent(job)) return;
+      if (destroyed || !accountJobIsCurrent(job)) return false;
       // The native checkbox already flipped; a rejected write must not leave
       // the UI claiming a value the backend never accepted. When no event was
       // passed (most toggles), reassign `privacy` so the bound `checked`
       // re-evaluates and Svelte restores the previous value.
+      if (key === "streamerMode") {
+        prefs.streamerMode = privacy?.streamerMode ?? !value;
+        saveSettings();
+      }
       if (input) input.checked = privacy?.[key] ?? !value;
       else if (privacy) privacy = { ...privacy };
       showToast(describeError(err), "error");
+      return false;
     }
   }
 
@@ -1536,7 +1733,7 @@
 
   // Resizable chat list. `want` is what the user asked for; the shown width
   // is derived from it so a narrow window never loses the preference.
-  const SIDEBAR_KEY = "kyus.sidebarWidth";
+  const SIDEBAR_KEY = "project_alpha.sidebarWidth";
   const COMPACT_W = 76;
   const MIN_W = 280;
   const SIDE_RAIL_MIN_W = 340;
@@ -1623,7 +1820,7 @@
 
   // Wide windows keep the chat's profile as a third column, as Telegram
   // Desktop does; closing it there is remembered.
-  const DOCK_KEY = "kyus.infoDocked";
+  const DOCK_KEY = "project_alpha.infoDocked";
   const DOCK_MIN_WINDOW = 1360;
   const DOCK_W = 340;
 
@@ -2139,7 +2336,7 @@
   }
 
   function onread(id: number) {
-    patch(id, { unread: 0 });
+    patch(id, { unread: 0, unreadMark: false });
   }
 
   /** Bumped to rebuild the open chat (e.g. after its history was cleared). */
@@ -2484,7 +2681,13 @@
     }
   }
 
-  async function forwardTo(target: Dialog, dropAuthor = false, targetSlot?: string, topicId?: number) {
+  async function forwardTo(
+    target: Dialog,
+    dropAuthor = false,
+    targetSlot?: string,
+    topicId?: number,
+    dropCaption = false,
+  ) {
     const pending = forwarding;
     forwarding = null;
     if (!pending) return;
@@ -2502,7 +2705,9 @@
             dropAuthor,
             topicId,
           )
-        : await api.forwardMessages(pending.from, pending.ids, target.id, dropAuthor, activeSlot, topicId);
+        : dropCaption
+          ? await api.forwardMessages(pending.from, pending.ids, target.id, dropAuthor, activeSlot, topicId, true)
+          : await api.forwardMessages(pending.from, pending.ids, target.id, dropAuthor, activeSlot, topicId);
       if (destroyed || !accountJobIsCurrent(job)) return;
       const sent = result.rows;
       const last = sent[sent.length - 1];
@@ -2748,6 +2953,21 @@
       }
     } else if (event.type === "foldersChanged") {
       void loadFolders(me.id, activeSlot);
+    } else if (event.type === "draft") {
+      const key = forumDraftKey(activeSlot, event.peerId, event.topicId ?? null);
+      // Cancel any pending debounced upload so an older local timer cannot overwrite the server draft.
+      cancelCloudDraftTimer(key);
+      const isCurrentlyEditing = active?.id === event.peerId && (forumTopic?.id ?? null) === (event.topicId ?? null);
+      const trimmed = event.text.trim() ? event.text : "";
+      if (!isCurrentlyEditing) {
+        const { [key]: _, ...rest } = drafts;
+        drafts = trimmed ? { ...rest, [key]: trimmed } : rest;
+        try {
+          localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
+        } catch {
+          /* ignore quota */
+        }
+      }
     } else if (event.type === "readOutbox") {
       const dialog = readList().find((d) => d.id === event.peerId);
       if (dialog && event.maxId > dialog.readOutbox) {
@@ -2885,7 +3105,7 @@
                 .saveTtlToDownloads(event.message.peerId, event.message.id, ttlSlot)
                 .then(() => {
                   if (!destroyed && activeSlot === ttlSlot) {
-                    showToast("View-Once сохранён в Downloads/Kyus/View Once", "ok");
+                    showToast("View-Once сохранён в Downloads/project_alpha/View Once", "ok");
                   }
                 })
                 .catch(() => {
@@ -3022,6 +3242,13 @@
    * Runs in the capture phase, before those layers react and disappear.
    */
   function onescape(event: KeyboardEvent) {
+    if (securityCurtain) {
+      if (event.key === "Tab" || event.key === "Escape" || event.ctrlKey || event.metaKey || event.altKey) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
     if (appLocked) {
       const targetEl = event.target instanceof Element ? event.target : null;
       const inLock = Boolean(targetEl?.closest(".lock-overlay"));
@@ -3082,6 +3309,19 @@
       appLocked = true;
       return;
     }
+    // Ctrl+Shift+P (Cmd on macOS): toggle Streamer / Privacy Mode immediately.
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      event.shiftKey &&
+      !event.altKey &&
+      !event.repeat &&
+      event.code === "KeyP"
+    ) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      toggleStreamerMode();
+      return;
+    }
     // PluginDlpModal owns Escape and navigation shortcuts while a DLP prompt is active.
     if (activeDlpPrompt) return;
     // Ctrl+/ or Ctrl+Shift+K (Cmd on macOS): toggle Quick Switcher spotlight.
@@ -3106,9 +3346,9 @@
     }
     // Ctrl+Tab / Ctrl+Shift+Tab: next / previous chat, as in Telegram Desktop.
     if (event.ctrlKey && !event.altKey && event.key === "Tab") {
-      event.preventDefault();
       // A modal owns the keyboard: switching chats underneath would strand it.
       if (modalOpen()) return;
+      event.preventDefault();
       stepDialog(event.shiftKey ? -1 : 1);
       return;
     }
@@ -3249,12 +3489,18 @@
   }
 
   async function logoutAccount(account: AccountInfo) {
+    if (switchingAccount) return;
+    switchingAccount = true;
+    const isActive = account.slot === activeSlot;
+    if (isActive) {
+      activateAccount("");
+    }
     try {
       const next = await api.accountsLogout(account.slot);
       // The logged-out account's drafts must not survive logout.
-      clearSlotWebViewData(account.slot);
+      await clearSlotWebViewData(account.slot);
       if (destroyed) return;
-      if (account.slot === activeSlot) {
+      if (isActive) {
         // The active account is gone: invalidate its jobs before showing
         // whatever the backend picked next (or leaving the ready view).
         activateAccount(next.stage === "ready" ? String(next.me.id) : "");
@@ -3278,7 +3524,12 @@
       }
       if (!destroyed) loadAccounts();
     } catch (err) {
+      if (isActive && !destroyed) {
+        activateAccount(activeSlot);
+      }
       showToast(describeError(err), "error");
+    } finally {
+      switchingAccount = false;
     }
   }
 
@@ -3343,6 +3594,7 @@
       {loading}
       {error}
       {online}
+      onopennetwork={() => openOverlay("settings", "memory")}
       onopen={open}
       onend={() => loadPage(false)}
       onmenu={() => openOverlay("drawer")}
@@ -3366,6 +3618,16 @@
       onquickToggleGhost={() => void quickToggleGhostForActive()}
       ontoggleSpoilerChat={(pid, en) => void handleToggleSpoilerChat(pid, en)}
       onheaderHoldUnlock={() => void handleHeaderHoldUnlock()}
+      stories={storiesGroups}
+      onopenstory={(pid) => {
+        activeStoryPeerId = pid;
+        void StoriesViewerModalLazy.load().then((mod) => {
+          if (!mod && activeStoryPeerId === pid) {
+            activeStoryPeerId = null;
+            showToast("Не удалось загрузить просмотр Stories", "error");
+          }
+        });
+      }}
     />
     {/key}
     <!-- A focusable separator is a WAI-ARIA "window splitter" widget. -->
@@ -3466,7 +3728,7 @@
       <div class="empty-stage">
         <div class="empty-card glass-panel-static">
           <Logo size={48} />
-          <h2 class="empty-title">Привет, {sanitizeDisplayLabel(me.name)}</h2>
+          <h2 class="empty-title streamer-mask">Привет, {sanitizeDisplayLabel(me.name)}</h2>
           <div class="empty-actions">
             <button
               type="button"
@@ -3575,6 +3837,51 @@
 <Toast />
 <CurrencyPopover />
 
+{#if isStreamerActive()}
+  <button
+    type="button"
+    class="streamer-pill"
+    title="Режим стримера активен — нажмите или Ctrl+Shift+P, чтобы выключить"
+    onclick={() => toggleStreamerMode(false)}
+    use:squish
+  >
+    <Icon name="eye-off" size={13} />
+    Режим стримера
+  </button>
+{/if}
+
+{#if activeStoryPeerId !== null && StoriesViewerModalLazy.current}
+  {@const StoriesViewerModal = StoriesViewerModalLazy.current}
+  <StoriesViewerModal
+    groups={storiesGroups}
+    initialPeerId={activeStoryPeerId}
+    slot={activeSlot}
+    ghostStories={privacy?.ghostStories ?? false}
+    warnWithoutGhost={prefs.warnStoryWithoutGhost}
+    onclose={() => (activeStoryPeerId = null)}
+    onread={(pid, maxId) => {
+      storiesGroups = storiesGroups.map((g) =>
+        g.peerId === pid
+          ? {
+              ...g,
+              maxReadId: Math.max(g.maxReadId, maxId),
+              unreadCount: g.items.filter((s) => s.id > Math.max(g.maxReadId, maxId)).length,
+            }
+          : g,
+      );
+    }}
+  />
+{/if}
+
+{#if ownQrOpen && me.username && QrProfileModalLazy.current}
+  {@const QrProfileModal = QrProfileModalLazy.current}
+  <QrProfileModal
+    username={me.username}
+    displayTitle={me.name}
+    onclose={() => (ownQrOpen = false)}
+  />
+{/if}
+
 {#if prefs.showPillStack}
   <div class="pill-stack-dock" bind:clientHeight={pillDockH}>
     <PillStack {privacy} slot={activeSlot} onopenplugins={() => (pluginsOpen = true)} />
@@ -3585,7 +3892,7 @@
   <div class="backdrop" onclick={closeOverlays} role="presentation"></div>
   <nav class="drawer glass-panel-static" aria-label="Меню">
     <div class="profile-head">
-      <div class="profile">
+      <div class="profile streamer-mask">
         <Avatar peerId={me.id} photoId={me.photoId} title={me.name} size={52} slot={activeSlot} />
         <div class="drawer-name-row">
           <span class="name">{sanitizeDisplayLabel(me.name)}</span>
@@ -3597,6 +3904,23 @@
               aria-label={`Скопировать ID ${me.id}`}
               onclick={(e) => void copyDrawerId(e)}
             >{me.id}</button>
+          {/if}
+          {#if me.username}
+            <button
+              type="button"
+              class="drawer-id-pill"
+              title="QR-код профиля"
+              aria-label="QR-код профиля"
+              onclick={() => {
+                ownQrOpen = true;
+                void QrProfileModalLazy.load().then((mod) => {
+                  if (!mod && ownQrOpen) {
+                    ownQrOpen = false;
+                    showToast("Не удалось загрузить QR-окно", "error");
+                  }
+                });
+              }}
+            >QR</button>
           {/if}
         </div>
         {#if me.phone}
@@ -3622,11 +3946,8 @@
         use:squish={{ dragPull: true, scale: 0.95 }}
         onclick={toggleTheme}
       >
-        {#if theme === "dark"}
-          <Icon name="sun" size={16} strokeWidth={1.8} class="menu-ico" tone="solid" />
-        {:else}
-          <Icon name="moon" size={16} strokeWidth={1.8} class="menu-ico" />
-        {/if}
+        <ThemeGlyph {theme} />
+        <span class="theme-label">{THEME_LABEL[theme]}</span>
       </button>
     </div>
 
@@ -3681,7 +4002,7 @@
                 askLogout(account);
               }}><Icon name="close" size={13} tone="solid" /></button
             >
-            <span class="account-name">{sanitizeDisplayLabel(account.name)}</span>
+            <span class="account-name streamer-mask">{sanitizeDisplayLabel(account.name)}</span>
           </div>
         {/each}
         <button
@@ -3788,7 +4109,7 @@
           hoverNavItem(e.currentTarget);
         }}
       >
-        <span class="menu-ico drawer-more-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+        <Icon name="more" size={18} strokeWidth={2.8} class="menu-ico" tone="solid" />
         <span>Ещё</span>
         {#if pluginEngine.activeCount > 0 && !pluginEngine.safeMode}
           <span class="drawer-more-badge">{pluginEngine.activeCount}</span>
@@ -3823,7 +4144,7 @@
           channelFeedOpen = true;
         }}
       >
-        <Icon name="sparkle" size={18} strokeWidth={1.8} class="menu-ico" />
+        <Icon name="layers" size={18} strokeWidth={1.8} class="menu-ico" />
         <span>Лента каналов</span>
       </button>
       <button
@@ -3837,7 +4158,7 @@
           pluginsOpen = true;
         }}
       >
-        <Icon name="command" size={18} strokeWidth={1.8} class="menu-ico" />
+        <Icon name="puzzle" size={18} strokeWidth={1.8} class="menu-ico" />
         <span>Плагины{#if pluginEngine.activeCount > 0 && !pluginEngine.safeMode} ({pluginEngine.activeCount}){/if}</span>
       </button>
       {#if passcodeState.enabled}
@@ -3936,7 +4257,7 @@
           }
         }}
         title="Удерживайте 3 сек или Shift+Enter для скрытых аккаунтов"
-      ><Logo size={18} /> kyus {version}</span>
+      ><Logo size={18} /> project_alpha {version}</span>
     </div>
   </nav>
 {/if}
@@ -3957,6 +4278,13 @@
     {version}
     {theme}
     ontoggleTheme={toggleTheme}
+    onreplayWelcome={onreplayWelcome
+      ? () => {
+          settings = false;
+          saver = false;
+          onreplayWelcome();
+        }
+      : undefined}
     {privacy}
     {autostart}
     {cacheBytes}
@@ -4320,12 +4648,13 @@
   }
 
   .layout.floating aside {
-    border-radius: var(--radius-lg, 20px);
+    border-radius: var(--radius-sheet, 20px);
     border: 1px solid var(--contour-edge);
   }
 
   /* Rule of one frame: docked sidebar stays flat with a single hairline divider */
   .layout:not(.floating) aside {
+    --surface-shadow: 0 0 transparent;
     background-image: none;
     box-shadow: none;
     backdrop-filter: none;
@@ -4337,6 +4666,13 @@
 
   .layout.floating aside > :global(:first-child) {
     border-radius: inherit;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .layout,
+  :global(:root[data-reduced-motion="true"]) aside,
+  :global(:root[data-reduced-motion="true"]) aside::after,
+  :global(:root[data-reduced-motion="true"]) section {
+    transition: none !important;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -4455,7 +4791,7 @@
   }
 
   .layout.floating section {
-    border-radius: 18px;
+    border-radius: var(--radius-sheet, 20px);
     border: 1px solid var(--contour-edge);
   }
 
@@ -4465,8 +4801,19 @@
     overflow: hidden;
   }
 
+  .layout:not(.floating) .dock {
+    --surface-shadow: 0 0 transparent;
+    background-image: none;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 0;
+    border-inline-start: 1px solid var(--border);
+    border-radius: 0;
+  }
+
   .layout.floating .dock {
-    border-radius: 18px;
+    border-radius: var(--radius-sheet, 20px);
   }
 
   .empty-stage {
@@ -4476,7 +4823,7 @@
     min-height: 0;
     overflow-y: auto;
     display: flex;
-    align-items: center;
+    align-items: safe center;
     justify-content: center;
     padding: 24px;
   }
@@ -4619,6 +4966,13 @@
     }
   }
 
+  .profile-head,
+  .accounts,
+  .drawer-nav,
+  .drawer-footer {
+    flex-shrink: 0;
+  }
+
   .profile-head {
     display: flex;
     align-items: flex-start;
@@ -4627,7 +4981,7 @@
     overflow: hidden;
     margin: 8px;
     padding: 12px;
-    border-radius: 16px;
+    border-radius: var(--radius-card);
     border: 1px solid color-mix(in srgb, var(--contour-edge) 85%, transparent);
     background: color-mix(in srgb, var(--bg-input) 58%, transparent);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
@@ -4653,13 +5007,15 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 34px;
-    height: 34px;
-    padding: 0;
+    gap: 5px;
+    min-height: 34px;
+    padding: 0 8px;
     border-radius: var(--radius-pill);
     border: 1px solid color-mix(in srgb, var(--contour-edge) 85%, transparent);
     background: color-mix(in srgb, var(--bg-input) 80%, transparent);
     color: var(--text);
+    white-space: nowrap;
+    font-size: var(--fs-xs);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%);
     transition: background-color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
   }
@@ -4669,9 +5025,9 @@
   }
 
   .drawer .theme-pill.dark {
-    background: color-mix(in srgb, var(--accent) 88%, #fff 12%);
-    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-    color: var(--accent-text);
+    background: color-mix(in srgb, var(--text) 12%, var(--glass-panel-solid));
+    border-color: var(--contour-edge);
+    color: var(--text);
     box-shadow:
       0 1px 3px rgb(0 0 0 / 24%),
       inset 0 1px 0 rgb(255 255 255 / 35%);
@@ -4851,9 +5207,9 @@
       inset 0 0 0 1px color-mix(in srgb, var(--accent) 34%, rgb(15 28 46 / 10%));
   }
 
-  /* Offline accounts stay clickable (switch reconnects them) but look asleep. */
-  .account.offline {
-    opacity: 0.55;
+  /* Offline accounts stay clickable (switch reconnects them) while badges keep full contrast. */
+  .account.offline > :not(.account-unread, .account-dot, .account-leave) {
+    opacity: 0.62;
   }
 
   .account-name {
@@ -4865,7 +5221,7 @@
     white-space: nowrap;
     text-align: center;
     unicode-bidi: isolate;
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-xs);
     font-weight: 500;
     line-height: 1.15;
   }
@@ -5088,23 +5444,6 @@
     outline: none;
   }
 
-  .drawer-more-dots {
-    width: 18px;
-    height: 18px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 3px;
-  }
-
-  .drawer-more-dots i {
-    width: 3.5px;
-    height: 3.5px;
-    border-radius: 50%;
-    background: currentColor;
-    opacity: 0.78;
-  }
-
   .drawer-more-badge {
     margin-left: auto;
     min-width: 18px;
@@ -5233,6 +5572,31 @@
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
+  :global(:root[data-reduced-motion="true"]) .backdrop,
+  :global(:root[data-reduced-motion="true"]) .drawer {
+    animation: none !important;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .grip::after,
+  :global(:root[data-reduced-motion="true"]) .empty-action,
+  :global(:root[data-reduced-motion="true"]) .empty-action :global(.ox-icon),
+  :global(:root[data-reduced-motion="true"]) .drawer .theme-pill,
+  :global(:root[data-reduced-motion="true"]) .drawer .profile .drawer-phone-btn,
+  :global(:root[data-reduced-motion="true"]) .drawer .profile .drawer-id-pill,
+  :global(:root[data-reduced-motion="true"]) section,
+  :global(:root[data-reduced-motion="true"]) .account,
+  :global(:root[data-reduced-motion="true"]) .account-leave,
+  :global(:root[data-reduced-motion="true"]) .drawer .add-account,
+  :global(:root[data-reduced-motion="true"]) .add-ico,
+  :global(:root[data-reduced-motion="true"]) .drawer :global(.menu-ico),
+  :global(:root[data-reduced-motion="true"]) .drawer-nav-pill,
+  :global(:root[data-reduced-motion="true"]) .drawer .settings-btn,
+  :global(:root[data-reduced-motion="true"]) .drawer .saver-icon-btn,
+  :global(:root[data-reduced-motion="true"]) .drawer-more-chevron,
+  :global(:root[data-reduced-motion="true"]) .forum-discovery button {
+    transition: none !important;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .backdrop,
     .drawer {
@@ -5244,13 +5608,17 @@
     .empty-action :global(.ox-icon),
     .drawer .theme-pill,
     .drawer .profile .drawer-phone-btn,
+    .drawer .profile .drawer-id-pill,
+    section,
     .account,
+    .account-leave,
     .drawer .add-account,
     .add-ico,
     .drawer :global(.menu-ico),
     .drawer-nav-pill,
     .drawer .settings-btn,
-    .drawer .saver-icon-btn {
+    .drawer .saver-icon-btn,
+    .forum-discovery button {
       transition: none !important;
     }
   }
@@ -5261,8 +5629,11 @@
     z-index: var(--z-confirm, 79);
     isolation: isolate;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: center;
+    padding: 16px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     background: var(--scrim, rgb(5 10 18 / 55%));
     backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
@@ -5282,9 +5653,12 @@
   }
 
   .hidden-pin-card {
-    width: min(340px, 90vw);
+    width: min(340px, 100%);
+    max-width: 100%;
+    margin-block: auto;
+    flex-shrink: 0;
     padding: 18px;
-    border-radius: 16px;
+    border-radius: var(--radius-sheet, 16px);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -5318,5 +5692,24 @@
     align-items: center;
     justify-content: center;
     background: var(--bg);
+  }
+
+  .streamer-pill {
+    position: fixed;
+    top: 10px;
+    right: 12px;
+    z-index: var(--z-pill-dock);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    background: color-mix(in srgb, var(--glass-panel-solid, #151b26) 86%, var(--accent) 14%);
+    color: var(--text);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
   }
 </style>

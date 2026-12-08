@@ -43,7 +43,7 @@ impl Default for ProxySubscription {
             id: String::new(),
             name: String::new(),
             url: String::new(),
-            user_agent: "Kyus/1.0".to_owned(),
+            user_agent: "project_alpha/1.0".to_owned(),
             send_hwid: false,
             auto_update_hours: 12,
             last_updated_at: None,
@@ -69,7 +69,7 @@ impl ProxySubscription {
             .take(128)
             .collect();
         if self.user_agent.is_empty() {
-            self.user_agent = "Kyus/1.0".to_owned();
+            self.user_agent = "project_alpha/1.0".to_owned();
         }
         let parsed = Url::parse(&self.url)
             .map_err(|_| UiError::new("SUB_INVALID", "некорректный URL подписки"))?;
@@ -190,7 +190,7 @@ pub async fn fetch_subscription(
     let send_hwid = sub.send_hwid && parsed.scheme() == "https";
     let original = parsed.clone();
     let ua = if sub.user_agent.trim().is_empty() {
-        "Kyus/1.0"
+        "project_alpha/1.0"
     } else {
         sub.user_agent.trim()
     };
@@ -219,18 +219,21 @@ pub async fn fetch_subscription(
         }
         let hop_port = current_url.port_or_known_default().unwrap_or(443);
         let mut builder = reqwest::Client::builder()
-            .timeout(remaining)
-            .connect_timeout(Duration::from_secs(10).min(remaining))
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none());
         let bare_host = hop_host.trim_start_matches('[').trim_end_matches(']');
         if bare_host.parse::<IpAddr>().is_err() {
-            let ips = doh::resolve_host_prefer_doh(
-                &hop_host,
-                doh_provider,
-                custom_doh_url,
-                ip_strategy,
+            let ips = tokio::time::timeout(
+                remaining,
+                doh::resolve_host_prefer_doh(
+                    &hop_host,
+                    doh_provider,
+                    custom_doh_url,
+                    ip_strategy,
+                ),
             )
             .await
+            .map_err(|_| UiError::new("SUB_FETCH_FAILED", "таймаут DNS подписки"))?
             .map_err(|e| {
                 UiError::new("SUB_FETCH_FAILED", format!("ошибка DNS подписки: {}", e.message))
             })?;
@@ -250,7 +253,15 @@ pub async fn fetch_subscription(
                 .collect();
             builder = builder.resolve_to_addrs(&hop_host, &addrs);
         }
-        let client = builder.build().map_err(|e| UiError::internal(e.to_string()))?;
+        let remaining_http = FETCH_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining_http.is_zero() {
+            return Err(UiError::new("SUB_FETCH_FAILED", "таймаут загрузки подписки"));
+        }
+        let client = builder
+            .timeout(remaining_http)
+            .connect_timeout(Duration::from_secs(10).min(remaining_http))
+            .build()
+            .map_err(|e| UiError::internal(e.to_string()))?;
         let mut req = client
             .get(current_url.as_str())
             .header(reqwest::header::USER_AGENT, ua_hdr.clone());
@@ -399,8 +410,8 @@ mod tests {
         );
         assert_eq!(info, (Some(1048576), Some(2097152), Some(107374182400), Some(1900000000)));
 
-        let b64_title = format!("base64:{}", STANDARD.encode("Kyus Edge Sub"));
-        assert_eq!(parse_profile_title(&b64_title).as_deref(), Some("Kyus Edge Sub"));
+        let b64_title = format!("base64:{}", STANDARD.encode("project_alpha Edge Sub"));
+        assert_eq!(parse_profile_title(&b64_title).as_deref(), Some("project_alpha Edge Sub"));
         assert_eq!(parse_profile_title("Plain Title").as_deref(), Some("Plain Title"));
 
         let payload = "vless://550e8400-e29b-41d4-a716-446655440000@a.example.com:443?type=ws&sni=a.example.com#Node1\nhy2://tok@b.example.com:443?sni=b.example.com#Node2";

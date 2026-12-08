@@ -58,7 +58,7 @@ beforeEach(() => {
 
 describe("EmojiPicker recent emoji validation", () => {
   it("treats JSON null as no recent emoji", async () => {
-    localStorage.setItem("kyus.recentEmoji", "null");
+    localStorage.setItem("project_alpha.recentEmoji", "null");
     const view = mountPicker();
     await settle();
 
@@ -67,7 +67,7 @@ describe("EmojiPicker recent emoji validation", () => {
   });
 
   it("keeps only strings from a stored recent array", async () => {
-    localStorage.setItem("kyus.recentEmoji", JSON.stringify(["😀", null, 42, "👍"]));
+    localStorage.setItem("project_alpha.recentEmoji", JSON.stringify(["😀", null, 42, "👍"]));
     const view = mountPicker();
     await settle();
 
@@ -211,7 +211,7 @@ describe("EmojiPicker keyboard, search, and focus management", () => {
 
     firstBtn.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     await settle();
-    expect(JSON.parse(localStorage.getItem("kyus.favoriteEmojis") || "[]")).toContain(emoji);
+    expect(JSON.parse(localStorage.getItem("project_alpha.favoriteEmojis") || "[]")).toContain(emoji);
     expect(view.target.querySelectorAll('.grid button[tabindex="0"]')).toHaveLength(1);
 
     const favBtn = view.target.querySelector<HTMLButtonElement>('.grid button.fav-emoji[data-emoji]')!;

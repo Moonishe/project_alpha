@@ -46,7 +46,7 @@ export function stripFilterComments(text) {
 export function adguardFilterPlugin() {
   let root = process.cwd();
   return {
-    name: "kyus:adguard-filter-strip-comments",
+    name: "project_alpha:adguard-filter-strip-comments",
     enforce: "pre",
     /** @param {import("vite").ResolvedConfig} config */
     configResolved(config) {

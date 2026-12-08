@@ -919,7 +919,15 @@ pub(crate) async fn send_prepared_text(
         // Scheduled messages live in the server's schedule queue until delivery,
         // so they must not be cached as live peer history yet.
         crate::actions::cache_sent_rows(&handles, std::slice::from_ref(&row));
-        maybe_mark_read_after_send(tg, &handles, peer_id, topic_id, Some(row.id)).await;
+        maybe_mark_read_after_send(
+            tg,
+            &handles,
+            peer_id,
+            topic_id,
+            Some(row.id),
+            reply_to.is_some(),
+        )
+        .await;
     }
     Ok(row)
 }
@@ -2087,20 +2095,20 @@ pub(crate) struct ExportFolders {
 
 fn reserve_export_path(folders: &ExportFolders, name: &str) -> Result<(PathBuf, PathBuf), UiError> {
     let download = folders.downloads.as_ref().filter(|dir| dir.is_dir()).map(|dir| {
-        if folders.view_once { dir.join("Kyus").join("View Once") } else { dir.clone() }
+        if folders.view_once { dir.join(env!("CARGO_PKG_NAME")).join("View Once") } else { dir.clone() }
     });
     let fallback = folders.documents.as_ref().map(|dir| {
-        if folders.view_once { dir.join("Kyus").join("View Once") } else { dir.join("Kyus") }
+        if folders.view_once { dir.join(env!("CARGO_PKG_NAME")).join("View Once") } else { dir.join(env!("CARGO_PKG_NAME")) }
     });
     for dir in [download, fallback].into_iter().flatten() {
         if let Ok(reservation) = std::fs::create_dir_all(&dir).and_then(|_| reserve_path(&dir, name)) {
             return Ok(reservation);
         }
     }
-    Err(UiError::new("MEDIA_EXPORT_DIRECTORY", "neither Downloads nor Documents/Kyus is writable"))
+    Err(UiError::new("MEDIA_EXPORT_DIRECTORY", "neither Downloads nor Documents/project_alpha is writable"))
 }
 
-fn raw_message_export_protection(message: &tl::enums::Message) -> Option<bool> {
+pub(crate) fn raw_message_export_protection(message: &tl::enums::Message) -> Option<bool> {
     match message {
         tl::enums::Message::Message(message) => Some(message.noforwards),
         _ => None,
@@ -2127,7 +2135,7 @@ fn check_export_policy(peer: Option<bool>, message: Option<bool>) -> Result<(), 
     }
 }
 
-fn check_cached_export_denial(db: &Db, peer_id: i64, message_id: i32) -> Result<(), UiError> {
+pub(crate) fn check_cached_export_denial(db: &Db, peer_id: i64, message_id: i32) -> Result<(), UiError> {
     let (peer, message) = with_db(db, |conn| cache::export_policy(conn, peer_id, message_id))?;
     check_export_policy(Some(peer.unwrap_or(false)), Some(message.unwrap_or(false)))
 }
@@ -2141,7 +2149,7 @@ fn find_chat_export_protection(chats: &[tl::enums::Chat], peer: PeerId) -> Optio
         .find_map(|(id, protected)| (id == peer).then_some(protected))
 }
 
-async fn live_peer_export_protection(handles: &Handles, peer: PeerRef) -> Result<Option<bool>, UiError> {
+pub(crate) async fn live_peer_export_protection(handles: &Handles, peer: PeerRef) -> Result<Option<bool>, UiError> {
     crate::download::timed("chat export policy", crate::download::METADATA_TIMEOUT, async {
         let full = match peer.id.kind() {
             PeerKind::User => {
@@ -2543,6 +2551,7 @@ async fn rich_document_media(
 fn file_name(original: &str, kind: &str, ext: Option<&str>, message_id: i32) -> String {
     let cleaned: String = original
         .chars()
+        .filter(|c| !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
             c if c.is_control() => '_',
@@ -5811,18 +5820,187 @@ fn should_clear_dialog_unread_after_send(topic_id: Option<i32>) -> bool {
     topic_id.is_none()
 }
 
+fn should_mark_read_after_send(
+    ghost_read: bool,
+    mark_read_after_send: bool,
+    ghost_read_on_reply: bool,
+    is_reply: bool,
+) -> bool {
+    ghost_read && (mark_read_after_send || (is_reply && ghost_read_on_reply))
+}
+
+#[derive(Copy, Clone)]
+enum ReadInteractTrigger {
+    Send { is_reply: bool },
+    React,
+}
+
+impl ReadInteractTrigger {
+    fn allowed(self, tg: &Telegram, slot: &str) -> bool {
+        let profile = tg.settings.privacy_for(slot);
+        let app_cfg = tg.settings.get();
+        match self {
+            Self::Send { is_reply } => should_mark_read_after_send(
+                profile.ghost_read,
+                profile.mark_read_after_send,
+                app_cfg.ghost_read_on_reply,
+                is_reply,
+            ),
+            Self::React => profile.ghost_read && app_cfg.ghost_read_on_react,
+        }
+    }
+}
+
+fn voice_read_uses_channel_rpc(kind: grammers_session::types::PeerKind) -> bool {
+    kind == grammers_session::types::PeerKind::Channel
+}
+
+fn should_send_voice_read(
+    tg: &Telegram,
+    handles: &crate::tg::Handles,
+    peer_id: i64,
+) -> Result<bool, UiError> {
+    let profile = tg.settings.privacy_for(&handles.slot);
+    if profile.ghost_read && !tg.settings.get().ghost_read_on_voice {
+        return with_db(&handles.db, |conn| cache::ghost_exception(conn, peer_id));
+    }
+    Ok(true)
+}
+
 pub(crate) async fn maybe_mark_read_after_send(
     tg: &Telegram,
     handles: &crate::tg::Handles,
     peer_id: i64,
     topic_id: Option<i32>,
     sent_id: Option<i32>,
+    is_reply: bool,
 ) {
-    let profile = tg.settings.privacy_for(&handles.slot);
-    if !(profile.ghost_read && profile.mark_read_after_send) {
+    let trigger = ReadInteractTrigger::Send { is_reply };
+    if !trigger.allowed(tg, &handles.slot) {
         return;
     }
+    mark_read_on_interact_inner(tg, handles, peer_id, topic_id, sent_id, trigger).await;
+}
+
+/// Ghost Read-on-Interact for reactions: dispatches read receipt only when both
+/// `ghost_read` and opt-in `ghost_read_on_react` are enabled.
+pub(crate) async fn maybe_mark_read_after_react(
+    tg: &Telegram,
+    handles: &crate::tg::Handles,
+    peer_id: i64,
+    topic_id: Option<i32>,
+) {
+    let trigger = ReadInteractTrigger::React;
+    if !trigger.allowed(tg, &handles.slot) {
+        return;
+    }
+    mark_read_on_interact_inner(tg, handles, peer_id, topic_id, None, trigger).await;
+}
+
+/// Marks a voice/round message as consumed (`channels.readMessageContents` for
+/// channels/supergroups, `messages.readMessageContents` for DMs/basic groups)
+/// only when allowed by Ghost Mode, re-checking policy after async peer resolution.
+pub async fn mark_voice_read(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<(), UiError> {
+    if message_id <= 0 {
+        return Ok(());
+    }
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    if !should_send_voice_read(tg, &handles, peer_id)? {
+        return Ok(());
+    }
+    let peer = resolve_peer(&handles, peer_id).await?;
+    // Re-check privacy after async `resolve_peer` to close TOCTOU window.
+    if !should_send_voice_read(tg, &handles, peer_id)? {
+        return Ok(());
+    }
+    let rpc_res: Result<(), UiError> = if voice_read_uses_channel_rpc(peer.id.kind()) {
+        let channel = match grammers_client::tl::enums::InputPeer::from(&peer) {
+            grammers_client::tl::enums::InputPeer::Channel(ch) => {
+                grammers_client::tl::enums::InputChannel::Channel(
+                    grammers_client::tl::types::InputChannel {
+                        channel_id: ch.channel_id,
+                        access_hash: ch.access_hash,
+                    },
+                )
+            }
+            grammers_client::tl::enums::InputPeer::ChannelFromMessage(ch) => {
+                grammers_client::tl::enums::InputChannel::FromMessage(
+                    grammers_client::tl::types::InputChannelFromMessage {
+                        peer: ch.peer,
+                        msg_id: ch.msg_id,
+                        channel_id: ch.channel_id,
+                    },
+                )
+            }
+            _ => return Ok(()),
+        };
+        crate::download::timed(
+            "mark channel voice read",
+            crate::download::METADATA_TIMEOUT,
+            async {
+                handles
+                    .client
+                    .invoke(
+                        &grammers_client::tl::functions::channels::ReadMessageContents {
+                            channel,
+                            id: vec![message_id],
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(UiError::from)
+            },
+        )
+        .await
+    } else {
+        crate::download::timed(
+            "mark voice read",
+            crate::download::METADATA_TIMEOUT,
+            async {
+                handles
+                    .client
+                    .invoke(
+                        &grammers_client::tl::functions::messages::ReadMessageContents {
+                            id: vec![message_id],
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(UiError::from)
+            },
+        )
+        .await
+    };
+    if let Err(err) = rpc_res {
+        tracing::debug!(
+            slot = %handles.slot,
+            peer_id,
+            message_id,
+            "mark_voice_read RPC failed: {}",
+            err.message
+        );
+    }
+    crate::actions::schedule_send_offline(tg, &handles);
+    Ok(())
+}
+
+async fn mark_read_on_interact_inner(
+    tg: &Telegram,
+    handles: &crate::tg::Handles,
+    peer_id: i64,
+    topic_id: Option<i32>,
+    sent_id: Option<i32>,
+    trigger: ReadInteractTrigger,
+) {
     if let Ok(peer) = resolve_peer(handles, peer_id).await {
+        if !trigger.allowed(tg, &handles.slot) {
+            return;
+        }
         if let Some(tid) = topic_id {
             let max_id = sent_id.filter(|&id| id > tid).unwrap_or(i32::MAX);
             if let Err(err) = handles
@@ -5867,6 +6045,23 @@ mod mark_read_topic_tests {
         assert!(super::should_clear_dialog_unread_after_send(None));
         assert!(!super::should_clear_dialog_unread_after_send(Some(42)));
     }
+
+    #[test]
+    fn ghost_read_on_reply_only_fires_for_actual_replies() {
+        assert!(!super::should_mark_read_after_send(false, true, true, true));
+        assert!(!super::should_mark_read_after_send(true, false, false, true));
+        assert!(!super::should_mark_read_after_send(true, false, true, false));
+        assert!(super::should_mark_read_after_send(true, false, true, true));
+        assert!(super::should_mark_read_after_send(true, true, false, false));
+    }
+
+    #[test]
+    fn voice_read_dispatches_channel_rpc_only_for_channels() {
+        use grammers_session::types::PeerKind;
+        assert!(super::voice_read_uses_channel_rpc(PeerKind::Channel));
+        assert!(!super::voice_read_uses_channel_rpc(PeerKind::User));
+        assert!(!super::voice_read_uses_channel_rpc(PeerKind::Chat));
+    }
 }
 
 #[cfg(test)]
@@ -5899,7 +6094,7 @@ mod save_tests {
 
     #[test]
     fn existing_files_are_not_overwritten() {
-        let dir = std::env::temp_dir().join(format!("kyus-save-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("x.txt"), b"1").unwrap();
         std::fs::write(dir.join("x (1).txt"), b"1").unwrap();
@@ -5910,7 +6105,7 @@ mod save_tests {
 
     #[test]
     fn reserve_path_atomically_picks_free_names() {
-        let dir = std::env::temp_dir().join(format!("kyus-reserve-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-reserve-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (first, first_partial) = reserve_path(&dir, "x.txt").unwrap();
@@ -5978,7 +6173,7 @@ mod download_tests {
             .map(|elapsed| elapsed.subsec_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "kyus-download-{name}-{}-{nanos}-{}",
+            "project_alpha-download-{name}-{}-{nanos}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -6000,7 +6195,7 @@ mod download_tests {
         let root = temp_download_dir("save-fallback");
         let downloads = root.join("Downloads");
         std::fs::write(&downloads, b"this path is a file").unwrap();
-        let documents = root.join("Documents").join("Kyus");
+        let documents = root.join("Documents").join(env!("CARGO_PKG_NAME"));
         let folders = super::ExportFolders { downloads: Some(downloads.clone()), documents: Some(root.join("Documents")), view_once: false };
         let (path, reservation) = super::reserve_export_path(&folders, "photo.jpg").unwrap();
         assert_eq!(path, documents.join("photo.jpg"));
@@ -6106,7 +6301,7 @@ mod cache_tests {
 
     #[test]
     fn oldest_files_go_first_and_the_new_one_stays() {
-        let dir = std::env::temp_dir().join(format!("kyus-trim-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-trim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["a", "b", "c"] {
             std::fs::write(dir.join(name), [0u8; 10]).unwrap();
@@ -6121,7 +6316,7 @@ mod cache_tests {
 
     #[test]
     fn touch_refreshes_mtime_so_hits_stay_in_the_lru() {
-        let dir = std::env::temp_dir().join(format!("kyus-touch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-touch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hit");
         std::fs::write(&path, [0u8; 10]).unwrap();
@@ -6149,7 +6344,7 @@ mod cache_tests {
 
     #[test]
     fn touch_skips_a_hit_younger_than_a_day() {
-        let dir = std::env::temp_dir().join(format!("kyus-touch-fresh-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-touch-fresh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fresh");
@@ -6166,7 +6361,7 @@ mod cache_tests {
     fn thumbnail_trim_never_reaches_deleted_media() {
         // The 4.2 limits are applied to the thumbnail dirs only; `deleted_media/`
         // is a sibling that is never enumerated, so anti-delete copies survive.
-        let root = std::env::temp_dir().join(format!("kyus-trim-thumbs-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("project_alpha-trim-thumbs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let messages = root.join("messages");
         let deleted = root.join("deleted_media").join("7");
@@ -6183,7 +6378,7 @@ mod cache_tests {
 
     #[test]
     fn trim_spares_an_active_partial_download() {
-        let dir = std::env::temp_dir().join(format!("kyus-trim-part-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-trim-part-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a"), [0u8; 10]).unwrap();
@@ -6201,7 +6396,7 @@ mod cache_tests {
 
     #[test]
     fn trim_reclaims_a_stale_partial_download() {
-        let dir = std::env::temp_dir().join(format!("kyus-trim-stale-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-trim-stale-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let abandoned = dir.join("abandoned.part");
@@ -6222,7 +6417,7 @@ mod cache_tests {
 
     #[test]
     fn trim_cache_skips_deletion_when_within_or_at_limit() {
-        let dir = std::env::temp_dir().join(format!("kyus-trim-under-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-trim-under-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a"), [0u8; 10]).unwrap();
@@ -6243,7 +6438,7 @@ mod cache_tests {
 
     #[test]
     fn trim_cache_deletes_oldest_entries_when_over_budget() {
-        let dir = std::env::temp_dir().join(format!("kyus-trim-over-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-trim-over-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["oldest", "middle", "newest"] {
@@ -6290,7 +6485,7 @@ mod slot_tests {
     /// no accounts, so an invalid slot fails before any membership check.
     #[tokio::test(flavor = "multi_thread")]
     async fn chat_commands_validate_the_explicit_slot() {
-        let dir = std::env::temp_dir().join(format!("kyus-chat-slot-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-chat-slot-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
 
@@ -6333,10 +6528,10 @@ mod ttl_tests {
 
     #[test]
     fn local_attachment_preserves_path_and_ephemeral_flag() {
-        let dir = std::env::temp_dir().join(format!("kyus-local-export-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-local-export-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::store::open(dir.join("kyus.db")).unwrap();
+        let db = crate::store::open(dir.join("project_alpha.db")).unwrap();
         let preserved = dir.join("preserved.jpg");
         std::fs::write(&preserved, b"jpeg").unwrap();
         db.lock().unwrap().execute(
@@ -6354,10 +6549,10 @@ mod ttl_tests {
 
     #[test]
     fn downloaded_ttl_requires_a_durable_message_row() {
-        let dir = std::env::temp_dir().join(format!("kyus-burn-row-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-burn-row-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::store::open(dir.join("kyus.db")).unwrap();
+        let db = crate::store::open(dir.join("project_alpha.db")).unwrap();
         // The file may have downloaded successfully, but its DB row was
         // evicted in the meantime. Preservation must fail rather than let the
         // burn continue with an unreachable orphan file.
@@ -6389,7 +6584,7 @@ mod recovery_tests {
     /// A target file path in a clean temporary directory for recovery tests.
     fn target_file(name: &str) -> PathBuf {
         let dir = std::env::temp_dir()
-            .join(format!("kyus-recovery-{name}-{}", std::process::id()));
+            .join(format!("project_alpha-recovery-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("file.bin")
@@ -6576,7 +6771,7 @@ mod download_pool_tests {
     use crate::tg::Telegram;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("kyus-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -6598,7 +6793,7 @@ mod download_pool_tests {
     fn album_membership_comes_from_the_cached_row() {
         let dir = temp_dir("album-row");
         std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::store::open(dir.join("kyus.db")).unwrap();
+        let db = crate::store::open(dir.join("project_alpha.db")).unwrap();
         db.lock().unwrap().execute(
             "INSERT INTO messages(peer_id,id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,grouped_id,reactions,entities,duration,ephemeral) VALUES(1,2,'',0,'','photo',0,0,0,0,'x.jpg',1,1,'777','[]','[]',0,0)",
             [],
@@ -7551,7 +7746,7 @@ mod read_outbox_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn avatar_serves_cached_file_for_sleeping_slot_without_waking() {
-        let dir = std::env::temp_dir().join(format!("kyus-avatar-lazy-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-avatar-lazy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let data = dir.join("data");
         let cache = dir.join("cache");
@@ -7605,10 +7800,10 @@ mod read_outbox_tests {
 
     #[test]
     fn persist_messages_around_is_non_destructive_and_preserves_local_state() {
-        let dir = std::env::temp_dir().join(format!("kyus-around-db-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-around-db-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::store::open(dir.join("kyus.db")).unwrap();
+        let db = crate::store::open(dir.join("project_alpha.db")).unwrap();
         let mut conn = db.lock().unwrap();
 
         let mut deleted_row = base_cached_row(42, 5);
@@ -7648,7 +7843,7 @@ mod dialog_cursor_tests {
     use crate::tg::{DialogCursor, DialogCursorState, Telegram};
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("kyus-dialog-cursor-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-dialog-cursor-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -8056,7 +8251,7 @@ mod dialog_cursor_tests {
 
     #[test]
     fn prepare_plain_text_preserves_markdown_punctuation_verbatim() {
-        let payload = "#kyus_preset test\n{\"note\":\"**важно** __keep__ `raw`\"}";
+        let payload = "#project_alpha_preset test\n{\"note\":\"**важно** __keep__ `raw`\"}";
         let (plain, entities) = super::prepare_plain_text(payload).unwrap();
         assert_eq!(plain, payload);
         assert!(entities.is_empty());
@@ -8081,7 +8276,7 @@ mod dialog_cursor_tests {
             assert!(super::is_windows_reserved(&format!("{device}.tar.gz")));
         }
         let dir = std::env::temp_dir().join(format!(
-            "oxigram-export-{}-{}",
+            "project_alpha-export-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -58,6 +58,7 @@
     void peerId;
     void envelope;
     envGen += 1;
+    nowMs = Date.now();
     busy = false;
     revealedText = null;
     errMsg = "";

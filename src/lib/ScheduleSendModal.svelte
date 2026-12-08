@@ -71,7 +71,7 @@
   ></button>
   <div class="link-modal-box glass-panel">
     <div class="revisions-head">
-      <h2>Отложить отправку</h2>
+      <h2><Icon name="calendar-clock" size={20} tone="solid" />Отложить отправку</h2>
       <button
         type="button"
         class="sheet-close-btn"
@@ -158,6 +158,9 @@
   }
 
   .revisions-head h2 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     margin: 0;
     font-size: calc(16px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;

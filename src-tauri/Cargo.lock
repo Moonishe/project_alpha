@@ -2555,58 +2555,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kyus"
-version = "0.1.0"
-dependencies = [
- "aes",
- "base64 0.22.1",
- "cipher",
- "ctr",
- "futures-util",
- "grammers-client",
- "grammers-mtproto",
- "grammers-session",
- "hex",
- "hmac",
- "image",
- "ipnet",
- "ogg",
- "opus",
- "qrcode",
- "quinn",
- "rand",
- "reqwest 0.12.28",
- "rusqlite",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.11.1",
- "symphonia",
- "tauri",
- "tauri-build",
- "tauri-plugin-autostart",
- "tauri-plugin-http",
- "tauri-plugin-notification",
- "tauri-plugin-opener",
- "tauri-plugin-single-instance",
- "tokio",
- "tokio-rustls",
- "tokio-socks",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "ts-rs",
- "url",
- "webpki-roots",
- "webview2-com",
- "windows",
- "windows-core",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3655,6 +3603,59 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "project_alpha"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64 0.22.1",
+ "cipher",
+ "ctr",
+ "futures-util",
+ "grammers-client",
+ "grammers-mtproto",
+ "grammers-session",
+ "hex",
+ "hmac",
+ "image",
+ "ipnet",
+ "ogg",
+ "opus",
+ "qrcode",
+ "quinn",
+ "rand",
+ "regex",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.1",
+ "symphonia",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-autostart",
+ "tauri-plugin-http",
+ "tauri-plugin-notification",
+ "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
+ "tokio",
+ "tokio-rustls",
+ "tokio-socks",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "ts-rs",
+ "url",
+ "webpki-roots",
+ "webview2-com",
+ "windows",
+ "windows-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

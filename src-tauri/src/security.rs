@@ -548,17 +548,29 @@ impl SecurityStore {
         file.panic_pin_salt = None;
         file.hidden_slots.clear();
         file.safe_slot = None;
-        let saved = self.save_locked(&mut guard, file)?;
-        match fs::remove_file(self.provisioned_path()) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        // Remove the anti-strip marker *before* writing pinless security.json so
+        // a crash between the two operations leaves a valid PIN (and re-provisions
+        // the marker on reload) instead of bricking the store as SECURITY_CORRUPT.
+        let marker_path = self.provisioned_path();
+        let marker_removed = match fs::remove_file(&marker_path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(err) => {
-                tracing::warn!(
-                    ?err,
-                    "PIN was cleared in security.json, but removing .security-provisioned marker failed"
-                );
+                return Err(UiError::new(
+                    "SECURITY_IO_ERROR",
+                    format!("failed to remove security marker before clearing PIN: {err}"),
+                ));
             }
-        }
+        };
+        let saved = match self.save_locked(&mut guard, file) {
+            Ok(saved) => saved,
+            Err(err) => {
+                if marker_removed {
+                    let _ = Self::ensure_marker_at(&marker_path, false);
+                }
+                return Err(err);
+            }
+        };
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.revealed.store(false, Ordering::Release);
         Ok(self.status_from(&saved))
@@ -766,7 +778,7 @@ mod tests {
     use super::*;
 
     fn test_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("kyus-security-{name}-{}", std::process::id()))
+        std::env::temp_dir().join(format!("project_alpha-security-{name}-{}", std::process::id()))
     }
 
     #[test]

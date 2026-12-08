@@ -370,7 +370,7 @@ fn open_or_update_in_memory(
         ROUND_WINDOW_LABEL,
         WebviewUrl::App("index.html?window=round-pip".into()),
     )
-    .title("kyus Round Video")
+    .title("project_alpha — Кружок")
     .decorations(false)
     .transparent(true)
     .always_on_top(true)
@@ -383,6 +383,7 @@ fn open_or_update_in_memory(
     .position(target_x as f64 / sf, target_y as f64 / sf)
     .build()
     .map_err(|e| UiError::new("ROUND_WINDOW_OPEN_FAILED", e.to_string()))?;
+    crate::webview::attach_permission_guard(&win);
     let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
     let _ = win.set_size(PhysicalSize::new(phys_size as u32, phys_size as u32));
     if let Err(err) = apply_capture_protection(app, &win, true)
@@ -467,6 +468,97 @@ pub fn close(app: &tauri::AppHandle) -> Result<(), UiError> {
         let state = app.try_state::<RoundWindowState>();
         let _guard = state.as_deref().map(|s| s.lock_lifecycle());
         close_in_memory(app)?
+    };
+    if let Some(save) = save {
+        spawn_save_geometry(save);
+    }
+    Ok(())
+}
+
+/// Clears the latest playback session and closes `"round-pip"` under a single
+/// non-reentrant `lifecycle` lock acquisition, persisting geometry off the UI thread.
+pub fn close_and_clear_session(app: &tauri::AppHandle) -> Result<(), UiError> {
+    let save = {
+        let state = app.try_state::<RoundWindowState>();
+        let _guard = state.as_deref().map(|s| s.lock_lifecycle());
+        if let Some(state_ref) = state.as_deref() {
+            state_ref.set_latest_session(None);
+        }
+        close_in_memory(app)?
+    };
+    if let Some(save) = save {
+        spawn_save_geometry(save);
+    }
+    Ok(())
+}
+
+/// Opens or updates `"round-pip"` and optionally relays `session` under a single
+/// `lifecycle` lock acquisition, aborting cleanly if `close_epoch` advanced.
+pub fn open_or_update_for_epoch(
+    app: &tauri::AppHandle,
+    expected_epoch: Option<u64>,
+    scale: u32,
+    session: Option<&RoundWindowSession>,
+) -> Result<(), UiError> {
+    let save = {
+        let state = app.try_state::<RoundWindowState>();
+        let _guard = state.as_deref().map(|s| s.lock_lifecycle());
+        if let (Some(state_ref), Some(epoch)) = (state.as_deref(), expected_epoch) {
+            if state_ref.current_lifecycle_epoch() != epoch {
+                return Ok(());
+            }
+        }
+        let save = open_or_update_in_memory(app, scale)?;
+        if let Some(sess) = session {
+            if let Some(state_ref) = state.as_deref() {
+                state_ref.set_latest_session(Some(sess.clone()));
+            }
+            app.emit_to(ROUND_WINDOW_LABEL, EVENT_ROUND_SESSION, sess)
+                .map_err(|e| UiError::new("ROUND_WINDOW_EMIT_FAILED", e.to_string()))?;
+        }
+        save
+    };
+    if let Some(save) = save {
+        spawn_save_geometry(save);
+    }
+    Ok(())
+}
+
+/// Updates scale (when requested or when an open window differs from `session.scale`)
+/// and optionally relays `session` under a single `lifecycle` lock acquisition.
+pub fn update_for_epoch(
+    app: &tauri::AppHandle,
+    expected_epoch: Option<u64>,
+    scale: Option<u32>,
+    session: Option<&RoundWindowSession>,
+) -> Result<(), UiError> {
+    let save = {
+        let state = app.try_state::<RoundWindowState>();
+        let _guard = state.as_deref().map(|s| s.lock_lifecycle());
+        if let (Some(state_ref), Some(epoch)) = (state.as_deref(), expected_epoch) {
+            if state_ref.current_lifecycle_epoch() != epoch {
+                return Ok(());
+            }
+        }
+        let mut save = None;
+        if let Some(target_scale) = scale {
+            save = open_or_update_in_memory(app, target_scale)?;
+        } else if let Some(sess) = session {
+            let current_scale = state.as_deref().map(|s| s.geometry().scale);
+            if current_scale.is_some_and(|s| s != clamp_scale(sess.scale))
+                && app.get_webview_window(ROUND_WINDOW_LABEL).is_some()
+            {
+                save = open_or_update_in_memory(app, sess.scale)?;
+            }
+        }
+        if let Some(sess) = session {
+            if let Some(state_ref) = state.as_deref() {
+                state_ref.set_latest_session(Some(sess.clone()));
+            }
+            app.emit_to(ROUND_WINDOW_LABEL, EVENT_ROUND_SESSION, sess)
+                .map_err(|e| UiError::new("ROUND_WINDOW_EMIT_FAILED", e.to_string()))?;
+        }
+        save
     };
     if let Some(save) = save {
         spawn_save_geometry(save);
@@ -656,7 +748,7 @@ mod tests {
 
     #[test]
     fn round_window_state_persists_clamped_geometry() {
-        let dir = std::env::temp_dir().join(format!("kyus-round-win-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-round-win-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -676,7 +768,7 @@ mod tests {
 
     #[test]
     fn round_window_memory_position_update_defers_disk_write_until_persist() {
-        let dir = std::env::temp_dir().join(format!("kyus-round-win-mem-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-round-win-mem-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -726,7 +818,7 @@ mod tests {
 
     #[test]
     fn geometry_save_watermark_blocks_stale_write_after_failed_io_and_allows_newer_retry() {
-        let dir = std::env::temp_dir().join(format!("kyus-round-watermark-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("project_alpha-round-watermark-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

@@ -1,5 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { groupTokensIntoWords, tokenizeNeuralText } from "./neuralTyping";
+import {
+  CUSTOM_NEURAL_PRESET_ID,
+  HELLAS_LOWER_GLYPHS,
+  HELLAS_NEURAL_PRESET_ID,
+  HELLAS_UPPER_GLYPHS,
+  NEURAL_PRESETS,
+  applyNeuralPreset,
+  glowPalette,
+  groupTokensIntoWords,
+  hellasGlyphFor,
+  hellasMorphProgress,
+  isHellasScramble,
+  isTransliterableLetter,
+  tokenizeNeuralText,
+} from "./neuralTyping";
+import type { NeuralTypingSettings } from "./settings.svelte";
 
 describe("tokenizeNeuralText", () => {
   it("returns empty array for empty input", () => {
@@ -105,5 +120,135 @@ describe("groupTokensIntoWords", () => {
       ["space", " "],
       ["word", "✨!"],
     ]);
+  });
+});
+
+describe("Hellas Ancient Greek neural typing preset", () => {
+  const baseCfg: NeuralTypingSettings = {
+    enabled: true,
+    animateIncoming: true,
+    animateOutgoing: true,
+    onlyPrivate: false,
+    maxActive: 4,
+    preset: 0,
+    cps: 52,
+    maxSec: 4.5,
+    glyphMs: 28,
+    blurLevel: 5,
+    moveDir: "up",
+    movePx: 8,
+    spring: 0.72,
+    scaleFrom: 0.92,
+    rotateDeg: 0,
+    scramble: false,
+    scrambleScript: "cyber",
+    glow: 0.78,
+    glowColor: "iridescent",
+    byWords: false,
+    cursorStyle: "orb",
+    cursorBlink: true,
+    jitter: 0.15,
+    punctPause: true,
+    growBubble: true,
+  };
+
+  it("places Эллада (id 11) right before Свой (id 10) and resets scrambleScript when switching away", () => {
+    expect(CUSTOM_NEURAL_PRESET_ID).toBe(10);
+    expect(HELLAS_NEURAL_PRESET_ID).toBe(11);
+    const hellasIdx = NEURAL_PRESETS.findIndex((p) => p.id === HELLAS_NEURAL_PRESET_ID);
+    const customIdx = NEURAL_PRESETS.findIndex((p) => p.id === CUSTOM_NEURAL_PRESET_ID);
+    expect(hellasIdx).toBeGreaterThan(-1);
+    expect(customIdx).toBe(hellasIdx + 1);
+    expect(NEURAL_PRESETS[hellasIdx]?.name).toBe("Эллада");
+
+    const hellas = applyNeuralPreset(HELLAS_NEURAL_PRESET_ID, baseCfg);
+    expect(hellas.preset).toBe(11);
+    expect(hellas.scramble).toBe(true);
+    expect(hellas.scrambleScript).toBe("hellas");
+    expect(hellas.glowColor).toBe("marble");
+    expect(isHellasScramble(hellas)).toBe(true);
+
+    const cipher = applyNeuralPreset(7, hellas);
+    expect(cipher.scramble).toBe(true);
+    expect(cipher.scrambleScript).toBe("cyber");
+    expect(isHellasScramble(cipher)).toBe(false);
+
+    const neural = applyNeuralPreset(0, hellas);
+    expect(neural.scramble).toBe(false);
+    expect(neural.scrambleScript).toBe("cyber");
+    expect(isHellasScramble(neural)).toBe(false);
+  });
+
+  it("maps only letters into case-matched Ancient Greek glyphs while preserving digits, punctuation, and emoji", () => {
+    expect(isTransliterableLetter("П")).toBe(true);
+    expect(isTransliterableLetter("a")).toBe(true);
+    expect(isTransliterableLetter(" ")).toBe(false);
+    expect(isTransliterableLetter("7")).toBe(false);
+    expect(isTransliterableLetter("!")).toBe(false);
+    expect(isTransliterableLetter("✨")).toBe(false);
+    expect(isTransliterableLetter("👨‍👩‍👧‍👦")).toBe(false);
+
+    const upper = hellasGlyphFor("П", 0, 0);
+    const lower = hellasGlyphFor("р", 1, 0);
+    expect(HELLAS_UPPER_GLYPHS).toContain(upper);
+    expect(HELLAS_LOWER_GLYPHS).toContain(lower);
+
+    expect(hellasGlyphFor("42", 2, 0)).toBe("42");
+    expect(hellasGlyphFor("!", 3, 0)).toBe("!");
+    expect(hellasGlyphFor("✨", 4, 0)).toBe("✨");
+
+    // Word mode maps each letter individually and keeps trailing punctuation & ZWJ emojis intact.
+    const wordMapped = hellasGlyphFor("Мир!", 0, 1);
+    expect(Array.from(wordMapped)).toHaveLength(4);
+    expect(HELLAS_UPPER_GLYPHS).toContain(wordMapped[0]!);
+    expect(HELLAS_LOWER_GLYPHS).toContain(wordMapped[1]!);
+    expect(HELLAS_LOWER_GLYPHS).toContain(wordMapped[2]!);
+    expect(wordMapped.endsWith("!")).toBe(true);
+
+    expect(isTransliterableLetter("Привет🔥!")).toBe(true);
+    const emojiWord = hellasGlyphFor("Привет🔥!", 0, 1);
+    expect(emojiWord.endsWith("🔥!")).toBe(true);
+    const emojiWordPrefix = Array.from(emojiWord.slice(0, -("🔥!".length)));
+    expect(emojiWordPrefix).toHaveLength(6);
+    expect(HELLAS_UPPER_GLYPHS).toContain(emojiWordPrefix[0]!);
+    for (const ch of emojiWordPrefix.slice(1)) {
+      expect(HELLAS_LOWER_GLYPHS).toContain(ch);
+    }
+
+    expect(isTransliterableLetter("Олимп👨‍👩‍👧‍👦")).toBe(true);
+    const zwjWord = hellasGlyphFor("Олимп👨‍👩‍👧‍👦", 2, 0);
+    expect(zwjWord.endsWith("👨‍👩‍👧‍👦")).toBe(true);
+    expect(zwjWord).not.toBe("Олимп👨‍👩‍👧‍👦");
+  });
+
+  it("progresses smoothly from greek hold through monotonic morph to done and provides marble glow palette", () => {
+    const start = hellasMorphProgress(0, 260, 260);
+    const midHold = hellasMorphProgress(180, 260, 260);
+    const earlyMorph = hellasMorphProgress(320, 260, 260);
+    const midMorph = hellasMorphProgress(390, 260, 260);
+    const lateMorph = hellasMorphProgress(470, 260, 260);
+    const done = hellasMorphProgress(520, 260, 260);
+
+    expect(start).toEqual({ stage: "greek", progress: 0, glyphStep: 0 });
+    expect(midHold.stage).toBe("greek");
+    expect(midHold.progress).toBe(0);
+    expect(midHold.glyphStep).toBe(1);
+
+    expect(earlyMorph.stage).toBe("morph");
+    expect(midMorph.stage).toBe("morph");
+    expect(lateMorph.stage).toBe("morph");
+    expect(earlyMorph.progress).toBeGreaterThan(0);
+    expect(midMorph.progress).toBeGreaterThan(earlyMorph.progress);
+    expect(lateMorph.progress).toBeGreaterThan(midMorph.progress);
+    expect(lateMorph.progress).toBeLessThan(1);
+    // Greek glyph step locks during cross-dissolve so the fading letter never flickers.
+    expect(earlyMorph.glyphStep).toBe(midMorph.glyphStep);
+    expect(midMorph.glyphStep).toBe(lateMorph.glyphStep);
+
+    expect(done).toEqual({ stage: "done", progress: 1, glyphStep: 0 });
+
+    const marble = glowPalette("marble");
+    expect(marble.primary).toContain("rgb(");
+    expect(marble.secondary).toContain("rgb(");
   });
 });

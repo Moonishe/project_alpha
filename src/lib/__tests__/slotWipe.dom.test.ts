@@ -17,18 +17,18 @@ describe("clearSlotWebData", () => {
 
   it("clears P2P keys, settings presets, drafts, and ordering only for the wiped slot", () => {
     localStorage.setItem(
-      "kyus.drafts",
+      "project_alpha.drafts",
       JSON.stringify({ "slot-a:10": "secret", "slot-b:10": "keep" }),
     );
     localStorage.setItem(
-      "kyus:p2p:v1",
+      "project_alpha:p2p:v1",
       JSON.stringify({
         "slot-a:10": { peerPubKey: "abc", ownPrivJwk: { kty: "EC" } },
         "slot-b:10": { peerPubKey: "xyz", ownPrivJwk: { kty: "EC" } },
       }),
     );
-    localStorage.setItem("kyus.recentForwards.v1:slot-a", JSON.stringify([1, 2]));
-    localStorage.setItem("kyus.recentForwards.v1:slot-b", JSON.stringify([3]));
+    localStorage.setItem("project_alpha.recentForwards.v1:slot-a", JSON.stringify([1, 2]));
+    localStorage.setItem("project_alpha.recentForwards.v1:slot-b", JSON.stringify([3]));
     saveSettingsPreset("Secret Preset", "dark", "slot-a");
     saveSettingsPreset("Keep Preset", "dark", "slot-b");
     saveChatOrder("slot-a", 0, [11, 12]);
@@ -38,10 +38,10 @@ describe("clearSlotWebData", () => {
 
     expect(clearSlotWebData("slot-a")).toBe(true);
 
-    expect(JSON.parse(localStorage.getItem("kyus.drafts")!)).toEqual({ "slot-b:10": "keep" });
-    expect(Object.keys(JSON.parse(localStorage.getItem("kyus:p2p:v1")!))).toEqual(["slot-b:10"]);
-    expect(localStorage.getItem("kyus.recentForwards.v1:slot-a")).toBeNull();
-    expect(localStorage.getItem("kyus.recentForwards.v1:slot-b")).not.toBeNull();
+    expect(JSON.parse(localStorage.getItem("project_alpha.drafts")!)).toEqual({ "slot-b:10": "keep" });
+    expect(Object.keys(JSON.parse(localStorage.getItem("project_alpha:p2p:v1")!))).toEqual(["slot-b:10"]);
+    expect(localStorage.getItem("project_alpha.recentForwards.v1:slot-a")).toBeNull();
+    expect(localStorage.getItem("project_alpha.recentForwards.v1:slot-b")).not.toBeNull();
     expect(listSettingsPresets("slot-a")).toEqual([]);
     expect(listSettingsPresets("slot-b")).toHaveLength(1);
     expect(loadChatOrder("slot-a", 0)).toEqual([]);
@@ -52,20 +52,20 @@ describe("clearSlotWebData", () => {
 
   it("prevents prefix collisions between slot-1 and slot-10 across all stores", () => {
     localStorage.setItem(
-      "kyus.drafts",
+      "project_alpha.drafts",
       JSON.stringify({ "slot-1:10": "wipe-me", "slot-10:10": "keep-me" }),
     );
     localStorage.setItem(
-      "kyus:p2p:v1",
+      "project_alpha:p2p:v1",
       JSON.stringify({
         "slot-1:10": { peerPubKey: "a", ownPrivJwk: { kty: "EC" } },
         "slot-10:10": { peerPubKey: "b", ownPrivJwk: { kty: "EC" } },
       }),
     );
-    localStorage.setItem("kyus.recentForwards.v1:slot-1", JSON.stringify([1]));
-    localStorage.setItem("kyus.recentForwards.v1:slot-10", JSON.stringify([2]));
-    localStorage.setItem("kyus:mirror:slot-1:1->2", '{"v":2,"ranges":[[1,2]]}');
-    localStorage.setItem("kyus:mirror:slot-10:1->2", '{"v":2,"ranges":[[1,2]]}');
+    localStorage.setItem("project_alpha.recentForwards.v1:slot-1", JSON.stringify([1]));
+    localStorage.setItem("project_alpha.recentForwards.v1:slot-10", JSON.stringify([2]));
+    localStorage.setItem("project_alpha:mirror:slot-1:1->2", '{"v":2,"ranges":[[1,2]]}');
+    localStorage.setItem("project_alpha:mirror:slot-10:1->2", '{"v":2,"ranges":[[1,2]]}');
     saveSettingsPreset("S1", "dark", "slot-1");
     saveSettingsPreset("S10", "dark", "slot-10");
     saveChatOrder("slot-1", 0, [11]);
@@ -79,12 +79,12 @@ describe("clearSlotWebData", () => {
 
     expect(clearSlotWebData("slot-1")).toBe(true);
 
-    expect(JSON.parse(localStorage.getItem("kyus.drafts")!)).toEqual({ "slot-10:10": "keep-me" });
-    expect(Object.keys(JSON.parse(localStorage.getItem("kyus:p2p:v1")!))).toEqual(["slot-10:10"]);
-    expect(localStorage.getItem("kyus.recentForwards.v1:slot-1")).toBeNull();
-    expect(localStorage.getItem("kyus.recentForwards.v1:slot-10")).toBe("[2]");
-    expect(localStorage.getItem("kyus:mirror:slot-1:1->2")).toBeNull();
-    expect(localStorage.getItem("kyus:mirror:slot-10:1->2")).not.toBeNull();
+    expect(JSON.parse(localStorage.getItem("project_alpha.drafts")!)).toEqual({ "slot-10:10": "keep-me" });
+    expect(Object.keys(JSON.parse(localStorage.getItem("project_alpha:p2p:v1")!))).toEqual(["slot-10:10"]);
+    expect(localStorage.getItem("project_alpha.recentForwards.v1:slot-1")).toBeNull();
+    expect(localStorage.getItem("project_alpha.recentForwards.v1:slot-10")).toBe("[2]");
+    expect(localStorage.getItem("project_alpha:mirror:slot-1:1->2")).toBeNull();
+    expect(localStorage.getItem("project_alpha:mirror:slot-10:1->2")).not.toBeNull();
     expect(listSettingsPresets("slot-1")).toEqual([]);
     expect(listSettingsPresets("slot-10")).toHaveLength(1);
     expect(loadChatOrder("slot-1", 0)).toEqual([]);
@@ -99,10 +99,10 @@ describe("clearSlotWebData", () => {
 
   it("preserves other slots' drafts on QuotaExceededError, returns false, and still runs remaining cleanups", () => {
     localStorage.setItem(
-      "kyus.drafts",
+      "project_alpha.drafts",
       JSON.stringify({ "slot-a:1": "wipe", "slot-b:1": "keep" }),
     );
-    localStorage.setItem("kyus.recentForwards.v1:slot-a", JSON.stringify([9]));
+    localStorage.setItem("project_alpha.recentForwards.v1:slot-a", JSON.stringify([9]));
     beginMessageCacheEviction("slot-a", 7, [11])!([11]);
 
     const setSpy = vi.spyOn(localStorage, "setItem").mockImplementation(() => {
@@ -111,23 +111,23 @@ describe("clearSlotWebData", () => {
     try {
       expect(clearSlotWebData("slot-a")).toBe(false);
       // Shared drafts key was NOT deleted on quota failure.
-      expect(localStorage.getItem("kyus.drafts")).toContain("slot-b:1");
+      expect(localStorage.getItem("project_alpha.drafts")).toContain("slot-b:1");
       // Later cleanup steps still executed.
-      expect(localStorage.getItem("kyus.recentForwards.v1:slot-a")).toBeNull();
+      expect(localStorage.getItem("project_alpha.recentForwards.v1:slot-a")).toBeNull();
       expect(messageCacheState("slot-a", 7, 11)).toBeNull();
     } finally {
       setSpy.mockRestore();
     }
   });
 
-  it("removes corrupt kyus.drafts JSON, returns false, and continues remaining cleanup", () => {
-    localStorage.setItem("kyus.drafts", "{broken-json");
-    localStorage.setItem("kyus.recentForwards.v1:slot-a", JSON.stringify([7]));
+  it("removes corrupt project_alpha.drafts JSON, returns false, and continues remaining cleanup", () => {
+    localStorage.setItem("project_alpha.drafts", "{broken-json");
+    localStorage.setItem("project_alpha.recentForwards.v1:slot-a", JSON.stringify([7]));
     beginMessageCacheEviction("slot-a", 7, [12])!([12]);
 
     expect(clearSlotWebData("slot-a")).toBe(false);
-    expect(localStorage.getItem("kyus.drafts")).toBeNull();
-    expect(localStorage.getItem("kyus.recentForwards.v1:slot-a")).toBeNull();
+    expect(localStorage.getItem("project_alpha.drafts")).toBeNull();
+    expect(localStorage.getItem("project_alpha.recentForwards.v1:slot-a")).toBeNull();
     expect(messageCacheState("slot-a", 7, 12)).toBeNull();
   });
 

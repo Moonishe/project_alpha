@@ -645,7 +645,8 @@ function isLookalikeHost(host: string, strict: boolean): boolean {
 
 function extractLabelHost(label?: string): string | null {
   if (!label) return null;
-  const trimmed = label.trim();
+  // Strip invisible bidi overrides (e.g. U+202E RTL spoof) before parsing visible host.
+  const trimmed = label.replace(/[\u202A-\u202E\u2066-\u2069\u200E\u200F\u200B-\u200D\uFEFF]/g, "").trim();
   if (!trimmed || /\s/.test(trimmed)) return null;
 
   if (/^https?:\/\//i.test(trimmed)) {
@@ -757,6 +758,19 @@ export function assessWebLink(
 
   const protocol = url.protocol.toLowerCase();
   if (protocol === "mailto:" || protocol === "tel:" || protocol === "tg:") {
+    const spoofedHost = extractLabelHost(request.label);
+    const isTgMirrorLabel =
+      protocol === "tg:" &&
+      spoofedHost !== null &&
+      (spoofedHost === "t.me" || spoofedHost === "telegram.me" || spoofedHost === "telegram.dog");
+    if (spoofedHost !== null && !isTgMirrorLabel) {
+      return {
+        kind: "confirm",
+        href: safeHref,
+        host: protocol.slice(0, -1),
+        reasons: ["label-host-mismatch"],
+      };
+    }
     return { kind: "allow", href: safeHref };
   }
   if (protocol !== "http:" && protocol !== "https:") {
@@ -1094,8 +1108,11 @@ export function isPrivateOrLocalHost(host: string): boolean {
     if ((groups[0] & 0xffc0) === 0xfe80) return true;
     // ff00::/8 (multicast)
     if ((groups[0] & 0xff00) === 0xff00) return true;
-    // ::ffff:0:0/96 (IPv4-mapped IPv6)
-    if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+    // ::ffff:0:0/96 (IPv4-mapped), ::/96 (legacy IPv4-compatible), 64:ff9b::/96 (NAT64)
+    const isIpv4Mapped = groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
+    const isIpv4Compat = groups.slice(0, 6).every((g) => g === 0) && (groups[6] !== 0 || groups[7] > 1);
+    const isNat64 = groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every((g) => g === 0);
+    if (isIpv4Mapped || isIpv4Compat || isNat64) {
       return isPrivateIpv4Octets([
         groups[6] >> 8,
         groups[6] & 0xff,

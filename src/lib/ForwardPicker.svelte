@@ -21,13 +21,14 @@
     activeSlot?: string;
     initialDropAuthor?: boolean;
     // dropAuthor rides along so the picker owns the "without author" choice;
+    // dropCaption strips media captions when forwarding inside the same account.
     // targetSlot is present when forwarding to another logged-in account.
-    onpick: (dialog: Dialog, dropAuthor: boolean, targetSlot?: string, topicId?: number) => void;
+    onpick: (dialog: Dialog, dropAuthor: boolean, targetSlot?: string, topicId?: number, dropCaption?: boolean) => void;
     onclose: () => void;
   } = $props();
 
   const LIMIT = 100;
-  const RECENT_KEY_PREFIX = "kyus.recentForwards.v1:";
+  const RECENT_KEY_PREFIX = "project_alpha.recentForwards.v1:";
   const RECENT_MAX = 15;
 
   function loadRecentForwardIds(slotKey: string): number[] {
@@ -62,9 +63,10 @@
   let input = $state<HTMLInputElement>();
   let box = $state<HTMLDivElement>();
   let invoker: HTMLElement | null = null;
-  // Telegram's drop_author flag: the forwarded copy hides the original sender.
+  // Telegram's drop_author / drop_media_captions flags.
   // svelte-ignore state_referenced_locally
   let dropAuthor = $state(initialDropAuthor);
+  let dropCaption = $state(false);
   // svelte-ignore state_referenced_locally
   let selectedSlot = $state(activeSlot);
   let foreignDialogs = $state<Dialog[] | null>(null);
@@ -86,6 +88,7 @@
       topicSeq += 1;
       forumDestination = null;
       selectedSlot = activeSlot;
+      dropCaption = false;
       recentIds = loadRecentForwardIds(activeSlot);
       foreignDialogs = null;
       loadingForeign = false;
@@ -95,6 +98,7 @@
   async function selectTargetAccount(slot: string) {
     topicSeq += 1;
     forumDestination = null;
+    dropCaption = false;
     const seq = ++foreignLoadSeq;
     selectedSlot = slot;
     recentIds = loadRecentForwardIds(slot || activeSlot);
@@ -123,7 +127,11 @@
 
   function finishPick(dialog: Dialog, topicId?: number) {
     recentIds = recordRecentForward(selectedSlot || activeSlot, dialog.id);
-    onpick(dialog, isCrossAccount || dropAuthor, isCrossAccount ? selectedSlot : undefined, topicId);
+    if (!isCrossAccount && dropCaption) {
+      onpick(dialog, dropAuthor, undefined, topicId, true);
+    } else {
+      onpick(dialog, isCrossAccount || dropAuthor, isCrossAccount ? selectedSlot : undefined, topicId);
+    }
   }
 
   function pickDialog(dialog: Dialog) {
@@ -303,15 +311,34 @@
       aria-label="Поиск"
       spellcheck="false"
     />
-    <label class="drop-author">
-      <input
-        type="checkbox"
-        checked={isCrossAccount ? true : dropAuthor}
-        disabled={isCrossAccount}
-        onchange={(e) => (dropAuthor = e.currentTarget.checked)}
-      />
-      Без автора{isCrossAccount ? " (копия на другой аккаунт)" : ""}
-    </label>
+    <div class="drop-options">
+      <label class="drop-author">
+        <input
+          type="checkbox"
+          class="sr-only-input"
+          checked={isCrossAccount ? true : dropAuthor}
+          disabled={isCrossAccount || dropCaption}
+          onchange={(e) => (dropAuthor = e.currentTarget.checked)}
+        />
+        <span class="os-switch compact" class:on={isCrossAccount ? true : dropAuthor} aria-hidden="true"></span>
+        <span>Без автора{isCrossAccount ? " (копия на другой аккаунт)" : ""}</span>
+      </label>
+      {#if !isCrossAccount}
+        <label class="drop-author">
+          <input
+            type="checkbox"
+            class="sr-only-input"
+            checked={dropCaption}
+            onchange={(e) => {
+              dropCaption = e.currentTarget.checked;
+              if (dropCaption) dropAuthor = true;
+            }}
+          />
+          <span class="os-switch compact" class:on={dropCaption} aria-hidden="true"></span>
+          <span>Без подписи</span>
+        </label>
+      {/if}
+    </div>
     <div class="acct-strip" role="group" aria-label="Раздел чатов для пересылки">
       <button
         type="button"
@@ -438,7 +465,8 @@
   }
 
   .drop-author {
-    display: flex;
+    position: relative;
+    display: inline-flex;
     align-items: center;
     gap: 8px;
     margin: 0;
@@ -448,13 +476,8 @@
     cursor: pointer;
   }
 
-  .drop-author input {
+  .drop-author .os-switch {
     flex: none;
-    width: 16px;
-    height: 16px;
-    padding: 0;
-    margin: 0;
-    accent-color: var(--accent);
   }
 
   .list {
@@ -525,6 +548,7 @@
   }
 
   .acct-strip {
+    flex: none;
     display: flex;
     gap: 6px;
     overflow-x: auto;
@@ -562,6 +586,13 @@
   :global(:root[data-theme="light"]) .acct-chip {
     border-color: rgb(15 23 42 / 14%);
     background: rgb(15 23 42 / 5%);
+  }
+
+  .drop-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    align-items: center;
   }
 
   :global(:root[data-theme="light"]) .acct-chip:hover {

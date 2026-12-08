@@ -16,7 +16,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  localStorage.removeItem("kyus.settings");
+  localStorage.removeItem("project_alpha.settings");
   document.documentElement.removeAttribute("style");
   delete document.documentElement.dataset.theme;
 });
@@ -25,7 +25,7 @@ it("sends the final accent during a drag and updates shape and light mode", asyn
   const { syncDesktopAppearance } = await import("./desktopAppearance");
   const root = document.documentElement;
   root.style.setProperty("--accent", "#5ea5e8");
-  syncDesktopAppearance(root, "gear");
+  syncDesktopAppearance(root, "alpha");
   root.style.setProperty("--accent", "#a78bfa");
   root.dataset.theme = "light";
   syncDesktopAppearance(root, "nothing");
@@ -40,13 +40,67 @@ it("sends the final accent during a drag and updates shape and light mode", asyn
 
 it("maps each icon pack to its Windows icon", async () => {
   const { resolveDesktopIcon } = await import("./desktopAppearance");
-  expect(resolveDesktopIcon("default")).toBe("gear");
+  expect(resolveDesktopIcon("default")).toBe("alpha");
   expect(resolveDesktopIcon("upixel")).toBe("upixel");
   expect(resolveDesktopIcon("nothing")).toBe("nothing");
+  expect(resolveDesktopIcon("hellas")).toBe("hellas");
+});
+
+it("sends the final palette color while the window color is still transitioning", async () => {
+  const { syncDesktopAppearance } = await import("./desktopAppearance");
+  const root = document.documentElement;
+  const palette = document.createElement("style");
+  palette.textContent = ":root { --accent: rgb(170, 140, 246); --accent-target: #a78bfa; }";
+  document.head.append(palette);
+  try {
+    syncDesktopAppearance(root, "hellas");
+    await vi.advanceTimersByTimeAsync(120);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("set_desktop_appearance", {
+      accent: "#a78bfa", light: false, icon: "hellas",
+    });
+  } finally {
+    palette.remove();
+  }
+});
+
+it("retries a transient Windows tray error with the latest appearance", async () => {
+  invoke.mockRejectedValueOnce(new Error("Tray cannot update yet"));
+  const { syncDesktopAppearance } = await import("./desktopAppearance");
+  const root = document.documentElement;
+  root.dataset.theme = "light";
+  root.style.setProperty("--accent", "#6338c8");
+  syncDesktopAppearance(root, "hellas");
+  await vi.runAllTimersAsync();
+  const appearance = { accent: "#6338c8", light: true, icon: "hellas" };
+  expect(invoke).toHaveBeenCalledTimes(2);
+  expect(invoke).toHaveBeenLastCalledWith("set_desktop_appearance", appearance);
+
+  syncDesktopAppearance(root, "hellas");
+  await vi.runAllTimersAsync();
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it("discards a failed write when the user has already selected a different tray icon", async () => {
+  let rejectFirst!: (error: Error) => void;
+  invoke.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectFirst = reject; }));
+  const { syncDesktopAppearance } = await import("./desktopAppearance");
+  const root = document.documentElement;
+  root.style.setProperty("--accent", "#a78bfa");
+  syncDesktopAppearance(root, "hellas");
+  await vi.advanceTimersByTimeAsync(120);
+  syncDesktopAppearance(root, "upixel");
+  rejectFirst(new Error("Tray cannot update yet"));
+  await vi.runAllTimersAsync();
+  expect(invoke.mock.calls.map(([, appearance]) => appearance.icon)).toEqual(["hellas", "upixel"]);
+});
+
+it.each(["default", "nothing", "upixel", "hellas"] as const)("uses distinct light and dark artwork for %s", async (pack) => {
+  const { desktopIconAsset } = await import("./desktopAppearance");
+  expect(desktopIconAsset(pack, "dark")).not.toBe(desktopIconAsset(pack, "light"));
 });
 
 it("syncs the Windows icon from the chosen pack even with a legacy override", async () => {
-  localStorage.setItem("kyus.settings", JSON.stringify({
+  localStorage.setItem("project_alpha.settings", JSON.stringify({
     iconPack: "upixel",
     desktopIcon: "flight",
   }));
@@ -56,11 +110,11 @@ it("syncs the Windows icon from the chosen pack even with a legacy override", as
   await vi.advanceTimersByTimeAsync(120);
   expect(invoke).toHaveBeenLastCalledWith("set_desktop_appearance", expect.objectContaining({ icon: "upixel" }));
 
-  settings.iconPack = "nothing";
+  settings.iconPack = "hellas";
   applyVisualSettings();
   document.documentElement.style.setProperty("--accent", "#5ea5e8");
   await vi.advanceTimersByTimeAsync(120);
-  expect(invoke).toHaveBeenLastCalledWith("set_desktop_appearance", expect.objectContaining({ icon: "nothing" }));
+  expect(invoke).toHaveBeenLastCalledWith("set_desktop_appearance", expect.objectContaining({ icon: "hellas" }));
 });
 
 it("finishes a pending native write before sending the newest choice", async () => {

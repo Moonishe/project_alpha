@@ -76,7 +76,7 @@ impl GiftCheckouts {
 fn uncertain_payment() -> UiError {
     UiError::new(
         "GIFT_PAYMENT_UNCERTAIN",
-        "Проверьте историю Telegram Stars. Повторная оплата этого подарка заблокирована до перезапуска kyus",
+        "Проверьте историю Telegram Stars. Повторная оплата этого подарка заблокирована до перезапуска project_alpha",
     )
 }
 

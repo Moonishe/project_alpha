@@ -193,14 +193,14 @@ describe("Wave 6 audit regression fixes (#019, #020, #031, #032, #033, #048, #07
     expect(roundTrip.getRanges()).toEqual([[1, 5500]]);
   });
 
-  it("#033: clearSlotWebData removes kyus:mirror:<slot>:* entries without touching other slots", () => {
-    localStorage.setItem("kyus:mirror:slotA:10->20", '{"v":2,"ranges":[[1,10]]}');
-    localStorage.setItem("kyus:mirror:slotB:10->20", '{"v":2,"ranges":[[1,10]]}');
+  it("#033: clearSlotWebData removes project_alpha:mirror:<slot>:* entries without touching other slots", () => {
+    localStorage.setItem("project_alpha:mirror:slotA:10->20", '{"v":2,"ranges":[[1,10]]}');
+    localStorage.setItem("project_alpha:mirror:slotB:10->20", '{"v":2,"ranges":[[1,10]]}');
 
     clearSlotWebData("slotA");
 
-    expect(localStorage.getItem("kyus:mirror:slotA:10->20")).toBeNull();
-    expect(localStorage.getItem("kyus:mirror:slotB:10->20")).toBe('{"v":2,"ranges":[[1,10]]}');
+    expect(localStorage.getItem("project_alpha:mirror:slotA:10->20")).toBeNull();
+    expect(localStorage.getItem("project_alpha:mirror:slotB:10->20")).toBe('{"v":2,"ranges":[[1,10]]}');
   });
 
   it("#031: MirrorModal records only confirmed forwardedSourceIds and reports skipped messages", async () => {
@@ -224,7 +224,7 @@ describe("Wave 6 audit regression fixes (#019, #020, #031, #032, #033, #048, #07
       expect(getByText(/скопировано 1 сообщ\. \(пропущено 1\)/i)).toBeTruthy();
     });
 
-    const saved = MirrorDedupStore.parse(localStorage.getItem("kyus:mirror:s1:10->20"));
+    const saved = MirrorDedupStore.parse(localStorage.getItem("project_alpha:mirror:s1:10->20"));
     expect(saved.has(102)).toBe(true);
     expect(saved.has(101)).toBe(false);
   });

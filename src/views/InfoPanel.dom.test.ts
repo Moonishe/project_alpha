@@ -8,6 +8,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 import { activateAccount, type PeerInfo } from "../lib/ipc";
+import { ICON_PATHS } from "../lib/iconPaths";
 import { settings } from "../lib/settings.svelte";
 import { toastState } from "../lib/notify.svelte";
 import { onTestCleanup } from "../lib/test-setup/cleanup";
@@ -468,11 +469,12 @@ describe("InfoPanel warnings, Scam Registry, and Link Guard", () => {
       const pill = view.container.querySelector(".profile-name .hero-id-pill") as HTMLButtonElement | null;
       expect(pill).not.toBeNull();
       expect(pill?.textContent?.trim()).toBe("1930060042");
+      expect(pill?.querySelector("path")?.getAttribute("d")).toBe(ICON_PATHS.copy);
 
       pill?.click();
       await settle();
       expect(writeText).toHaveBeenCalledWith("1930060042");
-      expect(pill?.textContent?.trim()).toBe("1930060042 ✓");
+      expect(pill?.querySelector("path")?.getAttribute("d")).toBe(ICON_PATHS["check-circle"]);
     } finally {
       if (prevClipboard) {
         Object.defineProperty(navigator, "clipboard", prevClipboard);

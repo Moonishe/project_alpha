@@ -40,6 +40,36 @@ afterEach(() => {
 });
 
 describe("ContextMenu hold-to-morph, ordering & copy toast", () => {
+  it("only switches a press-only item after a long press", async () => {
+    const shared = vi.fn();
+    const personal = vi.fn();
+    render(ContextMenu);
+    openMenu(new MouseEvent("contextmenu"), [
+      {
+        label: "Закрепить",
+        action: shared,
+        holdVariant: { label: "Закрепить у себя", action: personal, pressOnly: true },
+      },
+      { label: "Закрепить у себя", action: personal },
+    ]);
+    await settleMenu();
+
+    const button = document.querySelector<HTMLButtonElement>('[role="menuitem"][aria-label="Закрепить"]')!;
+    await fireEvent.pointerEnter(button);
+    vi.advanceTimersByTime(600);
+    expect(button.getAttribute("aria-label")).toBe("Закрепить");
+
+    await fireEvent.pointerDown(button, { button: 0 });
+    vi.advanceTimersByTime(600);
+    await settleMenu();
+    expect(button.getAttribute("aria-label")).toBe("Закрепить у себя");
+    await fireEvent.pointerUp(button);
+    await fireEvent.click(button);
+    await settleMenu();
+    expect(personal).toHaveBeenCalledOnce();
+    expect(shared).not.toHaveBeenCalled();
+  });
+
   it("morphs a holdVariant item after hovering/holding and executes the secondary action", async () => {
     const primary = vi.fn();
     const secondary = vi.fn();
@@ -124,14 +154,15 @@ describe("ContextMenu hold-to-morph, ordering & copy toast", () => {
       expect(labels).toEqual([
         "Ответить",
         "Переслать",
+        "Повторить как копию",
         "Копировать текст",
         "Перевести",
         "Закрепить",
+        "Закрепить у себя",
         "Выделить",
         "Информация о сообщении",
         "Удалить",
       ]);
-      expect(labels).not.toContain("Закрепить у себя");
       expect(labels).not.toContain("Детали сообщения");
       expect(contextMenu.items.find((i) => i.label === "Выделить")?.separator).toBe(true);
       expect(contextMenu.items.find((i) => i.label === "Удалить")?.separator).toBe(true);

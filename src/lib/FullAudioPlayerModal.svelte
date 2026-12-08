@@ -33,7 +33,7 @@
   let box = $state<HTMLDivElement>();
   let invoker: HTMLElement | null = null;
   let adaptiveAccent = $state<string>("");
-  let adaptivePlayIcon = $state<string>("#fff");
+  let adaptivePlayIcon = $state<string>("var(--accent-text, #fff)");
   let lyrics = $state<string>("");
   let lyricsState = $state<"idle" | "loading" | "loaded" | "empty" | "error">("idle");
   let lyricsError = $state<string>("");
@@ -70,7 +70,7 @@
     const url = coverUrl;
     if (!url || typeof document === "undefined") {
       adaptiveAccent = "";
-      adaptivePlayIcon = "#fff";
+      adaptivePlayIcon = "var(--accent-text, #fff)";
       return;
     }
     let cancelled = false;
@@ -88,7 +88,7 @@
         const ctx = canvas.getContext("2d");
         if (!ctx) {
           adaptiveAccent = "";
-          adaptivePlayIcon = "#fff";
+          adaptivePlayIcon = "var(--accent-text, #fff)";
           return;
         }
         ctx.drawImage(img, 0, 0, 16, 16);
@@ -116,7 +116,7 @@
         // Tainted canvas or unsupported environment: fall back to theme accent.
         if (!cancelled) {
           adaptiveAccent = "";
-          adaptivePlayIcon = "#fff";
+          adaptivePlayIcon = "var(--accent-text, #fff)";
         }
       } finally {
         if (canvas) {
@@ -128,7 +128,7 @@
     img.onerror = () => {
       if (!cancelled) {
         adaptiveAccent = "";
-        adaptivePlayIcon = "#fff";
+        adaptivePlayIcon = "var(--accent-text, #fff)";
       }
     };
     img.src = url;
@@ -275,103 +275,105 @@
       </button>
     </header>
 
-    <div class="fap-hero">
-      <div class="fap-cover">
-        {#if coverUrl}
-          <img src={coverUrl} alt="" />
-        {:else}
-          <Icon name="music" size={44} />
-        {/if}
+    <div class="fap-body">
+      <div class="fap-hero">
+        <div class="fap-cover">
+          {#if coverUrl}
+            <img src={coverUrl} alt="" />
+          {:else}
+            <Icon name="music" size={44} />
+          {/if}
+        </div>
+        <div class="fap-meta">
+          <h3 class="fap-title">{title || "Аудиозапись"}</h3>
+          {#if artist}
+            <p class="fap-artist">{artist}</p>
+          {/if}
+        </div>
       </div>
-      <div class="fap-meta">
-        <h3 class="fap-title">{title || "Аудиозапись"}</h3>
-        {#if artist}
-          <p class="fap-artist">{artist}</p>
-        {/if}
-      </div>
-    </div>
 
-    <div class="fap-seek">
-      <input
-        class="os-range"
-        type="range"
-        min="0"
-        max={Math.max(1, duration)}
-        step="0.25"
-        value={Math.min(displayPosition, Math.max(1, duration))}
-        aria-label="Позиция воспроизведения"
-        onpointerdown={() => {
-          seeking = true;
-          seekValue = position;
-        }}
-        oninput={(e) => {
-          const next = Number(e.currentTarget.value);
-          if (seeking) {
-            seekValue = next;
-          } else {
-            onseek(next);
-          }
-        }}
-        onchange={(e) => {
-          const next = Number(e.currentTarget.value);
-          seeking = false;
-          onseek(next);
-        }}
-        onpointerup={() => {
-          if (seeking) {
+      <div class="fap-seek">
+        <input
+          class="os-range"
+          type="range"
+          min="0"
+          max={Math.max(1, duration)}
+          step="0.25"
+          value={Math.min(displayPosition, Math.max(1, duration))}
+          aria-label="Позиция воспроизведения"
+          onpointerdown={() => {
+            seeking = true;
+            seekValue = position;
+          }}
+          oninput={(e) => {
+            const next = Number(e.currentTarget.value);
+            if (seeking) {
+              seekValue = next;
+            } else {
+              onseek(next);
+            }
+          }}
+          onchange={(e) => {
+            const next = Number(e.currentTarget.value);
             seeking = false;
-            onseek(seekValue);
-          }
-        }}
-        onpointercancel={() => {
-          seeking = false;
-        }}
-        onlostpointercapture={() => {
-          seeking = false;
-        }}
-        onblur={() => {
-          seeking = false;
-        }}
-      />
-      <div class="fap-times">
-        <span>{fmt(displayPosition)}</span>
-        <span>{fmt(duration)}</span>
+            onseek(next);
+          }}
+          onpointerup={() => {
+            if (seeking) {
+              seeking = false;
+              onseek(seekValue);
+            }
+          }}
+          onpointercancel={() => {
+            seeking = false;
+          }}
+          onlostpointercapture={() => {
+            seeking = false;
+          }}
+          onblur={() => {
+            seeking = false;
+          }}
+        />
+        <div class="fap-times">
+          <span>{fmt(displayPosition)}</span>
+          <span>{fmt(duration)}</span>
+        </div>
       </div>
-    </div>
 
-    <div class="fap-controls">
-      <button type="button" class="fap-pill" use:squish={{ scale: 0.94 }} onclick={onrate}>
-        {playbackRate}x
-      </button>
-      <button
-        type="button"
-        class="fap-play"
-        aria-label={playing ? "Пауза" : "Воспроизвести"}
-        use:squish={{ scale: 0.92 }}
-        onclick={ontoggle}
-      >
-        <Icon name={playing ? "pause" : "play"} size={22} tone="solid" />
-      </button>
-      <button
-        type="button"
-        class="fap-pill"
-        disabled={lyricsState === "loading"}
-        use:squish={{ scale: 0.94 }}
-        onclick={() => void loadLyrics()}
-      >
-        {lyricsState === "loading" ? "Поиск…" : "Текст песни"}
-      </button>
-    </div>
-
-    {#if lyricsState === "loaded"}
-      <div class="fap-lyrics" role="region" aria-label="Текст песни">
-        <pre>{lyrics}</pre>
+      <div class="fap-controls">
+        <button type="button" class="fap-pill" use:squish={{ scale: 0.94 }} onclick={onrate}>
+          {playbackRate}x
+        </button>
+        <button
+          type="button"
+          class="fap-play"
+          aria-label={playing ? "Пауза" : "Воспроизвести"}
+          use:squish={{ scale: 0.92 }}
+          onclick={ontoggle}
+        >
+          <Icon name={playing ? "pause" : "play"} size={22} tone="solid" />
+        </button>
+        <button
+          type="button"
+          class="fap-pill"
+          disabled={lyricsState === "loading"}
+          use:squish={{ scale: 0.94 }}
+          onclick={() => void loadLyrics()}
+        >
+          {lyricsState === "loading" ? "Поиск…" : "Текст песни"}
+        </button>
       </div>
-    {:else if lyricsState === "empty"}
-      <p class="fap-note">Текст песни в LRCLIB не найден.</p>
-    {:else if lyricsState === "error"}
-      <p class="fap-note err">Не удалось загрузить текст: {lyricsError}</p>
-    {/if}
+
+      {#if lyricsState === "loaded"}
+        <div class="fap-lyrics" role="region" aria-label="Текст песни">
+          <pre>{lyrics}</pre>
+        </div>
+      {:else if lyricsState === "empty"}
+        <p class="fap-note">Текст песни в LRCLIB не найден.</p>
+      {:else if lyricsState === "error"}
+        <p class="fap-note err">Не удалось загрузить текст: {lyricsError}</p>
+      {/if}
+    </div>
   </div>
 </div>
 
@@ -403,6 +405,7 @@
     isolation: isolate;
     width: min(420px, 100%);
     max-height: min(620px, calc(100dvh - 32px));
+    overflow: hidden;
     padding: 18px 20px;
     border-radius: var(--radius-sheet, 20px);
     border: 1px solid var(--contour-edge);
@@ -416,9 +419,19 @@
       var(--glass-panel-solid, var(--glass-bg-elevated, var(--bg-raised, #151c26)));
   }
   .fap-head {
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
+  }
+  .fap-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
   }
   .fap-badge {
     display: inline-flex;
@@ -482,10 +495,16 @@
     font-variant-numeric: tabular-nums;
   }
   .fap-controls {
-    display: flex;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
     align-items: center;
-    justify-content: center;
-    gap: 14px;
+    gap: 12px;
+  }
+  .fap-controls > :first-child {
+    justify-self: end;
+  }
+  .fap-controls > :last-child {
+    justify-self: start;
   }
   .fap-play {
     width: 50px;
@@ -493,7 +512,7 @@
     border-radius: 50%;
     border: none;
     background: color-mix(in srgb, var(--fap-accent, var(--accent)) 84%, #000);
-    color: var(--fap-play-fg, #fff);
+    color: var(--fap-play-fg, var(--accent-text, #fff));
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -520,6 +539,7 @@
     overscroll-behavior: contain;
     padding: 10px 12px;
     border-radius: 12px;
+    border: 1px solid var(--hairline);
     background: color-mix(in srgb, var(--bg, #0d1117) 42%, transparent);
   }
   .fap-lyrics pre {
@@ -537,6 +557,12 @@
   }
   .fap-note.err {
     color: var(--danger, #ff7b7b);
+  }
+
+  :global(:root[data-reduced-motion="true"]) .fap-modal,
+  :global(:root[data-reduced-motion="true"]) .fap-modal * {
+    animation: none !important;
+    transition: none !important;
   }
 
   @media (prefers-reduced-motion: reduce) {

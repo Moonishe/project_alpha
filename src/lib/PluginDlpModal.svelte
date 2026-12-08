@@ -32,6 +32,7 @@
   });
 
   function onkeydown(event: KeyboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -106,7 +107,7 @@
   .dlp-overlay {
     position: fixed;
     inset: 0;
-    z-index: var(--z-dlp, 95);
+    z-index: var(--z-dlp, 85);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -120,6 +121,7 @@
     background: var(--scrim);
     backdrop-filter: blur(4px);
     -webkit-backdrop-filter: blur(4px);
+    animation: dlp-fade-in calc(var(--dur-modal, 220ms) * var(--anim-speed-scale, 1)) var(--ease-ui, ease) both;
   }
 
   :global(:root[data-eco="true"]) .dlp-backdrop,
@@ -141,6 +143,35 @@
     flex-direction: column;
     gap: 12px;
     outline: none;
+    animation: dlp-box-in calc(var(--dur-modal, 220ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes dlp-fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  @keyframes dlp-box-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 10px, 0) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+
+  :global(:root[data-reduced-motion="true"]) .dlp-backdrop,
+  :global(:root[data-reduced-motion="true"]) .dlp-box {
+    animation: none !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .dlp-backdrop,
+    .dlp-box {
+      animation: none !important;
+    }
   }
 
   .dlp-head {

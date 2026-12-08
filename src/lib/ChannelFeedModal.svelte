@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
-  import { api, formatDay, formatTime, type Dialog, type FeedPost, type LocalChannelRow } from "./ipc";
+  import { api, formatDay, formatTime, type Dialog, type FeedPost, type LocalChannelRow, type RecommendedChannel } from "./ipc";
   import Icon from "./Icon.svelte";
   import { liquidGlass, squish } from "./liquidGlass";
   import { showToast } from "./notify.svelte";
@@ -35,6 +35,47 @@
   let selectedCategoryId = $state<string | null>(null);
   let showHiddenManager = $state(false);
   let showCategoryCreator = $state(false);
+  let showRecommendations = $state(false);
+  let recLoading = $state(false);
+  let recError = $state("");
+  let recommendations = $state<RecommendedChannel[]>([]);
+  let recSeq = 0;
+
+  async function loadRecommendations() {
+    const seq = ++recSeq;
+    const selectedInfo =
+      selectedPeerId !== null
+        ? knownChannels.find((c) => c.peerId === selectedPeerId) ?? null
+        : null;
+    // Local channels use synthetic IDs unknown to Telegram; query general recommendations instead.
+    const queryPeerId = selectedInfo?.isLocal ? null : selectedPeerId;
+    recLoading = true;
+    recError = "";
+    try {
+      const list = await api.channelRecommendations(queryPeerId, accountSlot);
+      if (!alive || seq !== recSeq) return;
+      recommendations = list ?? [];
+    } catch (err) {
+      if (!alive || seq !== recSeq) return;
+      recError = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (alive && seq === recSeq) recLoading = false;
+    }
+  }
+
+  $effect(() => {
+    const _peer = selectedPeerId;
+    const _slot = accountSlot;
+    if (showRecommendations) {
+      void _peer;
+      void _slot;
+      void loadRecommendations();
+    }
+  });
+
+  function toggleRecommendations() {
+    showRecommendations = !showRecommendations;
+  }
   let newCatEmoji = $state("📰");
   let newCatName = $state("");
   let newCatPeers = $state<Set<number>>(new Set());
@@ -385,7 +426,7 @@
   >
     <header class="feed-head">
       <div class="feed-title-wrap">
-        <Icon name="sparkle" size={18} />
+        <Icon name="layers" size={18} />
         <h2>Лента каналов</h2>
         {#if totalUnread > 0}
           <span class="feed-unread-pill" title="Непрочитанных сообщений в видимых каналах">{totalUnread}</span>
@@ -395,32 +436,36 @@
         {#if totalUnread > 0}
           <button
             type="button"
-            class="ghost small"
+            class="ghost small feed-action"
             use:squish={{ dragPull: true, scale: 0.95 }}
             disabled={markingAllRead}
+            aria-busy={markingAllRead}
             onclick={() => void markAllFeedRead()}
           >
+            <Icon name={markingAllRead ? "loading-ring" : "read"} size={15} tone="solid" />
             {markingAllRead ? "Отметка…" : "Прочитать все"}
           </button>
         {/if}
         <button
           type="button"
-          class="ghost small"
+          class="ghost small feed-action"
           use:squish={{ dragPull: true, scale: 0.95 }}
           disabled={refreshing || loading}
+          aria-busy={refreshing}
           onclick={handleRefreshLocal}
         >
+          <Icon name={refreshing ? "loading-ring" : "refresh"} size={15} tone="solid" />
           {refreshing ? "Обновление…" : "Обновить локальные"}
         </button>
-        <button
-          type="button"
-          class="sheet-close-btn"
-          aria-label="Закрыть"
-          onclick={onclose}
-        >
-          <Icon name="close" size={16} />
-        </button>
       </div>
+      <button
+        type="button"
+        class="sheet-close-btn"
+        aria-label="Закрыть"
+        onclick={onclose}
+      >
+        <Icon name="close" size={16} />
+      </button>
     </header>
 
     <div class="feed-controls">
@@ -444,22 +489,72 @@
             saveSettings();
             void loadInitial();
           }}
-        >Архивные</button>
+        ><Icon name="archive" size={14} tone="solid" />Архивные</button>
         <button
           type="button"
           class="feed-chip"
           class:on={showCategoryCreator}
+          aria-expanded={showCategoryCreator}
           onclick={() => (showCategoryCreator = !showCategoryCreator)}
-        >+ Категория</button>
+        ><Icon name="plus" size={14} tone="solid" />Категория</button>
+        <button
+          type="button"
+          class="feed-chip"
+          class:on={showRecommendations}
+          aria-expanded={showRecommendations}
+          onclick={toggleRecommendations}
+        ><Icon name="sparkle" size={14} tone="solid" />Рекомендации</button>
         {#if settings.feedHiddenPeers.length > 0}
           <button
             type="button"
             class="feed-chip"
             class:on={showHiddenManager}
+            aria-expanded={showHiddenManager}
             onclick={() => (showHiddenManager = !showHiddenManager)}
-          >Скрытые ({settings.feedHiddenPeers.length})</button>
+          ><Icon name="eye-off" size={14} tone="solid" />Скрытые ({settings.feedHiddenPeers.length})</button>
         {/if}
       </div>
+
+      {#if showRecommendations}
+        <div class="feed-recs-panel" aria-label="Рекомендованные каналы">
+          {#if recLoading}
+            <span class="feed-recs-state"><Icon name="loading-ring" size={14} /> Загружаю похожие каналы…</span>
+          {:else if recError}
+            <span class="feed-recs-state">{recError}</span>
+            <button type="button" class="feed-chip" onclick={() => void loadRecommendations()}>Повторить</button>
+          {:else if recommendations.length === 0}
+            <span class="feed-recs-state">Нет рекомендаций для выбранного канала.</span>
+          {:else}
+            <div class="feed-recs-grid">
+              {#each recommendations as ch (ch.id)}
+                <button
+                  type="button"
+                  class="feed-rec-card"
+                  title={ch.username ? `@${ch.username}` : ch.title}
+                  onclick={async () => {
+                    if (ch.username) {
+                      try {
+                        await navigator.clipboard.writeText(`https://t.me/${ch.username}`);
+                        showToast(`Скопировано: @${ch.username}`);
+                      } catch {
+                        showToast(`@${ch.username}`);
+                      }
+                    } else {
+                      showToast(ch.title);
+                    }
+                  }}
+                >
+                  <span class="feed-rec-title">{sanitizeDisplayLabel(ch.title)}</span>
+                  <span class="feed-rec-meta">
+                    {#if ch.username}@{ch.username}{/if}
+                    {#if ch.participantsCount} · {ch.participantsCount.toLocaleString("ru-RU")}{/if}
+                  </span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
 
       {#if settings.feedCategories.length > 0}
         <div class="feed-chips" aria-label="Категории ленты">
@@ -482,7 +577,7 @@
                 class="feed-chip-x"
                 aria-label={`Удалить категорию ${cat.name}`}
                 onclick={() => deleteCategory(cat.id)}
-              >×</button>
+              ><Icon name="close" size={14} tone="solid" /></button>
             </span>
           {/each}
         </div>
@@ -540,9 +635,11 @@
               <button
                 type="button"
                 class="feed-chip"
+                title="Вернуть канал в ленту"
                 onclick={() => unhideChannel(hid)}
               >
-                {found ? (settings.zalgoFilter ? sanitizeDisplayLabel(found.title) : found.title) : `ID ${hid}`} ↺
+                <Icon name="eye" size={14} tone="solid" />
+                {found ? (settings.zalgoFilter ? sanitizeDisplayLabel(found.title) : found.title) : `ID ${hid}`}
               </button>
             {/each}
           </div>
@@ -566,7 +663,7 @@
                 type="button"
                 class="feed-chip"
                 class:on={selectedPeerId === ch.peerId}
-                title="ЛКМ — фильтр, × — скрыть из ленты"
+                title="Фильтровать по каналу"
                 onclick={() => {
                   selectedPeerId = ch.peerId;
                   void loadInitial();
@@ -581,7 +678,7 @@
                 title="Скрыть канал из ленты"
                 aria-label={`Скрыть ${ch.title} из ленты`}
                 onclick={() => hideChannel(ch.peerId)}
-              >×</button>
+              ><Icon name="eye-off" size={14} tone="solid" /></button>
             </span>
           {/each}
         </div>
@@ -681,7 +778,7 @@
     position: relative;
     z-index: 1;
     width: min(680px, 100%);
-    max-height: min(84vh, 760px);
+    max-height: min(84dvh, 760px, calc(100dvh - 40px));
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -695,9 +792,9 @@
 
   .feed-head {
     flex: none;
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
     align-items: center;
-    justify-content: space-between;
     gap: 12px;
   }
 
@@ -714,9 +811,41 @@
   }
 
   .feed-head-actions {
-    display: inline-flex;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     align-items: center;
     gap: 8px;
+  }
+
+  .feed-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    white-space: nowrap;
+  }
+
+  @media (max-width: 600px) {
+    .feed-head {
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 8px;
+    }
+
+    .feed-head-actions {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      justify-content: flex-start;
+    }
+
+    .feed-action {
+      padding-inline: 10px;
+    }
+
+    .feed-head > .sheet-close-btn {
+      grid-column: 2;
+      grid-row: 1;
+    }
   }
 
   .feed-controls {
@@ -745,10 +874,16 @@
     border-color: rgb(15 23 42 / 12%);
   }
 
+  .feed-search:focus-within {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
   .feed-search input {
     border: none;
     background: transparent;
     width: 100%;
+    min-width: 0;
     padding: 8px 0;
     color: var(--text);
     outline: none;
@@ -784,7 +919,7 @@
   }
 
   .chip-tag {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
     opacity: 0.72;
   }
 
@@ -797,9 +932,10 @@
 
   .feed-list {
     flex: 1;
-    min-height: 160px;
+    min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
+    scrollbar-gutter: stable;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -830,7 +966,7 @@
     contain-intrinsic-size: auto 110px;
   }
 
-  :global(:root[data-theme="light"]) .feed-card {
+  :global(:where(:root[data-theme="light"])) .feed-card {
     background: rgb(255 255 255 / 72%);
     border-color: rgb(15 23 42 / 10%);
   }
@@ -838,6 +974,12 @@
   .feed-card:hover {
     border-color: var(--accent);
     background: color-mix(in srgb, var(--accent) 10%, var(--bg-raised));
+  }
+
+  .feed-card:focus-visible,
+  .feed-rec-card:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 
   .feed-card-top {
@@ -931,9 +1073,10 @@
   }
   .feed-search-bar .feed-search {
     flex: 1;
-    min-width: 180px;
+    min-width: min(180px, 100%);
   }
   .feed-cat-wrap {
+    flex: none;
     display: inline-flex;
     align-items: center;
     gap: 2px;
@@ -990,13 +1133,75 @@
     gap: 5px;
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) :is(.feed-card, .feed-rec-card) {
+    transition: none;
+  }
   @media (prefers-reduced-motion: reduce) {
-    .feed-card {
+    .feed-card,
+    .feed-rec-card {
       transition: none;
     }
   }
   .feed-subnote {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
+  }
+  .feed-recs-panel {
+    margin-top: 8px;
+    padding: 10px;
+    border-radius: var(--radius-control, 14px);
+    background: color-mix(in srgb, var(--bg-input) 70%, transparent);
+    border: 1px solid var(--contour-edge, rgba(255, 255, 255, 0.08));
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .feed-recs-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+  }
+  .feed-recs-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(170px, 100%), 1fr));
+    gap: 6px;
+    max-height: 156px;
+    overflow-y: auto;
+  }
+  .feed-rec-card {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 8px 10px;
+    border-radius: var(--radius-control, 11px);
+    border: 1px solid var(--contour-edge, rgba(255, 255, 255, 0.08));
+    background: color-mix(in srgb, var(--bg-raised, #182030) 65%, transparent);
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+  .feed-rec-card:hover {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+  .feed-rec-title {
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .feed-rec-meta {
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

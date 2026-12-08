@@ -41,7 +41,7 @@ afterEach(() => {
 
 describe("Login panic wipe failure visibility", () => {
   it("surfaces a visible warning when backend failedSlots or localStorage wipe fails during panic PIN", async () => {
-    localStorage.setItem("kyus.drafts", JSON.stringify({ "secret-1:10": "secret", "safe-2:10": "keep" }));
+    localStorage.setItem("project_alpha.drafts", JSON.stringify({ "secret-1:10": "secret", "safe-2:10": "keep" }));
     stubCommand("security_status", () => maskedStatus);
     stubCommand("net_status", () => ({
       active: false,
@@ -97,6 +97,6 @@ describe("Login panic wipe failure visibility", () => {
     expect(document.body.textContent).toContain("аккаунты: secret-2");
     expect(document.body.textContent).toContain("локальные данные (1)");
     // Shared drafts key must NOT have been wiped on quota failure.
-    expect(localStorage.getItem("kyus.drafts")).toContain("safe-2:10");
+    expect(localStorage.getItem("project_alpha.drafts")).toContain("safe-2:10");
   });
 });

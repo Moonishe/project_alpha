@@ -56,10 +56,19 @@
     };
   });
 
-  // Fires on scroll and also when a short list does not fill the viewport.
+  // Edge-trigger when crossing into the overscan tail or when new items load
+  // (avoids calling onend on every scroll frame near the bottom).
+  let wasNearEnd = false;
+  let lastEndLen = -1;
   $effect(() => {
-    if (height > 0 && last >= items.length - OVERSCAN) {
+    const len = items.length;
+    const nearEnd = height > 0 && last >= len - OVERSCAN;
+    if (nearEnd && (!wasNearEnd || len !== lastEndLen)) {
+      wasNearEnd = true;
+      lastEndLen = len;
       untrack(() => onend?.());
+    } else if (!nearEnd) {
+      wasNearEnd = false;
     }
   });
 
@@ -135,5 +144,9 @@
   .row {
     overflow: hidden;
     contain: layout style;
+  }
+
+  .row :global(:focus-visible) {
+    outline-offset: -2px;
   }
 </style>

@@ -111,9 +111,12 @@ afterEach(() => {
 
 describe("VoiceRecorder 10-minute auto-stop", () => {
   it("stops at 600000 ms into a ready state whose Отправить still sends the chunks", async () => {
-    const { onsend } = mountRecorder();
+    const { view, onsend } = mountRecorder();
     await settle();
     expect(FakeMediaRecorder.instances).toHaveLength(1);
+    expect(view.container.querySelector('.mic[data-state="recording"] svg')).not.toBeNull();
+    expect(sendButton().querySelector("svg")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Отмена" }).querySelector("svg")).not.toBeNull();
 
     await vi.advanceTimersByTimeAsync(600_000);
     // The real onstop arrives asynchronously after the limit tick; give the
@@ -122,6 +125,7 @@ describe("VoiceRecorder 10-minute auto-stop", () => {
     await settle();
 
     // The limit stopped the recording by itself: ready, not disposed.
+    expect(view.container.querySelector('.mic[data-state="ready"] svg')).not.toBeNull();
     expect(document.querySelector(".time")?.textContent).toBe("10:00");
     expect(document.querySelector(".dot")).toBeNull();
     expect(sendButton().disabled).toBe(false);
@@ -218,7 +222,7 @@ describe("VoiceRecorder reduced motion", () => {
     // samples centered at 128 is 128, so level = min(1, 128/64) = 1 and the
     // icon scales by 1 + 1*0.45.
     runPulseRound();
-    expect(document.querySelector<HTMLElement>(".mic")!.style.transform).toBe("scale(1.45)");
+    expect(document.querySelector<HTMLElement>(".mic")!.style.getPropertyValue("--mic-scale")).toBe("1.24");
   });
 
   it("keeps the mic still when reduced motion is preferred", async () => {
@@ -240,6 +244,6 @@ describe("VoiceRecorder reduced motion", () => {
     // itself must not run: no frame scheduled, icon at its resting scale.
     runPulseRound();
     expect(rafCallbacks).toHaveLength(0);
-    expect(document.querySelector<HTMLElement>(".mic")!.style.transform).toBe("scale(1)");
+    expect(document.querySelector<HTMLElement>(".mic")!.style.getPropertyValue("--mic-scale")).toBe("1");
   });
 });
