@@ -6,9 +6,12 @@
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import Avatar from "./Avatar.svelte";
   import HoldDescriptionPopover from "./HoldDescriptionPopover.svelte";
+  import GlassColorPicker from "./GlassColorPicker.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
   import Logo from "./Logo.svelte";
   import PasswordEyeIcon from "./PasswordEyeIcon.svelte";
+  import { formatDisplayVersion } from "./changelog";
+  import { updater } from "./updater.svelte";
   import { liquidGlass, createPillSpring, glassShine, squish } from "./liquidGlass";
   import { floatingWindow } from "./floatingWindow";
   import {
@@ -502,6 +505,7 @@
     theme,
     ontoggleTheme,
     onreplayWelcome,
+    onopenwhatsnew,
     privacy,
     autostart,
     cacheBytes,
@@ -556,6 +560,7 @@
     theme: Theme;
     ontoggleTheme: () => void;
     onreplayWelcome?: () => void;
+    onopenwhatsnew?: () => void;
     privacy: AppSettings | null;
     autostart: boolean;
     cacheBytes: number | null;
@@ -3396,17 +3401,15 @@
               </div>
               {#if prefs.accentPalette === "custom"}
                 <div class="custom-palette-bar">
-                  <label class="custom-color-pick" aria-label="Палитра своего цвета">
-                    <input
+                  <div class="custom-color-pick">
+                    <GlassColorPicker
                       id="custom-accent-color"
-                      type="color"
                       value={prefs.customAccentColor}
-                      aria-label="Выбрать свой цвет акцента"
-                      oninput={(e) => setCustomAccentColor(e.currentTarget.value, false)}
-                      onchange={(e) => setCustomAccentColor(e.currentTarget.value, true)}
+                      label="Выбрать свой цвет акцента"
+                      oninput={(hex) => setCustomAccentColor(hex, false)}
+                      oncommit={(hex) => setCustomAccentColor(hex, true)}
                     />
-                    <span class="custom-color-chip" style:background={prefs.customAccentColor} aria-hidden="true"></span>
-                  </label>
+                  </div>
                   <input
                     type="text"
                     class="custom-hex-input"
@@ -3577,19 +3580,19 @@
                   </div>
 
                   <div class="icon-grad-stops">
-                    <label class="icon-grad-field">
-                      <input
-                        type="color"
-                        aria-label="Начало градиента"
+                    <div class="icon-grad-field">
+                      <GlassColorPicker
                         value={iconGradient[0]}
-                        oninput={(e) => setIconGradientColor(0, e.currentTarget.value, false)}
-                        onchange={(e) => setIconGradientColor(0, e.currentTarget.value, true)}
+                        label="Начало градиента"
+                        preview={{ kind: "icon-gradient", stops: iconGradient, stopIndex: 0 }}
+                        oninput={(hex) => setIconGradientColor(0, hex, false)}
+                        oncommit={(hex) => setIconGradientColor(0, hex, true)}
                       />
                       <span class="icon-grad-field-copy">
                         <span class="icon-grad-field-label">Начало</span>
                         <code>{iconGradient[0].toUpperCase()}</code>
                       </span>
-                    </label>
+                    </div>
 
                     <button
                       type="button"
@@ -3602,19 +3605,19 @@
                       <Icon name="flip" size={14} />
                     </button>
 
-                    <label class="icon-grad-field">
-                      <input
-                        type="color"
-                        aria-label="Конец градиента"
+                    <div class="icon-grad-field">
+                      <GlassColorPicker
                         value={iconGradient[1]}
-                        oninput={(e) => setIconGradientColor(1, e.currentTarget.value, false)}
-                        onchange={(e) => setIconGradientColor(1, e.currentTarget.value, true)}
+                        label="Конец градиента"
+                        preview={{ kind: "icon-gradient", stops: iconGradient, stopIndex: 1 }}
+                        oninput={(hex) => setIconGradientColor(1, hex, false)}
+                        oncommit={(hex) => setIconGradientColor(1, hex, true)}
                       />
                       <span class="icon-grad-field-copy">
                         <span class="icon-grad-field-label">Конец</span>
                         <code>{iconGradient[1].toUpperCase()}</code>
                       </span>
-                    </label>
+                    </div>
                   </div>
 
                   <div class="icon-grad-partner-row">
@@ -6009,7 +6012,38 @@
                     </div>
                   {/if}
                 </div>
-                <span class="version-pill"><Logo size={18} /> project_alpha {version || "—"}</span>
+                <div class="version-actions">
+                  <button
+                    type="button"
+                    class="version-pill version-pill-btn"
+                    data-testid="settings-version-btn"
+                    title="Открыть «Что нового»"
+                    onclick={() => onopenwhatsnew?.()}
+                  >
+                    <Logo size={18} />
+                    <span>project_alpha α {formatDisplayVersion(version)}</span>
+                  </button>
+                  <div class="updater-inline-controls">
+                    <select
+                      class="os-select updater-channel-select"
+                      aria-label="Канал обновлений"
+                      value={updater.channel}
+                      disabled={updater.isBusy}
+                      onchange={(e) => updater.setChannel(e.currentTarget.value === "stable" ? "stable" : "alpha")}
+                    >
+                      <option value="alpha">Эллада Alpha</option>
+                      <option value="stable">Стабильный</option>
+                    </select>
+                    <button
+                      type="button"
+                      class="ghost compact-reset"
+                      disabled={updater.isBusy}
+                      onclick={() => void updater.check(false)}
+                    >
+                      {updater.state.kind === "checking" ? "Проверка…" : "Проверить"}
+                    </button>
+                  </div>
+                </div>
               </div>
               <p class="dim hint">
                 Ключи API: встроенные ключи Telegram Desktop; свои можно задать после выхода из аккаунта.
@@ -8096,24 +8130,6 @@
     border: 1px solid var(--field-border);
   }
 
-  .custom-color-pick input[type="color"] {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    opacity: 0;
-    padding: 0;
-    border: 0;
-    cursor: pointer;
-  }
-
-  .custom-color-chip {
-    width: 100%;
-    height: 100%;
-    border-radius: inherit;
-    pointer-events: none;
-  }
-
   .custom-hex-input {
     width: 78px;
     padding: 4px 8px;
@@ -8598,18 +8614,57 @@
     opacity: 0.85;
   }
 
+  .version-actions {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+    flex: none;
+  }
+
   .version-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     flex: none;
-    padding: 0;
-    border: 0;
+    padding: 4px 8px;
+    border: 1px solid transparent;
+    border-radius: 10px;
     background: none;
     box-shadow: none;
     font-size: var(--fs-xs);
     font-variant-numeric: tabular-nums;
     color: var(--text-dim);
+  }
+
+  .version-pill-btn {
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .version-pill-btn:hover {
+    color: var(--text);
+    background: rgb(255 255 255 / 6%);
+    border-color: var(--contour-edge);
+  }
+
+  .version-pill-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .updater-inline-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .updater-channel-select {
+    min-height: 28px;
+    padding: 2px 24px 2px 8px;
+    font-size: var(--fs-xs);
   }
 
   .signout-box {
@@ -8888,33 +8943,6 @@
     color: var(--text-dim);
     line-height: 1.2;
     font-variant-numeric: tabular-nums;
-  }
-
-  .icon-grad-field input[type="color"] {
-    box-sizing: border-box;
-    flex: none;
-    width: 28px;
-    height: 28px;
-    padding: 0;
-    background: transparent;
-    border: 1px solid var(--contour-edge);
-    border-radius: calc(var(--radius-control, 10px) - 3px);
-    overflow: hidden;
-    cursor: pointer;
-  }
-
-  .icon-grad-field input[type="color"]::-webkit-color-swatch-wrapper {
-    padding: 0;
-  }
-
-  .icon-grad-field input[type="color"]::-webkit-color-swatch {
-    border: 0;
-    border-radius: calc(var(--radius-control, 10px) - 4px);
-  }
-
-  .icon-grad-field input[type="color"]::-moz-color-swatch {
-    border: 0;
-    border-radius: calc(var(--radius-control, 10px) - 4px);
   }
 
   .icon-grad-swap {

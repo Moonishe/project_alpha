@@ -58,6 +58,19 @@
   import { recordLookerEvent, retractLookerEvent } from "../lib/theLooker.svelte";
   import { DEVICE_PRESETS, type SettingsTab } from "../lib/devicePresets";
   import { lazyComponent } from "../lib/lazy.svelte";
+  import SidebarUpdateCard from "../lib/SidebarUpdateCard.svelte";
+  import WhatsNewModal from "../lib/WhatsNewModal.svelte";
+  import {
+    buildPreviewChangelogEntry,
+    formatDisplayVersion,
+    getBundledChangelog,
+    markVersionSeen,
+    seedInitialSeenVersion,
+    shouldShowWhatsNew,
+    type ChangelogEntry,
+  } from "../lib/changelog";
+  import { updater } from "../lib/updater.svelte";
+  import { isProgressMotionAllowed } from "../lib/progressMotion";
   import { saveSettings, settings as prefs, visualTransition } from "../lib/settings.svelte";
   import { patchIn, liftIn } from "../lib/dialogBatch";
   import { forgetMediaUrls } from "../lib/ipc";
@@ -333,6 +346,10 @@
     if (morphTimer !== null) {
       clearTimeout(morphTimer);
       morphTimer = null;
+    }
+    if (updaterCheckTimer !== null) {
+      clearTimeout(updaterCheckTimer);
+      updaterCheckTimer = null;
     }
     unsubscribeEvents?.();
     unsubscribeEvents = null;
@@ -1447,6 +1464,11 @@
   /** The panel shows the own profile, not the "Saved Messages" chat. */
   let infoProfile = $state(false);
   let version = $state("");
+  let whatsNewRelease = $state<ChangelogEntry | null>(null);
+  let whatsNewIsInstalled = $state(false);
+  let whatsNewAutoChecked = false;
+  let updaterCheckScheduled = false;
+  let updaterCheckTimer: ReturnType<typeof setTimeout> | null = null;
 
   const MAX_DLP_QUEUE = 20;
   const savedTtlKeys = new Set<string>();
@@ -2154,9 +2176,27 @@
     cachedExhausted = false;
 
     getVersion().then(
-      (value) => (version = value),
+      (value) => {
+        version = value;
+        if (!destroyed && !whatsNewAutoChecked) {
+          whatsNewAutoChecked = true;
+          if (shouldShowWhatsNew(value) && !settings && !saver && !appLocked) {
+            whatsNewIsInstalled = true;
+            whatsNewRelease = getBundledChangelog(value);
+          } else {
+            seedInitialSeenVersion(value);
+          }
+        }
+      },
       () => {},
     );
+    if (!updaterCheckScheduled) {
+      updaterCheckScheduled = true;
+      updaterCheckTimer = setTimeout(() => {
+        updaterCheckTimer = null;
+        if (!destroyed) void updater.check(true);
+      }, 2500);
+    }
     if (prefs.autoUpdateTrackingFilter) {
       void updateTrackingFilter()
         .then((result) => {
@@ -3598,6 +3638,14 @@
       onopen={open}
       onend={() => loadPage(false)}
       onmenu={() => openOverlay("drawer")}
+      updateBadge={updater.hasBadge}
+      updateBadgeLabel={updater.state.kind === "downloading"
+        ? "Меню — загружается обновление"
+        : updater.state.kind === "ready_to_install"
+          ? "Меню — обновление готово к установке"
+          : updater.state.kind === "available"
+            ? "Меню — доступно обновление"
+            : "Меню"}
       onmarkread={markRead}
       oninfo={(dialog) => ((infoId = dialog.id), (infoProfile = false))}
       onpin={togglePin}
@@ -4216,6 +4264,19 @@
     </div>
 
     <div class="drawer-footer">
+      <SidebarUpdateCard
+        state={updater.state}
+        motion={prefs.highQuality && isProgressMotionAllowed()}
+        hasConsumedCompletion={(token) => updater.hasConsumedCompletion(token)}
+        onCompletionConsumed={(token) => updater.markCompletionConsumed(token)}
+        onDownload={() => void updater.startDownload(true)}
+        onInstall={() => void updater.installNow()}
+        onRetry={() => void updater.retry()}
+        onOpenWhatsNew={(ver, notes) => {
+          whatsNewIsInstalled = false;
+          whatsNewRelease = buildPreviewChangelogEntry(ver, notes);
+        }}
+      />
       <div class="drawer-footer-actions">
         <button
           type="button"
@@ -4257,7 +4318,7 @@
           }
         }}
         title="Удерживайте 3 сек или Shift+Enter для скрытых аккаунтов"
-      ><Logo size={18} /> project_alpha {version}</span>
+      ><Logo size={18} /> project_alpha α {formatDisplayVersion(version)}</span>
     </div>
   </nav>
 {/if}
@@ -4285,6 +4346,10 @@
           onreplayWelcome();
         }
       : undefined}
+    onopenwhatsnew={() => {
+      whatsNewIsInstalled = true;
+      whatsNewRelease = getBundledChangelog(version);
+    }}
     {privacy}
     {autostart}
     {cacheBytes}
@@ -4407,6 +4472,23 @@
     {dialogs}
     accountSlot={activeSlot}
     onclose={() => (mirrorOpen = false)}
+  />
+{/if}
+
+{#if whatsNewRelease}
+  <WhatsNewModal
+    release={whatsNewRelease}
+    motion={prefs.highQuality && isProgressMotionAllowed()}
+    onPresented={(ver) => {
+      if (whatsNewIsInstalled) markVersionSeen(ver);
+    }}
+    onClose={() => {
+      whatsNewRelease = null;
+    }}
+    onOpenAppearance={() => {
+      whatsNewRelease = null;
+      openOverlay("settings", "appearance");
+    }}
   />
 {/if}
 

@@ -40,6 +40,7 @@ pub mod translate;
 mod tray;
 #[cfg(any(windows, test))]
 mod tray_badge;
+pub mod updater;
 mod updates;
 pub mod vault;
 mod welcome;
@@ -306,6 +307,29 @@ pub fn run() {
             if !minimized || !tray::available() {
                 tray::show_main(app.handle());
             }
+            // Register Tauri v2 Updater only when a non-empty signing public key is
+            // configured so local/bootstrap builds start cleanly without panicking.
+            let updater_service = if updater::configured_pubkey(app.config()).is_some() {
+                match app
+                    .handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())
+                {
+                    Ok(()) => updater::UpdaterService::new(true, None),
+                    Err(err) => {
+                        tracing::warn!("updater plugin init skipped: {err}");
+                        updater::UpdaterService::new(
+                            false,
+                            Some(format!("Не удалось инициализировать модуль обновлений: {err}")),
+                        )
+                    }
+                }
+            } else {
+                updater::UpdaterService::new(
+                    false,
+                    Some("Ключ подписи обновлений ещё не задан для этой сборки.".to_string()),
+                )
+            };
+            app.manage(updater_service);
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -622,6 +646,10 @@ pub fn run() {
             commands::stories_mark_read,
             commands::render_username_qr,
             commands::channel_recommendations,
+            updater::updater_status,
+            updater::updater_check,
+            updater::updater_download,
+            updater::install_and_relaunch,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -649,7 +677,7 @@ pub fn run() {
             // Without a tray icon (some Linux desktops) there would be no way
             // back, so the app simply quits.
             if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
-                if tray::available() {
+                if tray::available() && !updater::is_installing() {
                     api.prevent_exit();
                 }
             }

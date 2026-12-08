@@ -1,0 +1,11 @@
+{
+  "semver": "0.0.1-alpha.1",
+  "displayVersion": "0.0.0.1",
+  "codename": "Исток",
+  "calendar": {
+    "russian": "Олимпиада I · Гекатомбеон",
+    "ancientGreek": "Ὀλυμπιὰς Αʹ · Ἑκατομβαιών"
+  },
+  "repository": "Moonishe/project_alpha",
+  "ecosystem": "Moonishe/Ellada"
+}

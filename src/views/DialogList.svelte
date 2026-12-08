@@ -55,6 +55,8 @@
     onopen,
     onend,
     onmenu,
+    updateBadge = false,
+    updateBadgeLabel = "Меню",
     onmarkread,
     oninfo,
     onpin,
@@ -147,6 +149,8 @@
     onend: () => void;
     /** The hamburger button was pressed. */
     onmenu: () => void;
+    updateBadge?: boolean;
+    updateBadgeLabel?: string;
     onmarkread: (dialog: Dialog) => void;
     oninfo: (dialog: Dialog) => void;
   } = $props();
@@ -2064,8 +2068,15 @@
           <Icon name="chevron-left" size={20} strokeWidth={2} />
         </button>
       {:else}
-        <button class="icon" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onmenu} aria-label="Меню">
+        <button
+          class="icon menu-trigger-btn"
+          class:has-update={updateBadge}
+          use:squish={{ dragPull: true, scale: 0.94 }}
+          onclick={onmenu}
+          aria-label={updateBadgeLabel}
+        >
           <Icon name="menu" size={20} strokeWidth={2} />
+          {#if updateBadge}<span class="menu-update-dot" aria-hidden="true"></span>{/if}
         </button>
       {/if}
       {#if !compact}
@@ -4223,6 +4234,22 @@
   .compact:not(.searching) .placeholder {
     padding: 20px 4px;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .menu-trigger-btn {
+    position: relative;
+  }
+
+  .menu-update-dot {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--icon-gradient-start, var(--accent));
+    box-shadow: 0 0 0 2px var(--bg);
+    pointer-events: none;
   }
 
   .badge {
