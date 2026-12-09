@@ -66,7 +66,13 @@
 </script>
 
 <div class="stage-section">
-  <div class="card-group acc-card" class:acc-open={open} class:acc-embedded={embedded}>
+  <div
+    class="card-group acc-card"
+    class:acc-open={open}
+    class:acc-embedded={embedded}
+    data-search-key={searchKey}
+    data-search-notes={searchNotes || undefined}
+  >
     <div class="acc-head">
       <span class="acc-ico cat-badge md tone-{tone}" aria-hidden="true">
         <Icon name={icon} size={15} />
@@ -109,8 +115,6 @@
       aria-labelledby={triggerId}
       class="smooth-collapse acc-collapse"
       class:open
-      data-search-key={searchKey}
-      data-search-notes={searchNotes || undefined}
       inert={!open}
     >
       <div class="smooth-collapse-inner acc-inner">
@@ -266,6 +270,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    pointer-events: none;
   }
 
   .acc-copy {
@@ -283,6 +288,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    pointer-events: none;
   }
 
   .acc-pill {
@@ -300,6 +306,7 @@
     color: var(--text-dim);
     background: rgb(255 255 255 / 6%);
     border: 1px solid rgb(255 255 255 / 10%);
+    pointer-events: none;
   }
 
   .acc-pill.on {
@@ -329,6 +336,7 @@
     border: 1px solid rgb(255 255 255 / 11%);
     background: rgb(255 255 255 / 4.5%);
     color: var(--text-dim);
+    pointer-events: none;
     transition:
       transform calc(210ms * var(--anim-speed-scale, 1)) cubic-bezier(0.34, 1.56, 0.64, 1),
       background-color calc(140ms * var(--anim-speed-scale, 1)) ease,

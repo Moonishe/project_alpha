@@ -1152,8 +1152,13 @@ describe("SettingsModal", () => {
     expect(mediaTrigger.getAttribute("aria-expanded")).toBe("false");
     expect(mediaPanel.hasAttribute("inert")).toBe(true);
 
-    // Search "EXIF" auto-expands the collapsed memory-media card, and clearing restores collapsed state.
+    // Search matching header-only title ("Запуск и поведение окна") also auto-expands its card.
     const searchInput = document.querySelector<HTMLInputElement>('input[role="searchbox"]')!;
+    await fireEvent.input(searchInput, { target: { value: "поведение окна" } });
+    await settle();
+    expect(document.querySelector<HTMLElement>("#acc-panel-memory-launch")?.classList.contains("open")).toBe(true);
+
+    // Search "EXIF" auto-expands the collapsed memory-media card, and clearing restores collapsed state.
     await fireEvent.input(searchInput, { target: { value: "EXIF" } });
     await settle();
     expect(document.querySelector<HTMLElement>("#acc-panel-memory-media")?.classList.contains("open")).toBe(true);
