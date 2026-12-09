@@ -1283,7 +1283,35 @@ export async function stageFile(file: Blob, token: string, slot: string): Promis
  * a normal forward may return an empty/short echo without skipping anything). */
 export type EditedText = { text: string; entities: Entity[] };
 
-export type ForwardResult = { rows: Message[]; skipped: number; forwardedSourceIds: number[] };
+export type ForwardResult = {
+  rows: Message[];
+  skipped: number;
+  forwardedSourceIds: number[];
+  partialError?: string | null;
+};
+
+export type WikiLookupResult = {
+  title: string;
+  description: string;
+  extract: string;
+  url: string;
+  lang: string;
+};
+
+export type GithubLookupResult = {
+  kind: "user" | "repo" | string;
+  title: string;
+  subtitle: string;
+  bio: string;
+  url: string;
+  language: string;
+  primaryMetricLabel: string;
+  primaryMetricValue: number;
+  secondaryMetricLabel: string;
+  secondaryMetricValue: number;
+  tertiaryMetricLabel: string;
+  tertiaryMetricValue: number;
+};
 
 export type PinnedSummary = { total: number; latest: Message | null };
 export type ForumSearchHit = { message: Message; topicId: number };
@@ -2073,6 +2101,10 @@ export const api = {
     invoke<void>("round_window_open", { scale: scale ?? null, session: session ?? null }),
   roundWindowUpdate: (scale?: number, session?: RoundWindowSession | null) =>
     invoke<void>("round_window_update", { scale: scale ?? null, session: session ?? null }),
+  lookupWikiSummary: (query: string, lang?: string | null) =>
+    invoke<WikiLookupResult>("lookup_wiki_summary", { query, lang: lang ?? null }),
+  lookupGithubInfo: (target: string) =>
+    invoke<GithubLookupResult>("lookup_github_info", { target }),
   roundWindowClose: () =>
     invoke<void>("round_window_close"),
   roundWindowCommand: (command: RoundWindowCommand) =>

@@ -1,0 +1,71 @@
+/**
+ * Smooth cancellable volume fade-in ramp for music track switches
+ * (adapted from zwyCrossfade for desktop HTMLAudioElement playback).
+ *
+ * Never applied to voice notes; honors reduced-motion and user volume ceiling,
+ * and cancels immediately on pause, seek, unmount, or rapid track switching.
+ */
+
+export type AudioCrossfadeMs = 0 | 400 | 800 | 1200;
+export const AUDIO_CROSSFADE_OPTIONS: readonly AudioCrossfadeMs[] = [0, 400, 800, 1200];
+
+export function startAudioFadeIn(
+  audio: HTMLAudioElement,
+  durationMs: number,
+  targetVolume = 1,
+): () => void {
+  const safeTarget = Math.max(0, Math.min(1, Number.isFinite(targetVolume) ? targetVolume : 1));
+  const reducedMotion =
+    typeof document !== "undefined" &&
+    (document.documentElement.dataset.reducedMotion === "true" ||
+      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+
+  if (durationMs <= 0 || reducedMotion) {
+    audio.volume = safeTarget;
+    return () => {};
+  }
+
+  let rafId = 0;
+  let cancelled = false;
+  const start = performance.now();
+  audio.volume = Math.min(safeTarget, 0.04);
+
+  const stop = () => {
+    if (cancelled) return;
+    cancelled = true;
+    if (rafId) cancelAnimationFrame(rafId);
+    audio.removeEventListener("pause", onInterrupt);
+    audio.removeEventListener("seeking", onInterrupt);
+    audio.removeEventListener("ended", onInterrupt);
+  };
+
+  const onInterrupt = () => {
+    audio.volume = safeTarget;
+    stop();
+  };
+
+  audio.addEventListener("pause", onInterrupt, { once: true });
+  audio.addEventListener("seeking", onInterrupt, { once: true });
+  audio.addEventListener("ended", onInterrupt, { once: true });
+
+  const step = (now: number) => {
+    if (cancelled) return;
+    const t = Math.max(0, Math.min(1, (now - start) / durationMs));
+    // Smooth ease-out curve for natural perceptual loudness fade-in.
+    const eased = 1 - (1 - t) * (1 - t);
+    audio.volume = Math.max(0, Math.min(safeTarget, safeTarget * eased));
+    if (t >= 1) {
+      audio.volume = safeTarget;
+      stop();
+      return;
+    }
+    rafId = requestAnimationFrame(step);
+  };
+
+  rafId = requestAnimationFrame(step);
+  return () => {
+    if (cancelled) return;
+    audio.volume = safeTarget;
+    stop();
+  };
+}

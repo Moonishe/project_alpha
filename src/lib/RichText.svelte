@@ -9,6 +9,13 @@
   import { parseSettingsDeeplink } from "./settingsDeeplink";
   import { settings } from "./settings.svelte";
   import { sanitizeTextWithEntities } from "./textSanitize";
+  import Avatar from "./Avatar.svelte";
+
+  export type MentionAvatarInfo = {
+    peerId: number;
+    photoId: string | null;
+    title: string;
+  };
 
   /**
    * A message text with Telegram's formatting: bold, italic, code, spoilers,
@@ -22,6 +29,8 @@
     oncopyurl,
     onmention,
     onmentionid,
+    mentionLookup = null,
+    slot = undefined,
   }: {
     text: string;
     entities?: Entity[];
@@ -32,6 +41,9 @@
     onmention: (username: string) => void;
     /** A mention of a user without a username was clicked. */
     onmentionid: (peerId: number) => void;
+    /** Cached in-memory `@username -> avatar` lookup (zero MTProto fetches). */
+    mentionLookup?: ReadonlyMap<string, MentionAvatarInfo> | null;
+    slot?: string;
   } = $props();
 
   let revealed = $state<Set<number>>(new Set());
@@ -159,6 +171,31 @@
 
   /** The href is only a fallback/context-menu target; follow() owns the click.
    * Keeping it safe also stops a middle-click from navigating around us. */
+  const MAX_INLINE_MENTION_AVATARS = 6;
+
+  /** Pre-resolves up to 6 unique mention avatars per message from in-memory cache only. */
+  const mentionAvatarPieces = $derived.by(() => {
+    const out = new Map<Piece, MentionAvatarInfo>();
+    if (!settings.showMentionAvatars || settings.streamerMode || !mentionLookup || mentionLookup.size === 0) {
+      return out;
+    }
+    const seen = new Set<string>();
+    for (const block of blocks) {
+      for (const piece of block.pieces) {
+        if (out.size >= MAX_INLINE_MENTION_AVATARS) return out;
+        if (piece.link?.kind !== "mention") continue;
+        const uname = piece.link.value.toLowerCase();
+        if (seen.has(uname)) continue;
+        const info = mentionLookup.get(uname);
+        if (info) {
+          seen.add(uname);
+          out.set(piece, info);
+        }
+      }
+    }
+    return out;
+  });
+
   function hrefFor(piece: Piece): string {
     const link = piece.link;
     if (!link) return "#";
@@ -194,9 +231,10 @@
       onclick={(event) => oncopyurl?.(copyUrl, event)}
     >{outText}</button>
   {:else if piece.link && visible}
+    {@const mentionAva = mentionAvatarPieces.get(piece)}
     <a
       href={hrefFor(piece)}
-      class={classes(piece)}
+      class="{classes(piece)}{mentionAva ? " mention-with-ava" : ""}"
       draggable="false"
       data-mention-username={piece.link.kind === "mention" ? piece.link.value : undefined}
       data-mention-id={piece.link.kind === "mentionId" ? piece.link.value : undefined}
@@ -205,7 +243,7 @@
         // Middle-click must go through openLink too (tracking strip, t.me
         // routing); the right button keeps the native context menu.
         if (event.button === 1) follow(event, piece);
-      }}>{outText}</a
+      }}>{#if mentionAva}<span class="mention-ava-chip" aria-hidden="true"><Avatar peerId={mentionAva.peerId} photoId={mentionAva.photoId} title={mentionAva.title} size={15} {slot} /></span>{/if}{outText}</a
     >
   {:else if piece.styles.has("pre") && settings.codeSyntaxHighlight && visible}
     <span class={classes(piece)}>
@@ -276,6 +314,25 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     unicode-bidi: isolate;
+  }
+
+  .mention-with-ava {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    vertical-align: baseline;
+  }
+
+  .mention-ava-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    overflow: hidden;
+    flex: none;
+    transform: translateY(1px);
   }
 
   .bold {

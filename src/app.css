@@ -2763,3 +2763,54 @@ button.pref-row:active:not(:disabled),
     animation: none !important;
   }
 }
+
+/* Fluid Liquid Glass opt-in click ripple (composite-only transform + opacity). */
+.ox-touch-ripple {
+  position: fixed;
+  width: 56px;
+  height: 56px;
+  margin-left: -28px;
+  margin-top: -28px;
+  border-radius: 50%;
+  pointer-events: none;
+  z-index: 9999;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 56%, rgb(255 255 255 / 42%));
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--accent) 22%, transparent) 0%,
+    color-mix(in srgb, var(--accent) 8%, transparent) 58%,
+    transparent 74%
+  );
+  will-change: transform, opacity;
+  animation: ox-touch-ripple-bloom calc(460ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) forwards;
+}
+
+:root[data-theme="light"] .ox-touch-ripple {
+  border-color: color-mix(in srgb, var(--accent) 54%, rgb(15 23 42 / 14%));
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--accent) 18%, transparent) 0%,
+    transparent 72%
+  );
+}
+
+@keyframes ox-touch-ripple-bloom {
+  0% {
+    opacity: 0.78;
+    transform: scale(0.22);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.48);
+  }
+}
+
+:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"]) .ox-touch-ripple {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ox-touch-ripple {
+    display: none;
+  }
+}

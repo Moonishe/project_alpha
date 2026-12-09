@@ -48,12 +48,15 @@
   import NeuralTypingPreview from "./NeuralTypingPreview.svelte";
   import { CUSTOM_NEURAL_PRESET_ID, NEURAL_PRESETS, applyNeuralPreset } from "./neuralTyping";
   import { formatMaskedPhone, isPhoneBlurred, needsPhoneReveal, type HidePhoneMode } from "./phoneMask";
+  import { AUDIO_CROSSFADE_OPTIONS, type AudioCrossfadeMs } from "./audioCrossfade";
   import {
     ATMOSPHERE_OPTIONS,
     CURRENCY_LENS_TARGETS,
     DOUBLE_TAP_INCOMING_OPTIONS,
     DOUBLE_TAP_OUTGOING_OPTIONS,
     ICON_GRADIENT_PRESETS,
+    REACTIONS_TOTAL_MODES,
+    type ReactionsTotalMode,
     applyTextSize,
     applyVisualSettings,
     bubblePctToPx,
@@ -2590,6 +2593,22 @@
                   </label>
                   <label class="pref-row compact">
                     <span class="pref-copy">
+                      <span class="pref-title">Очищать метаданные фото (EXIF / GPS)</span>
+                      <span class="pref-note">Без перекодирования удаляет EXIF, GPS и XMP из JPEG, PNG и WebP</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.stripMediaMetadata}
+                      onchange={(event) => {
+                        prefs.stripMediaMetadata = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.stripMediaMetadata} aria-hidden="true"></span>
+                  </label>
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
                       <span class="pref-title">Автообновление при запуске Telegram</span>
                       <span class="pref-note">Подтягивает свежие правила очистки ссылок при старте</span>
                     </span>
@@ -3322,6 +3341,19 @@
                     }}
                   />
                   <span class="os-switch" class:on={prefs.glassSelectionFrame} aria-hidden="true"></span>
+                </label>
+                <label class="pref-row">
+                  <span class="pref-copy"><span class="pref-title">Стеклянная волна при нажатии</span><span class="pref-note">Лёгкий акцентный отклик на клик (автоматически скрывается в Эко и при снижении движения)</span></span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.touchRippleFx}
+                    onchange={(event) => {
+                      prefs.touchRippleFx = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.touchRippleFx} aria-hidden="true"></span>
                 </label>
               </div>
             </div>
@@ -4494,6 +4526,23 @@
                   <span class="os-switch" class:on={prefs.showBirthdaysPill} aria-hidden="true"></span>
                 </label>
 
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Кольца «Ждут ответа»</span>
+                    <span class="pref-note">Мягкое кольцо вокруг аватара в личных чатах, прочитанных без ответа (скрыто в режиме стримера)</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.showOwedRings}
+                    onchange={(event) => {
+                      prefs.showOwedRings = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.showOwedRings} aria-hidden="true"></span>
+                </label>
+
                 <div class="ghost-subhead">Личные чаты</div>
                 <div class="pref-grid-2">
                   <label class="pref-row compact">
@@ -4742,6 +4791,62 @@
                     />
                     <span class="os-switch" class:on={prefs.showForwardCount} aria-hidden="true"></span>
                   </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Дата оригинала при пересылке</span>
+                      <span class="pref-note">Показывает исходную дату в заголовке пересланного сообщения</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.showForwardDate}
+                      onchange={(event) => {
+                        prefs.showForwardDate = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.showForwardDate} aria-hidden="true"></span>
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Аватары рядом с @упоминаниями</span>
+                      <span class="pref-note">Мини-аватар для известных контактов из кэша (без запросов к сети)</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.showMentionAvatars}
+                      onchange={(event) => {
+                        prefs.showMentionAvatars = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.showMentionAvatars} aria-hidden="true"></span>
+                  </label>
+
+                  <div class="pref-row compact pref-span-full">
+                    <span class="pref-copy">
+                      <span class="pref-title">Сумма реакций под сообщением</span>
+                      <span class="pref-note">Общее число реакций рядом с просмотрами (при 2+ разных реакциях)</span>
+                    </span>
+                    <select
+                      class="os-select"
+                      aria-label="Сумма реакций под сообщением"
+                      value={prefs.reactionsTotalMode}
+                      onchange={(event) => {
+                        prefs.reactionsTotalMode = event.currentTarget.value as ReactionsTotalMode;
+                        saveSettings();
+                      }}
+                    >
+                      {#each REACTIONS_TOTAL_MODES as mode (mode)}
+                        <option value={mode}>
+                          {mode === "off" ? "Выключено" : mode === "heart" ? "♥ + число" : "Только число"}
+                        </option>
+                      {/each}
+                    </select>
+                  </div>
                 </div>
 
                 <div class="ghost-subhead">Видеосообщения и даты</div>
@@ -5729,7 +5834,7 @@
                   </span>
                   <button
                     type="button"
-                    class="mini-btn"
+                    class="ghost compact-reset"
                     disabled={currencyBusy}
                     use:squish={{ scale: 0.95 }}
                     onclick={async () => {
@@ -5744,6 +5849,55 @@
                   >
                     {currencyBusy ? "…" : "Обновить курсы"}
                   </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="stage-section">
+              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-blue" aria-hidden="true"><Icon name="link" size={13} /></span><span>Ссылки, поиск и музыка</span></h3>
+              <div class="card-group">
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Умные превью ссылок (Better Previews)</span>
+                    <span class="pref-note">При отправке подменяет домены X, TikTok, Reddit, Instagram и Pixiv на зеркала с богатым предпросмотром</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.betterPreviews}
+                    onchange={(event) => {
+                      prefs.betterPreviews = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.betterPreviews} aria-hidden="true"></span>
+                </label>
+                <div class="pref-row compact">
+                  <span class="pref-copy">
+                    <span class="pref-title">Плавный старт треков (Crossfade)</span>
+                    <span class="pref-note">Мягкое нарастание громкости при переключении музыки (не влияет на голосовые)</span>
+                  </span>
+                  <select
+                    class="os-select"
+                    aria-label="Плавный старт треков"
+                    value={String(prefs.audioCrossfadeMs)}
+                    onchange={(event) => {
+                      prefs.audioCrossfadeMs = Number(event.currentTarget.value) as AudioCrossfadeMs;
+                      saveSettings();
+                    }}
+                  >
+                    {#each AUDIO_CROSSFADE_OPTIONS as ms (ms)}
+                      <option value={String(ms)}>
+                        {ms === 0 ? "Выключено" : `${(ms / 1000).toFixed(1)} с`}
+                      </option>
+                    {/each}
+                  </select>
+                </div>
+                <div class="pref-row compact">
+                  <span class="pref-copy">
+                    <span class="pref-title">Быстрые команды в чате</span>
+                    <span class="pref-note"><code>.wiki [lang:]запрос</code> (Википедия) и <code>.gh user[/repo]</code> (GitHub) — запросы идут через ваш прокси только по отправке</span>
+                  </span>
                 </div>
               </div>
             </div>

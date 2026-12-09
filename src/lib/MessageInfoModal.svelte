@@ -1,10 +1,16 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { convertFileSrc } from "@tauri-apps/api/core";
   import Avatar from "./Avatar.svelte";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
   import { overlayAboveDrawerOpen } from "./overlay";
   import { formatTechnicalDetailRows } from "./messageDetails";
+  import {
+    inspectImageHeaderMetadata,
+    MAX_HEADER_READ_BYTES,
+    type ImageHeaderInspection,
+  } from "./metadataStrip";
   import { sanitizeDisplayLabel } from "./textSanitize";
   import {
     formatCount,
@@ -71,6 +77,8 @@
     const invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     boxEl?.focus();
     return () => {
+      headerAbort?.abort();
+      headerAbort = null;
       if (invoker?.isConnected) invoker.focus();
     };
   });
@@ -110,6 +118,136 @@
   }
 
   const infoMsg = $derived(info.message);
+  let headerInspectBusy = $state(false);
+  let headerInspectError = $state("");
+  let headerInspectTruncated = $state(false);
+  let headerInspect = $state<ImageHeaderInspection | null>(null);
+  let inspectedMsgId = $state<number | null>(null);
+  let headerAbort: AbortController | null = null;
+
+  $effect(() => {
+    if (inspectedMsgId !== infoMsg.id) {
+      headerAbort?.abort();
+      headerAbort = null;
+      inspectedMsgId = infoMsg.id;
+      headerInspect = null;
+      headerInspectError = "";
+      headerInspectTruncated = false;
+      headerInspectBusy = false;
+    }
+  });
+
+  function formatAspectRatio(w: number, h: number): string {
+    if (w <= 0 || h <= 0) return "";
+    let a = Math.round(w);
+    let b = Math.round(h);
+    while (b !== 0) {
+      const t = a % b;
+      a = b;
+      b = t;
+    }
+    const rw = Math.round(w / a);
+    const rh = Math.round(h / a);
+    if (rw <= 32 && rh <= 32) return `${rw}:${rh}`;
+    return `${(w / h).toFixed(2)}:1`;
+  }
+
+  function formatBitrate(bytes: number, sec: number): string {
+    if (bytes <= 0 || sec <= 0) return "";
+    const kbps = (bytes * 8) / sec / 1000;
+    if (kbps >= 1000) return `~${(kbps / 1000).toFixed(2)} Мбит/с`;
+    return `~${Math.max(1, Math.round(kbps))} Кбит/с`;
+  }
+
+  const resolutionDetail = $derived.by(() => {
+    if (infoMsg.imageW <= 0 || infoMsg.imageH <= 0) return "";
+    const mp = (infoMsg.imageW * infoMsg.imageH) / 1_000_000;
+    const mpLabel = mp >= 0.1 ? `${mp.toFixed(1)} Мп` : "";
+    const ratio = formatAspectRatio(infoMsg.imageW, infoMsg.imageH);
+    return [`${infoMsg.imageW} × ${infoMsg.imageH}`, mpLabel, ratio].filter(Boolean).join(" · ");
+  });
+
+  const bitrateDetail = $derived(formatBitrate(infoMsg.fileSize, infoMsg.duration));
+
+  async function inspectCachedMediaHeader() {
+    if (!infoMsg.mediaPath || headerInspectBusy) return;
+    const msgId = infoMsg.id;
+    headerAbort?.abort();
+    const ctrl = new AbortController();
+    headerAbort = ctrl;
+    headerInspectBusy = true;
+    headerInspectError = "";
+    headerInspectTruncated = false;
+    try {
+      const url = convertFileSrc(infoMsg.mediaPath);
+      const resp = await fetch(url, { signal: ctrl.signal });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      let buf: Uint8Array;
+      let truncated = false;
+      if (resp.body && typeof resp.body.getReader === "function") {
+        const reader = resp.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        let reachedEof = false;
+        try {
+          while (total < MAX_HEADER_READ_BYTES) {
+            const { done, value } = await reader.read();
+            if (done) {
+              reachedEof = true;
+              break;
+            }
+            if (!value || value.byteLength === 0) continue;
+            const remain = MAX_HEADER_READ_BYTES - total;
+            if (value.byteLength > remain) {
+              chunks.push(value.subarray(0, remain));
+              total += remain;
+              truncated = true;
+              break;
+            }
+            chunks.push(value);
+            total += value.byteLength;
+          }
+          if (!reachedEof) {
+            truncated = true;
+            await reader.cancel().catch(() => {});
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        buf = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          buf.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+      } else {
+        const rawCl = resp.headers.get("content-length");
+        const cl = rawCl !== null && /^\d+$/.test(rawCl.trim()) ? Number(rawCl.trim()) : NaN;
+        if (!Number.isFinite(cl) || cl <= 0 || cl > MAX_HEADER_READ_BYTES) {
+          throw new Error("FILE_TOO_LARGE_FOR_HEADER_READ");
+        }
+        buf = new Uint8Array(await resp.arrayBuffer());
+        if (buf.byteLength > MAX_HEADER_READ_BYTES) {
+          buf = buf.subarray(0, MAX_HEADER_READ_BYTES);
+          truncated = true;
+        }
+      }
+      if (ctrl.signal.aborted || inspectedMsgId !== msgId) return;
+      headerInspectTruncated = truncated;
+      headerInspect = inspectImageHeaderMetadata(buf);
+    } catch (err) {
+      if (ctrl.signal.aborted || inspectedMsgId !== msgId) return;
+      headerInspectError =
+        err instanceof Error && err.message === "FILE_TOO_LARGE_FOR_HEADER_READ"
+          ? "Файл слишком велик для безопасного чтения заголовков"
+          : "Локальный файл недоступен для чтения заголовков";
+    } finally {
+      if (headerAbort === ctrl) headerAbort = null;
+      if (inspectedMsgId === msgId) headerInspectBusy = false;
+    }
+  }
   const exactDateLabel = $derived(
     `${formatDay(infoMsg.date)} ${formatTime(infoMsg.date)} (${infoMsg.date})`,
   );
@@ -348,11 +486,11 @@
                 ><b>{formatFileSize(infoMsg.fileSize)}</b></button>
               </div>
             {/if}
-            {#if infoMsg.imageW > 0 && infoMsg.imageH > 0}
-              <div class="msg-info-row"><span>Разрешение</span><b>{infoMsg.imageW} × {infoMsg.imageH}</b></div>
+            {#if resolutionDetail}
+              <div class="msg-info-row"><span>Разрешение</span><b>{resolutionDetail}</b></div>
             {/if}
             {#if infoMsg.duration > 0}
-              <div class="msg-info-row"><span>Длительность</span><b>{formatDuration(infoMsg.duration)}</b></div>
+              <div class="msg-info-row"><span>Длительность</span><b>{formatDuration(infoMsg.duration)}{bitrateDetail ? ` · ${bitrateDetail}` : ""}</b></div>
             {/if}
             {#if infoMsg.mediaPath}
               <div class="msg-info-row">
@@ -364,6 +502,41 @@
                   onclick={(e) => infoMsg.mediaPath && oncopy(infoMsg.mediaPath, "Путь скопирован", e)}
                 ><b>{infoMsg.mediaPath}</b></button>
               </div>
+              {#if infoMsg.kind === "photo" || infoMsg.kind === "file" || infoMsg.kind === "sticker"}
+                <div class="msg-info-row">
+                  <span>Заголовки файла</span>
+                  <button
+                    type="button"
+                    class="msg-info-copy"
+                    disabled={headerInspectBusy}
+                    onclick={() => void inspectCachedMediaHeader()}
+                  ><b>{headerInspectBusy ? "Анализ…" : headerInspect ? "Обновить EXIF" : "Проверить EXIF / контейнер"}</b></button>
+                </div>
+                {#if headerInspectError}
+                  <div class="msg-info-error">{headerInspectError}</div>
+                {:else if headerInspect}
+                  <div class="msg-info-row">
+                    <span>Контейнер</span>
+                    <b>{headerInspect.format.toUpperCase()}{headerInspect.width && headerInspect.height ? ` · ${headerInspect.width} × ${headerInspect.height}` : ""}</b>
+                  </div>
+                  <div class="msg-info-row">
+                    <span>Метаданные</span>
+                    <b>{headerInspect.metadataTags.length > 0 ? headerInspect.metadataTags.join(", ") : headerInspectTruncated ? "В первых 512 КБ не найдены" : "Чисто (EXIF/XMP не найдены)"}</b>
+                  </div>
+                  {#if headerInspect.hasGpsTag}
+                    <div class="msg-info-row"><span>Геометка GPS</span><b>Обнаружен тег GPS (координаты скрыты)</b></div>
+                  {/if}
+                  {#if headerInspect.cameraHint}
+                    <div class="msg-info-row"><span>Камера</span><b>{headerInspect.cameraHint}</b></div>
+                  {/if}
+                  {#if headerInspect.softwareHint}
+                    <div class="msg-info-row"><span>ПО</span><b>{headerInspect.softwareHint}</b></div>
+                  {/if}
+                  {#if headerInspect.dateHint}
+                    <div class="msg-info-row"><span>Дата съёмки</span><b>{headerInspect.dateHint}</b></div>
+                  {/if}
+                {/if}
+              {/if}
             {/if}
 
             {#if info.techLoading}

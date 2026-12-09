@@ -33,6 +33,7 @@
   import { settings } from "../lib/settings.svelte";
   import { showToast } from "../lib/notify.svelte";
   import { formatMaskedPhone } from "../lib/phoneMask";
+  import { resolvePhoneRegion } from "../lib/phoneRegion";
   import { sanitizeDisplayLabel, stripZalgo } from "../lib/textSanitize";
   import { fallbackPeerTint } from "../lib/peerTint";
   import { getLookerHistory, formatLookerStatus } from "../lib/theLooker.svelte";
@@ -114,6 +115,11 @@
   let overlayOpened = false;
   let overlayReturn: HTMLElement | null = null;
   let phoneRevealed = $state(false);
+  $effect(() => {
+    if (settings.streamerMode) {
+      phoneRevealed = false;
+    }
+  });
   let membersOpen = $state(false);
   let members = $state.raw<GroupMemberRow[]>([]);
   let membersLoading = $state(false);
@@ -1163,12 +1169,20 @@
       {@const rawId = info.technical?.rawId ?? idPair.rawId}
       <dl class="card">
         {#if info.phone}
+          {@const phoneMasked = settings.streamerMode || (settings.hidePhoneMode !== "off" && !phoneRevealed)}
+          {@const phoneRegion = resolvePhoneRegion(info.phone, {
+            masked: phoneMasked,
+            streamerMode: settings.streamerMode,
+            assumeE164: true,
+          })}
           <div class="row">
             <span class="ico"><Icon name="phone" size={18} /></span>
             <div>
-              <dd>
-                {#if settings.hidePhoneMode === "off"}
-                  +{info.phone}
+              <dd class="phone-dd">
+                {#if settings.streamerMode}
+                  <span class="phone-masked-static">{formatMaskedPhone(info.phone, "hidden", false)}</span>
+                {:else if settings.hidePhoneMode === "off"}
+                  <span>+{info.phone}</span>
                 {:else}
                   <button
                     type="button"
@@ -1178,6 +1192,12 @@
                     aria-label={phoneRevealed ? "Скрыть номер телефона" : "Показать номер телефона"}
                     onclick={() => (phoneRevealed = !phoneRevealed)}
                   >{formatMaskedPhone(info.phone, settings.hidePhoneMode, phoneRevealed)}</button>
+                {/if}
+                {#if phoneRegion}
+                  <span
+                    class="phone-region-pill"
+                    title="Приблизительный регион по коду страны (E.164)"
+                  >{phoneRegion.flag} {phoneRegion.country} · ~{phoneRegion.callingCode}</span>
                 {/if}
               </dd>
               <dt>Телефон</dt>
@@ -1364,11 +1384,27 @@
         </button>
         {#if technicalOpen}
           {@const json = technicalJson(info, info.technical)}
+          {@const idPairSummary = extractPeerIdPair(info.id, info.kind)}
+          {@const summaryText = [
+            `Имя: ${info.title}`,
+            `Тип: ${info.technical.peerType}`,
+            `ID: ${info.technical.rawId ?? idPairSummary.rawId}`,
+            idPairSummary.botApiId ? `Bot API ID: ${idPairSummary.botApiId}` : "",
+            info.username ? `Username: @${info.username}` : "",
+            info.members ? `Участников: ${info.members}${info.online ? ` (онлайн: ${info.online})` : ""}` : "",
+            info.technical.flags.length > 0 ? `Флаги: ${info.technical.flags.join(", ")}` : "",
+            !isGroupLike ? (() => { const est = estimateAccountRegistration(info.id); return est ? `Оценка регистрации по ID: ${est}` : ""; })() : "",
+          ].filter(Boolean).join("\n")}
           <div class="members-body">
             <pre class="technical-json">{json}</pre>
-            <button type="button" class="link" onclick={() => void copyInfoValue(json, "technical")}>
-              {copiedField === "technical" ? "Скопировано" : "Копировать JSON"}
-            </button>
+            <div class="tech-copy-row">
+              <button type="button" class="link" onclick={() => void copyInfoValue(summaryText, "inspector")}>
+                {copiedField === "inspector" ? "Сводка скопирована" : "Копировать сводку"}
+              </button>
+              <button type="button" class="link" onclick={() => void copyInfoValue(json, "technical")}>
+                {copiedField === "technical" ? "Скопировано" : "Копировать JSON"}
+              </button>
+            </div>
           </div>
         {/if}
       </div>
@@ -2096,6 +2132,35 @@
 
   .row > div {
     min-width: 0;
+  }
+
+  .phone-dd {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .phone-region-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--contour-edge);
+    background: var(--field-bg);
+    color: var(--text-dim);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+
+  .tech-copy-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
   }
 
   .technical-json {
