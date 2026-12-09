@@ -38,6 +38,36 @@ function escapeMarkupText(raw: string): string {
   return raw.replace(/([\\*_~`[\]|>])/g, "\\$1");
 }
 
+export function extractGithubTargetHint(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const urlMatch = trimmed.match(
+    /https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\/[A-Za-z0-9._-]{1,100})?)/i,
+  );
+  if (urlMatch) {
+    return urlMatch[1].replace(/\.git$/i, "").replace(/\/+$/, "");
+  }
+  const slugMatch = trimmed.match(
+    /(?:^|\s)@?([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,100})(?=$|[\s.,!?;:)])/,
+  );
+  if (slugMatch) {
+    return slugMatch[1].replace(/\.git$/i, "");
+  }
+  if (/^@?[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(trimmed)) {
+    return trimmed.replace(/^@/, "");
+  }
+  return null;
+}
+
+export function extractWikiQueryHint(raw: string): string {
+  return raw
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+}
+
 export function formatWikiInsertText(res: WikiLookupResult): string {
   const title = escapeMarkupText(res.title);
   const desc = res.description ? escapeMarkupText(res.description) : "";

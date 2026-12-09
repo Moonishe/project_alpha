@@ -180,6 +180,8 @@
   import { rewriteBetterPreviewLinks } from "../lib/betterPreviews";
   import { startAudioFadeIn } from "../lib/audioCrossfade";
   import {
+    extractGithubTargetHint,
+    extractWikiQueryHint,
     formatGithubInsertText,
     formatWikiInsertText,
     parseComposerLookupCommand,
@@ -1034,6 +1036,9 @@
   let cancelAudioFade: (() => void) | null = null;
   let skipBetterPreviewDraft = $state<string | null>(null);
   type LookupCardState = {
+    kind: "wiki" | "github";
+    query: string;
+    lang: string;
     loading: boolean;
     source: "Wikipedia" | "GitHub";
     error: string;
@@ -1041,6 +1046,7 @@
     github: GithubLookupResult | null;
   };
   let lookupCard = $state<LookupCardState | null>(null);
+  let lookupInputEl = $state<HTMLInputElement | null>(null);
   let lookupSeq = 0;
 
   const betterPreviewMatch = $derived.by(() => {
@@ -1049,23 +1055,103 @@
     return res.rewrites.length > 0 ? res : null;
   });
 
+  function openLookupPrompt(kind: "wiki" | "github", prefill = "", autoRun = false) {
+    const query = prefill.trim();
+    const lang = lookupCard?.lang || "ru";
+    lookupSeq += 1;
+    lookupCard = {
+      kind,
+      query,
+      lang,
+      loading: false,
+      source: kind === "wiki" ? "Wikipedia" : "GitHub",
+      error: "",
+      wiki: null,
+      github: null,
+    };
+    if (autoRun && query) {
+      void runComposerLookup(
+        kind === "wiki" ? { kind: "wiki", query, lang } : { kind: "github", target: query },
+      );
+      return;
+    }
+    void tick().then(() => {
+      lookupInputEl?.focus();
+      lookupInputEl?.select();
+    });
+  }
+
+  function submitLookupPrompt(event?: Event) {
+    event?.preventDefault();
+    if (!lookupCard || lookupCard.loading) return;
+    const query = lookupCard.query.trim();
+    if (!query) {
+      lookupCard = {
+        ...lookupCard,
+        error:
+          lookupCard.kind === "wiki"
+            ? "Введите запрос для поиска в Wikipedia"
+            : "Введите логин GitHub или owner/repo",
+      };
+      lookupInputEl?.focus();
+      return;
+    }
+    void runComposerLookup(
+      lookupCard.kind === "wiki"
+        ? { kind: "wiki", query, lang: lookupCard.lang }
+        : { kind: "github", target: query },
+    );
+  }
+
   async function runComposerLookup(cmd: ComposerLookupCommand) {
     const seq = ++lookupSeq;
     const source = cmd.kind === "wiki" ? "Wikipedia" : "GitHub";
-    lookupCard = { loading: true, source, error: "", wiki: null, github: null };
+    const query = cmd.kind === "wiki" ? cmd.query : cmd.target;
+    const lang = cmd.kind === "wiki" ? (cmd.lang ?? lookupCard?.lang ?? "ru") : (lookupCard?.lang ?? "ru");
+    lookupCard = {
+      kind: cmd.kind,
+      query,
+      lang,
+      loading: true,
+      source,
+      error: "",
+      wiki: null,
+      github: null,
+    };
     try {
       if (cmd.kind === "wiki") {
-        const wiki = await api.lookupWikiSummary(cmd.query, cmd.lang ?? null);
+        const wiki = await api.lookupWikiSummary(cmd.query, cmd.lang ?? lang);
         if (destroyed || seq !== lookupSeq) return;
-        lookupCard = { loading: false, source, error: "", wiki, github: null };
+        lookupCard = {
+          kind: "wiki",
+          query,
+          lang: wiki.lang || lang,
+          loading: false,
+          source,
+          error: "",
+          wiki,
+          github: null,
+        };
       } else {
         const github = await api.lookupGithubInfo(cmd.target);
         if (destroyed || seq !== lookupSeq) return;
-        lookupCard = { loading: false, source, error: "", wiki: null, github };
+        lookupCard = {
+          kind: "github",
+          query,
+          lang,
+          loading: false,
+          source,
+          error: "",
+          wiki: null,
+          github,
+        };
       }
     } catch (err) {
       if (destroyed || seq !== lookupSeq) return;
       lookupCard = {
+        kind: cmd.kind,
+        query,
+        lang,
         loading: false,
         source,
         error: describeError(err),
@@ -5205,6 +5291,32 @@
       pushGroup(pluginGroup);
     }
 
+    if (item.text && !item.parts.some((p) => p.exportProtected)) {
+      const selectedStr = (window.getSelection?.()?.toString() ?? "").trim();
+      const candidateText = selectedStr || maskItemSpoilers(item);
+      const wikiHint = extractWikiQueryHint(candidateText);
+      const ghHint = extractGithubTargetHint(candidateText);
+      pushGroup([
+        {
+          label: "Команды (Wiki / GitHub)",
+          icon: "search",
+          action: () => {},
+          submenu: [
+            {
+              label: wikiHint ? "Найти в Wikipedia" : "Поиск в Wikipedia…",
+              icon: "search",
+              action: () => openLookupPrompt("wiki", wikiHint, Boolean(wikiHint)),
+            },
+            {
+              label: ghHint ? `GitHub: ${ghHint}` : "Проверить на GitHub…",
+              icon: "code",
+              action: () => openLookupPrompt("github", ghHint ?? "", Boolean(ghHint)),
+            },
+          ],
+        },
+      ]);
+    }
+
     const target = item.parts.find((part) => part.reactions.length > 0) ?? first;
     const quick = quickReactions();
     const canEditMsg =
@@ -7476,6 +7588,32 @@
           }
         },
       },
+      {
+        label: "Команды (Wiki / GitHub)",
+        separator: true,
+        icon: "search",
+        action: () => {},
+        submenu: [
+          {
+            label: hasSel ? "Найти выделенное в Wikipedia" : "Поиск в Wikipedia…",
+            icon: "search",
+            action: () => {
+              const raw = hasSel ? source.slice(selStart, selEnd) : source;
+              const hint = extractWikiQueryHint(raw);
+              openLookupPrompt("wiki", hint, hasSel && Boolean(hint));
+            },
+          },
+          {
+            label: hasSel ? "Проверить выделенное на GitHub" : "Проверить на GitHub…",
+            icon: "code",
+            action: () => {
+              const raw = hasSel ? source.slice(selStart, selEnd) : source;
+              const hint = extractGithubTargetHint(raw) ?? (hasSel ? raw.trim() : "");
+              openLookupPrompt("github", hint, Boolean(hint));
+            },
+          },
+        ],
+      },
     ];
     openMenu(event, items, null, menuOwner);
   }
@@ -9655,18 +9793,75 @@
       </div>
     {/if}
     {#if lookupCard}
-      <div class="lookup-card glass-surface" role="status">
-        <div class="lookup-head">
-          <span class="lookup-badge">{lookupCard.source}</span>
-          {#if lookupCard.loading}
-            <span class="lookup-title">Поиск через {lookupCard.source}…</span>
-          {:else if lookupCard.error}
-            <span class="lookup-err">{lookupCard.error}</span>
-          {:else if lookupCard.wiki}
-            <span class="lookup-title">{lookupCard.wiki.title}</span>
-          {:else if lookupCard.github}
-            <span class="lookup-title">{lookupCard.github.title}</span>
+      <div class="lookup-card glass-surface" role="region" aria-label="Быстрый поиск Wikipedia и GitHub">
+        <form class="lookup-prompt" onsubmit={submitLookupPrompt}>
+          <div class="lookup-tabs" role="tablist" aria-label="Источник поиска">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={lookupCard.kind === "wiki"}
+              class="lookup-tab"
+              class:active={lookupCard.kind === "wiki"}
+              onclick={() => {
+                if (!lookupCard || lookupCard.kind === "wiki") return;
+                lookupCard = { ...lookupCard, kind: "wiki", source: "Wikipedia", error: "", wiki: null, github: null };
+                void tick().then(() => lookupInputEl?.focus());
+              }}
+            >Wikipedia</button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={lookupCard.kind === "github"}
+              class="lookup-tab"
+              class:active={lookupCard.kind === "github"}
+              onclick={() => {
+                if (!lookupCard || lookupCard.kind === "github") return;
+                lookupCard = { ...lookupCard, kind: "github", source: "GitHub", error: "", wiki: null, github: null };
+                void tick().then(() => lookupInputEl?.focus());
+              }}
+            >GitHub</button>
+          </div>
+          {#if lookupCard.kind === "wiki"}
+            <select
+              class="lookup-lang"
+              aria-label="Язык Wikipedia"
+              value={lookupCard.lang}
+              onchange={(e) => {
+                if (!lookupCard) return;
+                lookupCard = { ...lookupCard, lang: e.currentTarget.value };
+              }}
+            >
+              <option value="ru">RU</option>
+              <option value="en">EN</option>
+              <option value="el">EL</option>
+              <option value="uk">UK</option>
+              <option value="de">DE</option>
+            </select>
           {/if}
+          <input
+            bind:this={lookupInputEl}
+            type="text"
+            class="lookup-input"
+            value={lookupCard.query}
+            disabled={lookupCard.loading}
+            placeholder={lookupCard.kind === "wiki" ? "Запрос в Wikipedia…" : "Логин или owner/repo…"}
+            oninput={(e) => {
+              if (!lookupCard) return;
+              lookupCard = { ...lookupCard, query: e.currentTarget.value, error: "" };
+            }}
+            onkeydown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                lookupSeq += 1;
+                lookupCard = null;
+                void tick().then(() => input?.focus());
+              }
+            }}
+          />
+          <button type="submit" class="lookup-btn primary" disabled={lookupCard.loading}>
+            {lookupCard.loading ? "…" : "Найти"}
+          </button>
           <button
             type="button"
             class="lookup-close"
@@ -9674,10 +9869,19 @@
             onclick={() => {
               lookupSeq += 1;
               lookupCard = null;
+              void tick().then(() => input?.focus());
             }}
           ><Icon name="close" size={14} /></button>
-        </div>
-        {#if !lookupCard.loading && !lookupCard.error}
+        </form>
+        {#if lookupCard.loading}
+          <div class="lookup-sub">Поиск через {lookupCard.source}…</div>
+        {:else if lookupCard.error}
+          <div class="lookup-err" role="alert">{lookupCard.error}</div>
+        {:else if lookupCard.wiki || lookupCard.github}
+          <div class="lookup-head">
+            <span class="lookup-badge">{lookupCard.source}</span>
+            <span class="lookup-title">{lookupCard.wiki ? lookupCard.wiki.title : lookupCard.github!.title}</span>
+          </div>
           {#if lookupCard.wiki}
             {#if lookupCard.wiki.description}
               <div class="lookup-sub">{lookupCard.wiki.description}</div>
@@ -9911,6 +10115,30 @@
               action: () => void send({ scheduleDate: Math.floor(Date.now() / 1000) + 364 * 86400 }),
             });
           }
+          sendItems.push({
+            label: "Команды (Wiki / GitHub)",
+            separator: true,
+            icon: "search",
+            action: () => {},
+            submenu: [
+              {
+                label: "Поиск в Wikipedia…",
+                icon: "search",
+                action: () => {
+                  const hint = extractWikiQueryHint(draft);
+                  openLookupPrompt("wiki", hint, Boolean(hint));
+                },
+              },
+              {
+                label: "Проверить на GitHub…",
+                icon: "code",
+                action: () => {
+                  const hint = extractGithubTargetHint(draft) ?? "";
+                  openLookupPrompt("github", hint, Boolean(hint));
+                },
+              },
+            ],
+          });
           openMenu(event, sendItems, null, menuOwner);
         }}
         aria-label={sendMode ? "Отправить" : "Записать голосовое"}
@@ -13635,12 +13863,80 @@
   .lookup-card {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 7px;
     padding: 10px 12px;
     border-radius: 18px;
     color: var(--text);
     max-width: min(820px, 100%);
     animation: chat-surface-in calc(var(--dur-reveal, 160ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  .lookup-prompt {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .lookup-tabs {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 999px;
+    background: var(--field-bg);
+    border: 1px solid var(--contour-edge);
+    flex: none;
+  }
+
+  .lookup-tab {
+    padding: 3px 9px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .lookup-tab.active {
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
+    color: var(--accent);
+  }
+
+  .lookup-lang {
+    padding: 4px 6px;
+    border-radius: 10px;
+    border: 1px solid var(--contour-edge);
+    background: var(--field-bg);
+    color: var(--text);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    cursor: pointer;
+    flex: none;
+  }
+
+  .lookup-lang option {
+    background: var(--bg-raised);
+    color: var(--text);
+  }
+
+  .lookup-input {
+    flex: 1 1 160px;
+    min-width: 0;
+    padding: 5px 10px;
+    border-radius: 11px;
+    border: 1px solid var(--contour-edge);
+    background: var(--field-bg);
+    color: var(--text);
+    font: inherit;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .lookup-input:focus {
+    outline: none;
+    border-color: var(--accent);
   }
 
   .lookup-head {

@@ -14,6 +14,8 @@ import {
   toggleIgnoreOwedPeer,
 } from "../owedTracker";
 import {
+  extractGithubTargetHint,
+  extractWikiQueryHint,
   formatGithubInsertText,
   formatWikiInsertText,
   parseComposerLookupCommand,
@@ -307,6 +309,14 @@ describe("quickLookup explicit command parser & formatters", () => {
       target: "Moonishe/project_alpha",
     });
     expect(parseComposerLookupCommand("обычное сообщение")).toBeNull();
+
+    // RMB context menu auto-extraction helpers (no dot-prefix required)
+    expect(extractGithubTargetHint("Смотри https://github.com/Moonishe/project_alpha.git")).toBe(
+      "Moonishe/project_alpha",
+    );
+    expect(extractGithubTargetHint("репо Moonishe/Ellada огонь")).toBe("Moonishe/Ellada");
+    expect(extractGithubTargetHint("@Moonishe")).toBe("Moonishe");
+    expect(extractWikiQueryHint("Эллада\nhttps://example.com  Афины")).toBe("Эллада Афины");
 
     const wikiTxt = formatWikiInsertText({
       title: "Эллада *test*",
