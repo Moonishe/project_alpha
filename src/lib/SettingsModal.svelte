@@ -5878,8 +5878,8 @@
                 </div>
                 <div class="pref-row compact">
                   <span class="pref-copy">
-                    <span class="pref-title">Быстрые команды в чате</span>
-                    <span class="pref-note"><code>.wiki [lang:]запрос</code> (Википедия) и <code>.gh user[/repo]</code> (GitHub) — запросы идут через ваш прокси только по отправке</span>
+                    <span class="pref-title">Быстрые команды (ПКМ и чат)</span>
+                    <span class="pref-note">ПКМ по полю ввода, кнопке отправки или сообщению → «Команды (Wiki / GitHub)», либо текстом <code>.wiki</code> / <code>.gh</code> — запросы идут через ваш прокси</span>
                   </span>
                 </div>
               </div>
