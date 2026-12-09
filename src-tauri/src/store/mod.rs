@@ -283,7 +283,7 @@ fn sync_parent(_path: &Path) -> rusqlite::Result<()> {
 /// Session/auth state plus every durable local-only capability. Live messages
 /// are refetchable, but deleted/preserved rows are not; dialogs are retained
 /// because older schemas carry removed/ghost/local-pin state only in that row.
-const SALVAGE_QUERIES: [(&str, &str); 19] = [
+const SALVAGE_QUERIES: [(&str, &str); 20] = [
     ("dc_home", "SELECT * FROM dc_home"),
     ("dc_option", "SELECT * FROM dc_option"),
     ("peer_info", "SELECT * FROM peer_info"),
@@ -299,6 +299,7 @@ const SALVAGE_QUERIES: [(&str, &str); 19] = [
         "SELECT * FROM messages WHERE peer_id IN (SELECT d.peer_id FROM dialogs AS d WHERE d.removed = 1) AND deleted = 0 AND media_path IS NULL",
     ),
     ("edited_message", "SELECT * FROM edited_message"),
+    ("message_tombstones", "SELECT * FROM message_tombstones"),
     ("read_receipts", "SELECT * FROM read_receipts"),
     ("last_seen", "SELECT * FROM last_seen"),
     ("ghost_exceptions", "SELECT * FROM ghost_exceptions"),

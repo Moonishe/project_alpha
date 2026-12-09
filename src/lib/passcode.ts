@@ -451,7 +451,7 @@ export async function setPasscodeAutoLock(minutes: AutoLockMinutes): Promise<Pas
     });
   }
   const stored = readStored();
-  if (!stored) return { enabled: false, hasPanicCode: false, autoLockMinutes: 0 };
+  if (!stored) return getPasscodeState();
   stored.autoLockMinutes = norm;
   try {
     if (typeof localStorage !== "undefined") {
@@ -501,7 +501,7 @@ export async function clearPanicCode(): Promise<PasscodeState> {
     });
   }
   const stored = readStored();
-  if (!stored) return { enabled: false, hasPanicCode: false, autoLockMinutes: 0 };
+  if (!stored) return getPasscodeState();
   stored.panicSaltHex = null;
   stored.panicHashHex = null;
   try {

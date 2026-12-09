@@ -252,7 +252,7 @@
       const target = e.target instanceof HTMLElement ? e.target : null;
       if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
         if (e.ctrlKey || e.metaKey || e.altKey) return;
-        if (target?.closest("button, a, input, textarea, select")) return;
+        if (target?.closest("button, a, input, textarea, select, video")) return;
         e.preventDefault();
         if (e.key === "ArrowRight") goNext();
         else goPrev();

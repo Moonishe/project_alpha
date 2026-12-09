@@ -506,16 +506,39 @@ pub(crate) async fn clear_history_with_outbox(
         min_date: None,
         max_date: None,
     };
+    let any_cleared_batch = std::sync::atomic::AtomicBool::new(false);
+    let clear_rpc_rejected = std::sync::atomic::AtomicBool::new(false);
     // Large chats are cleared in steps; only a terminal offset confirms that
     // the server-side wipe is complete.
-    if let Err(err) = clear_history_until_done(|| async {
-        let tl::enums::messages::AffectedHistory::History(done) =
-            handles.client.invoke(&request).await?;
-        Ok(done.offset)
+    if let Err(err) = clear_history_until_done(|| {
+        let client = &handles.client;
+        let req = &request;
+        let any_ref = &any_cleared_batch;
+        let rpc_ref = &clear_rpc_rejected;
+        async move {
+            match client.invoke(req).await {
+                Ok(tl::enums::messages::AffectedHistory::History(done)) => {
+                    any_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Ok(done.offset)
+                }
+                Err(inv_err) => {
+                    rpc_ref.store(
+                        matches!(inv_err, grammers_client::InvocationError::Rpc(_)),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    Err(inv_err.into())
+                }
+            }
+        }
     })
     .await
     {
-        if queue.is_some() {
+        // Only clear the durable purge marker when no remote batch ran AND Telegram
+        // explicitly rejected the first RPC (not on partial progress or transport ambiguity).
+        if queue.is_some()
+            && !any_cleared_batch.load(std::sync::atomic::Ordering::Relaxed)
+            && clear_rpc_rejected.load(std::sync::atomic::Ordering::Relaxed)
+        {
             if let Err(clear_err) = crate::outbox::clear_peer_purge_pending(&handles.db, peer_id) {
                 tracing::warn!(peer_id, "failed to clear peer purge marker: {}", clear_err.message);
             }
@@ -650,15 +673,17 @@ pub(crate) async fn delete_chat_with_outbox(
     let (remote_result, preserve_pending_on_err): (Result<(), UiError>, bool) = if revoke_user {
         delete_user_dialog_for_everyone(&handles.client, (&peer).into()).await
     } else {
-        let res = match handles.client.delete_dialog(peer).await {
-            Ok(()) => Ok(()),
+        match handles.client.delete_dialog(peer).await {
+            Ok(()) => (Ok(()), false),
             Err(err) if is_already_left_dialog_error(peer.id.kind(), &err) => {
                 tracing::info!(peer_id, "delete_dialog treated as already left: {err}");
-                Ok(())
+                (Ok(()), false)
             }
-            Err(err) => Err(err.into()),
-        };
-        (res, false)
+            Err(err) => {
+                let ambiguous = !matches!(err, grammers_client::InvocationError::Rpc(_));
+                (Err(err.into()), ambiguous)
+            }
+        }
     };
     if let Err(err) = remote_result {
         if queue.is_some() && !preserve_pending_on_err {

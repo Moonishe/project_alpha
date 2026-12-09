@@ -493,7 +493,7 @@ pub fn finalize_removed_positions(
         // list. Zeroing unread here (not at the provisional mark) keeps an
         // interrupted resync from silencing chats the server still returns.
         tx.execute(
-            "UPDATE dialogs SET position = ?2, archived = 1, unread = 0,
+            "UPDATE dialogs SET position = ?2, archived = 1, unread = 0, unread_mark = 0,
                 unread_reactions = 0, pinned = 0, local_pin_order = 0 WHERE position = ?1",
             params![*old, live_count as i64 + offset as i64],
         )?;
@@ -950,7 +950,7 @@ pub fn reconcile_dialog_generation_with_revs(
     if preserve_removed {
         // Only chats missing from the COMPLETE server list become kept-removed.
         tx.execute(
-            "UPDATE dialogs SET removed = 1, archived = 1, unread = 0,
+            "UPDATE dialogs SET removed = 1, archived = 1, unread = 0, unread_mark = 0,
                 unread_reactions = 0, ghost_read = 0, pinned = 0, server_pinned = 0,
                 server_pin_order = 0, local_pin_order = 0
              WHERE removed = 0 AND peer_id NOT IN (SELECT peer_id FROM _seen_dialogs)",

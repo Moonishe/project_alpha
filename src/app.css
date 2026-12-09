@@ -2187,6 +2187,12 @@ button.pref-row:active:not(:disabled),
   .sheet-close-btn {
     transition: none;
   }
+  .os-range::-webkit-slider-thumb {
+    transition: none;
+  }
+  .os-range::-moz-range-thumb {
+    transition: none;
+  }
 }
 
 [data-scrolling="1"] *,

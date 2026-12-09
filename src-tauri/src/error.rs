@@ -70,7 +70,14 @@ impl From<SignInError> for UiError {
 
 impl From<rusqlite::Error> for UiError {
     fn from(err: rusqlite::Error) -> Self {
-        Self::new("STORAGE", err.to_string())
+        let msg = match &err {
+            rusqlite::Error::InvalidPath(_) => {
+                tracing::warn!("sqlite invalid path error: {err}");
+                "Некорректный путь к локальному хранилищу".to_owned()
+            }
+            _ => err.to_string(),
+        };
+        Self::new("STORAGE", msg)
     }
 }
 

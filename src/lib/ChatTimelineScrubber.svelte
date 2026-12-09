@@ -98,6 +98,13 @@
     }
   }
 
+  $effect(() => {
+    if (items.length === 0 && (dragging || dragPointerId !== null)) {
+      dragging = false;
+      dragPointerId = null;
+    }
+  });
+
   function handleKeydown(event: KeyboardEvent) {
     if (items.length === 0) return;
     let idx = activeIdx;

@@ -204,7 +204,11 @@ class UpdaterController {
 
   private async flushAllDrafts(): Promise<void> {
     const tasks = [...this.draftFlushers].map((fn) => Promise.resolve().then(() => fn()));
-    await Promise.all(tasks);
+    // Wait for every flusher to settle before releasing editing/recording barriers
+    // so a failing flusher cannot allow new edits to race other in-flight writes.
+    const results = await Promise.allSettled(tasks);
+    const rejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+    if (rejected) throw rejected.reason;
   }
 
   private waitForRecordingIdle(): Promise<void> {

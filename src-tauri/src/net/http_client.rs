@@ -185,9 +185,13 @@ async fn client_for_url_inner(
             .map_err(|e| UiError::new("PROXY_INVALID", e.to_string()))?;
         builder = builder.proxy(proxy);
     } else if let Some((host, addrs)) = pin {
-        builder = builder.resolve_to_addrs(host, addrs);
+        // Explicit `.no_proxy()` prevents ambient system/env proxies from
+        // overriding `resolve_to_addrs` SSRF pinning.
+        builder = builder.no_proxy().resolve_to_addrs(host, addrs);
     } else if let Some((ref host, addr)) = resolved_override {
-        builder = builder.resolve(host, addr);
+        builder = builder.no_proxy().resolve(host, addr);
+    } else {
+        builder = builder.no_proxy();
     }
 
     let client = builder

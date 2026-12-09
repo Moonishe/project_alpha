@@ -59,7 +59,14 @@ pub enum LoadedKeys {
 /// built-in Telegram Desktop ones.
 pub fn load_keys_status(dir: &Path) -> LoadedKeys {
     const MAX_CONFIG_BYTES: u64 = 64 * 1024;
-    let file = match fs::File::open(path(dir)) {
+    let cfg_path = path(dir);
+    if let Ok(meta) = fs::symlink_metadata(&cfg_path) {
+        if meta.file_type().is_symlink() && fs::metadata(&cfg_path).is_err() {
+            tracing::warn!("config.json is a dangling symlink; refusing built-in key fallback");
+            return LoadedKeys::Corrupt;
+        }
+    }
+    let file = match fs::File::open(&cfg_path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return LoadedKeys::Missing,
         Err(err) => {
@@ -158,7 +165,10 @@ pub fn default_keys() -> ApiKeys {
 pub fn write_private_json(path: &Path, raw: &[u8]) -> io::Result<()> {
     use std::io::Write;
 
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     fs::create_dir_all(parent)?;
     restrict_dir_to_owner(parent)?;
 

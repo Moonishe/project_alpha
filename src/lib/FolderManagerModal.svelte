@@ -265,17 +265,20 @@
 
   async function commitFolderOrder(nextOrder: number[]) {
     if (busy) return;
+    const opSlot = slot;
     const prevOrder = orderIds;
     orderIds = nextOrder;
-    saveFolderOrder(slot, nextOrder);
+    saveFolderOrder(opSlot, nextOrder);
     busy = true;
     errorText = "";
     try {
-      const next = await api.reorderFolders(selfId, nextOrder, slot);
+      const next = await api.reorderFolders(selfId, nextOrder, opSlot);
+      if (slot !== opSlot) return;
       onupdated(next);
     } catch (err) {
+      if (slot !== opSlot) return;
       orderIds = prevOrder;
-      saveFolderOrder(slot, prevOrder);
+      saveFolderOrder(opSlot, prevOrder);
       errorText = describeError(err);
     } finally {
       busy = false;

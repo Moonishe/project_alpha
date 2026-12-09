@@ -353,6 +353,7 @@
     secBusy = true;
     secError = "";
     secNotice = "";
+    const reqVersion = secVersion;
     try {
       const next = await api.securitySetHiddenConfig({
         hiddenSlots: hiddenDraft,
@@ -361,10 +362,11 @@
         hideNotifications: hideNotificationsDraft,
         hideSettingsWhenMasked: hideSettingsDraft,
       });
+      if (reqVersion !== secVersion) return;
       commitSecurityStatus(next, undefined, true);
       secNotice = "Настройки скрытых аккаунтов сохранены";
     } catch (err) {
-      secError = describeError(err);
+      if (reqVersion === secVersion) secError = describeError(err);
     } finally {
       secBusy = false;
     }
