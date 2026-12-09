@@ -443,10 +443,12 @@
   .floating-round:not(.playing) .controls,
   .floating-round.has-error .controls {
     opacity: 1;
-    pointer-events: auto;
+    /* Keep the backdrop pass-through so dragging the floating round video still works on hover. */
+    pointer-events: none;
   }
 
   .ctrl-btn {
+    pointer-events: auto;
     width: 34px;
     height: 34px;
     padding: 0;

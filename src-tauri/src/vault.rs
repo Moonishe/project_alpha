@@ -1070,14 +1070,16 @@ impl AppPasscodeStore {
         }
 
         if pin_ok || panic_ok {
-            // Panic PIN MUST explicitly revoke any prior unlocked state so protected
+            // Panic PIN MUST take precedence if legacy verifiers ever collide,
+            // and explicitly revoke any prior unlocked state so protected
             // passcode mutations (`set`, `clear`, `clear_panic`) stay locked.
-            rt.unlocked = pin_ok;
+            let effective_ok = pin_ok && !panic_ok;
+            rt.unlocked = effective_ok;
             rt.clear_failures();
             file.failed_attempts = 0;
             file.cooldown_until_unix = 0;
             // Transparently upgrade legacy unpeppered v1 verifiers to OS-sealed v2 on match.
-            if pin_ok && file.pin_pepper.is_none() {
+            if effective_ok && file.pin_pepper.is_none() {
                 let new_salt_hex = random_salt_hex();
                 if let Ok(new_salt) = hex::decode(&new_salt_hex) {
                     if let Ok((new_hash, new_pepper)) = hash_pin_with_sealed_pepper(
@@ -1107,7 +1109,7 @@ impl AppPasscodeStore {
             }
             let _ = self.save_locked(&file);
             return AppPasscodeVerifyResult {
-                outcome: if pin_ok { "ok" } else { "panic" }.to_owned(),
+                outcome: if effective_ok { "ok" } else { "panic" }.to_owned(),
                 failed_attempts: 0,
                 cooldown_remaining_sec: 0,
             };

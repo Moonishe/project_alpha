@@ -418,7 +418,10 @@ pub async fn picker_media_thumb(
     };
     let dir = tg.cache_dir_for(&handles.slot).join("picker");
     let mut final_path = dir.join(format!("{id}.{}", initial_thumb.ext));
-    if tokio::fs::symlink_metadata(&final_path).await.is_err() {
+    let cached_valid = tokio::fs::symlink_metadata(&final_path)
+        .await
+        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() > 0);
+    if !cached_valid {
         let _ = tokio::fs::create_dir_all(&dir).await;
         let source = cached.source.clone();
         let client = handles.client.clone();

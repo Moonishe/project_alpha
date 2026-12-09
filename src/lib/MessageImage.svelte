@@ -140,6 +140,7 @@
       loopSrc = null;
       failed = false;
       assetRetryCount = 0;
+      asked = false;
     } else if (!hadMediaPath && hasPath) {
       failed = false;
     }
@@ -233,6 +234,10 @@
           },
           () => {
             pending = false;
+            if (hasLoopSlot) {
+              hasLoopSlot = false;
+              releaseLoopSlot(loopToken);
+            }
           },
         );
       } else if (stkKey) {
@@ -243,6 +248,10 @@
           },
           () => {
             pending = false;
+            if (hasLoopSlot) {
+              hasLoopSlot = false;
+              releaseLoopSlot(loopToken);
+            }
           },
         );
       } else {
@@ -256,6 +265,10 @@
           },
           () => {
             pending = false;
+            if (hasLoopSlot) {
+              hasLoopSlot = false;
+              releaseLoopSlot(loopToken);
+            }
           },
         );
       }

@@ -75,7 +75,9 @@
   let topicSeq = 0;
   let forumDestination = $state.raw<{ dialog: Dialog; topics: ForumTopic[]; next: ForumCursor | null; loading: boolean; error: string } | null>(null);
 
-  const signedInAccounts = $derived(accounts.filter((a) => Boolean(a.slot) && a.userId > 0));
+  const signedInAccounts = $derived(
+    activeSlot ? accounts.filter((a) => Boolean(a.slot) && a.userId > 0) : [],
+  );
   const isCrossAccount = $derived(Boolean(activeSlot && selectedSlot && selectedSlot !== activeSlot));
   const activeDialogs = $derived(isCrossAccount ? (foreignDialogs ?? []) : dialogs);
 

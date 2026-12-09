@@ -1002,7 +1002,9 @@ function createPluginEngine() {
       }
       payload = JSON.stringify({ ...parsed, plugins: sanitized });
     }
+    const expectedGen = syncGen;
     const snap = await api.pluginsImportBackup(payload);
+    if (syncGen !== expectedGen) return;
     pushLog("info", "core", `Импортирован бэкап плагинов (${snap.plugins.length})`);
     await applySnapshot(snap);
   }

@@ -855,10 +855,12 @@ fn migrate_from_roots_with_marker(
         }
     }
     // #008: If legacy `accounts/` had no actual session DBs (e.g. only stray aux files)
-    // and destination has neither a flat DB nor any session slot, still import legacy flat DB!
+    // and destination has neither a flat DB (new or legacy filename) nor any session slot,
+    // still import legacy flat DB!
     if !src_has_session_slots {
         let dst_flat_db = dst_data.join(TARGET_DB);
-        if !dst_flat_db.exists() && !has_dst_accounts {
+        let dst_has_flat_db = dst_flat_db.exists() || migration_db(&[dst_data])?.is_some();
+        if !dst_has_flat_db && !has_dst_accounts {
             if let Some(flat_src) = migration_db(&[src_data])? {
                 if let Ok(entries) = fs::read_dir(&dst_accounts) {
                     for entry in entries.flatten() {

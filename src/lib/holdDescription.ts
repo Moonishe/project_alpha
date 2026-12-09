@@ -724,9 +724,9 @@ export function holdDescriptionScope(
   }
 
   function onPointerDown(e: PointerEvent): void {
-    clearSwallow();
     if (current.disabled) return;
     if (activePointerId !== null) return;
+    clearSwallow();
     if (e.pointerType !== "touch" && e.button > 0) return;
     const target = findScopeTarget(e.target);
     if (!target) return;

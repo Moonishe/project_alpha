@@ -2390,12 +2390,62 @@
     }
   }
 
+  // Chat navigation back/forward stack (Mouse 4/5 & Alt+Left/Right, adapted from oxigram).
+  type NavEntry = { slot: string; peerId: number };
+  let navHistory: NavEntry[] = [];
+  let navCursor = -1;
+  let navigatingHistory = false;
+
+  function pushNavHistory(slot: string, peerId: number) {
+    if (navigatingHistory || !slot) return;
+    const current = navHistory[navCursor];
+    if (current && current.slot === slot && current.peerId === peerId) return;
+    navHistory = navHistory.slice(0, navCursor + 1);
+    navHistory.push({ slot, peerId });
+    if (navHistory.length > 64) {
+      navHistory = navHistory.slice(navHistory.length - 64);
+    }
+    navCursor = navHistory.length - 1;
+  }
+
+  function stepNavHistory(delta: -1 | 1): boolean {
+    if (appLocked || securityCurtain || !activeSlot) return false;
+    let nextIdx = navCursor + delta;
+    while (nextIdx >= 0 && nextIdx < navHistory.length) {
+      const entry = navHistory[nextIdx];
+      if (entry.slot === activeSlot && entry.peerId !== activeId) {
+        const target = dialogs.find((d) => d.id === entry.peerId);
+        if (target) {
+          navCursor = nextIdx;
+          navigatingHistory = true;
+          try {
+            open(target);
+          } finally {
+            navigatingHistory = false;
+          }
+          return true;
+        }
+      }
+      nextIdx += delta;
+    }
+    return false;
+  }
+
+  function onMouseHistoryNav(event: MouseEvent) {
+    if (event.button === 3) {
+      if (stepNavHistory(-1)) event.preventDefault();
+    } else if (event.button === 4) {
+      if (stepNavHistory(1)) event.preventDefault();
+    }
+  }
+
   function open(dialog: Dialog) {
     if (!dialogs.some((d) => d.id === dialog.id)) {
       dialogs = insertUnpinnedByDate(dialogs, dialog);
     }
     navGen++;
     activeId = dialog.id;
+    pushNavHistory(activeSlot, dialog.id);
     recordRecentChat(activeSlot, dialog.id);
     // Capture the account this chat belongs to: its unmount draft save must
     // land under THIS slot, not whatever account is active by then.
@@ -2441,6 +2491,8 @@
 
   /** Drops every account-owned overlay/job target along with the list. */
   function resetForAccountChange() {
+    navHistory = [];
+    navCursor = -1;
     recentUnreadMsgKeys.clear();
     navGen++;
     forumRefreshRetries = 0;
@@ -3663,7 +3715,7 @@
   start();
 </script>
 
-<svelte:window onkeydowncapture={onescape} bind:innerWidth={winW} />
+<svelte:window onkeydowncapture={onescape} onmouseup={onMouseHistoryNav} bind:innerWidth={winW} />
 
 <div
   class="layout"

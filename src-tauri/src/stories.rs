@@ -800,7 +800,12 @@ pub async fn story_media_path(
         }
     }
     if let Err(err) = tokio::fs::rename(&tmp_path, &final_path).await {
-        if final_path.is_file() {
+        // Use symlink_metadata (not is_file) so a symlink race at final_path
+        // is never accepted as valid cached media.
+        let valid_existing = tokio::fs::symlink_metadata(&final_path)
+            .await
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+        if valid_existing {
             let _ = tokio::fs::remove_file(&tmp_path).await;
         } else {
             let _ = tokio::fs::remove_file(&tmp_path).await;

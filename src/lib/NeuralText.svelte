@@ -191,7 +191,7 @@
   });
 
   onDestroy(() => {
-    cancelAnimationFrame(rafId);
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
     clearSettleTimer();
   });
 

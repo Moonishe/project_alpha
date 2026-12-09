@@ -70,9 +70,12 @@
     options = options.map((o, i) => (i === idx ? val : o));
   }
 
+  let submitting = $state(false);
+  const isBusy = $derived(busy || submitting);
+
   async function submitForm(event: Event) {
     event.preventDefault();
-    if (busy) return;
+    if (isBusy) return;
     const cleanQ = question.trim();
     const cleanOpts = options.map((o) => o.trim()).filter(Boolean);
     if (!cleanQ) {
@@ -97,6 +100,7 @@
     }
     error = "";
     try {
+      submitting = true;
       await onsubmit({
         question: cleanQ,
         options: cleanOpts,
@@ -107,13 +111,15 @@
       });
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
+    } finally {
+      submitting = false;
     }
   }
 </script>
 
 <svelte:window onkeydowncapture={onkeydown} />
 
-<div class="backdrop" onclick={() => { if (!busy) onclose(); }} role="presentation"></div>
+<div class="backdrop" onclick={() => { if (!isBusy) onclose(); }} role="presentation"></div>
 
 <div
   class="modal poll-modal glass-panel"
@@ -126,13 +132,13 @@
 >
   <header class="poll-head">
     <h2>Создать опрос</h2>
-    <button type="button" class="sheet-close-btn" disabled={busy} onclick={onclose} aria-label="Закрыть">
+    <button type="button" class="sheet-close-btn" disabled={isBusy} onclick={onclose} aria-label="Закрыть">
       <Icon name="close" size={16} />
     </button>
   </header>
 
   <form class="poll-form" onsubmit={submitForm}>
-    <fieldset class="poll-controls" disabled={busy}>
+    <fieldset class="poll-controls" disabled={isBusy}>
     <label class="poll-field">
       <span>Вопрос</span>
       <input

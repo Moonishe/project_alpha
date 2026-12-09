@@ -275,7 +275,10 @@
     try {
       await cleanerCancel(cancelSlot);
     } catch (err) {
-      if (!destroyed && runGen === purgeGen) errorText = describeError(err);
+      if (!destroyed && runGen === purgeGen) {
+        cancelling = false;
+        errorText = describeError(err);
+      }
     }
   }
 

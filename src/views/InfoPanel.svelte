@@ -430,6 +430,7 @@
   $effect(() => {
     const id = peerId;
     const currentSlot = slot;
+    void infoRetry;
     const enabled = settings.scamRegistryEnabled;
     scamMatch = null;
     if (!enabled) return;

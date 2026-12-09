@@ -1224,6 +1224,7 @@ fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
             v6.is_unspecified()
                 || v6.is_multicast()
                 || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (s[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
                 || (s[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
                 || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
                 || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // discard 100::/64
