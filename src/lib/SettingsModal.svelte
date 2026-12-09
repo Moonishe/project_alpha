@@ -6303,14 +6303,27 @@
                         { id: 0, label: "4×" },
                         { id: 1, label: "8×" },
                         { id: 2, label: "12×" },
-                      ] as opt (opt.id)}
+                      ] as opt, idx (opt.id)}
                         <button
                           type="button"
                           role="radio"
                           aria-checked={boostLevel === opt.id}
+                          tabindex={boostLevel === opt.id ? 0 : -1}
                           class:on={boostLevel === opt.id}
                           disabled={privacy === null}
                           onclick={() => onsetDownloadBoost?.(opt.id)}
+                          onkeydown={(e) => {
+                            let nextIdx = -1;
+                            if (e.key === "ArrowRight" || e.key === "ArrowDown") nextIdx = (idx + 1) % 3;
+                            else if (e.key === "ArrowLeft" || e.key === "ArrowUp") nextIdx = (idx + 2) % 3;
+                            else if (e.key === "Home") nextIdx = 0;
+                            else if (e.key === "End") nextIdx = 2;
+                            if (nextIdx === -1) return;
+                            e.preventDefault();
+                            onsetDownloadBoost?.(nextIdx);
+                            const btns = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('button[role="radio"]');
+                            btns?.[nextIdx]?.focus();
+                          }}
                         >{opt.label}</button>
                       {/each}
                     </div>
