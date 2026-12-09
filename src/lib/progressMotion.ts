@@ -121,8 +121,6 @@ export function progressMotion(node: HTMLElement, initial: ProgressMotionOptions
 
     if (next.state === "running" || next.state === "indeterminate") {
       sawActive = true;
-      completedForTransfer = false;
-      settledForTransfer = false;
       if (sheenActive) {
         clearTimer();
         sheenActive = false;
@@ -135,7 +133,6 @@ export function progressMotion(node: HTMLElement, initial: ProgressMotionOptions
       clearTimer();
       sheenActive = false;
       sawActive = false;
-      completedForTransfer = false;
       node.setAttribute("data-progress-sheen", "false");
       return;
     }
@@ -164,7 +161,12 @@ export function progressMotion(node: HTMLElement, initial: ProgressMotionOptions
       node.setAttribute("data-completion-seq", String(completionSeq));
       node.setAttribute("data-progress-sheen", "true");
       clearTimer();
-      watchdog = setTimeout(finishSheen, SHEEN_WATCHDOG_MS);
+      const rawScale =
+        typeof document !== "undefined"
+          ? parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--anim-speed-scale"))
+          : 1;
+      const speedScale = Number.isFinite(rawScale) && rawScale > 0 ? Math.min(4, rawScale) : 1;
+      watchdog = setTimeout(finishSheen, Math.round(SHEEN_WATCHDOG_MS * speedScale));
     }
   };
 

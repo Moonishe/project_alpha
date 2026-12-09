@@ -241,12 +241,7 @@
 
   function onHexBlur() {
     const norm = normalizeHex(hexDraft);
-    if (!norm) {
-      hexDraft = lastValidHex;
-      hexInvalid = false;
-      return;
-    }
-    hexDraft = norm;
+    hexDraft = norm ?? lastValidHex;
     hexInvalid = false;
     flushCommit();
   }
@@ -304,7 +299,7 @@
     cleanupDrag();
     flushCommit();
     open = false;
-    if (restoreFocus) {
+    if (restoreFocus && !document.querySelector(".lock-overlay, .security-curtain")) {
       triggerEl?.focus({ preventScroll: true });
     }
   }
@@ -344,6 +339,7 @@
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector(".lock-overlay, .security-curtain")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -706,6 +702,7 @@
 
   .gcp-sv {
     position: relative;
+    flex: 0 0 136px;
     width: 100%;
     height: 136px;
     border-radius: 12px;

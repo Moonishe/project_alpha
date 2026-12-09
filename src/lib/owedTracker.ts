@@ -100,11 +100,6 @@ export function toggleIgnoreOwedPeer(slot: string, peerId: number): OwedSlotStat
  */
 export function activeWaitMsExcludingQuietHours(startMs: number, nowMs: number): number {
   if (nowMs <= startMs) return 0;
-  const raw = nowMs - startMs;
-  // For multi-day spans (>72h), apply proportional daytime factor (15/24) in O(1).
-  if (raw > 72 * 3600 * 1000) {
-    return Math.round(raw * (15 / 24));
-  }
   let active = 0;
   let cursor = startMs;
   while (cursor < nowMs) {

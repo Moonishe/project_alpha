@@ -1,4 +1,10 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
+
+vi.mock("@tauri-apps/api/core", async () => {
+  const mock = await import("../test-setup/tauri");
+  return mock.tauriCoreMock();
+});
+
 import { render, fireEvent, waitFor } from "@testing-library/svelte";
 import {
   layerOpen,
@@ -62,7 +68,7 @@ describe("roadmap modals & security invariants", () => {
   });
 
   it("StoriesViewerModal blocks storiesMarkRead in ghost mode and gates public open when warnWithoutGhost is set", async () => {
-    vi.spyOn(api, "storyMedia").mockResolvedValue(null);
+    vi.spyOn(api, "storyMedia").mockResolvedValue("/tmp/alice-story.jpg");
     const readSpy = vi.spyOn(api, "storiesMarkRead").mockResolvedValue(true);
     const groups = [
       {
@@ -106,6 +112,14 @@ describe("roadmap modals & security invariants", () => {
     expect(pubRender.getByText(/Открыть Story публично/i)).toBeTruthy();
     expect(readSpy).not.toHaveBeenCalled();
     await fireEvent.click(pubRender.getByRole("button", { name: "Смотреть" }));
+    const pubImg = await waitFor(() => {
+      const node = pubRender.container.querySelector("img.stories-media");
+      expect(node).not.toBeNull();
+      return node as HTMLImageElement;
+    });
+    // Must not mark publicly read before the story media actually loads.
+    expect(readSpy).not.toHaveBeenCalled();
+    await fireEvent.load(pubImg);
     await waitFor(() => expect(readSpy).toHaveBeenCalledWith(42, 7, "1"));
     pubRender.unmount();
   });

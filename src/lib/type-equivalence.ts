@@ -78,3 +78,5 @@ type _ProxySubscription = Assert<Eq<ipc.ProxySubscription, gen.ProxySubscription
 type _RefreshLocalChannelsResult = Assert<Eq<ipc.RefreshLocalChannelsResult, gen.RefreshLocalChannelsResult>>;
 type _RoundVideoReport = Assert<Eq<ipc.RoundVideoReport, gen.RoundVideoReport>>;
 type _TgWsProxyStats = Assert<Eq<ipc.TgWsProxyStats, gen.TgWsProxyStats>>;
+type _WikiLookupResult = Assert<Eq<ipc.WikiLookupResult, gen.WikiLookupResult>>;
+type _GithubLookupResult = Assert<Eq<ipc.GithubLookupResult, gen.GithubLookupResult>>;

@@ -305,6 +305,8 @@ export function isNeuralMotionReduced(): boolean {
     const root = document.documentElement;
     if (root?.getAttribute("data-reduced-motion") === "true") return true;
     if (root?.getAttribute("data-eco") === "true") return true;
+    if (root?.getAttribute("data-bg-idle") === "true") return true;
+    if (root?.getAttribute("data-hq") === "false") return true;
   }
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     try {

@@ -2540,7 +2540,7 @@ button.pref-row:active:not(:disabled),
   );
   transform-origin: left center;
   transform: scaleX(var(--progress, 0));
-  transition: transform var(--glass-progress-duration, 160ms) cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: transform calc(var(--glass-progress-duration, 160ms) * var(--anim-speed-scale, 1)) cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 .glass-progress-sheen {
@@ -2558,12 +2558,12 @@ button.pref-row:active:not(:disabled),
 
 [data-progress-state="indeterminate"] > .glass-progress-fill {
   transform: scaleX(0.36);
-  animation: var(--glass-indeterminate-name, glass-progress-indeterminate) 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  animation: var(--glass-indeterminate-name, glass-progress-indeterminate) calc(1.25s * var(--anim-speed-scale, 1)) cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 [data-progress-state="complete"][data-progress-sheen="true"] > .glass-progress-sheen {
   opacity: var(--glass-sheen-opacity, 1);
-  animation: var(--glass-sheen-name, glass-completion-sheen) 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: var(--glass-sheen-name, glass-completion-sheen) calc(520ms * var(--anim-speed-scale, 1)) cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 @keyframes glass-progress-indeterminate {

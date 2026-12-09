@@ -28,7 +28,7 @@ export function startAudioFadeIn(
   let rafId = 0;
   let cancelled = false;
   const start = performance.now();
-  audio.volume = Math.min(safeTarget, 0.04);
+  audio.volume = 0;
 
   const stop = () => {
     if (cancelled) return;

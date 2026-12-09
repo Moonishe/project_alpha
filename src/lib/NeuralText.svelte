@@ -41,7 +41,7 @@
       observer = new MutationObserver(syncMotion);
       observer.observe(document.documentElement, {
         attributes: true,
-        attributeFilter: ["data-reduced-motion", "data-eco"],
+        attributeFilter: ["data-reduced-motion", "data-eco", "data-bg-idle", "data-hq"],
       });
     }
 
@@ -153,8 +153,14 @@
         if (allRevealedAtMs < 0) allRevealedAtMs = elapsedMs;
         if (!isHellas || elapsedMs - allRevealedAtMs >= tailBudgetMs) {
           finished = true;
-          // Let the final ink-bloom settle before notifying parent.
-          const settleMs = isHellas ? 90 : Math.max(80, Math.min(350, config.glyphMs * 4));
+          // Match final token entrance duration (including --anim-speed-scale) so the last glyph isn't cut off.
+          const rawScale =
+            typeof document !== "undefined"
+              ? parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--anim-speed-scale"))
+              : 1;
+          const speedScale = Number.isFinite(rawScale) && rawScale > 0 ? Math.min(4, rawScale) : 1;
+          const baseSettleMs = isHellas ? 90 : Math.max(120, Math.min(480, config.glyphMs * 6));
+          const settleMs = Math.round(baseSettleMs * speedScale);
           clearSettleTimer();
           settleTimer = setTimeout(() => {
             settleTimer = null;
@@ -265,8 +271,11 @@
                     ? `blur(${(hellasState.progress * 2.1).toFixed(2)}px)`
                     : "none"}
                 >{hellasGlyphFor(item.tok, item.index, hellasState.glyphStep)}</span>
+              {:else if cyberScrambled}
+                <span class="nt-cyber-real">{item.tok}</span>
+                <span class="nt-cyber-glyph" aria-hidden="true">{cipherGlyphAt(item.index, frameTick)}</span>
               {:else}
-                {cyberScrambled ? cipherGlyphAt(item.index, frameTick) : item.tok}
+                {item.tok}
               {/if}
             </span>
           {/each}
@@ -320,7 +329,24 @@
     position: relative;
     display: inline-block;
     white-space: pre;
-    animation: nt-ink-bloom var(--nt-dur, 200ms) var(--nt-ease, cubic-bezier(0.22, 1.4, 0.36, 1)) both;
+    animation: nt-ink-bloom calc(var(--nt-dur, 200ms) * var(--anim-speed-scale, 1)) var(--nt-ease, cubic-bezier(0.22, 1.4, 0.36, 1)) both;
+  }
+
+  .nt-cyber-real {
+    display: inline-block;
+    white-space: pre;
+    opacity: 0;
+  }
+
+  .nt-cyber-glyph {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    display: inline-block;
+    white-space: pre;
+    pointer-events: none;
+    user-select: none;
   }
 
   .nt-hellas-real {
@@ -383,7 +409,7 @@
   }
 
   .nt-cursor.blink {
-    animation: nt-cursor-blink 780ms ease-in-out infinite;
+    animation: nt-cursor-blink calc(780ms * var(--anim-speed-scale, 1)) ease-in-out infinite;
   }
 
   @keyframes nt-ink-bloom {
@@ -424,8 +450,8 @@
     }
   }
 
-  :global(:root[data-eco="true"]) .nt-tok,
-  :global(:root[data-eco="true"]) .nt-cursor.blink {
+  :global(:root:is([data-eco="true"], [data-bg-idle="true"], [data-hq="false"], [data-reduced-motion="true"])) .nt-tok,
+  :global(:root:is([data-eco="true"], [data-bg-idle="true"], [data-hq="false"], [data-reduced-motion="true"])) .nt-cursor.blink {
     animation: none;
   }
 
